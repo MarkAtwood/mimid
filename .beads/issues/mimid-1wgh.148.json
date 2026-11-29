@@ -2,13 +2,14 @@
   "id": "mimid-1wgh.148",
   "title": "JMAP shows nothing of a contact's reachability",
   "description": "Person.clients (bead mimid-1wgh.140.5, decision mimid-1wgh.146) is the count the IRC front end reports as MONITOR's 730 and 731. It is a neutral record field, but mimid-agent-jmap's render.rs builds a ChatContact field by field and does not render it, so no JMAP client sees it.\n\nThat is the safe default -- nothing leaks by accident -- but it leaves the field's justification half true: it is in the shared store so both front ends could read it, and today only one does. Decide whether a JMAP client should see reachability at all, and if so under which draft-atwood-jmap-chat property; if not, say so at the field and close this. Mark's call: it is what a user sees.",
+  "notes": "MARK'S DECISION 2026-11-28: add it to draft-atwood-jmap-chat, then implement. Spec change first, code second.\n\nWhy it cannot reuse what exists: draft-atwood-jmap-chat-00.md's PresenceStatus is the OWNER's self-reported availability -- one record per account, the owner sets 'online'/'away'/'busy'/'invisible'/'offline' themselves. That is a claim about intent. Person::clients is an observation about another user's devices. Rendering one as the other would show a contact as 'online' when all mimid knows is that a device of theirs is in a shared group. ChatContact has no field for it either: its update accepts only blocked and displayName.\n\nThe shape chosen: a server-set Boolean on ChatContact meaning a device of this contact is in the MLS group of a chat shared with them -- explicitly not PresenceStatus. A Boolean and not the count, so no device count reaches the wire.\n\nOrder of work: (1) the draft gains the property, in ~/PROJECT/jmap-chat-spec, which needs its own approval per AGENTS.md -- ask before that write; (2) mimid-agent-jmap's render.rs renders it; (3) the crate's limitation that a client reads reachability as presence applies to JMAP too and must be stated there, as it is for IRC's 730.\n\nDepends on mimid-1wgh.151 (count each device once), since the Boolean is that count being above zero.",
   "status": "open",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-28T08:02:11.321542549Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-28T08:02:11.321542549Z",
+  "updated_at": "2026-11-28T17:13:23.830867991Z",
   "labels": [
     "human"
   ],

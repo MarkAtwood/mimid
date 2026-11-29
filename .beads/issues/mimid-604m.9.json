@@ -2,13 +2,14 @@
   "id": "mimid-604m.9",
   "title": "Agent::in_transaction saves twice when its step already saved",
   "description": "Agent::in_transaction ends its step with an unconditional\n\n    self.save()?;\n\nbefore COMMIT. A step that saved on its own leaves nothing for that\nsave to write, so the UPDATE of agent_state puts back the bytes\nalready there inside the transaction.\n\nMeasured while fixing mimid-604m.7, on a poll that takes in one\nMessage. The writes of the agent_state row, read on a second\nconnection with an AFTER UPDATE trigger that reports whether the\nrecord changed (crates/mimid-agent-core/tests/state_writes.rs):\n\n    changed=true    Agent::handle_message's own save, inside the\n                    transaction: the Message marked handled\n    changed=false   in_transaction's save after the step\n    changed=true    the poll's last save: the Message state read up to\n\nSo one no-op UPDATE per received Message remains. It dirties a page\ninside a transaction that is committing anyway, so it costs no extra\ncommit and no extra fsync, which is why mimid-604m.7 left it: the\npre-save was a transaction of its own and this is not.\n\nThe same condition would cover it (the record equals the row and the\njournal is empty), but the argument is not the same one: inside the\ntransaction there is no recovery point to reason about, and the\ncallers that rely on the post-save to persist what their step changed\nhave not been looked at. For Mark.\n",
+  "notes": "MARK'S DECISION 2026-11-28: audit the callers first, then remove the post-step save only if the audit clears it.\n\nThe audit is a gate, not a formality: enumerate every Agent::in_transaction caller, and for each say whether its step saves its own state or relies on the post-step save to persist what it changed. If any caller relies on it, the save stays unconditional and the bead closes with that fact written down at in_transaction.\n\nIf none does, apply the same condition the pre-save uses -- the serialised record equals the stored row and the journal is empty -- and note that the safety argument is NOT the pre-save's: inside the transaction there is no rollback point restoring state from that row, so what makes it safe is only that no caller depends on the write.\n\nExpected gain, stated so nobody mistakes it for a performance fix: one dirtied page per received message. No extra commit, no extra fsync. The expensive sibling was mimid-604m.7's pre-save, which was its own transaction.\n\nThe test exists: crates/mimid-agent-core/tests/state_writes.rs observes no-op writes through an AFTER UPDATE trigger on a second connection, and already records this write as changed=false.",
   "status": "open",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-28T03:33:05.142571839Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-28T03:33:05.142571839Z",
+  "updated_at": "2026-11-28T17:14:33.699419659Z",
   "labels": [
     "human"
   ],
