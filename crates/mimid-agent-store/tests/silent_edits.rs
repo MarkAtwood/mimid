@@ -201,9 +201,18 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
         .await
         .unwrap();
     let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    // Taken before the invite, not after. The server announces bob's
+    // Welcome as it stores it, and a `broadcast` receiver taken
+    // afterwards never sees what preceded it, so an announcement that
+    // landed in between is lost and the loop below waits for a second
+    // one that a quiet server never sends. bob's first sync misses the
+    // Welcome in about nine runs of ten, the stream binding's subscribe
+    // and read beating the fanout, so the wake-up is what the loop runs
+    // on rather than a nicety; losing it hung this test about a quarter
+    // of the time (bead mimid-oeue).
+    let mut watch = server.changes.watch(&bob);
     alice.invite(&room, BOB).await.unwrap();
     let mut key = None;
-    let mut watch = server.changes.watch(&bob);
     while key.is_none() {
         bob.sync().await.unwrap();
         key = bob.state().room_of_uri(&room).cloned();
