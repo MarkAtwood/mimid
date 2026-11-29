@@ -1761,8 +1761,24 @@ async fn the_service_answers_ctcp() {
         "{replies:#?}"
     );
 
-    // One it does not answer gets no response at all (§4).
-    a.send("PRIVMSG mimid :\x01FINGER\x01").await;
+    // The registry calls FINGER and USERINFO "largely obsolete" and this
+    // service answers both anyway (Mark 2026-11-29): a nick whose
+    // purpose is to be asked should answer when asked.
+    for obsolete in ["FINGER", "USERINFO"] {
+        a.send(&format!("PRIVMSG mimid :\x01{obsolete}\x01")).await;
+        let replies = a.sync().await;
+        assert!(
+            replies
+                .iter()
+                .any(|m| m.command == "NOTICE" && m.text().contains(obsolete)),
+            "{obsolete} is answered: {replies:#?}"
+        );
+    }
+
+    // One it does not answer gets no response at all (§4). DCC is the
+    // registry's remaining message and this agent cannot act on it:
+    // a contact has no address to connect to (bead mimid-rv0v).
+    a.send("PRIVMSG mimid :\x01DCC SEND x 1 2\x01").await;
     let replies = a.sync().await;
     assert!(
         !replies.iter().any(|m| m.command == "NOTICE"),

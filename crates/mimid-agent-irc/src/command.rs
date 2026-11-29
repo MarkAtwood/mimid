@@ -225,7 +225,21 @@ fn config_file_param(server: &str, client: &str, path: &str, with_tags: bool) ->
 /// [`Conn::service_ctcp`] does not handle. Only what it answers: ACTION
 /// is not here, because a query of it means nothing and this service
 /// sends none of its own.
-const SERVICE_CTCP: &[&str] = &["CLIENTINFO", "PING", "SOURCE", "TIME", "VERSION"];
+///
+/// FINGER and USERINFO are here although the registry calls both
+/// "largely obsolete" (Mark 2026-11-29: "answer FINGER and USERINFO").
+/// A nick whose purpose is to be asked things should answer when asked,
+/// and §4's silence for an unanswered query is indistinguishable from a
+/// client that is not there.
+const SERVICE_CTCP: &[&str] = &[
+    "CLIENTINFO",
+    "FINGER",
+    "PING",
+    "SOURCE",
+    "TIME",
+    "USERINFO",
+    "VERSION",
+];
 
 /// Whether CTCP `ctcp` (without its `\x01`s) is an ACTION.
 fn is_action(ctcp: &str) -> bool {
@@ -1565,6 +1579,22 @@ impl Session {
                 mimid_agent_store::convert::utc_date(crate::render::now_ms())
             ),
             "SOURCE" => format!("SOURCE {}", env!("CARGO_PKG_REPOSITORY")),
+            // Both are "largely obsolete" in the registry's own words,
+            // and both are one string, so the cost of answering is a
+            // string that has to stay true. Each says something the
+            // others do not: FINGER conventionally carried a name and
+            // an idle time, and this nick has no idle time because it
+            // is not a person; USERINFO carried what a user chose to
+            // say about themselves, and what this one would say is what
+            // it is for.
+            "FINGER" => format!(
+                "FINGER the {SERVICE_NICK} service, not a person, so no idle time; \
+                 /msg {SERVICE_NICK} help"
+            ),
+            "USERINFO" => {
+                "USERINFO the local agent's service nick: the commands IRC has no verb for"
+                    .to_owned()
+            }
             // "CLIENTINFO <token>{ <token>}": what this service answers,
             // from the one list, so the report cannot name a message the
             // match above does not handle.
