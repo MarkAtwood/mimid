@@ -1088,20 +1088,37 @@ pass CTCP through, but that is for traffic between IRC clients; here the
 far side is a MIMI peer. Other IRC formatting codes pass as they are:
 rendering is the client's job (AGENTS.md).
 
-**Except `ACTION`, from 2026-11-29 (Mark: "if we are blocking ctcp we need
-to change that").** A peer's `\x01ACTION <text>\x01` is rewritten to the
-`/me ` form and rendered as an ACTION; every other CTCP keeps its U+2401.
-The line is draft-oakley-irc-ctcp-02 §3's own: §3.1 extended formatting
-"generate[s] no reply", and ACTION is the only such message in the
-registry, while §3.2 metadata queries and §3.3 extended queries are
-answered by the receiving client. So a peer may format a message and may
-not make this user's client answer a stranger — a `VERSION` would hand a
-peer the client's build, a `PING` would let it measure and flood, a `DCC`
-would offer an address the client might connect to. §2 records the same
-filter as common server practice: "Many servers implement optional
-filtering so that only the ACTION CTCP message can be sent to channels."
-Blanket replacement was the earlier reading of the paragraph above, which
-stands for every other message.
+**Superseded 2026-11-29: a peer's CTCP passes through** (Mark, asked for
+an ACTION-only filter first and then "i do want to go for full passthru").
+The paragraph above describes what this did until then. A peer's `\x01`
+now reaches the user's client in a message body, delimiters and all, and
+the client reads or refuses it as its own.
+
+What still does not pass, and why each is different from CTCP:
+
+- **CR and LF**, split or replaced by the callers. A peer that could send
+  either would be writing lines into the client's stream rather than a
+  message into its window: that is command injection, not CTCP.
+- **NUL**, as U+2400.
+- **`\x01` outside a message body** — a topic, a name — as U+2401
+  (`render::no_ctcp`). CTCP framing is read only at the start of a body,
+  so a delimiter elsewhere says nothing and would only confuse a
+  renderer.
+
+**What this exposes, and what it does not.** A peer can now put any CTCP
+in front of the user's client. It cannot get an answer back: an outgoing
+CTCP to a user is still dropped (**CTCP from the user**, below), so a
+`VERSION` the client auto-answers goes no further than this agent and the
+client's build does not reach a stranger. The query-and-reply loop is
+broken on the way out, which is what makes the inbound direction
+affordable.
+
+What remains is **DCC**. A peer can offer a file transfer, and a user who
+accepts has their *client* open a TCP connection to an address the peer
+chose, with this agent nowhere in it. That is the exposure this decision
+accepts; it is the user's client's decision to accept or refuse, and the
+IRC front end is loopback or TLS by configuration either way. Decision
+bead records it.
 
 **CTCP from the user.** `ACTION` is sent as text starting `/me `, and text
 from peers that starts with `/me ` is shown as ACTION. Other CTCP to a

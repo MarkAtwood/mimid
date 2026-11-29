@@ -25,10 +25,9 @@
 //! back from the feed, and is shown to the connection that sent it only
 //! with echo-message, and from the user's own hostmask to every other.
 //!
-//! Text from peers is data: CR and LF split it into lines, NUL becomes
-//! U+2400, and `\x01` U+2401, so that a peer can send no CTCP but
-//! `ACTION`, which is rewritten to the `/me ` form instead
-//! ([`ctcp_action`]).
+//! Text from peers is data: CR and LF split it into lines and NUL
+//! becomes U+2400. `\x01` passes, so a peer's CTCP reaches the user's
+//! client as the client's own to read or refuse ([`data`]).
 //!
 //! # Limitations
 //!
@@ -141,7 +140,7 @@ pub(crate) fn topic_of(room: &Room) -> String {
         .into_iter()
         .flatten()
         .filter(|t| !t.trim().is_empty())
-        .map(|t| data(t).replace(['\r', '\n'], " "))
+        .map(|t| no_ctcp(t).replace(['\r', '\n'], " "))
         .chain(std::iter::once(room.uri.clone()))
         .collect::<Vec<_>>()
         .join(" | ")
@@ -163,50 +162,37 @@ pub(crate) fn members_of(room: &Room) -> Vec<(String, bool)> {
 /// Peer text as data on one line: as [`data`], with every other control
 /// character a space.
 pub(crate) fn one_line_data(text: &str) -> String {
-    data(text)
+    no_ctcp(text)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
 }
 
-/// Peer text as data: NUL as U+2400, `\x01` as U+2401.
+/// Peer text as data: NUL as U+2400.
+///
+/// `\x01` passes, so a peer's CTCP reaches the user's client (Mark
+/// 2026-11-29, decision below). CR and LF do not pass: they are split
+/// or replaced by the callers, because a peer that could send either
+/// would be writing lines into the client's stream rather than a
+/// message into its window, and that is injection rather than CTCP.
+///
+/// [`one_line_data`] still turns `\x01` into a space with every other
+/// control character. CTCP framing is only read at the start of a
+/// message body, so it means nothing in a topic or a name, and a
+/// delimiter there would only confuse a renderer.
 pub(crate) fn data(text: &str) -> String {
-    text.replace('\0', "\u{2400}").replace('\x01', "\u{2401}")
+    text.replace('\0', "\u{2400}")
 }
 
-/// A peer's CTCP `ACTION` as the `/me ` form this module already
-/// renders, or `text` unchanged.
+/// Peer text with its CTCP delimiters shown rather than passed: `\x01`
+/// as U+2401, over [`data`].
 ///
-/// ACTION and nothing else. draft-oakley-irc-ctcp-02 §3 divides CTCP by
-/// whether a reply follows: §3.1 extended formatting "generate[s] no
-/// reply", and ACTION is the only such message in the registry
-/// (ircdocs-ctcp.html), while §3.2 metadata queries and §3.3 extended
-/// queries are answered by the receiving client. So a peer may format a
-/// message and may not make this user's client answer a stranger. A
-/// VERSION would hand a peer the client's build, a PING would let a peer
-/// measure and flood it, and a DCC would offer an address it might
-/// connect to. Everything but ACTION keeps the U+2401 of [`data`].
-///
-/// The same filter the draft records as common server practice: "Many
-/// servers implement optional filtering so that only the ACTION CTCP
-/// message can be sent to channels" (§2), here at the MIMI boundary
-/// rather than a channel's.
-///
-/// §2's grammar is `delim command [ SPACE params ] [ delim ]`, the
-/// final delimiter optional and software "MUST accept incoming messages
-/// which lack it", and commands are case-insensitive. All three are
-/// honoured.
-fn ctcp_action(text: &str) -> String {
-    let Some(inner) = text.strip_prefix('\x01') else {
-        return text.to_owned();
-    };
-    let inner = inner.strip_suffix('\x01').unwrap_or(inner);
-    let (verb, params) = inner.split_once(' ').unwrap_or((inner, ""));
-    if verb.eq_ignore_ascii_case("ACTION") {
-        format!("/me {params}")
-    } else {
-        text.to_owned()
-    }
+/// For every peer string that is not a message body -- a topic, a name.
+/// CTCP framing is read only at the start of a body, so a delimiter
+/// anywhere else says nothing and would only confuse a renderer; the
+/// symbol keeps it visible instead of dropping it silently.
+pub(crate) fn no_ctcp(text: &str) -> String {
+    data(text).replace('\x01', "\u{2401}")
 }
 
 /// The text of a message sent on behalf of `o` by `nick` (§7.28;
@@ -903,17 +889,7 @@ impl Session {
         every: &[(String, String)],
         time: u64,
     ) -> Vec<Out> {
-        // A peer's CTCP ACTION becomes the `/me ` form handled below,
-        // so ACTION has one code path however it arrived; every other
-        // CTCP stays escaped by `data` ([`ctcp_action`]). Only a
-        // PRIVMSG, since a NOTICE is where a CTCP reply would live and
-        // this agent answers none on a peer's behalf.
-        let body = if command == "PRIVMSG" {
-            ctcp_action(body)
-        } else {
-            body.to_owned()
-        };
-        let text = data(&body);
+        let text = data(body);
         let lines: Vec<&str> = text
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -1115,30 +1091,21 @@ mod tests {
     /// Oracle: §4 "Text from peers is data": a peer cannot send CTCP.
     #[test]
     fn peer_text_cannot_carry_ctcp_or_nul() {
-        assert_eq!(data("\x01DCC SEND x\x01"), "\u{2401}DCC SEND x\u{2401}");
+        // A peer's CTCP passes, delimiters and all, so the client
+        // reads it as CTCP (Mark 2026-11-29). What does not pass is NUL
+        // and, by the callers, CR and LF.
+        assert_eq!(data("\x01DCC SEND x\x01"), "\x01DCC SEND x\x01");
+        assert_eq!(data("\x01ACTION waves\x01"), "\x01ACTION waves\x01");
+        assert_eq!(data("\x01VERSION\x01"), "\x01VERSION\x01");
         assert_eq!(data("a\0b"), "a\u{2400}b");
+        // A delimiter in a one-line context is a space: CTCP framing is
+        // read only at the start of a message body, so it says nothing
+        // in a topic or a name.
+        assert_eq!(
+            one_line_data("\x01ACTION x\x01"),
+            "\u{2401}ACTION x\u{2401}"
+        );
 
-        // A peer's ACTION becomes the `/me ` form, with or without the
-        // final delimiter that draft-oakley-irc-ctcp-02 §2 makes
-        // optional and that software "MUST accept incoming messages
-        // which lack", and whatever case the verb came in.
-        assert_eq!(ctcp_action("\x01ACTION waves\x01"), "/me waves");
-        assert_eq!(ctcp_action("\x01ACTION waves"), "/me waves");
-        assert_eq!(ctcp_action("\x01action waves\x01"), "/me waves");
-        assert_eq!(ctcp_action("\x01ACTION\x01"), "/me ");
-        // Every other CTCP is left for `data` to escape, so a peer
-        // cannot make this user's client answer it or connect anywhere.
-        for other in [
-            "\x01VERSION\x01",
-            "\x01PING 1473523796\x01",
-            "\x01DCC SEND x 1 2\x01",
-            "\x01CLIENTINFO\x01",
-        ] {
-            assert_eq!(ctcp_action(other), other, "not passed through");
-            assert!(data(&ctcp_action(other)).contains('\u{2401}'), "escaped");
-        }
-        // Text that merely mentions one is not CTCP at all.
-        assert_eq!(ctcp_action("ACTION waves"), "ACTION waves");
         assert_eq!(data("\x02bold\x02"), "\x02bold\x02");
     }
 
