@@ -100,6 +100,13 @@ pub fn isupport() -> Vec<String> {
         format!("LINELEN={MAX_LINE}"),
         "UTF8ONLY".to_owned(),
         "NETWORK=mimid".to_owned(),
+        // ircv3-bot-mode.md: "Servers publishing the `BOT` ISUPPORT
+        // token let clients mark themselves as bots by setting a user
+        // mode." mimid publishes it to say what the service nick is,
+        // not to let a client set it: a client here is this user's own
+        // and has no reason to claim to be a bot, and MODE refuses a
+        // change it does not know.
+        format!("BOT={}", crate::names::BOT_MODE),
         "draft/ACCOUNTREQUIRED".to_owned(),
         // draft/chathistory: the most messages one command returns, and
         // both kinds of reference.

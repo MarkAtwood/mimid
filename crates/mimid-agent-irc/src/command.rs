@@ -414,6 +414,51 @@ impl Session {
                     self.service(&text).await;
                 }
             }
+            // RFC 2812 §3.5.2: SQUERY "is used similarly to PRIVMSG.
+            // The only difference is that the recipient MUST be a
+            // service. This is the only way for a text message to be
+            // delivered to a service." mimid has one service, the
+            // `mimid` nick, so this is the RFC's own verb for the
+            // surface that `PRIVMSG mimid` and the `MIMID` verb already
+            // carry, and it dispatches to the same handler.
+            "SQUERY" => {
+                let (Some(target), Some(text)) = (line.param(0), line.param(1)) else {
+                    self.numeric("461", &["SQUERY", "Not enough parameters"]);
+                    return;
+                };
+                match self.who_or_address(target) {
+                    Who::Service => self.service(text).await,
+                    // ERR_NOSUCHSERVICE, RFC 2812 §5.2: "Returned to a
+                    // client which is attempting to send a SQUERY to a
+                    // service which does not exist." A user is not a
+                    // service, so a SQUERY naming one is refused rather
+                    // than delivered as a PRIVMSG would be.
+                    _ => self.numeric("408", &[target, "No such service"]),
+                }
+            }
+            // RFC 2812 §3.5.1, with the reply formats of §5.2:
+            // RPL_SERVLIST is "<name> <server> <mask> <type> <hopcount>
+            // <info>" and RPL_SERVLISTEND is "<mask> <type> :End of
+            // service listing", so both echo the mask and type back.
+            // Hopcount is 0: the service is this agent, not something
+            // reached through it.
+            //
+            // A mask matches as `*` or the name itself and not as a
+            // glob. With one service a partial wildcard could only hide
+            // or show that one, so there is nothing for a glob to
+            // filter and none is written.
+            "SERVLIST" => {
+                let mask = line.param(0).unwrap_or("*");
+                let kind = line.param(1).unwrap_or("0");
+                if (mask == "*" || fold(mask) == SERVICE_NICK) && kind == "0" {
+                    let server = self.shared.server.clone();
+                    self.numeric(
+                        "234",
+                        &[SERVICE_NICK, &server, mask, kind, "0", "the mimid service"],
+                    );
+                }
+                self.numeric("235", &[mask, kind, "End of service listing"]);
+            }
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric
@@ -1226,9 +1271,36 @@ impl Session {
                     self.who_reply(&shown.channel, who, *op);
                 }
             }
-        } else if let Who::User(uri) = self.who(&mask) {
-            let who = self.shared.names().identity(&uri);
-            self.who_reply("*", &who, false);
+        } else {
+            match self.who(&mask) {
+                Who::User(uri) => {
+                    let who = self.shared.names().identity(&uri);
+                    self.who_reply("*", &who, false);
+                }
+                // The service answered nothing here before, so `WHO
+                // mimid` was a 315 and no reply at all. ircv3-bot-mode.md
+                // puts the `BOT` token's character in a bot's flags
+                // "alongside H|G", which is what the reply is for: a
+                // client that asks who this nick is learns it is a bot
+                // rather than a user who happens never to speak first.
+                Who::Service => {
+                    let server = self.shared.server.clone();
+                    let flags = format!("H{}", crate::names::BOT_MODE);
+                    self.numeric(
+                        "352",
+                        &[
+                            "*",
+                            SERVICE_NICK,
+                            &server,
+                            &server,
+                            SERVICE_NICK,
+                            &flags,
+                            "0 the mimid service",
+                        ],
+                    );
+                }
+                Who::Unknown => {}
+            }
         }
         self.numeric("315", &[&mask, "End of /WHO list"]);
     }
@@ -1253,6 +1325,12 @@ impl Session {
                     ],
                 );
                 self.numeric("312", &[SERVICE_NICK, &server, "mimid-agent"]);
+                // RPL_WHOISBOT, ircv3-bot-mode.md: "This numeric is
+                // returned as part of a bot's WHOIS reply", with
+                // arbitrary human-readable text. 335 is in that
+                // specification and not in Modern's numerics, which is
+                // why it is cited here and not there.
+                self.numeric("335", &[SERVICE_NICK, "is the mimid service, not a person"]);
             }
             Who::User(uri) => {
                 let who = self.shared.names().identity(&uri);

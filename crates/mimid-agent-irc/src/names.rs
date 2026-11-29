@@ -74,6 +74,19 @@ pub const CHANNELLEN: usize = 64;
 /// (`/msg mimid help`). INVENTED, NOT FROM SPEC.
 pub const SERVICE_NICK: &str = "mimid";
 
+/// The user mode that marks a client a bot, and the flag for it in a
+/// `WHO` reply (ircv3-bot-mode.md).
+///
+/// One constant because the specification makes them the same
+/// character: the `BOT` ISUPPORT token's value "is the mode character
+/// which is used to enable bot mode and is also the flag used in `WHO`
+/// responses of bots". `B` is the conventional value the spec's own
+/// examples call conventional.
+///
+/// mimid sets it on [`SERVICE_NICK`] and nowhere else: the service is
+/// the only client here that is not a person.
+pub const BOT_MODE: &str = "B";
+
 /// The key of the IRC front end's part of a record's `ext`.
 pub const EXT_KEY: &str = "irc";
 

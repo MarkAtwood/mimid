@@ -1355,3 +1355,86 @@ async fn a_line_that_is_not_utf8_fails_with_invalid_utf8() {
     alice.stop().await;
     bob.stop().await;
 }
+
+/// The service surface in the verbs the RFC gives it: SQUERY addresses
+/// the service, SERVLIST lists it, and bot mode says what it is.
+///
+/// Oracles: RFC 2812 §3.5.1 and §3.5.2 for SERVLIST and SQUERY, §5.2
+/// for 234, 235 and 408, and ircv3-bot-mode.md for the `BOT` ISUPPORT
+/// token, 335 and the `WHO` flag. 335 is in that specification and in
+/// none of the RFCs, nor in Modern's numerics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_answers_its_own_rfc_verbs() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // The token says which character marks a bot, and the WHO flag and
+    // the user mode are that same character (ircv3-bot-mode.md).
+    assert_eq!(isupport(&a, "BOT").as_deref(), Some("B"));
+
+    // SQUERY reaches the service: the same handler `MIMID` and a
+    // PRIVMSG to the nick reach, so it answers in a NOTICE from it.
+    a.send("SQUERY mimid :help").await;
+    let replies = a.sync().await;
+    assert!(
+        replies
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.source.starts_with("mimid!")),
+        "{replies:#?}"
+    );
+
+    // A user is not a service (§5.2 ERR_NOSUCHSERVICE), so it is
+    // refused rather than delivered as a PRIVMSG would be.
+    a.send("SQUERY bob@a.example :hello").await;
+    let replies = a.sync().await;
+    assert!(
+        replies.iter().any(|m| m.command == "408"),
+        "a user is no service: {replies:#?}"
+    );
+
+    // Not enough parameters, with no text to deliver.
+    a.send("SQUERY mimid").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "461"), "{replies:#?}");
+
+    // SERVLIST lists the one service and ends; both numerics echo the
+    // mask and type back, which default to `*` and `0`.
+    a.send("SERVLIST").await;
+    let replies = a.sync().await;
+    let listed = replies
+        .iter()
+        .find(|m| m.command == "234")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(listed.params[1], "mimid", "{listed:#?}");
+    let end = replies
+        .iter()
+        .find(|m| m.command == "235")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(end.params[1], "*", "the mask is echoed: {end:#?}");
+
+    // A mask that names nothing lists nothing, and still ends.
+    a.send("SERVLIST nosuchservice").await;
+    let replies = a.sync().await;
+    assert!(!replies.iter().any(|m| m.command == "234"), "{replies:#?}");
+    assert!(replies.iter().any(|m| m.command == "235"), "{replies:#?}");
+
+    // WHOIS says it is a bot, and WHO gives the flag. WHO named the
+    // service and answered nothing at all before.
+    a.send("WHOIS mimid").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "335"), "{replies:#?}");
+    a.send("WHO mimid").await;
+    let replies = a.sync().await;
+    let who = replies
+        .iter()
+        .find(|m| m.command == "352")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(
+        who.params.iter().any(|p| p == "HB"),
+        "the bot flag beside H: {who:#?}"
+    );
+
+    alice.stop().await;
+}
