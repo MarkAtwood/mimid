@@ -1,0 +1,22 @@
+{
+  "id": "mimid-ea57",
+  "title": "STATS has no numeric for the agent's own state, and none of the three ways is free",
+  "description": "Carried out of bead mimid-1wgh.138.1 so that it can close on the four\nverbs it delivered. This is the one thing it wanted that no local\nreference permits.\n\nWHAT IS WANTED. That bead's words: STATS \"is where the agent's own\nstate belongs: groups out of sync, outbox depth, time of the last sync,\nrooms, and the intervals the live stream's carrier agreed once\nmimid-mm42 lands. It replaces the service subcommand this was first\nplanned as.\"\n\nWHY IT DID NOT LAND WITH THE REST. There is no numeric to carry it.\nSTATS replies are per-letter numerics with fixed formats, and the agent's\nstate fits none of them:\n\n• 249 RPL_STATSDEBUG is what real servers use for arbitrary stats text.\n  It is in NEITHER RFC 2812 NOR ircdocs-modern-numerics.yml. Writing it\n  would be writing a numeric from memory, which mimid-1wgh.138.1\n  forbids in those words.\n• 236 RPL_STATSVERBOSE is in the yml, so the name and number are\n  attested, but that file carries only numerics and names -- no entry in\n  it has a format field, checked -- so its shape is unknown here.\n• The letters that do have formats want data this front end does not\n  keep (l) or describe things that do not exist here (c, h, i, k, o, y).\n  Letters u and m are done.\n\nSO THE CHOICE IS ONE OF THREE, and it is Mark's:\n\n1. Get a third authority into ~/PROJECT/IETF/specs, the way the CTCP\n   registry was fetched on 2026-11-29, and take whichever of 249 or 236\n   it gives a format for. The bead's own instruction anticipated this:\n   \"Get an authoritative source into ~/PROJECT/IETF/specs the way the\n   MIMI drafts are kept, or cite the one used, and never write a numeric\n   from memory.\" defs.ircdocs.horse is the obvious candidate and was not\n   fetched.\n2. Leave the agent's state on the service nick. The epic is named \"verbs\n   for what IRC cannot say\", and this is a case of it: the data has no\n   shape IRC defines. Against this: mimid-1wgh.138.1 recorded the\n   opposite intent, that STATS replaces the service subcommand.\n3. Define a letter and send its lines as NOTICEs from the server rather\n   than numerics, ending with 219. Conformant in that 219 still closes\n   the report, and no numeric is invented, but a client's /stats would\n   show the lines outside its stats window.\n\nNOT A BLOCKER FOR ANYTHING. STATS answers u and m today, every report\nends in 219, and a letter with nothing behind it is an empty report\nrather than an error, so adding a letter later breaks no client.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T09:04:54.151703163Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T09:04:54.151703163Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-ea57",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-11-29T09:04:54.28460056Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
