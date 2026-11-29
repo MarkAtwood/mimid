@@ -751,13 +751,19 @@ impl Session {
             // describe a server link, a connection class or an operator
             // block, none of which exist here.
             //
-            // The agent's own state -- rooms, outbox depth, groups out
-            // of sync, the last sync -- has no conventional letter, and
-            // no numeric in this project's references carries free text
-            // for one: 249 RPL_STATSDEBUG, which servers use for it, is
-            // in neither RFC 2812 nor Modern's numerics. Choosing one
-            // is bead mimid-1wgh.138.1's to decide rather than this
-            // commit's to invent.
+            // The agent's own state goes under the letter `a`, whose
+            // lines are 249 RPL_STATSDEBUG (Mark 2026-11-29, bead
+            // mimid-ea57). The letter is INVENTED, NOT FROM SPEC, which
+            // Modern permits: a query "may be given by any single letter
+            // which is only checked by the destination server". 249 is
+            // what ircd-hybrid, charybdis and solanum emit for free
+            // stats text, and ircdocs-numerics.yaml attests the name and
+            // its Hybrid origin, so it is not written from memory --
+            // what that file does not give it is a format, and for a
+            // free-text numeric there is none to give. It marks 249
+            // `conflict: true` against RPL_STATSULINE, an entry it
+            // comments "Extension to RFC1459?" and which nothing
+            // emits.
             "STATS" => {
                 let Some(query) = line.param(0).map(str::to_owned) else {
                     self.numeric("461", &["STATS", "Not enough parameters"]);
@@ -794,6 +800,11 @@ impl Session {
                         secs % 60
                     );
                     self.numeric("242", &[&text]);
+                }
+                if query == "a" {
+                    for line in self.agent_state() {
+                        self.numeric("249", &[&line]);
+                    }
                 }
                 self.numeric("219", &[&query, "End of STATS report"]);
             }
@@ -2167,6 +2178,43 @@ impl Session {
             // bounds (bead mimid-1wgh.140.11).
             self.send_cut(out);
         }
+    }
+
+    /// The agent's own state, one line per fact, for `STATS a`
+    /// (bead mimid-ea57).
+    ///
+    /// Read from the records alone, so the agent is never locked for it:
+    /// a sync holds that lock for as long as a sync takes, and a
+    /// diagnostic that blocks behind the thing it is diagnosing is worth
+    /// less than one that says only what it can see.
+    ///
+    /// What the records cannot say is said here too rather than guessed:
+    /// the outbox's depth and which groups are out of sync live in the
+    /// agent and have no accessor (bead mimid-ea57's follow-on), so this
+    /// counts rooms by status and stops there.
+    fn agent_state(&mut self) -> Vec<String> {
+        let shown = self.channels.len();
+        let kept = self.shared.names().kept_nicks();
+        let state = self.shared.store.state();
+        let mut active = 0;
+        let mut leaving = 0;
+        let mut left = 0;
+        for room in state.rooms.values() {
+            match room.status {
+                mimid_agent_store::record::RoomStatus::Active => active += 1,
+                mimid_agent_store::record::RoomStatus::Leaving => leaving += 1,
+                _ => left += 1,
+            }
+        }
+        vec![
+            format!("rooms: {active} active, {leaving} leaving, {left} left"),
+            format!("channels shown to this connection: {shown}"),
+            format!("messages held: {}", state.messages.len()),
+            format!("people known: {}", state.people.len()),
+            format!("nicks kept: {kept} of {}", crate::names::MAX_KEPT_NICKS),
+            format!("invites pending: {}", state.invites.len()),
+            format!("change feed at: {}", self.shared.store.last_seq()),
+        ]
     }
 
     /// Every WHOWAS entry for `nick`: the user who has it, and every

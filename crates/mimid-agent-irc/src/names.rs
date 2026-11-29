@@ -615,6 +615,13 @@ impl Names {
             .collect()
     }
 
+    /// How many users this run keeps a nick for, against
+    /// [`MAX_KEPT_NICKS`] (bead mimid-ea57's `STATS a`).
+    #[must_use]
+    pub fn kept_nicks(&self) -> usize {
+        self.nicks.len()
+    }
+
     /// Whether a nick may be minted for `uri`: it already has one, or
     /// this run is still under [`MAX_KEPT_NICKS`] (bead mimid-1wgh.144).
     /// A caller that is told no must not name that user at all.

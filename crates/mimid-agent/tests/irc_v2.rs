@@ -1484,8 +1484,8 @@ async fn trace_names_this_connection_and_the_service() {
     alice.stop().await;
 }
 
-/// STATS answers `u` and ends every report, including one it has
-/// nothing for.
+/// STATS answers `u`, `m` and `a`, and ends every report, including one
+/// it has nothing for.
 ///
 /// Oracles: Modern §"STATS message" for the shape and the conventional
 /// letters, RFC 2812 §5.2 for 219 "<stats letter> :End of STATS report"
@@ -1547,6 +1547,40 @@ async fn stats_reports_uptime_and_always_ends() {
         .find(|m| m.command == "219")
         .unwrap_or_else(|| panic!("{replies:#?}"));
     assert_eq!(end.params[1], "k", "{end:#?}");
+
+    // `a` is the agent's own state, one 249 RPL_STATSDEBUG per fact
+    // (Mark 2026-11-29, bead mimid-ea57). The letter is server-defined,
+    // which Modern allows; 249 is attested in
+    // ~/PROJECT/IETF/specs/ircdocs-numerics.yaml with its Hybrid origin
+    // and no format, a free-text numeric having none to give.
+    a.send("STATS a").await;
+    let replies = a.sync().await;
+    let said: Vec<&Msg> = replies.iter().filter(|m| m.command == "249").collect();
+    assert!(said.len() >= 5, "{replies:#?}");
+    for line in &said {
+        assert_eq!(line.params.len(), 2, "client and text: {}", line.raw);
+        assert!(!line.text().is_empty(), "{}", line.raw);
+    }
+    let joined: Vec<&str> = said.iter().map(|m| m.text()).collect();
+    for fact in [
+        "rooms: ",
+        "channels shown to this connection: ",
+        "messages held: ",
+        "people known: ",
+        "nicks kept: ",
+        "invites pending: ",
+        "change feed at: ",
+    ] {
+        assert!(
+            joined.iter().any(|l| l.starts_with(fact)),
+            "{fact} is reported: {joined:#?}"
+        );
+    }
+    let end = replies
+        .iter()
+        .find(|m| m.command == "219")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(end.params[1], "a", "{end:#?}");
 
     // No query at all, and a query for another server.
     a.send("STATS").await;

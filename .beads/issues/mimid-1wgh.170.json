@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.170",
+  "title": "Nothing bounds how often SUMMON, or PAGE, may make someone's device notify",
+  "description": "SUMMON (decision mimid-1wgh.167) and CTCP PAGE (decision\nmimid-1wgh.166) are both primitives for making somebody else's device\nnotify, and nothing bounds how often one connection may use one. Each\nratification named this as its cost; this is where it is fixed.\n\nWHAT IS UNBOUNDED. `Session::summon` resolves a user, checks\nreachability and sends a message, once per line the client writes. A\nregistered client can write lines as fast as the socket takes them, so\nthe bound on how many notifications a peer's devices receive is the\nbound on how fast this user can type -- which is no bound at all for a\nscript. PAGE will have the same shape the moment it is built\n(mimid-1wgh.168 is its prerequisite).\n\nWHO IS EXPOSED, and why this is a limit rather than a hole. The\nconnection is the user's own and authenticated, so this is not an\nattacker's primitive: it is the user's own foot. What is on the other\nside is a peer's device, which the user cannot apologise to and which\nhas no way to refuse. A loop in a script, or a client that retries,\nreaches a stranger's phone.\n\nIT IS ALSO NOT FREE FOR THE USER. Each summon that finds no private room\nhosts one and invites the target, which is MLS state and a Commit; a\nloop makes rooms, not only notifications.\n\nTHE PRECEDENTS, both in this tree:\n• `credentials::limits` (mimid-agent-store), which slows authentication\n  failures per source.\n• mimid-sami's rate-limited refusals, where the first line is logged,\n  the rest are counted, and the count goes out with the line after the\n  window (mimid-telemetry's refusals module).\n\nThe second is the shape that fits: a window, a first one through, and a\ncount of what the window swallowed, so a user who typed too fast is told\nhow many went nowhere rather than silently throttled.\n\nTO SETTLE WHEN IT IS BUILT: per connection or per target. Per target is\nwhat protects the person being notified, which is the point; per\nconnection is simpler and also bounds the rooms a loop would host. Both,\nprobably, with the per-target one tighter.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T21:20:51.505211128Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T21:20:51.505211128Z",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.170",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T21:20:51.541797791Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
