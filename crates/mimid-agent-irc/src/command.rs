@@ -510,16 +510,15 @@ impl Session {
             // valid reply, and 421 is for a command the server does not
             // know.
             //
-            // ONLY `u` SO FAR, and the reason is the formats. Modern's
-            // conventional letters are c, h, i, k, l, m, o, u and y. Of
-            // those, `l` wants RPL_STATSLINKINFO's "<sendq> <sent
-            // messages> <sent Kbytes> <received messages> <received
-            // Kbytes>" and `m` wants RPL_STATSCOMMANDS' "<count> <byte
-            // count> <remote count>"; this front end counts none of
-            // them, and filling them with zeros would report measured
-            // figures it never measured. The rest describe a server
-            // link, a connection class or an operator block, none of
-            // which exist here.
+            // `m` AND `u`, and the formats decide which others. Modern's
+            // conventional letters are c, h, i, k, l, m, o, u and y.
+            // `l` wants RPL_STATSLINKINFO's "<sendq> <sent messages>
+            // <sent Kbytes> <received messages> <received Kbytes>", and
+            // sendq is not measurable here: a connection writes into a
+            // channel with no readable depth, so the field could only
+            // be filled with a number nothing measured. The rest
+            // describe a server link, a connection class or an operator
+            // block, none of which exist here.
             //
             // The agent's own state -- rooms, outbox depth, groups out
             // of sync, the last sync -- has no conventional letter, and
@@ -539,6 +538,17 @@ impl Session {
                 {
                     self.numeric("402", &[target, "No such server"]);
                     return;
+                }
+                if query == "m" {
+                    // RPL_STATSCOMMANDS, RFC 2812 §5.2: "<command>
+                    // <count> <byte count> <remote count>". The remote
+                    // count is 0 and that is a measurement, not a
+                    // filler: no command here arrived from another
+                    // server, there being none.
+                    for (verb, count, bytes) in self.shared.command_counts() {
+                        let (count, bytes) = (count.to_string(), bytes.to_string());
+                        self.numeric("212", &[&verb, &count, &bytes, "0"]);
+                    }
                 }
                 if query == "u" {
                     // RPL_STATSUPTIME, RFC 2812 §5.2: ":Server Up %d

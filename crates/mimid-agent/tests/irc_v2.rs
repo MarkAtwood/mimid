@@ -1513,12 +1513,35 @@ async fn stats_reports_uptime_and_always_ends() {
         .unwrap_or_else(|| panic!("{replies:#?}"));
     assert_eq!(end.params[1], "u", "the letter is echoed: {end:#?}");
 
+    // `m` counts the commands this front end parsed, over every
+    // connection: RPL_STATSCOMMANDS is "<command> <count> <byte count>
+    // <remote count>", and the remote count is 0 because nothing here
+    // arrives from another server.
+    a.send("STATS m").await;
+    let replies = a.sync().await;
+    let counted: Vec<&Msg> = replies.iter().filter(|m| m.command == "212").collect();
+    assert!(!counted.is_empty(), "{replies:#?}");
+    let stats = counted
+        .iter()
+        .find(|m| m.params[1] == "STATS")
+        .unwrap_or_else(|| panic!("STATS counts itself: {counted:#?}"));
+    assert!(
+        stats.params[2].parse::<u64>().is_ok_and(|n| n >= 1),
+        "a count: {stats:#?}"
+    );
+    assert!(
+        stats.params[3].parse::<u64>().is_ok_and(|n| n > 0),
+        "bytes: {stats:#?}"
+    );
+    assert_eq!(stats.params[4], "0", "no remote server: {stats:#?}");
+
     // A letter this agent has nothing for is an empty report, not 421:
     // the server knows STATS, and the query is server-defined.
     a.send("STATS k").await;
     let replies = a.sync().await;
     assert!(!replies.iter().any(|m| m.command == "421"), "{replies:#?}");
     assert!(!replies.iter().any(|m| m.command == "242"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "212"), "{replies:#?}");
     let end = replies
         .iter()
         .find(|m| m.command == "219")

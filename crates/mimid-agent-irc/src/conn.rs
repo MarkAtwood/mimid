@@ -69,6 +69,15 @@ pub(crate) struct Shared {
     /// started, which LUSERS gives as the maximum of 265 and 266
     /// (`crate::command`).
     peak_sessions: std::sync::atomic::AtomicUsize,
+    /// Each command this front end has parsed, by its upper-case verb,
+    /// with how many arrived and how many bytes they took: what `STATS
+    /// m` reports (RPL_STATSCOMMANDS, "<command> <count> <byte count>
+    /// <remote count>").
+    ///
+    /// Over every connection of this user and not one, because the
+    /// numeric describes the server's own usage. Ordered, so the report
+    /// does not change order between calls.
+    commands: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
 /// One registered connection, as `/msg mimid tailnet` lists it.
@@ -103,6 +112,27 @@ impl Drop for Registered {
 }
 
 impl Shared {
+    /// Counts one parsed command of `verb`, arriving in `bytes` bytes.
+    pub(crate) fn count_command(&self, verb: &str, bytes: u64) {
+        let mut counts = self
+            .commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = counts.entry(verb.to_owned()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(bytes);
+    }
+
+    /// Each verb counted, with its count and byte total, in verb order.
+    pub(crate) fn command_counts(&self) -> Vec<(String, u64, u64)> {
+        self.commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(verb, (count, bytes))| (verb.clone(), *count, *bytes))
+            .collect()
+    }
+
     pub(crate) fn new(
         store: Arc<Store>,
         names: Arc<Mutex<Names>>,
@@ -118,6 +148,7 @@ impl Shared {
             pong_within: options.pong_within,
             created: mimid_agent_store::convert::utc_date(crate::render::now_ms()),
             started_ms: crate::render::now_ms(),
+            commands: Mutex::new(BTreeMap::new()),
             part_reasons: Mutex::new(HashMap::new()),
             web_push: std::sync::OnceLock::new(),
             peer_identity: std::sync::OnceLock::new(),
@@ -640,6 +671,10 @@ impl Session {
             return;
         };
         tracing::trace!(command = %line.verb(), "IRC command");
+        // Counted here, the one place that has both the verb and the
+        // bytes it arrived in, and before the dispatch so a command that
+        // is refused still counts as one the server handled.
+        self.shared.count_command(&line.verb(), text.len() as u64);
         if self.me.is_some() {
             self.command(&line).await;
         } else {
