@@ -85,6 +85,76 @@ pub(crate) fn host_of(param: &str) -> Option<IpAddr> {
     param.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
 }
 
+/// A `DCC SEND` query a client sent, parsed (bead mimid-mfl7).
+pub(crate) struct Send {
+    /// The name offered, which is the client's and not to be trusted as
+    /// a path: it is a suggestion the record carries.
+    pub(crate) file_name: String,
+    /// Where to connect.
+    pub(crate) host: IpAddr,
+    /// The port there.
+    pub(crate) port: u16,
+}
+
+/// A `DCC SEND <filename> <host> <port>` from the CTCP body `ctcp`,
+/// without its delimiters, or `None` for anything else.
+///
+/// §"DCC Query Syntax": "DCC <type> <argument> <host> <port>", the type
+/// case-insensitive like every CTCP verb. Port 0 is Reverse DCC, which
+/// asks this side to listen instead, and is not this function's (bead
+/// mimid-nc9z): it returns `None` so the caller refuses rather than
+/// connecting to port 0.
+pub(crate) fn parse_send(ctcp: &str) -> Option<Send> {
+    let mut words = ctcp.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("DCC") {
+        return None;
+    }
+    if !words.next()?.eq_ignore_ascii_case("SEND") {
+        return None;
+    }
+    let file_name = words.next()?.to_owned();
+    let host = host_of(words.next()?)?;
+    let port: u16 = words.next()?.parse().ok()?;
+    if port == 0 || words.next().is_some() {
+        return None;
+    }
+    Some(Send {
+        file_name,
+        host,
+        port,
+    })
+}
+
+/// Connects to `host` and `port` and reads the file, refusing one past
+/// `limit` octets.
+///
+/// Bounded while reading and not after: the far side says how many bytes
+/// it will send nowhere in the query -- the base grammar carries no
+/// filesize -- so the only way to refuse a huge transfer is to stop
+/// reading one (Mark 2026-11-29: "make sure nobody gets fucked by a
+/// huuuge dcc"). `limit + 1` is read, so one octet past the limit is
+/// enough to know.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::FileTooLarge`] past `limit`, and whatever
+/// connecting or reading failed with. No timeout: the caller owns that,
+/// since what is reasonable depends on the size it expects.
+pub(crate) async fn take(host: IpAddr, port: u16, limit: usize) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let stream = tokio::net::TcpStream::connect(SocketAddr::new(host, port)).await?;
+    let mut bounded = stream.take(limit as u64 + 1);
+    let mut bytes = Vec::new();
+    bounded.read_to_end(&mut bytes).await?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("the transfer is past {limit} octets"),
+        ));
+    }
+    Ok(bytes)
+}
+
 /// A listener for one transfer, on loopback and on a port the system
 /// chose.
 ///
@@ -182,6 +252,49 @@ mod tests {
         assert_eq!(host_of("not a host"), None);
         // Past what an address can be.
         assert_eq!(host_of("4294967296"), None);
+    }
+
+    /// A client's query reads back as what it named, and anything else
+    /// is refused rather than connected to.
+    #[test]
+    fn a_dcc_send_query_is_parsed_or_refused() {
+        let good = parse_send("DCC SEND report.bin 2130706433 5555").expect("a send");
+        assert_eq!(good.file_name, "report.bin");
+        assert_eq!(good.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(good.port, 5555);
+        // The verb and the type are case-insensitive, as every CTCP
+        // verb is (draft-oakley-irc-ctcp-02 §2).
+        assert!(parse_send("dcc send f 1 2").is_some());
+        // Port 0 is Reverse DCC and asks this side to listen, which is
+        // not a thing to connect to.
+        assert!(parse_send("DCC SEND f 2130706433 0").is_none());
+        // Not a SEND, not a DCC, short, and with something extra.
+        assert!(parse_send("DCC CHAT chat 2130706433 5555").is_none());
+        assert!(parse_send("VERSION").is_none());
+        assert!(parse_send("DCC SEND f 2130706433").is_none());
+        assert!(parse_send("DCC SEND f 2130706433 5555 99").is_none());
+        // A host that is neither form.
+        assert!(parse_send("DCC SEND f 127.0.0.1 5555").is_none());
+    }
+
+    /// A transfer past the limit is refused, and one at it is not.
+    #[tokio::test]
+    async fn a_transfer_is_bounded_while_it_is_read() {
+        for (sent, limit, ok) in [(8_usize, 8_usize, true), (9, 8, false), (0, 8, true)] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.write_all(&vec![b'x'; sent]).await;
+                }
+            });
+            let got = take(address.ip(), address.port(), limit).await;
+            assert_eq!(got.is_ok(), ok, "{sent} octets against a limit of {limit}");
+            match got {
+                Ok(bytes) => assert_eq!(bytes.len(), sent),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::FileTooLarge),
+            }
+        }
     }
 
     /// The listener gives its bytes to the one connection it accepts.

@@ -97,6 +97,8 @@ pub(crate) const HELP: &[&str] = &[
     "  sync          sync now, and say what the last one did",
     "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
     "                as abusive; <reason> is a number 0-255, then free text",
+    "  A DCC SEND to a channel or nick is taken and sent as an attachment;",
+    "                the address must be this connection's own or loopback.",
     "  dcc #channel <msgid> [<n>]  offer attachment <n> (default 1) of that",
     "                message to this client over DCC, for a client that takes",
     "                a transfer rather than a link; local to this host",
@@ -144,7 +146,7 @@ impl Session {
     }
 
     /// A NOTICE from the service to the user.
-    fn service_says(&mut self, text: &str) {
+    pub(crate) fn service_says(&mut self, text: &str) {
         let me = self.me();
         let source = format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server);
         self.send(&Out::new(&source, "NOTICE", vec![me.nick, one_line(text)]));

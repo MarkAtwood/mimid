@@ -1033,7 +1033,9 @@ impl Session {
         // one-to-one room with the user, opened if there is none.
         let room = match (room, self.who_or_address(target)) {
             (Some(key), _) => key,
-            (None, Who::User(uri)) if ctcp.is_none_or(is_action) => {
+            (None, Who::User(uri))
+                if ctcp.is_none_or(|c| is_action(c) || crate::dcc::parse_send(c).is_some()) =>
+            {
                 match self.direct_for(&uri).await {
                     Ok(key) => key,
                     Err(error) => {
@@ -1078,6 +1080,16 @@ impl Session {
             }
         };
         let key = room;
+        // A client's own DCC SEND becomes an attachment of this room
+        // (bead mimid-mfl7), handled here rather than through the text
+        // below because it ends in a file and not a line.
+        if !notice
+            && let Some(ctcp) = ctcp
+            && let Some(send) = crate::dcc::parse_send(ctcp)
+        {
+            self.take_dcc_send(&key, send).await;
+            return;
+        }
         let text = match ctcp {
             None => text.to_owned(),
             Some(ctcp) => match ctcp.split_once(' ') {
@@ -1548,6 +1560,93 @@ impl Session {
             }
         }
         self.numeric("315", &[&mask, "End of /WHO list"]);
+    }
+
+    /// Takes the file a client offered with `DCC SEND` and sends it to
+    /// `room` as an attachment (bead mimid-mfl7).
+    ///
+    /// ONLY A CLIENT'S OWN OFFER. The address arrives in a message, so
+    /// it is checked and not dialled: this connection's own peer, or
+    /// loopback, and nothing else. A peer's DCC offer reaches the client
+    /// since decision mimid-bg3e, and naming a peer's address is exactly
+    /// what this refuses -- acting on one would have the agent open a
+    /// connection because a line of text told it to.
+    ///
+    /// Inline rather than spawned, so a refusal can be said to the user
+    /// who asked, and bounded by [`crate::dcc::OFFER_LIFETIME`] so a
+    /// client that offers and then serves nothing does not hold its own
+    /// connection.
+    async fn take_dcc_send(&mut self, room: &Key, send: crate::dcc::Send) {
+        let peer = self.peer.ip();
+        if send.host != peer && !send.host.is_loopback() {
+            self.service_says(&format!(
+                "that DCC names {}, which is neither this connection nor loopback; not taken",
+                send.host
+            ));
+            return;
+        }
+        let limit = mimid_agent_store::blobs::MAX_ATTACHMENT_LEN;
+        let taken = tokio::time::timeout(
+            crate::dcc::OFFER_LIFETIME,
+            crate::dcc::take(send.host, send.port, limit),
+        )
+        .await;
+        let bytes = match taken {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+                self.service_says(&format!(
+                    "that transfer is past the {limit} octets this agent will take; not sent"
+                ));
+                return;
+            }
+            Ok(Err(error)) => {
+                self.service_says(&format!("that transfer could not be read: {error}"));
+                return;
+            }
+            Err(_) => {
+                self.service_says("that transfer did not start; not sent");
+                return;
+            }
+        };
+        let Some(blobs) = self.shared.store.blobs() else {
+            self.service_says("no blob store: this agent keeps no attachment bytes");
+            return;
+        };
+        let info = match blobs.put(&bytes) {
+            Ok(info) => info,
+            Err(error) => {
+                self.service_says(&format!("that file could not be kept: {error}"));
+                return;
+            }
+        };
+        // DCC names no media type -- the query carries a file name, a
+        // host and a port and nothing else -- so this is what a type is
+        // when none was given rather than a guess at the content.
+        let file = mimid_agent_store::action::OutgoingFile::new(
+            info.id.as_str(),
+            "application/octet-stream",
+            send.file_name.clone(),
+        );
+        let store = self.store();
+        let message_key = store.new_key();
+        self.own_sends.insert(message_key.clone());
+        let options = SendOptions::new();
+        match store
+            .send_message(message_key.clone(), room, "", &[file], &options)
+            .await
+        {
+            Ok(_) => {
+                self.service_says(&format!(
+                    "sent {} as an attachment, {} octets",
+                    send.file_name, info.size
+                ));
+                self.save().await;
+            }
+            Err(error) => {
+                self.own_sends.remove(&message_key);
+                self.service_says(&format!("that attachment was not sent: {error}"));
+            }
+        }
     }
 
     /// The service's answer to the CTCP query `ctcp`, without its

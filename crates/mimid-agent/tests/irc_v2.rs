@@ -1893,3 +1893,79 @@ async fn the_service_offers_an_attachment_over_dcc() {
 
     alice.stop().await;
 }
+
+/// A client's own DCC SEND becomes an attachment of the room, and one
+/// naming any other address is refused rather than connected to.
+///
+/// Oracles: ircdocs-dcc.md §"DCC Query Syntax" for the query's shape
+/// and the packed IPv4 host, §"DCC SEND" for the sender writing "the
+/// raw bytes of the file" once connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clients_dcc_send_becomes_an_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let jmap = alice.client().await;
+    let mut a = register(&alice, &CAPS).await;
+    a.send("JOIN #files").await;
+    a.until_command("366").await;
+
+    // The client listens, as the sending side of a DCC SEND does.
+    let content = b"what the client is sending".to_vec();
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = content.clone();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::AsyncWriteExt;
+            let _ = stream.write_all(&serving).await;
+        }
+    });
+    let packed = u32::from(std::net::Ipv4Addr::LOCALHOST);
+    a.send(&format!(
+        "PRIVMSG #files :\x01DCC SEND sent.bin {packed} {}\x01",
+        address.port()
+    ))
+    .await;
+    let said = a
+        .until("the service's word on the transfer", |m| {
+            m.command == "NOTICE" && m.source.starts_with("mimid!")
+        })
+        .await;
+    assert!(
+        said.text().contains("sent sent.bin as an attachment"),
+        "{said:#?}"
+    );
+
+    // It is a real attachment of a real message, with the bytes.
+    let messages = jmap.get("Message", None).await;
+    let attached = messages
+        .iter()
+        .find_map(|m| m["attachments"].as_array().and_then(|a| a.first()))
+        .unwrap_or_else(|| panic!("{messages:#?}"));
+    assert_eq!(
+        attached["filename"],
+        serde_json::json!("sent.bin"),
+        "{attached}"
+    );
+    assert_eq!(
+        attached["size"],
+        serde_json::json!(content.len()),
+        "{attached}"
+    );
+
+    // An address that is neither this connection nor loopback is
+    // refused: the agent does not dial what a line of text names.
+    a.send("PRIVMSG #files :\x01DCC SEND evil.bin 134744072 9\x01")
+        .await;
+    let said = a
+        .until("a refusal", |m| {
+            m.command == "NOTICE" && m.source.starts_with("mimid!")
+        })
+        .await;
+    assert!(said.text().contains("not taken"), "{said:#?}");
+
+    alice.stop().await;
+}
