@@ -1,0 +1,26 @@
+{
+  "id": "mimid-i0id.16",
+  "title": "A user's own did:webvh DID is never recorded, so IRC says they have none",
+  "description": "mimid cannot tell a user their own cryptographic identity, and the\nreason is one line in the store's sync.\n\n`Store::refresh_dids` (mimid-agent-store sync.rs) walks the clients of\nevery room the agent is in and records each user's did:webvh DID on\ntheir Person record. It skips the own user outright:\n\n    if client.user.is_empty() || client.user == self.user {\n        continue;\n    }\n\nSo `Person::did` is never set for the user themself, however many\ndid:webvh leaves of their own are in the tree. What follows, all of it\nconfirmed by the fixture of bead mimid-i0id.14 against a user whose own\nleaf carries a verified DID:\n\n• `METADATA * GET identity` answers 766, the key not set.\n• The registration burst's `metadata` batch is empty.\n• A channel's `METADATA SYNC` carries the other members and not the\n  user.\n• `WHOIS` of one's own nick answers 320 with the line saying there is no\n  DID and that the provider's word is all there is -- which is wrong\n  about oneself in the one case where the agent has better information\n  than anyone.\n\nTHE AGENT KNOWS. `Agent::did_webvh_scid()` returns the SCID of the\nidentity this agent presents, and the log it was verified from is the\none the daemon reads at start (`[did_webvh] log_file`, bead\nmimid-1wgh.4.81.28). What is missing is not the fact but a path from it\nto a Person record or to the front ends.\n\nWHY THE SKIP IS DEFENSIBLE AS IT STANDS: a Person record is a contact,\nand a user is not their own contact; the skip keeps `refresh_dids` from\ninventing one. The JMAP front end has the same hole for the same reason\n-- a ChatContact of oneself is not a thing it makes.\n\nWHAT TO DECIDE: whether the own identity is served from the agent rather\nthan from a Person record. It is not a one-liner: `did_webvh_scid` gives\nan SCID and the key's value is a DID document `{\"id\":\"\u003cdid\u003e\"}`, so the\nDID has to be the one the log was verified under rather than rebuilt\nfrom the SCID and a domain.\n\nWorth having: \"who am I, cryptographically\" is the first question a user\nwith two devices asks, and the service's `whoami` cannot answer it\neither.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T21:55:23.627543221Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T21:55:23.627543221Z",
+  "labels": [
+    "irc",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-i0id.16",
+      "depends_on_id": "mimid-i0id",
+      "type": "parent-child",
+      "created_at": "2026-11-29T21:55:23.677282941Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

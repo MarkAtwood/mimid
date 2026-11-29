@@ -3,7 +3,9 @@
 # base64url test keys (httpsig tests),
 # and base58btc multihashes and Ed25519 multikeys (did:webvh SCIDs, entry hashes, keys).
 # Regions between `// spellchecker:off` and `// spellchecker:on` (RFC 8291 vectors).
-extend-ignore-re = ["(?s)//\\s*spellchecker:off.*?//\\s*spellchecker:on", "hash:[0-9a-f]+", "TEST_KEY_[A-Z]+: &str = \"[A-Za-z0-9_-]+\"", "Qm[1-9A-HJ-NP-Za-km-z]{44}", "z6Mk[1-9A-HJ-NP-Za-km-z]{44}"]
+# Beads issue ids, whose four-character suffixes are generated and read as words
+# ("mimid-fike" as "file").
+extend-ignore-re = ["(?s)//\\s*spellchecker:off.*?//\\s*spellchecker:on", "hash:[0-9a-f]+", "TEST_KEY_[A-Z]+: &str = \"[A-Za-z0-9_-]+\"", "Qm[1-9A-HJ-NP-Za-km-z]{44}", "z6Mk[1-9A-HJ-NP-Za-km-z]{44}", "mimid-[0-9a-z]{4}(\\.[0-9a-z]+)*"]
 
 [default.extend-words]
 # CBOR Extended Diagnostic Notation (.edn files).

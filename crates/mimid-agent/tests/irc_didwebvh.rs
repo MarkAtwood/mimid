@@ -1,0 +1,294 @@
+//! The IRC front end shown a user who has a did:webvh DID (bead
+//! mimid-i0id.14).
+//!
+//! Every other IRC test builds users with BasicCredential leaves, so
+//! `Person::did` is `None` throughout and what those tests pin is the
+//! branch beside each DID line: 320 saying there is none, 766 for the
+//! `identity` key, an empty metadata batch in the registration burst.
+//! The lines that carry a DID were written and never driven.
+//!
+//! Here bob's daemon reads a did:webvh log naming its own device, so
+//! bob's leaves carry the credential and alice's agent sets his
+//! `Person::did` when it verifies them. alice runs the IRC front end and
+//! asks about him.
+//!
+//! Oracles: `mls_didwebvh::controller` builds the log, whose output the
+//! mls-didwebvh tests check against an independent did:webvh verifier;
+//! ~/PROJECT/IETF/specs/ircv3-metadata.md for 761's parameters and for
+//! the registration burst's `metadata` batch; meshIRCd's 320 shapes for
+//! the WHOIS lines (bead mimid-i0id.11), and bead mimid-i0id.12 for the
+//! value being a minimal DID document.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::path::Path;
+
+use common::irc::Irc;
+use common::{ALICE, BOB, Running, Server, server};
+use mimid_agent::Config;
+use mimid_agent_core::mls_didwebvh::PublicKey;
+use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
+use mimid_agent_core::{Agent, AgentConfig};
+use serde_json::json;
+
+/// A daemon's configuration, with `extra` appended; `[irc]` on a free
+/// loopback port when `irc`.
+fn config(
+    server: &Server,
+    user: &'static str,
+    dir: &Path,
+    name: &str,
+    irc: bool,
+    extra: &str,
+) -> Config {
+    let token_file = dir.join(format!("{name}-server-token"));
+    std::fs::write(&token_file, format!("{}\n", server.tokens[user])).unwrap();
+    let irc = if irc {
+        "[irc]\nlisten = \"127.0.0.1:0\"\n"
+    } else {
+        ""
+    };
+    Config::parse(&format!(
+        r#"
+        server_url = "{}"
+        user_uri = "{user}"
+        token_file = "{}"
+        state_dir = "{}"
+        listen = "127.0.0.1:0"
+        sync_interval_ms = 100
+        key_packages = 3
+        invites = "any"
+        {irc}
+        {extra}
+        "#,
+        server.base,
+        token_file.display(),
+        dir.join(format!("{name}-state")).display(),
+    ))
+    .unwrap()
+}
+
+/// The signature key of the identity in `<dir>/<name>-state`, minted now
+/// as the daemon will find it.
+async fn device_key(server: &Server, user: &'static str, dir: &Path, name: &str) -> PublicKey {
+    let agent = Agent::open(AgentConfig {
+        server_url: server.base.clone(),
+        binding: mimid_agent_core::Binding::Jmap,
+        token: server.tokens[user].clone(),
+        user_uri: user.to_owned(),
+        state_dir: dir.join(format!("{name}-state")),
+        full_tree_hubs: Vec::new(),
+        did_webvh: Default::default(),
+    })
+    .await
+    .unwrap();
+    agent.signature_public_key().try_into().unwrap()
+}
+
+/// A controller for `user`, listing `devices`, and the log written into
+/// place at `path` as a controller should.
+fn write_controller(seed: u8, id: &str, user: &str, devices: &[PublicKey], path: &Path) {
+    let signer = UpdateKey::from_seed(&[seed; 32]);
+    let log = DidLog::create_also_known_as(
+        "a.example",
+        id,
+        "2026-11-20T12:00:01Z",
+        &Parameters {
+            update_keys: Some(vec![signer.multikey()]),
+            next_key_hashes: None,
+        },
+        &signer,
+        devices,
+        &[user.to_owned()],
+    )
+    .unwrap();
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, log.did_log()).unwrap();
+    std::fs::rename(&temporary, path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+
+    // Each user's controller lists that user's one device, so both
+    // carry a did:webvh credential: bob's is what alice is shown, and
+    // alice's own is what her registration burst carries.
+    let alice_key = device_key(&server, ALICE, dir, "alice").await;
+    let bob_key = device_key(&server, BOB, dir, "bob").await;
+    let alice_log = dir.join("alice.jsonl");
+    let bob_log = dir.join("bob.jsonl");
+    write_controller(0x5a, "alice", ALICE, &[alice_key], &alice_log);
+    write_controller(0x7b, "bob", BOB, &[bob_key], &bob_log);
+    let table = |file: &Path| format!("[did_webvh]\nlog_file = \"{}\"\n", file.display());
+    let alice = Running::start(&config(
+        &server,
+        ALICE,
+        dir,
+        "alice",
+        true,
+        &table(&alice_log),
+    ))
+    .await;
+    let bob = Running::start(&config(&server, BOB, dir, "bob", false, &table(&bob_log))).await;
+
+    // bob hosts a room and invites alice, whose daemon takes any invite:
+    // her agent then verifies his leaf and records his DID.
+    let b = bob.client().await;
+    let alice_contact = b.create("ChatContact", json!({"identity": ALICE})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b.create(
+        "Chat",
+        json!({"kind": "group", "name": "dids", "memberIds": [alice_contact]}),
+    )
+    .await;
+    common::until_store("alice to know bob's DID", &alice.store, |store| {
+        store
+            .state()
+            .people
+            .values()
+            .any(|person| person.user == BOB && person.did.is_some())
+    })
+    .await;
+    let bob_did = alice
+        .store
+        .state()
+        .people
+        .values()
+        .find(|person| person.user == BOB)
+        .and_then(|person| person.did.clone())
+        .expect("bob's DID");
+    assert!(bob_did.starts_with("did:webvh:"), "{bob_did}");
+
+    let (mut a, burst) = Irc::register(
+        alice.irc.unwrap(),
+        &alice.token(),
+        "alice",
+        &["message-tags", "server-time", "batch", "draft/metadata-2"],
+    )
+    .await;
+
+    // WHOIS: 320 carries the DID and that it was verified, in meshIRCd's
+    // shapes, where every other test sees the line saying there is none.
+    a.send(&format!("WHOIS {BOB}")).await;
+    let said = a.sync().await;
+    let special: Vec<&common::irc::Msg> = said.iter().filter(|m| m.command == "320").collect();
+    let texts: Vec<&str> = special.iter().map(|m| m.text()).collect();
+    assert!(
+        texts.contains(&format!("DID {bob_did}").as_str()),
+        "the DID itself: {texts:#?}"
+    );
+    assert!(
+        texts.contains(&"Verified true"),
+        "and that it was verified: {texts:#?}"
+    );
+    let nick = said
+        .iter()
+        .find(|m| m.command == "311")
+        .map(|m| m.params[1].clone())
+        .expect("a 311");
+
+    // 760 RPL_WHOISKEYVALUE carries it too, to this client, which took
+    // the capability (bead mimid-i0id.13).
+    let document = format!("{{\"id\":\"{bob_did}\"}}");
+    let keys: Vec<&common::irc::Msg> = said.iter().filter(|m| m.command == "760").collect();
+    assert_eq!(keys.len(), 1, "{said:#?}");
+    assert_eq!(
+        keys[0].params,
+        [
+            "alice-a".to_owned(),
+            nick.clone(),
+            "identity".to_owned(),
+            "*".to_owned(),
+            document.clone(),
+        ],
+        "{}",
+        keys[0].raw
+    );
+
+    // METADATA GET: 761 with the target, the key, the visibility and a
+    // minimal DID document, where every other test sees 766.
+    a.send(&format!("METADATA {nick} GET identity")).await;
+    let said = a.sync().await;
+    let value = said
+        .iter()
+        .find(|m| m.command == "761")
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    assert_eq!(
+        value.params,
+        [
+            "alice-a".to_owned(),
+            nick.clone(),
+            "identity".to_owned(),
+            "*".to_owned(),
+            document.clone(),
+        ],
+        "{}",
+        value.raw
+    );
+    assert!(
+        said.iter().all(|m| m.command != "766"),
+        "set, not unset: {said:#?}"
+    );
+
+    // The registration burst is an empty batch and alice's own identity
+    // is unset, although her own leaf carries a DID:
+    // mimid-agent-store's `refresh_dids` skips the own user outright --
+    // "if client.user.is_empty() || client.user == self.user { continue
+    // }" -- so no Person record of hers ever gets one. Bead
+    // mimid-i0id.16 is that gap; this pins what is true today, so
+    // closing it has to change these lines.
+    let own: Vec<&common::irc::Msg> = burst.iter().filter(|m| m.command == "METADATA").collect();
+    assert!(own.is_empty(), "no DID of her own is recorded: {own:#?}");
+    a.send("METADATA * GET identity").await;
+    let mine = a.sync().await;
+    assert_eq!(
+        mine.iter().filter(|m| m.command == "766").count(),
+        1,
+        "unset for oneself: {mine:#?}"
+    );
+    assert!(
+        mine.iter().all(|m| m.command != "761"),
+        "and no value: {mine:#?}"
+    );
+
+    // A channel SYNC carries one line per member who has a DID, which
+    // is the case the subscription list was built to bound. The channel
+    // is bob's room name through `names::new_channel`, which keeps the
+    // channel characters of "dids" and adds nothing.
+    a.send("METADATA * SUB identity").await;
+    let said = a.sync().await;
+    assert_eq!(
+        said.iter().filter(|m| m.command == "770").count(),
+        1,
+        "{said:#?}"
+    );
+    a.send("METADATA #dids SYNC").await;
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "FAIL"),
+        "#dids is a channel this connection shows: {said:#?}"
+    );
+    let synced: Vec<&common::irc::Msg> = said.iter().filter(|m| m.command == "METADATA").collect();
+    // One line, not two: bob has a DID recorded and alice does not, for
+    // the reason above.
+    assert_eq!(synced.len(), 1, "bob alone: {said:#?}");
+    for line in &synced {
+        assert_eq!(line.params[1], "identity", "{}", line.raw);
+        assert!(
+            line.params[3].starts_with("{\"id\":\"did:webvh:"),
+            "{}",
+            line.raw
+        );
+    }
+
+    drop(a);
+    bob.stop().await;
+    alice.stop().await;
+}

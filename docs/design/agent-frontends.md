@@ -929,6 +929,10 @@ back to it, since §7.10 leaves no format-1 reader and no `chat.json`
 
 ## 4. The IRC front end
 
+What is served today, with the document that authorises each piece and
+its MIMI form, is `docs/design/irc-coverage.md`. This section is the
+design; that one is the state of the world.
+
 ### Crate
 
 `crates/mimid-agent-irc`, a library over `Arc<Store>`, with tokio (net,
