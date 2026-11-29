@@ -1787,3 +1787,109 @@ async fn the_service_answers_ctcp() {
 
     alice.stop().await;
 }
+
+/// The service hands an attachment to this client over DCC, and the
+/// bytes that arrive are the bytes that were sent.
+///
+/// Oracles: ircdocs-dcc.md §"DCC Query Syntax" for `DCC SEND <filename>
+/// <host> <port>` and for `<host>` being "the positive integer that is
+/// the IP address in network byte order"; §"DCC SEND" for accepting
+/// being "open a TCP connection to the given port", after which "the
+/// sending client sends the raw bytes of the file".
+/// draft-oakley-irc-ctcp-02 §2 for the query being a PRIVMSG.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_offers_an_attachment_over_dcc() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let jmap = alice.client().await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // A room with an attachment in it, made the way attachments are.
+    let chat = jmap
+        .create(
+            "Chat",
+            serde_json::json!({"kind": "group", "name": "files", "memberIds": []}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let content = b"the bytes of the file, and nothing else".to_vec();
+    let url = jmap.session["uploadUrl"]
+        .as_str()
+        .unwrap()
+        .replace("{accountId}", &jmap.account);
+    let uploaded: serde_json::Value = serde_json::from_slice(
+        &jmap
+            .http
+            .post(url)
+            .bearer_auth(alice.token())
+            .header("content-type", "application/octet-stream")
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    jmap.create(
+        "Message",
+        serde_json::json!({"chatId": chat, "body": "here it is",
+               "sentAt": "2026-11-29T12:00:00Z",
+               "attachments": [{"blobId": blob, "filename": "a report.bin",
+               "contentType": "application/octet-stream", "size": content.len(),
+               "sha256": blob.strip_prefix('s').unwrap()}]}),
+    )
+    .await;
+
+    // The client sees it, and its msgid is what the service command takes.
+    a.send("JOIN #files").await;
+    let shown = a
+        .until("the message with the attachment", |m| {
+            m.command == "PRIVMSG" && m.text().contains("here it is")
+        })
+        .await;
+    let msgid = shown.tags["msgid"].clone();
+
+    // Ask for it over DCC. The offer is a PRIVMSG, not a NOTICE.
+    a.send(&format!("MIMID dcc #files {msgid}")).await;
+    // Bounded on the other outcome and not on a clock: the service
+    // answers something to every command it is given, so an unknown one
+    // arrives as a NOTICE from its nick. Without that, a missing `dcc`
+    // command would hang here rather than fail (bead mimid-67e0).
+    let offer = loop {
+        let msg = a.line().await;
+        if msg.command == "PRIVMSG" && msg.text().contains("DCC SEND") {
+            break msg;
+        }
+        assert!(
+            !(msg.command == "NOTICE" && msg.source.starts_with("mimid!")),
+            "the service answered instead of offering: {msg:#?}"
+        );
+    };
+    let body = offer.text().trim_matches('\x01').to_owned();
+    let mut parts = body.split_whitespace();
+    assert_eq!(parts.next(), Some("DCC"));
+    assert_eq!(parts.next(), Some("SEND"));
+    // The space in "a report.bin" cannot survive a space-separated
+    // grammar that defines no quoting, so it is replaced.
+    assert_eq!(parts.next(), Some("a_report.bin"), "{body}");
+    let host: u32 = parts.next().unwrap().parse().expect("a packed address");
+    let port: u16 = parts.next().unwrap().parse().expect("a port");
+    let address = std::net::SocketAddr::from((std::net::Ipv4Addr::from(host), port));
+    assert!(address.ip().is_loopback(), "local to this host: {address}");
+
+    // Accepting is connecting, and then the bytes arrive.
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(got, content, "the file that was attached");
+
+    alice.stop().await;
+}

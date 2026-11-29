@@ -1,0 +1,22 @@
+{
+  "id": "mimid-t7z3",
+  "title": "A service dcc command: offer an attachment to the client as DCC SEND",
+  "description": "Inbound: a MIMI attachment handed to the client over DCC instead of a\nlink.\n\nTHE TRIGGER IS A SERVICE COMMAND, not an automatic offer. The service\nalready has \"link #channel \u003cmsgid\u003e [\u003cn\u003e]\", which resolves a channel to a\nroom, a msgid to a message key and an index to an attachment, then hands\nback an HMAC'd URL (service.rs attachment_link). \"dcc #channel \u003cmsgid\u003e\n[\u003cn\u003e]\" is the same command with a different carrier, so the resolution,\nthe usage line and the error cases are already written and this adds a\nsecond ending to them.\n\nNot automatic, because a client that does not do DCC would see a CTCP it\nignores for every attachment, and the link is the better default. DCC is\nfor clients that do DCC and not URLs.\n\nTHE WORK. Resolve as attachment_link does; read the bytes with\nBlobStore::get through Store::blobs; open the listener of the parent's\nfirst child; send the asking connection a CTCP \"DCC SEND \u003cfilename\u003e\n\u003chost\u003e \u003cport\u003e\" as a NOTICE from the service nick; write the bytes on\naccept.\n\nThe base syntax carries no filesize -- common practice adds one,\nircdocs-dcc.md does not -- so the size comes from the blob if a size is\nsent at all.\n\nOVERLAPS THE LINK DELIBERATELY. Both hand the same bytes to a client.\nThat is the point and should be said in the help text rather than\ndiscovered: one is for a client that follows a URL, the other for a\nclient that accepts a transfer.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T09:34:52.181337447Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T09:34:52.181337447Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-t7z3",
+      "depends_on_id": "mimid-rv0v",
+      "type": "parent-child",
+      "created_at": "2026-11-29T09:34:52.224585507Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

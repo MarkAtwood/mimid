@@ -97,6 +97,9 @@ pub(crate) const HELP: &[&str] = &[
     "  sync          sync now, and say what the last one did",
     "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
     "                as abusive; <reason> is a number 0-255, then free text",
+    "  dcc #channel <msgid> [<n>]  offer attachment <n> (default 1) of that",
+    "                message to this client over DCC, for a client that takes",
+    "                a transfer rather than a link; local to this host",
     "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
     "                message, to open in a browser; it expires",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
@@ -416,6 +419,15 @@ impl Session {
                 }
             }
             ("link", None) => self.service_says("usage: link #channel <msgid> [<n>]"),
+            ("dcc", Some(channel)) => {
+                let msgid = words.next().map(str::to_owned);
+                let index = words.next().and_then(|n| n.parse::<usize>().ok());
+                match msgid {
+                    Some(msgid) => self.attachment_dcc(channel, &msgid, index).await,
+                    None => self.service_says("usage: dcc #channel <msgid> [<n>]"),
+                }
+            }
+            ("dcc", None) => self.service_says("usage: dcc #channel <msgid> [<n>]"),
             ("devices", _) => {
                 let devices = self.store().devices().await;
                 match devices {
@@ -706,6 +718,126 @@ impl Session {
                 "no attachment links: this agent serves no HTTP listener to hand them out",
             ),
         }
+    }
+
+    /// Offers attachment `index` of `msgid` to this connection over DCC
+    /// (beads mimid-t7z3, mimid-jphx), as [`Conn::attachment_link`]
+    /// offers the same bytes as a URL.
+    ///
+    /// The offer is a PRIVMSG and not a NOTICE: draft-oakley-irc-ctcp-02
+    /// §2 says "CTCP queries are sent with the PRIVMSG IRC command",
+    /// replies with NOTICE, and a DCC SEND is a query. A client parsing
+    /// DCC only from a PRIVMSG, which is usual, would ignore a NOTICE.
+    async fn attachment_dcc(&mut self, channel: &str, msgid: &str, index: Option<usize>) {
+        let Some(room) = self.shown_room(channel) else {
+            self.service_says(&format!("{channel}: no such channel here"));
+            return;
+        };
+        let Some(key) = self.message_of_msgid(&room, msgid) else {
+            self.service_says(&format!("{msgid} is no message of {channel}"));
+            return;
+        };
+        let nth = index.unwrap_or(1).max(1);
+        let attachment = {
+            let state = self.shared.store.state();
+            state
+                .messages
+                .get(&key)
+                .and_then(|m| m.attachments.get(nth - 1).cloned())
+        };
+        let Some(attachment) = attachment else {
+            self.service_says(&format!("that message has no attachment {nth}"));
+            return;
+        };
+        // The size from the blob on disk, not `attachment.size`, which
+        // came with the message and is therefore a sender's claim. The
+        // number told to the user, and the one checked below, is the
+        // one the file actually is.
+        let info = match self.shared.store.blobs() {
+            Some(blobs) => match blobs.info(&attachment.blob_id) {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    self.service_says("that attachment is not kept here any more");
+                    return;
+                }
+                Err(error) => {
+                    self.service_says(&format!("that attachment could not be read: {error}"));
+                    return;
+                }
+            },
+            None => {
+                self.service_says("no blob store: this agent keeps no attachment bytes");
+                return;
+            }
+        };
+        // Defence in depth: the blob store refuses a larger blob when it
+        // is put (`MAX_ATTACHMENT_LEN`), so this should be unreachable,
+        // and it is the one place a transfer's size is decided, so it is
+        // checked here rather than assumed (Mark 2026-11-29: "make sure
+        // nobody gets fucked by a huuuge dcc").
+        if info.size > mimid_agent_store::blobs::MAX_ATTACHMENT_LEN as u64 {
+            self.service_says(&format!(
+                "that attachment is {} bytes, past the {} this agent will hand out",
+                info.size,
+                mimid_agent_store::blobs::MAX_ATTACHMENT_LEN
+            ));
+            return;
+        }
+        let offer = match crate::dcc::Offer::bind(self.peer.ip()).await {
+            Ok(offer) => offer,
+            Err(error) => {
+                self.service_says(&format!("no port for the transfer: {error}"));
+                return;
+            }
+        };
+        let address = offer.address();
+        // The grammar is space-separated and this document defines no
+        // quoting, so a name with a space would be read as a name and a
+        // host. Replaced rather than quoted, which would be inventing a
+        // convention the reference does not carry.
+        let name: String = attachment
+            .file_name
+            .chars()
+            .map(|c| if c.is_whitespace() { '_' } else { c })
+            .collect();
+        let size = info.size;
+        let query = format!(
+            "\x01DCC SEND {name} {} {}\x01",
+            crate::dcc::host_param(address.ip()),
+            address.port()
+        );
+        let me = self.me();
+        let source = format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server);
+        self.send(&Out::new(&source, "PRIVMSG", vec![me.nick, query]));
+        self.service_says(&format!(
+            "offered {name}, {size} bytes, for {:?}; the transfer is local to this host",
+            crate::dcc::OFFER_LIFETIME
+        ));
+        // The content is read when a client is there to take it, so an
+        // offer nobody accepts costs a socket rather than a copy of the
+        // file, and several outstanding offers do not multiply into
+        // memory. `get` verifies the content against its id as it reads.
+        let store = std::sync::Arc::clone(&self.shared.store);
+        let blob = attachment.blob_id.clone();
+        tokio::spawn(async move {
+            let read = move || {
+                let blobs = store.blobs().ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "no blob store")
+                })?;
+                blobs
+                    .get(&blob)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "the blob is gone")
+                    })
+            };
+            if let Err(error) = offer.give(read).await {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "a DCC offer ended without a transfer"
+                );
+            }
+        });
     }
 
     async fn burn(&mut self, channel: &str, text: &str) {

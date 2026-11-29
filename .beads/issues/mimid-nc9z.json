@@ -1,0 +1,22 @@
+{
+  "id": "mimid-nc9z",
+  "title": "Reverse DCC: the port-0 form, where the agent is the side that listens",
+  "description": "Reverse DCC, which ircdocs-dcc.md calls the port-0 form, in both\ndirections.\n\n\"When port 0 is advertised on a DCC query, it signals that the sending\nclient wishes to open a connection but cannot (or does not wish to)\nexplicitly offer a listening port. This is commonly called Reverse DCC\nor Firewall-bypassing DCC.\" The recipient then listens and sends a\nrequest back with a real port.\n\nWHY IT MATTERS HERE RATHER THAN BEING COMPLETENESS. A client may refuse\nto listen -- some do by configuration, and a client in a container or\nbehind its own firewall cannot -- and then the only working direction is\nthe one where the agent listens. The agent can always listen on\nloopback, so the agent is the natural side to take the port-0 role in\neither direction.\n\n• Outbound, the client offers port 0: the agent opens its listener and\n  sends the request back, then reads the file from the connection the\n  client makes.\n• Inbound, the agent could offer port 0 if it had reason not to listen.\n  It has none, being on the same host, so this half is probably not\n  worth building and the bead should say so rather than leaving it\n  implied.\n\nAFTER the two directions work with real ports. The spec notes \"Reverse\nDCC interacts a bit strangely with the RESUME type\", and RESUME is a\nsection it has not written, so nothing here should depend on resuming.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T09:35:15.626739554Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T09:35:15.626739554Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-nc9z",
+      "depends_on_id": "mimid-rv0v",
+      "type": "parent-child",
+      "created_at": "2026-11-29T09:35:15.672341103Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

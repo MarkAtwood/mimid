@@ -246,6 +246,7 @@
 
 mod command;
 mod conn;
+mod dcc;
 mod history;
 pub mod line;
 mod listen;
