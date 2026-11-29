@@ -205,4 +205,4 @@ pub use mimi_mls::mls_didwebvh;
 pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
 pub use provider::Binding;
 pub use state::RoomStatus;
-pub use state::{DATABASE_FILE, SCHEMA_VERSION};
+pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state};

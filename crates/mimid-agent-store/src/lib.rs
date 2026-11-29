@@ -9,7 +9,9 @@
 //! ([`notice`]), body types and safe file names ([`content`]), and what a
 //! message keeps for an abuse report ([`report`]), and attachment links a
 //! front end can hand any client ([`links`]). A room's history comes a
-//! page at a time ([`history`]). mimid-agent-jmap's JMAP
+//! page at a time ([`history`]). Everything the database holds reads
+//! back out of it for an operator looking at their own agent
+//! ([`dump`]). mimid-agent-jmap's JMAP
 //! Chat front end and mimid-agent-irc's IRC front end are built on it; it
 //! depends on neither crate-jmap nor any IRC code.
 //!
@@ -60,6 +62,7 @@ pub mod content;
 pub mod convert;
 pub mod credentials;
 pub mod db;
+pub mod dump;
 pub mod expiry;
 pub mod feed;
 pub mod history;

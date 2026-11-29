@@ -1,0 +1,29 @@
+{
+  "id": "mimid-1wgh.172.1",
+  "title": "admin 1: agent, read everything -- every table, every blob, and the views",
+  "description": "Every row and every derived view of the user's own agent, from the\ncommand line, whether or not the daemon runs.\n\nWHAT THERE IS TO READ, all in one SQLite file under the state dir, which\nthe MLS store shares with the store's own tables, plus the blobs beside\nit:\n\n• records: rooms, people, messages, bans, read_positions,\n  pending_attachments, tombstones, meta;\n• credentials: credentials, credential_meta;\n• push: push_keys, push_subscriptions;\n• the agent's own: agent_state, journal, outbox;\n• MLS: OpenMLS's key and group state (mimi-mls's store);\n• blobs: content-addressed files under `\u003cstate_dir\u003e/blobs`.\n\nAND THE VIEWS THAT ARE NOT ROWS, which are the point of the command\nrather than a `SELECT`: each group's epoch and ratchet tree, the own\nleaf and its credential, the KeyPackage count, the outbox's depth and\nthe age of its oldest entry, the journal's position against the store's,\nwhich groups are marked out of sync, and the configuration in use after\nany reload.\n\nA READ IS NOT DANGEROUS ON ONE'S OWN AGENT -- the keys and the plaintext\nare already in the user's own file and the tool only saves them writing\nSQL -- with one exception, which the epic's conventions cover: anything\nthat prints key material or a verifier goes to a file or a file\ndescriptor the caller names, never to stdout, because scrollback and\nshell history are the leak rather than the capability.\n\nTWO THINGS TO SETTLE WHILE BUILDING: whether a second process may read\nthe file while the daemon holds it (the journal mode decides), and\nwhether the records come through `Store`'s own read API, which gives the\nsame view the front ends see, or through SQL, which also sees what the\nstore does not model.\n",
+  "status": "in_progress",
+  "priority": 3,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T23:04:53.688851345Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T23:05:34.891448768Z",
+  "started_at": "2026-11-29T23:05:34.891448768Z",
+  "lease_expires_at": "2026-11-29T23:10:34.891448768Z",
+  "heartbeat_at": "2026-11-29T23:05:34.891448768Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.1",
+      "depends_on_id": "mimid-1wgh.172",
+      "type": "parent-child",
+      "created_at": "2026-11-29T23:04:53.734293011Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

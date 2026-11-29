@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.3",
+  "title": "admin 3: provider, read everything -- every table, every view",
+  "description": "Every row and every derived view of a provider this operator runs,\nthrough the running server's local control listener, which is where\n`mimid admin` already goes so that a command reaches the hub's\nin-memory rooms.\n\nTHE 31 TABLES, from 24 migrations: accepted_request, blob,\nchat_private_metadata, client, client_change, consent_destroyed,\nconsent_modseq, consent_record, consent_request, consent_update,\nfollower_chat, follower_event, follower_gone, follower_member,\nfollower_member_new, follower_room, hub_secret, jmap_account,\njmap_token, key_package, key_package_change, key_package_claim, outbox,\npending_proposal, provider, provider_signing_key, room, room_event,\nroom_fanout, room_provider_range, welcome_ref.\n\nAND THE VIEWS: a room's event log with its fanout sequences, the\ndirectory as this provider serves it, a peer's clock and signing keys,\nwhich ranges a follower is missing, the accepted-request record that\nanswers a repeated request without relaying it, and how far back\nretention still reaches.\n\nWHAT A READ CANNOT GIVE, worth stating because it bounds the whole tier:\na room's content. The hub stores and fans out ciphertext and holds no\ngroup secrets, so `room_event` is bytes it cannot read either. What this\ntier exposes is metadata -- who is in which room, when, and what\nreached whom -- which is the provider's to see and is why\n`docs/design/` never claims mimid protects a user from their own\nprovider.\n\nSECRETS HERE ARE REAL: hub_secret and provider_signing_key are private\nkey material, and jmap_token holds hashes. Under the epic's\nconventions they go to a file or a file descriptor and never to stdout;\n`provider-key --private` already exists and is the shape to follow.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T23:05:14.654566061Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T23:05:14.654566061Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.3",
+      "depends_on_id": "mimid-1wgh.172",
+      "type": "parent-child",
+      "created_at": "2026-11-29T23:05:14.703158563Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

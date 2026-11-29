@@ -37,7 +37,7 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(config_path) = args.next().map(PathBuf::from) else {
-        bail!("usage: mimid-agent <config.toml> [app-password ... | setup ...]");
+        bail!("usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ...]");
     };
     let rest: Vec<String> = args
         .map(|a| a.into_string())
@@ -48,13 +48,16 @@ async fn main() -> anyhow::Result<()> {
         let mut out = std::io::stdout().lock();
         return match command.as_str() {
             "app-password" => Ok(mimid_agent::cli::app_password(&config, words, &mut out)?),
+            "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out)?),
             "setup" => Ok(mimid_agent::cli::setup(
                 &config,
                 words,
                 &mut std::io::stdin().lock(),
                 &mut out,
             )?),
-            _ => bail!("usage: mimid-agent <config.toml> [app-password ... | setup ...]"),
+            _ => {
+                bail!("usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ...]")
+            }
         };
     }
     let format = LogFormat::from_env()?;

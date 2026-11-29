@@ -1,0 +1,500 @@
+//! `mimid-agent <config> dump ...`: every row, every blob and the views
+//! of this agent's own database (bead mimid-1wgh.172.1). INVENTED, NOT
+//! FROM SPEC.
+//!
+//! | Command | Does |
+//! |---|---|
+//! | `dump tables` | every table, its rows, and whether it needs `--to` |
+//! | `dump <table>` | its rows, one JSON object a line |
+//! | `dump blobs` | the blob store's ids and sizes |
+//! | `dump blob <id>` | one blob's bytes, which need `--to` |
+//! | `dump state` | what is not a row: the counts, the outbox, the journal |
+//!
+//! A read is not dangerous on one's own agent. The keys and the
+//! plaintext are already in the user's own file, 0600 under a 0700
+//! directory, and this saves them writing SQL rather than giving them
+//! anything new. The one rule is that key material does not reach a
+//! terminal, where scrollback and shell history keep it: a table that
+//! is not in [`PLAIN`] is written to the file `--to` names, created
+//! 0600, and never to stdout. [`PLAIN`] is an allowlist and not a list
+//! of secrets, so a table this code has never heard of -- a new one of
+//! OpenMLS's, say -- needs the file until someone says otherwise.
+//!
+//! The connection is `query_only`, so nothing here can write. It is
+//! opened read-write all the same: a reader of a database in WAL needs
+//! its shared-memory file, which `SQLITE_OPEN_READONLY` will not make.
+//! The daemon may hold the database at the same time, which WAL allows;
+//! what a dump then shows is the last committed state.
+//!
+//! Two things no dump can see, because a running agent keeps them in
+//! memory and never saves them: `State::own_did` and `State::invites`.
+//! `dump state` names them rather than reporting them as empty.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use rusqlite::OptionalExtension;
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Map, Value, json};
+
+/// The tables whose every column a dump may write to a terminal: this
+/// agent's own records, and its bookkeeping.
+///
+/// Message text and a journal entry are in it. On one's own agent they
+/// are not secrets but the point: the user's own words, already in their
+/// own file. What is not in it is key material -- `credentials` and its
+/// SCRAM verifiers, `push_keys` and the signing key RFC 8291 rests on,
+/// `push_subscriptions` and a subscription's auth secret, and every
+/// table of OpenMLS's, which hold the private keys and the epoch
+/// secrets. `agent_state` is in it because its row is documented to
+/// hold no private key.
+pub const PLAIN: [&str; 13] = [
+    "agent_state",
+    "bans",
+    "credential_meta",
+    "journal",
+    "messages",
+    "meta",
+    "outbox",
+    "pending_attachments",
+    "people",
+    "read_positions",
+    "rooms",
+    "schema_version",
+    "sqlite_sequence",
+];
+
+/// Why a dump could not be made.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DumpError {
+    /// The command line is not a dump command with its arguments.
+    #[error(
+        "usage: mimid-agent <config.toml> dump tables | <table> | blobs | blob <id> | state [--to <file>]"
+    )]
+    Usage,
+    /// There is no database at the configured state directory.
+    #[error("no agent database at {}: nothing to dump", .0.display())]
+    NoDatabase(PathBuf),
+    /// The database could not be read.
+    #[error("reading {}", .path.display())]
+    Sqlite {
+        /// The database.
+        path: PathBuf,
+        /// What SQLite said.
+        source: rusqlite::Error,
+    },
+    /// A file could not be read or written.
+    #[error("{} {}", .doing, .path.display())]
+    Io {
+        /// What was being done to it.
+        doing: &'static str,
+        /// The file.
+        path: PathBuf,
+        /// What the system said.
+        source: std::io::Error,
+    },
+    /// The database has no such table.
+    #[error("no table {table}: `dump tables` lists them")]
+    NoTable {
+        /// The name asked for.
+        table: String,
+    },
+    /// The table may hold key material, and no `--to` file was named.
+    #[error(
+        "{table} may hold key material, so it is not written to a terminal: name a file with --to"
+    )]
+    Secret {
+        /// The table asked for.
+        table: String,
+    },
+    /// A blob's bytes were asked for with no `--to` file.
+    #[error("a blob's bytes are not written to a terminal: name a file with --to")]
+    BlobToTerminal,
+    /// There is no such blob.
+    #[error("no blob {id}: `dump blobs` lists them")]
+    NoBlob {
+        /// The id asked for.
+        id: String,
+    },
+    /// The `agent_state` row is not what that crate wrote.
+    #[error("the agent_state row is not an agent's state")]
+    NotJson {
+        /// What serde said.
+        source: serde_json::Error,
+    },
+    /// A column holds text that is not UTF-8.
+    #[error("{table}.{column} is not UTF-8")]
+    NotUtf8 {
+        /// The table.
+        table: String,
+        /// The column.
+        column: String,
+    },
+}
+
+/// `expr` or a [`DumpError::Sqlite`] naming `path`.
+fn sql<T>(path: &Path, result: rusqlite::Result<T>) -> Result<T, DumpError> {
+    result.map_err(|source| DumpError::Sqlite {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+/// `bytes` as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        // Into a String, which cannot fail.
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// `name` as an SQLite identifier, which is the only way a name from
+/// `sqlite_master` reaches a statement here.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Runs `dump <args>` against the database at `database` and the blob
+/// store at `blobs`, writing to `out`.
+///
+/// # Errors
+///
+/// [`DumpError`].
+pub fn dump(
+    database: &Path,
+    blobs: &Path,
+    args: &[String],
+    out: &mut dyn Write,
+) -> Result<(), DumpError> {
+    let (words, to) = destination(args)?;
+    // A dump of a database that is not there would otherwise make an
+    // empty one and report it.
+    if !database.exists() {
+        return Err(DumpError::NoDatabase(database.to_owned()));
+    }
+    let mut file;
+    let out: &mut dyn Write = match &to {
+        Some(path) => {
+            file = create(path)?;
+            &mut file
+        }
+        None => out,
+    };
+    match words.as_slice() {
+        ["tables"] => tables(database, out),
+        ["state"] => state(database, blobs, out),
+        ["blobs"] => blob_list(blobs, out),
+        ["blob", id] => blob(blobs, id, to.is_some(), out),
+        [table] => rows(database, table, to.is_some(), out),
+        _ => Err(DumpError::Usage),
+    }
+}
+
+/// `args` with any `--to <file>` taken out of it.
+fn destination(args: &[String]) -> Result<(Vec<&str>, Option<PathBuf>), DumpError> {
+    let mut words = Vec::new();
+    let mut to = None;
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        if word == "--to" {
+            let path = rest.next().ok_or(DumpError::Usage)?;
+            to = Some(PathBuf::from(path));
+        } else {
+            words.push(word.as_str());
+        }
+    }
+    Ok((words, to))
+}
+
+/// A new file at `path`, readable by its owner alone, since a dump may
+/// carry key material.
+fn create(path: &Path) -> Result<std::fs::File, DumpError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|source| DumpError::Io {
+            doing: "writing",
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// The database at `path`, which this connection cannot write.
+fn open(path: &Path) -> Result<Connection, DumpError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let connection = sql(path, Connection::open_with_flags(path, flags))?;
+    sql(
+        path,
+        connection.busy_timeout(std::time::Duration::from_secs(5)),
+    )?;
+    sql(path, connection.pragma_update(None, "query_only", true))?;
+    Ok(connection)
+}
+
+/// Every table in `path`, in name order.
+fn table_names(connection: &Connection, path: &Path) -> Result<Vec<String>, DumpError> {
+    let mut statement = sql(
+        path,
+        connection.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"),
+    )?;
+    let mut queried = sql(path, statement.query([]))?;
+    let mut names = Vec::new();
+    while let Some(row) = sql(path, queried.next())? {
+        names.push(sql(path, row.get::<_, String>(0))?);
+    }
+    Ok(names)
+}
+
+/// `table`'s rows.
+fn count(connection: &Connection, path: &Path, table: &str) -> Result<i64, DumpError> {
+    sql(
+        path,
+        connection.query_row(
+            &format!("SELECT count(*) FROM {}", quoted(table)),
+            [],
+            |row| row.get(0),
+        ),
+    )
+}
+
+/// Writes every table with its rows and whether it needs a file.
+fn tables(path: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
+    let connection = open(path)?;
+    let mut listed = Vec::new();
+    for name in table_names(&connection, path)? {
+        let rows = count(&connection, path, &name)?;
+        let plain = PLAIN.contains(&name.as_str());
+        listed.push(json!({"table": name, "rows": rows, "needs_to_file": !plain}));
+    }
+    write(
+        out,
+        &json!({
+            "database": path.display().to_string(),
+            "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
+            "tables": listed,
+        }),
+    )
+}
+
+/// Writes `table`'s rows, one JSON object a line.
+fn rows(path: &Path, table: &str, to_file: bool, out: &mut dyn Write) -> Result<(), DumpError> {
+    let connection = open(path)?;
+    let names = table_names(&connection, path)?;
+    if !names.iter().any(|name| name == table) {
+        return Err(DumpError::NoTable {
+            table: table.to_owned(),
+        });
+    }
+    if !to_file && !PLAIN.contains(&table) {
+        return Err(DumpError::Secret {
+            table: table.to_owned(),
+        });
+    }
+    let mut statement = sql(
+        path,
+        connection.prepare(&format!("SELECT * FROM {}", quoted(table))),
+    )?;
+    let columns: Vec<String> = statement
+        .column_names()
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    let mut queried = sql(path, statement.query([]))?;
+    while let Some(row) = sql(path, queried.next())? {
+        let mut object = Map::new();
+        for (index, column) in columns.iter().enumerate() {
+            let value = match sql(path, row.get_ref(index))? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(number) => json!(number),
+                ValueRef::Real(number) => json!(number),
+                ValueRef::Text(bytes) => {
+                    let text = std::str::from_utf8(bytes).map_err(|_| DumpError::NotUtf8 {
+                        table: table.to_owned(),
+                        column: column.clone(),
+                    })?;
+                    json!(text)
+                }
+                // Tagged, and not bare hex, so that a dump says which
+                // of a text column and a blob column it read, and so
+                // that what writes a row back can tell them apart.
+                ValueRef::Blob(bytes) => json!({"blob": hex(bytes)}),
+            };
+            object.insert(column.clone(), value);
+        }
+        write(out, &Value::Object(object))?;
+    }
+    Ok(())
+}
+
+/// Writes the blob store's ids and sizes.
+fn blob_list(blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
+    let io = |doing: &'static str, path: &Path| {
+        let path = path.to_owned();
+        move |source| DumpError::Io {
+            doing,
+            path,
+            source,
+        }
+    };
+    if !blobs.is_dir() {
+        return write(
+            out,
+            &json!({"blobs": blobs.display().to_string(), "files": 0}),
+        );
+    }
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    for entry in std::fs::read_dir(blobs).map_err(io("reading", blobs))? {
+        let entry = entry.map_err(io("reading", blobs))?;
+        let length = entry
+            .metadata()
+            .map_err(io("reading", &entry.path()))?
+            .len();
+        entries.push((entry.file_name().to_string_lossy().into_owned(), length));
+    }
+    entries.sort();
+    for (id, bytes) in entries {
+        write(out, &json!({"blob": id, "bytes": bytes}))?;
+    }
+    Ok(())
+}
+
+/// Writes one blob's bytes, which need a file.
+fn blob(blobs: &Path, id: &str, to_file: bool, out: &mut dyn Write) -> Result<(), DumpError> {
+    if !to_file {
+        return Err(DumpError::BlobToTerminal);
+    }
+    // A blob's id is its file's name, so a name with a path in it would
+    // otherwise read any file this user can.
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.starts_with('.') {
+        return Err(DumpError::NoBlob { id: id.to_owned() });
+    }
+    let path = blobs.join(id);
+    let bytes = std::fs::read(&path).map_err(|_| DumpError::NoBlob { id: id.to_owned() })?;
+    out.write_all(&bytes).map_err(|source| DumpError::Io {
+        doing: "writing",
+        path,
+        source,
+    })
+}
+
+/// Writes what is not a row: the counts, the outbox, the journal, and
+/// what a dump cannot see.
+fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
+    let connection = open(path)?;
+    let names = table_names(&connection, path)?;
+    let mut counts = Map::new();
+    for name in &names {
+        counts.insert(name.clone(), json!(count(&connection, path, name)?));
+    }
+    // From `agent_state` where an agent wrote it, and from the store's
+    // own `meta` row otherwise, which is the same user. The row itself
+    // is described by the crate that owns it, since its shape is that
+    // crate's own.
+    let mut agent = Value::Null;
+    let user: Option<String> = if names.iter().any(|name| name == "agent_state") {
+        let row: Option<(String, String)> = sql(
+            path,
+            connection
+                .query_row("SELECT user, record FROM agent_state", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional(),
+        )?;
+        match row {
+            Some((user, record)) => {
+                agent = mimid_agent_core::describe_state(&record)
+                    .map_err(|source| DumpError::NotJson { source })?;
+                Some(user)
+            }
+            None => None,
+        }
+    } else {
+        let json: Option<String> = sql(
+            path,
+            connection
+                .query_row("SELECT record FROM meta WHERE key = 'user'", [], |row| {
+                    row.get(0)
+                })
+                .optional(),
+        )?;
+        json.and_then(|text| serde_json::from_str(&text).ok())
+    };
+    // By kind, because what an entry costs to lose differs: a message
+    // is one room's, a Commit is every member's next epoch.
+    //
+    // The outbox and the journal are the agent's tables and not the
+    // store's, and the store's records are also opened without an agent
+    // -- an embedder's own file, a test -- so each is reported only
+    // where it is there rather than failing the whole view.
+    let mut outbox = Map::new();
+    if names.iter().any(|name| name == "outbox") {
+        let mut statement = sql(
+            path,
+            connection.prepare("SELECT kind, count(*) FROM outbox GROUP BY kind ORDER BY kind"),
+        )?;
+        let mut queried = sql(path, statement.query([]))?;
+        while let Some(row) = sql(path, queried.next())? {
+            let kind: String = sql(path, row.get(0))?;
+            let entries: i64 = sql(path, row.get(1))?;
+            outbox.insert(kind, json!(entries));
+        }
+    }
+    let journal: (Option<i64>, Option<i64>) = if names.iter().any(|name| name == "journal") {
+        sql(
+            path,
+            connection.query_row("SELECT min(seq), max(seq) FROM journal", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            }),
+        )?
+    } else {
+        (None, None)
+    };
+    let blob_files = std::fs::read_dir(blobs)
+        .map(Iterator::count)
+        .unwrap_or_default();
+    write(
+        out,
+        &json!({
+            "database": path.display().to_string(),
+            "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
+            "user": user,
+            "agent": agent,
+            "rows": Value::Object(counts),
+            "outbox": Value::Object(outbox),
+            "journal": {"first_seq": journal.0, "last_seq": journal.1},
+            "blobs": {"directory": blobs.display().to_string(), "files": blob_files},
+            "not_saved": [
+                "mimid-agent-store's State::own_did, read from the user's own leaves at \
+                 each sync and kept in memory",
+                "mimid-agent-store's State::invites, the same; the agent's own `invites` \
+                 under `agent` is a different one, and is saved",
+            ],
+            "not_here": [
+                "a group's epoch, its ratchet tree and the own leaf: OpenMLS's own tables \
+                 hold them as JSON, which `dump <table>` writes, but no view reads them yet",
+            ],
+        }),
+    )
+}
+
+/// Writes `value` and a newline.
+fn write(out: &mut dyn Write, value: &Value) -> Result<(), DumpError> {
+    let io = |source| DumpError::Io {
+        doing: "writing",
+        path: PathBuf::from("the dump"),
+        source,
+    };
+    serde_json::to_writer(&mut *out, value)
+        .map_err(std::io::Error::other)
+        .map_err(io)?;
+    out.write_all(b"\n").map_err(io)
+}

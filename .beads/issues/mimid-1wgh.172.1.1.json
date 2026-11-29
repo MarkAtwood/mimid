@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.1.1",
+  "title": "admin 1.1: the MLS views -- epoch, members, own leaf, ratchet tree",
+  "description": "What `dump state` cannot say, because it needs OpenMLS and the store\ncrate may not have it.\n\nWHAT IS MISSING: each group's epoch as MLS has it, its ratchet tree, its\nmembers, and this device's own leaf index and credential. `dump state`\nsays `not_here` for exactly these.\n\nWHY IT IS NOT IN admin 1: the dump's SQL lives in mimid-agent-store,\nwhich must not use OpenMLS -- AGENTS.md: outside mimi-mls, OpenMLS may\nappear only as a dev-dependency. The data is in the file either way:\nmimi-mls's store codes OpenMLS's values as JSON (`JsonCodec`), so\n`dump \u003copenmls table\u003e --to \u003cfile\u003e` already writes them. What is absent\nis a curated view, not the bytes.\n\nWHAT IS THERE ALREADY, so this bead is smaller than it looks: the\nagent's own row carries each room's status, its saved out-of-sync mark\nwith the epoch and the reason, its `joined_epoch`, the gap where one\nexists, the KeyPackage ids, whether the signature key is bound, and the\nsync position. `mimid_agent_core::describe_state` gives all of it, and a\ndump of a real daemon's file is tested against it.\n\nSO THE WORK IS: a read-only summary in mimi-mls, which owns every use of\nOpenMLS, over a store opened at a path: per group, the epoch, the member\ncount, this device's leaf index, and the tree where it is asked for.\nThen `dump state` calls it through mimid-agent-core, as it calls\n`describe_state` now, rather than the store crate reaching for OpenMLS.\n\nONE THING TO DECIDE WHILE BUILDING IT: a ratchet tree is per-group and\nlarge, so whether `dump state` carries it at all or only\n`dump tree \u003cgroup\u003e` does.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T23:24:13.945850047Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T23:24:13.945850047Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.1.1",
+      "depends_on_id": "mimid-1wgh.172.1",
+      "type": "parent-child",
+      "created_at": "2026-11-29T23:24:14.05500626Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

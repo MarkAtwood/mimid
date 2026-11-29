@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.6",
+  "title": "A control listener for the agent, or admin writes stay offline",
+  "description": "The agent has no control listener, so nothing outside its process can\nask a running daemon anything or tell it to do anything. The provider\nhas one (`mimid admin` is a client of `crate::local`, bead\nmimid-1wgh.47.6, and every admin action goes through the running server\nso it reaches the hub's in-memory rooms). The agent's CLI instead opens\nthe database itself, which is why it works whether or not the daemon\nruns.\n\nWHAT THAT COSTS, found while building admin 1 (mimid-1wgh.172.1):\n\n• `dump state` cannot say what configuration is in use. SIGHUP reloads\n  the certificate and not the configuration, so the file is usually the\n  answer, but nothing offline can say what a running daemon holds.\n• A write from the CLI (admin 2, mimid-1wgh.172.2) goes behind the\n  daemon's back. The daemon holds state in memory -- `State::own_did`\n  and `State::invites` are read at each sync and never saved -- so a row\n  changed underneath it is not seen until something reloads, and a row\n  the daemon then writes can put it back.\n• Nothing can ask a running agent to sync now, drain its outbox or\n  re-verify a DID, which are the commands an operator reaches for first.\n\nWHAT IT WOULD BE: a loopback listener as the provider's is, authorised\nby the credential table the front ends already check (the local token or\nan app password, docs/design/frontend-auth.md §3), speaking the same\nJSON the dump writes. The alternative is to keep the CLI offline and\nhave admin 2 refuse while the daemon runs, which is simpler, honest, and\nmuch less useful.\n\nMark decides which, and it gates how admin 2 writes.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T23:24:51.309658468Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T23:24:51.309658468Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.6",
+      "depends_on_id": "mimid-1wgh.172",
+      "type": "parent-child",
+      "created_at": "2026-11-29T23:24:52.019766461Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

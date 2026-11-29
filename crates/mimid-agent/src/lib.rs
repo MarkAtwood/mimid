@@ -271,6 +271,7 @@ pub mod cli;
 pub mod config;
 mod daemon;
 pub mod didwebvh;
+pub mod dump;
 mod http;
 mod https;
 pub mod local_ca;

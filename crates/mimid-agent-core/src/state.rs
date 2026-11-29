@@ -702,6 +702,81 @@ fn check_mode(path: &Path) -> Result<(), AgentError> {
     }
 }
 
+/// What the `agent_state` row says, as JSON a dump writes (bead
+/// mimid-1wgh.172.1). INVENTED, NOT FROM SPEC.
+///
+/// The row's type is this crate's own and private, so a reader outside it
+/// would have to guess at field names that no test of theirs would
+/// catch renaming. This deserializes the row through the type itself:
+/// the view breaks where the row's own serde does, and loudly.
+///
+/// A long list is a count rather than its items, since what an operator
+/// asks of it is how many; a per-room map is given in full, because
+/// which room is broken is the question. No private key is here to
+/// leave out: the row holds none, and the signature key in it is the
+/// public half.
+///
+/// # Errors
+///
+/// [`serde_json::Error`] where `record` is not an `agent_state` row.
+pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Error> {
+    use serde_json::json;
+
+    let state: State = serde_json::from_str(record)?;
+    let rooms: serde_json::Map<String, serde_json::Value> = state
+        .rooms
+        .iter()
+        .map(|(room, held)| {
+            let value = json!({
+                "status": held.status,
+                "out_of_sync": held.out_of_sync.as_ref().map(|(epoch, why)| json!({
+                    "epoch": epoch,
+                    "reason": why,
+                })),
+                "joined_epoch": held.joined_epoch,
+                "last_seen": state.last_seen.get(room),
+                "gap": state.gaps.get(room).map(|gap| json!(gap)),
+            });
+            (room.clone(), value)
+        })
+        .collect();
+    Ok(json!({
+        "user": state.user_uri,
+        "signature_public_key": state.signature_public_key,
+        "signature_key_bound": state.signature_key_bound,
+        "did_webvh_credential": state.did_webvh_credential.is_some(),
+        "rooms": rooms,
+        // The two that answer "what is broken": a mark this device set
+        // when it could not keep up, and a room whose Commits are gone.
+        "out_of_sync": state
+            .rooms
+            .iter()
+            .filter(|(_, held)| held.out_of_sync.is_some())
+            .map(|(room, _)| room.clone())
+            .collect::<Vec<String>>(),
+        "gaps": state.gaps.keys().cloned().collect::<Vec<String>>(),
+        "invites": state.invites.len(),
+        "held": state.held.len(),
+        "awaiting_tree": state.awaiting_tree.len(),
+        "key_packages": state.key_packages.len(),
+        "key_package_state": state.key_package_state,
+        "group_rooms": state.group_rooms.len(),
+        "message_state": state.message_state,
+        "handled": state.handled.len(),
+        "in_progress": state.in_progress.as_ref().map(|(id, done)| json!({
+            "message": id,
+            "fanouts_handled": done,
+        })),
+        "last_handled": state.last_handled,
+        "sent": state.sent.len(),
+        "own_ids": state.own_ids.len(),
+        "consumed_welcomes": state.consumed_welcomes.len(),
+        "pinned_scids": state.pinned_scids,
+        "withdrawn": state.withdrawn,
+        "next_invite": state.next_invite,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,6 +793,92 @@ mod tests {
         s.invites.remove(0);
         assert_eq!(s.invites[0].number, 2);
         assert_eq!(s.push_invite("w3".into(), None, None), 3);
+    }
+
+    /// What a dump says about this row is what the row holds, and the
+    /// two questions an operator asks it first are which rooms this
+    /// device knows are broken: one it marked out of sync itself, and
+    /// one whose Commits are gone (bead mimid-1wgh.172.1).
+    #[test]
+    fn the_described_row_names_every_broken_room_and_counts_the_long_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        let behind = "mimi://a.example/r/behind";
+        let lost = "mimi://a.example/r/lost";
+        let well = "mimi://a.example/r/well";
+        for (room, out_of_sync) in [
+            (behind, Some((7, "a Commit would not apply".to_owned()))),
+            (lost, None),
+            (well, None),
+        ] {
+            state.rooms.insert(
+                room.to_owned(),
+                Room {
+                    status: RoomStatus::Active,
+                    out_of_sync,
+                    joined_epoch: None,
+                },
+            );
+        }
+        state.gaps.insert(
+            lost.to_owned(),
+            Gap {
+                from: Some(4),
+                to: 9,
+            },
+        );
+        state.last_seen.insert(behind.to_owned(), 1_700_000_000_000);
+        state.key_packages = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
+        state.handled = vec!["m1".to_owned(), "m2".to_owned()];
+        state.invites.push(Invite {
+            welcome: "aa".to_owned(),
+            ratchet_tree: None,
+            number: 1,
+            room: None,
+        });
+
+        let described =
+            describe_state(&serde_json::to_string(&state).unwrap()).expect("the row describes");
+        assert_eq!(described["user"], "mimi://a.example/u/bob");
+        assert_eq!(
+            described["out_of_sync"],
+            serde_json::json!([behind]),
+            "the one it marked itself: {described:#?}"
+        );
+        assert_eq!(
+            described["gaps"],
+            serde_json::json!([lost]),
+            "and the one whose Commits are gone: {described:#?}"
+        );
+        assert_eq!(described["rooms"][behind]["out_of_sync"]["epoch"], 7);
+        assert_eq!(
+            described["rooms"][behind]["out_of_sync"]["reason"],
+            "a Commit would not apply"
+        );
+        assert_eq!(
+            described["rooms"][behind]["last_seen"],
+            1_700_000_000_000_i64
+        );
+        assert_eq!(described["rooms"][lost]["gap"]["to"], 9);
+        assert!(
+            described["rooms"][well]["out_of_sync"].is_null()
+                && described["rooms"][well]["gap"].is_null(),
+            "and says nothing of a room that is fine: {described:#?}"
+        );
+
+        // A long list is its count, which is what is asked of it.
+        assert_eq!(described["key_packages"], 3);
+        assert_eq!(described["handled"], 2);
+        assert_eq!(described["invites"], 1);
+
+        // The signature key in the row is the public half, and no
+        // private key is in the row at all.
+        let text = serde_json::to_string(&described).unwrap();
+        assert!(text.contains("signature_public_key"), "{text}");
+        assert!(!text.contains("private"), "{text}");
     }
 
     /// What [`is_saved`] answers has to be the state and not its
