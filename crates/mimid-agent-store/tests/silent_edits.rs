@@ -211,6 +211,7 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
     // on rather than a nicety; losing it hung this test about a quarter
     // of the time (bead mimid-oeue).
     let mut watch = server.changes.watch(&bob);
+    let stream_wake = bob.agent().lock().await.stream_wake();
     alice.invite(&room, BOB).await.unwrap();
     let mut key = None;
     while key.is_none() {
@@ -219,7 +220,26 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
         if key.is_some() {
             break;
         }
-        watch.again("bob to join the room").await;
+        // Woken by whichever speaks first: the server storing something,
+        // or bob's own stream receiving it. With the stream binding the
+        // two are different events and only the second is reliable here.
+        // The server announces as it stores, and that announcement can
+        // be consumed by a sync that is still too early; the Deliver
+        // then arrives in the agent's feed and no further announcement
+        // follows, so a loop waiting only on the server never looks
+        // again and the message sits unread. A daemon does not have this
+        // problem -- `RunnerOptions::stream_wake` drives its sync loop
+        // from exactly this signal -- and the test drives sync by hand,
+        // so it has to ask for the same wake-up (bead mimid-oeue).
+        match &stream_wake {
+            Some(wake) => {
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = watch.again("bob to join the room") => {}
+                }
+            }
+            None => watch.again("bob to join the room").await,
+        }
     }
     let room_key = key.expect("bob joined");
     assert!(bob.silent_edits(), "on by default");
