@@ -1,0 +1,25 @@
+{
+  "id": "mimid-yp7v",
+  "title": "Decision: whether the server's store commits without flushing, as the agent's now does",
+  "description": "mimid-server's store sets busy_timeout and journal_mode = WAL\n(store/mod.rs:137 and :150) and never sets synchronous, so SQLite's\ndefault FULL applies: every commit waits for the device.\n\nMEASURED. On mimid-agent-store's groundwork tests the server's database\naccounts for 95 of about 110 fsyncs, against about 2 each for the two\nagents' databases, at roughly 1.9ms a flush on this machine. It is the\ndominant disk cost of the suite now that bead mimid-y2rs and decision\nmimid-usfy have taken the agent's.\n\nTHE DECISION IS NOT THE AGENT'S. Decision mimid-usfy took NORMAL for the\nagent on the ground that an agent which loses its last commits to a power\ncut can rejoin (Agent::join_own_rooms), so what it gives up is history\nthe crash model already forfeits. A provider is different in kind: it\ntells a hub it accepted a message, and the record of that acceptance is\nwhat answers a repeated request without relaying it again (findings log\nF11, ACCEPTED_RETENTION_MS). Losing the tail of that record on a power\ncut means either relaying a message twice or losing the dedup, to a peer\nthat has no way to know.\n\nSo the options are not equivalent and want stating:\n\n1. NORMAL on the server too. Same reasoning as the agent, applied to a\n   party with more to lose. An application crash stays safe, which is the\n   common case; a power cut loses the most recent acceptances.\n2. NORMAL for tests only, by a knob on Store::open. Takes the suite's\n   dominant disk cost with no production change, at the price of a\n   configuration surface that exists for tests, which the project\n   otherwise avoids.\n3. Leave it. The provider's durability is worth 1.9ms a commit, and the\n   suite's cost is the price of testing against a real server.\n\nNOT MEASURED: what the server's flush rate is under real load rather than\nin a test that drives it as fast as it can, and whether the acceptance\nrecord is the thing being flushed or merely sharing the database with it.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T08:04:28.702536851Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T08:04:28.702536851Z",
+  "labels": [
+    "server"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-yp7v",
+      "depends_on_id": "mimid-tas4",
+      "type": "discovered-from",
+      "created_at": "2026-11-29T08:04:28.744963224Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
