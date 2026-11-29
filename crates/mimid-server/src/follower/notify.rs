@@ -254,7 +254,13 @@ impl Follower {
                 "fanout names an MLS group other than the room's"
             );
         }
-        tracing::debug!(
+        // INFO, and named: a delivery stored is what an operator wants
+        // from the log, and it is what a reader outside this process can
+        // follow, there being no in-process signal to subscribe to
+        // (bead mimid-67e0.2). One line per fanout and not per message,
+        // so a busy room costs one line per inbound delivery request.
+        tracing::info!(
+            name: "fanout_accepted",
             room_id,
             %from,
             messages = received.len(),

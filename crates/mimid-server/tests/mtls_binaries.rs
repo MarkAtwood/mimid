@@ -438,6 +438,14 @@ struct Jmap {
     account: String,
     state: Option<String>,
     queue: VecDeque<FanoutMessage>,
+    /// The provider's log sink and its reader's notify, so [`Jmap::next`]
+    /// waits for the provider to store a fanout instead of asking it
+    /// again every so often (bead mimid-67e0.2).
+    logs: Arc<Mutex<Vec<Value>>>,
+    logged: Arc<tokio::sync::Notify>,
+    /// How many `fanout accepted` events were logged when this client
+    /// last looked, so a wait is for one it has not seen.
+    seen: usize,
 }
 
 impl Jmap {
@@ -463,6 +471,35 @@ impl Jmap {
             account: created["accountId"].as_str().unwrap().to_owned(),
             state: None,
             queue: VecDeque::new(),
+            logs: Arc::clone(&mimid.logs),
+            logged: Arc::clone(&mimid.logged),
+            seen: 0,
+        }
+    }
+
+    /// How many fanouts the provider has stored, from its log.
+    fn fanouts(&self) -> usize {
+        self.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line["message"] == "fanout accepted")
+            .count()
+    }
+
+    /// Waits until the provider stores a fanout this client has not seen.
+    ///
+    /// The waiter is registered before the count is read, so one stored
+    /// in between is waiting rather than missed.
+    async fn another_fanout(&mut self) {
+        loop {
+            let logged = self.logged.notified();
+            let stored = self.fanouts();
+            if stored > self.seen {
+                self.seen = stored;
+                return;
+            }
+            logged.await;
         }
     }
 
@@ -567,21 +604,32 @@ impl Jmap {
 
     /// The next FanoutMessage stored for this account.
     ///
-    /// The one wait in this file with nothing to wait on: the providers
-    /// are separate processes, and storing a fanout logs nothing at the
-    /// `info` level they run at, so there is no line to follow and no
-    /// in-process signal to subscribe to. Bead mimid-67e0.2 is to add
-    /// that event; until then this reads on a bound ([`WAIT`]).
+    /// The providers are separate processes, so the signal is their log:
+    /// `fanout accepted` is an INFO event at the level they run at
+    /// (bead mimid-67e0.2), and this reads again when one is stored
+    /// rather than every twenty milliseconds. A fanout for another
+    /// account wakes it too, and the read then finds nothing and it
+    /// waits again.
+    ///
+    /// [`WAIT`] stays as a liveness backstop and is not a latency
+    /// measurement: nothing here is timed against it, and crossing it
+    /// means the signal never came rather than that the machine was
+    /// slow. Without it a fanout that is never stored would hang the
+    /// test instead of naming what did not arrive.
     async fn next(&mut self) -> FanoutMessage {
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(message) = self.queue.pop_front() {
                 return message;
             }
-            assert!(Instant::now() < deadline, "nothing arrived");
             self.read().await;
             if self.queue.is_empty() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                tokio::select! {
+                    () = self.another_fanout() => {}
+                    () = tokio::time::sleep_until(deadline.into()) => {
+                        panic!("no fanout was stored within {WAIT:?}")
+                    }
+                }
             }
         }
     }

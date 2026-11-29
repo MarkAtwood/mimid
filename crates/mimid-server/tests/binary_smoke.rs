@@ -737,9 +737,12 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
     use tokio::io::AsyncWriteExt;
 
     let dir = tempfile::tempdir().unwrap();
+    // `mimid_server=debug` for the request-start event this test waits
+    // on: it is in mimid-server, where the binary's own events are
+    // target `mimid` (bead mimid-67e0.2).
     let (mut server, addrs) = Server::start(
         dir.path(),
-        &[("RUST_LOG", "warn,mimid=info")],
+        &[("RUST_LOG", "warn,mimid=info,mimid_server=debug")],
         one_provider(dir.path()),
     )
     .await;
@@ -758,16 +761,15 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
         .await
         .unwrap();
     stuck.flush().await.unwrap();
-    // The one wait in this file with nothing to wait on: the server
-    // publishes nothing when it starts a request (http.rs turns the
-    // trace layer's request event off, and its response event cannot
-    // fire for a request that never completes), so there is no line and
-    // no signal that says the request is in flight. Bead mimid-67e0.2
-    // is to add that event; until then this is a bound on reading a
-    // request's headers off loopback, and the assertion below -- that
-    // shutdown took the whole grace period -- fails if it was too
-    // short, rather than passing on a race.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The server says when it has taken the request, so this waits on
+    // that line rather than on a guess at how long reading headers off
+    // loopback takes (bead mimid-67e0.2). `wait_for` also watches the
+    // child, so a server that never takes it fails here with the log
+    // instead of waiting.
+    server
+        .wait_for("request started")
+        .await
+        .expect("the server took the stuck request");
 
     let started = Instant::now();
     let exit = server.signal("TERM").await;

@@ -41,9 +41,11 @@
 //! # Logging
 //!
 //! Every request runs in an `http_request` span at DEBUG with `method` and
-//! `route`, the matched route template (never the raw path); when the
-//! response is ready, the span records `status` and `elapsed_ms` and a
-//! DEBUG `request completed` event carries them. Each protocol handler adds
+//! `route`, the matched route template (never the raw path). A DEBUG
+//! `request started` event fires as the request is taken, so one that
+//! never completes is still visible; when the response is ready, the
+//! span records `status` and `elapsed_ms` and a DEBUG `request
+//! completed` event carries them. Each protocol handler adds
 //! a `protocol_request` span at INFO with `endpoint`, `peer` (the `From`
 //! domain) and the path value under its own key (`room_id`, `target_user`,
 //! `target_domain`, `requester_domain` or `domain`), so every event about
@@ -150,7 +152,15 @@ pub fn router(directory: Directory, hub: Arc<Hub>, follower: Arc<Follower>) -> R
                 elapsed_ms = tracing::field::Empty,
             )
         })
-        .on_request(())
+        // One DEBUG line when the request is taken, inside the span, so
+        // a request that never completes is visible: its response event
+        // cannot fire, and without this the server says nothing about a
+        // request it is still holding (bead mimid-67e0.2). Unnamed, as
+        // every DEBUG event is (mimid-telemetry's event-identity
+        // policy); `method` and `route` come from the span.
+        .on_request(|_request: &Request, _span: &Span| {
+            tracing::debug!("request started");
+        })
         .on_response(|response: &Response, latency: Duration, span: &Span| {
             let status = response.status().as_u16();
             let elapsed_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
