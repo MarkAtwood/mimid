@@ -1438,3 +1438,48 @@ async fn the_service_answers_its_own_rfc_verbs() {
 
     alice.stop().await;
 }
+
+/// TRACE says what is attached to this agent, and refuses another name.
+///
+/// Oracles: RFC 2812 §3.4.8 and the reply formats of §5.2 for 205
+/// ("User <class> <nick>"), 207 ("Service <class> <name> <type> <active
+/// type>"), 262 ("<server name> <version & debug level> :End of TRACE")
+/// and 402. 262 is in that RFC and in none of Modern's numerics, so a
+/// reader checking it against Modern alone will not find it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trace_names_this_connection_and_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    a.send("TRACE").await;
+    let replies = a.sync().await;
+    let user = replies
+        .iter()
+        .find(|m| m.command == "205")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(user.params[1], "User", "{user:#?}");
+    assert_eq!(user.params[3], ALICE_NICK, "this connection: {user:#?}");
+    let service = replies
+        .iter()
+        .find(|m| m.command == "207")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(service.params[1], "Service", "{service:#?}");
+    assert_eq!(service.params[3], "mimid", "{service:#?}");
+    assert!(
+        replies.iter().any(|m| m.command == "262"),
+        "TRACE ends: {replies:#?}"
+    );
+    // No 206: a MIMI provider is not a server link, and 206's format has
+    // no honest values for one.
+    assert!(!replies.iter().any(|m| m.command == "206"), "{replies:#?}");
+
+    // One server here, so another name is 402 and nothing is traced.
+    a.send("TRACE irc.example").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "402"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "205"), "{replies:#?}");
+
+    alice.stop().await;
+}

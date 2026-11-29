@@ -459,6 +459,48 @@ impl Session {
                 }
                 self.numeric("235", &[mask, kind, "End of service listing"]);
             }
+            // RFC 2812 §3.4.8, with the reply formats of §5.2. A leaf
+            // server's TRACE lists what is attached to it, and here that
+            // is this connection (205 "User <class> <nick>") and the
+            // service nick (207 "Service <class> <name> <type> <active
+            // type>"), ended by 262 "<server name> <version & debug
+            // level> :End of TRACE". 262 is in that RFC and not in
+            // Modern's numerics, which is why it is cited there.
+            //
+            // The class is 0 throughout: mimid defines no connection
+            // classes, and 0 is a value rather than an invention of a
+            // name the formats have no room for.
+            //
+            // NO RPL_TRACESERVER FOR THE PROVIDER, though it is what is
+            // upstream. 206's format is "Serv <class> <int>S <int>C
+            // <server> <nick!user|*!*>@<host|server> V<protocol
+            // version>", and a MIMI provider has no server or client
+            // counts and no IRC protocol version, so filling it would
+            // describe a server link that does not exist. Where the
+            // carrier points belongs in STATS, whose letters are
+            // server-defined (bead mimid-1wgh.138.1).
+            //
+            // The other registered connections are not listed either.
+            // 205 carries a class and a nick, every connection here is
+            // this one user, so the lines would be identical; LUSERS
+            // counts them and the service's `tailnet` command lists
+            // them with what distinguishes them.
+            "TRACE" => {
+                let server = self.shared.server.clone();
+                match line.param(0) {
+                    // ERR_NOSUCHSERVER, §5.2 "<server name> :No such
+                    // server": there is one, this agent.
+                    Some(target) if !target.eq_ignore_ascii_case(&server) => {
+                        self.numeric("402", &[target, "No such server"]);
+                    }
+                    _ => {
+                        let nick = self.me().nick;
+                        self.numeric("205", &["User", "0", &nick]);
+                        self.numeric("207", &["Service", "0", SERVICE_NICK, "0", "0"]);
+                        self.numeric("262", &[&server, VERSION, "End of TRACE"]);
+                    }
+                }
+            }
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric
