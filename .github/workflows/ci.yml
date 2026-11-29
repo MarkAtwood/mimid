@@ -52,11 +52,17 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # No deadline knob: the tests wait on events (a change feed, a
+    # socket, a child's exit), so a loaded runner makes them slower
+    # rather than failing them. A wait that is never satisfied hangs,
+    # and the bound on that is this job's, not any test's: the job takes
+    # 10 to 15 minutes, almost all of it the build, so 45 says the
+    # signal never came and cannot be read as a slow runner. Nothing in
+    # the suite is timed against it. Without it the default applies,
+    # which is six hours, and a hung test binary spends them all and
+    # names nothing (bead mimid-67e0).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # No deadline knob: the tests wait on events (a change feed, a
-      # socket, a child's exit), so a loaded runner makes them slower
-      # rather than failing them, and a wait that is never satisfied
-      # hangs and names itself instead of blaming the machine.
       - run: cargo test --locked --workspace --all-features
