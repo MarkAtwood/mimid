@@ -153,3 +153,56 @@ impl Watch {
         }
     }
 }
+
+/// What a turn of a [`Watch::until`] loop decided.
+///
+/// The three cases are the point of the type. A wait on a change feed
+/// has no deadline, so a wait for something that will never come does
+/// not fail: it hangs for ever, and a hung suite reports nothing at all
+/// -- which is what one proof run did for 4h16m (bead mimid-67e0). The
+/// cure is not a clock but a bound on the OTHER outcome: where the step
+/// that could deliver what is waited for could instead decide against
+/// it, saying so turns the hang into a failure with a reason.
+///
+/// Naming [`Self::Refuted`] is therefore not optional bookkeeping. A
+/// loop written as `if ready { break } else { wait }` cannot express
+/// it, which is how the hang gets written by accident; this enum makes
+/// a step that has no refutation say so by returning
+/// [`Self::Waiting`], and such a wait can still hang. The bound on
+/// those is the CI job's, not any test's.
+pub enum Outcome<T> {
+    /// What was waited for, with whatever the step read.
+    Ready(T),
+    /// The opposite outcome is already decided, and this says how it
+    /// was seen. The wait fails now rather than waiting for a signal
+    /// that cannot come.
+    Refuted(String),
+    /// Neither yet: wait for the next change and step again.
+    Waiting,
+}
+
+impl Watch {
+    /// Repeats `step` until it reports [`Outcome::Ready`], failing as
+    /// soon as it reports [`Outcome::Refuted`].
+    ///
+    /// `step` runs once before the first wait, so an outcome already
+    /// decided is returned or failed on without waiting. Between runs
+    /// this waits on [`Watch::again`], so nothing is polled and nothing
+    /// is timed.
+    ///
+    /// `what` names the thing waited for, in the progress line and in
+    /// the refusal.
+    ///
+    /// # Panics
+    ///
+    /// On [`Outcome::Refuted`], with its reason.
+    pub async fn until<T>(&mut self, what: &str, mut step: impl AsyncFnMut() -> Outcome<T>) -> T {
+        loop {
+            match step().await {
+                Outcome::Ready(value) => return value,
+                Outcome::Refuted(why) => panic!("not {what}: {why}"),
+                Outcome::Waiting => self.again(what).await,
+            }
+        }
+    }
+}

@@ -1285,13 +1285,23 @@ async fn a_call_room_is_not_a_chat() {
         .unwrap();
     alice.chat.store().save().await.unwrap();
     let mut watch = bob.changes.watch(bob.chat.store());
-    loop {
-        let report = bob.chat.sync().await.unwrap();
-        if report.signals > 0 {
-            break;
-        }
-        watch.again("a signal to reach bob").await;
-    }
+    watch
+        .until("a signal to reach bob", async || {
+            let report = bob.chat.sync().await.unwrap();
+            if report.signals > 0 {
+                return common::Outcome::Ready(());
+            }
+            // A signal recorded as content is the failure the assertion
+            // below is for, and it moves the Message count rather than
+            // `signals`. Without saying so, that failure is a wait for
+            // a counter that will never move, which hangs instead of
+            // failing (bead mimid-67e0).
+            if bob.get("Message", None).await.len() > before.1 {
+                return common::Outcome::Refuted("it arrived as a Message instead".to_owned());
+            }
+            common::Outcome::Waiting
+        })
+        .await;
     assert_eq!(
         (
             alice.get("Message", None).await.len(),

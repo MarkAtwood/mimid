@@ -1548,22 +1548,26 @@ async fn a_blocked_persons_message_is_dropped_on_receive() {
     // She sends while blocked. The sync fetches it and records nothing.
     alice.send_text(&room, "while blocked").await.unwrap();
     let mut watch = changes.watch(&bob);
-    let dropped = loop {
-        let report = bob.sync().await.unwrap();
-        if report.blocked > 0 {
-            break report;
-        }
-        // The sync that fetched it either dropped it or wrote it, and
-        // the write is in the store by the time `sync` returns. Without
-        // this the loop waits for a counter that will never move and
-        // the test hangs instead of failing, which is what it did with
-        // the drop disabled.
-        assert!(
-            key_of(&bob, "while blocked").is_none(),
-            "the blocked message was recorded instead of dropped"
-        );
-        watch.again("the sync that drops the blocked message").await;
-    };
+    let dropped = watch
+        .until("the sync that drops the blocked message", async || {
+            let report = bob.sync().await.unwrap();
+            if report.blocked > 0 {
+                return common::Outcome::Ready(report);
+            }
+            // The sync that fetched it either dropped it or wrote it,
+            // and the write is in the store by the time `sync` returns,
+            // so the opposite outcome is already decided here. Saying
+            // so is what makes this a failure: `blocked` is a counter
+            // only the drop moves, and with the drop disabled the wait
+            // for it held a core for 4h16m (bead mimid-67e0).
+            if key_of(&bob, "while blocked").is_some() {
+                return common::Outcome::Refuted(
+                    "the blocked message was recorded instead of dropped".to_owned(),
+                );
+            }
+            common::Outcome::Waiting
+        })
+        .await;
     assert_eq!(dropped.blocked, 1, "one message dropped: {dropped:?}");
     assert_eq!(dropped.messages, 0, "and none stored: {dropped:?}");
     assert!(
