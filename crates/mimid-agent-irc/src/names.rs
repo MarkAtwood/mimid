@@ -206,6 +206,24 @@ pub fn mask_matches(mask: &str, text: &str) -> bool {
 /// ([`Names::may_name`]), so every nick ever shown keeps working.
 pub const MAX_KEPT_NICKS: usize = 10_000;
 
+/// The longest `<user>` and `<host>` of a hostmask (bead
+/// mimid-1wgh.140.11).
+///
+/// Both come from a user URI, which arrives in a peer's MLS credential,
+/// and nothing between there and here bounds its length: a 600-octet
+/// local part made a 352 of over 512 octets, where the parts are middle
+/// parameters that no cut of the last one can reach. The nick is already
+/// bounded by [`NICKLEN`], so bounding these two bounds every hostmask
+/// and every line built from one. The parts are already `nick_part` and
+/// `host_part` of the URI, so both are ASCII and can be cut on any
+/// index; the whole URI still reaches a client that asked for it, as an
+/// account ([`account_of`]) or in 311, 314 and 352, which cut their last
+/// parameter to fit.
+const MAX_USER_PART: usize = 64;
+
+/// The longest `<host>` of a hostmask; see [`MAX_USER_PART`].
+const MAX_HOST_PART: usize = 64;
+
 /// The longest user URI written as an account (decision mimid-1wgh.150).
 ///
 /// A JOIN line under extended-join carries the URI three times — the
@@ -359,7 +377,11 @@ fn base_identity(uri: &str) -> (String, String, String) {
     if nick.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
         nick.insert(0, '_');
     }
-    (nick, nick_part(local), host_part(domain))
+    (
+        nick,
+        cut(&nick_part(local), MAX_USER_PART).to_owned(),
+        cut(&host_part(domain), MAX_HOST_PART).to_owned(),
+    )
 }
 
 /// How IRC shows `uri` under the nick it already has.

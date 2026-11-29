@@ -467,12 +467,7 @@ impl Session {
             self.send(&out);
         }
         self.topic_reply(shown);
-        let members: Vec<(String, bool)> = shown
-            .members
-            .iter()
-            .map(|(w, op)| (w.nick.clone(), *op))
-            .collect();
-        self.names_reply(&channel, &members);
+        self.names_reply(&channel, &shown.members);
         self.channels.insert(
             key.to_owned(),
             ChannelView {
@@ -500,15 +495,36 @@ impl Session {
     }
 
     /// 353 lines within the line limit, then 366.
-    pub(crate) fn names_reply(&mut self, channel: &str, members: &[(String, bool)]) {
+    ///
+    /// With `userhost-in-names` each member is their full
+    /// `nick!user@host` rather than the nick alone
+    /// (~/PROJECT/IETF/specs/ircv3-userhost-in-names.md; bead
+    /// mimid-1wgh.140.12), which carries into NAMES the same
+    /// `local@domain` identity that `extended-join` and `account-tag`
+    /// carry elsewhere, so a client filling its member list learns which
+    /// MIMI user each nick is without a WHOIS per nick.
+    ///
+    /// A mask falls back to the nick when it is longer than
+    /// [`crate::names::MAX_ACCOUNT`], the bound on a user URI written on
+    /// the wire, or when the wire cannot carry it as one word. Nothing
+    /// bounds the length of a peer's URI (bead mimid-1wgh.140.11) and
+    /// `pack_words` gives an item longer than the room a line of its
+    /// own, so one long local part would otherwise be a 353 past 512
+    /// octets. The user and host parts are already `nick_part` and
+    /// `host_part` of the URI, so the word check is a floor and not the
+    /// main defence.
+    pub(crate) fn names_reply(&mut self, channel: &str, members: &[(Identity, bool)]) {
+        let masks = self.caps.userhost_in_names;
         let words: Vec<String> = members
             .iter()
-            .map(|(nick, op)| {
-                if *op {
-                    format!("@{nick}")
+            .map(|(who, op)| {
+                let mask = who.mask();
+                let name = if masks && crate::line::is_middle_param(&mask) {
+                    mask
                 } else {
-                    nick.clone()
-                }
+                    who.nick.clone()
+                };
+                if *op { format!("@{name}") } else { name }
             })
             .collect();
         let probe = Out::new(

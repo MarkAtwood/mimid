@@ -1626,12 +1626,7 @@ impl Session {
         };
         for key in keys {
             if let Some(shown) = self.room_shown(&key) {
-                let members: Vec<(String, bool)> = shown
-                    .members
-                    .iter()
-                    .map(|(w, op)| (w.nick.clone(), *op))
-                    .collect();
-                self.names_reply(&shown.channel, &members);
+                self.names_reply(&shown.channel, &shown.members);
             }
         }
     }
@@ -1720,7 +1715,9 @@ impl Session {
     fn who_reply(&mut self, channel: &str, who: &crate::names::Identity, op: bool) {
         let server = self.shared.server.clone();
         let flags = if op { "H@" } else { "H" };
-        self.numeric(
+        // The trailing parameter holds a peer's URI, which nothing
+        // bounds (bead mimid-1wgh.140.11).
+        self.numeric_cut(
             "352",
             &[
                 channel,
@@ -1982,7 +1979,13 @@ impl Session {
             }
             Who::User(uri) => {
                 let who = self.shared.names().identity(&uri);
-                self.numeric("311", &[&who.nick, &who.user, &who.host, "*", &who.uri]);
+                // The URI is a peer's, from their credential, and nothing
+                // between there and here bounds its length, so the line
+                // is cut rather than written past the limit (bead
+                // mimid-1wgh.140.11). Its user and host are middle
+                // parameters, which `Out::to_wire` already writes as `*`
+                // when the wire cannot carry them.
+                self.numeric_cut("311", &[&who.nick, &who.user, &who.host, "*", &who.uri]);
                 let channels: Vec<String> = self
                     .channels
                     .values()
@@ -2020,8 +2023,16 @@ impl Session {
                         &[&who.nick, "DID none (their provider vouches for this name)"],
                     ),
                 }
-                // §7.15: the account is the user URI.
-                self.numeric("330", &[&who.nick, &who.uri, "is logged in as"]);
+                // §7.15: the account is the user URI. 330's account is a
+                // middle parameter, so a URI the wire cannot carry would
+                // go out as `*` and claim an account of that name; a
+                // user whose URI cannot be written has no account to
+                // report instead (decision mimid-1wgh.150, bead
+                // mimid-1wgh.140.11).
+                if let Some(account) = crate::names::account_of(&who.uri) {
+                    let account = account.to_owned();
+                    self.numeric("330", &[&who.nick, &account, "is logged in as"]);
+                }
                 self.numeric("318", &[&who.nick, "End of /WHOIS list"]);
                 return;
             }
@@ -2069,7 +2080,9 @@ impl Session {
         let client = self.target();
         let server = self.shared.server.clone();
         for out in whowas_lines(&server, &client, &nick, was.as_ref()) {
-            self.send(&out);
+            // 314's last parameter is the peer's URI, which nothing
+            // bounds (bead mimid-1wgh.140.11).
+            self.send_cut(out);
         }
     }
 

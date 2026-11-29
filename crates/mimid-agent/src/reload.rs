@@ -36,6 +36,10 @@ pub(crate) struct Reloader {
     /// The settings in use, which only an applied setting changes.
     running: tokio::sync::Mutex<Config>,
     store: Arc<Store>,
+    /// The TLS certificate source, with `[tls]`: a reload reads the
+    /// certificate again where the source stays on this machine (bead
+    /// mimid-1wgh.140.9).
+    tls: Option<Arc<crate::tls::Tls>>,
 }
 
 impl std::fmt::Debug for Reloader {
@@ -52,13 +56,51 @@ impl std::fmt::Debug for Reloader {
 impl Reloader {
     /// Reading `path` again, with `config` as the settings in use and
     /// `store` as the store they are applied to.
-    pub(crate) fn new(path: PathBuf, config: &Config, store: Arc<Store>) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        config: &Config,
+        store: Arc<Store>,
+        tls: Option<Arc<crate::tls::Tls>>,
+    ) -> Self {
         Self {
             path,
             running: tokio::sync::Mutex::new(config.clone()),
             store,
+            tls,
         }
     }
+}
+
+/// Logs what one [`Reload::reload`] did, for a caller with nobody to
+/// answer (bead mimid-1wgh.140.10).
+///
+/// IRC's REHASH answers the user who asked, a NOTICE per setting and
+/// then 382, or a NOTICE saying what was refused. A signal has no such
+/// user, so the same [`Reloaded`] goes to the log instead.
+///
+/// `failed` is logged as the one-line reason [`Reloaded`] carries and
+/// never as an error with its source chain: the chain of
+/// `ConfigError::Parse` quotes the line the `toml` parser stumbled on,
+/// which can be `[tls.acme.acme_dns] password` (§7.38; AGENTS.md
+/// "secrets never reach logs"). `Reloader::reload` has already reduced
+/// it to that line for the same reason.
+pub fn log_reloaded(asked_by: &str, reloaded: &Reloaded) {
+    if let Some(why) = &reloaded.failed {
+        tracing::warn!(
+            name: "config_reload_refused",
+            asked_by,
+            reason = why,
+            "the configuration was not read again; the settings in use are unchanged"
+        );
+        return;
+    }
+    tracing::info!(
+        name: "config_reloaded",
+        asked_by,
+        applied = reloaded.applied.join(","),
+        needs_restart = reloaded.needs_restart.join(","),
+        "the configuration was read again"
+    );
 }
 
 impl Reload for Reloader {
@@ -110,8 +152,116 @@ impl Reload for Reloader {
                     "settings read again from the configuration file are in use"
                 );
             }
-            let names = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect();
-            Reloaded::new(names(&changes.applied), names(&changes.needs_restart))
+            let names =
+                |keys: &[&str]| -> Vec<String> { keys.iter().map(|k| (*k).to_owned()).collect() };
+            let mut applied = names(&changes.applied);
+            // Modern's "REHASH message": a rehash "may include other
+            // data, such as modules or TLS certificates", and the
+            // certificate is the reload an operator wants after their
+            // certbot has written a new pair (bead mimid-1wgh.140.9).
+            // Only the sources that stay on this machine are asked,
+            // which `Tls::reload_certificate_if_local` decides and says
+            // why. A certificate that could not be read is logged there
+            // and left out of `applied`: the settings were read, so the
+            // reload did not fail, and the certificate in use is the one
+            // that was in use before.
+            if let Some(tls) = &self.tls
+                && let Some(reloaded) = tls.reload_certificate_if_local().await
+            {
+                match reloaded {
+                    Ok(()) => applied.push("[tls] certificate".to_owned()),
+                    Err(error) => tracing::warn!(
+                        name: "agent_certificate_reload_refused",
+                        error = &error as &dyn std::error::Error,
+                        "the TLS certificate could not be read again; the old one stays in use"
+                    ),
+                }
+            }
+            Reloaded::new(applied, names(&changes.needs_restart))
         })
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use std::io::Write;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    /// A `tracing` writer into a shared buffer.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn logged(reloaded: &Reloaded) -> String {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || log_reloaded("SIGHUP", reloaded));
+        let bytes = capture
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        String::from_utf8(bytes).expect("UTF-8")
+    }
+
+    /// A signal has nobody to answer, so what REHASH would have said in
+    /// NOTICEs goes to the log instead (bead mimid-1wgh.140.10).
+    #[test]
+    fn a_reload_asked_for_by_signal_is_logged() {
+        let said = logged(&Reloaded::new(
+            vec!["[jmap] listen".to_owned()],
+            vec!["[irc] listen".to_owned()],
+        ));
+        // The `fmt` layer renders the message and the fields; the
+        // event's own name is metadata it does not print.
+        assert!(said.contains("the configuration was read again"), "{said}");
+        assert!(said.contains("asked_by=\"SIGHUP\""), "{said}");
+        assert!(said.contains("[jmap] listen"), "{said}");
+        assert!(said.contains("[irc] listen"), "{said}");
+        assert!(
+            !said.contains("WARN"),
+            "a reload that read the file: {said}"
+        );
+    }
+
+    /// A refusal carries the one line `Reloaded` holds and nothing
+    /// around it: the source chain of a parse failure quotes the line the
+    /// parser stumbled on, which can be `[tls.acme.acme_dns] password`
+    /// (AGENTS.md "secrets never reach logs").
+    #[test]
+    fn a_refused_reload_logs_the_reason_and_no_more() {
+        let said = logged(&Reloaded::failed("the file could not be parsed"));
+        // The `fmt` layer renders the message and the fields; the
+        // event's own name is metadata it does not print.
+        assert!(said.contains("WARN"), "{said}");
+        assert!(said.contains("was not read again"), "{said}");
+        assert!(
+            said.contains("reason=\"the file could not be parsed\""),
+            "{said}"
+        );
+        assert!(!said.contains("password"), "{said}");
+        assert!(
+            !said.contains("the configuration was read again"),
+            "not both lines: {said}"
+        );
     }
 }

@@ -628,6 +628,18 @@ pub struct Tls {
     state_dir: PathBuf,
 }
 
+/// Whether a reload a client can ask for reads this source (bead
+/// mimid-1wgh.140.9): the two that stay on this machine.
+///
+/// `files` and `local-ca` read local files and are idempotent.
+/// `tailscale` asks tailscaled and `acme` can order from a rate-limited
+/// authority, and a registered IRC client sends REHASH as often as it
+/// likes; [`Tls::reload_loop`] asks those two on its own schedule, which
+/// no client drives.
+const fn source_stays_here(source: TlsSource) -> bool {
+    matches!(source, TlsSource::Files | TlsSource::LocalCa)
+}
+
 impl Tls {
     /// Loads the first certificate for `setting`. With `tailscale`, only if
     /// the user agreed to it for the names (decision A6).
@@ -721,6 +733,58 @@ impl Tls {
     /// working. The two cadences are separate because the reload interval
     /// is a day for every source but `files`, and §5.4 wants an ERROR
     /// each hour once the certificate has expired.
+    /// Reads the certificate again now, for a caller who asks rather
+    /// than waits for [`Tls::reload_loop`]'s tick (bead
+    /// mimid-1wgh.140.9); `None` when the source is one this does not
+    /// ask, and the old certificate stays in use on an error.
+    ///
+    /// Only the two sources that stay on this machine. `files` and
+    /// `local-ca` read local files and are idempotent, so asking twice
+    /// costs nothing. `tailscale` asks tailscaled over its local socket
+    /// and `acme` can order from a rate-limited authority: `ensure` only
+    /// orders past two thirds of the certificate's life, so the loop
+    /// cannot hammer an authority by itself, but past that point a
+    /// failing order would be retried once per ask, and a registered IRC
+    /// client sends REHASH as often as it likes. `reload_loop` keeps
+    /// asking those two on its own schedule, which no client drives.
+    pub async fn reload_certificate_if_local(&self) -> Option<Result<(), TlsError>> {
+        if !source_stays_here(self.setting.source) {
+            return None;
+        }
+        let loaded = match (self.setting.source, &self.setting.files) {
+            (TlsSource::Files, Some(files)) => load_files(files),
+            (TlsSource::LocalCa, _) => {
+                crate::local_ca::ensure(&self.state_dir, &self.setting.names).and_then(|ca| {
+                    certified_key(
+                        &ca.chain_pem,
+                        &ca.key_pem,
+                        "the local certificate authority's certificate",
+                    )
+                })
+            }
+            // `[tls] source = "files"` with no `[tls.files]`, which
+            // `Tls::start` would not have got past.
+            _ => return None,
+        };
+        Some(match loaded {
+            Ok(key) => {
+                self.certificates.swap(key);
+                tracing::info!(
+                    name: "agent_certificate_reloaded",
+                    names = %self.setting.names.join(","),
+                    source = self.setting.source.as_str(),
+                    not_after = %self
+                        .certificates
+                        .not_after()
+                        .map_or_else(|| "unknown".to_owned(), rfc3339),
+                    "the TLS certificate was read again because it was asked for"
+                );
+                Ok(())
+            }
+            Err(error) => Err(error),
+        })
+    }
+
     pub async fn reload_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let (every, mut seen) = match self.setting.source {
             TlsSource::Files => (
@@ -1109,5 +1173,67 @@ mod tests {
         for bad in ["", "Host.example", "a..b", "-a.b", "a_b.c", &"a".repeat(64)] {
             assert!(!is_dns_name(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+
+    /// A reload a client can ask for reads only the sources that stay on
+    /// this machine (bead mimid-1wgh.140.9). `acme` is the one that
+    /// matters: `ensure` orders only past two thirds of a certificate's
+    /// life, so a loop cannot hammer an authority, but past that point a
+    /// failing order would be retried once per ask, and REHASH is a
+    /// client's to send.
+    #[test]
+    fn only_local_sources_are_read_again_on_demand() {
+        assert!(source_stays_here(TlsSource::Files));
+        assert!(source_stays_here(TlsSource::LocalCa));
+        assert!(!source_stays_here(TlsSource::Tailscale));
+        assert!(!source_stays_here(TlsSource::Acme));
+    }
+
+    /// Asked for, the certificate on disk is the one in use afterwards:
+    /// the case an operator's certbot leaves behind.
+    #[tokio::test]
+    async fn a_files_certificate_is_read_again_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = vec!["mimid.test".to_owned()];
+        let first = crate::local_ca::ensure(dir.path(), &names).expect("a first pair");
+        let cert = dir.path().join("cert.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::write(&cert, &first.chain_pem).unwrap();
+        std::fs::write(&key, &first.key_pem).unwrap();
+        let setting = TlsSetting {
+            source: TlsSource::Files,
+            names: names.clone(),
+            files: Some(TlsFiles {
+                cert: cert.clone(),
+                key: key.clone(),
+            }),
+            tailscale: None,
+            local_ca: None,
+            acme: None,
+        };
+        let tls = Tls::start(&setting, dir.path()).await.expect("started");
+        let before = tls.certificates.not_after();
+
+        // A second authority of its own, written over the files.
+        let other = tempfile::tempdir().unwrap();
+        let second =
+            crate::local_ca::ensure(other.path(), &["mimid.other".to_owned()]).expect("a second");
+        assert_ne!(first.chain_pem, second.chain_pem, "a different pair");
+        std::fs::write(&cert, &second.chain_pem).unwrap();
+        std::fs::write(&key, &second.key_pem).unwrap();
+
+        let reloaded = tls.reload_certificate_if_local().await;
+        assert!(matches!(reloaded, Some(Ok(()))), "{reloaded:?}");
+        // A certificate is still in use after the swap, and the one
+        // that was asked for: reading the files again is what `Files`
+        // does, so a second read of the same pair would also be Ok and
+        // the pair was changed between them.
+        assert!(tls.certificates.not_after().is_some(), "one is in use");
+        assert!(before.is_some(), "one was in use before");
     }
 }

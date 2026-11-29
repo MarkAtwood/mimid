@@ -6,7 +6,8 @@
 //! as JSON lines, with each event's stable name in `event`
 //! ([`mimid_telemetry::logging`]). With a `[telemetry]` table the spans,
 //! the events `RUST_LOG` keeps and the metrics also go to an
-//! OpenTelemetry collector ([`mimid_telemetry`]). SIGINT and SIGTERM stop
+//! OpenTelemetry collector ([`mimid_telemetry`]). SIGHUP reloads the
+//! configuration, as REHASH does for a client. SIGINT and SIGTERM stop
 //! it gracefully.
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
 //! <name> | rotate-token` manages the credentials, and `setup tls` asks
@@ -14,14 +15,17 @@
 //!
 //! # Limitations
 //!
-//! - Unix only: SIGTERM, and the token file's mode.
+//! - Unix only: SIGHUP, SIGTERM, and the token file's mode.
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
+use std::sync::Arc;
+
 use mimid_agent::{Config, Daemon};
+use mimid_agent_irc::Reload;
 use mimid_telemetry::Telemetry;
 use mimid_telemetry::logging::{LogFormat, json_subscriber};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -101,7 +105,14 @@ async fn main() -> anyhow::Result<()> {
     let daemon = Daemon::start(&config)
         .await
         .context("starting mimid-agent")?;
-    let served = daemon.serve(signals).await;
+    // The configuration reload without an IRC client (bead
+    // mimid-1wgh.140.10): a daemon with `[jmap]` only has no REHASH,
+    // because that verb is the IRC front end's.
+    let reloads = hangup_reloads(daemon.reloader());
+    let served = tokio::select! {
+        served = daemon.serve(signals) => served,
+        () = reloads => unreachable!("the reload loop does not end"),
+    };
     // Whatever the daemon ended with: the buffered spans and records are
     // the account of how it ended.
     for failure in telemetry.shutdown() {
@@ -132,6 +143,52 @@ async fn main() -> anyhow::Result<()> {
 /// If a handler cannot be installed, logs the failure and waits for the
 /// other signal only; if neither can be, never resolves, so the daemon
 /// keeps running rather than exiting at once.
+/// Installs the SIGHUP handler and reloads the configuration on every
+/// one, logging what each did (bead mimid-1wgh.140.10). Never returns:
+/// a daemon reloads as often as it is asked to.
+///
+/// Every other daemon reloads on SIGHUP, and IRC's REHASH is the only
+/// other way to ask here, so without this a daemon with `[jmap]` only
+/// has no reload at all. `reloader` is `None` when the configuration
+/// came from code rather than a file, and then a SIGHUP is logged and
+/// nothing is read.
+///
+/// If the handler cannot be installed, logs the failure and never
+/// resolves, as [`shutdown_signal`] does for its own.
+fn hangup_reloads(reloader: Option<Arc<dyn Reload>>) -> impl Future<Output = ()> {
+    let hangup = match signal(SignalKind::hangup()) {
+        Ok(signal) => Some(signal),
+        Err(error) => {
+            tracing::error!(
+                name: "hangup_signal_unavailable",
+                error = &error as &dyn std::error::Error,
+                signal = "SIGHUP",
+                "cannot listen for the signal; the configuration reload on it is disabled"
+            );
+            None
+        }
+    };
+    async move {
+        let Some(mut hangup) = hangup else {
+            return std::future::pending::<()>().await;
+        };
+        loop {
+            hangup.recv().await;
+            match &reloader {
+                Some(reloader) => {
+                    let reloaded = reloader.reload().await;
+                    mimid_agent::log_reloaded("SIGHUP", &reloaded);
+                }
+                None => tracing::warn!(
+                    name: "config_reload_without_a_file",
+                    asked_by = "SIGHUP",
+                    "this configuration did not come from a file; nothing to read again"
+                ),
+            }
+        }
+    }
+}
+
 fn shutdown_signal() -> impl Future<Output = ()> {
     let install = |kind: SignalKind, name: &'static str| match signal(kind) {
         Ok(signal) => Some(signal),

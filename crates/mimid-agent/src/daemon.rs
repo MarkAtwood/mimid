@@ -50,6 +50,11 @@ pub struct Daemon {
     /// The plain-HTTP listener that serves the CA setup page and nothing
     /// else, with `[tls.local-ca] bootstrap` (decision mimid-1wgh.127).
     ca_bootstrap: Option<(TcpListener, SocketAddr, Arc<http::CaPage>)>,
+    /// The configuration reload, when the configuration came from a
+    /// file: IRC's REHASH and the SIGHUP of bead mimid-1wgh.140.10 are
+    /// the two ways to ask for it, and a daemon with `[jmap]` only has
+    /// no REHASH, so it is built whether or not `[irc]` is on.
+    reload: Option<Arc<crate::reload::Reloader>>,
     /// The plaintext store the front ends share; its sync is the loop's.
     store: Arc<Store>,
     /// The credentials every front end checks logins against.
@@ -412,6 +417,17 @@ impl Daemon {
             }
             _ => None,
         };
+        // §7.38: the reload reads the file this configuration came from. A
+        // configuration built in code has none, as an embedder's and
+        // every test's do, and then there is nothing to read again.
+        let reload = config.loaded_from().map(|path| {
+            Arc::new(crate::reload::Reloader::new(
+                path.to_owned(),
+                config,
+                Arc::clone(&store),
+                tls.clone(),
+            ))
+        });
         let irc = match &config.irc {
             Some(setting) => {
                 // docs/design/frontend-auth.md §4.1: the IRC client's PASS
@@ -442,12 +458,8 @@ impl Daemon {
                 // REHASH that says there is nothing to read; which
                 // settings can be taken and which cannot is the
                 // `reload` module's, not the front end's.
-                if let Some(path) = config.loaded_from() {
-                    irc.enable_rehash(Arc::new(crate::reload::Reloader::new(
-                        path.to_owned(),
-                        config,
-                        Arc::clone(&store),
-                    )) as Arc<dyn mimid_agent_irc::Reload>);
+                if let Some(reload) = &reload {
+                    irc.enable_rehash(Arc::clone(reload) as Arc<dyn mimid_agent_irc::Reload>);
                 }
                 // client-survey.md §10 S4: push on by default, with its own
                 // switch; the subscriptions in the agent's database.
@@ -467,6 +479,7 @@ impl Daemon {
             tailnet: tailnet.is_some(),
             ca_bootstrap,
             tls,
+            reload,
             store,
             credentials,
             stop,
@@ -521,6 +534,20 @@ impl Daemon {
     /// serves.
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// The configuration reload, for a caller that asks for one on a
+    /// signal (bead mimid-1wgh.140.10); `None` when the configuration
+    /// came from code rather than a file and there is nothing to read
+    /// again.
+    ///
+    /// IRC's REHASH is the other way to ask, and a daemon with `[jmap]`
+    /// only has no REHASH, so this is the only reload such a daemon has.
+    #[must_use]
+    pub fn reloader(&self) -> Option<Arc<dyn mimid_agent_irc::Reload>> {
+        self.reload
+            .as_ref()
+            .map(|reload| Arc::clone(reload) as Arc<dyn mimid_agent_irc::Reload>)
     }
 
     /// The Web Push subscriptions its pushing front ends share; `None`

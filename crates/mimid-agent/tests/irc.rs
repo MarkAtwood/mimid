@@ -348,7 +348,7 @@ async fn registration_queries_and_refusals() {
              draft/message-redaction draft/metadata-2=max-subs=20,max-keys=0 \
              draft/read-marker echo-message extended-join message-tags \
              multi-prefix sasl=PLAIN,SCRAM-SHA-256 server-time soju.im/account-required \
-             soju.im/webpush standard-replies"
+             soju.im/webpush standard-replies userhost-in-names"
         )
     );
     irc.send(&format!("PASS {token}")).await;
@@ -1659,6 +1659,173 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     a.send("METADATA").await;
     let short = a.until("461", |m| m.command == "461").await;
     assert_eq!(short.params[1], "METADATA", "{}", short.raw);
+
+    alice.stop().await;
+}
+
+/// A user URI arrives from a peer's MLS credential and nothing between
+/// there and the wire bounds its length or keeps it writable (bead
+/// mimid-1wgh.140.11), so the four lines that carry one are bounded:
+/// 311's realname, 314's, 352's trailing and 330's account.
+///
+/// The test client asserts 512 octets on every line it reads, so an
+/// unbounded write fails the test by itself. 330 is the one that cannot
+/// be cut: its account is a middle parameter, and `Out::to_wire` writes
+/// an unwritable middle parameter as `*`, which would claim an account
+/// literally named `*` -- so the numeric is left out instead (decision
+/// mimid-1wgh.150).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_uri_cannot_overrun_or_split_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+
+    // Two URIs a credential could hold that no check here rejects: one
+    // far longer than a line, and one with a space in its local part.
+    let long = format!("mimi://far.example/u/{}", "x".repeat(600));
+    let spaced = "mimi://far.example/u/bob smith";
+    let room: Room = serde_json::from_value(json!({
+        "key": alice.store.new_key(),
+        "uri": "mimi://a.example/r/wide",
+        "name": "wide",
+        "status": "active",
+        "participants": [
+            {"user": ALICE, "role": 1},
+            {"user": long, "role": 2},
+            {"user": spaced, "role": 2},
+        ],
+        "roleNames": {"1": "admin", "2": "member"},
+    }))
+    .unwrap();
+    {
+        let agent = alice.store.agent().lock().await;
+        alice.store.state().insert_room(room);
+        alice.store.save().await.unwrap();
+        drop(agent);
+    }
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &["userhost-in-names"]).await;
+    let joined = a.sync().await;
+
+    // NAMES shows three members and no line is over the limit, which the
+    // client checks as it reads.
+    let names: Vec<String> = numerics(&joined, "353")
+        .iter()
+        .flat_map(|m| {
+            m.text()
+                .split(' ')
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(names.len(), 3, "{names:#?}");
+    // Every mask is carried, because its parts are cut at the source
+    // rather than the whole being refused here.
+    let masks = names.iter().filter(|n| n.contains('@')).count();
+    assert_eq!(masks, 3, "{names:#?}");
+    assert!(
+        names.iter().all(|n| n.len() <= 1 + 30 + 1 + 64 + 1 + 64),
+        "a mask is nick!user@host within its bounds: {names:#?}"
+    );
+
+    // WHO of the channel: three replies, none of them overrunning.
+    a.send("WHO #wide").await;
+    let said = a.sync().await;
+    let nicks: Vec<String> = numerics(&said, "352")
+        .iter()
+        .map(|m| m.params[5].clone())
+        .collect();
+    assert_eq!(nicks.len(), 3, "{said:#?}");
+
+    // WHOIS and WHOWAS of each, by nick: the long URI cannot be sent as
+    // a target at all, since the line holding it is itself over 512.
+    // Each answers one 311 and one 314, and 330 only where the URI can
+    // be written as an account, which neither the long one nor the one
+    // with a space can.
+    for nick in nicks {
+        a.send(&format!("WHOIS {nick}")).await;
+        let said = a.sync().await;
+        assert_eq!(numerics(&said, "311").len(), 1, "{nick}: {said:#?}");
+        assert_eq!(
+            numerics(&said, "330").len(),
+            usize::from(nick == ALICE_NICK),
+            "{nick}: {said:#?}"
+        );
+        a.send(&format!("WHOWAS {nick}")).await;
+        let said = a.sync().await;
+        assert_eq!(numerics(&said, "314").len(), 1, "{nick}: {said:#?}");
+    }
+
+    // And the long URI as a target is refused for the line's length, not
+    // answered: 417, which the parser gives before any verb.
+    a.send(&format!("WHOIS {long}")).await;
+    let said = a.sync().await;
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert_eq!(said[0].command, "417", "{}", said[0].raw);
+
+    alice.stop().await;
+}
+
+/// `userhost-in-names` puts each member's full mask in 353 where the
+/// nick alone was (bead mimid-1wgh.140.12), which carries the MIMI
+/// identity into NAMES as `extended-join` and `account-tag` carry it
+/// elsewhere.
+///
+/// Oracle: ~/PROJECT/IETF/specs/ircv3-userhost-in-names.md, that with
+/// the capability 353 holds "the full nick!user@host" and the prefix
+/// stays where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn userhost_in_names_carries_the_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+
+    let names_of = |said: &[Msg]| -> Vec<String> {
+        numerics(said, "353")
+            .iter()
+            .flat_map(|m| {
+                m.text()
+                    .split(' ')
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    // Without the capability, the nick alone, as before.
+    let (mut plain, _) = Irc::register(alice.irc, &alice.token, "alice", &[]).await;
+    plain.send("JOIN #lobby").await;
+    joined(&mut plain, ALICE_MASK, "#lobby").await;
+    plain.send("NAMES #lobby").await;
+    let said = plain.sync().await;
+    assert_eq!(names_of(&said), [format!("@{ALICE_NICK}")], "{said:#?}");
+
+    // With it, the mask, under the same prefix.
+    let (mut full, _) =
+        Irc::register(alice.irc, &alice.token, "alice", &["userhost-in-names"]).await;
+    full.sync().await;
+    full.send("NAMES #lobby").await;
+    let said = full.sync().await;
+    assert_eq!(
+        names_of(&said),
+        [format!("@{ALICE_MASK}")],
+        "the full mask: {said:#?}"
+    );
+    assert!(ALICE_MASK.contains('@'), "which is a mask: {ALICE_MASK}");
+
+    // The capability is acknowledged and listed.
+    full.send("CAP LIST").await;
+    let said = full.sync().await;
+    let listed = said
+        .iter()
+        .find(|m| m.command == "CAP" && m.params[1] == "LIST")
+        .expect("a CAP LIST reply");
+    assert!(
+        listed.text().split(' ').any(|c| c == "userhost-in-names"),
+        "{}",
+        listed.raw
+    );
 
     alice.stop().await;
 }

@@ -276,6 +276,7 @@ mod https;
 pub mod local_ca;
 mod push;
 mod reload;
+pub use reload::log_reloaded;
 pub mod tailnet;
 pub mod tls;
 pub mod token;

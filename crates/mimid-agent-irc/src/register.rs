@@ -61,7 +61,7 @@ use mimid_agent_store::credentials::Login;
 /// ircv3-utf8-only.md defines an ISUPPORT token, which [`isupport`]
 /// sends. What that document gives this front end is the `INVALID_UTF8`
 /// reply code (`Session::on_line`).
-pub const CAPS: [&str; 16] = [
+pub const CAPS: [&str; 17] = [
     "account-tag",
     "batch",
     "draft/chathistory",
@@ -78,6 +78,7 @@ pub const CAPS: [&str; 16] = [
     "soju.im/account-required",
     "soju.im/webpush",
     "standard-replies",
+    "userhost-in-names",
 ];
 
 /// The 005 tokens (docs/design/agent-frontends.md §4 "Capabilities in
@@ -363,6 +364,7 @@ impl Session {
                     ("sasl", self.caps.sasl),
                     ("server-time", self.caps.server_time),
                     ("standard-replies", self.caps.standard_replies),
+                    ("userhost-in-names", self.caps.userhost_in_names),
                 ] {
                     if enabled {
                         on.push(cap);
@@ -411,6 +413,9 @@ impl Session {
                         "account-tag" => caps.account_tag = on,
                         "extended-join" => caps.extended_join = on,
                         "standard-replies" => caps.standard_replies = on,
+                        // ircv3-userhost-in-names.md: 353 carries each
+                        // member's full mask (bead mimid-1wgh.140.12).
+                        "userhost-in-names" => caps.userhost_in_names = on,
                         _ => known = false,
                     }
                 }
@@ -636,6 +641,7 @@ mod tests {
                 "soju.im/account-required",
                 "soju.im/webpush",
                 "standard-replies",
+                "userhost-in-names",
             ]
         );
         let mut sorted = CAPS;

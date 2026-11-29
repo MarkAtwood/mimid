@@ -283,6 +283,7 @@ pub(crate) struct Caps {
     pub(crate) extended_join: bool,
     pub(crate) standard_replies: bool,
     pub(crate) metadata: bool,
+    pub(crate) userhost_in_names: bool,
 }
 
 impl Caps {
