@@ -501,6 +501,61 @@ impl Session {
                     }
                 }
             }
+            // Modern §"STATS message": "STATS <query> [<server>]",
+            // where the query "may be given by any single letter which
+            // is only checked by the destination server". Every reply
+            // ends in 219 RPL_ENDOFSTATS, "<stats letter> :End of
+            // STATS report" (RFC 2812 §5.2), and a letter this agent
+            // has nothing for is that line alone: an empty report is a
+            // valid reply, and 421 is for a command the server does not
+            // know.
+            //
+            // ONLY `u` SO FAR, and the reason is the formats. Modern's
+            // conventional letters are c, h, i, k, l, m, o, u and y. Of
+            // those, `l` wants RPL_STATSLINKINFO's "<sendq> <sent
+            // messages> <sent Kbytes> <received messages> <received
+            // Kbytes>" and `m` wants RPL_STATSCOMMANDS' "<count> <byte
+            // count> <remote count>"; this front end counts none of
+            // them, and filling them with zeros would report measured
+            // figures it never measured. The rest describe a server
+            // link, a connection class or an operator block, none of
+            // which exist here.
+            //
+            // The agent's own state -- rooms, outbox depth, groups out
+            // of sync, the last sync -- has no conventional letter, and
+            // no numeric in this project's references carries free text
+            // for one: 249 RPL_STATSDEBUG, which servers use for it, is
+            // in neither RFC 2812 nor Modern's numerics. Choosing one
+            // is bead mimid-1wgh.138.1's to decide rather than this
+            // commit's to invent.
+            "STATS" => {
+                let Some(query) = line.param(0).map(str::to_owned) else {
+                    self.numeric("461", &["STATS", "Not enough parameters"]);
+                    return;
+                };
+                let server = self.shared.server.clone();
+                if let Some(target) = line.param(1)
+                    && !target.eq_ignore_ascii_case(&server)
+                {
+                    self.numeric("402", &[target, "No such server"]);
+                    return;
+                }
+                if query == "u" {
+                    // RPL_STATSUPTIME, RFC 2812 §5.2: ":Server Up %d
+                    // days %d:%02d:%02d", one trailing parameter.
+                    let secs =
+                        crate::render::now_ms().saturating_sub(self.shared.started_ms) / 1000;
+                    let text = format!(
+                        "Server Up {} days {}:{:02}:{:02}",
+                        secs / 86_400,
+                        (secs % 86_400) / 3_600,
+                        (secs % 3_600) / 60,
+                        secs % 60
+                    );
+                    self.numeric("242", &[&text]);
+                }
+                self.numeric("219", &[&query, "End of STATS report"]);
+            }
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric

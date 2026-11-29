@@ -43,6 +43,9 @@ pub(crate) struct Shared {
     pong_within: Duration,
     /// When the front end started, for 003.
     pub(crate) created: String,
+    /// The same instant in milliseconds, for `STATS u`, which reports a
+    /// duration where 003 reports a date.
+    pub(crate) started_ms: u64,
     /// The reason of the user's last PART of each room on any connection,
     /// by room key, for the PART the other connections show (§7.16). MIMI
     /// carries no reason for a leave, so it reaches no one else.
@@ -114,6 +117,7 @@ impl Shared {
             ping_after: options.ping_after,
             pong_within: options.pong_within,
             created: mimid_agent_store::convert::utc_date(crate::render::now_ms()),
+            started_ms: crate::render::now_ms(),
             part_reasons: Mutex::new(HashMap::new()),
             web_push: std::sync::OnceLock::new(),
             peer_identity: std::sync::OnceLock::new(),

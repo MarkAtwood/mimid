@@ -1483,3 +1483,56 @@ async fn trace_names_this_connection_and_the_service() {
 
     alice.stop().await;
 }
+
+/// STATS answers `u` and ends every report, including one it has
+/// nothing for.
+///
+/// Oracles: Modern §"STATS message" for the shape and the conventional
+/// letters, RFC 2812 §5.2 for 219 "<stats letter> :End of STATS report"
+/// and 242 ":Server Up %d days %d:%02d:%02d".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stats_reports_uptime_and_always_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    a.send("STATS u").await;
+    let replies = a.sync().await;
+    let up = replies
+        .iter()
+        .find(|m| m.command == "242")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(
+        up.text().starts_with("Server Up ") && up.text().contains(" days "),
+        "the RFC's wording: {up:#?}"
+    );
+    let end = replies
+        .iter()
+        .find(|m| m.command == "219")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(end.params[1], "u", "the letter is echoed: {end:#?}");
+
+    // A letter this agent has nothing for is an empty report, not 421:
+    // the server knows STATS, and the query is server-defined.
+    a.send("STATS k").await;
+    let replies = a.sync().await;
+    assert!(!replies.iter().any(|m| m.command == "421"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "242"), "{replies:#?}");
+    let end = replies
+        .iter()
+        .find(|m| m.command == "219")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert_eq!(end.params[1], "k", "{end:#?}");
+
+    // No query at all, and a query for another server.
+    a.send("STATS").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "461"), "{replies:#?}");
+    a.send("STATS u irc.example").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "402"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "242"), "{replies:#?}");
+
+    alice.stop().await;
+}
