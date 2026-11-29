@@ -2478,7 +2478,13 @@ Added on 2026-11-20:
       only by a client typing the command by hand. The name carries
       `max-subs` and `max-keys=0`, which says what SET's refusal says;
       `before-connect` is not offered, so a client waits until it has
-      registered. The oracle for the shapes is
+      registered. The keys served are `identity` and `display-name` for
+      a user and `display-name` for a channel (mimid-i0id.15): a nick is
+      the user URI's local part and a channel name is the room's name
+      with every character IRC cannot carry filtered out, so in both
+      cases the key carries the name itself, which is what the
+      registry's own description of it is for. The oracle for the shapes
+      is
       ~/PROJECT/IETF/specs/ircv3-metadata.md, and for the nine failure
       codes the registry beside it,
       ircv3-registry-standard-replies.yml. Goguma works without this

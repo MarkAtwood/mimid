@@ -30,8 +30,9 @@
 //!   REDACT_FORBIDDEN`.
 //! - `CHATHISTORY` ([`crate::history`]), `MARKREAD` ([`crate::markread`])
 //!   and `WEBPUSH` ([`crate::webpush`]), `METADATA` (draft/metadata-2,
-//!   read only: the `identity` key, whose value meshIRCd shapes) and
-//!   `MIMID` (the service's commands as a raw verb).
+//!   read only: `display-name` for a user and a channel, and
+//!   `identity`, whose value meshIRCd shapes) and `MIMID` (the
+//!   service's commands as a raw verb).
 //! - `+reply` is read where `+draft/reply` is absent.
 //! - `NOTICE` is never answered with an error (docs/irc-lessons.md
 //!   "NOTICE"); to a channel it is sent as a plain message.
@@ -292,12 +293,20 @@ fn is_action(ctcp: &str) -> bool {
         .is_some_and(|(verb, _)| verb.eq_ignore_ascii_case("ACTION"))
 }
 
-/// The metadata keys this front end serves
-/// (~/PROJECT/IETF/specs/ircv3-metadata.md), in the order `LIST`
-/// answers them. `identity` is not a key the IRCv3 registry lists:
-/// decision mimid-1wgh.157 keeps meshIRCd's name rather than inventing
-/// a prefixed one, so that one key answers for both servers.
-const METADATA_KEYS: [&str; 1] = ["identity"];
+/// The metadata keys this front end serves for a user, in the order
+/// `LIST` answers them (~/PROJECT/IETF/specs/ircv3-metadata.md).
+///
+/// `display-name` is the IRCv3 registry's user key of that name
+/// (ircv3-registry-metadata-keys.yml; bead mimid-i0id.15). `identity`
+/// is not a key the registry lists at all: decision mimid-1wgh.157
+/// keeps meshIRCd's name rather than inventing a prefixed one, so that
+/// one key answers for both servers.
+const USER_METADATA_KEYS: [&str; 2] = ["display-name", "identity"];
+
+/// The metadata keys this front end serves for a channel. The registry
+/// lists `avatar` beside this one; no room record holds an image
+/// (mimid-jzdg).
+const CHANNEL_METADATA_KEYS: [&str; 1] = ["display-name"];
 
 /// What a connection may subscribe to, advertised as the capability's
 /// `max-subs` token. The spec bounds neither the list nor a key's
@@ -336,6 +345,15 @@ impl MetaTarget {
         match self {
             Self::User { nick, .. } => nick,
             Self::Channel { name, .. } => name,
+        }
+    }
+
+    /// The keys a target of this kind can have: the registry's keys are
+    /// a user's or a channel's and not both.
+    fn keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::User { .. } => &USER_METADATA_KEYS,
+            Self::Channel { .. } => &CHANNEL_METADATA_KEYS,
         }
     }
 }
@@ -1941,7 +1959,9 @@ impl Session {
     /// comes from the MLS leaf credential and not from the client
     /// (mimid-5ltz).
     ///
-    /// The value of `identity` is a minimal DID document,
+    /// The keys are [`USER_METADATA_KEYS`] and
+    /// [`CHANNEL_METADATA_KEYS`]. The value of `identity` is a minimal
+    /// DID document,
     /// `{"id":"<did>"}`: meshIRCd's is the whole JSON-LD document its
     /// client set, while mimid has only the DID, because the document
     /// lives in the did:webvh log the agent verified and does not
@@ -2010,7 +2030,7 @@ impl Session {
             return;
         };
         let batch = self.open_batch("metadata", &[what.shown()], None);
-        for key in METADATA_KEYS {
+        for key in what.keys() {
             if let Some(value) = self.metadata_value(&what, key) {
                 self.metadata_key_value(what.shown(), key, &value, batch.as_deref());
             }
@@ -2071,7 +2091,7 @@ impl Session {
             self.metadata_subs.insert(key.clone());
             done.push(key.clone());
         }
-        self.metadata_keys_numeric("770", &done);
+        self.metadata_keys_numeric("770", &done, None);
     }
 
     /// `METADATA * UNSUB <key>...`. A key not subscribed to is still
@@ -2093,7 +2113,7 @@ impl Session {
             self.metadata_subs.remove(key);
             done.push(key.clone());
         }
-        self.metadata_keys_numeric("771", &done);
+        self.metadata_keys_numeric("771", &done, None);
     }
 
     /// `METADATA * SUBS`: a `metadata-subs` batch, empty when this
@@ -2101,10 +2121,7 @@ impl Session {
     fn metadata_subs_list(&mut self) {
         let batch = self.open_batch("metadata-subs", &[], None);
         let subscribed: Vec<String> = self.metadata_subs.iter().cloned().collect();
-        if !subscribed.is_empty() {
-            let keys: Vec<&str> = subscribed.iter().map(String::as_str).collect();
-            self.metadata_numeric("772", &keys, batch.as_deref());
-        }
+        self.metadata_keys_numeric("772", &subscribed, batch.as_deref());
         self.close_batch(batch);
     }
 
@@ -2151,7 +2168,7 @@ impl Session {
         let nick = self.shared.names().identity(&uri).nick;
         let me = MetaTarget::User { uri, nick };
         let batch = self.open_batch("metadata", &[me.shown()], None);
-        for key in METADATA_KEYS {
+        for key in me.keys() {
             if let Some(value) = self.metadata_value(&me, key) {
                 self.metadata_message(me.shown(), key, &value, batch.as_deref());
             }
@@ -2195,25 +2212,44 @@ impl Session {
         None
     }
 
-    /// The value of `key` for `what`, if it is set. Channels carry none,
-    /// and neither does the service.
+    /// The value of `key` for `what`, if it is set. The service has a
+    /// nick and no keys.
+    ///
+    /// The state guard is dropped before the caller writes anything.
     fn metadata_value(&mut self, what: &MetaTarget, key: &str) -> Option<String> {
-        let MetaTarget::User { uri, .. } = what else {
-            return None;
-        };
-        if key != "identity" || uri.is_empty() {
-            return None;
+        match what {
+            MetaTarget::User { uri, .. } if uri.is_empty() => None,
+            MetaTarget::User { uri, .. } => {
+                let state = self.shared.store.state();
+                let person = state
+                    .person_of_user(uri)
+                    .and_then(|person| state.people.get(person))?;
+                match key {
+                    // The name this user gave this person, which is
+                    // what the registry's key is for: a nick is the
+                    // user URI's local part and is no one's name. It is
+                    // local and not something the person published, so
+                    // answering it claims nothing on their behalf.
+                    "display-name" => person.display_name.clone(),
+                    // Only `id`: see [`Session::metadata`].
+                    "identity" => person
+                        .did
+                        .as_ref()
+                        .map(|did| format!("{{\"id\":\"{did}\"}}")),
+                    _ => None,
+                }
+            }
+            // A channel's name is the room's name with everything IRC
+            // cannot carry in one filtered out (`names::new_channel`),
+            // so the room's own name is the one to show.
+            MetaTarget::Channel { room, .. } => {
+                if key != "display-name" {
+                    return None;
+                }
+                let state = self.shared.store.state();
+                state.rooms.get(room).and_then(|room| room.name.clone())
+            }
         }
-        // The guard is dropped before anything is written.
-        let did = {
-            let state = self.shared.store.state();
-            state
-                .person_of_user(uri)
-                .and_then(|person| state.people.get(person))
-                .and_then(|person| person.did.clone())
-        }?;
-        // Only `id`: see [`Session::metadata`].
-        Some(format!("{{\"id\":\"{did}\"}}"))
     }
 
     /// `761 RPL_KEYVALUE`.
@@ -2226,14 +2262,23 @@ impl Session {
         self.metadata_numeric("766", &[shown, key, "key not set"], batch);
     }
 
-    /// `770 RPL_METADATASUBOK` or `771 RPL_METADATAUNSUBOK`, each key a
-    /// parameter of its own, and nothing at all for no key.
-    fn metadata_keys_numeric(&mut self, code: &str, keys: &[String]) {
-        if keys.is_empty() {
-            return;
+    /// `770 RPL_METADATASUBOK`, `771 RPL_METADATAUNSUBOK` or `772
+    /// RPL_METADATASUBS`, each key a parameter of its own and nothing at
+    /// all for no key, over as many lines of `code` as the names take.
+    ///
+    /// A full list is 20 names of 64 octets, which no one line can
+    /// carry, and `SUBS` reports the whole list however it was built up.
+    /// A `SUB` or `UNSUB` is bounded by the command that asked for it,
+    /// but this server's prefix and numeric are longer than the
+    /// client's `METADATA * SUB `, so a command at the line limit is
+    /// answered past it.
+    fn metadata_keys_numeric(&mut self, code: &str, keys: &[String], batch: Option<&str>) {
+        let overhead = format!(":{} {code} {} \r\n", self.shared.server, self.target()).len()
+            + batch.map_or(0, |id| format!("@batch={id} ").len());
+        for group in crate::line::pack_words(keys, crate::line::MAX_LINE.saturating_sub(overhead)) {
+            let params: Vec<&str> = group.split(' ').collect();
+            self.metadata_numeric(code, &params, batch);
         }
-        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-        self.metadata_numeric(code, &keys, None);
     }
 
     /// Queues numeric `code` as [`Session::numeric`] does, in `batch` if
@@ -2245,7 +2290,9 @@ impl Session {
         if let Some(id) = batch {
             out = out.tag("batch", id);
         }
-        self.send(&out);
+        // A value is any string the store holds, so the line is cut to
+        // fit rather than written past the limit.
+        self.send_cut(out);
     }
 
     /// A `METADATA` server message, whose visibility is `*`: the key is
@@ -2265,7 +2312,7 @@ impl Session {
         if let Some(id) = batch {
             out = out.tag("batch", id);
         }
-        self.send(&out);
+        self.send_cut(out);
     }
 
     /// `FAIL METADATA <code>`, in `batch` if there is one. Every code

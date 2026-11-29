@@ -1,0 +1,30 @@
+{
+  "id": "mimid-i0id.15",
+  "title": "IRC: serve the display-name metadata key for users and channels",
+  "description": "`display-name` is a registered IRCv3 metadata key for both a user and a\nchannel (~/PROJECT/IETF/specs/ircv3-registry-metadata-keys.yml), and in\nboth cases its description is this front end's situation exactly:\n\"Alternative name to use instead of a nick for display purposes. Useful\nfor gateways to chat services that allow spaces and other characters in\nnicks. A nick is required for standard protocol level stuff but can be\nless prominent in the UI. May contain emoji.\" Format: any string.\n\nmimid is that gateway twice over, and holds both names already.\n\nA USER's nick is the user URI's local part, cut to NICKLEN with a\n4-character hash suffix when it collides (`names::nick`). It carries no\nname at all. `Person.display_name` is \"the user's name for them, set\nlocally\", which a JMAP Chat client sets through a Contact's displayName\n(mimid-agent-jmap `backend.rs`, `rename_person`). The service's\n`identity \u003cuser\u003e` command already prints it as \"name you gave them\".\n\nA CHANNEL's name is `#` plus the room's name with every character IRC\ncannot carry in a channel name filtered out, then the same truncation\nand suffix (`names::new_channel`). A room called \"Ops Room\" is `#OpsRoom`\nand a room named in Hebrew or with emoji can lose its name entirely and\nfall back to the URI's id part. `Room.name` is the name itself.\n\nWORK: `display-name` beside `identity` for a user, and as a channel's\none key. The keys a target has therefore differ by what the target is,\nwhich the key list must now follow.\n\nNOT the same thing as an avatar (mimid-jzdg): `display_name` is this\nuser's own note about a contact, not something the contact published, so\nserving it claims nothing on their behalf. The code says so where it\nreads the field.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T16:13:25.230657705Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T16:33:46.129387578Z",
+  "started_at": "2026-11-29T16:13:52.973705979Z",
+  "closed_at": "2026-11-29T16:33:46.129387578Z",
+  "close_reason": "Landed: display-name served for a user from Person.display_name and for a channel from Room.name, the key list now following the target's kind as the registry has it. Found and fixed while doing it: 772 reports the whole subscription list, which at both bounds is 1372 octets, so 770, 771 and 772 pack over several lines and a value is cut to fit on a UTF-8 boundary.",
+  "labels": [
+    "irc",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-i0id.15",
+      "depends_on_id": "mimid-i0id",
+      "type": "parent-child",
+      "created_at": "2026-11-29T16:13:25.270886484Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

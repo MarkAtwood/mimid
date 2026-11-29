@@ -1661,6 +1661,204 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     alice.stop().await;
 }
 
+/// `display-name` is the registry's key for exactly what this front end
+/// has to do to a name to make an IRC name of it (bead mimid-i0id.15):
+/// a nick is the user URI's local part, and a channel name is the
+/// room's name with every character IRC cannot carry filtered out. The
+/// key carries the name itself.
+///
+/// Oracle: ~/PROJECT/IETF/specs/ircv3-registry-metadata-keys.yml, which
+/// lists the key for a user and for a channel, "any string" its format
+/// and emoji allowed in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn display_name_carries_the_name_irc_had_to_mangle() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+
+    // A room whose name IRC cannot carry, holding a member this user
+    // has a name of their own for. Written before the connection
+    // registers, because `insert_room` logs no change for the feed to
+    // carry: what shows the channel is the registration's own sweep of
+    // the records.
+    let peer = "mimi://far.example/u/bob";
+    let room: Room = serde_json::from_value(json!({
+        "key": alice.store.new_key(),
+        "uri": "mimi://a.example/r/ops",
+        "name": "Ops Room ⚙",
+        "status": "active",
+        "participants": [{"user": ALICE, "role": 1}, {"user": peer, "role": 2}],
+        "roleNames": {"1": "admin", "2": "member"},
+    }))
+    .unwrap();
+    let bob = {
+        let agent = alice.store.agent().lock().await;
+        alice.store.state().insert_room(room);
+        let bob = alice.store.add_person(
+            alice.store.new_key(),
+            peer,
+            Some("Bob, of far.example".to_owned()),
+        );
+        alice.store.save().await.unwrap();
+        drop(agent);
+        bob
+    };
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &METADATA_CAPS).await;
+    // The sweep of the records runs after 422, so the JOIN lands just
+    // after the burst. Waiting for a PING's answer bounds this on the
+    // other outcome instead of on the JOIN that may never come.
+    let said = a.sync().await;
+    let join = said
+        .iter()
+        .find(|m| m.command == "JOIN")
+        .unwrap_or_else(|| panic!("the room in the records is joined: {said:#?}"));
+    let channel = join.params[0].clone();
+    assert_eq!(
+        channel, "#OpsRoom",
+        "the name IRC could carry: {}",
+        join.raw
+    );
+
+    // The channel's one key is the room's name, emoji and spaces kept.
+    a.send(&format!("METADATA {channel} LIST")).await;
+    let said = a.sync().await;
+    let (_, listed) = batched(&said, "metadata");
+    assert_eq!(listed.len(), 1, "{listed:#?}");
+    assert_eq!(
+        listed[0].params,
+        [ALICE_NICK, &channel, "display-name", "*", "Ops Room ⚙"],
+        "{}",
+        listed[0].raw
+    );
+    assert_eq!(listed[0].command, "761", "{}", listed[0].raw);
+
+    // `identity` is a user's key and not a channel's, so a channel does
+    // not have it rather than refusing it.
+    a.send(&format!("METADATA {channel} GET identity")).await;
+    let said = a.sync().await;
+    let (_, replies) = batched(&said, "metadata");
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    assert_eq!(replies[0].command, "766", "{}", replies[0].raw);
+
+    // A user's `display-name` is the name this user gave them, which the
+    // nick -- the URI's local part -- does not carry.
+    a.send(&format!("METADATA {peer} GET display-name")).await;
+    let said = a.sync().await;
+    let (_, replies) = batched(&said, "metadata");
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    assert_eq!(replies[0].command, "761", "{}", replies[0].raw);
+    assert_eq!(
+        replies[0].params[2..],
+        ["display-name", "*", "Bob, of far.example"],
+        "{}",
+        replies[0].raw
+    );
+    let nick = replies[0].params[1].clone();
+    assert_eq!(
+        nick, "bob-far",
+        "the nick carries no name: {}",
+        replies[0].raw
+    );
+
+    // LIST of that user holds the name and not the DID, which is unset.
+    a.send(&format!("METADATA {nick} LIST")).await;
+    let said = a.sync().await;
+    let (_, listed) = batched(&said, "metadata");
+    assert_eq!(listed.len(), 1, "{listed:#?}");
+    assert_eq!(listed[0].params[2], "display-name", "{}", listed[0].raw);
+
+    // A name is any string, so one longer than a line is cut on a UTF-8
+    // boundary rather than written past the limit, which the test
+    // client asserts on every line it reads.
+    let long = "é".repeat(600);
+    alice.store.rename_person(&bob.key, Some(long.clone()));
+    a.send(&format!("METADATA {nick} GET display-name")).await;
+    let said = a.sync().await;
+    let (_, replies) = batched(&said, "metadata");
+    let shown = replies[0].params[4].clone();
+    assert!(shown.len() < long.len(), "cut: {} octets", shown.len());
+    assert!(long.starts_with(&shown), "a prefix of the name");
+    assert!(
+        shown.ends_with('é'),
+        "cut on a character boundary: {shown:?}"
+    );
+
+    alice.stop().await;
+}
+
+/// A full subscription list -- 20 keys of 64 octets, which are this
+/// server's two bounds -- is 1300 octets of key names, and `SUBS`
+/// reports all of them however they were subscribed to. One numeric
+/// cannot carry that, so 772 holds as many keys as fit and the rest
+/// follow in another, which is what "zero or more `RPL_METADATASUBS`
+/// replies" (~/PROJECT/IETF/specs/ircv3-metadata.md, `SUBS`) allows
+/// for. 770 and 771 are packed the same way: each is bounded by the
+/// command that asked for it, but the server's own prefix and numeric
+/// are longer than the client's `METADATA * SUB `, so a command at the
+/// line limit answers past it.
+///
+/// The 512-octet bound is asserted by the test client on every line it
+/// reads, so this test fails by itself when a line overruns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_subscription_list_is_split_over_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let addr = alice.irc.unwrap();
+    let token = alice.token();
+    let (mut a, _) = Irc::register(addr, &token, ALICE_NICK, &METADATA_CAPS).await;
+
+    // 20 keys of 64 octets each: the longest list this server accepts.
+    // They go in batches of four, because 20 of them do not fit the
+    // line that would ask for them.
+    let keys: Vec<String> = (0..20)
+        .map(|n| format!("k{n:02}{}", "x".repeat(61)))
+        .collect();
+    for key in &keys {
+        assert_eq!(key.len(), 64, "{key}");
+    }
+    for batch in keys.chunks(4) {
+        a.send(&format!("METADATA * SUB {}", batch.join(" "))).await;
+        let said = a.sync().await;
+        assert!(
+            said.iter()
+                .all(|m| m.command != "417" && m.command != "FAIL"),
+            "{said:#?}"
+        );
+        let ok = numerics(&said, "770");
+        let listed: usize = ok.iter().map(|m| m.params.len() - 1).sum();
+        assert_eq!(listed, batch.len(), "{said:#?}");
+    }
+
+    // SUBS reports the whole list, over as many 772 lines as it takes.
+    a.send("METADATA * SUBS").await;
+    let said = a.sync().await;
+    let (_, subs) = batched(&said, "metadata-subs");
+    assert!(subs.len() > 1, "772 is split: {subs:#?}");
+    let listed: Vec<&String> = subs.iter().flat_map(|m| &m.params[1..]).collect();
+    assert_eq!(listed.len(), keys.len(), "every key is named once");
+    assert!(
+        keys.iter().all(|key| listed.contains(&key)),
+        "the keys are the ones subscribed to: {subs:#?}"
+    );
+
+    // And UNSUB takes them back, four at a time for the same reason.
+    for batch in keys.chunks(4) {
+        a.send(&format!("METADATA * UNSUB {}", batch.join(" ")))
+            .await;
+        let said = a.sync().await;
+        let gone = numerics(&said, "771");
+        let listed: usize = gone.iter().map(|m| m.params.len() - 1).sum();
+        assert_eq!(listed, batch.len(), "{said:#?}");
+    }
+    a.send("METADATA * SUBS").await;
+    let said = a.sync().await;
+    let (_, subs) = batched(&said, "metadata-subs");
+    assert!(subs.is_empty(), "{subs:#?}");
+
+    alice.stop().await;
+}
+
 /// The subscription list draft/metadata-2 keeps per connection: SUB,
 /// UNSUB and SUBS over keys this server does not serve, which the spec
 /// requires to be allowed ("The server MUST allow clients to subscribe
