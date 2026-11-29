@@ -151,6 +151,23 @@ impl Identity {
     }
 }
 
+/// The most user URIs this run keeps a nick for (bead mimid-1wgh.144).
+///
+/// A nick is minted and kept for every user named to this front end, and
+/// nothing removes one, so without a ceiling a client could make the
+/// agent hold as many as it has memory for: `WHOIS` of any
+/// syntactically valid user URI mints one, and the connection is the
+/// user's own but is still a socket. The ceiling is high because a user
+/// may legitimately know many people and each entry is a nick and a URI;
+/// it is a bound, not a budget.
+///
+/// Nothing is ever dropped to make room, which decision mimid-1wgh.143
+/// settled for WHOWAS: evicting from the mapping would make `WHOIS`
+/// answer for a nick already in a client's scrollback and then stop.
+/// Past the bound a user not already known is simply not named
+/// ([`Names::may_name`]), so every nick ever shown keeps working.
+pub const MAX_KEPT_NICKS: usize = 10_000;
+
 /// The longest user URI written as an account (decision mimid-1wgh.150).
 ///
 /// A JOIN line under extended-join carries the URI three times — the
@@ -492,6 +509,14 @@ impl Names {
         identity_with_nick(uri, nick)
     }
 
+    /// Whether a nick may be minted for `uri`: it already has one, or
+    /// this run is still under [`MAX_KEPT_NICKS`] (bead mimid-1wgh.144).
+    /// A caller that is told no must not name that user at all.
+    #[must_use]
+    pub fn may_name(&self, uri: &str) -> bool {
+        self.nicks.contains_key(uri) || self.nicks.len() < MAX_KEPT_NICKS
+    }
+
     /// The user URI of `nick`, if it is one given here; `Some("")` for the
     /// service nick.
     #[must_use]
@@ -786,6 +811,34 @@ mod tests {
     use super::*;
 
     const ME: &str = "mimi://a.example/u/alice";
+
+    /// A nick is kept for every user named and never dropped, so the
+    /// mapping has a ceiling (bead mimid-1wgh.144). Past it a user
+    /// already named keeps their nick and a new one is refused, rather
+    /// than anything being evicted to make room (decision
+    /// mimid-1wgh.143).
+    #[test]
+    fn the_nicks_kept_have_a_ceiling() {
+        let mut names = Names::new(ME);
+        let uri = |n: usize| format!("mimi://far.example/u/p{n}");
+        assert!(names.may_name(&uri(0)), "a fresh mapping names anyone");
+        // The own nick is already kept, so this stops one short of the
+        // ceiling counting from zero.
+        let mut n = 0;
+        while names.nicks.len() < MAX_KEPT_NICKS {
+            names.nick(&uri(n));
+            n += 1;
+        }
+        assert!(
+            !names.may_name(&uri(MAX_KEPT_NICKS + 1)),
+            "a user not named yet is refused at the ceiling"
+        );
+        assert!(
+            names.may_name(&uri(0)),
+            "a user already named keeps their nick at the ceiling"
+        );
+        assert!(names.may_name(ME), "and so does the user themself");
+    }
 
     /// Oracles: ~/PROJECT/IETF/specs/ircv3-extended-join.md, the `*`
     /// form "that the user has not logged in to an account";

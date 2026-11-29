@@ -30,7 +30,7 @@ const MAX_READ: usize = MAX_CLIENT_TAGS + MAX_LINE;
 /// Lines read ahead of the session.
 const READ_AHEAD: usize = 16;
 
-/// The software version in 002, 004 and CTCP VERSION.
+/// The software version in 002, 004, 351 and CTCP VERSION.
 pub(crate) const VERSION: &str = concat!("mimid-agent-irc-", env!("CARGO_PKG_VERSION"));
 
 /// What every connection of one front end shares.

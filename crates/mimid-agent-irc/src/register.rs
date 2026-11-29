@@ -269,6 +269,34 @@ impl Session {
         }
     }
 
+    /// The `RPL_ISUPPORT` replies: at the end of registration, and
+    /// again for every `VERSION`, which Modern says a server SHOULD
+    /// answer with one 351 and one or more of these (bead
+    /// mimid-1wgh.140.7). One function so the two cannot drift.
+    pub(crate) fn send_isupport(&mut self) {
+        let server = self.shared.server.clone();
+        let mut tokens = isupport();
+        // §4.6: the ISUPPORT token says the same as the capability, so
+        // it goes too for a matched tailnet node.
+        if self.tailnet.is_some() {
+            tokens.retain(|token| token != "draft/ACCOUNTREQUIRED");
+        }
+        // soju.im/webpush: the VAPID public key, which never changes.
+        if let Some(push) = self.shared.web_push() {
+            tokens.push(format!("VAPID={}", push.vapid_public));
+        }
+        let overhead = format!(
+            ":{server} 005 {} :are supported by this server\r\n",
+            self.target()
+        )
+        .len();
+        for group in pack_words(&tokens, MAX_LINE - overhead) {
+            let mut params: Vec<&str> = group.split(' ').collect();
+            params.push("are supported by this server");
+            self.numeric("005", &params);
+        }
+    }
+
     /// `CAP`, before or after registration.
     pub(crate) fn cap(&mut self, line: &Line) {
         let sub = line.param(0).unwrap_or_default().to_ascii_uppercase();
@@ -550,16 +578,7 @@ impl Session {
         if let Some(push) = self.shared.web_push() {
             tokens.push(format!("VAPID={}", push.vapid_public));
         }
-        let overhead = format!(
-            ":{server} 005 {} :are supported by this server\r\n",
-            me.nick
-        )
-        .len();
-        for group in pack_words(&tokens, MAX_LINE - overhead) {
-            let mut params: Vec<&str> = group.split(' ').collect();
-            params.push("are supported by this server");
-            self.numeric("005", &params);
-        }
+        self.send_isupport();
         self.numeric(
             "900",
             &[

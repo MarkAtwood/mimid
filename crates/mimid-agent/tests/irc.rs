@@ -300,10 +300,11 @@ async fn registration_queries_and_refusals() {
         assert!(!irc.seen.iter().any(|m| m.command == "001"));
     }
     // Before a good PASS nothing but registration is read: the refusals
-    // of the operator verbs and the three server queries live in the
+    // of the operator verbs and the four server queries live in the
     // registered dispatch only, so a client that has shown no credential
-    // gets 451, and not 491, 481, or the user's URI and their provider's
-    // domain in an ADMIN reply.
+    // gets 451, and not 491, 481, the user's URI and their provider's
+    // domain in an ADMIN reply, or this server's ISUPPORT tokens from
+    // VERSION.
     for refused in [
         "JOIN #x",
         "OPER alice secret",
@@ -312,6 +313,7 @@ async fn registration_queries_and_refusals() {
         "ADMIN",
         "LUSERS",
         "LINKS",
+        "VERSION",
     ] {
         let mut irc = Irc::connect(addr).await;
         irc.send(refused).await;
@@ -319,7 +321,7 @@ async fn registration_queries_and_refusals() {
         assert!(
             !irc.seen
                 .iter()
-                .any(|m| ["256", "251", "364"].contains(&m.command.as_str())),
+                .any(|m| ["256", "251", "364", "351", "005"].contains(&m.command.as_str())),
             "{refused}: {:?}",
             irc.seen
         );
@@ -1952,6 +1954,58 @@ async fn metadata_subscriptions_are_kept_per_connection() {
     alice.stop().await;
 }
 
+/// The two commands Modern lists as obsolete and mimid cannot answer
+/// are refused with their own numeric, not with 421 (bead
+/// mimid-1wgh.140.13).
+///
+/// Oracles: ~/PROJECT/IETF/specs/ircdocs-modern.html "Obsolete
+/// Commands", which drops both and defines no numeric for either, and
+/// RFC 2812 §5.2, where 445 "MUST be returned by any server which
+/// doesn't implement" SUMMON and 446 likewise for USERS. The texts are
+/// §5.2's literal strings, pinned on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn obsolete_verbs_are_refused_with_their_own_numerics() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let (mut irc, _) = Irc::register(alice.irc.unwrap(), &alice.token(), ALICE_NICK, &[]).await;
+
+    // Bare and with the parameters each took, in either case: the
+    // refusal comes before any parameter is read.
+    for line in [
+        "SUMMON",
+        &format!("SUMMON {ALICE_NICK}"),
+        "summon alice #lobby",
+        "USERS",
+        &format!("USERS {SERVER}"),
+        "users",
+    ] {
+        irc.send(line).await;
+    }
+    let answers = irc.sync().await;
+    let got: Vec<(&str, &str)> = answers
+        .iter()
+        .map(|m| (m.command.as_str(), m.text()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("445", "SUMMON has been disabled"),
+            ("445", "SUMMON has been disabled"),
+            ("445", "SUMMON has been disabled"),
+            ("446", "USERS has been disabled"),
+            ("446", "USERS has been disabled"),
+            ("446", "USERS has been disabled"),
+        ],
+        "{answers:#?}"
+    );
+    for answer in &answers {
+        assert_eq!(answer.params[0], ALICE_NICK, "{}", answer.raw);
+    }
+
+    alice.stop().await;
+}
+
 /// The five verbs mimid knows and cannot apply answer their own numeric,
 /// and a verb it does not know still answers 421 (bead mimid-1wgh.140.2,
 /// decision mimid-1wgh.141). The texts are Modern's literal strings,
@@ -2227,6 +2281,78 @@ fn only<'a>(lines: &'a [Msg], code: &str) -> &'a Msg {
     found[0]
 }
 
+/// VERSION answers 351 and the ISUPPORT replies, where it answered 421
+/// (bead mimid-1wgh.140.7). Modern's "VERSION message": a server SHOULD
+/// respond with "one RPL_VERSION reply and one or more RPL_ISUPPORT
+/// replies", and 351 is `<client> <version> <server> :<comments>`.
+///
+/// The tokens are compared against the ones registration sent, so the
+/// two answers cannot drift: both come from `Session::send_isupport`.
+/// The target rule is ADMIN's, which Modern words identically for both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_answers_351_and_the_isupport_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let (mut irc, burst) = Irc::register(alice.irc.unwrap(), &alice.token(), ALICE_NICK, &[]).await;
+
+    let tokens = |lines: &[Msg]| -> Vec<String> {
+        numerics(lines, "005")
+            .iter()
+            .flat_map(|m| m.params[1..m.params.len() - 1].to_vec())
+            .collect()
+    };
+    // 004's `<version>`, so 351 is checked against the same constant
+    // the registration burst used rather than a literal here.
+    let four = numerics(&burst, "004");
+    let version = four[0].params[2].clone();
+    let at_registration = tokens(&burst);
+    assert!(
+        at_registration.iter().any(|t| t == "UTF8ONLY"),
+        "{at_registration:?}"
+    );
+
+    irc.send("VERSION").await;
+    let answer = irc.sync().await;
+    let said = numerics(&answer, "351");
+    assert_eq!(said.len(), 1, "one 351: {answer:#?}");
+    assert_eq!(
+        said[0].params[..3],
+        [ALICE_NICK, &version, SERVER],
+        "{}",
+        said[0].raw
+    );
+    assert!(
+        !said[0].params[3].is_empty(),
+        "the comments are said: {}",
+        said[0].raw
+    );
+    assert_eq!(tokens(&answer), at_registration, "{answer:#?}");
+    assert!(
+        answer.iter().all(|m| m.command != "421"),
+        "no unknown command: {answer:#?}"
+    );
+
+    // The target rule is ADMIN's: this server, a nick this run gave, or
+    // 402 for anything else.
+    for line in [
+        "VERSION".to_owned(),
+        "VERSION *".to_owned(),
+        format!("VERSION {SERVER}"),
+        format!("VERSION {ALICE_NICK}"),
+    ] {
+        irc.send(&line).await;
+        let answer = irc.sync().await;
+        assert_eq!(numerics(&answer, "351").len(), 1, "{line}: {answer:#?}");
+    }
+    irc.send("VERSION irc.example.net").await;
+    let answer = irc.sync().await;
+    assert_eq!(answer.len(), 1, "{answer:#?}");
+    assert_eq!(answer[0].command, "402", "{}", answer[0].raw);
+
+    alice.stop().await;
+}
+
 /// ADMIN answers with the agent's own facts and nothing else (bead
 /// mimid-1wgh.140.1, decision mimid-1wgh.142): the four replies Modern's
 /// ADMIN section names, in their numbers from
@@ -2325,6 +2451,29 @@ async fn admin_answers_with_the_agents_own_facts() {
             "{}",
             answer[0].raw
         );
+    }
+
+    // A nick this run has given is a client of this server by this front
+    // end's own account, since WHOIS answers 312 naming this server for
+    // it. ADMIN of that same nick answered 402, which contradicted the
+    // 312 (bead mimid-1wgh.152); it now answers as for no target at all.
+    irc.send("WHOIS mimi://far.example/u/zoe").await;
+    let whois = irc.sync().await;
+    let on = numerics(&whois, "312");
+    assert_eq!(on.len(), 1, "{whois:#?}");
+    let zoe = on[0].params[1].clone();
+    assert_eq!(on[0].params[2], SERVER, "{}", on[0].raw);
+    for line in [
+        format!("ADMIN {zoe}"),
+        format!("ADMIN {}", zoe.to_uppercase()),
+    ] {
+        irc.send(&line).await;
+        let answer = irc.sync().await;
+        let got: Vec<(String, Vec<String>)> = answer
+            .iter()
+            .map(|m| (m.command.clone(), m.params.clone()))
+            .collect();
+        assert_eq!(got, want, "{line}: {answer:#?}");
     }
 
     alice.stop().await;

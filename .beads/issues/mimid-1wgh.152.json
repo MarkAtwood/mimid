@@ -3,13 +3,15 @@
   "title": "ADMIN says a nick is on no server of mimid's; WHOIS says it is on this one",
   "description": "Found by the spec review of branch irc-verbs.\n\nSession::admin (crates/mimid-agent-irc/src/command.rs) answers 402\nERR_NOSUCHSERVER for any target that is not `*`, the configured server\nname, the asking user's own nick or SERVICE_NICK. Its doc comment gives\nthe reason: \"every other nick this front end knows belongs to someone at\na provider, who is connected to no server of mimid's\".\n\nSession::whois in the same file says the opposite, sending\n312 \u003cnick\u003e \u003cthis server\u003e :mimid-agent for every user nick it knows.\n\nModern §\"ADMIN message\": \"If \u003ctarget\u003e is a client, the information for\nthe server that client is connected to is requested\", and reserves\nERR_NOSUCHSERVER for when \"a matching server cannot be found\" -- which,\nby mimid's own 312, it can. So WHOIS bob-b and ADMIN bob-b give a client\ntwo incompatible answers about where bob-b is.\n\nTwo ways out:\n- Accept any nick this run has given (Names::user_of returning Some) as\n  naming this server, which is exactly the set WHOIS answers 312 for,\n  and keep 402 for a name that is neither this server nor a nick here.\n- Or keep the behaviour and fix the stated reason: say ADMIN matches no\n  client target at all, and add that to the crate's # Limitations beside\n  the wildcard entry, so the two numerics' disagreement is on the record\n  rather than contradicted by a comment.\n\nDecision mimid-1wgh.142 carries ADMIN's readings and should gain\nwhichever is chosen. The crate's # Limitations records only the wildcard\ndeviation today.",
   "notes": "MARK'S DECISION 2026-11-28: ADMIN accepts any nick this run has given. Treat Names::user_of returning Some as naming this server, which is exactly the set WHOIS answers 312 for, and keep 402 for a name that is neither this server nor a nick here. No globbing is added, so ADMIN mimid.* stays 402. Decision mimid-1wgh.142 gains this reading, and the admin() doc comment loses the claim that every other nick belongs to someone connected to no server of mimid's -- WHOIS contradicts it.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-28T15:56:27.298285063Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-28T17:08:23.159633312Z",
+  "updated_at": "2026-11-29T17:35:10.563576842Z",
+  "closed_at": "2026-11-29T17:35:10.563576842Z",
+  "close_reason": "Landed by the first way out: ADMIN accepts any nick this run has given, which is exactly the set WHOIS sends 312 for, and keeps 402 for a name that is neither this server nor a nick here. The test mints a nick with WHOIS of a user URI and then ADMINs it; with the clause removed it fails with 402 zoe-far against WHOIS's 312 zoe-far mimid.invalid. The same test is shared with VERSION (mimid-1wgh.140.7), since Modern words the target rule identically for both.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.152",

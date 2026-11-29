@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.140.13",
+  "title": "SUMMON and USERS answered 421 where RFC 2812 makes 445 and 446 a MUST",
+  "description": "Modern's \"Obsolete Commands\" drops SUMMON and USERS and defines no\nnumeric for either. mimid had no arm for either, so both fell to 421,\nwhich is the answer for a command the server does not know -- the same\ndefect class as mimid-1wgh.140.7's VERSION.\n\nRFC 2812 §5.2 makes the refusal a MUST for both: 445 ERR_SUMMONDISABLED\n\":SUMMON has been disabled\" \"MUST be returned by any server which\ndoesn't implement it\", and 446 ERR_USERSDISABLED \":USERS has been\ndisabled\" likewise.\n\nNeither can be answered here for a reason beyond disuse. SUMMON wrote to\nthe TTY of a user with a shell on the IRC daemon's host; the only user\nwith a shell on this host is this user, and MIMI carries no presence, so\nthere is nobody to ask to come online. USERS listed who was logged in to\nthat host, which is the same single user, and LUSERS already counts the\nconnections.\n\nDone: both arms, with §5.2's texts pinned on the wire, and\n`obsolete_verbs_are_refused_with_their_own_numerics`.\n\nThe rest of Modern's obsolete list was swept at the same time: TRACE,\nSERVLIST, SQUERY and ISON all have arms already.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T17:28:03.191825714Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T17:28:21.124681138Z",
+  "closed_at": "2026-11-29T17:28:21.124681138Z",
+  "close_reason": "Landed: SUMMON answers 445 and USERS 446, with RFC 2812 §5.2's texts pinned on the wire, and obsolete_verbs_are_refused_with_their_own_numerics covers both bare and with parameters, in either case.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.140.13",
+      "depends_on_id": "mimid-1wgh.140",
+      "type": "parent-child",
+      "created_at": "2026-11-29T17:28:03.234659059Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

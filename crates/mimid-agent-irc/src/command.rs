@@ -372,7 +372,7 @@ impl Session {
     /// The user `name` names: a nick given here, or a user URI.
     pub(crate) fn who(&self, name: &str) -> Who {
         if parse_user_uri(name).is_some() {
-            return Who::User(name.to_owned());
+            return self.named_user(name.to_owned());
         }
         match self.shared.names().user_of(name) {
             Some("") => Who::Service,
@@ -386,8 +386,22 @@ impl Session {
     /// [`Session::who`], or `user@domain` for `mimi://domain/u/user`.
     pub(crate) fn who_or_address(&self, name: &str) -> Who {
         match parse_user_address(name) {
-            Some(uri) => Who::User(uri),
+            Some(uri) => self.named_user(uri),
             None => self.who(name),
+        }
+    }
+
+    /// `uri` as a user, unless naming it would mint a nick past the
+    /// ceiling on the nicks this run keeps
+    /// ([`crate::names::MAX_KEPT_NICKS`]; bead mimid-1wgh.144). This is
+    /// the one place a user URI a client typed becomes kept state, so it
+    /// is the one place the bound belongs; past it the user is unknown,
+    /// which every caller already answers for.
+    fn named_user(&self, uri: String) -> Who {
+        if self.shared.names().may_name(&uri) {
+            Who::User(uri)
+        } else {
+            Who::Unknown
         }
     }
 
@@ -519,6 +533,7 @@ impl Session {
             // a credential; and none touches the agent or the store, so
             // each is answered while a sync holds the agent.
             "ADMIN" => self.admin(line),
+            "VERSION" => self.version(line),
             "LUSERS" => self.lusers(),
             "LINKS" => self.links(),
             "MOTD" => self.numeric("422", &["MOTD File is missing"]),
@@ -636,6 +651,23 @@ impl Session {
                     }
                 }
             }
+            // Modern's "Obsolete Commands": SUMMON "was used to request
+            // people to connect to the network, by writing to their
+            // TTY. This only made sense back when users had shells on
+            // the same server as the IRC daemon", and USERS listed who
+            // was logged in to that host. Here the only user with a
+            // shell on this host is this user, and MIMI carries no
+            // presence, so there is no one to ask to come online and no
+            // list to give.
+            //
+            // RFC 2812 §5.2 makes the refusal a MUST for both -- 445
+            // "MUST be returned by any server which doesn't implement
+            // it", and 446 likewise -- with the texts pinned here;
+            // Modern defines neither numeric, having dropped the
+            // commands. 421 was the answer before, which is for a
+            // command the server does not know (bead mimid-1wgh.140.13).
+            "SUMMON" => self.numeric("445", &["SUMMON has been disabled"]),
+            "USERS" => self.numeric("446", &["USERS has been disabled"]),
             // Modern §"STATS message": "STATS <query> [<server>]",
             // where the query "may be given by any single letter which
             // is only checked by the destination server". Every reply
@@ -2430,16 +2462,58 @@ impl Session {
     /// which is the one MUST this crate does not meet (see its
     /// `# Limitations`). Decision mimid-1wgh.142 carries that reading,
     /// why an empty parameter is no target, and why no mask is matched.
+    /// Whether `target` names a server this front end can answer for:
+    /// absent, empty or `*`, its own name, or a nick this run has given.
+    ///
+    /// Modern says of both `ADMIN` and `VERSION` that "if `<target>` is
+    /// a client, the information for the server that client is connected
+    /// to is requested", and reserves `ERR_NOSUCHSERVER` for when "a
+    /// matching server cannot be found". A nick this run has given is a
+    /// client of this server by this front end's own account: `WHOIS`
+    /// answers 312 naming this server for every one of them. Refusing
+    /// the same nick here contradicted that, which bead mimid-1wgh.144's
+    /// sibling mimid-1wgh.152 found; the set accepted is now exactly the
+    /// set 312 is sent for.
+    fn names_this_server(&self, target: Option<&str>) -> bool {
+        let Some(target) = target.filter(|target| !target.is_empty()) else {
+            return true;
+        };
+        let server = &self.shared.server;
+        target == "*"
+            || target.eq_ignore_ascii_case(server)
+            || fold(target) == SERVICE_NICK
+            || fold(target) == fold(&self.me().nick)
+            || self.shared.names().user_of(target).is_some()
+    }
+
+    /// `VERSION [<target>]`: 351 and the `RPL_ISUPPORT` replies, which
+    /// Modern's "VERSION message" says a server SHOULD answer with
+    /// (bead mimid-1wgh.140.7). 351 is
+    /// `<client> <version> <server> :<comments>`.
+    fn version(&mut self, line: &Line) {
+        if !self.names_this_server(line.param(0)) {
+            let target = line.param(0).unwrap_or_default().to_owned();
+            self.numeric("402", &[echoed(&target), "No such server"]);
+            return;
+        }
+        let server = self.shared.server.clone();
+        self.numeric(
+            "351",
+            &[
+                crate::conn::VERSION,
+                &server,
+                "one user's MIMI agent, serving this user only",
+            ],
+        );
+        self.send_isupport();
+    }
+
     fn admin(&mut self, line: &Line) {
         let me = self.me();
         let server = self.shared.server.clone();
-        if let Some(target) = line.param(0).filter(|target| !target.is_empty())
-            && target != "*"
-            && !target.eq_ignore_ascii_case(&server)
-            && fold(target) != fold(&me.nick)
-            && fold(target) != SERVICE_NICK
-        {
-            self.numeric("402", &[echoed(target), "No such server"]);
+        if !self.names_this_server(line.param(0)) {
+            let target = line.param(0).unwrap_or_default().to_owned();
+            self.numeric("402", &[echoed(&target), "No such server"]);
             return;
         }
         // 256's `<server>` is optional and goes out as a middle
