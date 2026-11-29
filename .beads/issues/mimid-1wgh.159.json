@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.159",
+  "title": "Decision: lookup order for provider routing, first layer with an entry wins",
+  "description": "For mimi.net repo, docs/design/overrides-and-enum.md §3.\n\nDRAFT. protocol-07 §5.1 defines discovery as GET /.well-known/mimi-protocol-directory on the provider domain. No MIMI draft defines any layer before it, nor any phone-number-to-provider lookup.\n\nPROPOSED ORDER.\n- Domain d: local domain tree -\u003e mimi.net public tree (if enabled) -\u003e https://d/.well-known/mimi-protocol-directory.\n- Number n: local enum tree -\u003e mimi.net public tree, or \u003cn\u003e.enum.mimi.net (if enabled) -\u003e \u003cn\u003e.e164.arpa NAPTR (if enabled) -\u003e no result.\n- The first layer with an entry wins; later layers are not consulted, including when the entry is an explicit empty provider set.\n- A phone lookup yields provider domains, each of which then goes through the domain lookup; the user is found with identifierQuery phone(4) there.\n\nCOMPETING READINGS. Merging results across layers (union of providers) instead of first-wins. Rejected: an operator's local entry must be able to suppress a public one, and merging makes \"this number is not reachable here\" impossible to say.\n\nPublic layers are off by default. INVENTED, NOT FROM SPEC except the final .well-known step.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T16:00:02.486173148Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T16:00:02.486173148Z",
+  "labels": [
+    "human",
+    "discovery"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.159",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T16:00:02.52824705Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

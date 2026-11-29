@@ -1,0 +1,44 @@
+{
+  "id": "mimid-1wgh.163",
+  "title": "Decision: mimid handling of gateway realm entries (.alt names)",
+  "description": "For mimi.net repo, docs/design/overrides-and-enum.md §6.7.\n\nPROBLEM. A gateway realm name such as threema.gate.alt has no DNS and can never have a certificate. Entries for it need behaviour different from ordinary domain entries.\n\nPROPOSED:\n1. Never send a .alt name to DNS (RFC 9476). A .alt name resolves only from the local or public tree; the .well-known fallback of §3 is skipped, and a .alt name with no entry fails with a clear error.\n2. A gateway entry carries a 'gateway' object (service, puppeting) and must carry 'tls'; an entry for a .alt name without 'tls' is rejected when the tree is read. This makes the protocol-07 §4.1 departure (mimid-1wgh.158) mandatory for these names, both directions.\n3. 'tls' from the public tree is still ignored unless the operator allows it (§6.5), with a separate switch for gateway entries only, so an operator can enable listed gateways without trusting public tls overrides for ordinary domains.\n4. The gateway vouches for its users (§5 last paragraph): end-to-end protection ends at the gateway. mimid marks such peers and conversations so the client can say so to the user, and logs gateway use per §5.\n5. A gateway user's sender address (user@threema.gate.alt) is not routable by peers that do not read the trees; mimid does not try to fix that.\n\nINVENTED, NOT FROM SPEC. Depends on mimid-1wgh.158 (certificate override) and mimid-1wgh.162 (entry format).",
+  "notes": "2026-11-29: gateway names are \u003cservice\u003e.mimi-gate.alt (mimi.net bead mimi_net-etes, decided); read threema.gate.alt in the description as threema.mimi-gate.alt.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T16:17:46.059513711Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T16:22:28.731401219Z",
+  "labels": [
+    "discovery",
+    "gateway",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.163",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T16:17:46.125460171Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.163",
+      "depends_on_id": "mimid-1wgh.158",
+      "type": "blocks",
+      "created_at": "2026-11-29T16:18:19.060043596Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.163",
+      "depends_on_id": "mimid-1wgh.162",
+      "type": "blocks",
+      "created_at": "2026-11-29T16:18:19.251030692Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

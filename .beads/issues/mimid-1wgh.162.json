@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.162",
+  "title": "Decision: layout and entry format of the routing trees",
+  "description": "For mimi.net repo, docs/design/overrides-and-enum.md §4.\n\nPROPOSED FORMAT, shared by mimid's local trees and the mimi.net public tree so a copy of one drops in as the other:\n- domains/\u003ctld\u003e/\u003clabel\u003e/.../entry.json: labels reversed, lowercase IDNA A-labels only; a name with an empty label, a character outside [a-z0-9-], a label over 63 octets or a name over 253 octets is rejected before the file system is touched. Symlinks refused.\n- enum/\u003cd1\u003e/\u003cd2\u003e/.../entry.json: E.164 digits reversed.\n- An entry covers only its own name or number unless it says \"subtree\": true (domains) or \"prefix\": true (numbers); most specific / longest match wins. Explicit so an entry for \"example\" does not capture \"a.example\" by accident.\n- Domain entry: exactly one of \"directory\" (URL of the §5.1 directory document) or \"host\"; optional \"tls\" with \"name\" or \"spki_sha256\", not both; \"note\" free text.\n- Phone entry: \"providers\" (list of {domain, tags}), may be empty; \"prefix\"; \"note\".\n- Unknown fields kept and ignored. Size and depth limits as named constants.\n\nCOMPETING READING. TOML, matching mimid's configuration. PROPOSED JSON: one format for local files, the published tree and the web; an open question in the design note's Uncertainties.\n\nINVENTED, NOT FROM SPEC.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T16:00:02.852858271Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T16:00:02.852858271Z",
+  "labels": [
+    "human",
+    "discovery"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.162",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T16:00:02.898503477Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
