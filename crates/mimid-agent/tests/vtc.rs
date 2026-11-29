@@ -630,17 +630,31 @@ async fn starting_a_call_makes_one_under_its_rooms_key() {
 /// mimid-1wgh.131), so the test sets that list rather than standing up
 /// two more daemons.
 ///
-/// That shortcut races `Store::sync`, which owns `room.participants`
-/// and rebuilds it from the MLS group, so the test checks the list is
-/// still what it set before reading the refusal. Without that check a
-/// lost race reads as a missing refusal, which is what it looked like
-/// the once it happened (bead mimid-h5c2). Carol and dave as real
-/// members would remove the race; this only makes losing it say so.
+/// `Store::sync` owns `room.participants` and rebuilds it from the MLS
+/// group, which has neither carol nor dave, so a sync between the push
+/// and the request leaves the ceiling reading two and the call is
+/// allowed. The harness syncs every 100 ms by default, which is how
+/// that happened once under full-suite load (bead mimid-h5c2); here the
+/// interval is an hour, so no tick can land inside the test. That is a
+/// configuration and not a deadline: nothing is timed against it, and
+/// the test does not wait for anything the sync would bring.
+///
+/// The participant count is still asserted before the refusal, because
+/// the interval stops the runner and not a sync called by hand: a lost
+/// race would otherwise read as a missing refusal, which is what it
+/// looked like the once it happened. Carol and dave as real members
+/// would make the list authoritative rather than merely unraced, and
+/// cost two more identities with KeyPackages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_in_a_chat_of_more_than_two_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let alice = Running::start(&with_vtc(dir.path(), &server)).await;
+    let mut config = with_vtc(dir.path(), &server);
+    // An hour, so the runner cannot rebuild room.participants from the
+    // MLS group between the push below and the request that reads them
+    // (bead mimid-h5c2). Nothing here waits on a sync.
+    config.sync_interval_ms = 3_600_000;
+    let alice = Running::start(&config).await;
     let client = alice.client().await;
     let vtc = mimid_agent_jmap::vtc::CAPABILITY;
 
@@ -704,9 +718,11 @@ async fn a_call_in_a_chat_of_more_than_two_is_refused() {
     assert_eq!(
         others, 2,
         "the chat should still list carol and dave, so the call would \
-         hold three with alice: a sync rebuilt room.participants from \
-         the group between the push and the request, so the ceiling was \
-         read against the wrong list"
+         hold three with alice: something synced and rebuilt \
+         room.participants from the group, which holds neither of them, \
+         so the ceiling was read against the wrong list. The runner's \
+         interval is an hour here, so a sync in between is one this test \
+         or the daemon's startup made"
     );
 
     let refusal = &answer["methodResponses"][0][1]["notCreated"]["k"];
