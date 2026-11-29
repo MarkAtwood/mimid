@@ -217,6 +217,16 @@ fn config_file_param(server: &str, client: &str, path: &str, with_tags: bool) ->
     path.to_owned()
 }
 
+/// The CTCP messages the service answers, which is also what it reports
+/// for `CLIENTINFO` ("CLIENTINFO <token>{ <token>}",
+/// ircdocs-ctcp.html).
+///
+/// One list, so the report cannot name a message
+/// [`Conn::service_ctcp`] does not handle. Only what it answers: ACTION
+/// is not here, because a query of it means nothing and this service
+/// sends none of its own.
+const SERVICE_CTCP: &[&str] = &["CLIENTINFO", "PING", "SOURCE", "TIME", "VERSION"];
+
 /// Whether CTCP `ctcp` (without its `\x01`s) is an ACTION.
 fn is_action(ctcp: &str) -> bool {
     ctcp.split_once(' ')
@@ -1028,16 +1038,17 @@ impl Session {
                     return;
                 }
                 match ctcp {
-                    Some(ctcp) if ctcp.eq_ignore_ascii_case("VERSION") => {
-                        let me = self.me();
-                        let out = Out::new(
-                            &format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server),
-                            "NOTICE",
-                            vec![me.nick, format!("\x01VERSION {VERSION}\x01")],
-                        );
-                        self.send(&out);
+                    Some(ctcp) => {
+                        if let Some(answer) = self.service_ctcp(ctcp) {
+                            let me = self.me();
+                            let out = Out::new(
+                                &format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server),
+                                "NOTICE",
+                                vec![me.nick, format!("\x01{answer}\x01")],
+                            );
+                            self.send(&out);
+                        }
                     }
-                    Some(_) => {}
                     None => self.service(text).await,
                 }
                 return;
@@ -1523,6 +1534,44 @@ impl Session {
             }
         }
         self.numeric("315", &[&mask, "End of /WHO list"]);
+    }
+
+    /// The service's answer to the CTCP query `ctcp`, without its
+    /// delimiters, or `None` for one it does not answer.
+    ///
+    /// draft-oakley-irc-ctcp-02 §2: a query is a PRIVMSG and its reply a
+    /// NOTICE, the verb is case-insensitive, and the body is `delim
+    /// command [ SPACE params ] [ delim ]`. §4: a client receiving "either
+    /// unexpected messages or known messages with unexpected values SHOULD
+    /// ignore them and produce no response", which is the `None`.
+    ///
+    /// Only the service answers these. A CTCP to a contact has nobody
+    /// behind it, and this agent answering on their behalf would be
+    /// fabricating a reply from someone who never sent one.
+    fn service_ctcp(&self, ctcp: &str) -> Option<String> {
+        let (verb, params) = ctcp.split_once(' ').unwrap_or((ctcp, ""));
+        let answer = match verb.to_ascii_uppercase().as_str() {
+            "VERSION" => format!("VERSION {VERSION}"),
+            // "the reply must contain exactly the same parameters as the
+            // original query" (ircdocs-ctcp.html, PING), so it is an echo
+            // and the round trip it measures is to this agent.
+            "PING" => format!("PING {params}"),
+            // The registry's example reply is an instant and it says "New
+            // implementations SHOULD default to UTC time". The same clock
+            // and form as the TIME verb's 391, since a message's expiry
+            // runs off it.
+            "TIME" => format!(
+                "TIME {}",
+                mimid_agent_store::convert::utc_date(crate::render::now_ms())
+            ),
+            "SOURCE" => format!("SOURCE {}", env!("CARGO_PKG_REPOSITORY")),
+            // "CLIENTINFO <token>{ <token>}": what this service answers,
+            // from the one list, so the report cannot name a message the
+            // match above does not handle.
+            "CLIENTINFO" => format!("CLIENTINFO {}", SERVICE_CTCP.join(" ")),
+            _ => return None,
+        };
+        Some(answer)
     }
 
     fn whois(&mut self, line: &Line) {

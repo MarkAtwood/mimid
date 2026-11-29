@@ -5,6 +5,11 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
+# Where the software comes from, which CTCP SOURCE answers
+# (crates/mimid-agent-irc/src/command.rs) through
+# CARGO_PKG_REPOSITORY, so the answer and the package metadata cannot
+# differ.
+repository = "https://github.com/MarkAtwood/mimid"
 
 [workspace.dependencies]
 # Exact pins: OpenMLS's extensions-draft API changes between releases.

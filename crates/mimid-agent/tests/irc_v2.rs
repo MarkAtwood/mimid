@@ -1694,3 +1694,80 @@ async fn help_lists_the_service_commands() {
 
     alice.stop().await;
 }
+
+/// The service answers the CTCP queries it claims to.
+///
+/// Oracles: ircdocs-ctcp.html's registry for each reply's shape, and
+/// draft-oakley-irc-ctcp-02 §2 for the query being a PRIVMSG and the
+/// reply a NOTICE, the verb case-insensitive, and the final delimiter
+/// optional on what arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_answers_ctcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // CLIENTINFO names what it answers, and every token it names is
+    // answered below, which is the point of the single list.
+    a.send("PRIVMSG mimid :\x01CLIENTINFO\x01").await;
+    let replies = a.sync().await;
+    let info = replies
+        .iter()
+        .find(|m| m.command == "NOTICE" && m.text().contains("CLIENTINFO"))
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    let tokens: Vec<String> = info
+        .text()
+        .trim_matches('\x01')
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_owned)
+        .collect();
+    assert!(tokens.contains(&"PING".to_owned()), "{tokens:?}");
+    assert!(tokens.contains(&"VERSION".to_owned()), "{tokens:?}");
+
+    for token in &tokens {
+        a.send(&format!("PRIVMSG mimid :\x01{token}\x01")).await;
+        let replies = a.sync().await;
+        assert!(
+            replies
+                .iter()
+                .any(|m| m.command == "NOTICE" && m.text().contains(token.as_str())),
+            "CLIENTINFO named {token} and it is answered: {replies:#?}"
+        );
+    }
+
+    // PING echoes exactly, which is what makes it a round trip.
+    a.send("PRIVMSG mimid :\x01PING 1473523796 918320\x01")
+        .await;
+    let replies = a.sync().await;
+    let pong = replies
+        .iter()
+        .find(|m| m.command == "NOTICE" && m.text().contains("PING"))
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(
+        pong.text().contains("1473523796 918320"),
+        "the same parameters: {pong:#?}"
+    );
+
+    // A lower-case verb is the same query (§2), and the final delimiter
+    // is optional on what arrives.
+    a.send("PRIVMSG mimid :\x01version").await;
+    let replies = a.sync().await;
+    assert!(
+        replies
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.text().contains("VERSION mimid")),
+        "{replies:#?}"
+    );
+
+    // One it does not answer gets no response at all (§4).
+    a.send("PRIVMSG mimid :\x01FINGER\x01").await;
+    let replies = a.sync().await;
+    assert!(
+        !replies.iter().any(|m| m.command == "NOTICE"),
+        "no response to an unanswered query: {replies:#?}"
+    );
+
+    alice.stop().await;
+}
