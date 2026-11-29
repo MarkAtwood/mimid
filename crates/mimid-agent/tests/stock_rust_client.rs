@@ -29,14 +29,18 @@ use common::{ALICE, BOB, Running, config, server};
 /// One SSE frame named for a timeout message: a `StateChange` with the
 /// types it carries, or an `Unknown` with its `event:` field.
 ///
-/// A wait that times out has to say WHICH failure it is (bead
-/// mimid-gn1w). No frame at all means the stream never delivered
-/// anything. Frames that are all keepalives mean the stream is alive and
-/// the state change it wanted was never sent -- for a stream opened just
-/// before the write that causes it, that is a change published before
-/// the subscribe completed, which the EventSource does not replay, so
-/// waiting longer cannot help. A `StateChange` for other types means the
-/// write landed but not for the type under test.
+/// A wait that fails has to say WHICH failure it is (bead mimid-gn1w).
+/// No frame at all means the stream never delivered anything. Frames
+/// that are all keepalives mean the stream is alive and the state
+/// change it wanted was never sent -- for a stream opened just before
+/// the write that causes it, that is a change published before the
+/// subscribe completed, which the EventSource does not replay, so
+/// waiting longer cannot help. A `StateChange` for other types means
+/// the write landed but not for the type under test.
+///
+/// Both streams here ask for pings ([`PING_SECS`]), which is what makes
+/// those three cases tell apart at all: a stream asking for none is
+/// silent while idle and silent while broken.
 fn describe(event: &SseEvent) -> String {
     match event {
         SseEvent::StateChange(change) => {
@@ -57,13 +61,79 @@ fn describe(event: &SseEvent) -> String {
     }
 }
 
-/// What a wait saw, for its timeout message.
+/// What a wait saw, for its failure message.
 fn seen_report(seen: &[String]) -> String {
     if seen.is_empty() {
         "no frames arrived at all".to_owned()
     } else {
         format!("{} frame(s): {}", seen.len(), seen.join(", "))
     }
+}
+
+/// The ping interval both streams here ask for, in seconds (RFC 8620
+/// §7.3).
+///
+/// Ten, the shortest the agent honours (`MIN_PING_SECS` in its private
+/// `http` module); a shorter one is clamped up to it. That the agent
+/// honours the interval it reports is pinned by
+/// `tests/eventsource_ping.rs`, and [`next_frame`] checks it again
+/// whenever a ping arrives here, so a raised floor fails rather than
+/// quietly widening [`SILENCE`] past what it is derived from.
+const PING_SECS: u32 = 10;
+
+/// How long a stream may say nothing at all before this file calls it
+/// dead: three ping intervals.
+///
+/// This bounds SILENCE, not any wait. Each read below gets the whole
+/// budget again, so a test held up for a minute by a loaded machine
+/// still passes and only a stream that goes quiet fails. That is the
+/// difference from the 15-second deadline this file used to carry,
+/// which bounded the wait itself and so failed on load (bead
+/// mimid-gn1w); the number here comes from what the client asked for
+/// and the agent reported, not from how fast anything is expected to
+/// be.
+///
+/// Three intervals, because a ping is written only while the agent is
+/// free (decision mimid-1wgh.132), so one skipped ping is evidence of
+/// nothing. Crossing it has two explanations and both are bugs: the
+/// stream never established, or the agent held its lock across three
+/// intervals.
+const SILENCE: Duration = Duration::from_secs(3 * PING_SECS as u64);
+
+/// The next frame of `stream`, or a panic naming what was waited for.
+///
+/// Collects [`describe`] of each frame into `seen` for the messages,
+/// and reads a ping's reported interval back against [`PING_SECS`].
+async fn next_frame(
+    stream: &mut BoxStream<'static, Result<SseFrame, ClientError>>,
+    what: &str,
+    seen: &mut Vec<String>,
+) -> SseFrame {
+    let Ok(frame) = tokio::time::timeout(SILENCE, stream.next()).await else {
+        panic!(
+            "the stream said nothing for {SILENCE:?} while waiting for \
+             {what}, having asked for a ping every {PING_SECS}s: either it \
+             never established, or the agent held its lock across three \
+             intervals (decision mimid-1wgh.132). {}",
+            seen_report(seen)
+        )
+    };
+    let frame = frame
+        .unwrap_or_else(|| panic!("the stream closed before {what}; {}", seen_report(seen)))
+        .expect("a well-formed frame");
+    seen.push(describe(&frame.event));
+    if let SseEvent::Unknown { event_type, data } = &frame.event
+        && event_type == "ping"
+    {
+        let reported: Value = serde_json::from_str(data).expect("a ping's data is JSON");
+        assert_eq!(
+            reported["interval"],
+            json!(PING_SECS),
+            "SILENCE is three of the interval the agent reports, so the \
+             two have to agree: {data}"
+        );
+    }
+    frame
 }
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -76,6 +146,8 @@ use jmap_chat_client::{
 };
 use jmap_chat_types::{ChatKind, Message, MessageFilterCondition};
 use jmap_types::{Filter, Id, UTCDate};
+use serde_json::{Value, json};
+use std::time::Duration;
 
 /// The client's `sentAt` for every Message it posts.
 const SENT_AT: &str = "2026-11-16T12:00:00Z";
@@ -110,7 +182,7 @@ impl Stock {
             .clone()
     }
 
-    /// Opens the event source for every type, persisted, without pings.
+    /// Opens the event source for every type, persisted, pinged.
     async fn events(&self) -> Events {
         let stream = self
             .client
@@ -119,7 +191,7 @@ impl Stock {
                 SubscribeEventsSessionParams {
                     types: Some("*"),
                     close_after: Some(CloseAfter::No),
-                    ping: Some(0),
+                    ping: Some(PING_SECS),
                     last_event_id: None,
                 },
             )
@@ -207,28 +279,18 @@ impl Events {
     /// account.
     ///
     /// Each frame is an await on the stream, so the reactor wakes this
-    /// when bytes arrive. A closed stream fails here; a stream that
-    /// stays open and never names `type_name` hangs, and the line this
-    /// prints as it waits says which wait that is. A deadline could not
-    /// tell that apart from a loaded machine, which is what bead
-    /// mimid-gn1w kept failing on.
+    /// when bytes arrive. There is no bound on how long this may wait
+    /// for its StateChange, only on how long the stream may say nothing
+    /// at all ([`SILENCE`]), so a change that is never published hangs
+    /// and the line this prints says which wait that is.
     async fn until_changed(&mut self, type_name: &str) {
         let account = self.account.clone();
         let stream = &mut self.stream;
         let mut seen: Vec<String> = Vec::new();
-        eprintln!("waiting for a StateChange naming {type_name}");
+        let what = format!("a StateChange naming {type_name}");
+        eprintln!("waiting for {what}");
         loop {
-            let frame = stream
-                .next()
-                .await
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the stream closed before a StateChange naming {type_name}; {}",
-                        seen_report(&seen)
-                    )
-                })
-                .expect("a well-formed frame");
-            seen.push(describe(&frame.event));
+            let frame = next_frame(stream, &what, &mut seen).await;
             if let SseEvent::StateChange(change) = frame.event
                 && change
                     .changed
@@ -379,25 +441,16 @@ async fn stock_rust_client_chats_through_two_daemons() {
             .as_str()
             .replace("{types}", "*")
             .replace("{closeafter}", "no")
-            .replace("{ping}", "0"),
+            .replace("{ping}", &PING_SECS.to_string()),
         None,
         Default::default(),
     );
     b.post(&chat_b, "one more").await;
     let mut seen: Vec<String> = Vec::new();
-    eprintln!("waiting for a StateChange on the reconnecting stream");
+    let what = "a StateChange on the reconnecting stream";
+    eprintln!("waiting for {what}");
     let frame = loop {
-        let frame = again
-            .next()
-            .await
-            .unwrap_or_else(|| {
-                panic!(
-                    "the reconnecting stream closed before a StateChange; {}",
-                    seen_report(&seen)
-                )
-            })
-            .expect("a frame");
-        seen.push(describe(&frame.event));
+        let frame = next_frame(&mut again, what, &mut seen).await;
         if matches!(frame.event, SseEvent::StateChange(_)) {
             break frame;
         }
