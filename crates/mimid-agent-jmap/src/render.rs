@@ -386,7 +386,7 @@ impl Render<'_> {
             person.user.clone(),
             seen.clone(),
             seen,
-            false,
+            person.blocked,
         );
         let mut value = object(serde_json::to_value(contact).map_err(|e| e.to_string())?);
         value.insert("displayName".to_owned(), json!(person.display_name));
@@ -640,6 +640,7 @@ mod tests {
             did: None,
             did_changed_at: None,
             clients: None,
+            blocked: false,
             first_seen: ms("2026-11-20T01:45:00.000Z"),
             ext: Default::default(),
         });

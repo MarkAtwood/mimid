@@ -246,6 +246,20 @@
 //!   [`SyncReport::skipped`] lists them. Message
 //!   status reports (§Message Status) are neither sent nor read, and typing
 //!   is not sent.
+//! - A client-settable property this front end does not implement is
+//!   refused with `invalidProperties` rather than stored and given back
+//!   (the crate's `writable` module; bead mimid-1wgh.156): a Chat's `description` and
+//!   `avatarBlobId`, and a Message's `mentions`, `broadcastMentions`,
+//!   `topicId`, `subject` and `metadata`. A property kept for
+//!   the client is stored and nothing more: a Chat's `pinnedMessageIds`,
+//!   `receiveTypingIndicators`, `receiptSharing`, `metadata` and
+//!   `privateMetadata`, and a Message's `privateMetadata` and
+//!   `readDisposition`.
+//! - `ChatContact.blocked` drops every message from that user on
+//!   receive, in every room, and is one-sided and silent: nothing of it
+//!   reaches the wire, because MIMI has nowhere to put it (bead
+//!   mimid-1wgh.155; docs/design/agent-frontends.md §7.42). The sender
+//!   stays in the room and the count is [`SyncReport::blocked`].
 //! - Invites the policy refuses stay pending in the agent; JMAP Chat has
 //!   no object for them.
 //! - Without [`AgentChat::persisted`] the store is in memory: after a
@@ -281,6 +295,7 @@ mod sync;
 pub mod vtc;
 mod vtc_backend;
 mod vtc_stream;
+mod writable;
 
 pub use backend::{
     AgentChat, CHANGE_LOG_LIMIT, InvitePolicy, MAX_ATTACHMENTS_PER_MESSAGE, Options,

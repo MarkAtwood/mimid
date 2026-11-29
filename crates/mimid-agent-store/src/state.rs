@@ -420,6 +420,21 @@ impl State {
         })
     }
 
+    /// Whether the user blocks `user`: a person record for them with
+    /// [`Person::blocked`] set (bead mimid-1wgh.155).
+    ///
+    /// Compared in RFC 3986 normal form, as `crate::sync`'s
+    /// `refresh_clients` compares a leaf's identity to a record, because
+    /// the URI here comes from an authenticated MLS sender and the one in
+    /// the record from whatever named the person first.
+    #[must_use]
+    pub fn is_blocked(&self, user: &str) -> bool {
+        let user = mimid_agent_core::uri::normalized_uri(user);
+        self.people.values().any(|person| {
+            person.blocked && mimid_agent_core::uri::normalized_uri(&person.user) == user
+        })
+    }
+
     /// The URIs of the rooms deleted here whose tombstones are kept.
     #[must_use]
     pub fn forgotten_rooms(&self) -> Vec<String> {
@@ -792,6 +807,7 @@ mod tests {
             did: None,
             did_changed_at: None,
             clients: None,
+            blocked: false,
             first_seen: 0,
             ext: Ext::new(),
         });

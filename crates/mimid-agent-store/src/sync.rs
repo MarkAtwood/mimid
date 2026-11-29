@@ -129,6 +129,12 @@ pub struct SyncReport {
     /// Reactions kept and taken back (mimi-content-10 §5.3, §5.7), by
     /// message received.
     pub reactions: usize,
+    /// Messages, edits, reactions and call signals dropped because the
+    /// user blocks the sender ([`crate::record::Person::blocked`]; bead
+    /// mimid-1wgh.155). Counted and not listed: naming them would put
+    /// the sender and their content in a report the user reads, which is
+    /// what blocking asked not to happen.
+    pub blocked: usize,
 }
 
 /// A failure of [`Store::sync`].
@@ -674,6 +680,7 @@ impl Store {
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),
+            blocked: false,
             ext: BTreeMap::new(),
         });
         changes.push(Change::PersonAdded(key.clone()));
@@ -1080,6 +1087,30 @@ impl Store {
         let span = tracing::Span::current();
         if !span.is_disabled() {
             span.record("msgid", crate::blobs::hex(&received.message_id.0).as_str());
+        }
+        // The user blocks the sender, so nothing they send becomes a
+        // record: draft-atwood-jmap-chat-00's `ChatContact.blocked`
+        // drops their messages "including messages arriving in group
+        // chats" (bead mimid-1wgh.155). Before everything below, so a
+        // blocked sender cannot bring a hidden room back, edit or react
+        // to what is here, or ring the user with a call signal.
+        //
+        // `sent_here` is never dropped: that is this device's own
+        // message coming back through the fanout, and the user is not a
+        // person record of their own.
+        //
+        // The message is still decrypted, applied to the group and
+        // acknowledged, because MLS state is not the user's to skip; it
+        // is the plaintext record that is not written. Nothing is sent
+        // and the sender learns nothing. Room membership is untouched:
+        // blocking is not leaving, and MIMI has no way to say it.
+        if !sent_here && self.state().is_blocked(&received.sender) {
+            report.blocked += 1;
+            tracing::debug!(
+                room_id = %received.room,
+                "a message from a blocked person was not recorded"
+            );
+            return;
         }
         // Bead mimid-2vcw, option B: a new message (not an edit, a
         // retraction or a reaction) in a one-to-one room hidden here,

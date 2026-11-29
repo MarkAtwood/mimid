@@ -712,6 +712,19 @@ pub struct Person {
     pub clients: Option<u32>,
     /// When first seen, in milliseconds.
     pub first_seen: u64,
+    /// The user blocks this person: nothing this person sends becomes a
+    /// record here, in any room (`crate::sync`'s `store_message`; bead
+    /// mimid-1wgh.155).
+    ///
+    /// Local and one-sided. Nothing of it reaches the wire, because MIMI
+    /// has nothing to carry it: the word does not appear in
+    /// protocol-07, content-10, room-policy-04 or arch-03, whose
+    /// `consent` is the gate on receiving from a provider at all and
+    /// whose `ban` is a room's own policy. So a blocked person is still
+    /// a participant of every room they share, their clients still
+    /// count in [`Person::clients`], and they are told nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,

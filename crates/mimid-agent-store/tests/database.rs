@@ -111,6 +111,7 @@ fn state() -> State {
         did: Some("did:webvh:x:a.example".to_owned()),
         did_changed_at: Some(1_700_000_000_123),
         clients: Some(2),
+        blocked: false,
         first_seen: 1_700_000_000_000,
         ext: BTreeMap::new(),
     });

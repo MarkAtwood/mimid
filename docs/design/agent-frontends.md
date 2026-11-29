@@ -2957,6 +2957,80 @@ Added on 2026-11-20:
       the harness's own 512-octet assertion on every line read, and a
       name that fits still echoed as sent).
 
+42. **Blocking is local, and a property this front end does not
+    implement is refused rather than kept (beads mimid-1wgh.155 and
+    .156).** draft-atwood-jmap-chat-00 §ChatContact gives `blocked` the
+    behaviour "messages from this ChatContact are silently dropped by
+    this mailbox, including messages arriving in group chats". MIMI has
+    nothing to carry it: the word "block" is in none of protocol-07,
+    content-10, room-policy-04 or arch-03, `consent` is the
+    cross-provider gate on receiving at all and `ban` is room-scoped and
+    visible to the room. So it is enforced on receive and nothing of it
+    reaches the wire.
+
+    - **The drop.** `Person::blocked` is the record,
+      `Store::block_person` the write, `State::is_blocked` the predicate
+      over normalized user URIs, and `sync::store_message` returns
+      before writing anything, counting the message in
+      `SyncReport::blocked`. It is placed above the hidden-room reveal,
+      so a blocked sender cannot bring a hidden room back, edit, react or
+      ring. The message is still decrypted, applied to the group and
+      acknowledged: MLS state is not the user's to skip, and refusing it
+      there would wedge the group. Room membership is untouched, because
+      blocking is not leaving and MIMI cannot say either.
+    - **What the counter is for.** A drop publishes no change, so a front
+      end cannot wait for one and a test cannot bound the absence on one.
+      `SyncReport::blocked` is positive evidence from the sync that
+      fetched the message. It counts and does not list: naming them would
+      put the sender and their content in a report the user reads.
+    - **Why the property had to be rendered.** `render::laid_over` lays a
+      record's `ext["jmap"]` over the rendering, and
+      `persist::keep_objects` rebuilds that map as what the object has
+      beyond the rendering. A property this front end does not render is
+      therefore stored, persisted and given back for ever with nothing
+      behind it. That is correct for client state mimid is merely
+      holding, and a lie for a property the specification gives
+      behaviour to. `blocked` was the second: it read back `true` and
+      dropped nothing.
+    - **The rule for the next one.** `writable` divides each served
+      type's `SetObject::CLIENT_SETTABLE` into implemented, kept for the
+      client, and refused, and `AgentChat::update_object` and the Chat
+      and Message creates refuse the third with `invalidProperties`
+      naming the property. The lists partition `CLIENT_SETTABLE`
+      exactly, so a property crate-jmap adds fails
+      `writable::tests::every_property_is_classified` until someone
+      classifies it. That test, not the lists, is the part that lasts.
+    - **What crate-jmap already refuses, and what it derives.** A
+      ChatContact's `presence`, `lastActiveAt`, `statusText`,
+      `statusEmoji` and `endpoints` are server-set, so they never reach
+      this crate from a client and mimid has no source for them;
+      `ReadPosition` creates are refused outright. In the other
+      direction, a patch that sets `readAt` arrives carrying the
+      `readDisposition` the specification derives from it, so that
+      property is kept rather than refused: the gate sees server-derived
+      values and not only what a client wrote.
+    - **The refused ones today.** A Chat's `description` and
+      `avatarBlobId` are MLS group state the agent does not set, so
+      accepting them would show this client what no other member of the
+      room can see. A Message's `mentions`, `broadcastMentions`,
+      `threadRootId` without a `replyTo`, `topicId`, `subject` and
+      `metadata` have no MIMI form here; `topicId` is still rendered
+      from a received message's record. `actions` and `bodyType` are
+      implemented for one value each, a call and `text/plain`, and
+      refused away from it by a check on the value rather than by the
+      sweep.
+    - Tests: mimid-agent-store `tests/groundwork.rs`
+      `a_blocked_persons_message_is_dropped_on_receive` (the drop bounded
+      on `SyncReport::blocked`, the room and the earlier message kept,
+      unblocking bringing nothing back, a later message recorded again,
+      and a failure rather than a wait if the message is recorded);
+      mimid-agent `tests/blocked.rs`
+      `a_block_is_a_record_that_survives_a_restart` (the set writes the
+      record, the render reads it back, a restart keeps it, unblocking
+      lets the next message through), `tests/unimplemented.rs`
+      `an_unimplemented_property_is_refused_and_named` (each served type);
+      mimid-agent-jmap `writable::tests`.
+
 ## 8. The sync trigger: the provider's EventSource (bead mimid-ak29)
 
 Mark decided on 2026-11-20 that JMAP (draft-atwood-jmap-chat-mimi) is

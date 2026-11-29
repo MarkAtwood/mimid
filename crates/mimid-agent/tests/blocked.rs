@@ -1,0 +1,165 @@
+//! Blocking a contact (bead mimid-1wgh.155): what
+//! `ChatContact.blocked` does, over two providers.
+//!
+//! Oracle: draft-atwood-jmap-chat-00 §ChatContact, `blocked` (Boolean)
+//! -- "When `true`, messages from this ChatContact are silently dropped
+//! by this mailbox, including messages arriving in group chats" -- and
+//! §ChatContact Methods, whose `update` supports `blocked` and
+//! `displayName`.
+//!
+//! MIMI has nothing to carry this: the word "block" appears in none of
+//! draft-ietf-mimi-protocol-07, -content-10, -room-policy-04 or -arch-03.
+//! Its `consent` is the cross-provider gate on receiving at all and its
+//! `ban` is room-scoped, so neither is "never deliver this user to me".
+//! Blocking is therefore enforced here, on receive, and nothing about it
+//! reaches the wire.
+//!
+//! The drop itself is proved in `mimid-agent-store`'s
+//! `a_blocked_persons_message_is_dropped_on_receive`, which bounds the
+//! absence on `SyncReport::blocked` from the sync that fetched the
+//! message. A daemon test cannot bound it: a drop emits no change, so
+//! there is nothing here to wait for, and an unblock raced against a
+//! sync that has not run yet would record the message for a reason that
+//! has nothing to do with the block. What this test carries is the
+//! other half, which is bounded: `blocked` is a record of the user's
+//! that `/set` writes, the render reads back, and a restart keeps.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::{ALICE, BOB_B, Client, Running, config, two_providers};
+use serde_json::{Value, json};
+
+/// The Chat bound to `room` at `client`'s, once it is there.
+async fn chat_of(client: &Client, store: &mimid_agent_store::Store, room: &Value) -> Value {
+    common::until_probe(&format!("the Chat for {room}"), store, || async {
+        client
+            .get("Chat", None)
+            .await
+            .into_iter()
+            .find(|c| c["roomId"] == *room)
+    })
+    .await
+}
+
+/// alice's ChatContact for `user`, once her records hold one.
+async fn contact_of(client: &Client, store: &mimid_agent_store::Store, user: &str) -> String {
+    let found = common::until_probe(&format!("a ChatContact for {user}"), store, || async {
+        client
+            .get("ChatContact", None)
+            .await
+            .into_iter()
+            .find(|c| c["identity"] == json!(user))
+    })
+    .await;
+    found["id"].as_str().expect("an id").to_owned()
+}
+
+/// The block a client sets is the record the receive path reads, and it
+/// is still there after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_is_a_record_that_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice_config = config(&a, ALICE, dir.path(), "any");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (ac, bc) = (alice.client().await, bob.client().await);
+
+    // bob opens the DM and speaks first, so the room and alice's
+    // ChatContact for him both exist before she blocks him.
+    let alice_contact = bc.create("ChatContact", json!({"identity": ALICE})).await["id"].clone();
+    let made = bc
+        .create(
+            "Chat",
+            json!({"kind": "direct", "contactId": alice_contact}),
+        )
+        .await;
+    let bob_chat = made["id"].as_str().unwrap().to_owned();
+    let room = bc.get("Chat", Some(vec![&bob_chat])).await.remove(0)["roomId"].clone();
+    const BEFORE: &str = "before the block";
+    bc.create(
+        "Message",
+        json!({"chatId": bob_chat, "body": BEFORE, "sentAt": "2026-11-28T00:00:00Z"}),
+    )
+    .await;
+    let alice_chat = chat_of(&ac, &alice.store, &room).await;
+    let alice_chat_id = alice_chat["id"].as_str().unwrap().to_owned();
+    common::until_probe(
+        "the message sent before the block",
+        &alice.store,
+        || async {
+            ac.messages(&alice_chat_id)
+                .await
+                .into_iter()
+                .find(|m| m["body"] == json!(BEFORE))
+        },
+    )
+    .await;
+
+    // alice blocks him.
+    let bob_id = contact_of(&ac, &alice.store, BOB_B).await;
+    let set = ac
+        .call(
+            "ChatContact/set",
+            json!({"update": {&bob_id: {"blocked": true}}}),
+        )
+        .await;
+    assert!(
+        set["updated"].get(&bob_id).is_some(),
+        "the block was accepted: {set:#?}"
+    );
+    let back = ac.get("ChatContact", Some(vec![&bob_id])).await;
+    assert_eq!(back[0]["blocked"], json!(true), "{back:#?}");
+
+    // The value the receive path reads is the record's, not the client's
+    // own JSON laid over the rendered object.
+    let person = alice
+        .store
+        .state()
+        .people
+        .get(&bob_id)
+        .map(|person| person.blocked);
+    assert_eq!(person, Some(true), "the record carries the block");
+
+    // A daemon with only the store to read answers the same.
+    alice.stop().await;
+    let again = Running::start(&alice_config).await;
+    let ac2 = again.client().await;
+    let after_restart = ac2.get("ChatContact", Some(vec![&bob_id])).await;
+    assert_eq!(
+        after_restart[0]["blocked"],
+        json!(true),
+        "the block survived the restart: {after_restart:#?}"
+    );
+
+    // Unblocking is a record change too, and the next message arrives.
+    ac2.call(
+        "ChatContact/set",
+        json!({"update": {&bob_id: {"blocked": false}}}),
+    )
+    .await;
+    const AFTER: &str = "after the unblock";
+    bc.create(
+        "Message",
+        json!({"chatId": bob_chat, "body": AFTER, "sentAt": "2026-11-28T00:02:00Z"}),
+    )
+    .await;
+    let alice_chat = chat_of(&ac2, &again.store, &room).await;
+    let alice_chat_id = alice_chat["id"].as_str().unwrap().to_owned();
+    common::until_probe(
+        "the message sent after the unblock",
+        &again.store,
+        || async {
+            ac2.messages(&alice_chat_id)
+                .await
+                .into_iter()
+                .find(|m| m["body"] == json!(AFTER))
+        },
+    )
+    .await;
+
+    again.stop().await;
+    bob.stop().await;
+}

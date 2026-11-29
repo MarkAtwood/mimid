@@ -403,6 +403,12 @@ impl AgentChat {
     {
         let id = self.inner.mint_id();
         let mut value = serde_json::to_value(build(&id)).map_err(serde_failure)?;
+        if let Some(refusal) = value
+            .as_object()
+            .and_then(|object| crate::writable::CHAT.refusal(object))
+        {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
+        }
         if value["kind"] == "direct" {
             return self.create_direct_chat(id, value).await;
         }
@@ -764,6 +770,9 @@ impl AgentChat {
                         self.store
                             .add_person(key(id), &contact.identity, contact.display_name);
                     }
+                    // After the create above, so a contact created and
+                    // blocked in one request is blocked.
+                    self.store.block_person(id.as_ref(), contact.blocked);
                 }
             }
             "ReadPosition" => {
@@ -832,26 +841,25 @@ fn no_blob(id: Option<&str>) -> BackendSetError<MemoryError> {
 }
 
 /// The first property of a Message to create that MIMI text messages do
-/// not carry here.
-fn unsupported_message_property(message: &Message) -> Option<&'static str> {
+/// not carry here: `crate::writable::MESSAGE`'s refused list, except
+/// that `bodyType` is refused only away from `text/plain` and
+/// `threadRootId` only without the `replyTo` it is derived from.
+pub(crate) fn unsupported_message_property(message: &Message) -> Option<&'static str> {
+    // bodyType is implemented for `text/plain` and refused away from
+    // it, which is a condition on the value rather than on the property
+    // being carried, so it is not in the refused list the sweep below
+    // reads.
     if message.body_type != BodyType::Plain {
-        Some("bodyType")
-    } else if !message.mentions.is_empty() {
-        Some("mentions")
-    } else if !message.broadcast_mentions.is_empty() {
-        Some("broadcastMentions")
-    } else if message.thread_root_id.is_some() && message.reply_to.is_none() {
-        // crate-jmap derives threadRootId from replyTo itself
-        // (draft-atwood-jmap-chat-00 §Threads); one a client set without
-        // replyTo has no MIMI form.
-        Some("threadRootId")
-    } else if message.topic_id.is_some() {
-        Some("topicId")
-    } else if message.subject.is_some() {
-        Some("subject")
-    } else {
-        None
+        return Some("bodyType");
     }
+    // crate-jmap derives threadRootId from replyTo itself
+    // (draft-atwood-jmap-chat-00 §Threads), so the sweep must not refuse
+    // the derived one; without replyTo it has no MIMI form.
+    if message.thread_root_id.is_some() && message.reply_to.is_none() {
+        return Some("threadRootId");
+    }
+    let value = serde_json::to_value(message).ok()?;
+    crate::writable::MESSAGE.carried(value.as_object()?, &["threadRootId"])
 }
 
 /// The expiry a `Message/set` create asks (draft-atwood-jmap-chat-00
@@ -954,6 +962,20 @@ impl SetFailure {
 
 pub(crate) fn set_error(kind: SetErrorType, description: impl Into<String>) -> SetError {
     SetError::new(kind).with_description(description)
+}
+
+/// The refusal for the first property of `patch` that this front end
+/// does not implement for `O` (`crate::writable`), or `None`.
+fn refused_property<O: SetObject>(
+    patch: &O::Patch,
+) -> Result<Option<SetError>, BackendSetError<MemoryError>> {
+    let Some(writable) = crate::writable::for_type(O::TYPE_NAME) else {
+        return Ok(None);
+    };
+    let value = serde_json::to_value(patch).map_err(serde_failure)?;
+    Ok(value
+        .as_object()
+        .and_then(|object| writable.refusal(object)))
 }
 
 pub(crate) fn forbidden(description: &str) -> BackendSetError<MemoryError> {
@@ -1223,6 +1245,13 @@ impl ChatStore for AgentChat {
         let mut patch = patch;
         let mut content = false;
         let mut expiry_policy = None;
+        // Before anything is written or sent: a property this front end
+        // does not implement is refused rather than kept in the record's
+        // `ext["jmap"]` and given back at every read
+        // (crate::writable; bead mimid-1wgh.156).
+        if let Some(refusal) = refused_property::<O>(&patch)? {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
+        }
         match O::TYPE_NAME {
             "Chat" => {
                 if self.room_of_chat(id).is_some() {
@@ -1406,6 +1435,9 @@ impl ChatModeration for AgentChat {
     ) -> Result<Option<ChatBan>, BackendSetError<MemoryError>> {
         self.check_account(account_id)
             .map_err(SetFailure::into_backend)?;
+        if let Some(refusal) = refused_property::<ChatBan>(&patch)? {
+            return Err(BackendSetError::SetError(Box::new(refusal)));
+        }
         let result = self
             .inner
             .update_object::<ChatBan>(caller, account_id, id, patch)

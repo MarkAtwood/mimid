@@ -1700,6 +1700,7 @@ impl Store {
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),
+            blocked: false,
             ext: BTreeMap::new(),
         };
         self.state().insert_person(person.clone());
@@ -1715,6 +1716,27 @@ impl Store {
             return false;
         };
         person.display_name = display_name;
+        drop(state);
+        self.record([Change::PersonChanged(key.to_owned())]);
+        true
+    }
+
+    /// Blocks or unblocks person `key`; false if there is no such
+    /// person. While blocked, nothing that person sends becomes a record
+    /// (`crate::sync`'s `store_message`).
+    ///
+    /// Forward-looking only: what already arrived stays, and unblocking
+    /// brings nothing back, the dropped messages never having been
+    /// written. The person is told nothing and nothing is sent.
+    pub fn block_person(&self, key: &str, blocked: bool) -> bool {
+        let mut state = self.state();
+        let Some(person) = state.people.get_mut(key) else {
+            return false;
+        };
+        if person.blocked == blocked {
+            return true;
+        }
+        person.blocked = blocked;
         drop(state);
         self.record([Change::PersonChanged(key.to_owned())]);
         true

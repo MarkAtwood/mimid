@@ -1468,6 +1468,7 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
             did_changed_at: None,
             clients: None,
             first_seen: 0,
+            blocked: false,
             ext: BTreeMap::new(),
         });
     assert_eq!(clients_of(&bob, CAROL), None, "no sync has counted yet");
@@ -1514,4 +1515,81 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
             .any(|(_, c)| *c == mimid_agent_store::Change::PersonChanged(alice_key.clone())),
         "a PersonChanged for the moved count"
     );
+}
+
+/// A message from a blocked person is fetched, counted and not recorded
+/// (bead mimid-1wgh.155).
+///
+/// Oracle: draft-atwood-jmap-chat-00 §ChatContact, `blocked` -- "messages
+/// from this ChatContact are silently dropped by this mailbox". MIMI has
+/// nothing to carry a block (the word is in none of protocol-07,
+/// content-10, room-policy-04 or arch-03), so the drop is here, on
+/// receive, and the sender is told nothing.
+///
+/// The absence is bounded by `SyncReport::blocked` and not by a timer:
+/// the sync that dropped the message says so, which is positive evidence
+/// the receive path ran rather than an inference from nothing arriving.
+#[tokio::test]
+async fn a_blocked_persons_message_is_dropped_on_receive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, key, changes) = alice_and_bob(dir.path()).await;
+
+    // One message through first, so bob's store holds a person record
+    // for alice to block.
+    alice.send_text(&room, "before the block").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "before the block").is_some()).await;
+    let person = bob
+        .state()
+        .person_of_user(ALICE)
+        .cloned()
+        .expect("a person record for alice");
+    assert!(bob.block_person(&person, true), "alice is blocked");
+
+    // She sends while blocked. The sync fetches it and records nothing.
+    alice.send_text(&room, "while blocked").await.unwrap();
+    let mut watch = changes.watch(&bob);
+    let dropped = loop {
+        let report = bob.sync().await.unwrap();
+        if report.blocked > 0 {
+            break report;
+        }
+        // The sync that fetched it either dropped it or wrote it, and
+        // the write is in the store by the time `sync` returns. Without
+        // this the loop waits for a counter that will never move and
+        // the test hangs instead of failing, which is what it did with
+        // the drop disabled.
+        assert!(
+            key_of(&bob, "while blocked").is_none(),
+            "the blocked message was recorded instead of dropped"
+        );
+        watch.again("the sync that drops the blocked message").await;
+    };
+    assert_eq!(dropped.blocked, 1, "one message dropped: {dropped:?}");
+    assert_eq!(dropped.messages, 0, "and none stored: {dropped:?}");
+    assert!(
+        key_of(&bob, "while blocked").is_none(),
+        "no record for the blocked message"
+    );
+    // The room is untouched: blocking is not leaving, and the earlier
+    // message stays. Unblocking brings nothing back, the message never
+    // having been written.
+    assert!(
+        bob.state().room_of_uri(&room).is_some(),
+        "still in the room"
+    );
+    assert!(
+        key_of(&bob, "before the block").is_some(),
+        "the first stays"
+    );
+    assert!(bob.block_person(&person, false), "alice is unblocked");
+    bob.sync().await.unwrap();
+    assert!(
+        key_of(&bob, "while blocked").is_none(),
+        "unblocking does not bring back what was dropped"
+    );
+    assert_eq!(bob.state().room_of_uri(&room), Some(&key));
+
+    // And an unblocked sender is recorded again.
+    alice.send_text(&room, "after the unblock").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "after the unblock").is_some()).await;
 }

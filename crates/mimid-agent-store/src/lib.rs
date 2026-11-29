@@ -41,6 +41,14 @@
 //!   and that sync it is the count from before it. A room forgotten
 //!   here moves no epoch, so its members keep their count until a sync
 //!   that does move one.
+//! - [`record::Person::blocked`] drops the sender's messages as they
+//!   arrive ([`sync`]), counted in [`sync::SyncReport::blocked`] and
+//!   listed nowhere. The MLS state still moves: the message is
+//!   decrypted, applied and acknowledged, so the group is not wedged
+//!   and the sender learns nothing. A drop publishes no change, so a
+//!   front end cannot be told one happened, and the room is left
+//!   joined, blocking being neither leaving nor anything MIMI can say
+//!   (bead mimid-1wgh.155).
 //! - See each module for its own limits.
 
 #![forbid(unsafe_code)]
