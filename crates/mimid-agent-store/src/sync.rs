@@ -944,6 +944,8 @@ impl Store {
         // user -> (SCID, DID) of its did_webvh leaves; Basic-only users map
         // to an empty list.
         let mut seen: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        // The user's own, which goes to `State::own_did`.
+        let mut mine: Vec<(String, String)> = Vec::new();
         for room in agent.rooms() {
             if room.status == RoomStatus::Left || self.state().is_forgotten(&room.uri) {
                 continue;
@@ -952,10 +954,19 @@ impl Store {
                 continue;
             };
             for client in clients {
-                if client.user.is_empty() || client.user == self.user {
+                if client.user.is_empty() {
                     continue;
                 }
-                let entry = seen.entry(client.user).or_default();
+                // The user's own leaves go to `own` rather than to a
+                // person record of their own: a person record is a
+                // contact, and the JMAP front end makes a ChatContact of
+                // every one (bead mimid-i0id.16).
+                let own = client.user == self.user;
+                let entry = if own {
+                    &mut mine
+                } else {
+                    seen.entry(client.user).or_default()
+                };
                 if let (Some(scid), Some(did)) = (client.scid, client.did)
                     && !entry.iter().any(|(_, d)| *d == did)
                 {
@@ -964,6 +975,15 @@ impl Store {
             }
         }
         let mut state = self.state();
+        // The user's own DID, under the same rule as everyone else's:
+        // the one the record holds if their leaves still carry it, else
+        // the first in order.
+        mine.sort();
+        let kept = state
+            .own_did
+            .clone()
+            .filter(|held| mine.iter().any(|(_, did)| did == held));
+        state.own_did = kept.or_else(|| mine.first().map(|(_, did)| did.clone()));
         for (user, mut dids) in seen {
             dids.sort();
             let key = self.person_for(&mut state, &user, changes);

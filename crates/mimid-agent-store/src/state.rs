@@ -46,6 +46,15 @@ pub struct State {
     pub tombstones: BTreeSet<Tombstone>,
     /// Pending invites, read from the agent; not saved.
     pub invites: Vec<Invite>,
+    /// The user's own did:webvh DID, read from their own leaves at each
+    /// sync and not saved, as [`State::invites`] is.
+    ///
+    /// Not a [`Person`] record of their own: a person record is a
+    /// contact, the JMAP front end makes a ChatContact of every one, and
+    /// a contact card of oneself is not a thing it should make
+    /// (`mimid-agent-jmap`'s `project_person`). `None` where no leaf of
+    /// theirs carries a did:webvh credential (bead mimid-i0id.16).
+    pub own_did: Option<String>,
     /// The indexes over the records.
     indexes: Indexes,
 }

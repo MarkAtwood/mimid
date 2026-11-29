@@ -237,26 +237,48 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         "set, not unset: {said:#?}"
     );
 
-    // The registration burst is an empty batch and alice's own identity
-    // is unset, although her own leaf carries a DID:
-    // mimid-agent-store's `refresh_dids` skips the own user outright --
-    // "if client.user.is_empty() || client.user == self.user { continue
-    // }" -- so no Person record of hers ever gets one. Bead
-    // mimid-i0id.16 is that gap; this pins what is true today, so
-    // closing it has to change these lines.
+    // The registration burst carries alice's own identity, which is not
+    // on a person record of hers -- a person record is a contact -- but
+    // on `State::own_did`, read from her own leaves at each sync (bead
+    // mimid-i0id.16).
     let own: Vec<&common::irc::Msg> = burst.iter().filter(|m| m.command == "METADATA").collect();
-    assert!(own.is_empty(), "no DID of her own is recorded: {own:#?}");
-    a.send("METADATA * GET identity").await;
-    let mine = a.sync().await;
-    assert_eq!(
-        mine.iter().filter(|m| m.command == "766").count(),
-        1,
-        "unset for oneself: {mine:#?}"
-    );
+    assert_eq!(own.len(), 1, "{burst:#?}");
+    assert_eq!(own[0].params[1], "identity", "{}", own[0].raw);
     assert!(
-        mine.iter().all(|m| m.command != "761"),
-        "and no value: {mine:#?}"
+        own[0].params[3].starts_with("{\"id\":\"did:webvh:"),
+        "{}",
+        own[0].raw
     );
+    let mine = own[0].params[3].clone();
+    assert_ne!(mine, document, "her own DID, not bob's");
+
+    // And `METADATA * GET identity` answers it rather than 766.
+    a.send("METADATA * GET identity").await;
+    let said = a.sync().await;
+    let value = said
+        .iter()
+        .find(|m| m.command == "761")
+        .unwrap_or_else(|| panic!("{said:#?}"));
+    assert_eq!(value.params[4], mine, "{}", value.raw);
+    assert!(
+        said.iter().all(|m| m.command != "766"),
+        "set, not unset: {said:#?}"
+    );
+
+    // WHOIS of her own nick says the DID and that it was verified, where
+    // it used to say there was none.
+    a.send("WHOIS alice-a").await;
+    let said = a.sync().await;
+    let hers: Vec<&str> = said
+        .iter()
+        .filter(|m| m.command == "320")
+        .map(|m| m.text())
+        .collect();
+    assert!(
+        hers.iter().any(|line| line.starts_with("DID did:webvh:")),
+        "{hers:#?}"
+    );
+    assert!(hers.contains(&"Verified true"), "{hers:#?}");
 
     // A channel SYNC carries one line per member who has a DID, which
     // is the case the subscription list was built to bound. The channel
@@ -276,9 +298,9 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
         "#dids is a channel this connection shows: {said:#?}"
     );
     let synced: Vec<&common::irc::Msg> = said.iter().filter(|m| m.command == "METADATA").collect();
-    // One line, not two: bob has a DID recorded and alice does not, for
-    // the reason above.
-    assert_eq!(synced.len(), 1, "bob alone: {said:#?}");
+    // Both members: each daemon's own leaves carry a DID, and alice's
+    // own is hers from `State::own_did`.
+    assert_eq!(synced.len(), 2, "both members: {said:#?}");
     for line in &synced {
         assert_eq!(line.params[1], "identity", "{}", line.raw);
         assert!(

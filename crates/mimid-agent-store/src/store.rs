@@ -560,6 +560,27 @@ impl Store {
         &self.user
     }
 
+    /// The did:webvh DID of `user`, whoever they are: the user's own
+    /// comes from their leaves at each sync ([`State::own_did`]) and
+    /// everyone else's from their person record, because a person
+    /// record is a contact and the user is not their own contact (bead
+    /// mimid-i0id.16).
+    ///
+    /// `None` for a user no did:webvh leaf of whose has been seen,
+    /// which for a peer means their provider's word is all there is
+    /// (the BasicCredential weakness).
+    #[must_use]
+    pub fn did_of(&self, user: &str) -> Option<String> {
+        let state = self.state();
+        if user == self.user {
+            return state.own_did.clone();
+        }
+        state
+            .person_of_user(user)
+            .and_then(|key| state.people.get(key))
+            .and_then(|person| person.did.clone())
+    }
+
     /// Sets how attachment links are made ([`crate::links`]): the daemon
     /// does, once its HTTP listener is bound. False if they were set
     /// already.

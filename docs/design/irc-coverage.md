@@ -213,7 +213,7 @@ reachable address does not arise.
 
 | Key | Provenance | Value |
 |---|---|---|
-| `identity` (user) | not in the registry; decision `mimid-1wgh.157` | `{"id":"<did>"}`, a minimal DID document of the user's did:webvh DID |
+| `identity` (user) | not in the registry; decision `mimid-1wgh.157` | `{"id":"<did>"}`, a minimal DID document of the user's did:webvh DID, from `Store::did_of`: a contact's comes from their Person record and the user's own from `State::own_did`, read from their own leaves at each sync |
 | `display-name` (user) | `ircv3-registry-metadata-keys.yml` | `Person::display_name`, the name this user gave that contact |
 | `display-name` (channel) | the same | `Room::name`, the room's own name before the channel grammar filtered it |
 
@@ -256,7 +256,9 @@ What IRC has no verb for reaches `/msg mimid` (epic `mimid-1wgh.138`):
 - **A read position** is the store's, and moving it may delete a
   burn-on-read message.
 - **Identity** is the did:webvh DID on a user's MLS leaves, verified as
-  a condition of membership.
+  a condition of membership. A contact's is kept on their Person record;
+  the user's own is `State::own_did`, because a Person record is a
+  contact and the user is not their own contact.
 - **Push** is RFC 8291 Web Push to the client's own endpoint, encrypted
   so no relay can read it.
 
@@ -266,9 +268,10 @@ MIMI carries no presence, so `AWAY` stores nothing, `away-notify` is not
 offered, and `MONITOR` answers reachability instead. There is no
 operator, no server link, no channel mode beyond `o` and `b`, no
 outbound CTCP but `ACTION` and `DCC SEND`, no upload verb (attachments
-go out through DCC or a link), and no edit sent from IRC. A user's own
-did:webvh DID is not recorded, so `identity` of oneself is unset and
-`WHOIS` of one's own nick says there is none (bead `mimid-i0id.16`).
+go out through DCC or a link), and no edit sent from IRC. A change to
+the user's own `identity` is not notified to a subscriber, since
+`State::own_did` moves at a sync and no change names it; every other
+key's is.
 
 ## Where each claim is exercised
 

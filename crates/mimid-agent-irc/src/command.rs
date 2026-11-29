@@ -2103,13 +2103,10 @@ impl Session {
                     self.numeric("319", &[&who.nick, &channels.join(" ")]);
                 }
                 self.numeric("312", &[&who.nick, &server, "mimid-agent"]);
-                let did = {
-                    let state = self.shared.store.state();
-                    state
-                        .person_of_user(&uri)
-                        .and_then(|k| state.people.get(k))
-                        .and_then(|p| p.did.clone())
-                };
+                // The user's own DID is not on a person record, so this
+                // asks the store rather than the records (bead
+                // mimid-i0id.16).
+                let did = self.shared.store.did_of(&uri);
                 // 320 in meshIRCd's shape, so one convention covers both
                 // of Mark's servers and a script can parse either
                 // (meshIRCd main.go:50 RPL_WHOISIDENTITY; bead
@@ -2565,6 +2562,16 @@ impl Session {
         match what {
             MetaTarget::User { uri, .. } if uri.is_empty() => None,
             MetaTarget::User { uri, .. } => {
+                // The DID of whoever this is, the user's own included,
+                // which no person record carries (bead mimid-i0id.16).
+                if key == "identity" {
+                    // Only `id`: see [`Session::metadata`].
+                    return self
+                        .shared
+                        .store
+                        .did_of(uri)
+                        .map(|did| format!("{{\"id\":\"{did}\"}}"));
+                }
                 let state = self.shared.store.state();
                 let person = state
                     .person_of_user(uri)
@@ -2576,11 +2583,7 @@ impl Session {
                     // local and not something the person published, so
                     // answering it claims nothing on their behalf.
                     "display-name" => person.display_name.clone(),
-                    // Only `id`: see [`Session::metadata`].
-                    "identity" => person
-                        .did
-                        .as_ref()
-                        .map(|did| format!("{{\"id\":\"{did}\"}}")),
+                    // `identity` is answered above, from the store.
                     _ => None,
                 }
             }
