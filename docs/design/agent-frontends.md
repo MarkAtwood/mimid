@@ -1088,6 +1088,21 @@ pass CTCP through, but that is for traffic between IRC clients; here the
 far side is a MIMI peer. Other IRC formatting codes pass as they are:
 rendering is the client's job (AGENTS.md).
 
+**Except `ACTION`, from 2026-11-29 (Mark: "if we are blocking ctcp we need
+to change that").** A peer's `\x01ACTION <text>\x01` is rewritten to the
+`/me ` form and rendered as an ACTION; every other CTCP keeps its U+2401.
+The line is draft-oakley-irc-ctcp-02 §3's own: §3.1 extended formatting
+"generate[s] no reply", and ACTION is the only such message in the
+registry, while §3.2 metadata queries and §3.3 extended queries are
+answered by the receiving client. So a peer may format a message and may
+not make this user's client answer a stranger — a `VERSION` would hand a
+peer the client's build, a `PING` would let it measure and flood, a `DCC`
+would offer an address the client might connect to. §2 records the same
+filter as common server practice: "Many servers implement optional
+filtering so that only the ACTION CTCP message can be sent to channels."
+Blanket replacement was the earlier reading of the paragraph above, which
+stands for every other message.
+
 **CTCP from the user.** `ACTION` is sent as text starting `/me `, and text
 from peers that starts with `/me ` is shown as ACTION. Other CTCP to a
 nick is answered by the server (`VERSION`) or dropped; it never reaches a

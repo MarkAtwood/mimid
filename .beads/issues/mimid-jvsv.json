@@ -1,0 +1,22 @@
+{
+  "id": "mimid-jvsv",
+  "title": "Whether the service answers FINGER and USERINFO, which the registry calls obsolete",
+  "description": "Two of the nine CTCP messages in ircdocs-ctcp.html are marked \"largely\nobsolete\" by the registry itself, in those words, and both are MAY:\n\n• FINGER, Metadata Query, reply \"FINGER \u003cinfo\u003e\": \"widely implemented,\n  but largely obsolete\".\n• USERINFO, Metadata Query, reply \"USERINFO \u003cinfo\u003e\": the same sentence.\n\nEach is one free-text string, so the work is trivial either way. The\nquestion is whether answering is better than silence.\n\nFOR. Some clients still bind /finger and /userinfo, and the draft says a\nclient that receives an unexpected message \"SHOULD ignore them and\nproduce no response\", so silence is conformant but indistinguishable\nfrom a client that is not there. For a service nick whose whole purpose\nis to be asked things, answering is in character.\n\nAGAINST. Two more strings that have to stay true, saying what VERSION\nand the INFO verb already say. The registry calls them obsolete, and\nmimid implementing what the reference calls obsolete invites the same\nquestion for the next reader.\n\nNO DECISION HERE. Filed separately from the four worth having (bead\nabove) so that one is not held up by this one, and so that a decision to\nskip them is recorded rather than left as an omission someone later\nreads as an oversight.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T08:51:51.011634157Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T08:51:51.011634157Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-jvsv",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-11-29T08:51:51.07839651Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

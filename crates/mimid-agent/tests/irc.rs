@@ -468,11 +468,13 @@ async fn registration_queries_and_refusals() {
     let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
     // alice's WHOIS now carries a 320 between 312 and 330: her DID, or
     // that she has none, which is the BasicCredential case and must not
-    // be silent (bead mimid-i0id.11). The service nick has no 320.
+    // be silent (bead mimid-i0id.11). The service nick has no 320, and
+    // carries a 335 instead: RPL_WHOISBOT, which says it is the service
+    // rather than a person (ircv3-bot-mode.md; bead mimid-1wgh.138.1).
     assert_eq!(
         codes,
         [
-            "315", "401", "318", "311", "312", "320", "330", "318", "311", "312", "318"
+            "315", "401", "318", "311", "312", "320", "330", "318", "311", "312", "335", "318"
         ],
         "{answers:#?}"
     );

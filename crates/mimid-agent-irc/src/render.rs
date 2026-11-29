@@ -26,7 +26,9 @@
 //! with echo-message, and from the user's own hostmask to every other.
 //!
 //! Text from peers is data: CR and LF split it into lines, NUL becomes
-//! U+2400, and `\x01` U+2401, so that no peer can send CTCP.
+//! U+2400, and `\x01` U+2401, so that a peer can send no CTCP but
+//! `ACTION`, which is rewritten to the `/me ` form instead
+//! ([`ctcp_action`]).
 //!
 //! # Limitations
 //!
@@ -170,6 +172,41 @@ pub(crate) fn one_line_data(text: &str) -> String {
 /// Peer text as data: NUL as U+2400, `\x01` as U+2401.
 pub(crate) fn data(text: &str) -> String {
     text.replace('\0', "\u{2400}").replace('\x01', "\u{2401}")
+}
+
+/// A peer's CTCP `ACTION` as the `/me ` form this module already
+/// renders, or `text` unchanged.
+///
+/// ACTION and nothing else. draft-oakley-irc-ctcp-02 §3 divides CTCP by
+/// whether a reply follows: §3.1 extended formatting "generate[s] no
+/// reply", and ACTION is the only such message in the registry
+/// (ircdocs-ctcp.html), while §3.2 metadata queries and §3.3 extended
+/// queries are answered by the receiving client. So a peer may format a
+/// message and may not make this user's client answer a stranger. A
+/// VERSION would hand a peer the client's build, a PING would let a peer
+/// measure and flood it, and a DCC would offer an address it might
+/// connect to. Everything but ACTION keeps the U+2401 of [`data`].
+///
+/// The same filter the draft records as common server practice: "Many
+/// servers implement optional filtering so that only the ACTION CTCP
+/// message can be sent to channels" (§2), here at the MIMI boundary
+/// rather than a channel's.
+///
+/// §2's grammar is `delim command [ SPACE params ] [ delim ]`, the
+/// final delimiter optional and software "MUST accept incoming messages
+/// which lack it", and commands are case-insensitive. All three are
+/// honoured.
+fn ctcp_action(text: &str) -> String {
+    let Some(inner) = text.strip_prefix('\x01') else {
+        return text.to_owned();
+    };
+    let inner = inner.strip_suffix('\x01').unwrap_or(inner);
+    let (verb, params) = inner.split_once(' ').unwrap_or((inner, ""));
+    if verb.eq_ignore_ascii_case("ACTION") {
+        format!("/me {params}")
+    } else {
+        text.to_owned()
+    }
 }
 
 /// The text of a message sent on behalf of `o` by `nick` (§7.28;
@@ -866,7 +903,17 @@ impl Session {
         every: &[(String, String)],
         time: u64,
     ) -> Vec<Out> {
-        let text = data(body);
+        // A peer's CTCP ACTION becomes the `/me ` form handled below,
+        // so ACTION has one code path however it arrived; every other
+        // CTCP stays escaped by `data` ([`ctcp_action`]). Only a
+        // PRIVMSG, since a NOTICE is where a CTCP reply would live and
+        // this agent answers none on a peer's behalf.
+        let body = if command == "PRIVMSG" {
+            ctcp_action(body)
+        } else {
+            body.to_owned()
+        };
+        let text = data(&body);
         let lines: Vec<&str> = text
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -1070,6 +1117,28 @@ mod tests {
     fn peer_text_cannot_carry_ctcp_or_nul() {
         assert_eq!(data("\x01DCC SEND x\x01"), "\u{2401}DCC SEND x\u{2401}");
         assert_eq!(data("a\0b"), "a\u{2400}b");
+
+        // A peer's ACTION becomes the `/me ` form, with or without the
+        // final delimiter that draft-oakley-irc-ctcp-02 §2 makes
+        // optional and that software "MUST accept incoming messages
+        // which lack", and whatever case the verb came in.
+        assert_eq!(ctcp_action("\x01ACTION waves\x01"), "/me waves");
+        assert_eq!(ctcp_action("\x01ACTION waves"), "/me waves");
+        assert_eq!(ctcp_action("\x01action waves\x01"), "/me waves");
+        assert_eq!(ctcp_action("\x01ACTION\x01"), "/me ");
+        // Every other CTCP is left for `data` to escape, so a peer
+        // cannot make this user's client answer it or connect anywhere.
+        for other in [
+            "\x01VERSION\x01",
+            "\x01PING 1473523796\x01",
+            "\x01DCC SEND x 1 2\x01",
+            "\x01CLIENTINFO\x01",
+        ] {
+            assert_eq!(ctcp_action(other), other, "not passed through");
+            assert!(data(&ctcp_action(other)).contains('\u{2401}'), "escaped");
+        }
+        // Text that merely mentions one is not CTCP at all.
+        assert_eq!(ctcp_action("ACTION waves"), "ACTION waves");
         assert_eq!(data("\x02bold\x02"), "\x02bold\x02");
     }
 

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-puax",
+  "title": "CTCP the service can answer: PING, CLIENTINFO, TIME and SOURCE",
+  "description": "Mark 2026-11-29: \"go look up the CTCP verbs, add them to the specs dir,\nand then bead all the ones that you can reasonably implement, translate,\nor fake\". The references are now local; this is the first of three beads\nover what they list.\n\nTHE AUTHORITY IS SPLIT, and neither file replaces the other.\ndraft-oakley-irc-ctcp-02 (January 2018, Informational, updates 1459 and\n2812 if approved) gives the syntax (§2), the three message types (§3)\nand the security considerations, and gives NO verbs: §4 says \"CTCP\nmessages themselves are not standardised\". The verb registry is only in\nircdocs-ctcp.html, the rendered page, which says of itself that it is out\nof date and that it covers only widely-used messages. Nine messages:\nACTION, CLIENTINFO, DCC, FINGER, PING, SOURCE, TIME, USERINFO, VERSION.\nThe raw ircdocs-ctcp.md already here is useless for this: its registry is\nan unexpanded Jekyll include.\n\nALREADY DONE, so that this bead is not re-derived as missing. ACTION\nworks both ways: `/me` becomes a `/me ` text convention over MIMI and\nrenders back as ACTION (mimid-agent-irc render.rs), and the Web Push\npath formats a notification as one. VERSION is answered for the service\nnick (command.rs). Both are the registry's two MUSTs.\n\nWHAT TO ADD, all for the service nick:\n\n• PING, Extended Query, MUST. The reply \"must contain exactly the same\n  parameters as the original query\", so it is an echo. Honest here\n  because the agent is the endpoint, and it measures something real: a\n  round trip to this agent, which is the latency a user actually waits\n  on. Related to the client-behaviours draft's interest in latency\n  (bead mimid-1wgh.37.119).\n\n• CLIENTINFO, Metadata Query, SHOULD. Reply \"CLIENTINFO \u003ctoken\u003e{\n  \u003ctoken\u003e}\", the messages this service answers. Worth having for its own\n  sake and because it keeps the list in one place rather than in a\n  user's memory.\n\n• TIME, Extended Query, SHOULD. The registry's example reply is \"TIME\n  2016-09-26T00:45:36Z\" and it says \"New implementations SHOULD default\n  to UTC time\". The same clock and the same form as the TIME verb and\n  391 added 2026-11-29, for the same reason: a message's expiry and\n  every rendered timestamp run off it.\n\n• SOURCE, Metadata Query, MAY, and the page calls it \"rarely\n  implemented\". Where the software comes from. One string.\n\nMECHANICS, from the draft: a query is a PRIVMSG and its reply a NOTICE\n(§3.2, §3.3); a query sent to a channel is answered privately; a client\n\"MAY receive more than one response per user for a query they send\"\nbecause of bouncers, which is this agent's own shape when the user has\nseveral clients.\n\nTHE SCOPE IS THE SERVICE NICK, AND THAT IS NOT A LIMITATION TO LIFT. A\nCTCP to a contact has nobody to answer it: contacts here are rendered\nprojections, not connected clients. Answering on their behalf would mean\nthis agent fabricating a NOTICE attributed to someone who never sent\none, which is the inverse of the invariant that no peer-supplied field\nmay claim another user's identity. mimid already refuses both\ndirections, and both are deliberate: an outgoing CTCP to a user \"never\nreaches them\" (command.rs, citing §4 \"CTCP from the user\"), and incoming\npeer text has \\x01 replaced by U+2401 \"so that no peer can send CTCP\"\n(render.rs:170). Neither needs changing and a test should keep them.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T08:51:30.302720932Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T08:51:30.302720932Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-puax",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-11-29T08:51:30.359057999Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
