@@ -302,6 +302,18 @@ impl Session {
     }
 
     /// A command of a registered client.
+    ///
+    /// The span carries the verb and nothing else. A parameter is not
+    /// recorded here because this arm dispatches `PASS`, whose
+    /// parameter is a password; the commands whose target is a nick or
+    /// a channel record it on their own spans instead (bead
+    /// mimid-604m.10).
+    #[tracing::instrument(
+        level = "debug",
+        name = "irc_command",
+        skip_all,
+        fields(verb = %line.verb())
+    )]
     pub(crate) async fn command(&mut self, line: &Line) {
         match line.verb().as_str() {
             "CAP" => self.cap(line),
@@ -682,6 +694,12 @@ impl Session {
         }
     }
 
+    #[tracing::instrument(
+        level = "debug",
+        name = "irc_privmsg",
+        skip_all,
+        fields(target = line.param(0).unwrap_or(""), notice = notice)
+    )]
     async fn privmsg(&mut self, line: &Line, notice: bool) {
         let (Some(target), Some(text)) = (line.param(0), line.param(1)) else {
             if !notice {
