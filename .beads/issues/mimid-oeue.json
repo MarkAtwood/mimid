@@ -1,0 +1,15 @@
+{
+  "id": "mimid-oeue",
+  "title": "Flake: the stream binding drops a delivery about a quarter of the time, and the test hangs",
+  "description": "Found 2026-11-29 while checking whether the bead mimid-y2rs fix had\nbroken the suite. It had not; this was already there.\n\nTHE RATE, which is the thing bead mimid-gn1w never got. Same binary,\nquiet machine, 12 runs each, 25s bound per run:\n\n  edits_go_silent_over_jmap          12 passed   0 hung of 12\n  edits_go_silent_over_the_stream     9 passed   3 hung of 12\n\nSame test body (edits_go_silent_as_the_store_says in\ncrates/mimid-agent-store/tests/silent_edits.rs), the only difference\nbeing Binding::Jmap against Binding::Stream. So it is the stream binding\nand not the test, the store or the agent.\n\nA second sample from the same session, with the mimid-y2rs fix reverted,\nhung 6 of 12 on the stream. Whether that difference is real is not\nestablished at n=12 each; what is established is that the stream\nbinding hangs at a rate between roughly a sixth and a half, and the\nJMAP binding did not hang in 24 runs.\n\nIT HANGS RATHER THAN FAILING, which is why it has gone unnoticed.\nuntil_text (silent_edits.rs:150) loops on Agent::poll and waits on\nWatch::next between polls, with no deadline and no refutation -- the\nshape bead mimid-67e0 describes. In the full-suite occurrence the\nprocess had run 1046 seconds for 0.98 seconds of CPU with all 25 threads\nsleeping, which is the mimid-kb9a signature: an idle runtime with the\ntest's future parked.\n\nCONSEQUENCE. The full workspace suite only passes when this test is\nlucky. The clean 2326-passed run earlier the same day was a lucky run,\nnot evidence. In CI it would have consumed the default six-hour job\ntimeout and named nothing, which is what the 45-minute bound added the\nsame day (commit 009e8e84) now limits.\n\nWHERE TO LOOK. mimid-kb9a was the same shape and its cause was a\nwake-up source that died with the provider it restarted: a broadcast\nsender taken once at setup, whose channel a restart replaced. The stream\nbinding has its own subscribe-and-resume path (crate mimid-live, the\nagent's stream module, cannotResume with `after`), so the question is\nwhether a Deliver is published before the subscribe establishes, or\nwhether a resume loses one. The JMAP binding's Message/changes path does\nnot lose it, which narrows it to the stream's own delivery.\n\nNOT ESTABLISHED. Whether the message is lost at the server, in the\nstream's framing, or at the agent's handling, and whether the loss is a\npublish-before-subscribe race (so waiting longer could never help) or a\ndropped frame. The test's own waiting line, \"waiting for bob to join the\nroom: the server has changed 0 times\", says the server had published\nnothing at all when it was last printed, which points at the server or\nthe subscribe rather than at the agent.\n",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T06:56:14.74326302Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T06:56:14.74326302Z",
+  "labels": [
+    "test"
+  ]
+}
