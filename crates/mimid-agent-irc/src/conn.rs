@@ -282,6 +282,7 @@ pub(crate) struct Caps {
     pub(crate) account_tag: bool,
     pub(crate) extended_join: bool,
     pub(crate) standard_replies: bool,
+    pub(crate) metadata: bool,
 }
 
 impl Caps {
@@ -411,6 +412,12 @@ pub(crate) struct Session {
     pub(crate) delivered: Vec<Key>,
     /// The batches opened so far, for the next batch's reference.
     pub(crate) batches: u64,
+    /// The metadata keys this connection subscribed to, which bound
+    /// what `METADATA SUBS` lists and what a `SYNC` answers
+    /// (~/PROJECT/IETF/specs/ircv3-metadata.md, `SUB`); at most
+    /// [`crate::command::MAX_METADATA_SUBS`]. Per connection, since the
+    /// spec's subscription list is the client's and not the user's.
+    pub(crate) metadata_subs: BTreeSet<String>,
     /// Close after writing what is queued.
     pub(crate) closing: bool,
     seen_first_line: bool,
@@ -448,6 +455,7 @@ impl Session {
             connected_at: 0,
             delivered: Vec::new(),
             batches: 0,
+            metadata_subs: BTreeSet::new(),
             closing: false,
             seen_first_line: false,
         }

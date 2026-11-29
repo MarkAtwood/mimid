@@ -1,0 +1,26 @@
+{
+  "id": "mimid-i0id.13",
+  "title": "IRC: notify subscribers when a METADATA key changes",
+  "description": "draft/metadata-2 (~/PROJECT/IETF/specs/ircv3-metadata.md,\n\"Notifications\") says a client receiving updates for a target gets a\nMETADATA message when a key it subscribed to changes, for itself,\nchannels it is joined to, other clients in those channels, and users it\nis MONITORing. mimid accepts SUB, UNSUB and SUBS and holds the\nsubscription list, but sends no notification, because the one key it\nserves is `identity` and a DID does not change inside a connection.\n\nThat stops being true the moment a second key lands. A display-name or\nan avatar comes from a Person record the store updates on sync, so the\nchange feed this front end already follows would carry it, and a\nsubscriber would then be owed a METADATA message. The spec states the\nbehaviour without a MUST keyword, so today's silence is not a violation,\nbut it is a promise the SUB reply implies.\n\nAlso here, and separable: 760 RPL_WHOISKEYVALUE, which the spec makes a\nMAY for a WHOIS on a user with metadata set. mimid answers 320 in\nmeshIRCd's shape (mimid-i0id.11) and would be adding, not replacing.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T15:38:26.015963097Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T15:38:26.015963097Z",
+  "labels": [
+    "irc",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-i0id.13",
+      "depends_on_id": "mimid-i0id",
+      "type": "parent-child",
+      "created_at": "2026-11-29T15:38:26.082867267Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

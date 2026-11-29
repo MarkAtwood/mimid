@@ -61,12 +61,13 @@ use mimid_agent_store::credentials::Login;
 /// ircv3-utf8-only.md defines an ISUPPORT token, which [`isupport`]
 /// sends. What that document gives this front end is the `INVALID_UTF8`
 /// reply code (`Session::on_line`).
-pub const CAPS: [&str; 15] = [
+pub const CAPS: [&str; 16] = [
     "account-tag",
     "batch",
     "draft/chathistory",
     "draft/event-playback",
     "draft/message-redaction",
+    "draft/metadata-2",
     "draft/read-marker",
     "echo-message",
     "extended-join",
@@ -295,6 +296,14 @@ impl Session {
                     .filter(|c| account_required || **c != "soju.im/account-required")
                     .map(|c| match *c {
                         "sasl" if multiline => format!("sasl={}", crate::sasl::MECHANISMS),
+                        // `max-keys=0` says what SET's refusal says, so
+                        // a client need not offer to set one; this
+                        // server names no `before-connect`, so a client
+                        // waits until it has registered.
+                        "draft/metadata-2" if multiline => format!(
+                            "draft/metadata-2=max-subs={},max-keys=0",
+                            crate::command::MAX_METADATA_SUBS
+                        ),
                         _ => (*c).to_owned(),
                     })
                     .collect();
@@ -316,6 +325,7 @@ impl Session {
                     ("draft/chathistory", self.caps.chathistory),
                     ("draft/event-playback", self.caps.event_playback),
                     ("draft/message-redaction", self.caps.message_redaction),
+                    ("draft/metadata-2", self.caps.metadata),
                     ("draft/read-marker", self.caps.read_marker),
                     ("soju.im/webpush", self.caps.webpush),
                     ("echo-message", self.caps.echo_message),
@@ -350,6 +360,12 @@ impl Session {
                         "draft/chathistory" => caps.chathistory = on,
                         "draft/event-playback" => caps.event_playback = on,
                         "draft/message-redaction" => caps.message_redaction = on,
+                        // ircv3-metadata.md "Relation with other
+                        // specifications": `batch` MUST be negotiated to
+                        // use this, and the order "MUST NOT be enforced",
+                        // so a request that omits `batch` is answered
+                        // here and the batches go unsent.
+                        "draft/metadata-2" => caps.metadata = on,
                         // One prefix is all a member has (`@`), so every
                         // NAMES and WHO already lists them all.
                         "multi-prefix" => caps.multi_prefix = on,
@@ -552,6 +568,13 @@ impl Session {
                 &format!("You are now logged in as {}", me.uri),
             ],
         );
+        // ircv3-metadata.md "Notifications": a client that negotiated
+        // the capability while registering is owed its own metadata
+        // before the end of the MOTD, as an empty batch when it has
+        // none.
+        if self.caps.metadata {
+            self.metadata_burst();
+        }
         self.numeric("422", &["MOTD File is missing"]);
         let store = std::sync::Arc::clone(&self.shared.store);
         self.feed = Some(store.subscribe());
@@ -583,6 +606,7 @@ mod tests {
                 "draft/chathistory",
                 "draft/event-playback",
                 "draft/message-redaction",
+                "draft/metadata-2",
                 "draft/read-marker",
                 "echo-message",
                 "extended-join",

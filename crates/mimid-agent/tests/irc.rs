@@ -44,6 +44,17 @@ const WITNESSES: usize = 20;
 /// The caps a full client asks for.
 const ALL_CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];
 
+/// [`ALL_CAPS`] with what `METADATA` needs: `draft/metadata-2` itself,
+/// and `batch`, which ~/PROJECT/IETF/specs/ircv3-metadata.md says MUST
+/// be negotiated to use it.
+const METADATA_CAPS: [&str; 5] = [
+    "message-tags",
+    "server-time",
+    "echo-message",
+    "batch",
+    "draft/metadata-2",
+];
+
 /// `config` with `[irc]` on a free loopback port.
 fn with_irc(mut config: Config) -> Config {
     config.irc = Some(IrcSetting {
@@ -332,7 +343,8 @@ async fn registration_queries_and_refusals() {
         ls.raw,
         format!(
             ":{SERVER} CAP * LS :account-tag batch draft/chathistory draft/event-playback \
-             draft/message-redaction draft/read-marker echo-message extended-join message-tags \
+             draft/message-redaction draft/metadata-2=max-subs=20,max-keys=0 \
+             draft/read-marker echo-message extended-join message-tags \
              multi-prefix sasl=PLAIN,SCRAM-SHA-256 server-time soju.im/account-required \
              soju.im/webpush standard-replies"
         )
@@ -1475,14 +1487,44 @@ async fn service_says(irc: &mut Irc) -> String {
     .to_owned()
 }
 
+/// The reference of the one batch of type `kind` in `lines`, and the
+/// lines tagged with it. Asserts that the batch was closed.
+fn batched<'a>(lines: &'a [Msg], kind: &str) -> (String, Vec<&'a Msg>) {
+    let open = lines
+        .iter()
+        .find(|m| m.command == "BATCH" && m.params.get(1).is_some_and(|k| k == kind))
+        .unwrap_or_else(|| panic!("no {kind} batch: {lines:#?}"));
+    let reference = open.params[0]
+        .strip_prefix('+')
+        .expect("a batch opens with its reference")
+        .to_owned();
+    let closing = format!("-{reference}");
+    assert!(
+        lines
+            .iter()
+            .any(|m| m.command == "BATCH" && m.params[0] == closing),
+        "the {kind} batch is closed: {lines:#?}"
+    );
+    let inside = lines
+        .iter()
+        .filter(|m| m.tags.get("batch").is_some_and(|t| *t == reference))
+        .collect();
+    (reference, inside)
+}
+
 /// Mark 2026-11-22: DIDs are exposed as meshIRCd exposes them (bead
 /// mimid-i0id.11) — WHOIS numeric 320 in its `DID <uri>` shape, and
 /// `METADATA <nick> GET identity` — while anything that would set one is
 /// refused, because in mimid a DID comes from the MLS leaf credential
 /// and not from the client (mimid-5ltz).
 ///
-/// Oracle: meshIRCd's own shapes, read from its IDENTITY.md and
-/// main.go (RPL_WHOISIDENTITY 320, `handleMetadataGet`).
+/// The METADATA half answers in draft/metadata-2's shapes (bead
+/// mimid-i0id.12), so the oracle for the framing is
+/// ~/PROJECT/IETF/specs/ircv3-metadata.md and the nine `METADATA` codes
+/// of ircv3-registry-standard-replies.yml, while the key's name and the
+/// value's shape stay meshIRCd's (decision mimid-1wgh.157). Alice holds
+/// a BasicCredential and so has no DID: the 761 a DID would answer is
+/// not reachable from this fixture, and neither is 320's `DID <uri>`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dids_are_exposed_as_meshircd_exposes_them() {
     let dir = tempfile::tempdir().unwrap();
@@ -1490,7 +1532,33 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
     let addr = alice.irc.unwrap();
     let token = alice.token();
-    let (mut a, _) = Irc::register(addr, &token, ALICE_NICK, &ALL_CAPS).await;
+    let (mut a, burst) = Irc::register(addr, &token, ALICE_NICK, &METADATA_CAPS).await;
+
+    // A client that took the capability while registering is owed its
+    // own metadata before the MOTD ends, and an empty batch when it has
+    // none, which is alice.
+    let (_, own) = batched(&burst, "metadata");
+    let opened = burst
+        .iter()
+        .find(|m| m.command == "BATCH" && m.params.get(1).is_some_and(|k| k == "metadata"))
+        .unwrap();
+    assert_eq!(opened.params[2], ALICE_NICK, "{}", opened.raw);
+    assert!(own.is_empty(), "no DID, so an empty batch: {own:#?}");
+
+    // The capability carries its bounds, since this client asked CAP LS
+    // 302. `max-keys=0` is the same answer SET's refusal gives.
+    a.send("CAP LS 302").await;
+    let ls = a.sync().await;
+    let offered: String = ls
+        .iter()
+        .filter(|m| m.command == "CAP")
+        .map(|m| m.text().to_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        offered.contains("draft/metadata-2=max-subs=20,max-keys=0"),
+        "{offered}"
+    );
 
     // WHOIS of oneself: alice has a BasicCredential, so 320 says there is
     // no DID rather than staying silent about it.
@@ -1504,25 +1572,60 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     assert!(special.text().contains("none"), "{}", special.raw);
     a.until("318", |m| m.command == "318").await;
 
-    // METADATA GET of a key we do not serve.
-    a.send("METADATA * GET nonsense").await;
-    let fail = a.until("FAIL", |m| m.command == "FAIL").await;
-    assert_eq!(fail.params[0], "METADATA", "{}", fail.raw);
-    assert_eq!(fail.params[1], "KEY_NOT_SUPPORTED", "{}", fail.raw);
+    // GET answers inside a `metadata` batch, one reply per key in the
+    // order the keys were given, and no 762: that numeric is 3.2's
+    // RPL_METADATAEND, which metadata-2 does not define.
+    a.send("METADATA * GET identity nonsense").await;
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "762"),
+        "no end-of-metadata numeric: {said:#?}"
+    );
+    let (_, replies) = batched(&said, "metadata");
+    let codes: Vec<&str> = replies.iter().map(|m| m.command.as_str()).collect();
+    assert_eq!(codes, ["766", "766"], "{replies:#?}");
+    // 766 RPL_KEYNOTSET names the target, which the 3.2 shape left out.
+    assert_eq!(
+        replies[0].params,
+        [ALICE_NICK, ALICE_NICK, "identity", "key not set"],
+        "{}",
+        replies[0].raw
+    );
+    // A key this server does not serve is not set, rather than invalid:
+    // `nonsense` is a well-formed key name.
+    assert_eq!(replies[1].params[2], "nonsense", "{}", replies[1].raw);
 
-    // METADATA GET identity for a user with no DID: 766, then 762.
-    a.send("METADATA * GET identity").await;
-    let none = a.until("766", |m| m.command == "766").await;
-    assert_eq!(none.params[1], "identity", "{}", none.raw);
-    a.until("762", |m| m.command == "762").await;
+    // A key name outside `a-z0-9_./-` is invalid, and the failure rides
+    // in the batch with the replies.
+    a.send("METADATA * GET IDENTITY").await;
+    let said = a.sync().await;
+    let (_, replies) = batched(&said, "metadata");
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    assert_eq!(replies[0].command, "FAIL", "{}", replies[0].raw);
+    assert_eq!(
+        replies[0].params[..3],
+        ["METADATA", "KEY_INVALID", "IDENTITY"],
+        "{}",
+        replies[0].raw
+    );
 
-    // Anything that would set an identity is refused: it comes from the
-    // MLS credential.
-    for attempt in ["METADATA * SET identity :{}", "METADATA * CLEAR identity"] {
+    // LIST holds only the keys that are set, so none of them here.
+    a.send("METADATA * LIST").await;
+    let said = a.sync().await;
+    let (_, listed) = batched(&said, "metadata");
+    assert!(listed.is_empty(), "{listed:#?}");
+
+    // Anything that would set an identity is refused with the one
+    // registered code for it, CLEAR naming every key with an asterisk.
+    for (attempt, key) in [
+        ("METADATA * SET identity :{}", "identity"),
+        ("METADATA * CLEAR", "*"),
+    ] {
         a.send(attempt).await;
         let refused = a.until("FAIL", |m| m.command == "FAIL").await;
         assert_eq!(
-            refused.params[1], "CANNOT_SET",
+            refused.params[..4],
+            ["METADATA", "KEY_NO_PERMISSION", ALICE_NICK, key],
             "{attempt}: {}",
             refused.raw
         );
@@ -1533,12 +1636,120 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
         );
     }
 
-    // An unknown nick, and a missing argument.
+    // An unknown nick is an invalid target, not ERR_NOSUCHNICK; an
+    // unknown subcommand says which; a missing one is 461.
     a.send("METADATA nosuchnick GET identity").await;
-    a.until("401", |m| m.command == "401").await;
+    let refused = a.until("FAIL", |m| m.command == "FAIL").await;
+    assert_eq!(
+        refused.params[..3],
+        ["METADATA", "INVALID_TARGET", "nosuchnick"],
+        "{}",
+        refused.raw
+    );
+    a.send("METADATA * DESTR0Y").await;
+    let refused = a.until("FAIL", |m| m.command == "FAIL").await;
+    assert_eq!(
+        refused.params[..3],
+        ["METADATA", "SUBCOMMAND_INVALID", "DESTR0Y"],
+        "{}",
+        refused.raw
+    );
     a.send("METADATA").await;
     let short = a.until("461", |m| m.command == "461").await;
     assert_eq!(short.params[1], "METADATA", "{}", short.raw);
+
+    alice.stop().await;
+}
+
+/// The subscription list draft/metadata-2 keeps per connection: SUB,
+/// UNSUB and SUBS over keys this server does not serve, which the spec
+/// requires to be allowed ("The server MUST allow clients to subscribe
+/// to any valid keys"), bounded by the `max-subs` the capability
+/// advertises, and SYNC answering only what is subscribed.
+///
+/// Oracle: ~/PROJECT/IETF/specs/ircv3-metadata.md, its `SUB` section for
+/// the ordering rule and 770, 771 and 772 from its numeric table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metadata_subscriptions_are_kept_per_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let addr = alice.irc.unwrap();
+    let token = alice.token();
+    let (mut a, _) = Irc::register(addr, &token, ALICE_NICK, &METADATA_CAPS).await;
+
+    // Nothing is subscribed to until the client says so, and SUBS
+    // answers that as an empty `metadata-subs` batch.
+    a.send("METADATA * SUBS").await;
+    let said = a.sync().await;
+    let (_, subs) = batched(&said, "metadata-subs");
+    assert!(subs.is_empty(), "{subs:#?}");
+
+    // Two keys, one of them served here and one not.
+    a.send("METADATA * SUB identity display-name").await;
+    let ok = a.until("770", |m| m.command == "770").await;
+    assert_eq!(
+        ok.params,
+        [ALICE_NICK, "identity", "display-name"],
+        "in the order given: {}",
+        ok.raw
+    );
+    a.send("METADATA * SUBS").await;
+    let said = a.sync().await;
+    let (_, subs) = batched(&said, "metadata-subs");
+    assert_eq!(subs.len(), 1, "{subs:#?}");
+    assert_eq!(subs[0].command, "772", "{}", subs[0].raw);
+    assert_eq!(
+        subs[0].params,
+        [ALICE_NICK, "display-name", "identity"],
+        "{}",
+        subs[0].raw
+    );
+
+    // SYNC answers a batch of the subscribed keys that are set. Alice
+    // has no DID, so it is empty, and nothing unsubscribed appears.
+    a.send("METADATA * SYNC").await;
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "774"),
+        "nothing is postponed: {said:#?}"
+    );
+    let (_, synced) = batched(&said, "metadata");
+    assert!(synced.is_empty(), "{synced:#?}");
+
+    // The 21st key is refused and stops the rest being read, which is
+    // what naming the first key left out is for.
+    let many: Vec<String> = (0..21).map(|n| format!("k{n}")).collect();
+    a.send(&format!("METADATA * SUB {}", many.join(" "))).await;
+    let said = a.sync().await;
+    let failed: Vec<&Msg> = said.iter().filter(|m| m.command == "FAIL").collect();
+    assert_eq!(failed.len(), 1, "{said:#?}");
+    assert_eq!(
+        failed[0].params[..3],
+        ["METADATA", "TOO_MANY_SUBS", "k18"],
+        "the bound is 20 and two keys were already held: {}",
+        failed[0].raw
+    );
+    let ok: Vec<&Msg> = said.iter().filter(|m| m.command == "770").collect();
+    assert_eq!(ok.len(), 1, "{said:#?}");
+    assert_eq!(ok[0].params.len(), 1 + 18, "{}", ok[0].raw);
+
+    // UNSUB answers a key it was not holding as unsubscribed too.
+    a.send("METADATA * UNSUB identity never-held").await;
+    let gone = a.until("771", |m| m.command == "771").await;
+    assert_eq!(
+        gone.params,
+        [ALICE_NICK, "identity", "never-held"],
+        "{}",
+        gone.raw
+    );
+
+    // A second connection subscribes to nothing of the first's.
+    let (mut b, _) = Irc::register(addr, &token, ALICE_NICK, &METADATA_CAPS).await;
+    b.send("METADATA * SUBS").await;
+    let said = b.sync().await;
+    let (_, subs) = batched(&said, "metadata-subs");
+    assert!(subs.is_empty(), "a fresh connection holds none: {subs:#?}");
 
     alice.stop().await;
 }

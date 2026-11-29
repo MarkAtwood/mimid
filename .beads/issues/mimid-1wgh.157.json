@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.157",
+  "title": "Decision: the identity metadata key is not in the IRCv3 registry",
+  "description": "The IRCv3 registry is now in ~/PROJECT/IETF/specs as three files\n(ircv3-registry.yml, ircv3-registry-metadata-keys.yml,\nircv3-registry-standard-replies.yml), fetched 2026-11-29 with\nprovenance. The metadata key registry, which ircv3-metadata.md points\nat when it says \"The expected handling of individual metadata keys\nSHOULD be defined and listed in the IRCv3 extension registry\", holds:\n\n  channel: avatar, display-name\n  user:    avatar, bot, color, display-name, homepage, pronouns, status\n\n`identity`, the one key mimid serves, is not among them. Nor is it in\nany other section of the registry.\n\nREADINGS.\n\n(a) Keep `identity`. It is meshIRCd's key (bead mimid-i0id.11 chose\n    meshIRCd's shapes so one convention covers both of Mark's servers),\n    and the registry page describes itself as cataloguing names \"defined\n    by the IRCv3 Working Group, ... described by our specifications, or\n    that we otherwise recommend using\" — a catalogue of reserved names,\n    not a closed set. The spec's requirement is a SHOULD on whoever\n    defines a key, not a MUST on a server.\n\n(b) Rename it to a vendor-prefixed key, as capabilities are prefixed\n    (`soju.im/webpush`). The metadata spec defines no prefix convention\n    for keys, and the key ABNF permits `/`, so `mimi/identity` would be\n    well-formed. It would also stop a meshIRCd-shaped consumer finding\n    it.\n\n(c) Register it upstream. The data behind it is a did:webvh DID from an\n    MLS credential, which is not an IRC concept; a registration request\n    would have to explain MIMI to the IRCv3 WG first.\n\nCHOSEN: (a), keep `identity`, with the deviation named in the code at\nthe key's one comparison. Two servers answering the same key is worth\nmore than a prefix that no reader is looking for, and the spec's SHOULD\nbinds the definer of a key rather than the server that answers one.\n(c) stays open as a later possibility and is not blocked by (a): a\nregistered `identity` would be this same key.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T15:38:01.287313077Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T15:38:01.287313077Z",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.157",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T15:38:01.344680803Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

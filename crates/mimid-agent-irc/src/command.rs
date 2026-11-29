@@ -29,9 +29,9 @@
 //!   the user's own message; anyone else's is `FAIL REDACT
 //!   REDACT_FORBIDDEN`.
 //! - `CHATHISTORY` ([`crate::history`]), `MARKREAD` ([`crate::markread`])
-//!   and `WEBPUSH` ([`crate::webpush`]), `METADATA` (identity, read
-//!   only, as meshIRCd shapes it) and `MIMID` (the service's commands as
-//!   a raw verb).
+//!   and `WEBPUSH` ([`crate::webpush`]), `METADATA` (draft/metadata-2,
+//!   read only: the `identity` key, whose value meshIRCd shapes) and
+//!   `MIMID` (the service's commands as a raw verb).
 //! - `+reply` is read where `+draft/reply` is absent.
 //! - `NOTICE` is never answered with an error (docs/irc-lessons.md
 //!   "NOTICE"); to a channel it is sent as a plain message.
@@ -290,6 +290,54 @@ fn ctcp_help(verb: &str) -> Option<&'static str> {
 fn is_action(ctcp: &str) -> bool {
     ctcp.split_once(' ')
         .is_some_and(|(verb, _)| verb.eq_ignore_ascii_case("ACTION"))
+}
+
+/// The metadata keys this front end serves
+/// (~/PROJECT/IETF/specs/ircv3-metadata.md), in the order `LIST`
+/// answers them. `identity` is not a key the IRCv3 registry lists:
+/// decision mimid-1wgh.157 keeps meshIRCd's name rather than inventing
+/// a prefixed one, so that one key answers for both servers.
+const METADATA_KEYS: [&str; 1] = ["identity"];
+
+/// What a connection may subscribe to, advertised as the capability's
+/// `max-subs` token. The spec bounds neither the list nor a key's
+/// length, so both bounds are this front end's.
+pub(crate) const MAX_METADATA_SUBS: usize = 20;
+
+/// The longest metadata key name read.
+const MAX_METADATA_KEY: usize = 64;
+
+/// Whether `key` is a well-formed metadata key name: "restricted to the
+/// ranges `a-z`, `0-9`, and `_./-`", and "The empty string is an
+/// invalid value" (~/PROJECT/IETF/specs/ircv3-metadata.md, "Keys and
+/// Values"). Upper case is outside those ranges, so `IDENTITY` is a
+/// different name and an invalid one, not this key shouted.
+fn is_metadata_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_METADATA_KEY
+        && key.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '/' | '-')
+        })
+}
+
+/// What a `METADATA` target names.
+#[derive(Clone)]
+enum MetaTarget {
+    /// A user, by URI, under the nick shown for them. The service is
+    /// this with an empty URI: it has a nick and no keys.
+    User { uri: String, nick: String },
+    /// A channel this connection shows, and the room behind it.
+    Channel { name: String, room: Key },
+}
+
+impl MetaTarget {
+    /// The name a reply names this target by.
+    fn shown(&self) -> &str {
+        match self {
+            Self::User { nick, .. } => nick,
+            Self::Channel { name, .. } => name,
+        }
+    }
 }
 
 /// Whom a nick or user URI names.
@@ -1884,97 +1932,357 @@ impl Session {
         }
     }
 
-    /// `METADATA <target> GET identity`, and a refusal for anything that
-    /// would set one (bead mimid-i0id.11; meshIRCd's `handleMetadataGet`).
+    /// `METADATA`: draft/metadata-2 over the keys this front end serves
+    /// (~/PROJECT/IETF/specs/ircv3-metadata.md; bead mimid-i0id.12).
     ///
-    /// The value is a minimal DID document, `{"id":"<did>"}`: meshIRCd's
-    /// is the whole JSON-LD document its client set, while mimid has only
-    /// the DID, because the document lives in the did:webvh log the agent
-    /// verified and does not republish. INVENTED, NOT FROM SPEC: the
-    /// shape is chosen so a consumer written for meshIRCd can read it.
+    /// `GET`, `LIST` and `SYNC` read; `SUB`, `UNSUB` and `SUBS` keep
+    /// this connection's subscription list; `SET` and `CLEAR` are
+    /// refused with `KEY_NO_PERMISSION`, because in mimid an identity
+    /// comes from the MLS leaf credential and not from the client
+    /// (mimid-5ltz).
+    ///
+    /// The value of `identity` is a minimal DID document,
+    /// `{"id":"<did>"}`: meshIRCd's is the whole JSON-LD document its
+    /// client set, while mimid has only the DID, because the document
+    /// lives in the did:webvh log the agent verified and does not
+    /// republish. INVENTED, NOT FROM SPEC: the shape is chosen so a
+    /// consumer written for meshIRCd can read it.
     fn metadata(&mut self, line: &Line) {
-        let server = self.shared.server.clone();
         let (Some(target), Some(verb)) = (line.param(0), line.param(1)) else {
             self.numeric("461", &["METADATA", "Not enough parameters"]);
             return;
         };
         let (target, verb) = (target.to_owned(), verb.to_ascii_uppercase());
-
-        if verb != "GET" {
-            // SET, CLEAR and the rest: the identity is the MLS
-            // credential's, not the client's (mimid-5ltz).
-            let out = Out::new(
-                &server,
-                "FAIL",
-                vec![
-                    "METADATA".to_owned(),
-                    "CANNOT_SET".to_owned(),
-                    target,
-                    "a MIMI identity comes from your MLS credential, not from the client"
-                        .to_owned(),
-                ],
-            );
-            self.send(&out);
-            return;
+        // A subcommand's keys are one per parameter in the examples, so
+        // take them that way and split each, which also reads a client
+        // that sent them as one trailing parameter.
+        let keys: Vec<String> = line
+            .params
+            .iter()
+            .skip(2)
+            .flat_map(|p| p.split(' '))
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned)
+            .collect();
+        match verb.as_str() {
+            "GET" => self.metadata_get(&target, &keys),
+            "LIST" => self.metadata_list(&target),
+            "SET" | "CLEAR" => self.metadata_refuse(&target, &verb, keys.first()),
+            "SUB" => self.metadata_sub(&target, &keys),
+            "UNSUB" => self.metadata_unsub(&target, &keys),
+            "SUBS" => self.metadata_subs_list(),
+            "SYNC" => self.metadata_sync(&target),
+            _ => self.metadata_fail(None, "SUBCOMMAND_INVALID", &[&verb], "invalid subcommand"),
         }
+    }
 
-        let Some(key) = line.param(2) else {
+    /// `METADATA <target> GET <key>...`: a `metadata` batch holding one
+    /// reply per key, in the order the keys were given.
+    fn metadata_get(&mut self, target: &str, keys: &[String]) {
+        if keys.is_empty() {
             self.numeric("461", &["METADATA", "Not enough parameters"]);
             return;
-        };
-        if !key.eq_ignore_ascii_case("identity") {
-            let out = Out::new(
-                &server,
-                "FAIL",
-                vec![
-                    "METADATA".to_owned(),
-                    "KEY_NOT_SUPPORTED".to_owned(),
-                    key.to_owned(),
-                    "only the identity key is served".to_owned(),
-                ],
-            );
-            self.send(&out);
-            return;
         }
+        let Some(what) = self.metadata_target(target) else {
+            return;
+        };
+        let batch = self.open_batch("metadata", &[what.shown()], None);
+        for key in keys {
+            if !is_metadata_key(key) {
+                self.metadata_fail(batch.as_deref(), "KEY_INVALID", &[key], "invalid key");
+                continue;
+            }
+            match self.metadata_value(&what, key) {
+                Some(value) => self.metadata_key_value(what.shown(), key, &value, batch.as_deref()),
+                // A key this server does not serve is not set here,
+                // rather than invalid or forbidden: the spec's
+                // KEY_INVALID is about the name.
+                None => self.metadata_not_set(what.shown(), key, batch.as_deref()),
+            }
+        }
+        self.close_batch(batch);
+    }
 
-        // `*` is the user themself, as in meshIRCd.
-        let uri = if target == "*" {
-            self.shared.store.user().to_owned()
-        } else {
-            match self.who(&target) {
-                Who::User(uri) => uri,
-                _ => {
-                    self.numeric("401", &[&target, "No such nick/channel"]);
-                    return;
-                }
+    /// `METADATA <target> LIST`: a `metadata` batch of the target's set
+    /// keys, so empty for a user with no DID and for every channel.
+    fn metadata_list(&mut self, target: &str) {
+        let Some(what) = self.metadata_target(target) else {
+            return;
+        };
+        let batch = self.open_batch("metadata", &[what.shown()], None);
+        for key in METADATA_KEYS {
+            if let Some(value) = self.metadata_value(&what, key) {
+                self.metadata_key_value(what.shown(), key, &value, batch.as_deref());
+            }
+        }
+        self.close_batch(batch);
+    }
+
+    /// `METADATA <target> SET` and `CLEAR`, both refused. `CLEAR` names
+    /// every key with an asterisk, as the spec's `CLEAR` section says.
+    fn metadata_refuse(&mut self, target: &str, verb: &str, key: Option<&String>) {
+        let Some(what) = self.metadata_target(target) else {
+            return;
+        };
+        let key = match (verb, key) {
+            ("CLEAR", _) => "*".to_owned(),
+            (_, Some(key)) if is_metadata_key(key) => key.clone(),
+            (_, Some(key)) => {
+                let key = key.clone();
+                self.metadata_fail(None, "KEY_INVALID", &[&key], "invalid key");
+                return;
+            }
+            (_, None) => {
+                self.numeric("461", &["METADATA", "Not enough parameters"]);
+                return;
             }
         };
+        self.metadata_fail(
+            None,
+            "KEY_NO_PERMISSION",
+            &[what.shown(), &key],
+            "a MIMI identity comes from your MLS credential, not from the client",
+        );
+    }
+
+    /// `METADATA * SUB <key>...`, bounded at [`MAX_METADATA_SUBS`]. A
+    /// valid key is subscribed to whether or not this server serves it:
+    /// "The server MUST allow clients to subscribe to any valid keys".
+    fn metadata_sub(&mut self, target: &str, keys: &[String]) {
+        if keys.is_empty() {
+            self.numeric("461", &["METADATA", "Not enough parameters"]);
+            return;
+        }
+        if self.metadata_target(target).is_none() {
+            return;
+        }
+        let mut done: Vec<String> = Vec::new();
+        for key in keys {
+            if !is_metadata_key(key) {
+                self.metadata_fail(None, "KEY_INVALID", &[key], "invalid key");
+                continue;
+            }
+            if !self.metadata_subs.contains(key) && self.metadata_subs.len() >= MAX_METADATA_SUBS {
+                // "the server does not process any further keys", and
+                // the named key is the first one left out.
+                self.metadata_fail(None, "TOO_MANY_SUBS", &[key], "too many subscriptions");
+                break;
+            }
+            self.metadata_subs.insert(key.clone());
+            done.push(key.clone());
+        }
+        self.metadata_keys_numeric("770", &done);
+    }
+
+    /// `METADATA * UNSUB <key>...`. A key not subscribed to is still
+    /// answered as unsubscribed.
+    fn metadata_unsub(&mut self, target: &str, keys: &[String]) {
+        if keys.is_empty() {
+            self.numeric("461", &["METADATA", "Not enough parameters"]);
+            return;
+        }
+        if self.metadata_target(target).is_none() {
+            return;
+        }
+        let mut done: Vec<String> = Vec::new();
+        for key in keys {
+            if !is_metadata_key(key) {
+                self.metadata_fail(None, "KEY_INVALID", &[key], "invalid key");
+                continue;
+            }
+            self.metadata_subs.remove(key);
+            done.push(key.clone());
+        }
+        self.metadata_keys_numeric("771", &done);
+    }
+
+    /// `METADATA * SUBS`: a `metadata-subs` batch, empty when this
+    /// connection has subscribed to nothing.
+    fn metadata_subs_list(&mut self) {
+        let batch = self.open_batch("metadata-subs", &[], None);
+        let subscribed: Vec<String> = self.metadata_subs.iter().cloned().collect();
+        if !subscribed.is_empty() {
+            let keys: Vec<&str> = subscribed.iter().map(String::as_str).collect();
+            self.metadata_numeric("772", &keys, batch.as_deref());
+        }
+        self.close_batch(batch);
+    }
+
+    /// `METADATA <target> SYNC`: the subscribed keys of the target, and
+    /// of every member when it is a channel. No `RPL_METADATASYNCLATER`
+    /// is sent: this server reads one key from its own store and has no
+    /// load that would postpone it.
+    fn metadata_sync(&mut self, target: &str) {
+        let Some(what) = self.metadata_target(target) else {
+            return;
+        };
+        let batch = self.open_batch("metadata", &[what.shown()], None);
+        let subscribed: Vec<String> = self.metadata_subs.iter().cloned().collect();
+        let mut whose = vec![what.clone()];
+        if let MetaTarget::Channel { room, .. } = &what {
+            let members: Vec<String> = self
+                .channels
+                .get(room)
+                .map(|view| view.members.keys().cloned().collect())
+                .unwrap_or_default();
+            for uri in members {
+                let nick = self.shared.names().identity(&uri).nick;
+                whose.push(MetaTarget::User { uri, nick });
+            }
+        }
+        for one in whose {
+            for key in &subscribed {
+                if let Some(value) = self.metadata_value(&one, key) {
+                    self.metadata_message(one.shown(), key, &value, batch.as_deref());
+                }
+            }
+        }
+        self.close_batch(batch);
+    }
+
+    /// This client's own metadata as part of the registration burst,
+    /// which the spec's "Notifications" section requires of a server
+    /// whose client negotiated the capability while registering, as an
+    /// empty batch when there is none. A client that took the
+    /// capability without `batch` gets nothing, since there is then no
+    /// batch to put it in.
+    pub(crate) fn metadata_burst(&mut self) {
+        let uri = self.shared.store.user().to_owned();
         let nick = self.shared.names().identity(&uri).nick;
+        let me = MetaTarget::User { uri, nick };
+        let batch = self.open_batch("metadata", &[me.shown()], None);
+        for key in METADATA_KEYS {
+            if let Some(value) = self.metadata_value(&me, key) {
+                self.metadata_message(me.shown(), key, &value, batch.as_deref());
+            }
+        }
+        self.close_batch(batch);
+    }
+
+    /// Whom `target` names, or `None` with `FAIL METADATA
+    /// INVALID_TARGET` already sent. `*` is the user themself, as in
+    /// meshIRCd.
+    fn metadata_target(&mut self, target: &str) -> Option<MetaTarget> {
+        if target == "*" {
+            let uri = self.shared.store.user().to_owned();
+            let nick = self.shared.names().identity(&uri).nick;
+            return Some(MetaTarget::User { uri, nick });
+        }
+        if is_channel_name(target) {
+            if let Some(room) = self.shown_room(target)
+                && let Some(name) = self.channels.get(&room).map(|view| view.name.clone())
+            {
+                return Some(MetaTarget::Channel { name, room });
+            }
+        } else {
+            match self.who(target) {
+                Who::User(uri) => {
+                    let nick = self.shared.names().identity(&uri).nick;
+                    return Some(MetaTarget::User { uri, nick });
+                }
+                // The service has a nick and no keys, which is a target
+                // whose metadata is not set rather than no target.
+                Who::Service => {
+                    return Some(MetaTarget::User {
+                        uri: String::new(),
+                        nick: SERVICE_NICK.to_owned(),
+                    });
+                }
+                Who::Unknown => {}
+            }
+        }
+        self.metadata_fail(None, "INVALID_TARGET", &[target], "invalid metadata target");
+        None
+    }
+
+    /// The value of `key` for `what`, if it is set. Channels carry none,
+    /// and neither does the service.
+    fn metadata_value(&mut self, what: &MetaTarget, key: &str) -> Option<String> {
+        let MetaTarget::User { uri, .. } = what else {
+            return None;
+        };
+        if key != "identity" || uri.is_empty() {
+            return None;
+        }
+        // The guard is dropped before anything is written.
         let did = {
             let state = self.shared.store.state();
             state
-                .person_of_user(&uri)
-                .and_then(|k| state.people.get(k))
-                .and_then(|p| p.did.clone())
-        };
-        match did {
-            Some(did) => {
-                // Only `id`: see this function's documentation.
-                let value = format!("{{\"id\":\"{did}\"}}");
-                let out = Out::new(
-                    &server,
-                    "METADATA",
-                    vec![nick, "identity".to_owned(), "*".to_owned(), value],
-                );
-                self.send(&out);
-            }
-            // 766 is the metadata draft's "no matching key"; meshIRCd
-            // answers an empty value, so say it plainly instead.
-            None => self.numeric("766", &["identity", "no DID is known for that user"]),
-        }
-        self.numeric("762", &["end of metadata"]);
+                .person_of_user(uri)
+                .and_then(|person| state.people.get(person))
+                .and_then(|person| person.did.clone())
+        }?;
+        // Only `id`: see [`Session::metadata`].
+        Some(format!("{{\"id\":\"{did}\"}}"))
     }
 
+    /// `761 RPL_KEYVALUE`.
+    fn metadata_key_value(&mut self, shown: &str, key: &str, value: &str, batch: Option<&str>) {
+        self.metadata_numeric("761", &[shown, key, "*", value], batch);
+    }
+
+    /// `766 RPL_KEYNOTSET`.
+    fn metadata_not_set(&mut self, shown: &str, key: &str, batch: Option<&str>) {
+        self.metadata_numeric("766", &[shown, key, "key not set"], batch);
+    }
+
+    /// `770 RPL_METADATASUBOK` or `771 RPL_METADATAUNSUBOK`, each key a
+    /// parameter of its own, and nothing at all for no key.
+    fn metadata_keys_numeric(&mut self, code: &str, keys: &[String]) {
+        if keys.is_empty() {
+            return;
+        }
+        let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+        self.metadata_numeric(code, &keys, None);
+    }
+
+    /// Queues numeric `code` as [`Session::numeric`] does, in `batch` if
+    /// there is one.
+    fn metadata_numeric(&mut self, code: &str, params: &[&str], batch: Option<&str>) {
+        let mut all = vec![self.target()];
+        all.extend(params.iter().map(|p| (*p).to_owned()));
+        let mut out = Out::new(&self.shared.server, code, all);
+        if let Some(id) = batch {
+            out = out.tag("batch", id);
+        }
+        self.send(&out);
+    }
+
+    /// A `METADATA` server message, whose visibility is `*`: the key is
+    /// visible to everyone.
+    fn metadata_message(&mut self, shown: &str, key: &str, value: &str, batch: Option<&str>) {
+        let server = self.shared.server.clone();
+        let mut out = Out::new(
+            &server,
+            "METADATA",
+            vec![
+                shown.to_owned(),
+                key.to_owned(),
+                "*".to_owned(),
+                value.to_owned(),
+            ],
+        );
+        if let Some(id) = batch {
+            out = out.tag("batch", id);
+        }
+        self.send(&out);
+    }
+
+    /// `FAIL METADATA <code>`, in `batch` if there is one. Every code
+    /// here is one of the nine
+    /// ~/PROJECT/IETF/specs/ircv3-registry-standard-replies.yml gives
+    /// `METADATA`.
+    fn metadata_fail(&mut self, batch: Option<&str>, code: &str, params: &[&str], why: &str) {
+        let server = self.shared.server.clone();
+        let mut all = vec!["METADATA".to_owned(), code.to_owned()];
+        all.extend(params.iter().map(|p| (*p).to_owned()));
+        all.push(why.to_owned());
+        let mut out = Out::new(&server, "FAIL", all);
+        if let Some(id) = batch {
+            out = out.tag("batch", id);
+        }
+        self.send(&out);
+    }
     fn ison(&mut self, line: &Line) {
         let names = self.shared.names();
         let present: Vec<String> = line

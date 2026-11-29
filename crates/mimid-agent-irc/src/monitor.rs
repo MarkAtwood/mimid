@@ -456,7 +456,7 @@ impl Session {
     /// [<context>...] <description>`).
     ///
     /// Sent although no `standard-replies` capability is advertised, as
-    /// `FAIL METADATA CANNOT_SET` already is (`crate::command`):
+    /// `FAIL METADATA KEY_NO_PERMISSION` already is (`crate::command`):
     /// ircv3-standard-replies.md:55-57 recommends standard replies to a
     /// client that supports that capability and forbids them to no one,
     /// and `MONITOR` defines no reply of its own for either case. Bead

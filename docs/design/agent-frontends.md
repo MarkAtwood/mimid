@@ -2470,6 +2470,19 @@ Added on 2026-11-20:
       `+draft/reply`, is read when `+draft/reply` is absent.
     - **`multi-prefix`** is acknowledged: a member has one prefix at most
       (`@`), so NAMES and WHO already list them all.
+    - **`draft/metadata-2`** is offered (bead mimid-i0id.12), and was
+      in the list below until 2026-11-29 as one Goguma works without.
+      `METADATA` was already answered for the `identity` key
+      (mimid-i0id.11), but a client must negotiate the capability to
+      receive a `METADATA` message at all, so the key was reachable
+      only by a client typing the command by hand. The name carries
+      `max-subs` and `max-keys=0`, which says what SET's refusal says;
+      `before-connect` is not offered, so a client waits until it has
+      registered. The oracle for the shapes is
+      ~/PROJECT/IETF/specs/ircv3-metadata.md, and for the nine failure
+      codes the registry beside it,
+      ircv3-registry-standard-replies.yml. Goguma works without this
+      too: what it buys is a key that a conforming client can find.
     - **Not offered, and why.** `away-notify`: MIMI carries no presence,
       and there is nothing to notify of. `MONITOR` is answered now, as
       reachability (§7.39): Goguma already sends `MONITOR -` when it
@@ -2478,7 +2491,7 @@ Added on 2026-11-20:
       `labeled-response`: optional for Goguma, and docs/irc-lessons.md
       says to offer it only when every reply carries the label.
       `soju.im/bouncer-networks`: MIMI has one network
-      (client-survey.md §2). `draft/metadata-2`, `soju.im/FILEHOST`,
+      (client-survey.md §2). `soju.im/FILEHOST`,
       `draft/pre-away`,
       `soju.im/no-implicit-names`: Goguma works without them (it keeps
       pins and mutes on the phone, has no upload, sends AWAY after
@@ -2801,11 +2814,11 @@ Added on 2026-11-20:
       refusal is not about the value, which is why the parameter is not
       read and a bare `SETNAME` is not 461 either.
     - **Both FAILs go out with no `standard-replies` capability
-      advertised**, as `FAIL METADATA CANNOT_SET` already does: standard
-      replies recommends them to a client that supports the capability
-      and forbids them to no one, and MONITOR defines no reply of its
-      own for any of these cases. Bead mimid-1wgh.140.6 owns the
-      capability list and must add neither `setname` nor
+      advertised**, as `FAIL METADATA KEY_NO_PERMISSION` already does:
+      standard replies recommends them to a client that supports the
+      capability and forbids them to no one, and MONITOR defines no
+      reply of its own for any of these cases. Bead mimid-1wgh.140.6
+      owns the capability list and must add neither `setname` nor
       `extended-monitor`.
     - **No credential anywhere.** Both verbs are dispatched from
       `Session::command`, which a connection reaches only once

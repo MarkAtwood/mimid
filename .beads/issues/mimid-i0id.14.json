@@ -1,0 +1,26 @@
+{
+  "id": "mimid-i0id.14",
+  "title": "IRC: no test reaches a user with a DID, so 761 and 320's DID line are unexercised",
+  "description": "Every METADATA value in the IRC tests is unset, because the only key\nserved is `identity` and the only user the IRC fixtures build holds a\nBasicCredential. So 761 RPL_KEYVALUE, the METADATA server message in\nthe registration burst and in a SYNC, and WHOIS 320's `DID \u003curi\u003e` line\nare all written and none of them is exercised end to end; what the\ntests pin is the 766 branch beside each of them.\n\nThe store sets `person.did` only from a verified did:webvh credential\n(mimid-agent-store sync.rs), so the fixture needs a member whose leaf\ncarries one. didwebvh_log.rs builds such a log already, and jmap_off.rs\nhas a did:webvh user, so the pieces exist in the test tree; what is\nmissing is one reaching an `[irc]` daemon.\n\nOnce it does, the assertions are: 320 `DID did:webvh:...` and\n`Verified true` rather than the `none` line; 761 with the target, the\nkey, `*` and `{\"id\":\"\u003cdid\u003e\"}`; the same value as a METADATA message in\nthe registration burst instead of an empty batch; and a channel SYNC\ncarrying one line per member who has a DID, which is the case the\nsubscription list was built to bound.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T15:56:42.596018125Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T15:56:42.596018125Z",
+  "labels": [
+    "irc",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-i0id.14",
+      "depends_on_id": "mimid-i0id",
+      "type": "parent-child",
+      "created_at": "2026-11-29T15:56:42.639094552Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

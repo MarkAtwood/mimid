@@ -201,26 +201,32 @@ impl Session {
         }
     }
 
-    /// A new batch reference, if the client takes batches.
-    fn open_batch(&mut self, kind: &str, params: &[&str], end: bool) -> Option<String> {
+    /// A new batch reference, if the client takes batches, tagged
+    /// `tag` when the batch type has one to open with.
+    pub(crate) fn open_batch(
+        &mut self,
+        kind: &str,
+        params: &[&str],
+        tag: Option<&str>,
+    ) -> Option<String> {
         if !(self.caps.batch && self.caps.message_tags) {
             return None;
         }
         self.batches += 1;
-        let id = format!("h{}", self.batches);
+        let id = format!("b{}", self.batches);
         let mut all = vec![format!("+{id}"), kind.to_owned()];
         all.extend(params.iter().map(|p| (*p).to_owned()));
         let server = self.shared.server.clone();
         let mut out = Out::new(&server, "BATCH", all);
-        if end {
-            out = out.tag("draft/chathistory-end", "");
+        if let Some(tag) = tag {
+            out = out.tag(tag, "");
         }
         self.send(&out);
         Some(id)
     }
 
     /// Ends batch `id`, if any.
-    fn close_batch(&mut self, id: Option<String>) {
+    pub(crate) fn close_batch(&mut self, id: Option<String>) {
         if let Some(id) = id {
             let server = self.shared.server.clone();
             self.send(&Out::new(&server, "BATCH", vec![format!("-{id}")]));
@@ -229,7 +235,8 @@ impl Session {
 
     /// `messages` as a `chathistory` batch for `target`.
     fn history_batch(&mut self, target: &str, messages: &[Message], more: bool) {
-        let id = self.open_batch("chathistory", &[target], !more);
+        let end = (!more).then_some("draft/chathistory-end");
+        let id = self.open_batch("chathistory", &[target], end);
         let every: Vec<(String, String)> = id
             .iter()
             .map(|id| ("batch".to_owned(), id.clone()))
@@ -310,7 +317,8 @@ impl Session {
             let from = targets.len().saturating_sub(limit);
             targets.drain(..from);
         }
-        let id = self.open_batch("draft/chathistory-targets", &[], !more);
+        let end = (!more).then_some("draft/chathistory-end");
+        let id = self.open_batch("draft/chathistory-targets", &[], end);
         let server = self.shared.server.clone();
         for (name, at) in targets {
             let mut out = Out::new(

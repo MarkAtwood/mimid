@@ -2,13 +2,15 @@
   "id": "mimid-kcea",
   "title": "XDCC: a room's attachments as a numbered pack list, sent over the DCC path",
   "description": "Mark 2026-11-29: do errmsg and clientinfo, then xdcc.\n\nWHAT XDCC IS. ircdocs-dcc.md §\"Extended DCC (XDCC)\" describes it in one\nparagraph and defines no grammar: \"originally an acronym for Xabi's\nDCC\", \"a set of additional commands to allow clients to list files\navailable for download\", and a request for an advertised file \"upon\nwhich a DCC SEND session will be established by the side advertising the\nfile\". The command shapes below are field practice, not that reference,\nand are marked so.\n\nWHY IT FITS. A room's attachments are already a list of files this agent\nholds and can hand over a DCC SEND, which it does one at a time through\nthe `dcc` command by naming a message and an index. XDCC is the same\nfiles addressed the way IRC users expect to address a file-serving bot:\nnumber them, then ask for a number. It adds no new transport, no new\nauthorization and no new storage, only a second way to name what the\n`dcc` command already sends.\n\nNOT CTCP. In the field XDCC is a plain \"/msg bot XDCC SEND #1\", not a\nCTCP query, so it belongs with the service commands and not on the CTCP\npath. That also keeps it clear of decision mimid-cr4a: an unknown\nservice command and an unknown CTCP query fail differently.\n\nTHE COMMANDS, all as \"/msg mimid ...\":\n- \"xdcc list [#channel]\" numbers the newest attachments, across every\n  room or in one, and keeps that numbering on the connection.\n- \"xdcc send #n\" offers pack n over DCC, through the same\n  offer_over_dcc the `dcc` command ends in.\n- \"xdcc info #n\" says what pack n is without offering it.\n\nTHE NUMBERING IS PER CONNECTION AND PER LIST, which is what a bot's\npack list is. It is a snapshot: a later list renumbers, and a send\nagainst a stale number sends whatever that number means now, so info\nexists for checking first. Bounded at MAX_PACKS so a room with years of\nattachments cannot produce an unbounded list, and the list says when it\nwas cut rather than appearing complete.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T10:17:22.030994115Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T10:17:22.030994115Z",
+  "updated_at": "2026-11-29T10:20:40.963623755Z",
+  "closed_at": "2026-11-29T10:20:40.963623755Z",
+  "close_reason": "Done: xdcc list, info and send over the offer_over_dcc path the dcc command also ends in, tested end to end through to the bytes arriving. Numbering is per connection and per list, bounded at MAX_PACKS, newest first, with a cut list saying how many there were.",
   "dependencies": [
     {
       "issue_id": "mimid-kcea",
