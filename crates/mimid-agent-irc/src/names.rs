@@ -384,6 +384,14 @@ fn base_identity(uri: &str) -> (String, String, String) {
     )
 }
 
+/// How IRC shows `uri` under a nick it is not given now: a historical
+/// WHOWAS entry, whose hostmask parts and account are the user's and
+/// whose nick is the one that was theirs (bead mimid-1wgh.140.8).
+#[must_use]
+pub fn identity_under(uri: &str, nick: &str) -> Identity {
+    identity_with_nick(uri, nick.to_owned())
+}
+
 /// How IRC shows `uri` under the nick it already has.
 fn identity_with_nick(uri: &str, nick: String) -> Identity {
     let (_, user, host) = base_identity(uri);
@@ -437,6 +445,34 @@ struct Hold {
     room: String,
     /// Whether the user accepted the invite: the room is being joined.
     accepted: bool,
+}
+
+/// The most nicks a person's history keeps besides the one they have
+/// (bead mimid-1wgh.140.8).
+///
+/// A nick only ever changes meaning in [`Names::load`], when a nick kept
+/// in a record is malformed or was taken first, so the history is almost
+/// always empty and this is a safety valve rather than a policy; the
+/// oldest goes when it fills.
+///
+/// Nothing expires it by age, and decision mimid-1wgh.143 as amended
+/// says why: the store's expiry is disappearing messages, and burn on
+/// read deletes the store's copy of a line as soon as a client has been
+/// shown it, so a client's scrollback outlives it -- and that scrollback
+/// is what this answers for. The history is dropped with the contact
+/// (`Store::forget_person`), which is the record that carries it.
+pub const MAX_NICK_HISTORY: usize = 16;
+
+/// A nick a person held before the one they have ([`had`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Had {
+    /// The nick, as it was given.
+    pub nick: String,
+    /// When it was given, in milliseconds since the epoch; `None` where
+    /// the record was written before the history was kept.
+    pub from: Option<u64>,
+    /// When it was given up, in milliseconds since the epoch.
+    pub to: u64,
 }
 
 /// What a nick stood for and since when: one WHOWAS entry
@@ -630,11 +666,31 @@ impl Names {
     /// record's `ext["irc"]`.
     pub fn note_person(&mut self, person: &mut Person) {
         let nick = self.nick(&person.user);
-        if kept(&person.ext, "nick").as_deref() != Some(nick.as_str()) {
-            person
-                .ext
-                .insert(EXT_KEY.to_owned(), json!({ "nick": nick }));
+        let held = kept(&person.ext, "nick");
+        if held.as_deref() == Some(nick.as_str()) {
+            return;
         }
+        let now = crate::render::now_ms();
+        let mut was = history(&person.ext);
+        // The nick this record held meant this person until now, which is
+        // what a client looking at older scrollback needs (bead
+        // mimid-1wgh.140.8). `Names::load` is the only place a nick
+        // changes meaning, so this is the only place an entry is made.
+        if let Some(had) = held {
+            was.push(json!({
+                "nick": had,
+                "from": kept_time(&person.ext, "since"),
+                "to": now,
+            }));
+            if let Some(over) = was.len().checked_sub(MAX_NICK_HISTORY) {
+                was.drain(..over);
+            }
+        }
+        let mut entry = json!({ "nick": nick, "since": now });
+        if !was.is_empty() {
+            entry["was"] = Value::Array(was);
+        }
+        person.ext.insert(EXT_KEY.to_owned(), entry);
     }
 
     /// Gives active `room` its channel name, if it has none, and keeps it
@@ -869,6 +925,48 @@ fn is_call_room(room: &Room) -> bool {
 }
 
 /// The text kept under `field` in `ext["irc"]`.
+/// When `field` of `ext["irc"]` says, in milliseconds since the epoch.
+fn kept_time(ext: &Ext, field: &str) -> Option<u64> {
+    ext.get(EXT_KEY)
+        .and_then(|v| v.get(field))
+        .and_then(Value::as_u64)
+}
+
+/// The history in `ext["irc"]["was"]`, oldest first, as it was written.
+fn history(ext: &Ext) -> Vec<Value> {
+    ext.get(EXT_KEY)
+        .and_then(|v| v.get("was"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// When `person` was given the nick they have, in milliseconds since the
+/// epoch; `None` where the record was written before it was kept.
+#[must_use]
+pub fn since(person: &Person) -> Option<u64> {
+    kept_time(&person.ext, "since")
+}
+
+/// The nicks `person` held before the one they have, newest first (bead
+/// mimid-1wgh.140.8). An entry without a nick or a `to` is skipped: the
+/// records are JSON and another version of this front end wrote them.
+#[must_use]
+pub fn had(person: &Person) -> Vec<Had> {
+    let mut had: Vec<Had> = history(&person.ext)
+        .iter()
+        .filter_map(|entry| {
+            Some(Had {
+                nick: entry.get("nick").and_then(Value::as_str)?.to_owned(),
+                from: entry.get("from").and_then(Value::as_u64),
+                to: entry.get("to").and_then(Value::as_u64)?,
+            })
+        })
+        .collect();
+    had.reverse();
+    had
+}
+
 fn kept(ext: &Ext, field: &str) -> Option<String> {
     ext.get(EXT_KEY)
         .and_then(|v| v.get(field))
@@ -1016,6 +1114,57 @@ mod tests {
         }
     }
 
+    /// A nick that changes meaning leaves the one it had in the
+    /// person's history, so WHOWAS can say what it used to mean and not
+    /// only since when this run has had it (bead mimid-1wgh.140.8,
+    /// amending decision mimid-1wgh.143).
+    ///
+    /// The nick changes meaning in `load`: here the kept nick is one
+    /// `alice-a` already has, so carol is given another and her record
+    /// keeps what hers used to be.
+    #[test]
+    fn a_nick_that_changes_meaning_is_kept_in_the_history() {
+        let mut names = Names::new(ME);
+        let mut person: Person = serde_json::from_value(json!({
+            "key": "P1", "user": "mimi://b.example/u/carol", "firstSeen": 0,
+            "ext": {"irc": {"nick": "carol-old", "since": 1_000}},
+        }))
+        .unwrap();
+        names.note_person(&mut person);
+        let nick = kept(&person.ext, "nick").expect("a nick");
+        assert_ne!(nick, "carol-old", "the kept nick was not hers to keep");
+        assert!(since(&person).is_some(), "the new nick is dated");
+        let entries = had(&person);
+        assert_eq!(entries.len(), 1, "{entries:#?}");
+        assert_eq!(entries[0].nick, "carol-old");
+        assert_eq!(entries[0].from, Some(1_000), "when it was given");
+        assert!(entries[0].to >= 1_000, "and given up after that");
+
+        // Noting her again changes nothing: the nick is hers now.
+        let before = person.ext.clone();
+        names.note_person(&mut person);
+        assert_eq!(person.ext, before, "no second entry for the same nick");
+
+        // The history is bounded, and the oldest goes.
+        for n in 0..MAX_NICK_HISTORY + 4 {
+            person.ext.insert(
+                EXT_KEY.to_owned(),
+                json!({
+                    "nick": format!("spent-{n}"),
+                    "since": 2_000 + n as u64,
+                    "was": history(&person.ext),
+                }),
+            );
+            names.note_person(&mut person);
+        }
+        let entries = had(&person);
+        assert_eq!(entries.len(), MAX_NICK_HISTORY, "{}", entries.len());
+        assert!(
+            !entries.iter().any(|h| h.nick == "carol-old"),
+            "the oldest went: {entries:#?}"
+        );
+    }
+
     /// Oracle: `CASEMAPPING=ascii` folds A-Z and nothing else
     /// (docs/irc-lessons.md "Casemapping"): not the rfc1459 pairs, not
     /// Unicode.
@@ -1118,7 +1267,17 @@ mod tests {
         names.load(&mut state);
         assert_eq!(names.nick("mimi://b.example/u/carol"), "carol-kept");
         assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c");
-        assert_eq!(state.people["P2"].ext["irc"], json!({"nick": "dave-c"}));
+        // dave's record claimed the nick the user themself holds, so he
+        // is given another and the one he had goes into his history,
+        // with no start because his record was written before it was
+        // kept (bead mimid-1wgh.140.8).
+        let dave = &state.people["P2"].ext["irc"];
+        assert_eq!(dave["nick"], "dave-c");
+        assert!(dave["since"].is_u64(), "{dave}");
+        let had = had(&state.people["P2"]);
+        assert_eq!(had.len(), 1, "{had:#?}");
+        assert_eq!(had[0].nick, "alice-a");
+        assert_eq!(had[0].from, None, "his record had no start");
         assert_eq!(names.channel("R1"), Some("#kept"));
         assert_eq!(names.channel("R2"), Some("#lobby"));
         let r3 = names.channel("R3").unwrap().to_owned();

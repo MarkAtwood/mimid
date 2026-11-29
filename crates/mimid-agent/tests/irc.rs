@@ -537,12 +537,15 @@ async fn registration_queries_and_refusals() {
         [ALICE_NICK, ALICE_NICK, "alice", "a.example", "*", ALICE]
     );
     // 312's server info describes the server and says since when the
-    // nick has stood for this user.
+    // nick has stood for this user. Since the history is kept (bead
+    // mimid-1wgh.140.8, amending decision mimid-1wgh.143) the time is
+    // the record's and not this run's, so the claim is no longer
+    // bounded by the run.
     assert_eq!(answers[2].params[1..3], [ALICE_NICK, SERVER]);
     assert!(
         answers[2]
             .text()
-            .starts_with("mimid-agent; this run has had this nick since 2"),
+            .starts_with("mimid-agent; this nick has meant them since 2"),
         "{}",
         answers[2].raw
     );
@@ -1659,6 +1662,77 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     a.send("METADATA").await;
     let short = a.until("461", |m| m.command == "461").await;
     assert_eq!(short.params[1], "METADATA", "{}", short.raw);
+
+    alice.stop().await;
+}
+
+/// WHOWAS answers "used to mean" and not only "known here since",
+/// because the nick a person held is kept in their record (bead
+/// mimid-1wgh.140.8, amending decision mimid-1wgh.143).
+///
+/// The one place a nick changes meaning is `Names::load`, when a nick
+/// kept in a record was taken first, so that is what this sets up: the
+/// record says carol holds the nick the user themself is given, so on
+/// load carol is given another and her record keeps the one she had.
+/// A restart is what makes the point -- the in-memory times die with the
+/// run, so only the record can say what a nick meant before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whowas_says_what_a_nick_used_to_mean() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+
+    // carol's record claims the nick the user themself gets.
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+    let carol = "mimi://far.example/u/carol";
+    {
+        let agent = alice.store.agent().lock().await;
+        let person = alice.store.add_person(alice.store.new_key(), carol, None);
+        let mut person = person;
+        person.ext.insert(
+            "irc".to_owned(),
+            json!({ "nick": ALICE_NICK, "since": 1_000 }),
+        );
+        alice.store.state().insert_person(person);
+        alice.store.save().await.unwrap();
+        drop(agent);
+    }
+    alice.stop().await;
+
+    // A second run reads the records: the nick is the user's, so carol
+    // is given another and hers goes into her history.
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &[]).await;
+    a.send(&format!("WHOWAS {ALICE_NICK}")).await;
+    let said = a.sync().await;
+    let who = numerics(&said, "314");
+    let when = numerics(&said, "312");
+    assert_eq!(who.len(), 2, "the user, and carol before them: {said:#?}");
+    assert_eq!(when.len(), 2, "{said:#?}");
+    assert_eq!(numerics(&said, "369").len(), 1, "one end: {said:#?}");
+
+    // The nick means the user now, and meant carol until the moment the
+    // second run read the records.
+    assert_eq!(who[0].params[5], ALICE, "{}", who[0].raw);
+    assert!(
+        when[0].text().contains("has meant them since"),
+        "{}",
+        when[0].raw
+    );
+    assert_eq!(who[1].params[5], carol, "{}", who[1].raw);
+    assert!(
+        when[1]
+            .text()
+            .contains("this nick meant them from 1970-01-01T00:00:01.000Z to 2"),
+        "the window her record kept: {}",
+        when[1].raw
+    );
+
+    // And her own nick now is not the one she gave up.
+    a.send(&format!("WHOIS {carol}")).await;
+    let said = a.sync().await;
+    let hers = numerics(&said, "311");
+    assert_eq!(hers.len(), 1, "{said:#?}");
+    assert_ne!(hers[0].params[1], ALICE_NICK, "{}", hers[0].raw);
 
     alice.stop().await;
 }

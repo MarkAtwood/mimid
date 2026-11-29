@@ -78,9 +78,7 @@ use mimid_agent_store::record::Key;
 
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::{Line, Out, echoed};
-use crate::names::{
-    Held, SERVICE_NICK, Was, fold, is_channel_name, parse_user_address, parse_user_uri,
-};
+use crate::names::{Held, SERVICE_NICK, fold, is_channel_name, parse_user_address, parse_user_uri};
 use crate::render::server_time;
 
 /// The message a line replies to: `+draft/reply`, or `+reply`, which
@@ -126,8 +124,8 @@ fn whowas_nick(line: &Line) -> Option<&str> {
 /// parameter is optional when it needs no delimiter, Modern's own ergo
 /// example writes 314 that way, and the WHOIS numerics beside this one
 /// already do.
-fn whowas_lines(server: &str, client: &str, asked: &str, was: Option<&Was>) -> Vec<Out> {
-    let Some(was) = was else {
+fn whowas_lines(server: &str, client: &str, asked: &str, entries: &[WhoWas]) -> Vec<Out> {
+    let [first, rest @ ..] = entries else {
         return vec![
             Out::new(
                 server,
@@ -149,9 +147,10 @@ fn whowas_lines(server: &str, client: &str, asked: &str, was: Option<&Was>) -> V
             ),
         ];
     };
-    let who = &was.who;
-    vec![
-        Out::new(
+    let mut lines = Vec::new();
+    for entry in std::iter::once(first).chain(rest) {
+        let who = &entry.who;
+        lines.push(Out::new(
             server,
             "314",
             vec![
@@ -162,30 +161,68 @@ fn whowas_lines(server: &str, client: &str, asked: &str, was: Option<&Was>) -> V
                 "*".to_owned(),
                 who.uri.clone(),
             ],
-        ),
-        Out::new(
+        ));
+        lines.push(Out::new(
             server,
             "312",
             vec![
                 client.to_owned(),
                 who.nick.clone(),
                 server.to_owned(),
-                format!(
-                    "mimid-agent; this run has had this nick since {}",
-                    server_time(was.at)
-                ),
+                entry.window(),
             ],
-        ),
-        Out::new(
-            server,
-            "369",
-            vec![
-                client.to_owned(),
-                who.nick.clone(),
-                "End of WHOWAS".to_owned(),
-            ],
-        ),
-    ]
+        ));
+    }
+    lines.push(Out::new(
+        server,
+        "369",
+        vec![
+            client.to_owned(),
+            first.who.nick.clone(),
+            "End of WHOWAS".to_owned(),
+        ],
+    ));
+    lines
+}
+
+/// One WHOWAS entry: what a nick stood for, and when it did.
+struct WhoWas {
+    /// How IRC shows the user, under the nick this entry is about.
+    who: crate::names::Identity,
+    /// When the nick was given, in milliseconds; `None` where the
+    /// record predates the history being kept.
+    from: Option<u64>,
+    /// When it was given up, in milliseconds; `None` while it is still
+    /// theirs.
+    to: Option<u64>,
+}
+
+impl WhoWas {
+    /// 312's `<server info>`, which stays a description of the server
+    /// and names in the same breath when the nick meant this user:
+    /// INVENTED, NOT FROM SPEC, and not a bare timestamp, which would
+    /// read as when the user was first met (decision mimid-1wgh.143, as
+    /// amended by bead mimid-1wgh.140.8).
+    fn window(&self) -> String {
+        match (self.from, self.to) {
+            (Some(from), Some(to)) => format!(
+                "mimid-agent; this nick meant them from {} to {}",
+                server_time(from),
+                server_time(to)
+            ),
+            (Some(from), None) => format!(
+                "mimid-agent; this nick has meant them since {}",
+                server_time(from)
+            ),
+            // A record written before the history was kept, so the only
+            // time there is is this run's.
+            (None, Some(to)) => format!(
+                "mimid-agent; this nick meant them until {}",
+                server_time(to)
+            ),
+            (None, None) => "mimid-agent; this nick means them".to_owned(),
+        }
+    }
 }
 
 /// 382 RPL_REHASHING's `<config file>` parameter for the file at `path`,
@@ -2076,14 +2113,64 @@ impl Session {
         };
         // The guard is gone before anything is written: nothing under it
         // is needed to render, and a send must never hold it.
-        let was = self.shared.names().whowas(&nick);
+        let entries = self.whowas_entries(&nick);
         let client = self.target();
         let server = self.shared.server.clone();
-        for out in whowas_lines(&server, &client, &nick, was.as_ref()) {
+        for out in whowas_lines(&server, &client, &nick, &entries) {
             // 314's last parameter is the peer's URI, which nothing
             // bounds (bead mimid-1wgh.140.11).
             self.send_cut(out);
         }
+    }
+
+    /// Every WHOWAS entry for `nick`: the user who has it, and every
+    /// user who held it before (bead mimid-1wgh.140.8).
+    ///
+    /// The nick this run gave comes from [`crate::names::Names::whowas`]
+    /// and is dated from the record rather than from when this run
+    /// started, which is the claim decision mimid-1wgh.143 could not
+    /// make before the history was kept. The rest come from the records:
+    /// one person's history holds the nick at most once, since a nick is
+    /// theirs from when it is given until it is given up, but two people
+    /// may have held it in turn, so every match is answered, newest
+    /// first.
+    fn whowas_entries(&mut self, nick: &str) -> Vec<WhoWas> {
+        let folded = crate::names::fold(nick);
+        let mut entries = Vec::new();
+        let live = self.shared.names().whowas(nick);
+        let state = self.shared.store.state();
+        if let Some(was) = live {
+            let since = state
+                .person_of_user(&was.who.uri)
+                .and_then(|key| state.people.get(key))
+                .and_then(crate::names::since);
+            entries.push(WhoWas {
+                who: was.who,
+                // A record with no `since` is one written before the
+                // history; this run's own time is then all there is.
+                from: since.or(Some(was.at)),
+                to: None,
+            });
+        }
+        let mut older: Vec<(u64, WhoWas)> = Vec::new();
+        for person in state.people.values() {
+            for had in crate::names::had(person) {
+                if crate::names::fold(&had.nick) != folded {
+                    continue;
+                }
+                older.push((
+                    had.to,
+                    WhoWas {
+                        who: crate::names::identity_under(&person.user, &had.nick),
+                        from: had.from,
+                        to: Some(had.to),
+                    },
+                ));
+            }
+        }
+        older.sort_by_key(|(to, _)| std::cmp::Reverse(*to));
+        entries.extend(older.into_iter().map(|(_, entry)| entry));
+        entries
     }
 
     /// `METADATA`: draft/metadata-2 over the keys this front end serves
@@ -2989,17 +3076,13 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::names::Identity;
 
-    fn was(at: u64) -> Was {
-        Was {
-            who: Identity {
-                uri: "mimi://example.com/u/someone".to_owned(),
-                nick: "someone".to_owned(),
-                user: "someone".to_owned(),
-                host: "example.com".to_owned(),
-            },
-            at,
+    /// The same user, under `nick`, with the window `from` to `to`.
+    fn entry(nick: &str, from: Option<u64>, to: Option<u64>) -> WhoWas {
+        WhoWas {
+            who: crate::names::identity_under("mimi://example.com/u/someone", nick),
+            from,
+            to,
         }
     }
 
@@ -3018,18 +3101,49 @@ mod tests {
     /// fixture's own field, never the clock.
     #[test]
     fn whowas_lines_match_moderns_reply_examples() {
-        let found = whowas_lines("server.example", "val", "someone", Some(&was(1_500)));
+        let held = [entry("someone", Some(1_500), None)];
+        let found = whowas_lines("server.example", "val", "someone", &held);
         let wire: Vec<String> = found.iter().map(|o| o.to_wire(false)).collect();
         assert_eq!(
             wire,
             [
                 ":server.example 314 val someone someone example.com * mimi://example.com/u/someone\r\n",
-                ":server.example 312 val someone server.example :mimid-agent; this run has had this nick since 1970-01-01T00:00:01.500Z\r\n",
+                ":server.example 312 val someone server.example :mimid-agent; this nick has meant them since 1970-01-01T00:00:01.500Z\r\n",
                 ":server.example 369 val someone :End of WHOWAS\r\n",
             ]
         );
 
-        let missing = whowas_lines("server.example", "val", "someone", None);
+        // A nick given up, and one the history has no start for: a pair
+        // of lines each, newest first, and one 369 for the lot (bead
+        // mimid-1wgh.140.8).
+        let older = [
+            entry("someone", Some(1_500), None),
+            entry("someone", Some(500), Some(1_000)),
+            entry("someone", None, Some(400)),
+        ];
+        let found = whowas_lines("server.example", "val", "someone", &older);
+        let wire: Vec<String> = found.iter().map(|o| o.to_wire(false)).collect();
+        assert_eq!(wire.len(), 7, "{wire:#?}");
+        assert!(
+            wire[3].ends_with(
+                ":mimid-agent; this nick meant them from 1970-01-01T00:00:00.500Z \
+                 to 1970-01-01T00:00:01.000Z\r\n"
+            ),
+            "{:?}",
+            wire[3]
+        );
+        assert!(
+            wire[5]
+                .ends_with(":mimid-agent; this nick meant them until 1970-01-01T00:00:00.400Z\r\n"),
+            "{:?}",
+            wire[5]
+        );
+        assert_eq!(
+            wire[6],
+            ":server.example 369 val someone :End of WHOWAS\r\n"
+        );
+
+        let missing = whowas_lines("server.example", "val", "someone", &[]);
         let wire: Vec<String> = missing.iter().map(|o| o.to_wire(false)).collect();
         assert_eq!(
             wire,
@@ -3068,14 +3182,15 @@ mod tests {
     /// 406 carries the spelling the client sent, which is all there is.
     #[test]
     fn every_whowas_reply_ends_369_and_names_one_nick() {
-        let found = whowas_lines("server.example", "val", "SOMEONE", Some(&was(0)));
+        let held = [entry("someone", Some(0), None)];
+        let found = whowas_lines("server.example", "val", "SOMEONE", &held);
         let codes: Vec<&str> = found.iter().map(|o| o.command.as_str()).collect();
         assert_eq!(codes, ["314", "312", "369"]);
         for out in &found {
             assert_eq!(out.params[1], "someone", "{}", out.to_wire(false));
         }
 
-        let missing = whowas_lines("server.example", "val", "SOMEONE", None);
+        let missing = whowas_lines("server.example", "val", "SOMEONE", &[]);
         let codes: Vec<&str> = missing.iter().map(|o| o.command.as_str()).collect();
         assert_eq!(codes, ["406", "369"]);
         for out in &missing {
