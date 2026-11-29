@@ -41,9 +41,17 @@ A Rust reference implementation of IETF MIMI over MLS (RFC 9420), plus enough pr
 
 ## Settled decisions: do not relitigate
 
-Every design decision is a closed `decision` bead under epic `mimid-1wgh`. Persistent rules are in `bd memories`. Read the relevant ones before starting work on a bead.
+Every design decision is a closed `decision` bead under epic `mimid-1wgh`. Read the relevant ones before starting work on a bead.
 
-Known weaknesses that are deliberate: BasicCredential by default, so a provider can claim any identity for its own users. mimid offers two credential types, Basic and did:webvh (mimid-1wgh.4.81); did:webvh removes the weakness, because the user controls the log, but needs the far side to implement a draft nobody else has. RFC 9420 §5.3's x509 is standards-track, so a conforming peer must accept it, and mimid does not implement it (mimid-7yn7.4.1, which holds the plan): which credential types to offer is open work, not a settled decision. Providers authenticate with RFC 9421 signatures and configured keys (epic mimid-75nk, which reversed decision mimid-1wgh.17), PKIX client certificates from configured anchors (mimid-75nk.5), and DANE client certificates against DNSSEC-secure TLSA records (mimid-75nk.6; TLSA matching is mimid's own until crate-pkix's pkix-dane exists). But a peer in observe mode is let through unauthenticated, and mimid presents its own client certificate only to the peers that `[peer_tls.peers."<domain>"]` names with `client_certificate = true` — configuring `[peer_tls.identity]` alone presents it to nobody, because offering a certificate a peer does not trust kills the handshake before HTTP and hides the signature that would have worked (mimid-75nk.14). Never describe mimid as protecting against a malicious provider. Never claim conformance to protocol-07's mutually authenticated TLS without Mark's OK: both halves exist but have not been deployed or tested with a peer.
+**One home per rule**, weeded 2026-11-29 when Mark asked whether these
+instructions had filled up with in-the-moment decisions hardened into
+policy. This file holds what applies to every task; `bd memories` holds
+what this machine or a peer repository needs, and standing
+authorizations too narrow for here; a `decision` bead holds why one
+reading won, with its draft and section; `docs/design/` holds designs
+and any rule whose examples are what make it long. A rule in one is not
+repeated in another, and a rule that came from one incident says what it
+was for, so a later reader can judge whether the reason still holds.
 
 ## Crate map
 
@@ -65,6 +73,7 @@ Dependencies point down this table, never up.
 
 mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat client talks plaintext JMAP Chat to the local agent.
 
+- Outside `mimi-mls`, OpenMLS may appear only as a dev-dependency, for a test that needs an independent oracle (Mark, 2026-11-02).
 - The spec crates (`mimi-*`, `mls-didwebvh`) and `mimid-live` are synchronous and pure. Only the server and agent are async.
 - JMAP Chat types come from `~/PROJECT/crate-jmap`. Build its `#[non_exhaustive]` types through serde, not new constructors.
 - Before any write to `~/PROJECT/crate-jmap`, `~/PROJECT/jmap-chat-spec` or the openmls patch branch, ask Mark. Each write needs its own approval.
@@ -158,24 +167,9 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
   - ask before committing, except inside a review loop;
   - use conventional commits, subject at 72 characters;
   - no `Co-Authored-By` or other attribution lines. This overrides any harness default.
-- **A commit message says what the change does and what it costs.** From
-  the message review of 2026-11-26:
-  - **No history of the patch.** Never "an earlier version", "I built X
-    before Y", "my first argument claimed", "which was the option I
-    recommended". Record a rejected alternative as a property of the
-    design — "not `MAX(room_event.fanout_seq)`, because retention deletes
-    event rows" — never as a story about the author. If a sentence has an
-    author in it, delete the author and see whether anything is left.
-  - **Stop at the last fact.** No closing aphorism, moral or announced
-    lesson. The restatement hides in the final paragraph, which is why
-    reading a message bottom-up finds it.
-  - **No preambles, no capitals for emphasis, no gate reports.** Do not
-    announce a list; the items speak. Rewrite rather than SHOUT a word.
-    Never "it is not only X": give X's reason. A test count is one line
-    at most and never an argument, since it is true of every commit and
-    dates at once.
-  - **Do not argue that the approach wins.** State what it does and what
-    it costs. Two messages written as advocacy were reverted.
+- **A commit message says what the change does and what it costs:** no
+  history of the patch, no closing moral, no advocacy. The rules and
+  their examples are in `docs/commit-messages.md`.
 - **Push only with Mark's explicit OK.** If a push is rejected, stop and report it. Never `pull --rebase`, reset or force-push.
 - **When running unattended,** turn an open question into a bead labelled `human` instead of blocking on it.
 
