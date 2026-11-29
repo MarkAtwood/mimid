@@ -1954,15 +1954,16 @@ async fn metadata_subscriptions_are_kept_per_connection() {
     alice.stop().await;
 }
 
-/// The two commands Modern lists as obsolete and mimid cannot answer
-/// are refused with their own numeric, not with 421 (bead
-/// mimid-1wgh.140.13).
+/// USERS, which Modern lists as obsolete and mimid cannot answer, is
+/// refused with its own numeric and not with 421 (bead
+/// mimid-1wgh.140.13). SUMMON was refused here too until decision
+/// mimid-1wgh.167 gave it a meaning; it has its own tests now.
 ///
 /// Oracles: ~/PROJECT/IETF/specs/ircdocs-modern.html "Obsolete
-/// Commands", which drops both and defines no numeric for either, and
-/// RFC 2812 §5.2, where 445 "MUST be returned by any server which
-/// doesn't implement" SUMMON and 446 likewise for USERS. The texts are
-/// §5.2's literal strings, pinned on the wire.
+/// Commands", which drops the command and defines no numeric for it,
+/// and RFC 2812 §5.2, where 446 "MUST be returned by any server which
+/// doesn't implement it". The text is §5.2's literal string, pinned on
+/// the wire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn obsolete_verbs_are_refused_with_their_own_numerics() {
     let dir = tempfile::tempdir().unwrap();
@@ -1970,16 +1971,9 @@ async fn obsolete_verbs_are_refused_with_their_own_numerics() {
     let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
     let (mut irc, _) = Irc::register(alice.irc.unwrap(), &alice.token(), ALICE_NICK, &[]).await;
 
-    // Bare and with the parameters each took, in either case: the
-    // refusal comes before any parameter is read.
-    for line in [
-        "SUMMON",
-        &format!("SUMMON {ALICE_NICK}"),
-        "summon alice #lobby",
-        "USERS",
-        &format!("USERS {SERVER}"),
-        "users",
-    ] {
+    // Bare and with the parameter it took, in either case: the refusal
+    // comes before any parameter is read.
+    for line in ["USERS", &format!("USERS {SERVER}"), "users"] {
         irc.send(line).await;
     }
     let answers = irc.sync().await;
@@ -1990,15 +1984,32 @@ async fn obsolete_verbs_are_refused_with_their_own_numerics() {
     assert_eq!(
         got,
         [
-            ("445", "SUMMON has been disabled"),
-            ("445", "SUMMON has been disabled"),
-            ("445", "SUMMON has been disabled"),
             ("446", "USERS has been disabled"),
             ("446", "USERS has been disabled"),
             ("446", "USERS has been disabled"),
         ],
         "{answers:#?}"
     );
+
+    // SUMMON's refusals, which are not a disabled numeric: no user
+    // named, a user this run does not know, another server, and a
+    // channel this connection does not show.
+    for (line, code) in [
+        ("SUMMON".to_owned(), "411"),
+        ("SUMMON nosuchnick".to_owned(), "401"),
+        (format!("SUMMON {ALICE_NICK} other.example"), "402"),
+        (format!("SUMMON {ALICE_NICK} {SERVER} #nosuch"), "403"),
+    ] {
+        irc.send(&line).await;
+        let answer = irc.sync().await;
+        assert_eq!(answer.len(), 1, "{line}: {answer:#?}");
+        assert_eq!(answer[0].command, code, "{line}: {}", answer[0].raw);
+        assert!(
+            answer[0].params[0] == ALICE_NICK,
+            "{line}: {}",
+            answer[0].raw
+        );
+    }
     for answer in &answers {
         assert_eq!(answer.params[0], ALICE_NICK, "{}", answer.raw);
     }

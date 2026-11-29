@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.168",
+  "title": "Send a mention: the markdown content type a mimi-content mention needs",
+  "description": "mimi-content-10 §5.4: \"We can convey a mention by linking the user\nhandle URI, or group URI in Markdown or HTML rich content\", the example\nbeing\n\n  'Kudos to [@Alice Smith](mimi://example.com/u/alice-smith) for making\n   the release happen!'\n\nin a part whose contentType is \"text/markdown;variant=GFM-MIMI\". There\nis no field and no extension for a mention: the two extensions in that\nexample are senderUri (1) and roomUri (2) from §8.2.1, which every\nexample in the draft carries. So a mention is a link in the body, and\nnothing in `mimi-content` needs to encode one.\n\nWhat is missing is the content type. A client's message goes out as one\n`text/plain` part (mimid-agent-jmap's §Message mapping,\n`Store::send_message`), so no message this agent sends can carry a\nmention at all. Two front ends want one:\n\n• IRC: CTCP PAGE (mimid-1wgh.166) and SUMMON (mimid-1wgh.167) are both\n  \"make their device notify\", which is what a mention does. SUMMON ships\n  with the user URI bare in a plain-text body, which fires the reader's\n  own push only because mimid's mention test is a whole-word match and a\n  URI ends with its local part delimited by `/`. A link is the form that\n  does not depend on that.\n• XMPP, when it comes: XEP-0372 references are the same idea, and\n  Conversations and Dino both render them.\n\nWORK, in two halves:\n\n1. SENDING. A send that carries `text/markdown;variant=GFM-MIMI` and a\n   body built from the user URI, with the escaping GFM needs for a name\n   that contains brackets. The variant is the draft's, not GFM plain.\n2. SHOWING. The render path turns an inbound mention link into something\n   an IRC client reads -- the nick, not the raw `[@name](mimi://...)` --\n   symmetrically with how `/me` is read back into CTCP ACTION\n   (`render.rs`). Without this half a mention from a rich client arrives\n   as markup in the user's window, which is worse than today.\n\nAlso then available: mimid's push could treat a mention whose link\ntarget is the reader's own URI as a mention outright, instead of\nmatching their nick as a word (`webpush.rs`'s `mentions`). That is the\ndeterministic form of the same test, and it is what makes a nudge from\nanother implementation work rather than happening to work.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T18:16:47.928393658Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T18:16:47.928393658Z",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.168",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T18:16:47.966773433Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

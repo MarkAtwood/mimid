@@ -446,6 +446,39 @@ async fn a_burn_on_read_line_across_providers() {
     })
     .await;
     assert!(holds(&alice.store));
+
+    // SUMMON reaches bob: 342 to alice, and a line to bob naming the
+    // channel he is asked to come to (decision mimid-1wgh.167). It goes
+    // in the private room with him, which it opens if there is none, as
+    // a private query does. The body leads with bob's user URI, which is
+    // what names him to his own agent -- `BOB_NICK` is alice's name for
+    // him and means nothing on his side.
+    let answer = ask(&mut ai, &format!("SUMMON {BOB_NICK} {SERVER} #x")).await;
+    let summoning: Vec<&Msg> = answer.iter().filter(|m| m.command == "342").collect();
+    assert_eq!(summoning.len(), 1, "{answer:#?}");
+    assert_eq!(
+        summoning[0].params,
+        [ALICE_NICK, BOB_NICK, "Summoning user to IRC"],
+        "{}",
+        summoning[0].raw
+    );
+    let summoned = bi
+        .until("the summons", |m| {
+            m.command == "PRIVMSG" && m.source == ALICE_MASK && m.text().contains("please come")
+        })
+        .await;
+    assert_eq!(
+        summoned.text(),
+        format!("{BOB_B}: please come to #x"),
+        "{}",
+        summoned.raw
+    );
+    assert!(
+        !summoned.params[0].starts_with('#'),
+        "a private room, not the channel: {}",
+        summoned.raw
+    );
+
     drop((ai, bi));
     bob.stop().await;
     alice.stop().await;

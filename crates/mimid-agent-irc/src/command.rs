@@ -651,22 +651,17 @@ impl Session {
                     }
                 }
             }
-            // Modern's "Obsolete Commands": SUMMON "was used to request
-            // people to connect to the network, by writing to their
-            // TTY. This only made sense back when users had shells on
-            // the same server as the IRC daemon", and USERS listed who
-            // was logged in to that host. Here the only user with a
-            // shell on this host is this user, and MIMI carries no
-            // presence, so there is no one to ask to come online and no
-            // list to give.
-            //
-            // RFC 2812 §5.2 makes the refusal a MUST for both -- 445
-            // "MUST be returned by any server which doesn't implement
-            // it", and 446 likewise -- with the texts pinned here;
-            // Modern defines neither numeric, having dropped the
-            // commands. 421 was the answer before, which is for a
-            // command the server does not know (bead mimid-1wgh.140.13).
-            "SUMMON" => self.numeric("445", &["SUMMON has been disabled"]),
+            // Modern's "Obsolete Commands" drops USERS, which listed who
+            // was logged in to the host running the IRC daemon. Here
+            // that host is the user's own and the only user on it is
+            // this one, so there is no list to give; LUSERS already
+            // counts the connections. RFC 2812 §5.2 makes the refusal a
+            // MUST -- 446 "MUST be returned by any server which doesn't
+            // implement it" -- with its text pinned here; Modern defines
+            // no numeric, having dropped the command. 421 was the answer
+            // before, which is for a command the server does not know
+            // (bead mimid-1wgh.140.13).
+            "SUMMON" => self.summon(line).await,
             "USERS" => self.numeric("446", &["USERS has been disabled"]),
             // Modern §"STATS message": "STATS <query> [<server>]",
             // where the query "may be given by any single letter which
@@ -2462,6 +2457,109 @@ impl Session {
     /// which is the one MUST this crate does not meet (see its
     /// `# Limitations`). Decision mimid-1wgh.142 carries that reading,
     /// why an empty parameter is no target, and why no mask is matched.
+    /// `SUMMON <user> [<target> [<channel>]]`: a nudge in the private
+    /// room with that user, naming the channel if one was given, then
+    /// 342 `RPL_SUMMONING` (decision mimid-1wgh.167).
+    ///
+    /// RFC 2812 §4.5 wrote to the tty of a user with a shell on the IRC
+    /// daemon's host. Everything that made that work has an equivalent
+    /// here: "the user is logged in" is reachability, which is why a
+    /// user no client of whose is in a shared group is 444
+    /// `ERR_NOLOGIN`; and "can write to the user's tty" is the message
+    /// this sends, which their own agent turns into a notification.
+    /// §4.5's MUST is conditional -- "if summon is not enabled in a
+    /// server, it MUST return the ERR_SUMMONDISABLED numeric" -- so 445
+    /// was never the only answer, and this server enables it.
+    ///
+    /// The body is INVENTED, NOT FROM SPEC: mimid writes it, and it goes
+    /// out as the user's own message, so it is kept to the shortest line
+    /// that says who is wanted and where. The user URI leads it, where
+    /// IRC would put a nick, because that is what names the recipient to
+    /// their own agent: a nick is this connection's name for them and
+    /// means nothing on their side. A mention proper is a Markdown link
+    /// to that URI (mimi-content-10 §5.4), which needs a content type
+    /// this front end does not send yet (bead mimid-1wgh.168).
+    async fn summon(&mut self, line: &Line) {
+        let Some(whom) = line.param(0).filter(|whom| !whom.is_empty()) else {
+            // §5.2: "<command> :No recipient given (<command>)".
+            self.numeric("411", &["No recipient given (SUMMON)"]);
+            return;
+        };
+        let whom = whom.to_owned();
+        let server = self.shared.server.clone();
+        if let Some(at) = line.param(1).filter(|at| !at.is_empty())
+            && at != "*"
+            && !at.eq_ignore_ascii_case(&server)
+        {
+            self.numeric("402", &[echoed(at), "No such server"]);
+            return;
+        }
+        // The channel is the one they are asked to come to, so it has to
+        // be one this connection shows; its shown name goes in the body
+        // rather than what was typed. 403 is not in §4.5's list, which
+        // names no channel error at all, and is the refusal every other
+        // unknown channel gets here.
+        let named = match line.param(2).filter(|name| !name.is_empty()) {
+            Some(name) => {
+                let Some(room) = self.shown_room(name) else {
+                    self.numeric("403", &[echoed(name), "No such channel"]);
+                    return;
+                };
+                self.channels.get(&room).map(|view| view.name.clone())
+            }
+            None => None,
+        };
+        let Who::User(uri) = self.who(&whom) else {
+            self.numeric("401", &[echoed(&whom), "No such nick/channel"]);
+            return;
+        };
+        let nick = self.shared.names().identity(&uri).nick;
+        // "the user is logged in": `Some(0)` says no client of theirs is
+        // in any group shared with this user, so nothing sent reaches
+        // them (`Person::clients`). `None` is nothing counted yet, which
+        // that field says to read as nothing known and not as zero.
+        let reachable = {
+            let state = self.shared.store.state();
+            state
+                .person_of_user(&uri)
+                .and_then(|person| state.people.get(person))
+                .and_then(|person| person.clients)
+        };
+        if reachable == Some(0) {
+            self.numeric("444", &[&nick, "User not logged in"]);
+            return;
+        }
+        let room = match self.direct_for(&uri).await {
+            Ok(key) => key,
+            Err(error) => {
+                self.numeric("404", &[&nick, &one_line(&format!("Cannot send: {error}"))]);
+                return;
+            }
+        };
+        let body = match &named {
+            Some(channel) => format!("{uri}: please come to {channel}"),
+            None => format!("{uri}: please come to this conversation"),
+        };
+        let store = self.store();
+        let message_key = store.new_key();
+        self.own_sends.insert(message_key.clone());
+        let options = SendOptions::new();
+        match store
+            .send_message(message_key.clone(), &room, &body, &[], &options)
+            .await
+        {
+            Ok(_) => {
+                self.save().await;
+                // §5.2: "<user> :Summoning user to IRC".
+                self.numeric("342", &[&nick, "Summoning user to IRC"]);
+            }
+            Err(error) => {
+                self.own_sends.remove(&message_key);
+                self.numeric("404", &[&nick, &one_line(&format!("Cannot send: {error}"))]);
+            }
+        }
+    }
+
     /// Whether `target` names a server this front end can answer for:
     /// absent, empty or `*`, its own name, or a nick this run has given.
     ///

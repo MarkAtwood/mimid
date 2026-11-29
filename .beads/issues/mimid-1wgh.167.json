@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.167",
+  "title": "Decision: mimid implements SUMMON, as a nudge with 444 for unreachable",
+  "description": "Mark 2026-11-29: \"yes, it dates to 'write to their tty' but in modern\ndesigns, everyone is online all the time, so it could just raise a\nnotify on the recivers device.\"\n\nDECIDED: mimid implements SUMMON. It was answered with 445\nERR_SUMMONDISABLED (mimid-1wgh.140.13), and that answer was correct for\na server that does not implement it but was never compelled: RFC 2812\n§4.5's MUST is conditional, \"if summon is not enabled in a server, it\nMUST return the ERR_SUMMONDISABLED numeric\". The reason recorded with\nthat refusal -- that MIMI carries no presence, so there is nobody to ask\nto come online -- was wrong. MIMI carries no presence, but mimid carries\nreachability and push, so there is a device to notify.\n\nEVERY PART OF §4.5 HAS AN EQUIVALENT HERE, which is why this maps rather\nthan being invented. §4.5 sends its message only if \"(a) has SUMMON\nenabled, (b) the user is logged in and (c) the server process can write\nto the user's tty (or similar)\".\n\n• (b) \"logged in\" is reachability. `Person::clients` of `Some(0)` says\n  no client of theirs is in any group shared with this user, so nothing\n  sent reaches them, which is 444 ERR_NOLOGIN \"\u003cuser\u003e :User not logged\n  in\". `None` is nothing counted yet, which that field says to read as\n  nothing known and not as zero, so it goes ahead.\n• (c) \"write to the user's tty\" is the message this sends. Their own\n  agent decides what to do with it, and mimid's push already escalates a\n  message that names the reader.\n• The reply on success is §5.2's 342 RPL_SUMMONING, \"\u003cuser\u003e :Summoning\n  user to IRC\".\n\nWHERE IT SENDS. The private room with that user, which it opens if there\nis none, exactly as a private query does (§7.2). Not the channel named:\na nudge is for the person, and putting it in the room would show it to\neveryone. The consequence to know is that summoning someone you share no\none-to-one room with hosts one and invites them, which is MLS state --\nthe same consequence PRIVMSG to a nick already has.\n\nTHE BODY IS INVENTED, NOT FROM SPEC. mimid writes it and it goes out as\nthe user's own message, so it is the shortest line that says who is\nwanted and where: \"\u003curi\u003e: please come to \u003cchannel\u003e\", or \"please come to\nthis conversation\" with no channel. The user URI leads it where IRC\nwould put a nick, because the URI is what names the recipient to their\nown agent; a nick is this connection's name for them and means nothing\non their side. It also makes the reader's own push fire, since mimid's\nmention test is the reader's name as a whole word and a URI ends with\nits local part delimited by `/`.\n\nA MENTION PROPER is a Markdown link to that URI (mimi-content-10 §5.4),\nwhich needs a content type this front end does not send; that is\nmimid-1wgh.168, and it is what this body becomes when it lands.\n\nTHE REFUSALS, none of which §4.5 lists except the first: 411\nERR_NORECIPIENT for no user named, 401 for a user this run does not\nknow, 402 for another server, 403 for a channel this connection does not\nshow, 404 when the room cannot be opened or the send fails.\n\nNOT DONE: no rate bound. SUMMON and PAGE are both primitives for making\nsomeone else's device notify, and nothing bounds how often one\nconnection may. The precedents are `credentials::limits` and the\nrate-limited refusals of mimid-sami.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T18:16:31.136011648Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T18:16:31.136011648Z",
+  "labels": [
+    "irc",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.167",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T18:16:31.181428103Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
