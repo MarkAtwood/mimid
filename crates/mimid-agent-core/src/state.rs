@@ -540,6 +540,14 @@ impl StateDir {
 fn configure(connection: &Connection) -> rusqlite::Result<()> {
     connection.busy_timeout(BUSY_TIMEOUT)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
+    // Commits are not flushed to the device (decision mimid-1wgh.134 took
+    // the fsyncs; this gives them back). What NORMAL gives up is the last
+    // commits to a power loss or an operating-system crash: a transaction
+    // stays atomic, the database stays consistent, and a commit survives a
+    // crash of this process, which is the case the outbox and the
+    // ratchet-generation hazard are about. Per connection, unlike
+    // journal_mode, so all four connections set it.
+    connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "secure_delete", true)
 }
 
@@ -764,6 +772,29 @@ mod tests {
     /// agent's four connections stops excluding every reader. The mode is
     /// read by a connection that set nothing, since it belongs to the
     /// database and not to the connection that set it.
+    /// Every connection the agent opens on its database commits without
+    /// waiting for the device: `synchronous` is NORMAL, not SQLite's
+    /// default FULL.
+    ///
+    /// What that gives up is the last commits to a power loss or an
+    /// operating-system crash. A transaction stays atomic, the database
+    /// stays consistent, and a commit survives a crash of this process,
+    /// which is the case the outbox and the ratchet-generation hazard
+    /// are about (docs/design/agent-frontends.md section 3 step 10).
+    ///
+    /// Per connection, unlike `journal_mode`, so each of the four the
+    /// process opens sets it and each is asserted where it is set.
+    #[test]
+    fn a_configured_connection_does_not_flush_on_every_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("s.sqlite")).unwrap();
+        configure(&connection).unwrap();
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "NORMAL (1), not FULL (2)");
+    }
+
     #[test]
     fn the_database_is_in_wal() {
         let dir = tempfile::tempdir().unwrap();

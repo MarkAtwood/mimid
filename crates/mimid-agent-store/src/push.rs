@@ -205,6 +205,16 @@ impl PushSubscriptions {
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(database)?;
+        // Commits are not flushed to the device (decision mimid-1wgh.134
+        // took the fsyncs; this gives them back). What NORMAL gives up is
+        // the last commits to a power loss or an operating-system crash:
+        // a transaction stays atomic, the database stays consistent, and
+        // a commit survives a crash of this process, which is the case
+        // the outbox and the ratchet-generation hazard are about. Per
+        // connection, unlike journal_mode, so all four set it.
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(database)?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database)?;
@@ -385,6 +395,31 @@ impl PushSubscriptions {
 
 #[cfg(test)]
 mod tests {
+    /// Every connection the agent opens on its database commits without
+    /// waiting for the device: `synchronous` is NORMAL, not SQLite's
+    /// default FULL.
+    ///
+    /// What that gives up is the last commits to a power loss or an
+    /// operating-system crash. A transaction stays atomic, the database
+    /// stays consistent, and a commit survives a crash of this process,
+    /// which is the case the outbox and the ratchet-generation hazard
+    /// are about (docs/design/agent-frontends.md section 3 step 10).
+    ///
+    /// Per connection, unlike `journal_mode`, so each of the four the
+    /// process opens sets it and each is asserted where it is set.
+    #[test]
+    fn the_connection_does_not_flush_on_every_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = PushSubscriptions::open(&dir.path().join("x.sqlite")).unwrap();
+        let synchronous: i64 = opened
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "NORMAL (1), not FULL (2)");
+    }
+
     use super::*;
 
     fn subscription(endpoint: &str) -> Subscription {

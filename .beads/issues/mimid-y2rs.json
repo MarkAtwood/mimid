@@ -1,0 +1,22 @@
+{
+  "id": "mimid-y2rs",
+  "title": "The openmls migrations run before the connection is configured, on a rollback journal at FULL",
+  "description": "Found 2026-11-29 while answering where the agent's fsyncs come from\n(bead mimid-tas4). Counted by file, release build, on the test that only\nopens an agent four times, fails two reopens and closes:\n\n  58  mimid.sqlite-wal        the log, at checkpoints\n  30  mimid.sqlite-journal    a ROLLBACK JOURNAL, which should not exist\n  16  mimid.sqlite            the database, at checkpoints\n  16  alice/                  the directory, creating those journal files\n   2  a temp file\n\nThe database runs in WAL (decision mimid-1wgh.134), so a rollback\njournal means writes happening outside it. state.rs:496 says why:\n\n    let store = mimi_mls::Store::open(\u0026self.path)?;   // runs the migrations\n    configure(store.connection())?;                   // WAL and synchronous, after\n\nmimi_mls::Store::open calls Connection::open and then from_connection,\nwhich runs the openmls migrations. That happens before the agent\nconfigures the connection, so the migration work runs in SQLite's\ndefault journal mode with synchronous at FULL: a rollback journal\ncreated, written, fsynced and deleted, and the directory fsynced for\ncreating it. Every agent open pays it, for a schema that already exists\nafter the first.\n\nRoughly 7 or 8 journal fsyncs and 4 directory fsyncs per agent open, at\nabout 1.9ms each on this machine, so about 20ms of an open spent on a\njournal the database is configured not to use.\n\nTHE FIX, and it needs a decision because it adds public API.\nmimi_mls::Store::from_connection is private, so the agent cannot open a\nconnection, configure it, and hand it over. Either from_connection\nbecomes public, or mimi-mls gains Store::from_configured_connection, and\nstate.rs does Connection::open, configure, then build the Store.\n\nNOT having mimi-mls set the pragmas itself: the crate map gives it \"the\nMLS Store whose SQLite connection callers share for their own tables and\ntransactions\", so the caller owns the durability policy, and decisions\nmimid-1wgh.134 and mimid-usfy are the agent's, not a spec crate's.\n\nWHAT IS NOT ESTABLISHED. Whether the migrations open a transaction when\nthere is nothing to migrate. If they do not, the journal is from\nsomething else in from_connection and the count should be attributed\nagain before the fix is designed. Checking is one strace of a second\nopen against a database that already has the schema.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T06:02:26.679240507Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T06:02:26.679240507Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-y2rs",
+      "depends_on_id": "mimid-tas4",
+      "type": "discovered-from",
+      "created_at": "2026-11-29T06:02:26.72571162Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
