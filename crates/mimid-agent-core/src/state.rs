@@ -493,9 +493,17 @@ impl StateDir {
             Err(error) => return Err(state_io(&self.path, "create", error)),
         }
         private_file(&self.path)?;
-        let store = mimi_mls::Store::open(&self.path)
+        let connection =
+            Connection::open(&self.path).map_err(|e| self.database_error("opening", e))?;
+        // Configured before the store's migrations run, not after. An
+        // unconfigured connection does them under SQLite's defaults: a
+        // rollback journal at synchronous FULL, created, written, flushed
+        // and deleted on every open, for a journal this database is
+        // configured not to use, with the directory flushed for making it
+        // (bead mimid-y2rs).
+        configure(&connection).map_err(|e| self.database_error("configuring", e))?;
+        let store = mimi_mls::Store::from_connection(connection)
             .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
-        configure(store.connection()).map_err(|e| self.database_error("configuring", e))?;
         Ok(store)
     }
 

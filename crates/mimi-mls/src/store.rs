@@ -92,7 +92,21 @@ impl Store {
         Self::from_connection(connection)
     }
 
-    fn from_connection(mut connection: Connection) -> Result<Self, Error> {
+    /// A store over `connection`, which the caller has already opened and
+    /// configured.
+    ///
+    /// [`Store::open`] configures nothing, so its migrations run under
+    /// SQLite's defaults: a rollback journal at `synchronous = FULL`,
+    /// whatever the database is set to afterwards. A caller that sets
+    /// `journal_mode` or `synchronous` wants them in force for the
+    /// migrations too, and can only have that by opening the connection
+    /// itself and passing it here (bead mimid-y2rs).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`], less what opening the file can fail at: the
+    /// migrations, and the pragmas this sets on top of the caller's.
+    pub fn from_connection(mut connection: Connection) -> Result<Self, Error> {
         SqliteStorageProvider::<JsonCodec, &mut Connection>::new(&mut connection)
             .run_migrations()
             .map_err(|e| Error::StoreOpen(e.into()))?;
@@ -132,6 +146,31 @@ impl std::fmt::Debug for Store {
 mod tests {
     use super::*;
     use crate::Identity;
+
+    /// The migrations leave the caller's `synchronous` as it was, which
+    /// is what lets a caller configure a connection before handing it
+    /// over (bead mimid-y2rs).
+    ///
+    /// A contract test and not a reproduction: what that bead measured
+    /// is a count of flushes, which no unit test can see. This pins the
+    /// property the caller relies on, so a migration step that raised
+    /// `synchronous` would fail here rather than quietly cost every open
+    /// its flushes again. `synchronous` is the one that matters, being
+    /// per connection; `journal_mode` belongs to the database and
+    /// survives the connection that set it.
+    #[test]
+    fn from_connection_keeps_the_pragmas_it_was_given() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .pragma_update(None, "synchronous", "NORMAL")
+            .unwrap();
+        let store = Store::from_connection(connection).unwrap();
+        let synchronous: i64 = store
+            .connection()
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1, "the migrations raised synchronous");
+    }
 
     fn signature_keys(store: &Store) -> i64 {
         store
