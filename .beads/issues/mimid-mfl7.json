@@ -2,13 +2,15 @@
   "id": "mimid-mfl7",
   "title": "A client's DCC SEND becomes a MIMI attachment, and only the client's",
   "description": "Outbound: a client's own DCC SEND becomes a MIMI attachment.\n\nTHE FLOW. The client sends a PRIVMSG to a channel or a nick whose body\nis a CTCP \"DCC SEND \u003cfilename\u003e \u003chost\u003e \u003cport\u003e\". The agent, rather than\ndropping it as it drops every other CTCP to a user, connects to that\nhost and port, reads the bytes, stores them with BlobStore::put, and\nsends them as a MIMI attachment to the room the target names. The client\nsees a transfer that completes, because one did.\n\nTHIS IS WHAT THE PARENT BEAD SAID COULD NOT HAPPEN. It argued \"the\nsender's client would show a transfer that never connect[s] while the\nfile goes by another route, and a DCC a client believes failed would\nhave succeeded\". That held only while the agent was assumed to be absent\nfrom the socket. Mark 2026-11-29: \"could we fake DCC by having the agent\nproxy for the other user on the miminet?\"\n\nWHAT HAS TO BE DECIDED IN THE BUILDING.\n• A size limit. The agent reads an arbitrary number of bytes from a\n  socket into a blob, so the attachment limits and the blob quota\n  (BlobQuota) bound it, and the client is told when it refuses rather\n  than having the transfer hang.\n• Where it connects. The client's address comes from the query, and the\n  client is this user's own and already authenticated, but an address in\n  a CTCP is still an address from a message: it should be required to be\n  loopback or the peer address of the connection that sent it, not\n  anywhere the query names. That check is the whole security of this\n  direction.\n• Whether a channel target sends to the room or is refused. An\n  attachment to a room is ordinary; a DCC to a nick that is a contact\n  means a direct room.\n\nONE INTERACTION. mimid-bg3e passes a peer's CTCP through to the client,\nso a peer's own DCC offer reaches the user. This bead must not make the\nagent act on one: the address would be the peer's, and connecting to it\nis exactly the exposure that decision names. Only a DCC the CLIENT sends\nis proxied.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T09:35:15.533139937Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T09:35:15.533139937Z",
+  "updated_at": "2026-11-29T09:54:40.972269467Z",
+  "closed_at": "2026-11-29T09:54:40.972269467Z",
+  "close_reason": "Done. A client's DCC SEND to a channel or nick is taken and sent as an attachment of that room, tested end to end: the client listens, the agent connects, and the file arrives as a real attachment with its bytes and size. The address check is this connection's peer or loopback and nothing else, so a peer's own offer, which reaches the client under decision mimid-bg3e, cannot make the agent dial anywhere. Bounded while reading, at MAX_ATTACHMENT_LEN + 1 octets, because the base grammar carries no filesize and nothing in the query says how much is coming; bounded in time too. Port 0 is refused as Reverse DCC, which is bead mimid-nc9z.",
   "dependencies": [
     {
       "issue_id": "mimid-mfl7",

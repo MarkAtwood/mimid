@@ -2,13 +2,15 @@
   "id": "mimid-jphx",
   "title": "A one-shot loopback listener for DCC, and the host encoding",
   "description": "The socket both directions need, and the one piece with a security\nquestion in it.\n\nWHAT IT IS. A TCP listener the agent opens for one transfer: bound to\nloopback on an ephemeral port, it accepts once and closes, or closes on\na deadline if nobody comes. DCC carries no credential of any kind, so a\nlistener that outlived its transfer would serve whoever connected.\n\nThe shape to copy is the attachment link's, which solves the same\nproblem for HTTP: AttachmentLinks::check HMACs a link under a key\nderived from the local token and expires it (docs/design/\nagent-frontends.md §7.30). A socket cannot carry an HMAC, so the\nequivalents are: loopback only, one accept, a short deadline, and an\noffer made only to a connection that has already authenticated.\n\nALSO HERE: the host encoding, which is easy to get wrong.\nircdocs-dcc.md: \u003chost\u003e for IPv4 is \"the string representation of the\npositive integer that is the IP address in network byte order\", so\n127.0.0.1 is 2130706433; IPv6 uses the usual hex with colons. A unit\ntest each way, including that the integer is not little-endian.\n\nWHAT THE SPECIFICATION'S TWO HARD PARTS COST HERE: nothing, which is\nthe reason this design works. It calls knowing one's own reachable\naddress an unsolved problem and forbids RPL_WELCOME for it; the agent\nknows, because the client connected to it. And its \"plain DCC does not\nuse any form of encryption and SHOULD be avoided\" is about crossing a\nnetwork, where this socket does not leave the host.\n\nNOT IN SCOPE: DCC CHAT. \"DCC CHAT \u003cunused\u003e \u003chost\u003e \u003cport\u003e\" could be\nproxied onto a direct room, but a query window already is that, so it\nwould be a second path to the same thing.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T09:34:52.087061354Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T09:34:52.087061354Z",
+  "updated_at": "2026-11-29T09:54:41.133650531Z",
+  "closed_at": "2026-11-29T09:54:41.133650531Z",
+  "close_reason": "Done with the inbound half (commit 97fa8dd7) and the outbound (this one): the one-shot loopback listener, the packed-IPv4 and hex-IPv6 host encoding both ways, and the bounded read. The host encoding has a round-trip test and an explicit assertion that the integer is not little-endian.",
   "dependencies": [
     {
       "issue_id": "mimid-jphx",

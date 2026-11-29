@@ -1735,7 +1735,66 @@ async fn the_service_answers_ctcp() {
                 .any(|m| m.command == "NOTICE" && m.text().contains(token.as_str())),
             "CLIENTINFO named {token} and it is answered: {replies:#?}"
         );
+        // And CLIENTINFO describes each one it names, so the advertised
+        // list and the descriptions cannot drift apart.
+        a.send(&format!("PRIVMSG mimid :\x01CLIENTINFO {token}\x01"))
+            .await;
+        let replies = a.sync().await;
+        let help = replies
+            .iter()
+            .find(|m| m.command == "NOTICE")
+            .unwrap_or_else(|| panic!("{token} is described: {replies:#?}"));
+        assert!(
+            help.text().contains(token.as_str()) && !help.text().contains("ERRMSG "),
+            "CLIENTINFO {token} describes it rather than failing: {help:#?}"
+        );
     }
+
+    // An unknown query is answered with an ERRMSG naming it, against
+    // draft-oakley-irc-ctcp-02 §4's "produce no response" and for the
+    // reason decision mimid-cr4a gives: a client cannot otherwise tell
+    // "not answered" from "wedged".
+    a.send("PRIVMSG mimid :\x01NOSUCHVERB with params\x01")
+        .await;
+    let replies = a.sync().await;
+    let failed = replies
+        .iter()
+        .find(|m| m.command == "NOTICE")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(
+        failed.text().contains("ERRMSG NOSUCHVERB"),
+        "the failed query comes back in the reply: {failed:#?}"
+    );
+    // CLIENTINFO for something it does not answer fails the same way.
+    a.send("PRIVMSG mimid :\x01CLIENTINFO NOSUCHVERB\x01").await;
+    let replies = a.sync().await;
+    assert!(
+        replies
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.text().contains("ERRMSG NOSUCHVERB")),
+        "{replies:#?}"
+    );
+
+    // A long query cannot stretch the reply: it comes back cut.
+    let long = "Z".repeat(400);
+    a.send(&format!("PRIVMSG mimid :\x01{long}\x01")).await;
+    let replies = a.sync().await;
+    let cut = replies
+        .iter()
+        .find(|m| m.command == "NOTICE")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(cut.text().len() < 200, "{} octets", cut.text().len());
+
+    // A reply never answers a reply: the same body as a NOTICE, which
+    // is what a reply arrives as, is not answered at all. Without this
+    // two of these services would answer each other forever.
+    a.send("PRIVMSG mimid :\x01TIME\x01").await;
+    assert!(!a.sync().await.is_empty(), "a query is answered");
+    a.send("NOTICE mimid :\x01NOSUCHVERB\x01").await;
+    assert!(
+        a.sync().await.is_empty(),
+        "a NOTICE to the service is never answered"
+    );
 
     // PING echoes exactly, which is what makes it a round trip.
     a.send("PRIVMSG mimid :\x01PING 1473523796 918320\x01")
@@ -1775,14 +1834,18 @@ async fn the_service_answers_ctcp() {
         );
     }
 
-    // One it does not answer gets no response at all (§4). DCC is the
-    // registry's remaining message and this agent cannot act on it:
-    // a contact has no address to connect to (bead mimid-rv0v).
+    // DCC is the registry's remaining message, and to the service nick
+    // it is answered with an ERRMSG rather than taken: a file has to
+    // land in a room and this nick is not one. The same query to a
+    // channel or a contact is taken and becomes an attachment, which
+    // a_clients_dcc_send_becomes_an_attachment covers.
     a.send("PRIVMSG mimid :\x01DCC SEND x 1 2\x01").await;
     let replies = a.sync().await;
     assert!(
-        !replies.iter().any(|m| m.command == "NOTICE"),
-        "no response to an unanswered query: {replies:#?}"
+        replies
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.text().contains("ERRMSG DCC")),
+        "{replies:#?}"
     );
 
     alice.stop().await;

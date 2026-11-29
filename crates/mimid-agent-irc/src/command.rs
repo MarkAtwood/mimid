@@ -233,6 +233,9 @@ fn config_file_param(server: &str, client: &str, path: &str, with_tags: bool) ->
 /// client that is not there.
 const SERVICE_CTCP: &[&str] = &[
     "CLIENTINFO",
+    // Advertised because a client may receive it, which is what
+    // CLIENTINFO reports (decision mimid-cr4a).
+    "ERRMSG",
     "FINGER",
     "PING",
     "SOURCE",
@@ -240,6 +243,48 @@ const SERVICE_CTCP: &[&str] = &[
     "USERINFO",
     "VERSION",
 ];
+
+/// The most octets of a failed query echoed back in an ERRMSG, so a
+/// long one cannot push the reply past what a line holds. INVENTED, NOT
+/// FROM SPEC: no reference here defines ERRMSG at all (decision
+/// mimid-cr4a).
+const MAX_ERRMSG_QUERY: usize = 80;
+
+/// An ERRMSG naming the query that failed and why (decision
+/// mimid-cr4a).
+///
+/// The IRCHelp CTCP specification's form: the failed query followed by
+/// explanatory text. `query` came from the client, so it is escaped
+/// before going back out -- an unescaped `\x01` in it would close this
+/// reply's own delimiters and start a second CTCP inside it -- and
+/// truncated at [`MAX_ERRMSG_QUERY`].
+fn errmsg(query: &str, why: &str) -> String {
+    let shown: String = crate::render::no_ctcp(query)
+        .chars()
+        .take(MAX_ERRMSG_QUERY)
+        .collect();
+    format!("ERRMSG {shown} :{why}")
+}
+
+/// One line about each CTCP message the service answers, for
+/// `CLIENTINFO <verb>`, or `None` for one it does not answer.
+///
+/// `CLIENTINFO` is "a list of the CTCP messages that this client
+/// supports and implements" (ircdocs-ctcp.yaml), and with an argument
+/// ircII described the one named. `verb` is already upper case.
+fn ctcp_help(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "CLIENTINFO" => "CLIENTINFO: with no argument, what this service answers; with one, this",
+        "ERRMSG" => "ERRMSG: what a query this service does not answer comes back as",
+        "FINGER" => "FINGER: that this nick is a service and not a person, so it has no idle time",
+        "PING" => "PING: the parameters back unchanged, timing the round trip to this agent",
+        "SOURCE" => "SOURCE: where this agent's source is",
+        "TIME" => "TIME: this agent's clock, in UTC",
+        "USERINFO" => "USERINFO: what this service is for",
+        "VERSION" => "VERSION: this agent's name and version",
+        _ => return None,
+    })
+}
 
 /// Whether CTCP `ctcp` (without its `\x01`s) is an ACTION.
 fn is_action(ctcp: &str) -> bool {
@@ -1055,15 +1100,14 @@ impl Session {
                 }
                 match ctcp {
                     Some(ctcp) => {
-                        if let Some(answer) = self.service_ctcp(ctcp) {
-                            let me = self.me();
-                            let out = Out::new(
-                                &format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server),
-                                "NOTICE",
-                                vec![me.nick, format!("\x01{answer}\x01")],
-                            );
-                            self.send(&out);
-                        }
+                        let answer = self.service_ctcp(ctcp);
+                        let me = self.me();
+                        let out = Out::new(
+                            &format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server),
+                            "NOTICE",
+                            vec![me.nick, format!("\x01{answer}\x01")],
+                        );
+                        self.send(&out);
                     }
                     None => self.service(text).await,
                 }
@@ -1650,20 +1694,28 @@ impl Session {
     }
 
     /// The service's answer to the CTCP query `ctcp`, without its
-    /// delimiters, or `None` for one it does not answer.
+    /// delimiters. There is always one: a query this service does not
+    /// answer comes back as an ERRMSG.
     ///
     /// draft-oakley-irc-ctcp-02 §2: a query is a PRIVMSG and its reply a
     /// NOTICE, the verb is case-insensitive, and the body is `delim
-    /// command [ SPACE params ] [ delim ]`. §4: a client receiving "either
-    /// unexpected messages or known messages with unexpected values SHOULD
-    /// ignore them and produce no response", which is the `None`.
+    /// command [ SPACE params ] [ delim ]`.
+    ///
+    /// §4 says a client receiving "either unexpected messages or known
+    /// messages with unexpected values SHOULD ignore them and produce no
+    /// response". This answers an unknown query with an ERRMSG instead,
+    /// which decision mimid-cr4a records and argues: the flooding that
+    /// SHOULD guards against needs a third party to aim replies at, and
+    /// this service answers only the one authenticated local connection
+    /// that asked. A reply cannot answer a reply, because the caller
+    /// returns early for a NOTICE.
     ///
     /// Only the service answers these. A CTCP to a contact has nobody
     /// behind it, and this agent answering on their behalf would be
     /// fabricating a reply from someone who never sent one.
-    fn service_ctcp(&self, ctcp: &str) -> Option<String> {
+    fn service_ctcp(&self, ctcp: &str) -> String {
         let (verb, params) = ctcp.split_once(' ').unwrap_or((ctcp, ""));
-        let answer = match verb.to_ascii_uppercase().as_str() {
+        match verb.to_ascii_uppercase().as_str() {
             "VERSION" => format!("VERSION {VERSION}"),
             // "the reply must contain exactly the same parameters as the
             // original query" (ircdocs-ctcp.html, PING), so it is an echo
@@ -1697,10 +1749,19 @@ impl Session {
             // "CLIENTINFO <token>{ <token>}": what this service answers,
             // from the one list, so the report cannot name a message the
             // match above does not handle.
-            "CLIENTINFO" => format!("CLIENTINFO {}", SERVICE_CTCP.join(" ")),
-            _ => return None,
-        };
-        Some(answer)
+            "CLIENTINFO" => match params.split_whitespace().next() {
+                None => format!("CLIENTINFO {}", SERVICE_CTCP.join(" ")),
+                Some(asked) => match ctcp_help(&asked.to_ascii_uppercase()) {
+                    Some(help) => format!("CLIENTINFO {help}"),
+                    None => errmsg(asked, "not a message this service answers"),
+                },
+            },
+            // Answered rather than left to the arm below, because
+            // advertising a verb in CLIENTINFO and then calling it
+            // unknown would contradict that list.
+            "ERRMSG" => errmsg(verb, "a reply this service sends, not a query it answers"),
+            _ => errmsg(verb, "not a message this service answers"),
+        }
     }
 
     fn whois(&mut self, line: &Line) {
