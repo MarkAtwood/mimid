@@ -4192,6 +4192,35 @@ impl Agent {
     /// memory went past it. `step` is synchronous, so no transaction is
     /// open across an await: another connection to the database (the
     /// store's) waits for it.
+    ///
+    /// The save after the step is unconditional, and stays so. It writes
+    /// nothing when the step already saved, which is one no-op UPDATE of
+    /// a page in a transaction that is committing anyway: no extra
+    /// commit and no extra fsync (bead mimid-604m.9). Six steps depend
+    /// on it, which is why it cannot take the pre-save's condition:
+    ///
+    /// - [`Agent::queue_update`] sets `state.sent`, which lives in the
+    ///   `agent_state` row and nowhere else, beside an outbox row that
+    ///   this transaction does persist;
+    /// - [`Agent::finish_leaving`] and [`Agent::update_accepted`] set a
+    ///   room's `status`;
+    /// - [`Agent::give_up`] and [`Agent::message_accepted`] call
+    ///   [`Agent::deliver`], and only a save appends the journal;
+    /// - [`Agent::deliver`] itself only adds to `undelivered`.
+    ///
+    /// The pre-save's condition would not do here even where it holds.
+    /// It is read before `step` runs, and these steps change the state
+    /// after that, so what it saw says nothing about what is now in
+    /// memory. Re-reading the row after the step would cost a SELECT to
+    /// avoid dirtying one page, which is the worse trade.
+    ///
+    /// Dropping this save loses `state.sent` and a room's `status` on a
+    /// crash after a transaction whose other writes are durable. No test
+    /// in `tests/state_writes.rs` catches that: one asserts only that
+    /// the first write of a poll changed the record, and the other
+    /// asserts a difference between two counts that both lose the same
+    /// write. A test for it would need a fail point after the commit and
+    /// a reopen, which is bead mimid-604m.9's remaining suggestion.
     fn in_transaction<R>(
         &mut self,
         step: impl FnOnce(&mut Self) -> Result<R, AgentError>,
