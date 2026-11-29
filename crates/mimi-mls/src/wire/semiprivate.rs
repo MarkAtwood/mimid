@@ -505,11 +505,18 @@ impl Deserialize for ExternalReceiver {
 /// In mimid the list is set when a room is created and cannot be
 /// changed afterwards: `mimi_protocol`'s `is_known_component` does not
 /// cover this id, so an AppDataUpdate naming it is refused, and
-/// GroupContextExtensions proposals are refused outright. Changing it
-/// would need the §4.7 application logic for this component and a
-/// policy rule for who may propose it, since a list a member can
-/// rewrite is a list a member can point at itself. Bead
-/// mimid-1wgh.4.79.12.
+/// GroupContextExtensions proposals are refused outright.
+///
+/// Changing it needs the mls-extensions-11 §4.7 application logic for
+/// this component, and one more thing that is not a policy rule for who
+/// may propose it. protocol-07 §5.3 settles the content: a
+/// SemiPrivateMessage is encrypted "for the members and the hub provider
+/// as the sole external_receiver", and mimid's hub already refuses a
+/// list that is anything but its own entry, whoever sent it. What is
+/// missing is where that check runs: it is reached only when a room is
+/// created, never on a Commit, so making the component mutable first
+/// would let a member rewrite the list unchecked. Bead
+/// mimid-1wgh.4.79.12 has the order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct ExternalReceivers(Vec<ExternalReceiver>);
 
