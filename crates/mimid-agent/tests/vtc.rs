@@ -642,11 +642,17 @@ async fn starting_a_call_makes_one_under_its_rooms_key() {
 /// The participant count is still asserted before the refusal, because
 /// the interval stops the runner and not a sync called by hand: a lost
 /// race would otherwise read as a missing refusal, which is what it
-/// looked like the once it happened. Carol and dave as real members
-/// would make the list authoritative rather than merely unraced, and
-/// cost two more identities with KeyPackages.
+/// looked like the once it happened.
+///
+/// The name says what this proves. The rule under test is the count
+/// against `maxParticipantsPerCall`, and it is proved for a list that
+/// holds three; that such a list is what three members of a room
+/// produce is `Store::sync`'s, and is proved there. A reader who takes
+/// the two for one test would believe a three-member group had been
+/// built here, and none was: carol and dave have no identity, no
+/// KeyPackage and no membership, and the MLS group holds alice alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_in_a_chat_of_more_than_two_is_refused() {
+async fn a_call_is_refused_when_the_participant_list_holds_three() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut config = with_vtc(dir.path(), &server);
