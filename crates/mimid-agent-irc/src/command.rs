@@ -614,6 +614,71 @@ impl Session {
                 }
                 self.numeric("374", &["End of INFO list"]);
             }
+            // Modern §"HELP message": "HELP [<subject>]", and a server
+            // MUST reply either with a single 524 or with one 704, then
+            // any number of 705, then one 706, where 704 "SHOULD be
+            // some sort of title". All three numerics are Modern's and
+            // appear in no RFC, so a reader checking them against RFC
+            // 2812 will not find them.
+            //
+            // The subject is a service command. Those are what this
+            // agent has to document: IRC's own verbs a client already
+            // explains, and nothing else would lead someone who typed
+            // /help to a service surface of twenty-odd commands they
+            // had no way to discover. The text is `crate::service`'s
+            // HELP, so `/help` and `/msg mimid help` cannot drift.
+            "HELP" => {
+                let subject = line.param(0).unwrap_or("").to_owned();
+                let whole = subject.is_empty() || subject.eq_ignore_ascii_case(SERVICE_NICK);
+                let mut taking = false;
+                let shown: Vec<&str> = if whole {
+                    crate::service::HELP.to_vec()
+                } else {
+                    crate::service::HELP
+                        .iter()
+                        .filter(|text| {
+                            match text.len() - text.trim_start().len() {
+                                // A command's own line, named by its
+                                // first word.
+                                2 => {
+                                    taking = text
+                                        .split_whitespace()
+                                        .next()
+                                        .is_some_and(|word| word.eq_ignore_ascii_case(&subject));
+                                    taking
+                                }
+                                // Its continuation, indented deeper.
+                                deeper if deeper > 2 => taking,
+                                // A heading or prose, which ends a run.
+                                _ => {
+                                    taking = false;
+                                    false
+                                }
+                            }
+                        })
+                        .copied()
+                        .collect()
+                };
+                let name = if subject.is_empty() {
+                    SERVICE_NICK.to_owned()
+                } else {
+                    subject
+                };
+                if shown.is_empty() {
+                    self.numeric("524", &[&name, "No help available on this topic"]);
+                } else {
+                    let title = if whole {
+                        "mimid service commands".to_owned()
+                    } else {
+                        format!("the {name} service command")
+                    };
+                    self.numeric("704", &[&name, &title]);
+                    for text in &shown {
+                        self.numeric("705", &[&name, text]);
+                    }
+                    self.numeric("706", &[&name, "End of /HELP"]);
+                }
+            }
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric

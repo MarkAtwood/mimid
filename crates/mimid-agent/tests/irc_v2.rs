@@ -1619,3 +1619,78 @@ async fn time_and_info_answer_for_this_agent() {
 
     alice.stop().await;
 }
+
+/// HELP leads a stock client to the service's commands, and answers one
+/// of them on its own.
+///
+/// Oracles: Modern §"HELP message" -- a server MUST reply either with a
+/// single ERR_HELPNOTFOUND (524) or with one RPL_HELPSTART (704), then
+/// arbitrarily many RPL_HELPTXT (705), then one RPL_ENDOFHELP (706),
+/// each "<client> <subject> :<line>". All four numerics are Modern's
+/// and are in no RFC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn help_lists_the_service_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // No subject: the whole list, in the MUST-ed shape.
+    a.send("HELP").await;
+    let replies = a.sync().await;
+    let codes: Vec<&str> = replies
+        .iter()
+        .map(|m| m.command.as_str())
+        .filter(|c| ["704", "705", "706", "524"].contains(c))
+        .collect();
+    assert_eq!(codes.first(), Some(&"704"), "{replies:#?}");
+    assert_eq!(codes.last(), Some(&"706"), "{replies:#?}");
+    assert_eq!(codes.iter().filter(|c| **c == "704").count(), 1);
+    assert_eq!(codes.iter().filter(|c| **c == "706").count(), 1);
+    assert!(
+        codes.iter().filter(|c| **c == "705").count() > 10,
+        "{codes:?}"
+    );
+    assert!(!codes.contains(&"524"), "one form or the other: {codes:?}");
+    // The text is the service's own, so the two paths cannot drift.
+    let lines: Vec<&str> = replies
+        .iter()
+        .filter(|m| m.command == "705")
+        .map(|m| m.text())
+        .collect();
+    assert!(
+        lines.iter().any(|t| t.trim_start().starts_with("expire ")),
+        "{lines:#?}"
+    );
+
+    // One command as the subject: its own line and its continuation,
+    // and not the rest of the list.
+    a.send("HELP expire").await;
+    let replies = a.sync().await;
+    let lines: Vec<&str> = replies
+        .iter()
+        .filter(|m| m.command == "705")
+        .map(|m| m.text())
+        .collect();
+    assert!(!lines.is_empty(), "{replies:#?}");
+    assert!(
+        lines
+            .iter()
+            .all(|t| t.contains("expire") || t.starts_with("     ")),
+        "only that command and its continuation: {lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|t| t.trim_start().starts_with("devices")),
+        "not the whole list: {lines:#?}"
+    );
+
+    // A subject that names nothing is the other form the server MUST
+    // choose between, and no help lines at all.
+    a.send("HELP nosuchthing").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "524"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "705"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "704"), "{replies:#?}");
+
+    alice.stop().await;
+}

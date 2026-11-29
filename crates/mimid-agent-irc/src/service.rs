@@ -61,8 +61,14 @@ pub const LINK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15
 /// which is what this command sends, needs somewhere to point.
 const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
 
-/// The help text, one NOTICE a line.
-const HELP: &[&str] = &[
+/// The help text, one NOTICE a line, and the lines the `HELP` verb
+/// returns as 705s (`crate::command`): one source, so the two paths
+/// cannot drift.
+///
+/// The indentation carries structure that `HELP <subject>` reads: no
+/// indent is a heading or prose, two spaces begin a command and its
+/// first word is its name, and deeper is that command's continuation.
+pub(crate) const HELP: &[&str] = &[
     "mimid service commands:",
     "  allow <user>  let this user's invites in (joined at the next sync)",
     "  deny <user>   refuse this user: they can no longer invite you",
