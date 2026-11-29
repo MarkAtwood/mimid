@@ -16,17 +16,17 @@
   "dependencies": [
     {
       "issue_id": "mimid-e13m.16",
-      "depends_on_id": "mimid-e13m",
-      "type": "parent-child",
-      "created_at": "2026-11-24T16:33:49.74750937Z",
+      "depends_on_id": "mimid-hb5z.7",
+      "type": "blocks",
+      "created_at": "2026-11-24T16:33:49.783223246Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     },
     {
       "issue_id": "mimid-e13m.16",
-      "depends_on_id": "mimid-hb5z.7",
-      "type": "blocks",
-      "created_at": "2026-11-24T16:33:49.783223246Z",
+      "depends_on_id": "mimid-hb5z",
+      "type": "parent-child",
+      "created_at": "2026-11-29T22:49:12.702307499Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     }

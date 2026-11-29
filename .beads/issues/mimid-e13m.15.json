@@ -17,14 +17,6 @@
   "dependencies": [
     {
       "issue_id": "mimid-e13m.15",
-      "depends_on_id": "mimid-e13m",
-      "type": "parent-child",
-      "created_at": "2026-11-24T16:33:49.55485546Z",
-      "created_by": "Mark Atwood",
-      "metadata": "{}"
-    },
-    {
-      "issue_id": "mimid-e13m.15",
       "depends_on_id": "mimid-hb5z.4",
       "type": "blocks",
       "created_at": "2026-11-24T17:40:31.639144983Z",
@@ -36,6 +28,14 @@
       "depends_on_id": "mimid-hb5z.5",
       "type": "blocks",
       "created_at": "2026-11-24T17:40:31.941931892Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-e13m.15",
+      "depends_on_id": "mimid-hb5z",
+      "type": "parent-child",
+      "created_at": "2026-11-29T22:49:12.581320022Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     }

@@ -1251,9 +1251,19 @@ start (decision A9).
 
 ## 9. Step plan and effort
 
-Steps 1 to 6, 8, 9, 11 and 12 are built (epic mimid-e13m, which has a
-child bead per step). Steps 7 and 10 wait on the Matrix and XMPP front
-ends, which do not exist. Every row carries the size estimated before
+Steps 1 to 6, 8, 9, 11 and 12 are built, and epic mimid-e13m closed on
+them: what it was for -- one credential model across the front ends, the
+TLS a client trusts, onboarding, per-device revocation -- is in this
+note and in its decisions A1 to A10.
+
+The steps that remain are tracked under the epic that gates each, since
+each waits on something outside this one: step 7 (Matrix login) under
+mimid-rvqk, step 10 (XMPP SASL) under mimid-wmdj, steps 15 and 16
+(social login, and the device flow over NOTICE) under mimid-hb5z, the
+provider's authorization server, and `createdBy` naming the asking
+credential under mimid-1wgh, since it waits on step 7's `CallerCtx`
+change. Their bead ids still begin `mimid-e13m.`, which is where they
+were filed and not where they now live. Every row carries the size estimated before
 the work: a forecast for steps 7 and 10, and for a built step the figure
 its work was measured against, as step 8's row records.
 
