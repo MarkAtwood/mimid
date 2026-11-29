@@ -2,13 +2,15 @@
   "id": "mimid-i0id.13",
   "title": "IRC: notify subscribers when a METADATA key changes",
   "description": "draft/metadata-2 (~/PROJECT/IETF/specs/ircv3-metadata.md,\n\"Notifications\") says a client receiving updates for a target gets a\nMETADATA message when a key it subscribed to changes, for itself,\nchannels it is joined to, other clients in those channels, and users it\nis MONITORing. mimid accepts SUB, UNSUB and SUBS and holds the\nsubscription list, but sends no notification, because the one key it\nserves is `identity` and a DID does not change inside a connection.\n\nThat stops being true the moment a second key lands. A display-name or\nan avatar comes from a Person record the store updates on sync, so the\nchange feed this front end already follows would carry it, and a\nsubscriber would then be owed a METADATA message. The spec states the\nbehaviour without a MUST keyword, so today's silence is not a violation,\nbut it is a promise the SUB reply implies.\n\nAlso here, and separable: 760 RPL_WHOISKEYVALUE, which the spec makes a\nMAY for a WHOIS on a user with metadata set. mimid answers 320 in\nmeshIRCd's shape (mimid-i0id.11) and would be adding, not replacing.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T15:38:26.015963097Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T15:38:26.015963097Z",
+  "updated_at": "2026-11-29T21:44:15.406308379Z",
+  "closed_at": "2026-11-29T21:44:15.406308379Z",
+  "close_reason": "Landed both halves. A subscriber is told when a key it subscribed to changes: Session::apply notifies on PersonAdded, PersonChanged and a room change, and what decides is whether the value this connection was last told has moved -- a person change also fires for the count of their clients at every sync, so the record changing is not enough. The memory is per connection, keyed by user URI or channel name and key, and bounded by what the connection can see rather than by a cap: the spec's set is itself, the channels it shows, their members and the users it monitors, and an entry for anything else is dropped when a change names it. A key that goes away is notified as an empty value, which is decision mimid-1wgh.171. And 760 RPL_WHOISKEYVALUE, the spec's MAY, goes to a client that took the capability, beside 320's DID line rather than instead of it. Tested over: nothing before subscribing, a set, the same value again, a clearing, after UNSUB, and the WHOIS. The test waits on round trips and not on a clock, after the first draft hung instead of failing.",
   "labels": [
     "irc",
     "human"

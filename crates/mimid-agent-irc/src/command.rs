@@ -400,7 +400,7 @@ fn is_metadata_key(key: &str) -> bool {
 
 /// What a `METADATA` target names.
 #[derive(Clone)]
-enum MetaTarget {
+pub(crate) enum MetaTarget {
     /// A user, by URI, under the nick shown for them. The service is
     /// this with an empty URI: it has a nick and no keys.
     User { uri: String, nick: String },
@@ -409,8 +409,18 @@ enum MetaTarget {
 }
 
 impl MetaTarget {
+    /// A user, by URI, under `nick`.
+    pub(crate) fn user(uri: String, nick: String) -> Self {
+        Self::User { uri, nick }
+    }
+
+    /// A channel this connection shows, and the room behind it.
+    pub(crate) fn channel(name: String, room: Key) -> Self {
+        Self::Channel { name, room }
+    }
+
     /// The name a reply names this target by.
-    fn shown(&self) -> &str {
+    pub(crate) fn shown(&self) -> &str {
         match self {
             Self::User { nick, .. } => nick,
             Self::Channel { name, .. } => name,
@@ -419,7 +429,7 @@ impl MetaTarget {
 
     /// The keys a target of this kind can have: the registry's keys are
     /// a user's or a channel's and not both.
-    fn keys(&self) -> &'static [&'static str] {
+    pub(crate) fn keys(&self) -> &'static [&'static str] {
         match self {
             Self::User { .. } => &USER_METADATA_KEYS,
             Self::Channel { .. } => &CHANNEL_METADATA_KEYS,
@@ -2127,6 +2137,24 @@ impl Session {
                     let account = account.to_owned();
                     self.numeric("330", &[&who.nick, &account, "is logged in as"]);
                 }
+                // 760 RPL_WHOISKEYVALUE, which
+                // ~/PROJECT/IETF/specs/ircv3-metadata.md makes a MAY:
+                // "When a user with the capability enabled runs WHOIS
+                // on a user with metadata set, a subset of that metadata
+                // MAY be sent with RPL_WHOISKEYVALUE numerics" (bead
+                // mimid-i0id.13). The subset is every key that is set,
+                // there being at most two. It adds to 320's DID line
+                // rather than replacing it (mimid-i0id.11), and goes
+                // only to a client that took the capability, which is
+                // what "with the capability enabled" asks.
+                if self.caps.metadata {
+                    let target = MetaTarget::user(uri.clone(), who.nick.clone());
+                    for key in target.keys() {
+                        if let Some(value) = self.metadata_value(&target, key) {
+                            self.numeric_cut("760", &[&who.nick, key, "*", &value]);
+                        }
+                    }
+                }
                 self.numeric("318", &[&who.nick, "End of /WHOIS list"]);
                 return;
             }
@@ -2533,7 +2561,7 @@ impl Session {
     /// nick and no keys.
     ///
     /// The state guard is dropped before the caller writes anything.
-    fn metadata_value(&mut self, what: &MetaTarget, key: &str) -> Option<String> {
+    pub(crate) fn metadata_value(&mut self, what: &MetaTarget, key: &str) -> Option<String> {
         match what {
             MetaTarget::User { uri, .. } if uri.is_empty() => None,
             MetaTarget::User { uri, .. } => {
@@ -2614,7 +2642,13 @@ impl Session {
 
     /// A `METADATA` server message, whose visibility is `*`: the key is
     /// visible to everyone.
-    fn metadata_message(&mut self, shown: &str, key: &str, value: &str, batch: Option<&str>) {
+    pub(crate) fn metadata_message(
+        &mut self,
+        shown: &str,
+        key: &str,
+        value: &str,
+        batch: Option<&str>,
+    ) {
         let server = self.shared.server.clone();
         let mut out = Out::new(
             &server,

@@ -314,6 +314,11 @@ impl Session {
             Change::RoomAdded(key) | Change::RoomChanged(key) | Change::RoomLeft(key) => {
                 self.answer_accepted_query(key);
                 self.show_room(key);
+                // A room's name is its channel's `display-name`, so a
+                // renamed room owes its subscribers a METADATA message
+                // (bead mimid-i0id.13). After `show_room`, which is
+                // what gives or takes the channel the message names.
+                self.metadata_changed_for_room(key);
             }
             Change::RoomForgotten { key, .. } => {
                 if let Some(view) = self.channels.remove(key) {
@@ -329,8 +334,113 @@ impl Session {
             }
             Change::InvitePending(_) => self.show_invites(),
             Change::ReadPositionMoved(key) => self.show_read_position(key),
+            // A key's value changed in the records, so a subscriber is
+            // owed a METADATA message (bead mimid-i0id.13). A person
+            // change also fires for the count of their clients at every
+            // sync, so what decides is whether the value this connection
+            // was last told has moved, not that the record did.
+            Change::PersonAdded(key) | Change::PersonChanged(key) => {
+                let uri = self
+                    .shared
+                    .store
+                    .state()
+                    .people
+                    .get(key)
+                    .map(|person| person.user.clone());
+                if let Some(uri) = uri {
+                    self.metadata_changed_for_user(&uri);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Tells this connection of a metadata key whose value moved for the
+    /// user `uri`, if it subscribed to the key and receives updates for
+    /// that user (bead mimid-i0id.13).
+    pub(crate) fn metadata_changed_for_user(&mut self, uri: &str) {
+        if !self.caps.metadata {
+            return;
+        }
+        let visible = self.sees_user(uri);
+        let nick = self.shared.names().identity(uri).nick;
+        let target = crate::command::MetaTarget::user(uri.to_owned(), nick);
+        self.metadata_changed(&target, uri.to_owned(), visible);
+    }
+
+    /// The same for a room, whose name is its channel's `display-name`.
+    pub(crate) fn metadata_changed_for_room(&mut self, room: &str) {
+        if !self.caps.metadata {
+            return;
+        }
+        let Some(view) = self.channels.get(room) else {
+            // Not shown here any more: forget what was said about it.
+            self.metadata_forget(room);
+            return;
+        };
+        let target = crate::command::MetaTarget::channel(view.name.clone(), room.to_owned());
+        self.metadata_changed(&target, room.to_owned(), true);
+    }
+
+    /// Whether this connection receives metadata updates for `uri`:
+    /// itself, a member of a channel it shows, or a user it monitors
+    /// (~/PROJECT/IETF/specs/ircv3-metadata.md, "Notifications").
+    fn sees_user(&mut self, uri: &str) -> bool {
+        if uri == self.shared.store.user() {
+            return true;
+        }
+        if self
+            .channels
+            .values()
+            .any(|view| view.members.contains_key(uri))
+        {
+            return true;
+        }
+        let nick = self.shared.names().identity(uri).nick;
+        self.monitor.contains_key(&crate::names::fold(&nick))
+    }
+
+    /// Sends a METADATA message for every subscribed key of `target`
+    /// whose value is not the one this connection was last told, and
+    /// remembers what it was told. A target it does not receive updates
+    /// for is forgotten instead of notified.
+    fn metadata_changed(&mut self, target: &crate::command::MetaTarget, id: String, visible: bool) {
+        if !visible {
+            self.metadata_forget(&id);
+            return;
+        }
+        let subscribed: Vec<String> = self.metadata_subs.iter().cloned().collect();
+        for key in subscribed {
+            let value = self.metadata_value(target, &key);
+            let remembered = self.metadata_shown.get(&(id.clone(), key.clone()));
+            match (value, remembered) {
+                // Unchanged, or still unset and never said.
+                (Some(value), Some(was)) if &value == was => {}
+                (None, None) => {}
+                (Some(value), _) => {
+                    self.metadata_shown
+                        .insert((id.clone(), key.clone()), value.clone());
+                    let shown = target.shown().to_owned();
+                    self.metadata_message(&shown, &key, &value, None);
+                }
+                // It had a value and has none. The spec's notification
+                // is a METADATA message and its value "can take any
+                // form", with "the empty string is a valid value", so a
+                // key that went away is notified as an empty one; the
+                // ambiguity is decision mimid-1wgh.171.
+                (None, Some(_)) => {
+                    self.metadata_shown.remove(&(id.clone(), key.clone()));
+                    let shown = target.shown().to_owned();
+                    self.metadata_message(&shown, &key, "", None);
+                }
+            }
+        }
+    }
+
+    /// Forgets every value remembered for `id`, for a target this
+    /// connection no longer receives updates for.
+    fn metadata_forget(&mut self, id: &str) {
+        self.metadata_shown.retain(|(held, _), _| held != id);
     }
 
     /// If room `key` is a one-to-one room whose invite this connection

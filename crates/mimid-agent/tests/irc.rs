@@ -2050,6 +2050,148 @@ async fn list_and_who_take_their_parameters() {
     alice.stop().await;
 }
 
+/// The first line matching `want`, within five PING round trips, or a
+/// panic naming what was wanted.
+///
+/// A line the change feed causes arrives after the change that caused
+/// it, and nothing on the same path refutes its absence, so this is
+/// bounded on round trips rather than on a clock: it fails, naming the
+/// line, where `Irc::until` would wait for ever.
+async fn within_a_few(irc: &mut Irc, what: &str, want: impl Fn(&Msg) -> bool) -> Msg {
+    const ROUND_TRIPS: usize = 5;
+    let mut seen = Vec::new();
+    for _ in 0..ROUND_TRIPS {
+        let said = irc.sync().await;
+        if let Some(found) = said.iter().find(|m| want(m)) {
+            return found.clone();
+        }
+        seen.extend(said);
+    }
+    panic!("{what} did not arrive in {ROUND_TRIPS} round trips: {seen:#?}");
+}
+
+/// A subscriber is told when a key it subscribed to changes, and only
+/// then (bead mimid-i0id.13), and WHOIS carries the keys that are set
+/// to a client that took the capability (760 RPL_WHOISKEYVALUE).
+///
+/// Oracles: ~/PROJECT/IETF/specs/ircv3-metadata.md, "Notifications" --
+/// a client receives updates for "themselves", "channels they are joined
+/// to", "other clients in the channels they are joined to", and the
+/// users they monitor -- and its 760, which the spec makes a MAY for a
+/// WHOIS "on a user with metadata set".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_subscriber_is_told_when_a_key_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+
+    // A room with a member, so the member is a user this connection
+    // receives updates for.
+    let peer = "mimi://far.example/u/bob";
+    let room: Room = serde_json::from_value(json!({
+        "key": alice.store.new_key(),
+        "uri": "mimi://a.example/r/ops",
+        "name": "ops",
+        "status": "active",
+        "participants": [{"user": ALICE, "role": 1}, {"user": peer, "role": 2}],
+        "roleNames": {"1": "admin", "2": "member"},
+    }))
+    .unwrap();
+    let bob = {
+        let agent = alice.store.agent().lock().await;
+        alice.store.state().insert_room(room);
+        let bob = alice.store.add_person(alice.store.new_key(), peer, None);
+        alice.store.state().insert_person(bob.clone());
+        alice.store.save().await.unwrap();
+        drop(agent);
+        bob
+    };
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &METADATA_CAPS).await;
+    a.sync().await;
+
+    // Nothing is said before the client subscribes.
+    alice
+        .store
+        .rename_person(&bob.key, Some("Bob One".to_owned()));
+    alice.store.save().await.unwrap();
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "METADATA"),
+        "no subscription yet: {said:#?}"
+    );
+
+    a.send("METADATA * SUB display-name").await;
+    a.until("770", |m| m.command == "770").await;
+
+    // A name set on a member of a shown channel is a change this
+    // connection receives.
+    alice
+        .store
+        .rename_person(&bob.key, Some("Bob Two".to_owned()));
+    alice.store.save().await.unwrap();
+    let told = within_a_few(&mut a, "the notification", |m| m.command == "METADATA").await;
+    assert_eq!(
+        told.params,
+        ["bob-far", "display-name", "*", "Bob Two"],
+        "{}",
+        told.raw
+    );
+
+    // The same value again is not a change, and a change to something
+    // else about the person is not one either: the store writes the
+    // record, and what decides is whether the value moved.
+    alice
+        .store
+        .rename_person(&bob.key, Some("Bob Two".to_owned()));
+    alice.store.save().await.unwrap();
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "METADATA"),
+        "unchanged: {said:#?}"
+    );
+
+    // A key that goes away is notified as an empty value (decision
+    // mimid-1wgh.171).
+    alice.store.rename_person(&bob.key, None);
+    alice.store.save().await.unwrap();
+    let cleared = within_a_few(&mut a, "the clearing", |m| m.command == "METADATA").await;
+    assert_eq!(
+        cleared.params,
+        ["bob-far", "display-name", "*", ""],
+        "{}",
+        cleared.raw
+    );
+
+    // A key this connection did not subscribe to says nothing.
+    a.send("METADATA * UNSUB display-name").await;
+    a.until("771", |m| m.command == "771").await;
+    alice
+        .store
+        .rename_person(&bob.key, Some("Bob Three".to_owned()));
+    alice.store.save().await.unwrap();
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| m.command != "METADATA"),
+        "unsubscribed: {said:#?}"
+    );
+
+    // WHOIS carries the keys that are set, to a client with the
+    // capability: 760 beside 320's DID line, not instead of it.
+    a.send("WHOIS bob-far").await;
+    let said = a.sync().await;
+    let keys = numerics(&said, "760");
+    assert_eq!(keys.len(), 1, "{said:#?}");
+    assert_eq!(
+        keys[0].params,
+        [ALICE_NICK, "bob-far", "display-name", "*", "Bob Three"],
+        "{}",
+        keys[0].raw
+    );
+    assert_eq!(numerics(&said, "320").len(), 1, "320 stays: {said:#?}");
+
+    alice.stop().await;
+}
+
 /// `display-name` is the registry's key for exactly what this front end
 /// has to do to a name to make an IRC name of it (bead mimid-i0id.15):
 /// a nick is the user URI's local part, and a channel name is the

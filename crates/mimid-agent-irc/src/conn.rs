@@ -419,6 +419,16 @@ pub(crate) struct Session {
     /// [`crate::command::MAX_METADATA_SUBS`]. Per connection, since the
     /// spec's subscription list is the client's and not the user's.
     pub(crate) metadata_subs: BTreeSet<String>,
+    /// The metadata values this connection was last told, by user URI or
+    /// channel name and key, so a change is notified once and an
+    /// unrelated one is not (bead mimid-i0id.13).
+    ///
+    /// Bounded by what the connection can see rather than by a cap:
+    /// `ircv3-metadata.md` says a client receives updates for itself,
+    /// the channels it is joined to, the other clients in them and the
+    /// users it monitors, and an entry for anything else is dropped when
+    /// a change names it.
+    pub(crate) metadata_shown: BTreeMap<(String, String), String>,
     /// Close after writing what is queued.
     pub(crate) closing: bool,
     seen_first_line: bool,
@@ -457,6 +467,7 @@ impl Session {
             delivered: Vec::new(),
             batches: 0,
             metadata_subs: BTreeSet::new(),
+            metadata_shown: BTreeMap::new(),
             closing: false,
             seen_first_line: false,
         }
