@@ -67,6 +67,10 @@ publishes no install counts.
 
 ## At a glance
 
+The Verdict column is this note's analysis of effort against reach, not
+the build order: that is S5 in §10, as amended by decision
+mimid-1wgh.165.
+
 "Front end" sizes are for a first useful version over today's store.
 "Push" is how a phone is woken in bouncer mode (agent on the user's
 always-on host); embedded mode needs no push. "Verdict" covers both
@@ -585,6 +589,11 @@ the federated networks: XMPP and Matrix.
 
 ## 9. Recommendation
 
+**Not taken in full.** S5 (§10) went past this by building both second
+front ends rather than skipping XMPP, and decision mimid-1wgh.165 (Mark,
+2026-11-29) then put XMPP before Matrix. This section is kept as the
+record of what was weighed, which the estimates above still support.
+
 Build the IRC front end out for Goguma first: TLS and SASL PLAIN,
 queries, chathistory, Web Push and read markers are about 2,500 to
 3,500 lines over code that exists, and give one client on both Android
@@ -628,6 +637,13 @@ mimid-qqtk (store groundwork).
   off switch.
 - **S5. Both second front ends:** Matrix first (without Element X at
   first), then XMPP.
+
+  Amended by decision mimid-1wgh.165 (Mark, 2026-11-29): XMPP first,
+  Matrix later. Both front ends are still to be built, and the order of
+  everything else in S5's list is unchanged, as is S6's gateway, which
+  this does not move. The analysis in §4 and §9 still has XMPP as the
+  costlier of the two, so this pays the larger cost earlier and takes on
+  the outbound s2s that XMPP push needs sooner.
 - **S6. The multi-user host:** design it once now, in the bridge's
   puppet-mode section (marmot-bridge.md §3.3.6, shaped so an XMPP
   gateway fits), and build it after the bridge's relay mode works.
