@@ -1536,3 +1536,63 @@ async fn stats_reports_uptime_and_always_ends() {
 
     alice.stop().await;
 }
+
+/// TIME gives the agent's clock, and INFO says what this is.
+///
+/// Oracles: Modern §"TIME message" and §"INFO message"; RFC 2812 §5.2
+/// for 391 "<server> :<string showing server's local time>", 371
+/// ":<string>", 374 ":End of INFO list" and 402.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn time_and_info_answer_for_this_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // The clock a message's expiry and every rendered timestamp run
+    // off, as an instant a client can compare exactly.
+    a.send("TIME").await;
+    let replies = a.sync().await;
+    let time = replies
+        .iter()
+        .find(|m| m.command == "391")
+        .unwrap_or_else(|| panic!("{replies:#?}"));
+    assert!(
+        time.text().starts_with("20") && time.text().ends_with('Z'),
+        "an ISO-8601 instant in UTC: {time:#?}"
+    );
+
+    // INFO says what this is and where the service is.
+    a.send("INFO").await;
+    let replies = a.sync().await;
+    let info: Vec<&str> = replies
+        .iter()
+        .filter(|m| m.command == "371")
+        .map(|m| m.text())
+        .collect();
+    assert!(!info.is_empty(), "{replies:#?}");
+    assert!(
+        info.iter().any(|t| t.contains("MIMI")),
+        "it says what it is: {info:#?}"
+    );
+    assert!(
+        info.iter().any(|t| t.contains("mimid help")),
+        "it points at the service: {info:#?}"
+    );
+    assert!(
+        replies.iter().any(|m| m.command == "374"),
+        "INFO ends: {replies:#?}"
+    );
+
+    // Another server is 402, and answers neither.
+    a.send("TIME irc.example").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "402"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "391"), "{replies:#?}");
+    a.send("INFO irc.example").await;
+    let replies = a.sync().await;
+    assert!(replies.iter().any(|m| m.command == "402"), "{replies:#?}");
+    assert!(!replies.iter().any(|m| m.command == "371"), "{replies:#?}");
+
+    alice.stop().await;
+}

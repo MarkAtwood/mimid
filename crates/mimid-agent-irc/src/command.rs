@@ -556,6 +556,54 @@ impl Session {
                 }
                 self.numeric("219", &[&query, "End of STATS report"]);
             }
+            // Modern §"TIME message": "TIME [<server>]", and RFC 2812
+            // §5.2's 391 "<server> :<string showing server's local
+            // time>". Not a formality here: a message's expiry
+            // (`Store::set_message_expiry`) and every timestamp a
+            // client renders run off this clock, so a user comparing
+            // their own with the agent's has a real question. The
+            // string is an ISO-8601 instant in UTC, the same form 003
+            // and `server-time` tags use, so the comparison is exact
+            // rather than a localised rendering.
+            "TIME" => {
+                let server = self.shared.server.clone();
+                if let Some(target) = line.param(0)
+                    && !target.eq_ignore_ascii_case(&server)
+                {
+                    self.numeric("402", &[target, "No such server"]);
+                } else {
+                    let now = mimid_agent_store::convert::utc_date(crate::render::now_ms());
+                    self.numeric("391", &[&server, &now]);
+                }
+            }
+            // Modern §"INFO message" and RFC 2812 §5.2's 371 ":<string>"
+            // then 374 ":End of INFO list". The discovery path for
+            // someone who pointed a stock client at this and found a
+            // server that is not one: what it is, what the nicks and
+            // channels are, that only this user connects, and where the
+            // commands IRC has no verb for live.
+            "INFO" => {
+                let server = self.shared.server.clone();
+                if let Some(target) = line.param(0)
+                    && !target.eq_ignore_ascii_case(&server)
+                {
+                    self.numeric("402", &[target, "No such server"]);
+                    return;
+                }
+                let lines = [
+                    format!("mimid {VERSION}: an agent for IETF MIMI over MLS, not an IRC network."),
+                    "Channels are MIMI rooms and nicks are the identities in them.".to_owned(),
+                    "Only this user connects here, from as many clients as they like. Every                      other nick is a contact this agent renders, and cannot connect."
+                        .to_owned(),
+                    format!(
+                        "What IRC has no verb for is at the {SERVICE_NICK} nick:                          /msg {SERVICE_NICK} help"
+                    ),
+                ];
+                for text in &lines {
+                    self.numeric("371", &[text]);
+                }
+                self.numeric("374", &["End of INFO list"]);
+            }
             "REDACT" => self.redact(line).await,
             // The five verbs mimid knows and cannot apply: one user, and
             // no server link behind the agent. Each answers the numeric
