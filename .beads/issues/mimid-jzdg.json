@@ -1,0 +1,22 @@
+{
+  "id": "mimid-jzdg",
+  "title": "An avatar belongs in METADATA, not CTCP AVATAR, and the data does not exist yet",
+  "description": "Mark 2026-11-29 remembered that IRCCloud had avatars. It did, and how it\ndid them says which mechanism mimid should use if it ever serves one.\n\nNOT CTCP AVATAR. ircdocs-ctcp.yaml registers AVATAR as a Metadata Query\nwhose spread is \"Specific to KVIrc\", returning \"an URL to an 'avatar'\nimage chosen by the user\". There is no specification for its format\nanywhere in ~/PROJECT/IETF/specs, only that one-line registry entry.\nIRCCloud's own operator, asked in 2016 whether CTCP AVATAR already\ncovered this, answered that beyond things like ACTION, CTCP is not\nwidely or consistently supported.\n\nIRCv3 METADATA, WHICH IS WHAT IRCCLOUD USED. Its blog describes private\navatars as running on a revived IRCv3 metadata, the user setting a URL\nunder an `avatar` key; the IRCv3 registry lists `avatar` as a user key,\na URL with an optional {size} substitution, for graphical clients to\nshow beside a name. Its public avatars worked differently again, mapping\nan image to the user's ident or hostmask and probing a URL for it.\n\nWHY METADATA IS THE ONE THAT FITS HERE, and not just the more popular\none. A CTCP reply purports to come from the user it describes, so\nanswering AVATAR for a contact would be this agent fabricating a reply\nfrom someone who never sent one, which is the rule that already stops it\nanswering any other CTCP on a contact's behalf. METADATA is the server\ntelling a client about a user, and this front end is the server. It can\ncarry a contact's published avatar as data, exactly as it carries their\nmessages, without claiming to be them.\n\nWHAT IS MISSING IS THE DATA, NOT THE MECHANISM. mimid already answers\nMETADATA, in the shapes meshIRCd uses, and the only key it serves is\n`identity`. Nothing in mimid-agent-store holds an avatar, a profile\npicture or an image for a user: grep finds no such field. So this is\nblocked on a MIMI or JMAP Chat profile carrying one, not on IRC. When\none arrives it is an `avatar` key beside `identity`, and the URL can be\nan attachment link, which the agent already mints and bounds.\n\nA second reason to prefer a link over bytes: an avatar fetched by URL is\nfetched by the client, so a remote one would have the client reaching a\nthird party. If the URL is an attachment link on the local agent, it is\nnot.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T10:16:07.041215205Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T10:16:07.041215205Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-jzdg",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T10:16:07.090199752Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

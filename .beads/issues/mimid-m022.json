@@ -1,0 +1,25 @@
+{
+  "id": "mimid-m022",
+  "title": "A DCC SEND offer carries no filesize, which the reference omits and practice sends",
+  "description": "The offer mimid sends carries no size, because the reference it was\nwritten from defines none. ircdocs-dcc.md §\"DCC Query Syntax\" and §\"DCC\nSEND\" both give \"DCC SEND \u003cfilename\u003e \u003chost\u003e \u003cport\u003e\" and the word\nfilesize does not appear anywhere in that file.\n\nPractice includes one. A DCC SEND in the field is usually \"DCC SEND\n\u003cfilename\u003e \u003chost\u003e \u003cport\u003e \u003cfilesize\u003e\", documented as an optional fourth\nargument by implementations outside this repository, and clients use it\nto draw a progress bar and to decide whether they have room before\naccepting. A client given no size cannot show progress and some will\nnot offer the user an accept dialogue at all.\n\nWHAT TO DO. Send it: the size is already in hand at the offer, taken\nfrom the blob on disk rather than from the sender's claim in the\nmessage, and appending it costs one format argument. Implemented as\nwritten first, which is why it is absent, and this bead is the note that\nthe written form and the field diverge.\n\nTHE OTHER HALF benefits too. take_dcc_send is bounded while reading\nbecause nothing in the query says how much is coming; a query that does\ncarry a size could be refused before a connection is opened at all,\nwith the bounded read staying as the thing that enforces it, since a\nsender's declared size is a claim.\n\nLabelled wg: the divergence belongs back with whoever maintains that\nreference, since a specification whose grammar omits what every\nimplementation sends will mislead the next person to write one.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T10:15:08.291977883Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T10:15:08.291977883Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-m022",
+      "depends_on_id": "mimid-rv0v",
+      "type": "parent-child",
+      "created_at": "2026-11-29T10:15:08.354043257Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -52,6 +52,34 @@ use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
 /// lasting key. INVENTED VALUE, NOT FROM SPEC.
 pub const LINK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// The most packs one `xdcc list` numbers. INVENTED, NOT FROM SPEC:
+/// ircdocs-dcc.md describes XDCC in a paragraph and bounds nothing
+/// (bead mimid-kcea).
+const MAX_PACKS: usize = 50;
+
+/// One entry of the pack list an `xdcc list` built (bead mimid-kcea).
+#[derive(Debug, Clone)]
+pub(crate) struct Pack {
+    /// The channel this connection shows that room under, or `None` for
+    /// a room it has not joined: an attachment is still the user's when
+    /// the window for it is closed, so it is listed and named as such.
+    pub(crate) channel: Option<String>,
+    /// That message's `senderMsgId`, as the `dcc` command takes.
+    pub(crate) msgid: String,
+    /// Which attachment of that message, from 1.
+    pub(crate) index: usize,
+    /// The name it was sent under.
+    pub(crate) name: String,
+    /// The blob holding it.
+    pub(crate) blob_id: String,
+}
+
+/// The pack number in `word`, written `#3` or `3`, from 1.
+fn pack_number(word: &str) -> Option<usize> {
+    let n: usize = word.trim_start_matches('#').parse().ok()?;
+    (n > 0).then_some(n)
+}
+
 /// The answer to `call` without a URL. It says a URL is REQUIRED rather
 /// than only showing the syntax, because a user who typed `call #chat`
 /// meaning "start a call" needs to learn that this front end cannot host
@@ -97,6 +125,8 @@ pub(crate) const HELP: &[&str] = &[
     "  sync          sync now, and say what the last one did",
     "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
     "                as abusive; <reason> is a number 0-255, then free text",
+    "  xdcc list [#channel]  number the newest attachments, here or in one",
+    "                channel; xdcc info #<n> what one is; xdcc send #<n> takes it",
     "  A DCC SEND to a channel or nick is taken and sent as an attachment;",
     "                the address must be this connection's own or loopback.",
     "  dcc #channel <msgid> [<n>]  offer attachment <n> (default 1) of that",
@@ -430,6 +460,24 @@ impl Session {
                 }
             }
             ("dcc", None) => self.service_says("usage: dcc #channel <msgid> [<n>]"),
+            ("xdcc", sub) => {
+                let what = sub.unwrap_or("").to_ascii_lowercase();
+                let arg = words.next();
+                match what.as_str() {
+                    "list" => self.xdcc_list(arg),
+                    "send" | "get" => match arg.and_then(pack_number) {
+                        Some(n) => self.xdcc_send(n).await,
+                        None => self.service_says("usage: xdcc send #<n>"),
+                    },
+                    "info" => match arg.and_then(pack_number) {
+                        Some(n) => self.xdcc_info(n),
+                        None => self.service_says("usage: xdcc info #<n>"),
+                    },
+                    _ => self.service_says(
+                        "usage: xdcc list [#channel] | xdcc send #<n> | xdcc info #<n>",
+                    ),
+                }
+            }
             ("devices", _) => {
                 let devices = self.store().devices().await;
                 match devices {
@@ -722,6 +770,117 @@ impl Session {
         }
     }
 
+    /// Numbers the newest attachments this agent holds, in `channel` or
+    /// across every room, and keeps that numbering on the connection
+    /// (bead mimid-kcea).
+    ///
+    /// XDCC is a plain message to a bot and not a CTCP query, so it is a
+    /// service command. ircdocs-dcc.md §"Extended DCC (XDCC)" describes
+    /// listing files and requesting one by number but defines no
+    /// grammar, so these shapes are field practice. INVENTED, NOT FROM
+    /// SPEC.
+    fn xdcc_list(&mut self, channel: Option<&str>) {
+        let only = match channel {
+            Some(channel) => match self.shown_room(channel) {
+                Some(room) => Some(room),
+                None => {
+                    self.service_says(&format!("{channel}: no such channel here"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let mut found: Vec<(u64, Pack)> = Vec::new();
+        {
+            let state = self.shared.store.state();
+            for message in state.messages.values() {
+                if only.as_ref().is_some_and(|room| *room != message.room) {
+                    continue;
+                }
+                let channel = self.channels.get(&message.room).map(|v| v.name.clone());
+                for (nth, attachment) in message.attachments.iter().enumerate() {
+                    found.push((
+                        message.seq,
+                        Pack {
+                            channel: channel.clone(),
+                            msgid: message.sender_msg_id.clone(),
+                            index: nth + 1,
+                            name: attachment.file_name.clone(),
+                            blob_id: attachment.blob_id.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        // Newest first, which is what a list is for, and cut rather than
+        // run: a room with years of attachments would otherwise be an
+        // unbounded answer to one command.
+        found.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        let all = found.len();
+        self.packs = found.into_iter().take(MAX_PACKS).map(|(_, p)| p).collect();
+        if self.packs.is_empty() {
+            self.service_says("no attachments here");
+            return;
+        }
+        let lines: Vec<String> = self
+            .packs
+            .iter()
+            .enumerate()
+            .map(|(i, pack)| {
+                let where_ = pack.channel.as_deref().unwrap_or("a room not joined here");
+                format!(
+                    "#{} {} in {where_} ({} {})",
+                    i + 1,
+                    pack.name,
+                    pack.msgid,
+                    pack.index
+                )
+            })
+            .collect();
+        for line in lines {
+            self.service_says(&line);
+        }
+        if all > MAX_PACKS {
+            self.service_says(&format!(
+                "{MAX_PACKS} of {all}, newest first; name a channel to narrow it"
+            ));
+        }
+        self.service_says("xdcc send #<n> to take one");
+    }
+
+    /// What pack `n` is, without offering it (bead mimid-kcea).
+    ///
+    /// The numbering is a snapshot, so this exists to check one before
+    /// a send acts on it.
+    fn xdcc_info(&mut self, n: usize) {
+        let Some(pack) = self.packs.get(n - 1).cloned() else {
+            self.service_says(&format!("no pack #{n}; xdcc list first"));
+            return;
+        };
+        let size = self
+            .shared
+            .store
+            .blobs()
+            .and_then(|blobs| blobs.info(&pack.blob_id).ok().flatten())
+            .map_or_else(
+                || "not kept here any more".to_owned(),
+                |i| format!("{} bytes", i.size),
+            );
+        self.service_says(&format!(
+            "#{n} {}: {size}, attachment {} of {}",
+            pack.name, pack.index, pack.msgid
+        ));
+    }
+
+    /// Offers pack `n` over DCC (bead mimid-kcea).
+    async fn xdcc_send(&mut self, n: usize) {
+        let Some(pack) = self.packs.get(n - 1).cloned() else {
+            self.service_says(&format!("no pack #{n}; xdcc list first"));
+            return;
+        };
+        self.offer_over_dcc(&pack.blob_id, &pack.name).await;
+    }
+
     /// Offers attachment `index` of `msgid` to this connection over DCC
     /// (beads mimid-t7z3, mimid-jphx), as [`Conn::attachment_link`]
     /// offers the same bytes as a URL.
@@ -751,12 +910,24 @@ impl Session {
             self.service_says(&format!("that message has no attachment {nth}"));
             return;
         };
+        self.offer_over_dcc(&attachment.blob_id, &attachment.file_name)
+            .await;
+    }
+
+    /// Offers the blob `blob_id`, named `file_name`, to this connection
+    /// as a `DCC SEND` (beads mimid-t7z3, mimid-jphx).
+    ///
+    /// The one place a transfer is offered, so the size check, the
+    /// read-at-accept and the name handling are written once however the
+    /// blob was named: by a message and an index, or by a pack number
+    /// (bead mimid-kcea).
+    async fn offer_over_dcc(&mut self, blob_id: &str, file_name: &str) {
         // The size from the blob on disk, not `attachment.size`, which
         // came with the message and is therefore a sender's claim. The
         // number told to the user, and the one checked below, is the
         // one the file actually is.
         let info = match self.shared.store.blobs() {
-            Some(blobs) => match blobs.info(&attachment.blob_id) {
+            Some(blobs) => match blobs.info(blob_id) {
                 Ok(Some(info)) => info,
                 Ok(None) => {
                     self.service_says("that attachment is not kept here any more");
@@ -797,8 +968,7 @@ impl Session {
         // quoting, so a name with a space would be read as a name and a
         // host. Replaced rather than quoted, which would be inventing a
         // convention the reference does not carry.
-        let name: String = attachment
-            .file_name
+        let name: String = file_name
             .chars()
             .map(|c| if c.is_whitespace() { '_' } else { c })
             .collect();
@@ -820,7 +990,7 @@ impl Session {
         // file, and several outstanding offers do not multiply into
         // memory. `get` verifies the content against its id as it reads.
         let store = std::sync::Arc::clone(&self.shared.store);
-        let blob = attachment.blob_id.clone();
+        let blob = blob_id.to_owned();
         tokio::spawn(async move {
             let read = move || {
                 let blobs = store.blobs().ok_or_else(|| {

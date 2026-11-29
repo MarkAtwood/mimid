@@ -2032,3 +2032,115 @@ async fn a_clients_dcc_send_becomes_an_attachment() {
 
     alice.stop().await;
 }
+
+/// XDCC numbers the attachments and hands over the one asked for by
+/// number, which is how a file-serving bot is addressed (bead
+/// mimid-kcea).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xdcc_numbers_the_attachments_and_sends_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let jmap = alice.client().await;
+    let mut a = register(&alice, &CAPS).await;
+
+    // Nothing to list before anything is attached.
+    a.send("MIMID xdcc list").await;
+    let empty = a.until("the empty list", |m| m.command == "NOTICE").await;
+    assert!(empty.text().contains("no attachments"), "{empty:#?}");
+
+    let chat = jmap
+        .create(
+            "Chat",
+            serde_json::json!({"kind": "group", "name": "packs", "memberIds": []}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let content = b"pack one".to_vec();
+    let url = jmap.session["uploadUrl"]
+        .as_str()
+        .unwrap()
+        .replace("{accountId}", &jmap.account);
+    let uploaded: serde_json::Value = serde_json::from_slice(
+        &jmap
+            .http
+            .post(url)
+            .bearer_auth(alice.token())
+            .header("content-type", "application/octet-stream")
+            .body(content.clone())
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    jmap.create(
+        "Message",
+        serde_json::json!({"chatId": chat, "body": "a file",
+               "sentAt": "2026-11-29T12:00:00Z",
+               "attachments": [{"blobId": blob, "filename": "pack.bin",
+               "contentType": "application/octet-stream", "size": content.len(),
+               "sha256": blob.strip_prefix('s').unwrap()}]}),
+    )
+    .await;
+    a.send("JOIN #packs").await;
+    a.until_command("366").await;
+
+    // It is numbered from one, and named.
+    a.send("MIMID xdcc list").await;
+    let listed = a
+        .until("the pack list", |m| {
+            m.command == "NOTICE" && m.text().contains("#1")
+        })
+        .await;
+    assert!(listed.text().contains("pack.bin"), "{listed:#?}");
+    assert!(listed.text().contains("#packs"), "the channel: {listed:#?}");
+
+    // info says how big it is without offering it.
+    a.send("MIMID xdcc info #1").await;
+    let info = a
+        .until("the pack's details", |m| {
+            m.command == "NOTICE" && m.text().contains("#1")
+        })
+        .await;
+    assert!(
+        info.text().contains(&format!("{} bytes", content.len())),
+        "{info:#?}"
+    );
+
+    // A number nobody listed is refused rather than guessed at.
+    a.send("MIMID xdcc send #99").await;
+    let refused = a.until("the refusal", |m| m.command == "NOTICE").await;
+    assert!(refused.text().contains("no pack #99"), "{refused:#?}");
+
+    // And the one asked for arrives, over the same DCC path.
+    a.send("MIMID xdcc send #1").await;
+    let offer = a
+        .until("a DCC SEND offer", |m| {
+            m.command == "PRIVMSG" && m.text().contains("DCC SEND")
+        })
+        .await;
+    let body = offer.text().trim_matches('\x01').to_owned();
+    let mut parts = body.split_whitespace().skip(2);
+    assert_eq!(parts.next(), Some("pack.bin"), "{body}");
+    let host: u32 = parts.next().unwrap().parse().expect("a packed address");
+    let port: u16 = parts.next().unwrap().parse().expect("a port");
+    let mut stream = tokio::net::TcpStream::connect(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::from(host),
+        port,
+    )))
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut got)
+        .await
+        .unwrap();
+    assert_eq!(got, content, "the file the pack named");
+
+    alice.stop().await;
+}

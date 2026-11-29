@@ -398,6 +398,11 @@ pub(crate) struct Session {
     /// Messages and reactions this connection sent, not yet seen on the
     /// feed.
     pub(crate) own_sends: HashSet<Key>,
+    /// The pack list the last `xdcc list` built, which `xdcc send` and
+    /// `xdcc info` number into (bead mimid-kcea). Per connection and per
+    /// list, as a file-serving bot's pack list is: a later list
+    /// renumbers it.
+    pub(crate) packs: Vec<crate::service::Pack>,
     /// When the connection registered, in milliseconds.
     pub(crate) connected_at: u64,
     /// Received messages with a read rule whose lines are queued: once
@@ -439,6 +444,7 @@ impl Session {
             monitor: BTreeMap::new(),
             accepted_names: HashMap::new(),
             own_sends: HashSet::new(),
+            packs: Vec::new(),
             connected_at: 0,
             delivered: Vec::new(),
             batches: 0,
