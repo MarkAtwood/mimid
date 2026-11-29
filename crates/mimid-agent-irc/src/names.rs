@@ -151,6 +151,44 @@ impl Identity {
     }
 }
 
+/// Whether `text` matches the IRC mask `mask`: `*` stands for any run
+/// of characters and `?` for exactly one, compared under this server's
+/// casemapping (bead mimid-1wgh.140.16).
+///
+/// Greedy with one remembered star, so it is linear in the two lengths.
+/// The recursive form backtracks exponentially on a mask like
+/// `*a*a*a*b` against a run of `a`s, and the mask comes from a socket.
+#[must_use]
+pub fn mask_matches(mask: &str, text: &str) -> bool {
+    let mask: Vec<char> = fold(mask).chars().collect();
+    let text: Vec<char> = fold(text).chars().collect();
+    let (mut m, mut t) = (0, 0);
+    // The last `*` seen, and how much of `text` it had eaten.
+    let mut star: Option<usize> = None;
+    let mut eaten = 0;
+    while t < text.len() {
+        if m < mask.len() && (mask[m] == '?' || mask[m] == text[t]) {
+            m += 1;
+            t += 1;
+        } else if m < mask.len() && mask[m] == '*' {
+            star = Some(m);
+            m += 1;
+            eaten = t;
+        } else if let Some(at) = star {
+            // Give the star one more character and try again.
+            m = at + 1;
+            eaten += 1;
+            t = eaten;
+        } else {
+            return false;
+        }
+    }
+    while m < mask.len() && mask[m] == '*' {
+        m += 1;
+    }
+    m == mask.len()
+}
+
 /// The most user URIs this run keeps a nick for (bead mimid-1wgh.144).
 ///
 /// A nick is minted and kept for every user named to this front end, and
@@ -509,6 +547,16 @@ impl Names {
         identity_with_nick(uri, nick)
     }
 
+    /// Every user this run has given a nick, for a verb that matches a
+    /// mask over them ([`mask_matches`]); at most [`MAX_KEPT_NICKS`].
+    #[must_use]
+    pub fn identities(&self) -> Vec<Identity> {
+        self.nicks
+            .iter()
+            .map(|(uri, nick)| identity_with_nick(uri, nick.clone()))
+            .collect()
+    }
+
     /// Whether a nick may be minted for `uri`: it already has one, or
     /// this run is still under [`MAX_KEPT_NICKS`] (bead mimid-1wgh.144).
     /// A caller that is told no must not name that user at all.
@@ -811,6 +859,34 @@ mod tests {
     use super::*;
 
     const ME: &str = "mimi://a.example/u/alice";
+
+    /// Oracles: Modern's "WHO message", whose mask is "*" for everyone
+    /// and whose two wildcards are `*` and `?`; the casemapping is
+    /// `CASEMAPPING=ascii`, which [`fold`] applies. The last case is the
+    /// one the recursive form cannot do: it must not backtrack
+    /// exponentially (bead mimid-1wgh.140.16).
+    #[test]
+    fn a_mask_matches_with_two_wildcards() {
+        assert!(mask_matches("*", "anything"));
+        assert!(mask_matches("*", ""));
+        assert!(mask_matches("alice-a", "alice-a"));
+        assert!(mask_matches("ALICE-A", "alice-a"));
+        assert!(mask_matches("ali*", "alice-a"));
+        assert!(mask_matches("*-a", "alice-a"));
+        assert!(mask_matches("a*e-?", "alice-a"));
+        assert!(mask_matches("?????-?", "alice-a"));
+        assert!(mask_matches("a*b*c", "axxbxxc"));
+        assert!(!mask_matches("ali", "alice-a"));
+        assert!(!mask_matches("?", "ab"));
+        assert!(!mask_matches("a*b", "axxc"));
+        assert!(!mask_matches("", "a"));
+        assert!(mask_matches("", ""));
+        // A mask that makes the recursive form exponential.
+        assert!(!mask_matches(
+            "*a*a*a*a*a*a*a*a*a*a*a*a*a*b",
+            &"a".repeat(64)
+        ));
+    }
 
     /// A nick is kept for every user named and never dropped, so the
     /// mapping has a ceiling (bead mimid-1wgh.144). Past it a user

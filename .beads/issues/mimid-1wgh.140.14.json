@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.140.14",
+  "title": "LIST ignores its channel parameter and returns every room",
+  "description": "`Session::list` takes no `Line` at all: it sends 322 for every channel\nthis connection shows and then 323, so every parameter a client sent is\nignored.\n\nModern's \"LIST message\": \"Parameters: [\u003cchannel\u003e{,\u003cchannel\u003e}]\n[\u003celistcond\u003e{,\u003celistcond\u003e}]\", and of the first, \"If this parameter is\ngiven, the information for only the given channels is returned.\" So\n`LIST #ops` must return #ops and returns every room the user is in\ninstead. A client that asked to filter is given everything with nothing\nto say it was not filtered, which is worse than a refusal.\n\nNo pattern matching is needed for this: the first parameter is a list of\nchannel names, not a mask. The mask-like filtering is the second\nparameter, whose conditions are defined by the ELIST RPL_ISUPPORT token,\nand \"Clients MUST NOT submit an ELIST condition unless the server has\nexplicitly defined support for that condition with the ELIST token\".\nThis server advertises no ELIST, so a second parameter is ignored by\nright, and that is worth a line in the code rather than silence.\n\nWORK: filter by the names given, under the server's casemapping; keep\n322 and 323 as they are. 321 RPL_LISTSTART stays unsent, which Modern\nmakes a MAY.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T18:41:50.830960693Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T18:52:17.572021599Z",
+  "closed_at": "2026-11-29T18:52:17.572021599Z",
+  "close_reason": "Landed: LIST filters by the names its first parameter gives, under the casemapping, and ignores an ELIST condition because this server advertises none. 321 stays unsent, which Modern makes a MAY. The test fails without the filter with every room listed.",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.140.14",
+      "depends_on_id": "mimid-1wgh.140",
+      "type": "parent-child",
+      "created_at": "2026-11-29T18:41:50.877925505Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -447,6 +447,37 @@ async fn a_burn_on_read_line_across_providers() {
     .await;
     assert!(holds(&alice.store));
 
+    drop((ai, bi));
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// SUMMON and a peer's CTCP, both across providers.
+///
+/// SUMMON (decision mimid-1wgh.167) nudges a reachable user in the
+/// private room with them, which it opens if there is none, and answers
+/// 342 to the asker. A peer's CTCP (decision mimid-bg3e) reaches the
+/// user's client with its delimiters, while NUL does not pass and CR and
+/// LF cannot write a line into the client's stream.
+///
+/// bob sends the CTCP through his store and not his IRC front end, which
+/// is the case both decisions are about: the far side of a MIMI room is
+/// not an IRC client, and his own front end would have dropped a CTCP
+/// other than ACTION on the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn summon_and_a_peers_ctcp_across_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&with_irc(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&with_irc(&b, BOB_B, dir.path(), "any")).await;
+    let mut ai = register(&alice, ALICE_NICK, ALICE).await;
+    let mut bi = register(&bob, BOB_NICK, BOB_B).await;
+    ai.send("JOIN #x").await;
+    joined(&mut ai, ALICE_MASK, "#x").await;
+    ai.send(&format!("INVITE {BOB_B} #x")).await;
+    ai.until_command("341").await;
+    joined(&mut bi, BOB_MASK, "#x").await;
+
     // SUMMON reaches bob: 342 to alice, and a line to bob naming the
     // channel he is asked to come to (decision mimid-1wgh.167). It goes
     // in the private room with him, which it opens if there is none, as
@@ -477,6 +508,71 @@ async fn a_burn_on_read_line_across_providers() {
         !summoned.params[0].starts_with('#'),
         "a private room, not the channel: {}",
         summoned.raw
+    );
+
+    // A peer's CTCP reaches the user's client (decision mimid-bg3e). bob
+    // sends through his store and not his IRC front end, which is the
+    // case the decision is about: the far side of a MIMI room is not an
+    // IRC client, and bob's own front end would have dropped a CTCP
+    // other than ACTION on the way out. What arrives keeps its
+    // delimiters, so alice's client reads or refuses it as its own.
+    let room = bob
+        .store
+        .state()
+        .rooms
+        .values()
+        .find(|r| r.name.as_deref() == Some("x"))
+        .map(|r| r.key.clone())
+        .expect("bob's copy of the room");
+    let peer_says = async |body: &str| {
+        bob.store
+            .send_message(
+                bob.store.new_key(),
+                &room,
+                body,
+                &[],
+                &mimid_agent_store::action::SendOptions::new(),
+            )
+            .await
+            .expect("the peer's message");
+        bob.store.save().await.expect("saved");
+    };
+
+    peer_says("\u{1}VERSION\u{1}").await;
+    let ctcp = ai
+        .until("the peer's CTCP", |m| {
+            m.command == "PRIVMSG" && m.text().contains("VERSION")
+        })
+        .await;
+    assert_eq!(ctcp.text(), "\u{1}VERSION\u{1}", "{}", ctcp.raw);
+    assert_eq!(ctcp.source, BOB_MASK, "{}", ctcp.raw);
+
+    // NUL is not a delimiter and does not pass: it shows as U+2400.
+    peer_says("nul\0here").await;
+    let nul = ai
+        .until("the peer's NUL", |m| {
+            m.command == "PRIVMSG" && m.text().contains("nul")
+        })
+        .await;
+    assert_eq!(nul.text(), "nul\u{2400}here", "{}", nul.raw);
+
+    // CR and LF would write lines into the client's stream rather than a
+    // message into its window, so each piece is a PRIVMSG of its own and
+    // no second command is ever seen.
+    peer_says("first\r\nQUIT :bye").await;
+    ai.until("the first piece", |m| {
+        m.command == "PRIVMSG" && m.text() == "first"
+    })
+    .await;
+    let rest = ai
+        .until("the second piece", |m| {
+            m.command == "PRIVMSG" && m.text() == "QUIT :bye"
+        })
+        .await;
+    assert_eq!(rest.source, BOB_MASK, "{}", rest.raw);
+    assert!(
+        ai.seen.iter().all(|m| m.command != "QUIT"),
+        "no line was injected"
     );
 
     drop((ai, bi));

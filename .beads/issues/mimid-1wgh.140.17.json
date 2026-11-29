@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.140.17",
+  "title": "LINKS ignores a mask, which Modern makes correct",
+  "description": "`Session::links` takes no `Line`, so `LINKS \u003cmask\u003e` is answered exactly\nas a bare `LINKS` is: one 364 naming this agent, then 365.\n\nThat looked like the same gap as LIST's, and it is not. Modern's \"LINKS\nmessage\" gives it \"Parameters: None\" -- RFC 2812's `[[\u003cremote server\u003e]\n\u003cserver mask\u003e]` was dropped -- so a parameter is not part of the command\nand ignoring one is right. Modern also says \"Servers MAY omit some or\nall servers on the network, including itself\", so listing only this\nagent is a MAY taken.\n\nSo: no behaviour change. The work is a line in the code saying Modern\ngives LINKS no parameters, so that the next reader does not take the\nignored parameter for the defect LIST's was, and does not add RFC 2812's\nmask back.\n",
+  "status": "closed",
+  "priority": 4,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T18:42:11.13203038Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T18:52:17.845315338Z",
+  "closed_at": "2026-11-29T18:52:17.845315338Z",
+  "close_reason": "No behaviour change, as the bead expected: Modern gives LINKS no parameters, so one is ignored by right. The reason is now a doc comment on Session::links so the next reader does not take it for LIST's defect, and the test pins that a mask and another server name answer exactly as a bare LINKS does.",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.140.17",
+      "depends_on_id": "mimid-1wgh.140",
+      "type": "parent-child",
+      "created_at": "2026-11-29T18:42:11.17671035Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

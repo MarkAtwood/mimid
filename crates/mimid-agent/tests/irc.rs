@@ -1663,6 +1663,152 @@ async fn dids_are_exposed_as_meshircd_exposes_them() {
     alice.stop().await;
 }
 
+/// "List all channels" and "list all users", which took a parameter and
+/// ignored it: `LIST <channel>` returned every room (bead
+/// mimid-1wgh.140.14) and `WHO <mask>` answered nothing (bead
+/// mimid-1wgh.140.15).
+///
+/// Oracles: Modern's "LIST message", whose first parameter is a list of
+/// names and whose second is ELIST conditions this server does not
+/// advertise; its "WHO message", where a mask draws from the visible
+/// users, "users who either aren't invisible (user mode +i) or have a
+/// common channel with the requesting client" -- and 004 names `i` as
+/// this server's only user mode, so that is the members of the channels
+/// shown; and its "LINKS message", which takes no parameters at all
+/// (bead mimid-1wgh.140.17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_and_who_take_their_parameters() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+
+    // A second room with a member of its own, written before the
+    // connection registers so the sweep of the records shows it.
+    let peer = "mimi://far.example/u/bob";
+    let room: Room = serde_json::from_value(json!({
+        "key": alice.store.new_key(),
+        "uri": "mimi://a.example/r/ops",
+        "name": "ops",
+        "status": "active",
+        "participants": [{"user": ALICE, "role": 1}, {"user": peer, "role": 2}],
+        "roleNames": {"1": "admin", "2": "member"},
+    }))
+    .unwrap();
+    {
+        let agent = alice.store.agent().lock().await;
+        alice.store.state().insert_room(room);
+        alice.store.save().await.unwrap();
+        drop(agent);
+    }
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &[]).await;
+    a.sync().await;
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+
+    // Both channels with no parameter.
+    a.send("LIST").await;
+    let said = a.sync().await;
+    let mut channels: Vec<&str> = numerics(&said, "322")
+        .iter()
+        .map(|m| m.params[1].as_str())
+        .collect();
+    channels.sort_unstable();
+    assert_eq!(channels, ["#lobby", "#ops"], "{said:#?}");
+    assert_eq!(numerics(&said, "323").len(), 1, "{said:#?}");
+
+    // Only the one named, in either case, and a list of two names.
+    for (line, want) in [
+        ("LIST #ops", vec!["#ops"]),
+        ("LIST #OPS", vec!["#ops"]),
+        ("LIST #ops,#lobby", vec!["#lobby", "#ops"]),
+        ("LIST #nosuch", vec![]),
+        // An ELIST condition this server never advertised is ignored,
+        // and the names still filter.
+        ("LIST #ops C>0", vec!["#ops"]),
+    ] {
+        a.send(line).await;
+        let said = a.sync().await;
+        let mut got: Vec<&str> = numerics(&said, "322")
+            .iter()
+            .map(|m| m.params[1].as_str())
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, want, "{line}: {said:#?}");
+        assert_eq!(numerics(&said, "323").len(), 1, "{line}: {said:#?}");
+    }
+
+    // `WHO *` is everyone visible: both members of #ops, alice again
+    // under #lobby only once, and the service.
+    a.send("WHO *").await;
+    let said = a.sync().await;
+    let mut nicks: Vec<&str> = numerics(&said, "352")
+        .iter()
+        .map(|m| m.params[5].as_str())
+        .collect();
+    nicks.sort_unstable();
+    assert_eq!(nicks, [ALICE_NICK, "bob-far", "mimid"], "{said:#?}");
+    assert_eq!(numerics(&said, "315").len(), 1, "{said:#?}");
+
+    // A mask over nicks, and one that matches nobody.
+    for (line, want) in [
+        ("WHO bob*", vec!["bob-far"]),
+        ("WHO *-far", vec!["bob-far"]),
+        ("WHO ali*", vec![ALICE_NICK]),
+        ("WHO mim?d", vec!["mimid"]),
+        ("WHO ?ob-far", vec!["bob-far"]),
+        ("WHO zoe*", vec![]),
+    ] {
+        a.send(line).await;
+        let said = a.sync().await;
+        let got: Vec<&str> = numerics(&said, "352")
+            .iter()
+            .map(|m| m.params[5].as_str())
+            .collect();
+        assert_eq!(got, want, "{line}: {said:#?}");
+        assert_eq!(numerics(&said, "315").len(), 1, "{line}: {said:#?}");
+    }
+
+    // A mask over the host part, which Modern makes a MAY.
+    a.send("WHO *far.example").await;
+    let said = a.sync().await;
+    let got: Vec<&str> = numerics(&said, "352")
+        .iter()
+        .map(|m| m.params[5].as_str())
+        .collect();
+    assert_eq!(got, ["bob-far"], "{said:#?}");
+
+    // An exact nick and a channel still answer as they did.
+    a.send("WHO #ops").await;
+    let said = a.sync().await;
+    assert_eq!(numerics(&said, "352").len(), 2, "{said:#?}");
+    a.send(&format!("WHO {ALICE_NICK}")).await;
+    let said = a.sync().await;
+    assert_eq!(numerics(&said, "352").len(), 1, "{said:#?}");
+
+    // LINKS takes no parameters in Modern, so one is ignored rather
+    // than matched: the answer is this agent either way.
+    let mut answers = Vec::new();
+    for line in ["LINKS", "LINKS *", "LINKS other.example"] {
+        a.send(line).await;
+        let said = a.sync().await;
+        answers.push(
+            said.iter()
+                .map(|m| (m.command.clone(), m.params.clone()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(answers[0], answers[1], "a mask changes nothing");
+    assert_eq!(answers[0], answers[2], "nor does another name");
+    assert_eq!(
+        answers[0].iter().filter(|(code, _)| code == "364").count(),
+        1,
+        "{:#?}",
+        answers[0]
+    );
+
+    alice.stop().await;
+}
+
 /// `display-name` is the registry's key for exactly what this front end
 /// has to do to a name to make an IRC name of it (bead mimid-i0id.15):
 /// a nick is the user URI's local part, and a channel name is the

@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.140.16",
+  "title": "No wildcard matcher exists, which every masked verb needs",
+  "description": "`lib.rs` already says of itself, in its ADMIN bullet, that \"the crate\nmatches no masks anywhere\". Nothing in mimid-agent-irc matches a\nwildcard: `grep` finds no matcher, and every verb that Modern gives a\nmask compares exactly or ignores the parameter.\n\nWORK: one matcher beside `fold` in `names`, for the two wildcards IRC\nmasks use -- `*` for any run and `?` for one character -- compared under\nthe server's casemapping, which is `CASEMAPPING=ascii`.\n\nIt must be linear. The naive recursive form backtracks exponentially on\na mask like `*a*a*a*b` against a run of `a`s, and the input is a line\nfrom a socket. The greedy form with a single remembered star position\nhas no such case and needs no allocation beyond the two character\nvectors.\n\nUsed by mimid-1wgh.140.15 (WHO). Not needed by LIST, whose first\nparameter is a list of names rather than a mask (mimid-1wgh.140.14), nor\nby ADMIN or VERSION, where decision mimid-1wgh.142 settled that a target\nis this server, a nick here, or 402, with no mask matched.\n",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T18:42:11.000328632Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T18:52:17.43421524Z",
+  "closed_at": "2026-11-29T18:52:17.43421524Z",
+  "close_reason": "Landed: names::mask_matches, greedy with one remembered star so it is linear, compared under fold (CASEMAPPING=ascii). Unit-tested over * and ?, anchors, case, and the mask that makes the recursive form exponential.",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.140.16",
+      "depends_on_id": "mimid-1wgh.140",
+      "type": "parent-child",
+      "created_at": "2026-11-29T18:42:11.04495825Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

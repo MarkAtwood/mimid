@@ -308,6 +308,13 @@ const USER_METADATA_KEYS: [&str; 2] = ["display-name", "identity"];
 /// (mimid-jzdg).
 const CHANNEL_METADATA_KEYS: [&str; 1] = ["display-name"];
 
+/// The most users one `WHO <mask>` answers for (bead
+/// mimid-1wgh.140.15). A mask walks every channel this connection shows
+/// at once, where a channel's own WHO is bounded by that room; Modern
+/// allows the cut, since "Servers MAY filter or limit visible users
+/// replies arbitrarily".
+const MAX_WHO_MATCHES: usize = 200;
+
 /// What a connection may subscribe to, advertised as the capability's
 /// `max-subs` token. The spec bounds neither the list nor a key's
 /// length, so both bounds are this front end's.
@@ -500,7 +507,7 @@ impl Session {
             "MODE" => self.mode(line).await,
             "TOPIC" => self.topic(line).await,
             "NAMES" => self.names(line),
-            "LIST" => self.list(),
+            "LIST" => self.list(line),
             "WHO" => self.who_cmd(line),
             "WHOIS" => self.whois(line),
             "WHOWAS" => self.whowas(line),
@@ -1629,15 +1636,85 @@ impl Session {
         }
     }
 
-    fn list(&mut self) {
+    /// `LIST [<channel>{,<channel>}] [<elistcond>{,<elistcond>}]`
+    /// (Modern "LIST message"; bead mimid-1wgh.140.14): the channels
+    /// this connection shows, or only those named.
+    ///
+    /// The first parameter is a list of names and not a mask, so nothing
+    /// is matched here. The second is ELIST conditions, which a client
+    /// "MUST NOT submit ... unless the server has explicitly defined
+    /// support for that condition with the ELIST token"; this server
+    /// advertises no ELIST, so one is ignored. 321 RPL_LISTSTART is a
+    /// MAY and is not sent.
+    fn list(&mut self, line: &Line) {
+        let only: Vec<String> = line
+            .param(0)
+            .unwrap_or_default()
+            .split(',')
+            .filter(|name| !name.is_empty())
+            .map(fold)
+            .collect();
         let keys: Vec<Key> = self.channels.keys().cloned().collect();
         for key in keys {
             if let Some(shown) = self.room_shown(&key) {
+                if !only.is_empty() && !only.contains(&fold(&shown.channel)) {
+                    continue;
+                }
                 let count = shown.members.len().to_string();
                 self.numeric_cut("322", &[&shown.channel, &count, &shown.topic]);
             }
         }
         self.numeric("323", &["End of /LIST"]);
+    }
+
+    /// The visible users `mask` matches, each under the first channel
+    /// this connection shows them in ([`Session::who_cmd`]).
+    fn who_matching(&mut self, mask: &str) {
+        use crate::names::mask_matches;
+        let keys: Vec<Key> = self.channels.keys().cloned().collect();
+        let mut matched: Vec<(String, crate::names::Identity, bool)> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for key in keys {
+            let Some(shown) = self.room_shown(&key) else {
+                continue;
+            };
+            for (who, op) in shown.members {
+                if !seen.insert(who.uri.clone()) {
+                    continue;
+                }
+                if mask_matches(mask, &who.nick)
+                    || mask_matches(mask, &who.user)
+                    || mask_matches(mask, &who.host)
+                {
+                    matched.push((shown.channel.clone(), who, op));
+                }
+                if matched.len() >= MAX_WHO_MATCHES {
+                    break;
+                }
+            }
+            if matched.len() >= MAX_WHO_MATCHES {
+                break;
+            }
+        }
+        for (channel, who, op) in matched {
+            self.who_reply(&channel, &who, op);
+        }
+        if mask_matches(mask, SERVICE_NICK) {
+            let server = self.shared.server.clone();
+            let flags = format!("H{}", crate::names::BOT_MODE);
+            self.numeric(
+                "352",
+                &[
+                    "*",
+                    SERVICE_NICK,
+                    &server,
+                    &server,
+                    SERVICE_NICK,
+                    &flags,
+                    "0 the mimid service",
+                ],
+            );
+        }
     }
 
     fn who_reply(&mut self, channel: &str, who: &crate::names::Identity, op: bool) {
@@ -1657,6 +1734,23 @@ impl Session {
         );
     }
 
+    /// `WHO <mask>` (Modern "WHO message"): a channel this connection
+    /// shows lists its members, an exact nick or user URI answers for
+    /// that one, and a mask with a wildcard lists the visible users it
+    /// matches (bead mimid-1wgh.140.15).
+    ///
+    /// Modern defines the set a mask may draw from: "Visible users are
+    /// users who either aren't invisible (user mode +i) or have a common
+    /// channel with the requesting client." This server's 004 names `i`
+    /// as its only user mode, so every user is invisible and the visible
+    /// set is exactly the members of the channels this connection shows.
+    /// The service is in no channel and is listed anyway when the mask
+    /// matches its nick, since an exact `WHO mimid` already answers.
+    ///
+    /// Bounded by [`MAX_WHO_MATCHES`], because a mask walks every
+    /// channel at once where a channel's own WHO is bounded by that one
+    /// room. Modern allows it: "Servers MAY filter or limit visible
+    /// users replies arbitrarily."
     fn who_cmd(&mut self, line: &Line) {
         let mask = line.param(0).unwrap_or("*").to_owned();
         if let Some(key) = self.shown_room(&mask) {
@@ -1665,6 +1759,8 @@ impl Session {
                     self.who_reply(&shown.channel, who, *op);
                 }
             }
+        } else if mask.contains(['*', '?']) {
+            self.who_matching(&mask);
         } else {
             match self.who(&mask) {
                 Who::User(uri) => {
@@ -2718,6 +2814,13 @@ impl Session {
     /// servers, and naming them would describe mimid's topology to
     /// anything that asks (bead mimid-1wgh.140.1). Modern gives the
     /// command "Parameters: None", so nothing the client sent is read.
+    /// `LINKS` (bead mimid-1wgh.140.17): this agent, and nothing else.
+    ///
+    /// Modern gives LINKS "Parameters: None" -- RFC 2812's `[[<remote
+    /// server>] <server mask>]` is gone -- so a parameter is not part of
+    /// the command and is ignored rather than matched; this is not LIST's
+    /// case (mimid-1wgh.140.14). "Servers MAY omit some or all servers
+    /// on the network, including itself", and there is one to name.
     fn links(&mut self) {
         let server = self.shared.server.clone();
         self.numeric("364", &[&server, &server, "0 mimid-agent"]);
