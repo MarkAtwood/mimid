@@ -288,6 +288,31 @@ const SERVICE_CTCP: &[&str] = &[
 /// mimid-cr4a).
 const MAX_ERRMSG_QUERY: usize = 80;
 
+/// What a client is told when its CTCP to a peer cannot be carried
+/// (decision mimid-cr4a).
+///
+/// §4's SHOULD is about a client that *receives* an unexpected message;
+/// this is mimid declining to relay one, which no reference here speaks
+/// to, so the silence it replaced was this front end's own choice and
+/// not a SHOULD honoured. A query to the service nick already answers
+/// ERRMSG, and a peer target swallowing the same query was the harder
+/// asymmetry to defend.
+///
+/// A NOTICE from the service and not an ERRMSG, because an ERRMSG is a
+/// CTCP reply and would purport to come from the peer, who sent nothing:
+/// the same rule that stops this agent answering any CTCP on a contact's
+/// behalf.
+fn goes_nowhere(ctcp: &str, target: &str) -> String {
+    let shown: String = crate::render::no_ctcp(ctcp)
+        .chars()
+        .take(MAX_ERRMSG_QUERY)
+        .collect();
+    format!(
+        "{shown} was not sent to {target}: of the CTCP messages, a MIMI room \
+         carries ACTION as text and DCC SEND as an attachment, and nothing else"
+    )
+}
+
 /// An ERRMSG naming the query that failed and why (decision
 /// mimid-cr4a).
 ///
@@ -1250,9 +1275,16 @@ impl Session {
                 }
                 return;
             }
-            // Other CTCP to a user never reaches them (§4 "CTCP from the
-            // user").
-            (None, Who::User(_)) => return,
+            // Other CTCP to a user never reaches them, and the user who
+            // sent it is told so rather than left to guess (decision
+            // mimid-cr4a). No room is opened for it either: a query
+            // nothing can carry is not a reason to host a room.
+            (None, Who::User(_)) => {
+                if !notice && let Some(ctcp) = ctcp {
+                    self.ctcp_goes_nowhere(ctcp, target);
+                }
+                return;
+            }
             (None, Who::Unknown) => {
                 if !notice {
                     self.numeric("401", &[target, "No such nick/channel"]);
@@ -1277,9 +1309,16 @@ impl Session {
                 Some((verb, rest)) if verb.eq_ignore_ascii_case("ACTION") && !notice => {
                     format!("/me {rest}")
                 }
-                // Other CTCP never reaches a peer (§4 "CTCP from the
-                // user").
-                _ => return,
+                // Other CTCP never reaches a peer, and a query is
+                // answered to the client that asked (decision
+                // mimid-cr4a). A NOTICE is not: it is a reply already,
+                // and answering one would make a loop.
+                _ => {
+                    if !notice {
+                        self.ctcp_goes_nowhere(ctcp, target);
+                    }
+                    return;
+                }
             },
         };
         let store = self.store();
@@ -1827,6 +1866,13 @@ impl Session {
             }
         }
         self.numeric("315", &[&mask, "End of /WHO list"]);
+    }
+
+    /// Tells the user that their CTCP to `target` was not sent
+    /// ([`goes_nowhere`]; decision mimid-cr4a).
+    fn ctcp_goes_nowhere(&mut self, ctcp: &str, target: &str) {
+        let said = goes_nowhere(ctcp, target);
+        self.service_says(&said);
     }
 
     /// Takes the file a client offered with `DCC SEND` and sends it to

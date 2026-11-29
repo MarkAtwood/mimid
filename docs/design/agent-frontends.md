@@ -1107,7 +1107,7 @@ What still does not pass, and why each is different from CTCP:
 
 **What this exposes, and what it does not.** A peer can now put any CTCP
 in front of the user's client. It cannot get an answer back: an outgoing
-CTCP to a user is still dropped (**CTCP from the user**, below), so a
+CTCP to a user is still not sent (**CTCP from the user**, below), so a
 `VERSION` the client auto-answers goes no further than this agent and the
 client's build does not reach a stranger. The query-and-reply loop is
 broken on the way out, which is what makes the inbound direction
@@ -1121,9 +1121,21 @@ IRC front end is loopback or TLS by configuration either way. Decision
 bead records it.
 
 **CTCP from the user.** `ACTION` is sent as text starting `/me `, and text
-from peers that starts with `/me ` is shown as ACTION. Other CTCP to a
-nick is answered by the server (`VERSION`) or dropped; it never reaches a
-peer, so the client's version is not sent to strangers.
+from peers that starts with `/me ` is shown as ACTION; `DCC SEND` becomes
+an attachment of the room (bead mimid-mfl7). Other CTCP to a nick is
+answered by the server (`VERSION`) or not sent, so the client's version
+is not sent to strangers.
+
+Not sent is **said**, since decision mimid-cr4a: a NOTICE from the
+service names the query and says that a MIMI room carries only those two.
+`draft-oakley-irc-ctcp-02` §4's SHOULD is about a client that *receives*
+an unexpected message, so the silence this replaced was this front end's
+own choice rather than a SHOULD honoured -- and a service nick that
+answers ERRMSG while a peer target swallows the same query was the harder
+asymmetry to defend. It is a NOTICE and not an ERRMSG because an ERRMSG
+is a CTCP reply and would purport to come from the peer, who sent
+nothing. A CTCP in a NOTICE is never answered: it is a reply already, and
+answering one would loop.
 
 **Sending.** PRIVMSG to a channel or query is `Store::send` with
 `text/plain`. One line is far under `MAX_TEXT_LEN`

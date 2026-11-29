@@ -1848,6 +1848,45 @@ async fn the_service_answers_ctcp() {
         "{replies:#?}"
     );
 
+    // A CTCP to a peer that no MIMI room can carry is said rather than
+    // dropped (decision mimid-cr4a as extended): §4's SHOULD is about a
+    // client that receives an unexpected message, so this direction was
+    // never covered by it, and a service nick that answers ERRMSG while
+    // a peer target swallows the same query is the asymmetry it removes.
+    // It is a NOTICE from the service, not an ERRMSG, which would
+    // purport to come from the peer.
+    let peer = "mimi://far.example/u/zoe";
+    for query in ["VERSION", "TIME", "PING 1234", "SOURCE"] {
+        a.send(&format!("PRIVMSG {peer} :\x01{query}\x01")).await;
+        let said = a.sync().await;
+        let told: Vec<&Msg> = said
+            .iter()
+            .filter(|m| m.command == "NOTICE" && m.text().contains("was not sent"))
+            .collect();
+        assert_eq!(told.len(), 1, "{query}: {said:#?}");
+        assert!(told[0].source.starts_with("mimid!"), "{}", told[0].raw);
+        assert!(
+            told[0].text().contains(query.split(' ').next().unwrap()),
+            "it names the query: {}",
+            told[0].raw
+        );
+        // Nothing was sent to the peer, and no room was opened for it.
+        assert!(
+            said.iter().all(|m| m.command != "PRIVMSG"),
+            "{query}: {said:#?}"
+        );
+    }
+
+    // A CTCP in a NOTICE is a reply already, so it is never answered:
+    // answering one would loop.
+    a.send(&format!("NOTICE {peer} :\x01VERSION mine\x01"))
+        .await;
+    let said = a.sync().await;
+    assert!(
+        said.iter().all(|m| !m.text().contains("was not sent")),
+        "a reply is not answered: {said:#?}"
+    );
+
     alice.stop().await;
 }
 
