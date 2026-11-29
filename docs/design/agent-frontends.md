@@ -1113,12 +1113,19 @@ client's build does not reach a stranger. The query-and-reply loop is
 broken on the way out, which is what makes the inbound direction
 affordable.
 
-What remains is **DCC**. A peer can offer a file transfer, and a user who
-accepts has their *client* open a TCP connection to an address the peer
-chose, with this agent nowhere in it. That is the exposure this decision
-accepts; it is the user's client's decision to accept or refuse, and the
-IRC front end is loopback or TLS by configuration either way. Decision
-bead records it.
+What remained was **DCC**, and decision mimid-1wgh.169 closed it the same
+day: a peer's `DCC` is the one CTCP that does not pass. Its delimiters are
+shown as U+2401 (`render::no_dcc`), so the text is visible and the client
+cannot read it as a CTCP. A peer cannot have meant one -- a MIMI peer
+sending a file sends an attachment, which this front end offers the
+client over DCC itself from loopback (§7.30) -- and acting on one had the
+user's *client* open a TCP connection to an address the peer chose, with
+this agent nowhere in it. The filter runs on every line of a body, not
+only the first, because `text_lines` sends each piece as its own PRIVMSG
+and a later piece begins a body of its own on the wire. Filtering CTCP is
+ordinary: draft-oakley-irc-ctcp-02 §2 notes that "many servers implement
+optional filtering so that only the ACTION CTCP message can be sent to
+channels".
 
 **CTCP from the user.** `ACTION` is sent as text starting `/me `, and text
 from peers that starts with `/me ` is shown as ACTION; `DCC SEND` becomes

@@ -184,6 +184,43 @@ pub(crate) fn data(text: &str) -> String {
     text.replace('\0', "\u{2400}")
 }
 
+/// The CTCP command of `body`, where `body` is one.
+///
+/// draft-oakley-irc-ctcp-02 §2: `body = delim command [ SPACE params ] [
+/// delim ]`, so only a leading delimiter frames a CTCP, and `command` is
+/// "any octet except NUL, delim, CR, LF, and SPACE". The closing
+/// delimiter is not required: "software MUST accept incoming messages
+/// which lack it".
+fn ctcp_command(body: &str) -> Option<&str> {
+    let rest = body.strip_prefix('\x01')?;
+    let end = rest.find([' ', '\x01']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Peer text with a `DCC` CTCP made inert: its delimiters become U+2401,
+/// as [`no_ctcp`] does for a string that is not a message body.
+///
+/// A peer's CTCP reaches the user's client (decision mimid-bg3e), and
+/// `DCC` is the one message that does not, because a peer cannot have
+/// meant it: a MIMI peer sending a file sends an attachment, which this
+/// front end then offers the client over DCC itself, from loopback
+/// (§7.30; bead mimid-rv0v). A `DCC` in a peer's body is therefore
+/// confusion or bait, and acting on one has the user's *client* open a
+/// TCP connection to an address the peer chose with this agent nowhere
+/// in the path, which mimid-bg3e named as its own real cost.
+///
+/// Filtering CTCP is not novel: §2 notes that "many servers implement
+/// optional filtering so that only the ACTION CTCP message can be sent
+/// to channels". This filters one message in one direction and keeps the
+/// text visible rather than dropping it, so the user can see what was
+/// offered to them.
+fn no_dcc(line: &str) -> String {
+    match ctcp_command(line) {
+        Some(command) if command.eq_ignore_ascii_case("DCC") => line.replace('\x01', "\u{2401}"),
+        _ => line.to_owned(),
+    }
+}
+
 /// Peer text with its CTCP delimiters shown rather than passed: `\x01`
 /// as U+2401, over [`data`].
 ///
@@ -906,11 +943,15 @@ impl Session {
         time: u64,
     ) -> Vec<Out> {
         let text = data(body);
-        let lines: Vec<&str> = text
+        // A body is split into one line per piece, so a piece after the
+        // first begins a body of its own on the wire and would frame a
+        // CTCP there: `no_dcc` runs on every piece, not only the first.
+        let lines: Vec<String> = text
             .split('\n')
             .map(|l| l.strip_suffix('\r').unwrap_or(l))
             .flat_map(|l| l.split('\r'))
             .filter(|l| !l.is_empty())
+            .map(no_dcc)
             .collect();
         let mut common: Vec<(String, String)> = every.to_vec();
         if self.caps.server_time {
@@ -921,7 +962,7 @@ impl Session {
         for (i, line) in lines.iter().enumerate() {
             let (action, line) = match line.strip_prefix("/me ") {
                 Some(rest) if i == 0 && command == "PRIVMSG" => (true, rest),
-                _ => (false, *line),
+                _ => (false, line.as_str()),
             };
             let content = if i == 0 {
                 format!("{prefix}{line}")
@@ -1104,12 +1145,53 @@ mod tests {
         assert_eq!(server_time(1_500), "1970-01-01T00:00:01.500Z");
     }
 
+    /// A peer's DCC does not pass, and nothing else is touched
+    /// (decision mimid-bg3e as amended).
+    ///
+    /// Oracle: draft-oakley-irc-ctcp-02 §2's `body = delim command [
+    /// SPACE params ] [ delim ]`, so only a leading delimiter frames one
+    /// and the closing one is optional on an incoming message; commands
+    /// "are case-insensitive".
+    #[test]
+    fn a_peers_dcc_is_made_inert_and_nothing_else_is() {
+        assert_eq!(
+            no_dcc("\x01DCC SEND f 1 2\x01"),
+            "\u{2401}DCC SEND f 1 2\u{2401}"
+        );
+        // No closing delimiter, which §2 says must be accepted.
+        assert_eq!(no_dcc("\x01DCC SEND f 1 2"), "\u{2401}DCC SEND f 1 2");
+        assert_eq!(
+            no_dcc("\x01dcc chat x 1 2\x01"),
+            "\u{2401}dcc chat x 1 2\u{2401}"
+        );
+        assert_eq!(no_dcc("\x01DCC\x01"), "\u{2401}DCC\u{2401}");
+        // Every other CTCP passes, delimiters and all.
+        for passes in [
+            "\x01VERSION\x01",
+            "\x01ACTION waves\x01",
+            "\x01PING 1234\x01",
+            "\x01DCCX SEND f 1 2\x01",
+        ] {
+            assert_eq!(no_dcc(passes), passes);
+        }
+        // Not at the start of the body, so not a CTCP at all (§2).
+        assert_eq!(
+            no_dcc("look: \x01DCC SEND f 1 2\x01"),
+            "look: \x01DCC SEND f 1 2\x01"
+        );
+        assert_eq!(no_dcc("plain"), "plain");
+        assert_eq!(ctcp_command("\x01DCC SEND f"), Some("DCC"));
+        assert_eq!(ctcp_command("no delimiter"), None);
+    }
+
     /// Oracle: §4 "Text from peers is data": a peer cannot send CTCP.
     #[test]
     fn peer_text_cannot_carry_ctcp_or_nul() {
         // A peer's CTCP passes, delimiters and all, so the client
         // reads it as CTCP (Mark 2026-11-29). What does not pass is NUL
-        // and, by the callers, CR and LF.
+        // and, by the callers, CR and LF. `data` passes every
+        // delimiter, DCC included: `no_dcc` is what holds that one
+        // back, and the two are tested apart.
         assert_eq!(data("\x01DCC SEND x\x01"), "\x01DCC SEND x\x01");
         assert_eq!(data("\x01ACTION waves\x01"), "\x01ACTION waves\x01");
         assert_eq!(data("\x01VERSION\x01"), "\x01VERSION\x01");

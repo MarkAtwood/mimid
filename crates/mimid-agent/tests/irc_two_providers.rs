@@ -559,6 +559,37 @@ async fn summon_and_a_peers_ctcp_across_providers() {
     // CR and LF would write lines into the client's stream rather than a
     // message into its window, so each piece is a PRIVMSG of its own and
     // no second command is ever seen.
+    // DCC is the one CTCP a peer cannot have meant, so it does not pass:
+    // a MIMI peer sending a file sends an attachment, and acting on a
+    // peer's offer would have alice's own client dial an address bob
+    // chose. The text stays visible with its delimiters shown.
+    peer_says("\u{1}DCC SEND trap 2130706433 9999\u{1}").await;
+    let trap = ai
+        .until("the DCC offer", |m| {
+            m.command == "PRIVMSG" && m.text().contains("DCC SEND trap")
+        })
+        .await;
+    assert_eq!(
+        trap.text(),
+        "\u{2401}DCC SEND trap 2130706433 9999\u{2401}",
+        "{}",
+        trap.raw
+    );
+
+    // And on a later line of a body, which is a body of its own on the
+    // wire and would frame a CTCP there.
+    peer_says("look\n\u{1}DCC SEND trap2 2130706433 9999\u{1}").await;
+    let split_trap = ai
+        .until("the second line's offer", |m| {
+            m.command == "PRIVMSG" && m.text().contains("DCC SEND trap2")
+        })
+        .await;
+    assert!(
+        !split_trap.text().contains('\u{1}'),
+        "no delimiter survives: {}",
+        split_trap.raw
+    );
+
     peer_says("first\r\nQUIT :bye").await;
     ai.until("the first piece", |m| {
         m.command == "PRIVMSG" && m.text() == "first"

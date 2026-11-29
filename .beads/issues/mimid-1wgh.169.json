@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.169",
+  "title": "Decision: a peer's DCC is the one CTCP that does not pass",
+  "description": "Mark 2026-11-29, after \"i remember at the time how 'DCC CHAT' was\nconsidered 'private' because the irc opers couldnt see it. naive times\":\ndo the inbound DCC intercept.\n\nAMENDS mimid-bg3e, which decided full passthrough: a peer's CTCP reaches\nthe user's client, `\\x01` and all. DCC is the one message that now does\nnot. Its delimiters become U+2401, as `render::no_ctcp` already does for\na peer string that is not a message body, so the text stays visible and\nthe client cannot read it as a CTCP.\n\nWHY DCC AND NOTHING ELSE. A peer cannot have meant it. A MIMI peer\nsending a file sends an attachment, which this front end then offers the\nclient over DCC itself, from loopback (§7.30; bead mimid-rv0v). So a\n`DCC` in a peer's body is confusion or bait, and nothing is lost by\nmaking it inert -- unlike VERSION or PING, which a peer on some other\nbridge might genuinely have sent and whose worst case is a line of text.\n\nWHAT IT REMOVES. mimid-bg3e named its own real cost: \"A peer can offer a\nfile transfer, and a user who accepts has their client open a TCP\nconnection to an address the peer chose, with this agent nowhere in the\npath.\" That is the one part of passthrough where the agent's position --\nloopback, after a credential, with MLS under it -- buys the user nothing,\nbecause the connection does not go through the agent at all. It is also\nthe hazard that made DCC what it was: the transfer bypassed the server,\nwhich is why it was called private, and in exchange it went in plaintext\nover a direct connection and handed the peer the user's address.\n\nWHERE IT IS DONE, and the subtlety. `render::text_lines` splits a body\ninto one line per piece and sends each as its own PRIVMSG, so a piece\nafter the first begins a body of its own on the wire and would frame a\nCTCP there. The filter runs on every piece, not only the first.\n\ndraft-oakley-irc-ctcp-02 §2 is the oracle for what a CTCP is: `body =\ndelim command [ SPACE params ] [ delim ]`, so only a leading delimiter\nframes one -- a `\\x01DCC` in the middle of a line is already inert and is\nleft alone -- and the closing delimiter is not required, since \"software\nMUST accept incoming messages which lack it\". Commands \"are\ncase-insensitive\", so `dcc` is caught too.\n\nNOT NOVEL. §2: \"Many servers implement optional filtering so that only\nthe ACTION CTCP message can be sent to channels.\" This filters one\nmessage in one direction and keeps the text.\n\nSTILL TRUE of the outbound direction: a client's own `DCC SEND` to a\nchannel or a contact is taken and becomes an attachment (bead\nmimid-mfl7), and its address is checked against this connection's own\npeer or loopback before anything is read. That check is the mirror of\nthis one: neither direction acts on an address a peer chose.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-29T20:29:19.337571405Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-29T20:36:59.966208188Z",
+  "closed_at": "2026-11-29T20:36:59.966208188Z",
+  "close_reason": "Landed: render::no_dcc shows a peer's DCC delimiters as U+2401, on every line of a body rather than only the first, since text_lines sends each piece as its own PRIVMSG and a later piece begins a body of its own on the wire. draft-oakley-irc-ctcp-02 §2 is the oracle for what a CTCP is: only a leading delimiter frames one, the closing one is optional on an incoming message, and commands are case-insensitive. Unit-tested over the closing delimiter's absence, case, a verb that merely starts with DCC, a delimiter mid-line, and every other CTCP passing; and end to end across two providers, including a DCC on a body's second line. Verified to fail with the filter removed. mimid-bg3e carries the amendment and the design note says what passes and what does not.",
+  "labels": [
+    "irc"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.169",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-29T20:29:19.38827135Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
