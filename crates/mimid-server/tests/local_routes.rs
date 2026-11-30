@@ -778,3 +778,90 @@ async fn serving_key_material_is_logged_and_the_rows_are_not() {
     }
     assert!(checked > 0, "and there was something to check: {answer:#?}");
 }
+
+/// A statement runs, and the rooms the hub holds in memory follow it
+/// (bead mimid-1wgh.172.4).
+///
+/// This is the whole reason the write goes through the hub: a hub keeps
+/// every room it serves in memory, rebuilt once when it opens, so a
+/// write straight into the database would leave it serving the view from
+/// before until a restart.
+#[tokio::test]
+async fn a_statement_is_followed_by_the_rooms_the_hub_holds() {
+    let (_dir, hub, app) = fixture().await;
+    let group = build_group(&GroupSpec::valid_for(&hub), b"group-one");
+    assert_eq!(
+        call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let get = |path: &str| Request::get(path.to_owned()).body(Body::empty()).unwrap();
+    let listed: serde_json::Value =
+        serde_json::from_slice(&call(&app, get("/local/v1/rooms")).await.1).unwrap();
+    assert_eq!(listed["rooms"].as_array().unwrap().len(), 1);
+
+    // Delete the room's row underneath the hub.
+    let sql = |statement: &str| {
+        Request::post("/local/v1/danger/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "statement": statement }).to_string(),
+            ))
+            .unwrap()
+    };
+    let (status, body) = call(&app, sql("DELETE FROM room")).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["rows"], 1, "{answer:#?}");
+    assert_eq!(
+        answer["rooms"], 0,
+        "and the hub holds none afterwards: {answer:#?}"
+    );
+
+    // Which the hub's own answer agrees with, where before this went
+    // through the hub it would have kept serving the room.
+    let listed: serde_json::Value =
+        serde_json::from_slice(&call(&app, get("/local/v1/rooms")).await.1).unwrap();
+    assert_eq!(listed["rooms"].as_array().unwrap().len(), 0, "{listed:#?}");
+}
+
+/// What a statement costs another provider is said before it is believed
+/// (bead mimid-1wgh.172.4).
+#[tokio::test]
+async fn a_statement_naming_a_table_others_depend_on_is_warned_about() {
+    let (_dir, _hub, app) = fixture().await;
+    let sql = |statement: &str| {
+        Request::post("/local/v1/danger/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "statement": statement }).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let (status, body) = call(&app, sql("DELETE FROM room_event WHERE seq < 10")).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let warnings: Vec<&str> = answer["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap())
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:#?}");
+    assert!(
+        warnings[0].contains("out of window") && warnings[0].contains("nothing happened"),
+        "it says what the follower cannot tell apart: {warnings:#?}"
+    );
+
+    // And a table nothing outside this provider depends on is not
+    // warned about, so a warning means something.
+    let (status, body) = call(&app, sql("DELETE FROM client")).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["warnings"], serde_json::json!([]), "{answer:#?}");
+}

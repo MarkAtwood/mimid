@@ -30,6 +30,15 @@
 //!   command in its history. `provider-key --private` is older than that
 //!   rule and still prints to stdout (bead mimid-1wgh.172.3.1).
 //!
+//! - `danger sql <statement>`: run it against this provider's database
+//!   (bead mimid-1wgh.172.4). The server runs it through the hub, which
+//!   holds the lock every hub write holds and rebuilds its rooms
+//!   afterwards, so a running server is not left disagreeing with its
+//!   own database. The answer says the rows it changed, how many rooms
+//!   the hub then holds, and what each table it named costs another
+//!   provider or another user. The statement is never logged: it may
+//!   carry a verifier or a key.
+//!
 //! The answer's JSON body is printed as is, except that `dump <table>
 //! --to <file>` writes it there and prints where it went. A problem
 //! answer is an error, whose message carries the status and the problem
@@ -46,7 +55,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>]"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -115,6 +124,10 @@ enum Command {
         /// Where to write the answer, if anywhere.
         to: Option<PathBuf>,
     },
+    /// `danger sql <statement>`: run it against the database, through
+    /// the hub, so its rooms are rebuilt from what the database then
+    /// says (bead mimid-1wgh.172.4).
+    DangerSql(String),
 }
 
 impl Command {
@@ -152,6 +165,9 @@ impl Command {
                 table: table.clone(),
                 to: Some(PathBuf::from(to)),
             }),
+            [c, s, rest @ ..] if c == "danger" && s == "sql" && !rest.is_empty() => {
+                Ok(Self::DangerSql(rest.join(" ")))
+            }
             _ => Err(AdminError::Usage),
         }
     }
@@ -223,6 +239,10 @@ pub async fn run(
             let file = if to.is_some() { "?file=true" } else { "" };
             client.get(format!("{base}/dump/tables/{}{file}", segment(table)))
         }
+        Command::DangerSql(statement) => client
+            .post(format!("{base}/danger/sql"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "statement": statement }).to_string()),
     };
     let request = match token {
         Some(token) => request.bearer_auth(token.secret()),

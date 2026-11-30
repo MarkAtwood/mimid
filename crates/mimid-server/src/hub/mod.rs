@@ -376,29 +376,7 @@ impl Hub {
         requirements: HubRequirements,
     ) -> Result<Self, HubError> {
         let signing_key = HubSigningKey::load(&store).await?;
-        let mut rooms = BTreeMap::new();
-        for snapshot in store.rooms().await? {
-            let pending = store
-                .pending_proposals(&snapshot.room_id, snapshot.epoch)
-                .await?;
-            let room = rebuild(&snapshot, &pending, requirements.did_webvh)?;
-            // Bead mimid-jf20: a room stored before a policy was required
-            // keeps being served as it is.
-            if requirements.room_policy
-                && room
-                    .observer
-                    .component(mimi_room_policy::component_id::BASE_ROOM_POLICY)
-                    .is_none()
-            {
-                tracing::warn!(
-                    name: "open_room_kept",
-                    room_id = snapshot.room_id,
-                    "a stored room has no base_room_policy and stays an open room, \
-                     although new ones are refused"
-                );
-            }
-            rooms.insert(snapshot.room_id, room);
-        }
+        let rooms = rebuild_rooms(&store, requirements).await?;
         tracing::info!(
             name: "hub_rooms_rebuilt",
             rooms = rooms.len(),
@@ -1155,6 +1133,77 @@ impl Hub {
 /// `pending` proposals, in hub order (decision mimid-1wgh.6.6).
 /// [`Observer::from_group_info`] sets the leaf lifetime policy to Skip
 /// itself, so leaves that expired while the hub was down still load.
+impl Hub {
+    /// Runs `statement` against the database and rebuilds the rooms this
+    /// hub holds (bead mimid-1wgh.172.4). INVENTED, NOT FROM SPEC.
+    ///
+    /// Gives back the rows it changed and how many rooms this hub holds
+    /// afterwards.
+    ///
+    /// A hub keeps every room it serves in memory, rebuilt once when it
+    /// opens, so a write straight into the database would leave it
+    /// serving the view from before. That is why this is a method of the
+    /// hub's and not of the store's: it takes the lock that serializes
+    /// every hub write, runs the statement, and rebuilds the rooms from
+    /// what the database now says, all before another request is served.
+    /// An operator therefore cannot leave a running server disagreeing
+    /// with its own database -- what they can do is write something the
+    /// rebuild then refuses, which is a [`HubError::Rebuild`] and leaves
+    /// this hub with no rooms until the write is undone.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::Store`] if the statement cannot be run, and
+    /// [`HubError::Rebuild`] if a room no longer rebuilds afterwards.
+    pub async fn admin_statement(&self, statement: &str) -> Result<(u64, usize), HubError> {
+        let mut rooms = self.rooms.lock().await;
+        let changed = self.store.run_statement(statement).await?;
+        *rooms = rebuild_rooms(&self.store, self.requirements).await?;
+        tracing::info!(
+            name: "admin_statement_ran",
+            rows = changed,
+            rooms = rooms.len(),
+            tables = crate::store::dump::invariants(statement).len(),
+            "an operator ran a statement through the local listener and the hub's rooms \
+             were rebuilt"
+        );
+        Ok((changed, rooms.len()))
+    }
+}
+
+/// Every stored room rebuilt, as [`Hub::open_with_requirements`] does at
+/// start and [`Hub::admin_statement`] does again after a write that went
+/// round the hub.
+async fn rebuild_rooms(
+    store: &Store,
+    requirements: HubRequirements,
+) -> Result<BTreeMap<String, Room>, HubError> {
+    let mut rooms = BTreeMap::new();
+    for snapshot in store.rooms().await? {
+        let pending = store
+            .pending_proposals(&snapshot.room_id, snapshot.epoch)
+            .await?;
+        let room = rebuild(&snapshot, &pending, requirements.did_webvh)?;
+        // Bead mimid-jf20: a room stored before a policy was required
+        // keeps being served as it is.
+        if requirements.room_policy
+            && room
+                .observer
+                .component(mimi_room_policy::component_id::BASE_ROOM_POLICY)
+                .is_none()
+        {
+            tracing::warn!(
+                name: "open_room_kept",
+                room_id = snapshot.room_id,
+                "a stored room has no base_room_policy and stays an open room, \
+                 although new ones are refused"
+            );
+        }
+        rooms.insert(snapshot.room_id, room);
+    }
+    Ok(rooms)
+}
+
 fn rebuild(
     snapshot: &RoomSnapshot,
     pending: &[Vec<u8>],

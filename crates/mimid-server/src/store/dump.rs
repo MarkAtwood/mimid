@@ -140,3 +140,101 @@ impl Store {
         Ok(rows)
     }
 }
+
+/// What a table of this provider's costs to rewrite or drop rows from,
+/// for the tables where the answer is not "this provider's own
+/// bookkeeping" (bead mimid-1wgh.172.4).
+///
+/// Matched as a whole word in a statement's text, so it is a warning and
+/// not a promise. What each says is what another provider or another
+/// user cannot get back, since that is what an operator cannot see from
+/// their own side.
+pub const INVARIANTS: [(&str, &str); 7] = [
+    (
+        "room_event",
+        "the log a catch-up is served from. Deleting rows moves the line a follower can \
+         reach, and one asking past it is refused as out of window, which it cannot tell \
+         from a room where nothing happened",
+    ),
+    (
+        "room_fanout",
+        "every fanout of a room goes to every provider then in it, so a destination's \
+         received sequences are contiguous and a gap is detectable. A row dropped here \
+         gives that provider a gap it cannot close",
+    ),
+    (
+        "accepted_request",
+        "what answers a repeated request without relaying it. Cleared, a request replayed \
+         by a peer is relayed a second time",
+    ),
+    (
+        "key_package_claim",
+        "the record that a KeyPackage was claimed, which is the one-time property MLS \
+         rests on. Deleting a row lets the same KeyPackage be claimed twice",
+    ),
+    (
+        "provider_signing_key",
+        "the key peers check this provider's requests with. Replacing it makes every \
+         peer's cached selector wrong until the DNS record catches up",
+    ),
+    (
+        "hub_secret",
+        "the hub's own secret, from which its franking and its external-sender identity \
+         come; a room built against the old identity is no longer served by this hub",
+    ),
+    (
+        "room_provider_range",
+        "which range of a room each provider took part in, which the entitlement checks \
+         read. A wrong range serves a provider events from before it joined, or refuses \
+         it events it is entitled to",
+    ),
+];
+
+/// What `statement` was warned about, one line each.
+pub fn invariants(statement: &str) -> Vec<String> {
+    let lower = statement.to_lowercase();
+    let named = |name: &str| {
+        lower
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word == name)
+    };
+    INVARIANTS
+        .iter()
+        .filter(|(table, _)| named(table))
+        .map(|(table, cost)| format!("{table}: {cost}"))
+        .collect()
+}
+
+impl Store {
+    /// Runs `statement` in one transaction and gives back the rows it
+    /// changed (bead mimid-1wgh.172.4). INVENTED, NOT FROM SPEC.
+    ///
+    /// Whatever it is given, which may be several statements separated
+    /// by `;`. The count is of all of them: SQLite's `total_changes`
+    /// before and after, since a batch otherwise reports only its last
+    /// statement's.
+    ///
+    /// What stops it being reached by anyone but the operator is the
+    /// local listener's own authorization, and what keeps the hub's
+    /// in-memory rooms from going stale behind it is that the hub runs
+    /// it ([`crate::hub::Hub::admin_statement`]) while holding the lock
+    /// every hub write holds.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the statement cannot be run.
+    pub async fn run_statement(&self, statement: &str) -> Result<u64, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (before,): (i64,) = sqlx::query_as("SELECT total_changes()")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::raw_sql(AssertSqlSafe(statement.to_owned()))
+            .execute(&mut *tx)
+            .await?;
+        let (after,): (i64,) = sqlx::query_as("SELECT total_changes()")
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(u64::try_from(after.saturating_sub(before)).unwrap_or_default())
+    }
+}

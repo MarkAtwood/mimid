@@ -69,6 +69,11 @@
 //!   `result` `"revoked"`, or `"already-revoked"` for a token revoked
 //!   before; `404` (`no-such-token`) for an unknown id (bead mimid-v9co).
 //!
+//! - `POST /local/v1/danger/sql`: a statement run against this
+//!   provider's database, after which the hub's rooms are rebuilt from
+//!   what it now says, so a running server cannot be left disagreeing
+//!   with its own database (INVENTED, NOT FROM SPEC; bead
+//!   mimid-1wgh.172.4);
 //! - `GET /local/v1/dump/tables` and
 //!   `GET /local/v1/dump/tables/{table}`: every table of this
 //!   provider's database and the rows of one, for an operator looking at
@@ -216,6 +221,9 @@ pub fn router_with_signer(
         // mimid-1wgh.172.3). INVENTED, NOT FROM SPEC.
         .route("/local/v1/dump/tables", get(dump_tables))
         .route("/local/v1/dump/tables/{table}", get(dump_table))
+        // Writing anything, through the hub so its rooms do not go stale
+        // behind it (bead mimid-1wgh.172.4). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/danger/sql", post(danger_sql))
         .with_state(LocalState { hub, store, signer });
     match token {
         Some(token) => routes.layer(middleware::from_fn_with_state(
@@ -428,6 +436,29 @@ async fn dump_table(
     }
 }
 
+/// `POST /local/v1/danger/sql`: a statement run against the database,
+/// after which the hub's rooms are rebuilt from what it now says.
+///
+/// The answer carries the rows it changed, how many rooms the hub holds
+/// afterwards, and a line for each table it named that another provider
+/// or another user cannot get back the contents of. What is never
+/// recorded is the statement itself: the operator may have typed a
+/// verifier or a key into it, and a log is no place for one. So the
+/// event says what it touched and not what it said.
+async fn danger_sql(State(state): State<LocalState>, body: Json<DangerSql>) -> Response {
+    let Json(DangerSql { statement }) = body;
+    let warnings = crate::store::dump::invariants(&statement);
+    match state.hub.admin_statement(&statement).await {
+        Ok((rows, rooms)) => Json(serde_json::json!({
+            "rows": rows,
+            "rooms": rooms,
+            "warnings": warnings,
+        }))
+        .into_response(),
+        Err(error) => store_failure("run a statement", &error),
+    }
+}
+
 fn store_failure(what: &'static str, error: &(dyn std::error::Error + 'static)) -> Response {
     tracing::error!(name: "local_store_failed", what, error, "local control call failed");
     problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
@@ -513,6 +544,13 @@ async fn remove_user(
             problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")
         }
     }
+}
+
+/// The body of `POST /local/v1/danger/sql`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DangerSql {
+    statement: String,
 }
 
 /// The body of `POST /local/v1/users`.
