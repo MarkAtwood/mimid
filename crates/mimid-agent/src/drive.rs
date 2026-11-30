@@ -14,7 +14,16 @@
 //! | `do leave <room>` | leaves |
 //! | `do invites` | the invites waiting for this person |
 //! | `do accept <n>` / `do decline <n>` | answers one |
+//! | `do subject <room> <text...>` | sets the subject |
+//! | `do edit <room> <seq> <text...>` | edits one of this person's messages |
+//! | `do retract <room> <seq>` | retracts one |
+//! | `do react <room> <seq> <reaction>` | reacts to one |
+//! | `do unreact <room> <seq> <reaction>` | takes the reaction back |
 //! | `do changes [since]` | what has happened since a change number |
+//!
+//! A message is named by its room and its sequence number, which is
+//! what `do messages` shows: a store key is a ULID nobody wants to
+//! retype.
 //!
 //! Every command is one method the store already has, so this is a
 //! vocabulary and not behaviour. It is a POST on the endpoint the agent
@@ -121,6 +130,47 @@ pub(crate) enum Command {
         /// The invite's number.
         number: u64,
     },
+    /// Sets a room's subject.
+    Subject {
+        /// The room, by URI, key or name.
+        room: String,
+        /// The subject.
+        text: String,
+    },
+    /// Edits one of this person's own messages.
+    Edit {
+        /// The room it is in.
+        room: String,
+        /// Its sequence number in that room, as `messages` gives it.
+        seq: u64,
+        /// The new text.
+        text: String,
+    },
+    /// Retracts one of this person's own messages.
+    Retract {
+        /// The room it is in.
+        room: String,
+        /// Its sequence number.
+        seq: u64,
+    },
+    /// Reacts to a message.
+    React {
+        /// The room it is in.
+        room: String,
+        /// Its sequence number.
+        seq: u64,
+        /// The reaction, as the text MIMI carries.
+        reaction: String,
+    },
+    /// Takes a reaction back.
+    Unreact {
+        /// The room it is in.
+        room: String,
+        /// Its sequence number.
+        seq: u64,
+        /// The reaction.
+        reaction: String,
+    },
     /// What has happened since a change number.
     Changes {
         /// The last number already seen.
@@ -189,6 +239,14 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                         "text": message.body,
                         "at": message.accepted_at,
                         "deleted": message.deleted.is_some(),
+                        "reactions": message
+                            .reactions
+                            .iter()
+                            .map(|reaction| json!({
+                                "by": reaction.sender,
+                                "is": reaction.reaction,
+                            }))
+                            .collect::<Vec<Value>>(),
                     }))
                     .collect::<Vec<Value>>()
             ))
@@ -285,6 +343,74 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .map_err(|error| error.to_string())?;
             Ok(json!({"declined": true}))
         }
+        Command::Subject { room, text } => {
+            let key = find_room(endpoint, &room)?;
+            store
+                .set_subject(&key, &text)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"subject": text}))
+        }
+        Command::Edit { room, seq, text } => {
+            let message = find_message(endpoint, &room, seq)?;
+            let edited = store
+                .edit(&message, &text, mimid_agent_store::content::BodyType::Plain)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"seq": edited.seq, "text": edited.body}))
+        }
+        Command::Retract { room, seq } => {
+            let message = find_message(endpoint, &room, seq)?;
+            let gone = store
+                .retract(&message)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"seq": gone.seq, "retracted": true}))
+        }
+        Command::React {
+            room,
+            seq,
+            reaction,
+        } => {
+            let message = find_message(endpoint, &room, seq)?;
+            // No version: a driver reacts to the message as it stands,
+            // which is what a client does unless it is showing an edit.
+            let key = store.new_key();
+            store
+                .react(key.clone(), &message, None, &reaction)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"reacted": reaction, "key": key}))
+        }
+        Command::Unreact {
+            room,
+            seq,
+            reaction,
+        } => {
+            let message = find_message(endpoint, &room, seq)?;
+            // `Store::unreact` takes the reaction's key and not its
+            // text, so this finds the one this person sent with that
+            // text. A driver says "take back my thumbs up", which is
+            // the text; the key is the one `react` minted.
+            let key = {
+                let state = store.state();
+                let record = state
+                    .messages
+                    .get(&message)
+                    .ok_or_else(|| format!("no message {seq} any more"))?;
+                record
+                    .reactions
+                    .iter()
+                    .find(|r| r.reaction == reaction && r.sender == state.user)
+                    .map(|r| r.key.clone())
+                    .ok_or_else(|| format!("this person did not react {reaction}"))?
+            };
+            store
+                .unreact(&message, &key)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"unreacted": reaction}))
+        }
         Command::Changes { since } => {
             // The feed numbers every change and serves what came after a
             // number, so a driver polls this and keeps the last `at`.
@@ -325,6 +451,21 @@ fn find_room(endpoint: &Endpoint, named: &str) -> Result<String, String> {
         Some((key, _)) => Ok(key.clone()),
         None => Err(format!("no room called {named}")),
     }
+}
+
+/// A message's key, from its room and its sequence number.
+///
+/// By sequence number because that is what `do messages` shows and what
+/// a driver can read back; a store key is a ULID nobody wants to retype.
+fn find_message(endpoint: &Endpoint, room: &str, seq: u64) -> Result<String, String> {
+    let key = find_room(endpoint, room)?;
+    let state = endpoint.store.state();
+    state
+        .messages
+        .iter()
+        .find(|(_, message)| message.room == key && message.seq == seq)
+        .map(|(message_key, _)| message_key.clone())
+        .ok_or_else(|| format!("no message {seq} in {room}"))
 }
 
 /// Who a message is from: the user's URI, or the agent for a notice.
@@ -375,6 +516,30 @@ pub fn body(words: &[String]) -> Option<Value> {
         ["invites"] => json!({"do": "invites"}),
         ["accept", number] => json!({"do": "accept", "number": number.parse::<u64>().ok()?}),
         ["decline", number] => json!({"do": "decline", "number": number.parse::<u64>().ok()?}),
+        ["subject", room, text @ ..] if !text.is_empty() => {
+            json!({"do": "subject", "room": room, "text": text.join(" ")})
+        }
+        ["edit", room, seq, text @ ..] if !text.is_empty() => json!({
+            "do": "edit",
+            "room": room,
+            "seq": seq.parse::<u64>().ok()?,
+            "text": text.join(" "),
+        }),
+        ["retract", room, seq] => {
+            json!({"do": "retract", "room": room, "seq": seq.parse::<u64>().ok()?})
+        }
+        ["react", room, seq, reaction] => json!({
+            "do": "react",
+            "room": room,
+            "seq": seq.parse::<u64>().ok()?,
+            "reaction": reaction,
+        }),
+        ["unreact", room, seq, reaction] => json!({
+            "do": "unreact",
+            "room": room,
+            "seq": seq.parse::<u64>().ok()?,
+            "reaction": reaction,
+        }),
         ["changes"] => json!({"do": "changes"}),
         ["changes", since] => json!({"do": "changes", "since": since.parse::<u64>().ok()?}),
         _ => return None,

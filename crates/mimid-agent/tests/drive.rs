@@ -199,3 +199,92 @@ async fn a_dm_is_one_command_with_its_first_message() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// A subject, an edit, a retraction and a reaction, each named by the
+/// message's sequence number (bead mimid-1wgh.176).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    let bob_config = config(&server, BOB, dir, "bob", "invites = \"any\"\n");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+    let (a, b) = (alice.addr, bob.addr);
+
+    did(&alice_config, a, &["create", "room", BOB]).await;
+    common::until_store("bob to be in the room", &bob.store, |store| {
+        !store.state().rooms.is_empty()
+    })
+    .await;
+
+    // The subject, which both sides then carry.
+    did(
+        &alice_config,
+        a,
+        &["subject", "room", "the", "interop", "table"],
+    )
+    .await;
+    common::until_store("bob to see the subject", &bob.store, |store| {
+        store
+            .state()
+            .rooms
+            .values()
+            .any(|room| room.subject.as_deref() == Some("the interop table"))
+    })
+    .await;
+
+    // A message, then an edit of it by its number.
+    let sent = did(&alice_config, a, &["send", "room", "before"]).await;
+    let seq = sent["seq"].as_u64().unwrap().to_string();
+    let edited = did(&alice_config, a, &["edit", "room", &seq, "after"]).await;
+    assert_eq!(edited["text"], "after", "{edited:#?}");
+    common::until_store("bob to see the edit", &bob.store, |store| {
+        store
+            .state()
+            .messages
+            .values()
+            .any(|message| message.body == "after")
+    })
+    .await;
+
+    // bob reacts to it, by the same number on his side.
+    let rooms = did(&bob_config, b, &["rooms"]).await;
+    let uri = rooms[0]["uri"].as_str().unwrap().to_owned();
+    let reacted = did(&bob_config, b, &["react", &uri, &seq, "👍"]).await;
+    assert_eq!(reacted["reacted"], "👍", "{reacted:#?}");
+    common::until_store("alice to see the reaction", &alice.store, |store| {
+        store
+            .state()
+            .messages
+            .values()
+            .any(|message| !message.reactions.is_empty())
+    })
+    .await;
+    let messages = did(&alice_config, a, &["messages", "room"]).await;
+    let reactions = messages[0]["reactions"].as_array().unwrap();
+    assert_eq!(reactions.len(), 1, "{messages:#?}");
+    assert_eq!(reactions[0]["by"], BOB, "{reactions:#?}");
+    assert_eq!(reactions[0]["is"], "👍", "{reactions:#?}");
+
+    // And bob takes it back.
+    did(&bob_config, b, &["unreact", &uri, &seq, "👍"]).await;
+    common::until_store("alice to see it taken back", &alice.store, |store| {
+        store
+            .state()
+            .messages
+            .values()
+            .all(|message| message.reactions.is_empty())
+    })
+    .await;
+
+    // alice retracts her message, which both sides mark deleted.
+    let gone = did(&alice_config, a, &["retract", "room", &seq]).await;
+    assert_eq!(gone["retracted"], true, "{gone:#?}");
+    let messages = did(&alice_config, a, &["messages", "room"]).await;
+    assert_eq!(messages[0]["deleted"], true, "{messages:#?}");
+
+    bob.stop().await;
+    alice.stop().await;
+}

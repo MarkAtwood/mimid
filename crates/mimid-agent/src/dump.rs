@@ -31,8 +31,10 @@ pub enum DumpError {
         "usage: mimid-agent <config.toml> do rooms | messages <room> [n] | \
          create <name> [user...] | dm <user> [text...] | send <room> <text...> | \
          invite <room> <user...> | kick <room> <user...> | ban <room> <user> | \
-         leave <room> | invites | accept <n> | decline <n> | changes [since] \
-         [--at <address>]"
+         leave <room> | invites | accept <n> | decline <n> | \
+         subject <room> <text...> | edit <room> <seq> <text...> | \
+         retract <room> <seq> | react <room> <seq> <reaction> | \
+         unreact <room> <seq> <reaction> | changes [since] [--at <address>]"
     )]
     Usage,
     /// The answer could not be written.
