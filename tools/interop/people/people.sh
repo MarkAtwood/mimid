@@ -21,6 +21,11 @@
 #
 # Everything lives under $DIR (default /var/tmp/mimid-people), so a run
 # is thrown away by removing one directory.
+#
+# Each agent polls every 100 ms, which is only its fallback: an agent
+# syncs as soon as its server's EventSource names something its sync
+# reads. So the wait for a federated invite is the fanout crossing the
+# two providers, not this interval, and lowering it further buys little.
 set -euo pipefail
 
 DIR=${DIR:-/var/tmp/mimid-people}
@@ -98,7 +103,7 @@ user_uri = "mimi://$(domain_of "$side")/u/$who"
 token_file = "$DIR/people/$who/server-token"
 state_dir = "$DIR/people/$who/state"
 listen = "127.0.0.1:$port"
-sync_interval_ms = 500
+sync_interval_ms = 100
 key_packages = 5
 invites = "any"
 EOF

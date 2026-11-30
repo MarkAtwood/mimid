@@ -288,3 +288,88 @@ async fn a_message_is_edited_retracted_and_reacted_to_by_its_number() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// A file sent and written out again on the other side (bead
+/// mimid-1wgh.176).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_is_sent_and_written_out_on_the_other_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    let bob_config = config(&server, BOB, dir, "bob", "invites = \"any\"\n");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+    let (a, b) = (alice.addr, bob.addr);
+
+    did(&alice_config, a, &["create", "room", BOB]).await;
+    common::until_store("bob to be in the room", &bob.store, |store| {
+        !store.state().rooms.is_empty()
+    })
+    .await;
+
+    // A file on the machine the daemon runs on, sent with text beside
+    // it. The media type is guessed from the name.
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, b"the interop table's notes").unwrap();
+    let sent = did(
+        &alice_config,
+        a,
+        &["attach", "room", file.to_str().unwrap(), "have", "these"],
+    )
+    .await;
+    assert_eq!(sent["name"], "notes.txt", "{sent:#?}");
+    assert_eq!(sent["type"], "text/plain", "{sent:#?}");
+    assert_eq!(sent["bytes"], 25, "{sent:#?}");
+    let seq = sent["seq"].as_u64().unwrap().to_string();
+
+    // bob's side shows it beside the text, with its size and type.
+    common::until_store("bob to have the message", &bob.store, |store| {
+        store
+            .state()
+            .messages
+            .values()
+            .any(|message| !message.attachments.is_empty())
+    })
+    .await;
+    let rooms = did(&bob_config, b, &["rooms"]).await;
+    let uri = rooms[0]["uri"].as_str().unwrap().to_owned();
+    let messages = did(&bob_config, b, &["messages", &uri]).await;
+    let attachments = messages[0]["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 1, "{messages:#?}");
+    assert_eq!(attachments[0]["name"], "notes.txt", "{attachments:#?}");
+    assert_eq!(attachments[0]["type"], "text/plain", "{attachments:#?}");
+    assert_eq!(attachments[0]["bytes"], 25, "{attachments:#?}");
+    assert_eq!(messages[0]["text"], "have these", "{messages:#?}");
+
+    // And he writes it out, once his agent has fetched the content: an
+    // attachment arrives as a reference and the bytes follow.
+    let out = dir.join("got.txt");
+    let mut wrote = None;
+    for _ in 0..50 {
+        let words = ["fetch", &uri, &seq, out.to_str().unwrap()];
+        let said: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        let mut body = Vec::new();
+        let mut with_at = said.clone();
+        with_at.push("--at".to_owned());
+        with_at.push(b.to_string());
+        if mimid_agent::dump::drive(&bob_config, &with_at, &mut body)
+            .await
+            .is_ok()
+        {
+            wrote = Some(serde_json::from_slice::<Value>(&body).unwrap());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let wrote = wrote.expect("the attachment to arrive");
+    assert_eq!(wrote["bytes"], 25, "{wrote:#?}");
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        b"the interop table's notes",
+        "the bytes alice sent"
+    );
+
+    bob.stop().await;
+    alice.stop().await;
+}

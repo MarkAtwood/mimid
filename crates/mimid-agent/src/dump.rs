@@ -32,6 +32,7 @@ pub enum DumpError {
          create <name> [user...] | dm <user> [text...] | send <room> <text...> | \
          invite <room> <user...> | kick <room> <user...> | ban <room> <user> | \
          leave <room> | invites | accept <n> | decline <n> | \
+         attach <room> <file> [text...] | fetch <room> <seq> <to> | \
          subject <room> <text...> | edit <room> <seq> <text...> | \
          retract <room> <seq> | react <room> <seq> <reaction> | \
          unreact <room> <seq> <reaction> | changes [since] [--at <address>]"

@@ -14,6 +14,8 @@
 //! | `do leave <room>` | leaves |
 //! | `do invites` | the invites waiting for this person |
 //! | `do accept <n>` / `do decline <n>` | answers one |
+//! | `do attach <room> <file> [text...]` | sends a file with text beside it |
+//! | `do fetch <room> <seq> <to>` | writes a message's attachment out |
 //! | `do subject <room> <text...>` | sets the subject |
 //! | `do edit <room> <seq> <text...>` | edits one of this person's messages |
 //! | `do retract <room> <seq>` | retracts one |
@@ -130,6 +132,25 @@ pub(crate) enum Command {
         /// The invite's number.
         number: u64,
     },
+    /// Sends a file, with text beside it.
+    Attach {
+        /// The room, by URI, key or name.
+        room: String,
+        /// The file to read, on the machine the daemon runs on.
+        file: String,
+        /// Text to send with it.
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// Writes an attachment out to a file.
+    Fetch {
+        /// The room it is in.
+        room: String,
+        /// The message's sequence number.
+        seq: u64,
+        /// Where to write it.
+        to: String,
+    },
     /// Sets a room's subject.
     Subject {
         /// The room, by URI, key or name.
@@ -239,6 +260,16 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                         "text": message.body,
                         "at": message.accepted_at,
                         "deleted": message.deleted.is_some(),
+                        "attachments": message
+                            .attachments
+                            .iter()
+                            .map(|file| json!({
+                                "name": file.file_name,
+                                "type": file.media_type,
+                                "bytes": file.size,
+                                "blob": file.blob_id,
+                            }))
+                            .collect::<Vec<Value>>(),
                         "reactions": message
                             .reactions
                             .iter()
@@ -342,6 +373,69 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"declined": true}))
+        }
+        Command::Attach { room, file, text } => {
+            let key = find_room(endpoint, &room)?;
+            let path = std::path::Path::new(&file);
+            let content = std::fs::read(path).map_err(|error| format!("{file}: {error}"))?;
+            // The blob store is the agent's own: a file goes in it
+            // first, and the message names the blob.
+            let blobs = store
+                .blobs()
+                .ok_or_else(|| "this agent has no blob store".to_owned())?;
+            let info = blobs.put(&content).map_err(|error| error.to_string())?;
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let file = mimid_agent_store::action::OutgoingFile::new(
+                info.id.clone(),
+                media_type(&name),
+                mimid_agent_store::content::safe_filename(&name),
+            );
+            let message = store
+                .send_with(
+                    store.new_key(),
+                    &key,
+                    text.as_deref().unwrap_or_default(),
+                    std::slice::from_ref(&file),
+                    mimid_agent_store::record::MessageExpiry::default(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({
+                "seq": message.seq,
+                "blob": info.id,
+                "name": file.file_name,
+                "type": file.media_type,
+                "bytes": content.len(),
+            }))
+        }
+        Command::Fetch { room, seq, to } => {
+            let message_key = find_message(endpoint, &room, seq)?;
+            let (blob_id, name) = {
+                let state = store.state();
+                let message = state
+                    .messages
+                    .get(&message_key)
+                    .ok_or_else(|| format!("no message {seq} any more"))?;
+                let attachment = message
+                    .attachments
+                    .first()
+                    .ok_or_else(|| format!("message {seq} carries no attachment"))?;
+                (attachment.blob_id.clone(), attachment.file_name.clone())
+            };
+            let blobs = store
+                .blobs()
+                .ok_or_else(|| "this agent has no blob store".to_owned())?;
+            // None where the agent has not fetched it yet: an
+            // attachment arrives as a reference and the content follows.
+            let content = blobs
+                .get(&blob_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("{blob_id} is not here yet"))?;
+            std::fs::write(&to, &content).map_err(|error| format!("{to}: {error}"))?;
+            Ok(json!({"wrote": to, "bytes": content.len(), "name": name}))
         }
         Command::Subject { room, text } => {
             let key = find_room(endpoint, &room)?;
@@ -453,6 +547,28 @@ fn find_room(endpoint: &Endpoint, named: &str) -> Result<String, String> {
     }
 }
 
+/// A media type guessed from a file's name, so that a driver does not
+/// have to say one.
+///
+/// A short list and `application/octet-stream` for everything else: the
+/// receiving side shows what the sender said, and a driver sending a
+/// file at an interop table is sending one of these.
+fn media_type(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    let after = lower.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    match after {
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "json" => "application/json",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
 /// A message's key, from its room and its sequence number.
 ///
 /// By sequence number because that is what `do messages` shows and what
@@ -516,6 +632,19 @@ pub fn body(words: &[String]) -> Option<Value> {
         ["invites"] => json!({"do": "invites"}),
         ["accept", number] => json!({"do": "accept", "number": number.parse::<u64>().ok()?}),
         ["decline", number] => json!({"do": "decline", "number": number.parse::<u64>().ok()?}),
+        ["attach", room, file] => json!({"do": "attach", "room": room, "file": file}),
+        ["attach", room, file, text @ ..] if !text.is_empty() => json!({
+            "do": "attach",
+            "room": room,
+            "file": file,
+            "text": text.join(" "),
+        }),
+        ["fetch", room, seq, to] => json!({
+            "do": "fetch",
+            "room": room,
+            "seq": seq.parse::<u64>().ok()?,
+            "to": to,
+        }),
         ["subject", room, text @ ..] if !text.is_empty() => {
             json!({"do": "subject", "room": room, "text": text.join(" ")})
         }
