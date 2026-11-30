@@ -1,5 +1,33 @@
 # purple-mimi: a libpurple protocol plugin for MIMI through mimid
 
+> **DROPPED, Mark 2026-11-29.** There will be no MIMI-native libpurple
+> plugin. Adium and Pidgin reach a mimid host over a protocol they
+> already speak -- IRC today, XMPP once mimid-wmdj exists, JMAP Chat
+> through a client that speaks it -- which is option (d) of §2.2, the
+> one that costs nothing because the IRC front end already works with
+> Pidgin's built-in IRC over `PASS`. Epic mimid-s4oy is closed with
+> this; mimid-s4oy.12, which asked whether embedding mimid was too
+> heavy for the plugin, is closed as moot.
+>
+> **This note is kept and is still cited, so it is not a historical
+> curiosity.** Eight files of code and 27 beads point into it, and two
+> of its parts are load-bearing for what ships:
+>
+> - **§6.2 and decision PQ2, the state directory's lock.** The lock is
+>   in `mimid-agent-core` and the daemon takes it, so its reasoning
+>   moved to `agent-frontends.md` §10 on 2026-11-29 and `lock.rs` cites
+>   that. §6.2 below is kept as it was written; the section that is
+>   maintained is the other one. The takeover handshake of §6.3 was
+>   purple-mimi's and is not built.
+> - **§6.4, the stream's shutdown**, cited by `stream.rs`.
+>
+> What also survives is the embedder shape itself: decision
+> mimid-1wgh.39's mobile app still embeds mimid-agent-core and
+> mimid-agent-store in its own process, and §5.1's reasoning about why
+> the store is taken whole still applies to it. Only the libpurple
+> plugin is gone.
+
+
 Design note, 2026-11-21 and 2026-11-22, for Mark's review. Epic
 mimid-s4oy: step 1 (bead mimid-s4oy.1, §1), step 2 (bead mimid-s4oy.2,
 §2, decided by Mark in §3) and step 3 (bead mimid-s4oy.3, the design,
@@ -992,9 +1020,10 @@ and Pidgin 3 do not, so the lock is needed.
   over NFS is emulated with byte-range locks on Linux (*from memory*),
   and SQLite advises against network file systems anyway.
 
-The lock itself (the file, `try_lock`, the inode check) goes into
-mimid-agent-core's `StateDir`, held for the life of the `Agent` and the
-`Store` (decision PQ2). The daemon takes it too, so every embedder has
+**This section is history: its rationale is maintained in
+`agent-frontends.md` §10.** The lock itself (the file, `try_lock`, the
+inode check) went into mimid-agent-core's `StateDir`, held for the life
+of the `Agent` and the `Store` (decision PQ2). The daemon takes it too, so every embedder has
 it, and a user who points mimid-agent at Pidgin's state directory gets
 a clear refusal instead of corruption. The takeover protocol below stays
 in purple-mimi.

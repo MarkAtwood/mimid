@@ -3235,3 +3235,51 @@ mimid-1wgh.113.
   record's parent on both sides), mimid-server `tests/hub_parent_rooms.rs`
   (the hub's §5 rules and the cascade), mimi-mls `tests/safe_exporter.rs`
   (§4.4 itself).
+
+## 10. The state directory's lock (decision PQ2)
+
+Moved here on 2026-11-29 from `purple-mimi.md` §6.2, whose plugin was
+dropped the same day. The lock is in `mimid-agent-core` and the daemon
+takes it, so its reasoning belongs beside the agent's own design rather
+than in a note about a program that will not be written. `lock.rs`
+cites this section.
+
+**One holder of a state directory at a time, in any process.** Two
+agents on one directory would each hold the MLS groups in memory and
+diverge: one advances a group and drops the old epoch's secrets while
+the other still sends under it. SQLite's own locking keeps the file
+whole; it does not keep the MLS state consistent, because the
+divergence is in memory and both writes are valid SQLite.
+
+What the lock is:
+
+- An exclusive advisory lock on `<state_dir>/lock`, created 0600 if
+  missing and never deleted, taken without waiting
+  (`std::fs::File::try_lock`, which is `flock(2)` on Unix). A lock
+  belongs to the open file description, so two agents in one process
+  exclude each other too.
+- After taking it, the holder checks that the path still names the file
+  it locked, comparing device and inode. If the file was replaced
+  between opening and locking, it locks the new one instead; a symbolic
+  link at the path never names the file locked, so it is refused.
+- The only way to build an `Agent` is through the `StateLock` that owns
+  the locked file, and every database connection is dropped before the
+  lock is.
+
+What it does not cover, and these are the reasons someone reaches for
+it and is disappointed:
+
+- **It is advisory.** A program that opens `mimid.sqlite` without
+  taking the lock is not stopped. `mimid-agent danger ...` does take
+  it; `mimid-agent dump ...` reads without it, which a write-ahead log
+  makes safe, since a reader sees the last committed state.
+- **Not network file systems**, where `flock` may be emulated or
+  missing, and where SQLite advises against living anyway.
+- **No handshake.** A second agent is refused; it cannot ask the first
+  to let go. A takeover protocol was designed for purple-mimi
+  (`purple-mimi.md` §6.3) and is not built, because nothing that ships
+  needs it: the daemon is one process per state directory, and an
+  embedder that wants two decides for itself.
+- **The holder is not named.** A refused agent is told the directory is
+  in use and never by which process (Mark, 2026-11-22, decision
+  mimid-1wgh.90).

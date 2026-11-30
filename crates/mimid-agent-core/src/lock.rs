@@ -1,8 +1,8 @@
-//! The state directory's lock (docs/design/purple-mimi.md §6.2; decision
-//! PQ2): only one agent at a time, in any process, has `mimid.sqlite`
+//! The state directory's lock (docs/design/agent-frontends.md §10;
+//! decision PQ2): only one agent at a time, in any process, has `mimid.sqlite`
 //! open. Two agents on one directory would each hold the MLS groups in
 //! memory and diverge: one advances a group and deletes the old epoch's
-//! secrets while the other still sends under it (§6.1). SQLite's own
+//! secrets while the other still sends under it (§10). SQLite's own
 //! locking keeps the file whole, not the MLS state.
 //!
 //! The lock is an exclusive advisory lock on `<state_dir>/lock`
@@ -22,6 +22,11 @@
 //! and two writers of one directory are what this lock is for. Taking over an account from another
 //! process (a handshake that asks the holder to let go) is the
 //! embedder's: this module only refuses.
+//!
+//! Taking over a directory from another process -- a handshake that asks
+//! the holder to let go -- was designed for a libpurple plugin that was
+//! dropped (purple-mimi.md §6.3) and is not built: this module only
+//! refuses.
 //!
 //! A holder that has finished with the directory but cannot be sure every
 //! clone of the handle is gone calls [`StateLock::release`], which drops
@@ -162,7 +167,7 @@ impl StateLock {
     /// Whether `<state_dir>/lock` is still the file this lock holds: same
     /// device and inode. `false` once it was deleted or replaced, when a
     /// second agent could take a lock of its own (docs/design/
-    /// purple-mimi.md §6.5); the holder should then stop at once.
+    /// agent-frontends.md §10); the holder should then stop at once.
     #[must_use]
     pub fn intact(&self) -> bool {
         match (self.file.metadata(), std::fs::symlink_metadata(&self.path)) {
