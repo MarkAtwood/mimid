@@ -126,22 +126,37 @@ refusal.
 
 ## 4. Transport
 
-Open, and Mark's to settle. Two candidates:
+**A Unix domain socket** (Mark, 2026-11-29), in the filesystem under the
+state directory, mode 0600, with the agent's own file permissions as the
+whole of its authorization. The front end is a program the same user
+started on the same machine; there is no network, so there is no Host
+check, no CORS, no bearer token and no second credential path to get
+right.
 
-- **A Unix domain socket** under the state directory, 0600, with the
-  agent's own file permissions as the whole of its authorization. The
-  front end is a program the same user started; there is no network.
-- **Loopback HTTP with the local token**, which is what the agent's
-  client endpoint uses, after Mark's decision of 2026-11-16: loopback
-  HTTP and a token, not a socket. That decision was about *clients* --
-  a stock JMAP Chat client has to be able to reach it -- and a front
-  end is not a client, so the reasoning does not carry over by itself.
+The other candidate was loopback HTTP with the local token, which is
+what the agent's client endpoint uses after Mark's decision of
+2026-11-16 -- loopback HTTP and a token, not a socket. That decision was
+about *clients*: a stock JMAP Chat client has to be able to reach the
+endpoint, and a socket is not something a JMAP client can dial. A front
+end is not a client, so the reasoning does not carry over, and the
+simpler transport wins where it applies.
 
-A socket is simpler and has no Host check, no CORS, no bearer plumbing.
-HTTP is what the daemon already serves and would let a front end run on
-another host inside an administrative domain, which Mark has said he
-does not mind (2026-11-29: once the text is plaintext in process, he
-does not care if it is plaintext inside his admin domain).
+What the choice gives up, so that nobody is surprised by it later: a
+socket cannot be reached from another host. Mark has said he does not
+mind plaintext inside his own administrative domain (2026-11-29), so a
+front end on another machine is a thing someone may want. It stays
+possible -- `ssh -L`, `socat`, or any other tunnel presents the socket
+where it is needed -- but it is the operator's to arrange, and nothing
+in this protocol knows about it. If that becomes common, the answer is a
+second binding over HTTP, which is what mimid-live already is for the
+other boundary, and not a redesign of this one.
+
+Two practical notes. A socket path on Linux fits in about 108 bytes, so
+the path is the state directory's and short (`<state_dir>/frontend.sock`
+rather than anything nested); the agent refuses a path that will not
+fit, rather than truncating it. And the socket is in the filesystem and
+not in the abstract namespace, because the abstract namespace has no
+permissions and permissions are the authorization.
 
 ## 5. Order of work
 
@@ -173,8 +188,12 @@ lands.
 
 ## 6. Uncertainties
 
-- **The transport is not chosen** (§4). Everything else here holds
-  either way.
+- ~~The transport is not chosen.~~ Settled on 2026-11-29: a Unix domain
+  socket under the state directory (§4). What is still unsettled is what
+  the agent does when the socket's path is already there -- a stale file
+  from a killed daemon, or a daemon that is still running -- which is
+  the state lock's question in another place, and the lock is the
+  answer: take it first, then the socket is this daemon's to replace.
 - **Whether blob roots need a request at all** (§3.3 item 2). If
   attachment links are enough, one message disappears from the
   protocol; this has not been checked against what the IRC front end
