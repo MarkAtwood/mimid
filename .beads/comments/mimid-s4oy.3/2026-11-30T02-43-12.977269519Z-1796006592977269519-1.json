@@ -1,0 +1,7 @@
+{
+  "id": "1796006592977269519-1",
+  "issue_id": "mimid-s4oy.3",
+  "author": "Mark Atwood",
+  "text": "PQ1 is reopened, 2026-11-29: see mimid-s4oy.12. The design note's §5.1 reasoning holds for mimid-agent-core -- the outbox and the one-transaction acknowledgement are dangerous to redo -- but the case for taking mimid-agent-store whole is weaker for Pidgin specifically, because libpurple already is a conversation store with its own logs, and that crate's change feed, per-front-end ext maps, blob GC, credentials, push and retry policy exist because the daemon serves several front ends.\n\nNothing in the note is wrong; what is new is a measurement (about 52,000 lines embedded, of which 19,888 is spec layer no MIMI client escapes) and an option the note's §2.2 menu did not list.",
+  "created_at": "2026-11-30T02:43:12.977269519Z"
+}
