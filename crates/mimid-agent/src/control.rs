@@ -138,7 +138,31 @@ pub async fn sync(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ControlError> {
-    ask(at, state_dir, SYNC_PATH, true).await
+    post(at, state_dir, SYNC_PATH, None).await
+}
+
+/// A POST of `body` to `path`, as [`ask`] does a GET.
+async fn post(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ControlError> {
+    with(at, state_dir, path, true, body).await
+}
+
+/// Posts `body` to the driving path of the daemon at `at` (bead
+/// mimid-1wgh.176).
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub async fn drive(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, ControlError> {
+    post(at, state_dir, crate::drive::DRIVE_PATH, Some(body)).await
 }
 
 /// The live state of the daemon at `at`, authorised by the token in
@@ -154,12 +178,24 @@ pub async fn fetch(
     ask(at, state_dir, STATE_PATH, false).await
 }
 
-/// `path` at `at`, as a POST when `post`, with the local token.
+/// `path` at `at`, as a GET, with the local token.
 async fn ask(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
     path: &str,
     post: bool,
+) -> Result<serde_json::Value, ControlError> {
+    with(at, state_dir, path, post, None).await
+}
+
+/// `path` at `at`, as a POST when `post`, with `body` if any and the
+/// local token.
+async fn with(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+    post: bool,
+    body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, ControlError> {
     let token_file = state_dir.join(crate::token::TOKEN_FILE);
     let token = std::fs::read_to_string(&token_file).map_err(|source| ControlError::Token {
@@ -179,6 +215,13 @@ async fn ask(
         client.post(&url)
     } else {
         client.get(&url)
+    };
+    // The endpoint's extractor wants the type, not just the bytes.
+    let request = match body {
+        Some(body) => request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string()),
+        None => request,
     };
     let answer = request
         .bearer_auth(token.trim())

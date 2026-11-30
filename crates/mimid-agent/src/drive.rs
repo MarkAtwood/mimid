@@ -1,0 +1,382 @@
+//! `mimid-agent <config> do ...`: driving one local person directly
+//! (bead mimid-1wgh.176). INVENTED, NOT FROM SPEC.
+//!
+//! | Command | Does |
+//! |---|---|
+//! | `do rooms` | the rooms this person is in |
+//! | `do messages <room> [n]` | the last `n` messages of one |
+//! | `do create <name> [user...]` | hosts a room, inviting those users |
+//! | `do dm <user>` | the one-to-one room with that user, making it if needed |
+//! | `do send <room> <text...>` | talks |
+//! | `do invite <room> <user...>` | invites |
+//! | `do kick <room> <user...>` | removes |
+//! | `do ban <room> <user>` | bans |
+//! | `do leave <room>` | leaves |
+//! | `do invites` | the invites waiting for this person |
+//! | `do accept <n>` / `do decline <n>` | answers one |
+//! | `do changes [since]` | what has happened since a change number |
+//!
+//! Every command is one method the store already has, so this is a
+//! vocabulary and not behaviour. It is a POST on the endpoint the agent
+//! already serves (decision mimid-1wgh.172.6), so it needs no listener
+//! and no authorization of its own, and it reaches a *running* daemon:
+//! these are MLS operations and the daemon holds the keys.
+//!
+//! A room may be named by its URI, its store key or its name, because a
+//! driver knows the name it just used. A user is always a URI, which is
+//! what MIMI names. `do changes` is how to listen: the change feed
+//! numbers every change and serves what came after a number, so polling
+//! it is resumable without any streaming.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use mimid_agent_store::action::MemberChanges;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::http::Endpoint;
+
+/// The path this is served at.
+pub const DRIVE_PATH: &str = "/mimid/do";
+
+/// How many messages `do messages` gives without being asked.
+const MESSAGES: usize = 20;
+
+/// One driving command.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub(crate) enum Command {
+    /// The rooms this person is in.
+    Rooms,
+    /// The last `count` messages of one room.
+    Messages {
+        /// The room, by URI, key or name.
+        room: String,
+        /// How many, newest last.
+        #[serde(default)]
+        count: Option<usize>,
+    },
+    /// Hosts a room.
+    Create {
+        /// Its name.
+        name: String,
+        /// Users to invite.
+        #[serde(default)]
+        users: Vec<String>,
+    },
+    /// The one-to-one room with a user.
+    Dm {
+        /// The other user's URI.
+        user: String,
+        /// Text to send in it once it is there, since saying something
+        /// is why one opens a DM.
+        #[serde(default)]
+        then: Option<String>,
+    },
+    /// Sends a message.
+    Send {
+        /// The room, by URI, key or name.
+        room: String,
+        /// The text.
+        text: String,
+    },
+    /// Invites users to a room.
+    Invite {
+        /// The room.
+        room: String,
+        /// The users.
+        users: Vec<String>,
+    },
+    /// Removes users from a room.
+    Kick {
+        /// The room.
+        room: String,
+        /// The users.
+        users: Vec<String>,
+    },
+    /// Bans a user from a room.
+    Ban {
+        /// The room.
+        room: String,
+        /// The user.
+        user: String,
+    },
+    /// Leaves a room.
+    Leave {
+        /// The room.
+        room: String,
+    },
+    /// The invites waiting.
+    Invites,
+    /// Accepts one by its number.
+    Accept {
+        /// The invite's number.
+        number: u64,
+    },
+    /// Declines one by its number.
+    Decline {
+        /// The invite's number.
+        number: u64,
+    },
+    /// What has happened since a change number.
+    Changes {
+        /// The last number already seen.
+        #[serde(default)]
+        since: Option<u64>,
+    },
+}
+
+/// `POST /mimid/do` (see the module documentation).
+pub(crate) async fn post_do(
+    State(endpoint): State<Arc<Endpoint>>,
+    body: Json<Command>,
+) -> Response {
+    let Json(command) = body;
+    match run(&endpoint, command).await {
+        Ok(value) => Json(value).into_response(),
+        Err(message) => (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": message})),
+        )
+            .into_response(),
+    }
+}
+
+/// `command` against `endpoint`'s store, as the JSON to answer with.
+async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
+    let store = &endpoint.store;
+    match command {
+        Command::Rooms => {
+            let state = store.state();
+            Ok(json!(
+                state
+                    .rooms
+                    .iter()
+                    .map(|(key, room)| json!({
+                        "key": key,
+                        "uri": room.uri,
+                        "name": room.name,
+                        "status": room.status,
+                        "members": room
+                            .participants
+                            .iter()
+                            .map(|p| p.user.clone())
+                            .collect::<Vec<String>>(),
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+        Command::Messages { room, count } => {
+            let key = find_room(endpoint, &room)?;
+            let state = store.state();
+            let mut messages: Vec<&mimid_agent_store::record::Message> = state
+                .messages
+                .values()
+                .filter(|message| message.room == key)
+                .collect();
+            messages.sort_by_key(|message| message.seq);
+            let wanted = count.unwrap_or(MESSAGES);
+            let from = messages.len().saturating_sub(wanted);
+            Ok(json!(
+                messages[from..]
+                    .iter()
+                    .map(|message| json!({
+                        "seq": message.seq,
+                        "from": sender(&message.sender),
+                        "text": message.body,
+                        "at": message.accepted_at,
+                        "deleted": message.deleted.is_some(),
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+        Command::Create { name, users } => {
+            let room = store
+                .create_room(store.new_key(), &name, &users)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"key": room.key, "uri": room.uri, "name": room.name}))
+        }
+        Command::Dm { user, then } => {
+            let (room, made) = store
+                .open_direct(store.new_key(), &user)
+                .await
+                .map_err(|error| error.to_string())?;
+            let sent = match then {
+                Some(text) => Some(
+                    store
+                        .send(store.new_key(), &room.key, &text, &[])
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .seq,
+                ),
+                None => None,
+            };
+            Ok(json!({"key": room.key, "uri": room.uri, "made": made, "sent": sent}))
+        }
+        Command::Send { room, text } => {
+            let key = find_room(endpoint, &room)?;
+            let message = store
+                .send(store.new_key(), &key, &text, &[])
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"key": message.key, "seq": message.seq}))
+        }
+        Command::Invite { room, users } => {
+            let key = find_room(endpoint, &room)?;
+            let mut changes = MemberChanges::new();
+            changes.invite = users;
+            store
+                .change_members(&key, &changes)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"invited": true}))
+        }
+        Command::Kick { room, users } => {
+            let key = find_room(endpoint, &room)?;
+            store
+                .kick(&key, &users)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"kicked": true}))
+        }
+        Command::Ban { room, user } => {
+            let key = find_room(endpoint, &room)?;
+            store
+                .ban(store.new_key(), &key, &user, None, None)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"banned": true}))
+        }
+        Command::Leave { room } => {
+            let key = find_room(endpoint, &room)?;
+            store.leave(&key).await.map_err(|error| error.to_string())?;
+            Ok(json!({"left": true}))
+        }
+        Command::Invites => {
+            let state = store.state();
+            Ok(json!(
+                state
+                    .invites
+                    .iter()
+                    .map(|invite| json!({
+                        "number": invite.number,
+                        "from": invite.inviter,
+                        "room": invite.room,
+                        "name": invite.room_name,
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+        Command::Accept { number } => {
+            let key = store
+                .accept_invite(number)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"key": key}))
+        }
+        Command::Decline { number } => {
+            store
+                .decline_invite(number)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"declined": true}))
+        }
+        Command::Changes { since } => {
+            // The feed numbers every change and serves what came after a
+            // number, so a driver polls this and keeps the last `at`.
+            // `tooOld` means the log has moved past what was asked for
+            // and the driver should read the records again.
+            match store.changes_since(since.unwrap_or_default()) {
+                Ok(changes) => Ok(json!({
+                    "at": changes.last().map_or_else(|| store.last_seq(), |(seq, _)| *seq),
+                    "changes": changes
+                        .iter()
+                        .map(|(seq, change)| json!({
+                            "at": seq,
+                            "change": format!("{change:?}"),
+                        }))
+                        .collect::<Vec<Value>>(),
+                })),
+                Err(_) => Ok(json!({
+                    "at": store.last_seq(),
+                    "tooOld": true,
+                    "changes": Vec::<Value>::new(),
+                })),
+            }
+        }
+    }
+}
+
+/// A room's key, from a URI, a key or a name.
+fn find_room(endpoint: &Endpoint, named: &str) -> Result<String, String> {
+    let state = endpoint.store.state();
+    if state.rooms.contains_key(named) {
+        return Ok(named.to_owned());
+    }
+    let found = state
+        .rooms
+        .iter()
+        .find(|(_, room)| room.uri == named || room.name.as_deref() == Some(named));
+    match found {
+        Some((key, _)) => Ok(key.clone()),
+        None => Err(format!("no room called {named}")),
+    }
+}
+
+/// Who a message is from: the user's URI, or the agent for a notice.
+fn sender(sender: &mimid_agent_store::record::Sender) -> String {
+    match sender {
+        mimid_agent_store::record::Sender::User(user) => user.clone(),
+        mimid_agent_store::record::Sender::Agent => "(agent)".to_owned(),
+        // The enum is non-exhaustive, so a new arm is a name this
+        // driver has not heard of rather than a compile error.
+        other => format!("{other:?}"),
+    }
+}
+
+/// `do <words>` as the JSON body the endpoint takes, or `None` if the
+/// words are not a command.
+///
+/// The words are what an operator types, so they are forgiving: a room
+/// by URI, key or name; the text of `send` is everything after the
+/// room, unquoted.
+pub fn body(words: &[String]) -> Option<Value> {
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    Some(match w.as_slice() {
+        ["rooms"] => json!({"do": "rooms"}),
+        ["messages", room] => json!({"do": "messages", "room": room}),
+        ["messages", room, count] => {
+            json!({"do": "messages", "room": room, "count": count.parse::<usize>().ok()?})
+        }
+        ["create", name, users @ ..] => {
+            json!({"do": "create", "name": name, "users": users})
+        }
+        ["dm", user] => json!({"do": "dm", "user": user}),
+        ["dm", user, text @ ..] if !text.is_empty() => {
+            // A DM with text is two steps for the caller otherwise, and
+            // saying something is why one opens a DM.
+            json!({"do": "dm", "user": user, "then": text.join(" ")})
+        }
+        ["send", room, text @ ..] if !text.is_empty() => {
+            json!({"do": "send", "room": room, "text": text.join(" ")})
+        }
+        ["invite", room, users @ ..] if !users.is_empty() => {
+            json!({"do": "invite", "room": room, "users": users})
+        }
+        ["kick", room, users @ ..] if !users.is_empty() => {
+            json!({"do": "kick", "room": room, "users": users})
+        }
+        ["ban", room, user] => json!({"do": "ban", "room": room, "user": user}),
+        ["leave", room] => json!({"do": "leave", "room": room}),
+        ["invites"] => json!({"do": "invites"}),
+        ["accept", number] => json!({"do": "accept", "number": number.parse::<u64>().ok()?}),
+        ["decline", number] => json!({"do": "decline", "number": number.parse::<u64>().ok()?}),
+        ["changes"] => json!({"do": "changes"}),
+        ["changes", since] => json!({"do": "changes", "since": since.parse::<u64>().ok()?}),
+        _ => return None,
+    })
+}

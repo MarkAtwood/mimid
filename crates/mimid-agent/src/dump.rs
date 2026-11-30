@@ -26,9 +26,40 @@ pub enum DumpError {
     /// The running daemon could not be asked.
     #[error(transparent)]
     Live(#[from] control::ControlError),
+    /// The words are not a driving command.
+    #[error(
+        "usage: mimid-agent <config.toml> do rooms | messages <room> [n] | \
+         create <name> [user...] | dm <user> [text...] | send <room> <text...> | \
+         invite <room> <user...> | kick <room> <user...> | ban <room> <user> | \
+         leave <room> | invites | accept <n> | decline <n> | changes [since] \
+         [--at <address>]"
+    )]
+    Usage,
     /// The answer could not be written.
     #[error("writing the dump")]
     Io(#[from] std::io::Error),
+}
+
+/// Runs `do <args>` for `config`, writing to `out` (bead
+/// mimid-1wgh.176).
+///
+/// # Errors
+///
+/// [`DumpError`].
+pub async fn drive(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
+    // `--at <address>` may come last, as it does for `dump live`.
+    let (words, rest) = match args.iter().position(|word| word == "--at") {
+        Some(index) => (&args[..index], &args[index..]),
+        None => (args, &args[args.len()..]),
+    };
+    let Some(body) = crate::drive::body(words) else {
+        return Err(DumpError::Usage);
+    };
+    let at = live_address(config, rest)?;
+    let answer = control::drive(at, &config.state_dir, &body).await?;
+    serde_json::to_writer(&mut *out, &answer).map_err(std::io::Error::other)?;
+    out.write_all(b"\n")?;
+    Ok(())
 }
 
 /// Runs `dump <args>` for `config`, writing to `out`.

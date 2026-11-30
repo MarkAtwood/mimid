@@ -1,0 +1,201 @@
+//! `mimid-agent <config> do ...`: two local people driven directly
+//! (bead mimid-1wgh.176).
+//!
+//! This is the interop driver's own proof: one person hosts a room,
+//! invites another, they talk, the host kicks them, and both sides see
+//! what happened. Every command goes the way an operator would send it,
+//! through the endpoint and not through the store.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::path::Path;
+
+use common::{ALICE, BOB, Running, Server, server};
+use mimid_agent::Config;
+use serde_json::Value;
+
+/// A daemon's configuration for `user` in `<dir>/<name>-state`.
+fn config(server: &Server, user: &'static str, dir: &Path, name: &str, extra: &str) -> Config {
+    let token_file = dir.join(format!("{name}-server-token"));
+    std::fs::write(&token_file, format!("{}\n", server.tokens[user])).unwrap();
+    Config::parse(&format!(
+        r#"
+        server_url = "{}"
+        user_uri = "{user}"
+        token_file = "{}"
+        state_dir = "{}"
+        listen = "127.0.0.1:0"
+        sync_interval_ms = 100
+        key_packages = 3
+        {extra}
+        "#,
+        server.base,
+        token_file.display(),
+        dir.join(format!("{name}-state")).display(),
+    ))
+    .unwrap()
+}
+
+/// `do <words>` for `config`, against the daemon at `at`.
+async fn did(config: &Config, at: std::net::SocketAddr, words: &[&str]) -> Value {
+    let mut said: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    said.push("--at".to_owned());
+    said.push(at.to_string());
+    let mut out = Vec::new();
+    mimid_agent::dump::drive(config, &said, &mut out)
+        .await
+        .unwrap_or_else(|error| panic!("{words:?}: {error}"));
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_join_talk_and_are_kicked() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    // bob takes invites, so joining is one command on alice's side.
+    let bob_config = config(&server, BOB, dir, "bob", "invites = \"any\"\n");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+    let (a, b) = (alice.addr, bob.addr);
+
+    // Nobody is anywhere yet.
+    assert_eq!(
+        did(&alice_config, a, &["rooms"]).await,
+        serde_json::json!([])
+    );
+
+    // alice hosts a room and invites bob.
+    let made = did(&alice_config, a, &["create", "interop", BOB]).await;
+    assert_eq!(made["name"], "interop", "{made:#?}");
+
+    // bob is in it once his agent has taken the invite.
+    common::until_store("bob to be in the room", &bob.store, |store| {
+        !store.state().rooms.is_empty()
+    })
+    .await;
+    let rooms = did(&bob_config, b, &["rooms"]).await;
+    assert_eq!(rooms.as_array().unwrap().len(), 1, "{rooms:#?}");
+    assert!(
+        rooms[0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == ALICE),
+        "{rooms:#?}"
+    );
+
+    // They talk, each naming the room the way they know it: alice by
+    // the name she gave it, bob by its URI.
+    let sent = did(&alice_config, a, &["send", "interop", "hello", "bob"]).await;
+    assert!(sent["seq"].as_u64().is_some(), "{sent:#?}");
+    let uri = rooms[0]["uri"].as_str().unwrap().to_owned();
+    did(&bob_config, b, &["send", &uri, "hello", "alice"]).await;
+
+    // And each sees both messages.
+    for (config, at, who) in [(&alice_config, a, "alice"), (&bob_config, b, "bob")] {
+        let store = if who == "alice" {
+            &alice.store
+        } else {
+            &bob.store
+        };
+        common::until_store("both messages", store, |store| {
+            store.state().messages.len() >= 2
+        })
+        .await;
+        let room = if who == "alice" {
+            "interop"
+        } else {
+            uri.as_str()
+        };
+        let messages = did(config, at, &["messages", room]).await;
+        let texts: Vec<&str> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap())
+            .collect();
+        assert!(texts.contains(&"hello bob"), "{who}: {texts:?}");
+        assert!(texts.contains(&"hello alice"), "{who}: {texts:?}");
+        let from: Vec<&str> = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["from"].as_str().unwrap())
+            .collect();
+        assert!(
+            from.contains(&ALICE) && from.contains(&BOB),
+            "{who}: {from:?}"
+        );
+    }
+
+    // alice kicks bob, and his side sees that he is out.
+    did(&alice_config, a, &["kick", "interop", BOB]).await;
+    common::until_store("bob to be out", &bob.store, |store| {
+        store
+            .state()
+            .rooms
+            .values()
+            .all(|room| room.status != mimid_agent_store::record::RoomStatus::Active)
+    })
+    .await;
+
+    // The change feed is how a driver listens, and it has numbered
+    // everything that happened.
+    let changes = did(&alice_config, a, &["changes", "0"]).await;
+    assert!(
+        changes["at"].as_u64().unwrap() > 0,
+        "something happened: {changes:#?}"
+    );
+    assert!(
+        !changes["changes"].as_array().unwrap().is_empty(),
+        "{changes:#?}"
+    );
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dm_is_one_command_with_its_first_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    let bob_config = config(&server, BOB, dir, "bob", "invites = \"any\"\n");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+
+    // Opening a DM and saying something is one command, because saying
+    // something is why one opens a DM.
+    let dm = did(
+        &alice_config,
+        alice.addr,
+        &["dm", BOB, "are", "you", "there"],
+    )
+    .await;
+    assert_eq!(dm["made"], true, "{dm:#?}");
+    assert!(dm["sent"].as_u64().is_some(), "{dm:#?}");
+
+    // bob's side has the room and the message.
+    common::until_store("bob to have the message", &bob.store, |store| {
+        !store.state().messages.is_empty()
+    })
+    .await;
+    let rooms = did(&bob_config, bob.addr, &["rooms"]).await;
+    let uri = rooms[0]["uri"].as_str().unwrap().to_owned();
+    let messages = did(&bob_config, bob.addr, &["messages", &uri]).await;
+    assert_eq!(messages[0]["text"], "are you there", "{messages:#?}");
+    assert_eq!(messages[0]["from"], ALICE, "{messages:#?}");
+
+    // And opening it again is the same room, not a second one.
+    let again = did(&alice_config, alice.addr, &["dm", BOB]).await;
+    assert_eq!(again["made"], false, "{again:#?}");
+    assert_eq!(again["key"], dm["key"], "{again:#?}");
+
+    bob.stop().await;
+    alice.stop().await;
+}

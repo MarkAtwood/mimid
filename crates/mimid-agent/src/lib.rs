@@ -273,6 +273,7 @@ pub mod control;
 mod daemon;
 pub mod danger;
 pub mod didwebvh;
+pub mod drive;
 pub mod dump;
 mod http;
 mod https;

@@ -14,8 +14,12 @@
 //! - `POST /mimid/did-webvh/log`: a newer did:webvh log for the agent
 //!   (INVENTED, NOT FROM SPEC; see the `didwebvh` module);
 //! - `GET /mimid/state`: what a dump of the database cannot see, because
-//!   a running agent holds it in memory (INVENTED, NOT FROM SPEC; see the
-//!   `control` module).
+//!   a running agent holds it in memory, and `POST /mimid/sync`, which
+//!   makes it sync now (INVENTED, NOT FROM SPEC; see the `control`
+//!   module);
+//! - `POST /mimid/do`: one local person driven directly -- join, talk,
+//!   kick, DM, listen -- for an operator or a test (INVENTED, NOT FROM
+//!   SPEC; see the `drive` module).
 //!
 //! With `[jmap] enabled = false` there is no JMAP account: every route but
 //! the did:webvh log and the state answer `404` with an RFC 7807 body,
@@ -602,6 +606,8 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         // A forced sync, which is also how a crashed outbox is settled
         // (bead mimid-1wgh.172.2.1).
         .route(crate::control::SYNC_PATH, post(crate::control::post_sync))
+        // Driving one local person directly (bead mimid-1wgh.176).
+        .route(crate::drive::DRIVE_PATH, post(crate::drive::post_do))
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
         .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
         .with_state(Arc::clone(&endpoint));

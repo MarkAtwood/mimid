@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.176",
+  "title": "A direct driver for local people: mimid-agent do join, talk, kick, dm, listen",
+  "description": "Mark, 2026-11-29, racing towards the interop fest: an easy, direct way\nto make local people on a local mimid join, drop, kick, talk, listen and\nDM -- without IRC in the way. Claude is the one who will drive it.\n\nWHY NOT IRC: it works, but it puts a protocol, a client and a nick\nmapping between the operator and the action. For interop driving, the\naction is the point.\n\nWHAT IT IS: `mimid-agent \u003cconfig\u003e do \u003ccommand\u003e`, a POST on the endpoint\nthe agent already serves (decision mimid-1wgh.172.6), so it needs no new\nlistener and no new authorization. Every command is one method the store\nalready has (`action.rs`), so this adds a vocabulary and not behaviour.\n\nTHE VOCABULARY, chosen to be what a driver needs and nothing else:\n\n• `rooms`, `messages \u003croom\u003e`: what this person can see.\n• `create \u003cname\u003e [user...]`, `dm \u003cuser\u003e`: make a room.\n• `send \u003croom\u003e \u003ctext...\u003e`: talk.\n• `invite \u003croom\u003e \u003cuser...\u003e`, `kick \u003croom\u003e \u003cuser...\u003e`,\n  `ban \u003croom\u003e \u003cuser\u003e`, `leave \u003croom\u003e`: membership.\n• `invites`, `accept \u003cn\u003e`, `decline \u003cn\u003e`: the other side of an invite.\n• `changes [--since \u003cn\u003e]`: listen. The change feed already numbers every\n  change and serves what came after a number, so polling this is\n  resumable and needs no streaming.\n\nEASY MEANS FORGIVING: a room may be named by its URI, its key or its\nname, since a driver knows the name it just used. A user is a URI, since\nthat is what MIMI names.\n\nWHAT IT IS NOT: not a front end, not a client, and not a protocol. It is\nthe operator's hand on the store, which is why it lives beside `dump`\nand `danger` rather than beside the front ends.\n",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T01:37:45.602715056Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T01:37:45.602715056Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.176",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-30T01:37:45.645194655Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

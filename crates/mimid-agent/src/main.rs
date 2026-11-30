@@ -40,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(config_path) = args.next().map(PathBuf::from) else {
         bail!(
-            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ...]"
+            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ...]"
         );
     };
     let rest: Vec<String> = args
@@ -54,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
             "app-password" => Ok(mimid_agent::cli::app_password(&config, words, &mut out)?),
             "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out).await?),
             "danger" => Ok(mimid_agent::danger::danger(&config, words, &mut out)?),
+            "do" => Ok(mimid_agent::dump::drive(&config, words, &mut out).await?),
             "setup" => Ok(mimid_agent::cli::setup(
                 &config,
                 words,
@@ -62,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
             )?),
             _ => {
                 bail!(
-                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ...]"
+                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ...]"
                 )
             }
         };
