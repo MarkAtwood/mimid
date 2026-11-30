@@ -1550,3 +1550,184 @@ mod tests {
         store.close().await;
     }
 }
+
+impl Store {
+    /// Sets `user`'s display name, or clears it with `None` (bead
+    /// mimid-1wgh.172.5). INVENTED, NOT FROM SPEC: see
+    /// `0025_account_profile.sql` for why a provider has one at all.
+    ///
+    /// `false` where there is no such account.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the database cannot be written.
+    pub async fn set_display_name(
+        &self,
+        user: &str,
+        name: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query("UPDATE jmap_account SET display_name = ?1 WHERE user_uri = ?2")
+            .bind(name)
+            .bind(user)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Sets one of `user`'s attributes, or removes it with `None` (bead
+    /// mimid-1wgh.172.5). INVENTED, NOT FROM SPEC.
+    ///
+    /// `false` where there is no such account.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the database cannot be written, or if the
+    /// account's stored attributes are not a JSON object.
+    pub async fn set_attribute(
+        &self,
+        user: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT attributes FROM jmap_account WHERE user_uri = ?1")
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((text,)) = row else {
+            return Ok(false);
+        };
+        let mut attributes: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&text).map_err(|_| {
+                StoreError::Corrupt("an account's attributes are not a JSON object")
+            })?;
+        match value {
+            Some(value) => {
+                attributes.insert(key.to_owned(), serde_json::Value::from(value));
+            }
+            None => {
+                attributes.remove(key);
+            }
+        }
+        let encoded = serde_json::Value::Object(attributes).to_string();
+        sqlx::query("UPDATE jmap_account SET attributes = ?1 WHERE user_uri = ?2")
+            .bind(&encoded)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// `user`'s display name and attributes, or `None` where there is no
+    /// such account.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the database cannot be read.
+    pub async fn profile(
+        &self,
+        user: &str,
+    ) -> Result<Option<(Option<String>, String)>, StoreError> {
+        let row: Option<(Option<String>, String)> =
+            sqlx::query_as("SELECT display_name, attributes FROM jmap_account WHERE user_uri = ?1")
+                .bind(user)
+                .fetch_optional(&self.reader)
+                .await?;
+        Ok(row)
+    }
+}
+
+/// What deleting a local user removed, and what it left.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeletedUser {
+    /// Bearer tokens removed.
+    pub tokens: u64,
+    /// KeyPackages withdrawn.
+    pub key_packages: u64,
+    /// Clients removed.
+    pub clients: u64,
+    /// Claims against this user's KeyPackages, which are left: the
+    /// record that a one-time key was used outlives its owner.
+    pub claims_left: u64,
+    /// Rooms this provider still hosts that the user was in, which are
+    /// left: a room is an MLS group and not the user's property.
+    pub rooms_left: u64,
+}
+
+impl Store {
+    /// Deletes the local user `user` (bead mimid-1wgh.172.5). INVENTED,
+    /// NOT FROM SPEC.
+    ///
+    /// `None` where there is no such account. What it does, and does
+    /// not do, is the whole content of this method:
+    ///
+    /// - **Removed**: the account row, its bearer tokens, its clients
+    ///   and the KeyPackages those clients published. The KeyPackages
+    ///   go because a key nobody can use must not be handed out: a
+    ///   claim on one would give the claimant a Welcome to a device
+    ///   that is gone.
+    /// - **Left**: the claims already made against this user's
+    ///   KeyPackages, because that record is what stops a one-time key
+    ///   being claimed twice and it has to outlive the key's owner; and
+    ///   every room this provider hosts, because a room is an MLS group
+    ///   whose members are leaves in a tree, not rows owned by an
+    ///   account. Removing the user from those rooms is a Commit, which
+    ///   is `remove` and not this.
+    /// - **Not announced**: no other provider is told. There is no MIMI
+    ///   operation that says a user is gone, so a peer learns it from
+    ///   the next refusal.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] if the database cannot be written.
+    pub async fn delete_account(&self, user: &str) -> Result<Option<DeletedUser>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let account: Option<(String,)> =
+            sqlx::query_as("SELECT account_id FROM jmap_account WHERE user_uri = ?1")
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((account_id,)) = account else {
+            return Ok(None);
+        };
+        let mut gone = DeletedUser::default();
+        let (claims,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM key_package_claim WHERE user_uri = ?1")
+                .bind(user)
+                .fetch_one(&mut *tx)
+                .await?;
+        gone.claims_left = u64::try_from(claims).unwrap_or_default();
+        let (rooms,): (i64,) = sqlx::query_as("SELECT count(*) FROM room")
+            .fetch_one(&mut *tx)
+            .await?;
+        gone.rooms_left = u64::try_from(rooms).unwrap_or_default();
+
+        // The KeyPackages first, since they reference the clients.
+        let done = sqlx::query(
+            "DELETE FROM key_package WHERE client_id IN \
+             (SELECT client_id FROM client WHERE user_uri = ?1)",
+        )
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        gone.key_packages = done.rows_affected();
+        let done = sqlx::query("DELETE FROM client WHERE user_uri = ?1")
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
+        gone.clients = done.rows_affected();
+        let done = sqlx::query("DELETE FROM jmap_token WHERE account_id = ?1")
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+        gone.tokens = done.rows_affected();
+        sqlx::query("DELETE FROM jmap_account WHERE account_id = ?1")
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(gone))
+    }
+}

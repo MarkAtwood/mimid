@@ -149,7 +149,7 @@ impl Store {
 /// not a promise. What each says is what another provider or another
 /// user cannot get back, since that is what an operator cannot see from
 /// their own side.
-pub const INVARIANTS: [(&str, &str); 7] = [
+pub const INVARIANTS: [(&str, &str); 6] = [
     (
         "room_event",
         "the log a catch-up is served from. Deleting rows moves the line a follower can \
@@ -181,12 +181,6 @@ pub const INVARIANTS: [(&str, &str); 7] = [
         "hub_secret",
         "the hub's own secret, from which its franking and its external-sender identity \
          come; a room built against the old identity is no longer served by this hub",
-    ),
-    (
-        "room_provider_range",
-        "which range of a room each provider took part in, which the entitlement checks \
-         read. A wrong range serves a provider events from before it joined, or refuses \
-         it events it is entitled to",
     ),
 ];
 

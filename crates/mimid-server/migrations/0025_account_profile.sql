@@ -1,0 +1,33 @@
+-- A local user's display name and attributes (Mark 2026-11-29, bead
+-- mimid-1wgh.172.5).
+--
+-- INVENTED, NOT FROM SPEC. No MIMI draft gives a provider a user
+-- profile: protocol-07 has no profile operation, content-10 carries a
+-- sender's URI and nothing about them, and room-policy-04 is about
+-- roles in a room. A name in mimid before this is either the local name
+-- one user gave a contact (the agent's `Person::display_name`, which
+-- the IRC front end serves as the `display-name` metadata key) or a
+-- nick derived from the user URI. So these two columns are the first
+-- thing in the system that says what a user calls themselves rather
+-- than what someone else calls them.
+--
+-- WHAT THEY ARE FOR: an operator provisioning users on a provider they
+-- run -- a family server, a small host -- wants to set a name, and
+-- every front end wants somewhere to read one from. They also unblock
+-- two beads that are stuck for want of a published source: the IRC
+-- `display-name` key can only carry what this user called someone, and
+-- mimid-jzdg (avatars) is blocked because nothing anywhere holds an
+-- image for a user.
+--
+-- WHAT THEY ARE NOT: they are not served to other providers, and
+-- nothing reads them over the wire yet. A profile that crosses
+-- providers needs a MIMI mechanism that does not exist, which is filed
+-- as a `wg` bead rather than invented here.
+--
+-- `attributes` is a JSON object, as `meta.record` and `agent_state`
+-- already are in the agent's database: the keys an operator wants are
+-- not knowable in advance, and a column per key would be a migration
+-- per idea.
+ALTER TABLE jmap_account ADD COLUMN display_name TEXT;
+
+ALTER TABLE jmap_account ADD COLUMN attributes TEXT NOT NULL DEFAULT '{}';
