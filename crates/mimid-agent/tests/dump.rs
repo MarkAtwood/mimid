@@ -352,3 +352,75 @@ async fn the_live_view_answers_with_the_jmap_front_end_off() {
     assert_eq!(live["user"], ALICE, "{live:#?}");
     alice.stop().await;
 }
+
+/// `dump sync` makes the daemon sync now, which is also how an outbox
+/// entry left by a crash is settled (bead mimid-1wgh.172.2.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_sync_is_the_daemons_own_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let config = config(&server, dir);
+    let alice = Running::start(&config).await;
+
+    let words = ["sync".to_owned(), "--at".to_owned(), alice.addr.to_string()];
+    let mut out = Vec::new();
+    mimid_agent::dump::dump(&config, &words, &mut out)
+        .await
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["messages"], 0, "nothing to take in: {report:#?}");
+    assert_eq!(report["joined"], serde_json::json!([]), "{report:#?}");
+    assert_eq!(report["problems"], 0, "{report:#?}");
+
+    alice.stop().await;
+
+    // With no daemon there is nothing to ask, and the error says so
+    // rather than pretending a sync happened.
+    let mut out = Vec::new();
+    let error = mimid_agent::dump::dump(&config, &words, &mut out)
+        .await
+        .expect_err("no daemon")
+        .to_string();
+    assert!(error.contains("no running agent"), "{error}");
+    assert!(out.is_empty());
+}
+
+/// The sync path takes the same credential as every other path on that
+/// endpoint (bead mimid-1wgh.172.2.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_sync_needs_the_local_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let config = config(&server, dir);
+    let alice = Running::start(&config).await;
+    let url = format!(
+        "http://127.0.0.1:{}{}",
+        alice.addr.port(),
+        mimid_agent::control::SYNC_PATH
+    );
+    let client = reqwest::Client::new();
+    assert_eq!(client.post(&url).send().await.unwrap().status(), 401);
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth("not-the-token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(&url)
+            .bearer_auth(alice.token())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    alice.stop().await;
+}

@@ -11,7 +11,8 @@
 //! it gracefully.
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
 //! <name> | rotate-token` manages the credentials, `dump ...` reads the
-//! database out and `dump live` asks the running daemon, and `setup tls` asks
+//! database out, `dump live` asks the running daemon and `dump sync`
+//! makes it sync now, and `setup tls` asks
 //! before the agent may use `tailscale cert` ([`mimid_agent::cli`]).
 //!
 //! # Limitations

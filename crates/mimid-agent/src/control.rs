@@ -26,6 +26,9 @@ use serde_json::json;
 
 use crate::http::Endpoint;
 
+/// The path a forced sync is asked for at.
+pub const SYNC_PATH: &str = "/mimid/sync";
+
 /// The path this is served at.
 pub const STATE_PATH: &str = "/mimid/state";
 
@@ -61,6 +64,31 @@ pub(crate) async fn get_state(State(endpoint): State<Arc<Endpoint>>) -> Response
         "next_seq": state.next_seq,
     }))
     .into_response()
+}
+
+/// `POST /mimid/sync` (bead mimid-1wgh.172.2.1).
+///
+/// A sync is the daemon's own work -- it polls, decrypts and writes --
+/// so nothing offline can make one happen. It is also how an outbox
+/// entry left by a crash is settled: the agent finishes what is pending
+/// as part of a sync, which is why there is no separate replay command.
+pub(crate) async fn post_sync(State(endpoint): State<Arc<Endpoint>>) -> Response {
+    match endpoint.store.sync().await {
+        Ok(report) => Json(json!({
+            "messages": report.messages,
+            "joined": report.joined,
+            "pendingInvites": report.pending_invites,
+            "signals": report.signals,
+            "edits": report.edits,
+            "problems": report.problems.len(),
+        }))
+        .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 /// Why the live state could not be read.
@@ -100,6 +128,19 @@ pub enum ControlError {
     },
 }
 
+/// Asks the daemon at `at` to sync now, authorised by the token in
+/// `state_dir`.
+///
+/// # Errors
+///
+/// [`ControlError`].
+pub async fn sync(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+) -> Result<serde_json::Value, ControlError> {
+    ask(at, state_dir, SYNC_PATH, true).await
+}
+
 /// The live state of the daemon at `at`, authorised by the token in
 /// `state_dir`.
 ///
@@ -110,9 +151,19 @@ pub async fn fetch(
     at: std::net::SocketAddr,
     state_dir: &std::path::Path,
 ) -> Result<serde_json::Value, ControlError> {
-    let path = state_dir.join(crate::token::TOKEN_FILE);
-    let token = std::fs::read_to_string(&path).map_err(|source| ControlError::Token {
-        path: path.clone(),
+    ask(at, state_dir, STATE_PATH, false).await
+}
+
+/// `path` at `at`, as a POST when `post`, with the local token.
+async fn ask(
+    at: std::net::SocketAddr,
+    state_dir: &std::path::Path,
+    path: &str,
+    post: bool,
+) -> Result<serde_json::Value, ControlError> {
+    let token_file = state_dir.join(crate::token::TOKEN_FILE);
+    let token = std::fs::read_to_string(&token_file).map_err(|source| ControlError::Token {
+        path: token_file.clone(),
         source,
     })?;
     // Loopback by name, because the Host check wants a loopback name for
@@ -122,9 +173,14 @@ pub async fn fetch(
     } else {
         format!("127.0.0.1:{}", at.port())
     };
-    let url = format!("http://{host}{STATE_PATH}");
-    let answer = reqwest::Client::new()
-        .get(&url)
+    let url = format!("http://{host}{path}");
+    let client = reqwest::Client::new();
+    let request = if post {
+        client.post(&url)
+    } else {
+        client.get(&url)
+    };
+    let answer = request
         .bearer_auth(token.trim())
         .send()
         .await

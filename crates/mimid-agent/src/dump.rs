@@ -1,7 +1,12 @@
 //! `mimid-agent <config> dump ...`: the agent's own database read out,
-//! which [`mimid_agent_store::dump`] does, and `dump live`, which asks
-//! the running daemon what the database cannot say (the [`control`]
-//! module; beads mimid-1wgh.172.1, mimid-1wgh.172.6).
+//! which [`mimid_agent_store::dump`] does; `dump live`, which asks the
+//! running daemon what the database cannot say; and `dump sync`, which
+//! asks it to sync now (the [`control`] module; beads
+//! mimid-1wgh.172.1, mimid-1wgh.172.6, mimid-1wgh.172.2.1).
+//!
+//! A forced sync is also how an outbox entry left by a crash is
+//! settled, since the agent finishes what is pending as part of a
+//! sync. So there is no replay command.
 //!
 //! Where the files are, and where the daemon is, is what this adds: the
 //! configuration says both and the store reads no configuration.
@@ -32,6 +37,13 @@ pub enum DumpError {
 ///
 /// [`DumpError`].
 pub async fn dump(config: &Config, args: &[String], out: &mut dyn Write) -> Result<(), DumpError> {
+    if args.first().map(String::as_str) == Some("sync") {
+        let at = live_address(config, &args[1..])?;
+        let report = control::sync(at, &config.state_dir).await?;
+        serde_json::to_writer(&mut *out, &report).map_err(std::io::Error::other)?;
+        out.write_all(b"\n")?;
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("live") {
         let at = live_address(config, &args[1..])?;
         let state = control::fetch(at, &config.state_dir).await?;

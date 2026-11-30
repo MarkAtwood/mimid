@@ -599,6 +599,9 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         // INVENTED, NOT FROM SPEC (bead mimid-1wgh.172.6): see the
         // control module. What a dump of the database cannot see.
         .route(crate::control::STATE_PATH, get(crate::control::get_state))
+        // A forced sync, which is also how a crashed outbox is settled
+        // (bead mimid-1wgh.172.2.1).
+        .route(crate::control::SYNC_PATH, post(crate::control::post_sync))
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
         .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
         .with_state(Arc::clone(&endpoint));
