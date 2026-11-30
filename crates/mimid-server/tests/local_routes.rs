@@ -1193,3 +1193,96 @@ async fn a_local_user_has_a_name_and_attributes_and_can_be_deleted() {
     let users: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(users["users"], serde_json::json!([]), "{users:#?}");
 }
+
+/// A follower's own position, and the gap it knows about (bead
+/// mimid-1wgh.172.3.3).
+///
+/// The sequence a follower compares against does not come from inside a
+/// stored event -- `FanoutMessage` carries none -- but from the signed
+/// `mimi-fanout-sequence` header beside it, kept per room on
+/// `follower_room`. So the view reads `Store::follower_position` and not
+/// the events.
+#[tokio::test]
+async fn the_follower_view_says_where_it_is_and_what_is_missing() {
+    use mimid_server::store::{FanoutKind, NewFanout};
+    use sha2::{Digest, Sha256};
+
+    let (_dir, _hub, app) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = mimid_server::store::Store::open(&dir.path().join("mimid.sqlite"), &domain())
+        .await
+        .unwrap();
+    let room = "mimi://b.example/r/followed";
+    let hub = mimid_server::config::Domain::try_from("b.example".to_owned()).unwrap();
+    let fanout = |bytes: &'static [u8]| {
+        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let mut sender_msg_id = [0; 16];
+        sender_msg_id[..6].copy_from_slice(&1_700_000_000_000_u64.to_be_bytes()[2..]);
+        sender_msg_id[6..].copy_from_slice(&hash[..10]);
+        NewFanout {
+            bytes,
+            hash,
+            message_hash: Sha256::digest([b"inner ", bytes].concat()).into(),
+            sender_msg_id,
+            hub_timestamp: 1_700_000_000_000,
+            kind: FanoutKind::Application,
+            group_id: None,
+            welcome_refs: Vec::new(),
+        }
+    };
+
+    // Sequence 1 arrives, then 4: the follower learns it is missing 2.
+    store
+        .append_fanout_at(room, &hub, 1_700_000_000_100, &[fanout(b"one")], 1)
+        .await
+        .unwrap();
+    let appended = store
+        .append_fanout_at(room, &hub, 1_700_000_000_400, &[fanout(b"four")], 4)
+        .await
+        .unwrap();
+    assert_eq!(
+        appended.gap_from,
+        Some(2),
+        "the delivery itself reveals the gap: {appended:#?}"
+    );
+
+    // The view says so, against the same store the routes read.
+    let position = store.follower_position(room).await.unwrap().unwrap();
+    assert_eq!(position.highest, 4, "{position:#?}");
+    assert_eq!(position.gap_from, Some(2), "{position:#?}");
+    assert!(!position.unfillable, "{position:#?}");
+
+    let followers = store.followers().await.unwrap();
+    assert_eq!(followers.len(), 1, "{followers:#?}");
+    let view = &followers[0];
+    assert_eq!(view["room"], room, "{view:#?}");
+    assert_eq!(view["hub"], "b.example", "{view:#?}");
+    assert_eq!(view["highestFanoutSeq"], 4, "{view:#?}");
+    assert_eq!(view["gapFrom"], 2, "{view:#?}");
+    assert_eq!(view["gapUnfillable"], false, "{view:#?}");
+
+    // And once the hub says the range is older than it holds, the view
+    // carries that too: it is the thing the design exists to surface,
+    // because retrying cannot help.
+    assert!(store.mark_gap_unfillable(room).await.unwrap());
+    let followers = store.followers().await.unwrap();
+    assert_eq!(followers[0]["gapUnfillable"], true, "{:#?}", followers[0]);
+
+    // A room with no numbered fanout reads 0, which is "nothing to
+    // compare against" and not "the hub is at zero".
+    let other = "mimi://b.example/r/unnumbered";
+    store
+        .append_fanout(other, &hub, 1_700_000_000_500, &[fanout(b"plain")])
+        .await
+        .unwrap();
+    let followers = store.followers().await.unwrap();
+    let unnumbered = followers
+        .iter()
+        .find(|row| row["room"] == other)
+        .unwrap_or_else(|| panic!("{followers:#?}"));
+    assert_eq!(unnumbered["highestFanoutSeq"], 0, "{unnumbered:#?}");
+    assert!(unnumbered["gapFrom"].is_null(), "{unnumbered:#?}");
+
+    let _ = app;
+    store.close().await;
+}

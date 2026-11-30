@@ -55,8 +55,11 @@
 //!   with whether those runs are one unbroken stretch; `views
 //!   retention`: how far back the hub log and the follower log still
 //!   reach; `views followers`: what this server holds as a follower of
-//!   other providers' rooms (bead mimid-1wgh.172.3.2). The directory has
-//!   no view here because it is served to anyone at
+//!   other providers' rooms, and where it is in each room's fanout --
+//!   the highest sequence it holds, the first it knows is missing, and
+//!   whether the hub has said that range is older than it keeps (beads
+//!   mimid-1wgh.172.3.2, mimid-1wgh.172.3.3). The directory has no view
+//!   here because it is served to anyone at
 //!   `/.well-known/mimi-protocol-directory`.
 //!
 //! The answer's JSON body is printed as is, except that `dump <table>

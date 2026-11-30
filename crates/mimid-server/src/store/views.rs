@@ -13,14 +13,26 @@
 //!   [`crate::directory::DIRECTORY_PATH`] with no authorization
 //!   (protocol-07 §5.1), so it is one `curl` away and an admin route
 //!   for it would be a second way to be wrong about it.
-//! - **A follower's missing ranges** cannot be computed. A hub's own
-//!   log carries `room_event.fanout_seq`, and `room_fanout` has a row
-//!   per sequence per destination, so the hub side can say exactly what
-//!   it holds for whom. `follower_event` keeps no fanout sequence of
-//!   its own: a row is the FanoutMessage as received, deduplicated by
-//!   hash. So this server, as a follower, cannot say from its tables
-//!   which sequences it never saw (bead mimid-1wgh.172.3.3). What
-//!   [`Store::followers`] gives is what is there.
+//! - **The directory**, as above.
+//!
+//! A follower's own position *is* here, which an earlier version of
+//! this module said was impossible (bead mimid-1wgh.172.3.3). The
+//! reasoning was wrong in two places and both are worth stating,
+//! because each is a thing to get right when reading this code:
+//!
+//! - **`FanoutMessage` carries no sequence**, so looking inside a
+//!   stored event for one finds nothing. protocol-07 §5.5 has
+//!   `timestamp` and the MLSMessage. The sequence arrives *beside* the
+//!   message, in the signed `mimi-fanout-sequence` header of
+//!   `POST /notify/{roomId}` (decision mimid-1wgh.104,
+//!   mimi-catchup.md §4), because it is a property of the delivery and
+//!   not of the message.
+//! - **It is kept per room, not per event.** `follower_room` carries
+//!   `highest_fanout_seq`, `gap_from` and `gap_unfillable` (migration
+//!   0023, bead mimid-1wgh.37.104.4), which is the right shape: a room
+//!   is current, behind by a known amount, or behind by an amount
+//!   nobody can supply. `follower_event` has no sequence because an
+//!   event is not what the sequence numbers.
 
 use serde_json::{Value, json};
 
@@ -218,6 +230,11 @@ impl Store {
             .bind(&room_id)
             .fetch_one(&self.reader)
             .await?;
+            // Where this follower is in the room's fanout, which is
+            // the answer to what it is missing: a sequence it holds, a
+            // first sequence known to be absent, and whether the hub
+            // has said that range is older than it keeps.
+            let position = self.follower_position(&room_id).await?;
             out.push(json!({
                 "room": room_id,
                 "hub": hub_domain,
@@ -228,6 +245,9 @@ impl Store {
                 // What retention has already taken from this room, so
                 // that `events` is read against what there was.
                 "swept": gone,
+                "highestFanoutSeq": position.as_ref().map(|p| p.highest),
+                "gapFrom": position.as_ref().and_then(|p| p.gap_from),
+                "gapUnfillable": position.as_ref().is_some_and(|p| p.unfillable),
             }));
         }
         Ok(out)
