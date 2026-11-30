@@ -6,26 +6,39 @@
 # certificates: the point is the action.
 #
 # Usage:
-#   ./people.sh up alice bob carol     start the provider and those people
+#   ./people.sh up alice bob           start one provider and those people
+#   ./people.sh up alice b:bob         alice on a.example, bob on b.example
 #   ./people.sh do alice rooms         one command for one person
 #   ./people.sh do alice send room hi  anything `do` takes
-#   ./people.sh admin users            anything `mimid admin` takes
+#   ./people.sh admin a users          anything `mimid admin` takes, per provider
 #   ./people.sh down                   stop everything, keep the state
 #   ./people.sh clean                  stop everything and remove it
+#
+# A name may be prefixed with the provider it belongs to: `a:alice` or
+# `b:bob`, and a bare name means `a`. Naming anyone on `b` starts the
+# second provider as well and lists each in the other's `[peers]`, so a
+# room with people from both is federated traffic over loopback.
 #
 # Everything lives under $DIR (default /var/tmp/mimid-people), so a run
 # is thrown away by removing one directory.
 set -euo pipefail
 
 DIR=${DIR:-/var/tmp/mimid-people}
-DOMAIN=${DOMAIN:-a.example}
-SERVER_PORT=${SERVER_PORT:-18601}
-LOCAL_PORT=${LOCAL_PORT:-18602}
+A_DOMAIN=${A_DOMAIN:-a.example}
+B_DOMAIN=${B_DOMAIN:-b.example}
+A_PORT=${A_PORT:-18601}
+A_LOCAL_PORT=${A_LOCAL_PORT:-18602}
+B_PORT=${B_PORT:-18701}
+B_LOCAL_PORT=${B_LOCAL_PORT:-18702}
 AGENT_PORT_BASE=${AGENT_PORT_BASE:-18610}
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 BIN=${BIN:-$ROOT/target/debug}
-SERVER_CONFIG=$DIR/server.toml
-TOKEN_FILE=$DIR/local-token
+
+# Which provider a side is: `a` or `b`.
+domain_of() { case $1 in b) printf '%s' "$B_DOMAIN";; *) printf '%s' "$A_DOMAIN";; esac; }
+port_of() { case $1 in b) printf '%s' "$B_PORT";; *) printf '%s' "$A_PORT";; esac; }
+local_port_of() { case $1 in b) printf '%s' "$B_LOCAL_PORT";; *) printf '%s' "$A_LOCAL_PORT";; esac; }
+config_of() { printf '%s/%s/server.toml' "$DIR" "$1"; }
 
 say() { printf '%s\n' "$*" >&2; }
 
@@ -34,47 +47,71 @@ build() {
   (cd "$ROOT" && cargo build -p mimid-server -p mimid-agent)
 }
 
-# The provider: plain HTTP on loopback, with the control listener on so
-# that `mimid admin` can make users and mint their tokens.
+# A provider: plain HTTP on loopback, with the control listener on so
+# that `mimid admin` can make users and mint their tokens. `peer` is the
+# other side's letter when there is one, which puts each in the other's
+# [peers] and turns provider authentication down to observe: these are
+# loopback addresses with no certificates and no DNS.
 write_server_config() {
-  mkdir -p "$DIR"
-  if [ ! -f "$TOKEN_FILE" ]; then
-    openssl rand -hex 32 > "$TOKEN_FILE"
-    chmod 600 "$TOKEN_FILE"
+  local side=$1 peer=${2:-}
+  local token_file=$DIR/$side/local-token
+  mkdir -p "$DIR/$side"
+  if [ ! -f "$token_file" ]; then
+    openssl rand -hex 32 > "$token_file"
+    chmod 600 "$token_file"
   fi
-  cat > "$SERVER_CONFIG" <<EOF
-domain = "$DOMAIN"
-listen = "127.0.0.1:$SERVER_PORT"
-base_url = "http://127.0.0.1:$SERVER_PORT"
-database = "$DIR/server/mimid.sqlite"
-local_listen = "127.0.0.1:$LOCAL_PORT"
-local_token = "$(cat "$TOKEN_FILE")"
+  {
+    cat <<EOF
+domain = "$(domain_of "$side")"
+listen = "127.0.0.1:$(port_of "$side")"
+base_url = "http://127.0.0.1:$(port_of "$side")"
+database = "$DIR/$side/mimid.sqlite"
+local_listen = "127.0.0.1:$(local_port_of "$side")"
+local_token = "$(cat "$token_file")"
 EOF
-  mkdir -p "$DIR/server"
+    if [ -n "$peer" ]; then
+      cat <<EOF
+
+[peers]
+"$(domain_of "$peer")" = "http://127.0.0.1:$(port_of "$peer")"
+
+[provider_auth]
+mode = "observe"
+dns_keys = false
+dane = false
+EOF
+    fi
+  } > "$(config_of "$side")"
 }
 
 # One agent per person: its own state directory, its own MLS keys, its
 # own loopback endpoint. `invites = "any"` so that joining is one
 # command on the inviter's side and nobody has to accept by hand.
 write_agent_config() {
-  local who=$1 port=$2 token=$3
-  mkdir -p "$DIR/$who"
-  printf '%s\n' "$token" > "$DIR/$who/server-token"
-  chmod 600 "$DIR/$who/server-token"
-  cat > "$DIR/$who/agent.toml" <<EOF
-server_url = "http://127.0.0.1:$SERVER_PORT"
-user_uri = "mimi://$DOMAIN/u/$who"
-token_file = "$DIR/$who/server-token"
-state_dir = "$DIR/$who/state"
+  local who=$1 side=$2 port=$3 token=$4
+  mkdir -p "$DIR/people/$who"
+  printf '%s\n' "$token" > "$DIR/people/$who/server-token"
+  chmod 600 "$DIR/people/$who/server-token"
+  cat > "$DIR/people/$who/agent.toml" <<EOF
+server_url = "http://127.0.0.1:$(port_of "$side")"
+user_uri = "mimi://$(domain_of "$side")/u/$who"
+token_file = "$DIR/people/$who/server-token"
+state_dir = "$DIR/people/$who/state"
 listen = "127.0.0.1:$port"
 sync_interval_ms = 500
 key_packages = 5
 invites = "any"
 EOF
-  printf '%s\n' "$port" > "$DIR/$who/port"
+  printf '%s\n' "$port" > "$DIR/people/$who/port"
+  printf '%s\n' "mimi://$(domain_of "$side")/u/$who" > "$DIR/people/$who/uri"
 }
 
-admin() { "$BIN/mimid" admin "$SERVER_CONFIG" "$@"; }
+# `admin [a|b] <command>...`; a bare command goes to a.
+admin() {
+  local side=a
+  case ${1:-} in a|b) side=$1; shift;; esac
+  "$BIN/mimid" admin "$(config_of "$side")" "$@"
+}
 
 wait_for_port() {
   local port=$1 tries=100
@@ -87,43 +124,84 @@ wait_for_port() {
   return 1
 }
 
+start_provider() {
+  local side=$1 peer=${2:-}
+  write_server_config "$side" "$peer"
+  say "starting provider $(domain_of "$side") on 127.0.0.1:$(port_of "$side")"
+  "$BIN/mimid" "$(config_of "$side")" > "$DIR/$side/log" 2>&1 &
+  echo $! > "$DIR/$side/pid"
+  wait_for_port "$(port_of "$side")"
+  wait_for_port "$(local_port_of "$side")"
+}
+
 up() {
-  [ $# -gt 0 ] || { say "usage: ./people.sh up <name>..."; exit 2; }
+  [ $# -gt 0 ] || { say "usage: ./people.sh up [a:|b:]<name>..."; exit 2; }
   build
-  write_server_config
-  say "starting the provider on 127.0.0.1:$SERVER_PORT"
-  "$BIN/mimid" "$SERVER_CONFIG" > "$DIR/server/log" 2>&1 &
-  echo $! > "$DIR/server/pid"
-  wait_for_port "$SERVER_PORT"
-  wait_for_port "$LOCAL_PORT"
+  mkdir -p "$DIR/people"
+
+  # Which providers are wanted: b only if someone is on it, and then
+  # each lists the other as a peer.
+  local wants_b=
+  for spec in "$@"; do
+    case $spec in b:*) wants_b=yes;; esac
+  done
+  if [ -n "$wants_b" ]; then
+    start_provider a b
+    start_provider b a
+  else
+    start_provider a
+  fi
 
   local port=$AGENT_PORT_BASE
-  for who in "$@"; do
-    local uri="mimi://$DOMAIN/u/$who"
+  for spec in "$@"; do
+    local side=a who=$spec
+    case $spec in
+      a:*) side=a; who=${spec#a:} ;;
+      b:*) side=b; who=${spec#b:} ;;
+    esac
+    local uri="mimi://$(domain_of "$side")/u/$who"
     say "making $uri"
-    admin add-user "$uri" > /dev/null
+    admin "$side" add-user "$uri" > /dev/null
     # The answer carries the token once; keep it for this person alone.
     local token
-    token=$(admin token "$uri" | sed -n 's/.*"token"[: ]*"\([^"]*\)".*/\1/p')
+    token=$(admin "$side" token "$uri" | sed -n 's/.*"token"[: ]*"\([^"]*\)".*/\1/p')
     [ -n "$token" ] || { say "no token for $who"; exit 1; }
-    write_agent_config "$who" "$port" "$token"
+    write_agent_config "$who" "$side" "$port" "$token"
     say "starting $who's agent on 127.0.0.1:$port"
-    "$BIN/mimid-agent" "$DIR/$who/agent.toml" > "$DIR/$who/log" 2>&1 &
-    echo $! > "$DIR/$who/pid"
+    "$BIN/mimid-agent" "$DIR/people/$who/agent.toml" > "$DIR/people/$who/log" 2>&1 &
+    echo $! > "$DIR/people/$who/pid"
     wait_for_port "$port"
     port=$((port + 1))
   done
   say "up: $*"
-  say "  ./people.sh do <who> <command>...   drives one person"
-  say "  ./people.sh admin <command>...      drives the provider"
+  say "  ./people.sh do <who> <command>...     drives one person"
+  say "  ./people.sh uri <who>                 their user URI, to paste"
+  say "  ./people.sh admin [a|b] <command>...  drives a provider"
 }
 
 drive() {
   local who=${1:?usage: ./people.sh do <who> <command>...}
   shift
-  local config=$DIR/$who/agent.toml
+  local config=$DIR/people/$who/agent.toml
   [ -f "$config" ] || { say "no person called $who; ./people.sh up $who"; exit 2; }
-  "$BIN/mimid-agent" "$config" do "$@" --at "127.0.0.1:$(cat "$DIR/$who/port")"
+  # A bare name in the words becomes that person's URI, so a driver can
+  # write `invite room bob` instead of pasting a mimi:// URI.
+  local words=() word
+  for word in "$@"; do
+    if [ -f "$DIR/people/$word/uri" ]; then
+      words+=("$(cat "$DIR/people/$word/uri")")
+    else
+      words+=("$word")
+    fi
+  done
+  "$BIN/mimid-agent" "$config" do "${words[@]}" \
+    --at "127.0.0.1:$(cat "$DIR/people/$who/port")"
+}
+
+uri() {
+  local who=${1:?usage: ./people.sh uri <who>}
+  [ -f "$DIR/people/$who/uri" ] || { say "no person called $who"; exit 2; }
+  cat "$DIR/people/$who/uri"
 }
 
 stop_one() {
@@ -136,13 +214,16 @@ stop_one() {
 }
 
 down() {
-  for pidfile in "$DIR"/*/pid; do stop_one "$pidfile"; done
+  for pidfile in "$DIR"/people/*/pid "$DIR"/a/pid "$DIR"/b/pid; do
+    stop_one "$pidfile"
+  done
   say "down"
 }
 
 case ${1:-} in
   up) shift; up "$@" ;;
   do) shift; drive "$@" ;;
+  uri) shift; uri "$@" ;;
   admin) shift; admin "$@" ;;
   down) down ;;
   clean) down; rm -rf "$DIR"; say "removed $DIR" ;;
