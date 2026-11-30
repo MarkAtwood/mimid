@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.3.3",
+  "title": "A follower cannot detect a gap: follower_event keeps no fanout sequence",
+  "description": "As a follower, this server cannot say which fanout sequences it never\nsaw, because no column holds one.\n\n`follower_event` keeps the FanoutMessage as received, its arrival time,\nthe hub's timestamp, its kind and a SHA-256 for deduplication. The\nsequence the hub gave that fanout is inside `bytes` and is not read out.\nSo the view of what a follower holds (`mimid admin views followers`,\nbead mimid-1wgh.172.3.2) can count events and give the range of hub\ntimestamps, and cannot say that 7 and 8 never arrived.\n\nTHE HUB SIDE CAN, which is what makes the asymmetry visible: a hub's own\n`room_event` carries `fanout_seq`, and `room_fanout` has a row per\nsequence per destination, so `mimid admin views room \u003cid\u003e` groups each\ndestination's rows into runs and says where they break.\n\nWHY IT MATTERS: a follower that cannot detect a gap cannot know to ask\nfor a catch-up. Decision mimid-1wgh.83 has rooms whose group fell behind\nwaiting for a rejoin by external Commit, found by a message arriving for\na later epoch than the group's -- which is the agent noticing, not the\nfollower. A sequence column would let the follower notice first.\n\nWHAT IT WOULD TAKE: read the sequence from the FanoutMessage as it is\nstored and keep it in a column, then the same grouping the hub side\nalready does. Whether the sequence is even reliable to a follower is the\nfirst question: protocol-07's FanoutMessage carries it, but a follower\nsees only its own destination's copies.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T00:55:50.513777706Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T00:55:50.513777706Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.3.3",
+      "depends_on_id": "mimid-1wgh.172.3",
+      "type": "parent-child",
+      "created_at": "2026-11-30T00:55:50.556497695Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

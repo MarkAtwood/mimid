@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.175",
+  "title": "wg: MIMI has no user profile -- no name, no avatar, nothing a peer can fetch",
+  "description": "MIMI has no way for a user to publish a name, an avatar or anything else\nabout themselves, and no way for another provider to fetch one.\n\nWHAT THE DRAFTS HAVE: protocol-07 has no profile operation; its §5.1\ndirectory lists endpoints, not users. content-10 carries the sender's\nURI in a message and §5.4's mention is a link to a user handle URI, so a\ndisplay name in a message is whatever the sender's own client wrote into\nthe text. room-policy-04 is about a user's role in a room. So the only\nname anywhere is the one each client keeps locally for each contact.\n\nWHAT THAT COSTS, in this implementation:\n\n• The IRC front end serves `display-name` as a metadata key, and it can\n  only ever carry what this user called someone -- never what that\n  person calls themselves.\n• Avatars have nowhere to come from at all (bead mimid-jzdg).\n• A new member of a room is a URI until somebody types a name for them,\n  in every client separately.\n\nWHAT mimid DOES NOW: a provider-held display name and an attribute map\non each local account, INVENTED, NOT FROM SPEC\n(0025_account_profile.sql, bead mimid-1wgh.172.5). It is not served to\nother providers and nothing reads it over the wire, because there is no\nmechanism to read it with. It exists so that an operator can provision\nusers and so that the front ends have a source that is the user's own.\n\nWHAT TO ASK THE WORKING GROUP: whether MIMI wants a profile mechanism,\nand if so whether it is a provider-served document fetched per user URI\n(like the directory, cacheable, needs no room), a room-scoped AppData\ncomponent (like room-policy's, needs no new endpoint but says nothing\noutside a room), or left to the client entirely, which is what the\ndrafts do today and which makes every client's contact list its own\nwork.\n\nMark's to send; nothing goes upstream without his OK. Keep it short if\nit goes as an issue.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T01:08:51.413228631Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T01:08:51.413228631Z",
+  "labels": [
+    "wg",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.175",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-30T01:08:51.469947688Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -865,3 +865,331 @@ async fn a_statement_naming_a_table_others_depend_on_is_warned_about() {
     let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(answer["warnings"], serde_json::json!([]), "{answer:#?}");
 }
+
+/// The views whose answer is in the join (bead mimid-1wgh.172.3.2).
+///
+/// Every query here runs against the real schema, which is the point: a
+/// view built on a column that is not there compiles, because these are
+/// run-time queries, and fails only when something asks for it.
+#[tokio::test]
+async fn the_views_answer_what_no_single_table_does() {
+    let (_dir, hub, app) = fixture().await;
+    let get = |path: String| Request::get(path).body(Body::empty()).unwrap();
+
+    // Before any room: the views answer, empty.
+    let (status, body) = call(&app, get("/local/v1/views/retention".into())).await;
+    assert_eq!(status, StatusCode::OK);
+    let retention: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(retention["hubLog"]["events"], 0, "{retention:#?}");
+    assert!(
+        retention["hubLog"]["oldestAcceptedAt"].is_null(),
+        "{retention:#?}"
+    );
+
+    let (status, body) = call(&app, get("/local/v1/views/followers".into())).await;
+    assert_eq!(status, StatusCode::OK);
+    let followers: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        followers["followers"],
+        serde_json::json!([]),
+        "{followers:#?}"
+    );
+
+    // A room that is not hosted here is a 404, not an empty view.
+    let (status, _) = call(
+        &app,
+        get("/local/v1/views/rooms/mimi%3A%2F%2Fa.example%2Fr%2Fnone".into()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // With a room hosted, its view has the room's own counters.
+    let group = build_group(&GroupSpec::valid_for(&hub), b"group-one");
+    assert_eq!(
+        call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let path = format!(
+        "/local/v1/views/rooms/{}",
+        ROOM_ID
+            .bytes()
+            .map(
+                |b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            )
+            .collect::<String>()
+    );
+    let (status, body) = call(&app, get(path)).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(view["room"], ROOM_ID, "{view:#?}");
+    assert!(
+        view["nextFanoutSeq"].as_i64().unwrap() >= 1,
+        "the room's own counter: {view:#?}"
+    );
+    assert!(view["events"].is_array(), "{view:#?}");
+    assert!(view["destinations"].is_array(), "{view:#?}");
+    assert!(
+        view["fanoutSeqKept"].get("first").is_some(),
+        "the line a catch-up is refused past: {view:#?}"
+    );
+
+    // A room with no destinations yet has no runs to break.
+    assert_eq!(
+        view["destinations"],
+        serde_json::json!([]),
+        "nothing has been fanned out: {view:#?}"
+    );
+
+    // And the hub log still counts nothing, because hosting a room is
+    // not an event in it: a `room` row carries the GroupInfo, and
+    // `room_event` holds what the hub has accepted since. The two are
+    // worth keeping apart, since the retention view is about the
+    // second.
+    let (_, body) = call(&app, get("/local/v1/views/retention".into())).await;
+    let retention: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(retention["hubLog"]["events"], 0, "{retention:#?}");
+}
+
+/// Runs are grouped from `room_fanout`'s own rows, since migration 0022
+/// dropped the summary table that used to hold them (bead
+/// mimid-1wgh.172.3.2).
+#[tokio::test]
+async fn a_destinations_runs_are_grouped_from_the_rows_that_are_there() {
+    let (_dir, hub, app) = fixture().await;
+    let group = build_group(&GroupSpec::valid_for(&hub), b"group-one");
+    assert_eq!(
+        call(
+            &app,
+            create(ROOM_ID, &group.group_info, &group.ratchet_tree)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Two runs for one domain and one for another, written straight in:
+    // what the view does with them is the grouping, and a fanout that
+    // reached a provider is exactly a row here.
+    let sql = |statement: &str| {
+        Request::post("/local/v1/danger/sql")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "statement": statement }).to_string(),
+            ))
+            .unwrap()
+    };
+    let rows = [
+        ("b.example", 1),
+        ("b.example", 2),
+        ("b.example", 5),
+        ("c.example", 3),
+    ]
+    .iter()
+    .map(|(domain, seq)| format!("('{ROOM_ID}', {seq}, '{domain}', x'00')"))
+    .collect::<Vec<String>>()
+    .join(", ");
+    let (status, body) = call(
+        &app,
+        sql(&format!(
+            "INSERT INTO room_fanout (room_id, fanout_seq, domain, bytes) VALUES {rows}"
+        )),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+    let path = format!(
+        "/local/v1/views/rooms/{}",
+        ROOM_ID
+            .bytes()
+            .map(
+                |b| if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                    char::from(b).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            )
+            .collect::<String>()
+    );
+    let (status, body) = call(&app, Request::get(path).body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let destinations = view["destinations"].as_array().unwrap();
+    assert_eq!(destinations.len(), 2, "{destinations:#?}");
+
+    let b = &destinations[0];
+    assert_eq!(b["domain"], "b.example", "{destinations:#?}");
+    assert_eq!(b["stored"], 3, "{b:#?}");
+    assert_eq!(
+        b["runs"],
+        serde_json::json!([
+            {"firstSeq": 1, "lastSeq": 2},
+            {"firstSeq": 5, "lastSeq": 5},
+        ]),
+        "1 and 2 are one run, 5 is another: {b:#?}"
+    );
+    assert_eq!(
+        b["contiguous"], false,
+        "which is a break this provider cannot close, or one retention made: {b:#?}"
+    );
+
+    let c = &destinations[1];
+    assert_eq!(c["domain"], "c.example", "{destinations:#?}");
+    assert_eq!(c["contiguous"], true, "{c:#?}");
+    assert_eq!(
+        c["runs"],
+        serde_json::json!([{"firstSeq": 3, "lastSeq": 3}]),
+        "{c:#?}"
+    );
+}
+
+/// A local user's name, attributes and deletion (bead
+/// mimid-1wgh.172.5).
+#[tokio::test]
+async fn a_local_user_has_a_name_and_attributes_and_can_be_deleted() {
+    let (_dir, _hub, app) = fixture().await;
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let encoded: String = alice
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+
+    // A user that does not exist is a 404 everywhere, not an empty
+    // profile.
+    let (status, _) = call(
+        &app,
+        Request::get(format!("/local/v1/users/{encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &app,
+        Request::delete(format!("/local/v1/users/{encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Made, with no name: a provider knows a user's URI and nothing
+    // else about them until someone says so.
+    let (status, _) = call(
+        &app,
+        Request::post("/local/v1/users")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "user": alice }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = call(
+        &app,
+        Request::get(format!("/local/v1/users/{encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(profile["displayName"].is_null(), "{profile:#?}");
+    assert_eq!(profile["attributes"], serde_json::json!({}), "{profile:#?}");
+
+    // A name and two attributes.
+    let post = |body: serde_json::Value| {
+        Request::post(format!("/local/v1/users/{encoded}/profile"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let (status, body) = call(&app, post(serde_json::json!({"name": "Alice Smith"}))).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(profile["displayName"], "Alice Smith", "{profile:#?}");
+
+    let (_, body) = call(
+        &app,
+        post(serde_json::json!({"attribute": ["title", "Chief Yak Shaver"]})),
+    )
+    .await;
+    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        profile["attributes"]["title"], "Chief Yak Shaver",
+        "{profile:#?}"
+    );
+    assert_eq!(
+        profile["displayName"], "Alice Smith",
+        "and the name is still there: {profile:#?}"
+    );
+
+    // Removing one attribute leaves the other, and clearing the name
+    // leaves the attributes.
+    let (_, body) = call(
+        &app,
+        post(serde_json::json!({"attribute": ["title", null]})),
+    )
+    .await;
+    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(profile["attributes"], serde_json::json!({}), "{profile:#?}");
+    // Empty clears it, since a route cannot tell an absent JSON
+    // member from a null one.
+    let (_, body) = call(&app, post(serde_json::json!({"name": ""}))).await;
+    let profile: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(profile["displayName"].is_null(), "{profile:#?}");
+
+    // A token to delete along with the account.
+    let (status, _) = call(
+        &app,
+        Request::post(format!("/local/v1/users/{encoded}/tokens"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "a token for alice");
+
+    // Deleted, and the answer says what it left as well as what went.
+    let (status, body) = call(
+        &app,
+        Request::delete(format!("/local/v1/users/{encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let gone: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(gone["removed"]["tokens"], 1, "{gone:#?}");
+    assert!(gone["left"].get("keyPackageClaims").is_some(), "{gone:#?}");
+    assert!(gone["left"].get("hostedRooms").is_some(), "{gone:#?}");
+
+    // And it is gone from the listing as well as from its own route.
+    let (status, _) = call(
+        &app,
+        Request::get(format!("/local/v1/users/{encoded}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = call(
+        &app,
+        Request::get("/local/v1/users").body(Body::empty()).unwrap(),
+    )
+    .await;
+    let users: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(users["users"], serde_json::json!([]), "{users:#?}");
+}

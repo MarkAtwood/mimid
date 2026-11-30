@@ -27,8 +27,9 @@
 //!   mimid-1wgh.172.3). A table holding key material is served only with
 //!   a file to write it to, made readable by its owner alone, because a
 //!   terminal keeps the answer in scrollback and a shell keeps the
-//!   command in its history. `provider-key --private` is older than that
-//!   rule and still prints to stdout (bead mimid-1wgh.172.3.1).
+//!   command in its history. `provider-key --private` prints the seed to
+//!   stdout and stays that way (Mark, 2026-11-29): it is one key the
+//!   operator asked for by name, not a table of them.
 //!
 //! - `danger sql <statement>`: run it against this provider's database
 //!   (bead mimid-1wgh.172.4). The server runs it through the hub, which
@@ -38,6 +39,25 @@
 //!   the hub then holds, and what each table it named costs another
 //!   provider or another user. The statement is never logged: it may
 //!   carry a verifier or a key.
+//!
+//! - `user <userUri>`: that user's display name and attributes;
+//!   `set-name <userUri> [name]` and `set-attr <userUri> <key> [value]`
+//!   set them, and leaving the value off clears the name or removes the
+//!   attribute; `delete-user <userUri>` deletes the account with its
+//!   tokens, its clients and their KeyPackages, and its answer says what
+//!   it left -- the claims against those KeyPackages, which outlive
+//!   their owner, and the rooms this provider hosts, which a Commit and
+//!   not a delete removes a user from (bead mimid-1wgh.172.5). The name
+//!   and the attributes are INVENTED, NOT FROM SPEC;
+//! - `views room <roomId>`: that room's log by kind, the fanout
+//!   sequences retention has left, and for each destination provider
+//!   what is stored for it and the runs of sequences it took part in,
+//!   with whether those runs are one unbroken stretch; `views
+//!   retention`: how far back the hub log and the follower log still
+//!   reach; `views followers`: what this server holds as a follower of
+//!   other providers' rooms (bead mimid-1wgh.172.3.2). The directory has
+//!   no view here because it is served to anyone at
+//!   `/.well-known/mimi-protocol-directory`.
 //!
 //! The answer's JSON body is printed as is, except that `dump <table>
 //! --to <file>` writes it there and prints where it went. A problem
@@ -55,7 +75,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -128,6 +148,43 @@ enum Command {
     /// the hub, so its rooms are rebuilt from what the database then
     /// says (bead mimid-1wgh.172.4).
     DangerSql(String),
+    /// `views room <roomId>`, `views retention`, `views followers`: the
+    /// views whose answer is in the join (bead mimid-1wgh.172.3.2).
+    Views(ViewKind),
+    /// `user <userUri>`: that user's display name and attributes (bead
+    /// mimid-1wgh.172.5).
+    User(String),
+    /// `set-name <userUri> <name>`, or with no name to clear it.
+    SetName {
+        /// The user.
+        user: String,
+        /// The name, or none to clear it.
+        name: Option<String>,
+    },
+    /// `set-attr <userUri> <key> <value>`, or with no value to remove
+    /// the attribute.
+    SetAttr {
+        /// The user.
+        user: String,
+        /// The attribute's key.
+        key: String,
+        /// Its value, or none to remove it.
+        value: Option<String>,
+    },
+    /// `delete-user <userUri>`: the account, its tokens, its clients and
+    /// their KeyPackages. What it leaves is in the answer.
+    DeleteUser(String),
+}
+
+/// Which view `views` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ViewKind {
+    /// One hosted room's log against what each destination can fetch.
+    Room(String),
+    /// How far back each log reaches.
+    Retention,
+    /// What this server holds as a follower.
+    Followers,
 }
 
 impl Command {
@@ -168,6 +225,31 @@ impl Command {
             [c, s, rest @ ..] if c == "danger" && s == "sql" && !rest.is_empty() => {
                 Ok(Self::DangerSql(rest.join(" ")))
             }
+            [c, v, room] if c == "views" && v == "room" => {
+                Ok(Self::Views(ViewKind::Room(room.clone())))
+            }
+            [c, v] if c == "views" && v == "retention" => Ok(Self::Views(ViewKind::Retention)),
+            [c, v] if c == "views" && v == "followers" => Ok(Self::Views(ViewKind::Followers)),
+            [c, user] if c == "user" => Ok(Self::User(user.clone())),
+            [c, user] if c == "set-name" => Ok(Self::SetName {
+                user: user.clone(),
+                name: None,
+            }),
+            [c, user, name] if c == "set-name" => Ok(Self::SetName {
+                user: user.clone(),
+                name: Some(name.clone()),
+            }),
+            [c, user, key] if c == "set-attr" => Ok(Self::SetAttr {
+                user: user.clone(),
+                key: key.clone(),
+                value: None,
+            }),
+            [c, user, key, value] if c == "set-attr" => Ok(Self::SetAttr {
+                user: user.clone(),
+                key: key.clone(),
+                value: Some(value.clone()),
+            }),
+            [c, user] if c == "delete-user" => Ok(Self::DeleteUser(user.clone())),
             _ => Err(AdminError::Usage),
         }
     }
@@ -243,6 +325,23 @@ pub async fn run(
             .post(format!("{base}/danger/sql"))
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "statement": statement }).to_string()),
+        Command::Views(ViewKind::Room(room)) => {
+            client.get(format!("{base}/views/rooms/{}", segment(room)))
+        }
+        Command::Views(ViewKind::Retention) => client.get(format!("{base}/views/retention")),
+        Command::Views(ViewKind::Followers) => client.get(format!("{base}/views/followers")),
+        Command::User(user) => client.get(format!("{base}/users/{}", segment(user))),
+        Command::SetName { user, name } => client
+            .post(format!("{base}/users/{}/profile", segment(user)))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            // Empty clears it: the route cannot tell an absent member
+            // from a null one.
+            .body(serde_json::json!({ "name": name.clone().unwrap_or_default() }).to_string()),
+        Command::SetAttr { user, key, value } => client
+            .post(format!("{base}/users/{}/profile", segment(user)))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "attribute": [key, value] }).to_string()),
+        Command::DeleteUser(user) => client.delete(format!("{base}/users/{}", segment(user))),
     };
     let request = match token {
         Some(token) => request.bearer_auth(token.secret()),

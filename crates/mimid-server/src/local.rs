@@ -69,6 +69,19 @@
 //!   `result` `"revoked"`, or `"already-revoked"` for a token revoked
 //!   before; `404` (`no-such-token`) for an unknown id (bead mimid-v9co).
 //!
+//! - `GET /local/v1/users/{user}`, `POST /local/v1/users/{user}/profile`
+//!   and `DELETE /local/v1/users/{user}`: a local user's display name and
+//!   attributes, and deleting the account with its tokens, clients and
+//!   KeyPackages (INVENTED, NOT FROM SPEC; bead mimid-1wgh.172.5). The
+//!   name and the attributes are the first thing in mimid that says what
+//!   a user calls themselves; `0025_account_profile.sql` says why a
+//!   provider has them and what they are not;
+//! - `GET /local/v1/views/rooms/{room_id}`, `GET /local/v1/views/retention`
+//!   and `GET /local/v1/views/followers`: the views whose answer is in
+//!   the join rather than in one table -- what each destination can
+//!   still fetch of a room and where its runs break, how far back each
+//!   log reaches, and what this server holds as a follower (INVENTED,
+//!   NOT FROM SPEC; bead mimid-1wgh.172.3.2);
 //! - `POST /local/v1/danger/sql`: a statement run against this
 //!   provider's database, after which the hub's rooms are rebuilt from
 //!   what it now says, so a running server cannot be left disagreeing
@@ -224,6 +237,15 @@ pub fn router_with_signer(
         // Writing anything, through the hub so its rooms do not go stale
         // behind it (bead mimid-1wgh.172.4). INVENTED, NOT FROM SPEC.
         .route("/local/v1/danger/sql", post(danger_sql))
+        // The views whose answer is in the join (bead
+        // mimid-1wgh.172.3.2). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/views/rooms/{room_id}", get(room_view))
+        .route("/local/v1/views/retention", get(retention_view))
+        .route("/local/v1/views/followers", get(followers_view))
+        // A local user's lifecycle beyond create (bead
+        // mimid-1wgh.172.5). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/users/{user}", get(get_user).delete(delete_user))
+        .route("/local/v1/users/{user}/profile", post(set_profile))
         .with_state(LocalState { hub, store, signer });
     match token {
         Some(token) => routes.layer(middleware::from_fn_with_state(
@@ -456,6 +478,132 @@ async fn danger_sql(State(state): State<LocalState>, body: Json<DangerSql>) -> R
         }))
         .into_response(),
         Err(error) => store_failure("run a statement", &error),
+    }
+}
+
+/// `GET /local/v1/views/rooms/{room_id}`: what the room's log holds and
+/// what each destination can still fetch of it.
+async fn room_view(State(store): State<Store>, Path(room_id): Path<String>) -> Response {
+    match store.room_view(&room_id).await {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no-such-room"),
+        Err(error) => store_failure("read a room's view", &error),
+    }
+}
+
+/// `GET /local/v1/views/retention`: how far back each log reaches.
+async fn retention_view(State(store): State<Store>) -> Response {
+    match store.retention_view().await {
+        Ok(view) => Json(view).into_response(),
+        Err(error) => store_failure("read the retention view", &error),
+    }
+}
+
+/// `GET /local/v1/views/followers`: what this server holds as a
+/// follower of other providers' rooms.
+async fn followers_view(State(store): State<Store>) -> Response {
+    match store.followers().await {
+        Ok(rooms) => Json(serde_json::json!({ "followers": rooms })).into_response(),
+        Err(error) => store_failure("read the follower view", &error),
+    }
+}
+
+/// The body of `POST /local/v1/users/{user}/profile`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetProfile {
+    /// The display name to set; empty clears it, and absent leaves it
+    /// alone.
+    ///
+    /// Empty rather than null, because `Option<Option<String>>` cannot
+    /// tell an absent member from a null one: serde reads both as
+    /// `None`. An empty display name means nothing anyway, so the two
+    /// spellings are one.
+    #[serde(default)]
+    name: Option<String>,
+    /// One attribute to set, or to remove when its value is null. A
+    /// single option, so null does mean null here.
+    #[serde(default)]
+    attribute: Option<(String, Option<String>)>,
+}
+
+/// `GET /local/v1/users/{user}`: that user's name and attributes.
+async fn get_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
+    match store.profile(&user).await {
+        Ok(Some((name, attributes))) => {
+            let attributes: serde_json::Value =
+                serde_json::from_str(&attributes).unwrap_or_else(|_| serde_json::json!({}));
+            Json(serde_json::json!({
+                "user": user,
+                "displayName": name,
+                "attributes": attributes,
+            }))
+            .into_response()
+        }
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no-such-user"),
+        Err(error) => store_failure("read a user", &error),
+    }
+}
+
+/// `POST /local/v1/users/{user}/profile`: set the name, an attribute, or
+/// both.
+async fn set_profile(
+    State(store): State<Store>,
+    Path(user): Path<String>,
+    body: Json<SetProfile>,
+) -> Response {
+    let Json(SetProfile { name, attribute }) = body;
+    if let Some(name) = name {
+        let name = if name.is_empty() { None } else { Some(name) };
+        match store.set_display_name(&user, name.as_deref()).await {
+            Ok(true) => {}
+            Ok(false) => return problem(StatusCode::NOT_FOUND, "no-such-user"),
+            Err(error) => return store_failure("set a display name", &error),
+        }
+    }
+    if let Some((key, value)) = attribute {
+        match store.set_attribute(&user, &key, value.as_deref()).await {
+            Ok(true) => {}
+            Ok(false) => return problem(StatusCode::NOT_FOUND, "no-such-user"),
+            Err(error) => return store_failure("set an attribute", &error),
+        }
+    }
+    get_user(State(store), Path(user)).await
+}
+
+/// `DELETE /local/v1/users/{user}`: delete the account, its tokens, its
+/// clients and their KeyPackages.
+///
+/// The answer says what was left as well as what went, because what it
+/// leaves is the part an operator has to act on separately: the claims
+/// against this user's KeyPackages, and the rooms this provider hosts.
+async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Response {
+    match store.delete_account(&user).await {
+        Ok(Some(gone)) => {
+            tracing::info!(
+                name: "local_account_deleted",
+                user,
+                tokens = gone.tokens,
+                clients = gone.clients,
+                key_packages = gone.key_packages,
+                "a local user was deleted through the local listener"
+            );
+            Json(serde_json::json!({
+                "user": user,
+                "removed": {
+                    "tokens": gone.tokens,
+                    "clients": gone.clients,
+                    "keyPackages": gone.key_packages,
+                },
+                "left": {
+                    "keyPackageClaims": gone.claims_left,
+                    "hostedRooms": gone.rooms_left,
+                },
+            }))
+            .into_response()
+        }
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no-such-user"),
+        Err(error) => store_failure("delete a user", &error),
     }
 }
 
