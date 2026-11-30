@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.173",
+  "title": "Decision: a front end may be its own program, speaking CBOR to the agent",
+  "description": "Mark, 2026-11-29: \"what will it take to pull the irc agent and the jmap\nagent into their own processes, and speak a well defined (maybe cbor)\nprotocol to mimid. if you are going to fight me about this, have better\nreasons than 'but, secrets!'\"\n\nDECIDED: a front end may be its own program, speaking CBOR to the agent\nover a local transport. The protocol is mimid's own, designed once,\nwritten down in docs/design/agent-frontend-protocol.md.\n\nTHE COMPETING READINGS, and why the second wins:\n\n(a) FRONT ENDS STAY IN THE DAEMON. It is what ships, the tests reach\n    into the store directly, and a front end calling a Rust trait costs\n    nothing to maintain. Against it: the agent's plaintext boundary is\n    then a Rust trait and nothing else, so a front end can only be\n    written in Rust, inside this repository, by someone willing to link\n    the MLS stack. For a reference implementation whose job is to show\n    the architecture holds, that is the wrong boundary to leave\n    undefined.\n\n(b) A FRONT END MAY BE ITS OWN PROGRAM, behind a configuration switch,\n    with the in-process path kept as the default. Chosen. It makes the\n    boundary specifiable, keeps a large front end (XMPP, epic\n    mimid-wmdj) out of the daemon, and follows the pattern this project\n    already used for the same shape of problem: mimid-live is a second\n    binding of the agent-provider link behind a switch, with JMAP the\n    default (decision mimid-1wgh.72, docs/design/binary-live-stream.md\n    §5.2).\n\nTWO ARGUMENTS THAT WERE MADE AGAINST IT AND ARE WRONG, recorded so they\nare not made a third time:\n\n• \"The front ends share the save's transaction.\" No database requires\n  it. `Frontend::before_save` exists because the IRC front end keeps its\n  nicks and channel names in each record's `ext[\"irc\"]`, so a save has\n  to call back into the front end to fill that in before writing. That\n  is a consequence of keeping one component's state inside another's\n  records. Out of process the `ext` map for that front end stops\n  existing -- its names live in its own database -- so there is no\n  shared write and no two-phase commit anywhere in the design.\n\n• \"Plaintext in another process is a new exposure.\" mimid-agent-irc\n  shares a process with the MLS private keys today, so a process\n  holding only plaintext is less exposed than what ships. Degree, not\n  kind, and the degree goes the other way.\n\nTHE BOUNDARY IS SMALL: two trait methods (`before_save`,\n`named_blobs`), 19 `Change` variants, 48 public functions in\n`action.rs` of which about 30 are the user's own actions, and 29\n`ext[\"irc\"]` call sites. The front ends themselves do not change: they\ncall a client instead of a `Store`.\n\nAND THE SUBSCRIPTION ALREADY EXISTS: the change feed gives every change\na sequence number, a subscriber reads from the last one it applied with\n`Store::changes_since`, and one that fell behind the bounded log gets\n`TooOld` and reloads. That is what an out-of-process front end needs\nand all of it.\n\nWHAT IS LEFT OPEN: the transport (a Unix socket under the state\ndirectory, or loopback HTTP with the local token as the client endpoint\nuses after Mark's decision of 2026-11-16 -- which was about clients, so\nit does not carry over by itself), whether blob roots need a message at\nall, and whether the JMAP bridge moves out or stays. The note's\nUncertainties section holds them.\n\nTHE COST, stated rather than hidden: 15 of the test files under\ncrates/mimid-agent/tests reach into `alice.store` directly. The\nin-process path stays as the default for as long as they want it, so\nnothing is rewritten on the day the protocol lands.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T00:47:26.650891439Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T00:47:26.650891439Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.173",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-11-30T00:47:26.694303921Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

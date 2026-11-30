@@ -1,0 +1,191 @@
+# A protocol between the agent and its front ends
+
+Design note of 2026-11-29, against main at 16bf77a8. Decision
+mimid-1wgh.173.
+
+## 1. Purpose
+
+mimid-agent runs its front ends inside its own process. The daemon
+builds one `mimid_agent_store::Store` and hands it to the JMAP Chat
+bridge (`mimid-agent-jmap`) and the IRC front end
+(`mimid-agent-irc`), which call its methods directly and subscribe to
+its change feed by function call.
+
+This note is the protocol that lets a front end be its own program
+instead, speaking CBOR to the agent over a local transport. Mark asked
+for it on 2026-11-29, having asked twice before and been argued at
+rather than answered.
+
+What it is for:
+
+- **A front end can be written in any language.** The agent's plaintext
+  boundary becomes a thing with a definition, rather than a Rust trait,
+  so someone else can write a front end against mimid and show that the
+  architecture holds. For a reference implementation that is the point,
+  not a refinement of it.
+- **A big front end does not grow the agent.** The XMPP front end
+  (epic mimid-wmdj, decision mimid-1wgh.164) is the next one and is
+  large. IRC is 13,090 lines and the JMAP bridge 7,742 inside the
+  daemon already.
+- **A front end that crashes does not take the MLS state with it.**
+  This is a consequence and not the reason. The reason it is not the
+  reason is in §2.
+
+What it is **not**: it is not a binding of any draft, and nothing in it
+goes to a working group. Compare mimid-live, which is a second binding
+of the client-provider operations of draft-atwood-jmap-chat-mimi-00,
+written to find gaps in that draft (decision mimid-1wgh.72): every
+message of that stream answers to something someone proposed. Here
+there is nothing to answer to. The whole protocol is INVENTED, NOT FROM
+SPEC, and its only judge is whether a front end is pleasant to write
+against.
+
+## 2. Two arguments not to make again
+
+Both were made against this split before, by Claude, and both were
+wrong. They are written down so the next reader does not have to
+rediscover it.
+
+**"The front ends share the save's transaction."** There is no database
+requirement here. What exists is `Frontend::before_save`, one of the
+two methods of that trait, and it exists because the IRC front end
+keeps its nicks and channel names inside each record's `ext["irc"]`: a
+save therefore has to call back into the front end to bring that `ext`
+up to date before it writes the records. That is a consequence of
+storing one front end's state inside another component's records. Move
+the front end out of the process and the `ext` map for it stops
+existing -- its names live in its own database -- so there is no shared
+write and nothing to commit jointly. No two-phase commit appears
+anywhere in this note.
+
+**"Plaintext in another process is a new exposure."** `mimid-agent-irc`
+shares a process with the MLS private keys today. A front end holding
+only plaintext, in a process that holds no key material, is less
+exposed than what ships. The matter is degree and not kind, and the
+degree goes the other way.
+
+## 3. What the boundary is
+
+Smaller than the code it serves.
+
+| Piece | Size |
+|---|---|
+| The `Frontend` trait | 2 methods: `before_save`, `named_blobs` |
+| `Change` variants to encode | 19 |
+| `action.rs` public functions | 48, of which the user's own actions are about 30 |
+| `ext["irc"]` call sites to move | 29, all inside `mimid-agent-irc` |
+| The front ends themselves | unchanged: they call a client instead of a `Store` |
+
+### 3.1 The change feed is already the subscription
+
+This is the strongest sign the split is natural rather than forced.
+`mimid-agent-store`'s `feed` already gives every change a sequence
+number; a subscriber keeps the last number it applied and reads what
+came after it with `Store::changes_since`; one that fell further behind
+than the bounded log gets `TooOld` and reloads what it shows. An
+out-of-process front end needs exactly that and nothing more. Sequence
+numbers start again at each start of the store, which the same `TooOld`
+path already covers.
+
+So the subscription half of the protocol is: *subscribe from sequence
+N*, a stream of changes, and *too old, reload* as its own message.
+
+### 3.2 The request half
+
+The user's actions become requests, and the answers come back. The
+shape is `action.rs`: create a room, send a message, react, edit,
+retract, invite, remove, ban, set a read position, start a call, send a
+call signal, fetch an attachment, page through history. Each is already
+one method with its own error type, so each is one request with its own
+refusal.
+
+### 3.3 The four pieces with real design content
+
+1. **Name assignment.** Today `before_save` guarantees a record never
+   exists without a nick or a channel name: the name is written in the
+   same save that creates the record. Out of process the front end
+   assigns lazily, so it must cope with a room it has not named yet,
+   keep nicks unique, and survive its own restart. It gets its own
+   SQLite database with its own tables, and `ext["irc"]` is retired
+   with the in-process path.
+2. **Blob roots.** `named_blobs` is how the blob store learns which
+   blobs a front end's `ext` still names, so that collection does not
+   take an attachment a front end is showing. Out of process, either
+   the front end declares its roots as a request, or collection looks
+   only at the agent's own records and front ends use attachment links,
+   which already exist and already hand any client a URL carrying its
+   own HMAC (agent-frontends.md §7.30). The second is better if it
+   holds: the front end then never names a blob at all.
+3. **Credentials.** The front end stops holding verifiers and asks the
+   agent to check a presented secret. AGENTS.md already says the IRC
+   front end must check a password only through the credential table the
+   daemon hands it; this is the same rule one step further out.
+4. **Tests.** 15 of the test files under `crates/mimid-agent/tests`
+   reach into `alice.store` directly. They are the bill for this work,
+   and §5 is how it is paid in instalments.
+
+## 4. Transport
+
+Open, and Mark's to settle. Two candidates:
+
+- **A Unix domain socket** under the state directory, 0600, with the
+  agent's own file permissions as the whole of its authorization. The
+  front end is a program the same user started; there is no network.
+- **Loopback HTTP with the local token**, which is what the agent's
+  client endpoint uses, after Mark's decision of 2026-11-16: loopback
+  HTTP and a token, not a socket. That decision was about *clients* --
+  a stock JMAP Chat client has to be able to reach it -- and a front
+  end is not a client, so the reasoning does not carry over by itself.
+
+A socket is simpler and has no Host check, no CORS, no bearer plumbing.
+HTTP is what the daemon already serves and would let a front end run on
+another host inside an administrative domain, which Mark has said he
+does not mind (2026-11-29: once the text is plaintext in process, he
+does not care if it is plaintext inside his admin domain).
+
+## 5. Order of work
+
+Follow mimid-live's own pattern, which is the project's established
+answer to "the same thing, two bindings": a crate of its own, strict
+CBOR, synchronous and pure, behind a configuration switch, with the
+existing path as the default (`binary-live-stream.md` §5.2).
+
+1. **The protocol crate.** Messages and a strict CBOR codec, as
+   `mimid-live` does it: deterministic encoding, unknown members kept
+   and written back, every limit a named constant. No I/O. By
+   mimid-live's measure (2,596 lines) this is 1,500 to 2,500.
+2. **The agent's server side**, serving the protocol over the chosen
+   transport against its own `Store`. About 800 lines.
+3. **The front end's client side**, a `Store`-shaped client so that a
+   front end's own code barely changes. About 600 lines.
+4. **IRC moves out**, with its own name database: the 29 `ext` call
+   sites, plus about 400 lines of name store. IRC first because it has
+   every one of those call sites -- a design that survives IRC survives
+   anything.
+5. **XMPP is born out of process** and never has an in-process path.
+6. **JMAP follows, or does not.** It is the one front end a user can
+   replace with a stock client, so leaving it in the daemon costs
+   little.
+
+The in-process path stays for as long as the tests want it. That is the
+instalment plan: nothing has to be rewritten on the day the protocol
+lands.
+
+## 6. Uncertainties
+
+- **The transport is not chosen** (§4). Everything else here holds
+  either way.
+- **Whether blob roots need a request at all** (§3.3 item 2). If
+  attachment links are enough, one message disappears from the
+  protocol; this has not been checked against what the IRC front end
+  does with `named_blobs` today.
+- **Whether the JMAP bridge should move**, or whether a front end a
+  stock client can replace is better left in the daemon.
+- **Whether two front ends may assign names at once.** One IRC process
+  owning its own names is simple; two processes serving the same user
+  over the same account is not, and nothing here says whether that is
+  allowed.
+- **What a front end does while the agent is down.** In process the
+  question could not arise. Out of process it can, and the answer is
+  not written: refuse every command, or serve what it has cached and
+  queue nothing.
