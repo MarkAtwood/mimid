@@ -21,7 +21,7 @@ use std::path::Path;
 use common::{ALICE, Running, Server, server};
 use mimid_agent::Config;
 use mimid_agent_store::dump::{PLAIN, dump};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A daemon's configuration, with no front end but the local endpoint.
 fn config(server: &Server, dir: &Path) -> Config {
@@ -143,6 +143,84 @@ async fn the_view_reads_the_row_a_running_agent_wrote() {
         "at most what was asked for: {agent:#?}"
     );
     assert_eq!(state["journal"]["first_seq"], Value::Null, "{state:#?}");
+
+    // The MLS side, which only the crate that owns OpenMLS can read: a
+    // daemon that has joined nothing has no groups, and the identity it
+    // minted is the one the agent's row names.
+    assert_eq!(state["groups"], serde_json::json!([]), "{state:#?}");
+}
+
+/// The groups view reads what OpenMLS holds, for a daemon that is in a
+/// room (bead mimid-1wgh.172.1.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_groups_view_reads_the_group_a_daemon_is_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, common::BOB]).await;
+    let alice_config = config_with(&server, dir, "invites = \"any\"\n");
+    let bob_config = {
+        let token_file = dir.join("bob-server-token");
+        std::fs::write(&token_file, format!("{}\n", server.tokens[common::BOB])).unwrap();
+        Config::parse(&format!(
+            r#"
+            server_url = "{}"
+            user_uri = "{}"
+            token_file = "{}"
+            state_dir = "{}"
+            listen = "127.0.0.1:0"
+            sync_interval_ms = 100
+            key_packages = 3
+            invites = "any"
+            "#,
+            server.base,
+            common::BOB,
+            token_file.display(),
+            dir.join("bob-state").display(),
+        ))
+        .unwrap()
+    };
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+
+    // bob hosts a room with alice in it, so both agents hold the group.
+    let b = bob.client().await;
+    let contact = b.create("ChatContact", json!({"identity": ALICE})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b.create(
+        "Chat",
+        json!({"kind": "group", "name": "groups", "memberIds": [contact]}),
+    )
+    .await;
+    common::until_store("alice to be in the room", &alice.store, |store| {
+        !store.state().rooms.is_empty()
+    })
+    .await;
+    alice.stop().await;
+    bob.stop().await;
+
+    let said = ran(&alice_config, &["state"]).await;
+    let groups = said[0]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "the one group: {groups:#?}");
+    let group = &groups[0];
+    assert!(
+        group["room"].as_str().unwrap().starts_with("mimi://"),
+        "the room it belongs to: {group:#?}"
+    );
+    assert!(group["epoch"].as_u64().unwrap() >= 1, "{group:#?}");
+    assert_eq!(group["active"], true, "{group:#?}");
+    assert!(group["ownLeafIndex"].as_u64().is_some(), "{group:#?}");
+
+    // The members are the tree's content: both users, each at a leaf.
+    let members = group["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "{members:#?}");
+    let who: Vec<&str> = members
+        .iter()
+        .map(|m| m["identity"].as_str().unwrap())
+        .collect();
+    assert!(who.contains(&ALICE), "{who:#?}");
+    assert!(who.contains(&common::BOB), "{who:#?}");
 }
 
 /// `dump live` asks the running daemon, which is the only way to see

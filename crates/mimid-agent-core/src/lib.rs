@@ -174,6 +174,7 @@ mod client;
 pub mod didwebvh;
 mod error;
 pub mod frank;
+pub mod groups;
 mod journal;
 mod lock;
 pub mod media;

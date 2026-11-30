@@ -1,0 +1,156 @@
+//! What MLS holds, read out for an operator looking at their own agent
+//! (bead mimid-1wgh.172.1.1). INVENTED, NOT FROM SPEC.
+//!
+//! `mimid-agent dump state` describes the agent's own row, and
+//! `dump <table>` writes any table including OpenMLS's, whose values
+//! mimi-mls codes as JSON. Neither says what the groups are: that needs
+//! an [`Identity`] and a [`Member`] per group, which means OpenMLS,
+//! which `mimid-agent-store` may not use. So the view is here, in the
+//! crate that owns the MLS state, and the dump asks for it.
+//!
+//! What it gives, per group: the group ID, the room it belongs to, the
+//! epoch, this device's own leaf index, whether this device is still a
+//! member, and the members as leaf index and identity. The members are
+//! the ratchet tree's content for anyone asking this question; the
+//! tree's own TLS encoding is [`Member::ratchet_tree`] and is not here,
+//! because an operator reading a dump wants to know who is in the room
+//! and at which leaf, not to re-encode a tree.
+//!
+//! The marks are not here either, and that is not an omission: a
+//! group's out-of-sync mark is the agent's row and not OpenMLS's, which
+//! is why `Member::load` gives back a member that is never out of sync
+//! (decision mimid-1wgh.4.61). `dump state` has both halves beside each
+//! other.
+
+use std::path::Path;
+
+use mimi_mls::member::Member;
+use mimi_mls::{Identity, Store};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::{Value, json};
+
+use crate::AgentError;
+
+/// Every group in the database at `path`, as JSON.
+///
+/// The identity comes from the `agent_state` row, which holds the user
+/// URI, the signature public key as hex and the MLS group ID of each
+/// room. An empty array where that row is not there yet.
+///
+/// # Errors
+///
+/// [`AgentError`] if the database cannot be read or the identity it
+/// names cannot be loaded.
+pub fn describe_groups(path: &Path) -> Result<Value, AgentError> {
+    let state = read_state(path)?;
+    let Some((user_uri, signature_public_key, group_rooms)) = state else {
+        return Ok(json!([]));
+    };
+    let key = decode_hex(&signature_public_key).ok_or_else(|| AgentError::State {
+        path: path.to_owned(),
+        detail: "the agent_state row's signature_public_key is not hex".to_owned(),
+        source: None,
+    })?;
+    let store = Store::open(path).map_err(|error| AgentError::State {
+        path: path.to_owned(),
+        detail: format!("the MLS store could not be opened: {error}"),
+        source: None,
+    })?;
+    let identity =
+        Identity::load(user_uri.as_bytes(), &key, store).map_err(|error| AgentError::State {
+            path: path.to_owned(),
+            detail: format!("the identity the agent_state row names could not be loaded: {error}"),
+            source: None,
+        })?;
+    let mut groups = Vec::new();
+    for (group_id_hex, room) in group_rooms {
+        let Some(group_id) = decode_hex(&group_id_hex) else {
+            continue;
+        };
+        // A group the row names but OpenMLS no longer holds is reported
+        // as that, since the pair not matching is the thing an operator
+        // is looking for.
+        let value = match Member::load(&identity, &group_id) {
+            Ok(member) => json!({
+                "groupId": group_id_hex,
+                "room": room,
+                "epoch": member.epoch(),
+                "ownLeafIndex": member.own_leaf_index(),
+                "active": member.is_active(),
+                "members": member
+                    .members()
+                    .into_iter()
+                    .map(|(index, who)| json!({
+                        "leafIndex": index,
+                        "identity": String::from_utf8_lossy(&who).into_owned(),
+                    }))
+                    .collect::<Vec<Value>>(),
+            }),
+            Err(error) => json!({
+                "groupId": group_id_hex,
+                "room": room,
+                "error": error.to_string(),
+            }),
+        };
+        groups.push(value);
+    }
+    Ok(Value::Array(groups))
+}
+
+/// The user, the signature public key as hex, and each group's ID with
+/// the room it belongs to.
+type Named = (String, String, Vec<(String, String)>);
+
+/// The user, the signature public key and the group IDs the
+/// `agent_state` row holds.
+fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
+    let state = |detail: String| AgentError::State {
+        path: path.to_owned(),
+        detail,
+        source: None,
+    };
+    // Read-write, because a reader of a database in a write-ahead log
+    // needs its shared-memory file, which a read-only open will not
+    // make; `query_only` keeps this from writing.
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| state(format!("the database could not be opened: {error}")))?;
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(|error| state(format!("query_only could not be set: {error}")))?;
+    let row: Option<String> = connection
+        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+        .optional()
+        .map_err(|error| state(format!("the agent_state row could not be read: {error}")))?;
+    let Some(record) = row else {
+        return Ok(None);
+    };
+    let value: Value = serde_json::from_str(&record)
+        .map_err(|error| state(format!("the agent_state row is not JSON: {error}")))?;
+    let user = value["user_uri"].as_str().unwrap_or_default().to_owned();
+    let key = value["signature_public_key"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let groups = value["group_rooms"]
+        .as_object()
+        .map(|map| {
+            map.iter()
+                .map(|(group, room)| (group.clone(), room.as_str().unwrap_or_default().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some((user, key, groups)))
+}
+
+/// `text` as bytes, or `None` if it is not hex.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len() / 2)
+        .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
+        .collect()
+}

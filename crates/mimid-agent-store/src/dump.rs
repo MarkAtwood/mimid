@@ -120,6 +120,12 @@ pub enum DumpError {
         /// The id asked for.
         id: String,
     },
+    /// The MLS state could not be read.
+    #[error("reading the MLS groups")]
+    Groups {
+        /// What the agent said.
+        source: mimid_agent_core::AgentError,
+    },
     /// The `agent_state` row is not what that crate wrote.
     #[error("the agent_state row is not an agent's state")]
     NotJson {
@@ -463,6 +469,14 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
     let blob_files = std::fs::read_dir(blobs)
         .map(Iterator::count)
         .unwrap_or_default();
+    // What MLS holds, from the crate that owns it: this one may not use
+    // OpenMLS (AGENTS.md), and the shape of a group is OpenMLS's.
+    let groups = if names.iter().any(|name| name == "agent_state") {
+        mimid_agent_core::groups::describe_groups(path)
+            .map_err(|source| DumpError::Groups { source })?
+    } else {
+        Value::Array(Vec::new())
+    };
     write(
         out,
         &json!({
@@ -470,6 +484,7 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
             "bytes": std::fs::metadata(path).map(|m| m.len()).unwrap_or_default(),
             "user": user,
             "agent": agent,
+            "groups": groups,
             "rows": Value::Object(counts),
             "outbox": Value::Object(outbox),
             "journal": {"first_seq": journal.0, "last_seq": journal.1},
@@ -481,8 +496,9 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
                  under `agent` is a different one, and is saved",
             ],
             "not_here": [
-                "a group's epoch, its ratchet tree and the own leaf: OpenMLS's own tables \
-                 hold them as JSON, which `dump <table>` writes, but no view reads them yet",
+                "a group's ratchet tree as TLS: `groups` gives its members, which is \
+                 what the tree says about who is in the room, and mimi-mls's \
+                 Member::ratchet_tree gives the encoding to anyone who needs the bytes",
             ],
         }),
     )
