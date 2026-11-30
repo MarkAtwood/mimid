@@ -20,12 +20,23 @@
 //!   its open connections (bead mimid-v9co);
 //! - `consent`: the consent entries other providers sent;
 //! - `provider-key`: this server's request-signing selector and public key,
-//!   and the provisional DNS record for it (bead mimid-75nk.1).
+//!   and the provisional DNS record for it (bead mimid-75nk.1);
+//! - `dump tables`: every table of this provider's database, its rows,
+//!   and whether it holds key material; `dump <table> [--to <file>]`:
+//!   that table's rows, each an object of its columns (bead
+//!   mimid-1wgh.172.3). A table holding key material is served only with
+//!   a file to write it to, made readable by its owner alone, because a
+//!   terminal keeps the answer in scrollback and a shell keeps the
+//!   command in its history. `provider-key --private` is older than that
+//!   rule and still prints to stdout (bead mimid-1wgh.172.3.1).
 //!
-//! The answer's JSON body is printed as is. A problem answer is an error,
-//! whose message carries the status and the problem `type`.
+//! The answer's JSON body is printed as is, except that `dump <table>
+//! --to <file>` writes it there and prints where it went. A problem
+//! answer is an error, whose message carries the status and the problem
+//! `type`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use crate::local::LocalToken;
 
@@ -35,9 +46,17 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private]"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>]"
     )]
     Usage,
+    /// The answer could not be written to the file asked for.
+    #[error("writing {}", .path.display())]
+    File {
+        /// The file.
+        path: PathBuf,
+        /// What the system said.
+        source: std::io::Error,
+    },
     /// The configuration has no `local_listen`.
     #[error("the configuration has no local_listen, so there is no local control listener")]
     NoListener,
@@ -84,6 +103,18 @@ enum Command {
     /// `provider-key --private`: the signing key's seed, for backup and
     /// migration (bead mimid-75nk.13).
     ProviderKeyPrivate,
+    /// `dump tables`: every table, its rows, and whether it holds key
+    /// material (bead mimid-1wgh.172.3).
+    DumpTables,
+    /// `dump <table> [--to <file>]`: its rows. A table holding key
+    /// material is served only with a file to write it to, so that it
+    /// does not land in a terminal's scrollback or a shell's history.
+    DumpTable {
+        /// The table asked for.
+        table: String,
+        /// Where to write the answer, if anywhere.
+        to: Option<PathBuf>,
+    },
 }
 
 impl Command {
@@ -112,6 +143,15 @@ impl Command {
             [c] if c == "consent" => Ok(Self::Consent),
             [c] if c == "provider-key" => Ok(Self::ProviderKey),
             [c, f] if c == "provider-key" && f == "--private" => Ok(Self::ProviderKeyPrivate),
+            [c, t] if c == "dump" && t == "tables" => Ok(Self::DumpTables),
+            [c, table] if c == "dump" => Ok(Self::DumpTable {
+                table: table.clone(),
+                to: None,
+            }),
+            [c, table, f, to] if c == "dump" && f == "--to" => Ok(Self::DumpTable {
+                table: table.clone(),
+                to: Some(PathBuf::from(to)),
+            }),
             _ => Err(AdminError::Usage),
         }
     }
@@ -175,6 +215,14 @@ pub async fn run(
         Command::Consent => client.get(format!("{base}/consent")),
         Command::ProviderKey => client.get(format!("{base}/provider-key")),
         Command::ProviderKeyPrivate => client.get(format!("{base}/provider-key/private")),
+        Command::DumpTables => client.get(format!("{base}/dump/tables")),
+        // `file=true` is the caller saying it will write the answer to a
+        // file; the listener serves a table holding key material only to
+        // a caller that does.
+        Command::DumpTable { table, to } => {
+            let file = if to.is_some() { "?file=true" } else { "" };
+            client.get(format!("{base}/dump/tables/{}{file}", segment(table)))
+        }
     };
     let request = match token {
         Some(token) => request.bearer_auth(token.secret()),
@@ -185,6 +233,28 @@ pub async fn run(
     let status = response.status();
     let body = response.text().await.map_err(http)?;
     if status.is_success() {
+        // A file is named only by `dump <table> --to`, and is made
+        // readable by its owner alone: the answer may be key material.
+        if let Command::DumpTable { to: Some(to), .. } = &command {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(to)
+                .map_err(|source| AdminError::File {
+                    path: to.clone(),
+                    source,
+                })?;
+            file.write_all(body.as_bytes())
+                .map_err(|source| AdminError::File {
+                    path: to.clone(),
+                    source,
+                })?;
+            return Ok(format!("written to {}", to.display()));
+        }
         Ok(body)
     } else {
         Err(AdminError::Refused {
@@ -251,6 +321,49 @@ mod tests {
 
     /// `provider-key` and `provider-key --private` are different
     /// commands, and only that one flag is accepted (bead mimid-75nk.13).
+    #[test]
+    fn the_dump_commands_parse_with_their_file() {
+        assert_eq!(
+            Command::parse(&args(&["dump", "tables"])).unwrap(),
+            Command::DumpTables
+        );
+        assert_eq!(
+            Command::parse(&args(&["dump", "room_event"])).unwrap(),
+            Command::DumpTable {
+                table: "room_event".to_owned(),
+                to: None,
+            }
+        );
+        assert_eq!(
+            Command::parse(&args(&["dump", "hub_secret", "--to", "/tmp/k"])).unwrap(),
+            Command::DumpTable {
+                table: "hub_secret".to_owned(),
+                to: Some(PathBuf::from("/tmp/k")),
+            }
+        );
+
+        // A table called `tables` cannot be asked for, since `dump
+        // tables` is the listing. Nothing in the migrations is called
+        // that, and the listing is the more useful of the two.
+        assert_eq!(
+            Command::parse(&args(&["dump", "tables"])).unwrap(),
+            Command::DumpTables
+        );
+
+        // And the shapes that are not commands.
+        for line in [
+            &["dump"][..],
+            &["dump", "a", "--to"][..],
+            &["dump", "a", "--file", "/tmp/k"][..],
+            &["dump", "a", "b", "c", "d"][..],
+        ] {
+            assert!(
+                matches!(Command::parse(&args(line)), Err(AdminError::Usage)),
+                "{line:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_private_provider_key_is_its_own_command() {
         assert_eq!(

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.3.1",
+  "title": "provider-key --private prints a key to stdout, older than the file rule",
+  "description": "`mimid admin \u003cconfig\u003e provider-key --private` prints the provider's\nrequest-signing key seed to stdout, where a terminal's scrollback and a\nshell's history keep it.\n\nIt is older than the rule the admin tools now keep: key material is\nwritten to a file the caller names, made readable by its owner alone\n(epic mimid-1wgh.172; `dump \u003ctable\u003e --to \u003cfile\u003e` on this side, `--to` on\nthe agent's). The route is right as it is -- it serves over the loopback\nlistener, authorised by `local_token`, and logs `provider_key_exported`\nwithout logging the answer -- so what changes is the client: take\n`--to \u003cfile\u003e`, and refuse to print the seed without one.\n\nWHY IT IS NOT JUST DONE WITH THE DUMP: it would break a command an\noperator may already have in a script. Mark decides whether to change it\noutright, accept `--to` and keep printing for now, or leave it.\n",
+  "status": "open",
+  "priority": 4,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T00:18:35.067973187Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T00:18:35.067973187Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.3.1",
+      "depends_on_id": "mimid-1wgh.172.3",
+      "type": "parent-child",
+      "created_at": "2026-11-30T00:18:35.109401205Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

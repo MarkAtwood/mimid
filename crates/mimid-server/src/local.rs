@@ -69,6 +69,12 @@
 //!   `result` `"revoked"`, or `"already-revoked"` for a token revoked
 //!   before; `404` (`no-such-token`) for an unknown id (bead mimid-v9co).
 //!
+//! - `GET /local/v1/dump/tables` and
+//!   `GET /local/v1/dump/tables/{table}`: every table of this
+//!   provider's database and the rows of one, for an operator looking at
+//!   their own provider (INVENTED, NOT FROM SPEC; bead
+//!   mimid-1wgh.172.3). A table holding key material is served only with
+//!   `?file=true`, and that it was served is logged;
 //! - `GET /local/v1/consent`: the consent entries other providers sent
 //!   (protocol-07 §5.7), as `{"consent": [{"requester", "target", "room",
 //!   "decision", "from", "receivedAt"}, ...]}`: held requests first
@@ -105,7 +111,7 @@ use mimi_protocol::tls_codec::Deserialize as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::http::problem;
+use crate::http::{problem, problem_with};
 use crate::hub::{Hub, HubError, RoomSummary};
 use crate::store::{ConsentDecision, JmapStoreError, Store, TokenRevocation};
 
@@ -206,6 +212,10 @@ pub fn router_with_signer(
         )
         .route("/local/v1/tokens/{id}/revoke", post(revoke_token))
         .route("/local/v1/consent", get(list_consent))
+        // Every table of this provider's database (bead
+        // mimid-1wgh.172.3). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/dump/tables", get(dump_tables))
+        .route("/local/v1/dump/tables/{table}", get(dump_table))
         .with_state(LocalState { hub, store, signer });
     match token {
         Some(token) => routes.layer(middleware::from_fn_with_state(
@@ -354,6 +364,70 @@ fn now_ms() -> u64 {
 }
 
 /// A failed store call: logged at ERROR here, where it is disposed of.
+/// `GET /local/v1/dump/tables`: every table, its rows, and whether it
+/// holds key material.
+async fn dump_tables(State(store): State<Store>) -> Response {
+    match store.tables().await {
+        Ok(tables) => Json(serde_json::json!({
+            "tables": tables
+                .iter()
+                .map(|(table, rows, key_material)| serde_json::json!({
+                    "table": table,
+                    "rows": rows,
+                    "keyMaterial": key_material,
+                }))
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => store_failure("list tables", &error),
+    }
+}
+
+/// `GET /local/v1/dump/tables/{table}`: its rows, each as an object of
+/// its columns, a blob column as `{"blob": "<hex>"}`.
+///
+/// A table holding key material is served only to a caller that says it
+/// is writing the answer to a file (`?file=true`, which `mimid admin
+/// dump <table> --to <file>` sends), because a terminal keeps it in
+/// scrollback and a shell keeps the command in its history. That it was
+/// served is logged, as the private provider key's route logs it; the
+/// answer never is.
+async fn dump_table(
+    State(store): State<Store>,
+    Path(table): Path<String>,
+    uri: axum::http::Uri,
+) -> Response {
+    let key_material = crate::store::dump::KEY_MATERIAL.contains(&table.as_str());
+    let to_file = uri
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair == "file=true"));
+    if key_material && !to_file {
+        return problem_with(
+            StatusCode::CONFLICT,
+            "key-material",
+            &[(
+                "detail",
+                format!("{table} holds key material: name a file with --to").into(),
+            )],
+        );
+    }
+    match store.table_rows(&table).await {
+        Ok(Some(rows)) => {
+            if key_material {
+                tracing::info!(
+                    name: "admin_table_exported",
+                    table = table,
+                    rows = rows.len(),
+                    "a table holding key material was read through the local listener"
+                );
+            }
+            Json(serde_json::json!({ "table": table, "rows": rows })).into_response()
+        }
+        Ok(None) => problem(StatusCode::NOT_FOUND, "no-such-table"),
+        Err(error) => store_failure("dump a table", &error),
+    }
+}
+
 fn store_failure(what: &'static str, error: &(dyn std::error::Error + 'static)) -> Response {
     tracing::error!(name: "local_store_failed", what, error, "local control call failed");
     problem(StatusCode::INTERNAL_SERVER_ERROR, "internal-error")

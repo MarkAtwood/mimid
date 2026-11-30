@@ -586,3 +586,195 @@ async fn the_admin_cli_drives_a_running_listener() {
         Err(AdminError::NoListener)
     ));
 }
+
+/// Every table of the provider's database, and the rule that keeps key
+/// material out of a terminal (bead mimid-1wgh.172.3).
+#[tokio::test]
+async fn every_table_is_listed_and_key_material_needs_a_file() {
+    let (_dir, _hub, app) = fixture().await;
+
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let tables = listed["tables"].as_array().unwrap();
+    let named = |name: &str| {
+        tables
+            .iter()
+            .find(|t| t["table"] == name)
+            .unwrap_or_else(|| panic!("{name} in {tables:#?}"))
+            .clone()
+    };
+
+    // The migrations' tables, whichever module owns them.
+    for name in [
+        "room",
+        "room_event",
+        "room_fanout",
+        "jmap_account",
+        "jmap_token",
+        "consent_record",
+        "key_package",
+        "provider_signing_key",
+        "hub_secret",
+        "accepted_request",
+    ] {
+        let _ = named(name);
+    }
+
+    // What is key material and what is not.
+    assert_eq!(named("hub_secret")["keyMaterial"], true);
+    assert_eq!(named("provider_signing_key")["keyMaterial"], true);
+    assert_eq!(
+        named("jmap_token")["keyMaterial"],
+        true,
+        "the SHA-256 of a token is the verifier a request is checked against"
+    );
+    assert_eq!(named("room")["keyMaterial"], false);
+    assert_eq!(named("room_event")["keyMaterial"], false);
+
+    // A table that is not key material is served as it is.
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/room")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["table"], "room");
+    assert!(answer["rows"].is_array(), "{answer:#?}");
+
+    // One that is, is not: a terminal keeps it in scrollback.
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/hub_secret")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let refused: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        refused["type"].as_str().unwrap().ends_with("key-material"),
+        "{refused:#?}"
+    );
+    assert!(
+        refused["detail"].as_str().unwrap().contains("--to"),
+        "it says what to do: {refused:#?}"
+    );
+
+    // And is, to a caller that says it is writing a file.
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/hub_secret?file=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["table"], "hub_secret");
+
+    // A table that does not exist is a 404 and not an empty answer.
+    let (status, _) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/sqlite_no_such_table")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A row's columns come back by name, and a blob column is tagged so a
+/// reader can tell it from text (bead mimid-1wgh.172.3).
+#[tokio::test]
+async fn a_rows_columns_come_back_by_name_with_blobs_tagged() {
+    let (_dir, _hub, app) = fixture().await;
+
+    // The hub minted its own secret when it opened, which is a blob
+    // column and the one table that certainly has a row.
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/hub_secret?file=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let rows = answer["rows"].as_array().unwrap();
+    assert!(!rows.is_empty(), "the hub's own secret: {answer:#?}");
+    let blobs: Vec<&serde_json::Value> = rows[0]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|value| value.get("blob").is_some())
+        .collect();
+    assert!(!blobs.is_empty(), "a blob column is tagged: {:#?}", rows[0]);
+    let hex = blobs[0]["blob"].as_str().unwrap();
+    assert!(
+        hex.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+        "lowercase hex: {hex}"
+    );
+}
+
+/// Reading a table that holds key material is logged, and the answer
+/// never is (bead mimid-1wgh.172.3).
+///
+/// The private provider key's route already works this way; this is the
+/// same promise for every table, where the answer is a whole table of
+/// rows rather than one key.
+#[tokio::test]
+async fn serving_key_material_is_logged_and_the_rows_are_not() {
+    let logs = capture_logs();
+    let (_dir, _hub, app) = fixture().await;
+
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/dump/tables/hub_secret?file=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    // Logged. The event carries the stable name an operator alerts on
+    // (`admin_table_exported`, per mimid-telemetry's one event-identity
+    // policy), which the JSON format prints and this text format does
+    // not, so what is asserted here is the message and the field.
+    let text = logs.contents();
+    assert!(
+        text.contains("a table holding key material was read"),
+        "the export is logged: {text}"
+    );
+    assert!(
+        text.contains("table=\"hub_secret\"") || text.contains("table=hub_secret"),
+        "with which table it was: {text}"
+    );
+
+    // And every blob the answer carried is absent from the log.
+    let rows = answer["rows"].as_array().unwrap();
+    let mut checked = 0;
+    for row in rows {
+        for value in row.as_object().unwrap().values() {
+            if let Some(hex) = value.get("blob").and_then(|b| b.as_str()) {
+                let bytes: Vec<u8> = (0..hex.len() / 2)
+                    .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+                    .collect();
+                assert_secret_absent(&text, &bytes, "a dumped blob");
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "and there was something to check: {answer:#?}");
+}

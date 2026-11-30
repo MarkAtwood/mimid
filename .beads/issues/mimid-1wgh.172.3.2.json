@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.3.2",
+  "title": "admin 3.2: the provider's views -- event log against fanout, follower gaps, directory, peers, retention",
+  "description": "The views of admin 3 that are not a table read out.\n\nWHAT IS SERVED NOW: every table, generically (`dump tables`, `dump\n\u003ctable\u003e`), and the views that already had their own routes before this\nepic -- `rooms`, `room \u003cid\u003e`, `users`, `tokens \u003cuser\u003e`, `consent`,\n`hub-sender`, `provider-key`.\n\nWHAT IS MISSING, each of which joins tables or reads the hub's memory\nrather than one table:\n\n• A ROOM'S EVENT LOG AGAINST ITS FANOUT SEQUENCES. `room_event` and\n  `room_fanout` separately say little; the operator's question is which\n  events reached which provider, and where a destination's sequences\n  stop being contiguous.\n• WHICH RANGES A FOLLOWER IS MISSING. `follower_event`,\n  `follower_room`, `follower_member` and `follower_gone` have to be read\n  together against `room_provider_range` to say where a follower's view\n  of a room begins and ends.\n• THE DIRECTORY AS THIS PROVIDER SERVES IT, which is built from the\n  tables rather than stored.\n• A PEER'S CLOCK AND ITS SIGNING KEYS TOGETHER (`provider`,\n  `provider_signing_key`, `peer_clock`'s in-memory state), so that a\n  refusal over a skewed clock or a stale selector can be seen.\n• HOW FAR BACK RETENTION STILL REACHES, which is the line a catch-up is\n  refused past and the one an operator needs before deleting anything.\n\nWHY THEY ARE NOT IN admin 3: a generic table dump needs no knowledge of\nany table, and these need all of it. Each is a handler of its own on the\nlocal listener, and `room_provider_range` and the follower tables are\nwhere the reading is subtle enough to want its own tests.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T00:21:03.387871622Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T00:21:29.464836964Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.3.2",
+      "depends_on_id": "mimid-1wgh.172.3",
+      "type": "parent-child",
+      "created_at": "2026-11-30T00:21:03.481397763Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

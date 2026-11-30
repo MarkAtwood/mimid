@@ -19,6 +19,7 @@ mod blobs;
 mod clients;
 mod consent;
 mod consent_record;
+pub mod dump;
 mod follower_log;
 mod jmap;
 mod key_packages;
