@@ -63,6 +63,7 @@ pub mod convert;
 pub mod credentials;
 pub mod db;
 pub mod dump;
+pub mod edit;
 pub mod expiry;
 pub mod feed;
 pub mod history;

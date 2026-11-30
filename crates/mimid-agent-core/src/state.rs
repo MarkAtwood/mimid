@@ -702,6 +702,40 @@ fn check_mode(path: &Path) -> Result<(), AgentError> {
     }
 }
 
+/// The `agent_state` row with `room` marked out of sync at `epoch` for
+/// `reason`, as JSON to write back (bead mimid-1wgh.172.2). INVENTED,
+/// NOT FROM SPEC.
+///
+/// This is what AGENTS.md asks for in place of deleting a group's state:
+/// "Never delete group state because decryption fails. Mark the group
+/// out of sync and wait." The mark is this crate's own
+/// (`Room::out_of_sync`, decision mimid-1wgh.4.61), so amending it goes
+/// through the type that holds it rather than through a hand-written
+/// UPDATE of the JSON.
+///
+/// A room the row does not hold is added with the mark on it, since a
+/// room whose group is in OpenMLS's tables but whose row is gone is one
+/// of the states an operator reaches for this to fix.
+///
+/// # Errors
+///
+/// [`serde_json::Error`] where `record` is not an `agent_state` row.
+pub fn mark_out_of_sync(
+    record: &str,
+    room: &str,
+    epoch: u64,
+    reason: &str,
+) -> Result<String, serde_json::Error> {
+    let mut state: State = serde_json::from_str(record)?;
+    let held = state.rooms.entry(room.to_owned()).or_insert(Room {
+        status: RoomStatus::Active,
+        out_of_sync: None,
+        joined_epoch: None,
+    });
+    held.out_of_sync = Some((epoch, reason.to_owned()));
+    serde_json::to_string(&state)
+}
+
 /// What the `agent_state` row says, as JSON a dump writes (bead
 /// mimid-1wgh.172.1). INVENTED, NOT FROM SPEC.
 ///

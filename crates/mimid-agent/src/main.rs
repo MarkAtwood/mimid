@@ -10,7 +10,8 @@
 //! configuration, as REHASH does for a client. SIGINT and SIGTERM stop
 //! it gracefully.
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
-//! <name> | rotate-token` manages the credentials, and `setup tls` asks
+//! <name> | rotate-token` manages the credentials, `dump ...` reads the
+//! database out and `dump live` asks the running daemon, and `setup tls` asks
 //! before the agent may use `tailscale cert` ([`mimid_agent::cli`]).
 //!
 //! # Limitations
@@ -37,7 +38,9 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(config_path) = args.next().map(PathBuf::from) else {
-        bail!("usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ...]");
+        bail!(
+            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ...]"
+        );
     };
     let rest: Vec<String> = args
         .map(|a| a.into_string())
@@ -48,7 +51,8 @@ async fn main() -> anyhow::Result<()> {
         let mut out = std::io::stdout().lock();
         return match command.as_str() {
             "app-password" => Ok(mimid_agent::cli::app_password(&config, words, &mut out)?),
-            "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out)?),
+            "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out).await?),
+            "danger" => Ok(mimid_agent::danger::danger(&config, words, &mut out)?),
             "setup" => Ok(mimid_agent::cli::setup(
                 &config,
                 words,
@@ -56,7 +60,9 @@ async fn main() -> anyhow::Result<()> {
                 &mut out,
             )?),
             _ => {
-                bail!("usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ...]")
+                bail!(
+                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ...]"
+                )
             }
         };
     }

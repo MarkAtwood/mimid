@@ -14,9 +14,12 @@
 //! lock is taken again on the new file. A symbolic link at the path never
 //! names the file locked (its own inode is compared), so it is refused.
 //!
-//! A [`StateLock`] is made only by [`crate::Agent::open`], before the
-//! database is opened, and is held as long as the agent and every
-//! [`crate::Agent::state_lock`] clone. Taking over an account from another
+//! [`crate::Agent::open`] takes it before the database is opened, and
+//! holds it as long as the agent and every [`crate::Agent::state_lock`]
+//! clone. The admin tool takes it the same way for a write of its own
+//! (`mimid-agent-store`'s `edit`, bead mimid-1wgh.172.2): a write
+//! underneath a running daemon would be overwritten at the next sync,
+//! and two writers of one directory are what this lock is for. Taking over an account from another
 //! process (a handshake that asks the holder to let go) is the
 //! embedder's: this module only refuses.
 //!
@@ -29,7 +32,9 @@
 //!
 //! - Advisory: a program that opens `mimid.sqlite` without taking the lock
 //!   (the `sqlite3` CLI, `mimid-agent app-password` on its own tables) is
-//!   not stopped.
+//!   not stopped. `mimid-agent danger ...` does take it, and
+//!   `mimid-agent dump ...` reads without it, which a write-ahead log
+//!   makes safe: a reader sees the last committed state.
 //! - Not for network file systems, where `flock` may be emulated or
 //!   missing.
 //! - A lock file deleted or replaced while held leaves the holder locking
@@ -73,7 +78,7 @@ impl StateLock {
     /// [`AgentError::Locked`] if another agent holds it, and
     /// [`AgentError::State`] if the file cannot be made, opened or locked,
     /// is reachable by group or others, or keeps being replaced.
-    pub(crate) fn acquire(dir: &Path) -> Result<Self, AgentError> {
+    pub fn acquire(dir: &Path) -> Result<Self, AgentError> {
         let path = dir.join(LOCK_FILE);
         let io = |what: &str, source: std::io::Error| AgentError::State {
             path: path.clone(),

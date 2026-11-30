@@ -26,9 +26,11 @@
 //! The daemon may hold the database at the same time, which WAL allows;
 //! what a dump then shows is the last committed state.
 //!
-//! Two things no dump can see, because a running agent keeps them in
-//! memory and never saves them: `State::own_did` and `State::invites`.
-//! `dump state` names them rather than reporting them as empty.
+//! Two things no dump of the file can see, because a running agent
+//! keeps them in memory and never saves them: `State::own_did` and
+//! `State::invites`. `dump state` names them rather than reporting them
+//! as empty, and `mimid-agent <config> dump live` asks the daemon
+//! itself (mimid-agent's `control` module, bead mimid-1wgh.172.6).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -474,7 +476,7 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
             "blobs": {"directory": blobs.display().to_string(), "files": blob_files},
             "not_saved": [
                 "mimid-agent-store's State::own_did, read from the user's own leaves at \
-                 each sync and kept in memory",
+                 each sync and kept in memory; `dump live` asks the daemon for it",
                 "mimid-agent-store's State::invites, the same; the agent's own `invites` \
                  under `agent` is a different one, and is saved",
             ],

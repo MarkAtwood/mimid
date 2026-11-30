@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.172.2.1",
+  "title": "admin 2.1: the writes that need the daemon or MLS -- sync, outbox replay, key rotation",
+  "description": "What `danger` cannot do offline, because the daemon or MLS has to do it.\n\nWHAT admin 2 COVERS: `danger sql` writes any row of any table -- a\nrecord changed or deleted, a read position set, an `ext` rewritten, the\noutbox emptied, a message expired now, OpenMLS's own tables dropped --\nand `danger blob put|rm` writes the blob store. So \"any row, any blob\"\nis served.\n\nWHAT IT CANNOT DO, and why:\n\n• FORCE A SYNC. The work is the daemon's: it polls, decrypts and writes.\n  Nothing offline can make it happen, and a sync forced on a stopped\n  agent is just starting it.\n• REPLAY THE OUTBOX. An entry is re-sent with the same bytes by the\n  agent that made it; sending is the daemon's network and its\n  transaction.\n• ROTATE THE SIGNATURE KEY. It is MLS work -- a new leaf, a Commit in\n  every room -- and mimid-agent-store may not use OpenMLS. It also makes\n  a new device of this agent as far as every room is concerned, so it is\n  not a row to overwrite.\n• SET `State::own_did`. It cannot be set at all: it is read from the\n  user's own leaves at each sync and never saved (bead mimid-i0id.16).\n  Writing it would be writing a cache. `dump live` shows the value a\n  running agent holds.\n\nSO THE WORK IS: a POST beside the GET of decision mimid-1wgh.172.6, on\nthe endpoint the agent already serves, with a command per operation. The\nauthorisation is already there -- the Host check and the credential --\nand the daemon is the one process that can do any of these.\n\nThe first one worth having is a forced sync, because an operator who\nhas just finished a `danger sql` wants the daemon to look again.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-11-30T00:05:26.939023733Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-11-30T00:05:26.939023733Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.172.2.1",
+      "depends_on_id": "mimid-1wgh.172.2",
+      "type": "parent-child",
+      "created_at": "2026-11-30T00:05:26.994954987Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

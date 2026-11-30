@@ -12,11 +12,14 @@
 //!   a client that cannot send the bearer header; the link's MAC is its
 //!   authorization, in place of the bearer token;
 //! - `POST /mimid/did-webvh/log`: a newer did:webvh log for the agent
-//!   (INVENTED, NOT FROM SPEC; see the `didwebvh` module).
+//!   (INVENTED, NOT FROM SPEC; see the `didwebvh` module);
+//! - `GET /mimid/state`: what a dump of the database cannot see, because
+//!   a running agent holds it in memory (INVENTED, NOT FROM SPEC; see the
+//!   `control` module).
 //!
 //! With `[jmap] enabled = false` there is no JMAP account: every route but
-//! the did:webvh log answers `404` with an RFC 7807 body, after the checks
-//! below (docs/design/agent-frontends.md §5).
+//! the did:webvh log and the state answer `404` with an RFC 7807 body,
+//! after the checks below (docs/design/agent-frontends.md §5).
 //!
 //! Every request goes through [`guard`], in this order:
 //!
@@ -593,6 +596,9 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
             crate::didwebvh::DID_WEBVH_LOG_PATH,
             post(crate::didwebvh::post_log),
         )
+        // INVENTED, NOT FROM SPEC (bead mimid-1wgh.172.6): see the
+        // control module. What a dump of the database cannot see.
+        .route(crate::control::STATE_PATH, get(crate::control::get_state))
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
         .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
         .with_state(Arc::clone(&endpoint));
