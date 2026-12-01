@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.46.20.13",
+  "title": "Interop 9 Dec: Haven's hub refuses an Update whose renewed leaf carries a did:webvh credential",
+  "description": "From runne on ietf-wg-mimi/mimi-room-policy#56 (2026-11-25): Haven's hub requires a renewed leaf to carry a Basic credential with the same identity as the leaf it replaces, so it refuses a device's Update carrying a did:webvh credential. That blocks the did:webvh revocation flow (device sends Update with its new log; another member commits it plus the required Remove) at Haven's hub. Asked 2026-12-01 (https://github.com/ietf-wg-mimi/mimi-room-policy/issues/56#issuecomment-7300788838) whether they'd accept a did:webvh credential whose identity matches the leaf it replaces. Until answered, keep the did:webvh revocation test to rooms hosted on mimid on the day.",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-01T04:29:53.992633841Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-01T04:29:53.992633841Z",
+  "labels": [
+    "interop",
+    "haven",
+    "didwebvh"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.20.13",
+      "depends_on_id": "mimid-1wgh.46.20",
+      "type": "parent-child",
+      "created_at": "2026-12-01T04:29:54.07461934Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
