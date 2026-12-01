@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.46.20.10",
+  "title": "Run mimid against Haven 989f899 and the hub-submit-framing branch, report to Jason by Fri 4 Dec",
+  "description": "Promised to Jason Bolduc 2026-12-01 (IETF notes/2026-11-30-jason-interop-root-and-didwebvh-sent.md). Before the 9 Dec 09:00 PT interop day: run mimid against Haven's interop main 989f899 (refuses a Commit to a Haven-hosted room whose tree Haven doesn't keep unless the Commit carries it; #224 full GroupInfo + tree on first Commit) and against dev1/hub-submit-framing, and email Jason the results. Also: once Jason confirms the mimi.reviewcommit.com root (sha256 66:C6:D9...58:64) is installed, enable [peer_tls.peers.\"mimi.havenmessenger.com\"] client_certificate for Haven only (mimid-75nk.14), with Mark's OK.",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-01T04:07:47.121695818Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-01T04:07:47.121695818Z",
+  "due_at": "2026-12-04T00:00:00-08:00",
+  "labels": [
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.20.10",
+      "depends_on_id": "mimid-1wgh.46.20",
+      "type": "parent-child",
+      "created_at": "2026-12-01T04:07:47.180187009Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
