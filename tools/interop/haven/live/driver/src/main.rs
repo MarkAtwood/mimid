@@ -107,8 +107,8 @@ const PUB: [u8; 32] = [
 ];
 /// A hand-encoded PrivateMessage (mimi-protocol tests/submit.rs).
 const PRIVATE_APPLICATION: &[u8] = &[
-    0x00, 0x01, 0x00, 0x02, 0x04, b'r', b'o', b'o', b'm', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x07, 0x01, 0x00, 0x03, 0xa1, 0xa2, 0xa3, 0x05, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5,
+    0x00, 0x01, 0x00, 0x02, 0x04, b'r', b'o', b'o', b'm', 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x01, 0x00, 0x03, 0xa1, 0xa2, 0xa3, 0x05, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5,
 ];
 /// RFC 9420 §6 MLSMessage headers: mls10, then wire_format.
 const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
@@ -121,7 +121,11 @@ fn uri(text: &str) -> IdentifierUri {
 }
 
 fn opaque(bytes: &[u8]) -> Vec<u8> {
-    [vec![u8::try_from(bytes.len()).expect("short")], bytes.to_vec()].concat()
+    [
+        vec![u8::try_from(bytes.len()).expect("short")],
+        bytes.to_vec(),
+    ]
+    .concat()
 }
 
 fn work(name: &str) -> std::path::PathBuf {
@@ -329,7 +333,9 @@ async fn key_material(
         requester_signature_key: SignaturePublicKey::tls_deserialize_exact(&key).unwrap(),
         requester_credential: Credential::tls_deserialize_exact(&credential).unwrap(),
     }
-    .sign(&mimi_mls::label::SignatureKeyPair::from_raw(&SEED, &PUB).expect("SEED and PUB are a pair"))
+    .sign(
+        &mimi_mls::label::SignatureKeyPair::from_raw(&SEED, &PUB).expect("SEED and PUB are a pair"),
+    )
     .expect("sign")
     .tls_serialize_detached()
     .expect("encode");
@@ -491,14 +497,42 @@ async fn main() {
 
     // 2. keyMaterial (§5.2), with signed mimid requests.
     // 2a: bob's one Haven-minted KeyPackage; alice has bob's consent.
-    key_material(&client, &haven, "2a keyMaterial bob (Haven KeyPackage)", N.alice, N.bob).await;
+    key_material(
+        &client,
+        &haven,
+        "2a keyMaterial bob (Haven KeyPackage)",
+        N.alice,
+        N.bob,
+    )
+    .await;
     // 2b: bob again: his only KeyPackage is gone (the DIV-13 answer).
-    key_material(&client, &haven, "2b keyMaterial bob again (exhausted)", N.alice, N.bob).await;
+    key_material(
+        &client,
+        &haven,
+        "2b keyMaterial bob again (exhausted)",
+        N.alice,
+        N.bob,
+    )
+    .await;
     // 2c: grace's one KeyPackage was minted by mimid, with GREASE (Haven's
     // gate refused these at 2c14e62, mimid-1wgh.46.1.13).
-    key_material(&client, &haven, "2c keyMaterial grace (mimid KeyPackage)", N.alice, N.grace).await;
+    key_material(
+        &client,
+        &haven,
+        "2c keyMaterial grace (mimid KeyPackage)",
+        N.alice,
+        N.grace,
+    )
+    .await;
     // 2d: carol has no consent from bob.
-    key_material(&client, &haven, "2d keyMaterial bob for carol (no consent)", N.carol, N.bob).await;
+    key_material(
+        &client,
+        &haven,
+        "2d keyMaterial bob for carol (no consent)",
+        N.carol,
+        N.bob,
+    )
+    .await;
 
     // 3. submitMessage (§5.4) from a participant, then from a non-participant.
     let submit = |sender: &str| {
@@ -546,7 +580,13 @@ async fn main() {
     // 4a: one AppDataUpdate (0x0022) adding dave, no Add: a participant
     // listed before any client is added.
     let bundle = group
-        .commit(&alice, &[], &[], &[change(vec![], &[N.dave])], to(list(&[N.alice, N.dave])))
+        .commit(
+            &alice,
+            &[],
+            &[],
+            &[change(vec![], &[N.dave])],
+            to(list(&[N.alice, N.dave])),
+        )
         .expect("commit 4a");
     commit_at_haven(
         &client,
@@ -561,7 +601,9 @@ async fn main() {
 
     // 4b: Add(carol's KeyPackage) beside the AppDataUpdate adding carol
     // (protocol-07 §3.2; Haven DIV-10 takes Adds since e8db28f).
-    let carol_kp = carol.key_package(KeyPackageKind::OneTime).expect("carol kp");
+    let carol_kp = carol
+        .key_package(KeyPackageKind::OneTime)
+        .expect("carol kp");
     let bundle = group
         .commit(
             &alice,
@@ -584,7 +626,11 @@ async fn main() {
     .await
     {
         let tree = group.ratchet_tree().expect("tree");
-        match Member::join_welcome(&carol, bundle.welcome.as_ref().expect("welcome"), Some(&tree)) {
+        match Member::join_welcome(
+            &carol,
+            bundle.welcome.as_ref().expect("welcome"),
+            Some(&tree),
+        ) {
             Ok(join) => carol_group = Some(join.member),
             Err(e) => println!("  carol cannot join from the Welcome: {e:?}"),
         }
@@ -673,7 +719,13 @@ async fn main() {
             Err(e) => println!("  alice cannot process carol's proposal: {e:?}"),
         }
         let bundle = group
-            .commit(&alice, &[], &[carol_leaf], &[], to(list(&[N.alice, N.dave])))
+            .commit(
+                &alice,
+                &[],
+                &[carol_leaf],
+                &[],
+                to(list(&[N.alice, N.dave])),
+            )
             .expect("commit 4f");
         commit_at_haven(
             &client,
@@ -734,47 +786,64 @@ async fn finish(client: &PeerClient, haven: &Domain, alice: &Identity) {
     show(
         "6a requestConsent request",
         client
-            .request_consent(haven, consent(ConsentOperation::Request, N.alice, N.bob, vec![]))
+            .request_consent(
+                haven,
+                consent(ConsentOperation::Request, N.alice, N.bob, vec![]),
+            )
             .await,
         "202",
     );
     show(
         "6b requestConsent cancel",
         client
-            .request_consent(haven, consent(ConsentOperation::Cancel, N.alice, N.bob, vec![]))
+            .request_consent(
+                haven,
+                consent(ConsentOperation::Cancel, N.alice, N.bob, vec![]),
+            )
             .await,
         "202",
     );
     show(
         "6c requestConsent carrying grant (422 expected)",
         client
-            .request_consent(haven, consent(ConsentOperation::Grant, N.alice, N.bob, vec![]))
+            .request_consent(
+                haven,
+                consent(ConsentOperation::Grant, N.alice, N.bob, vec![]),
+            )
             .await,
         "202",
     );
     // updateConsent: a Haven user (the requester) asked a mimid user.
-    let alice_kp = KeyPackage::tls_deserialize_exact(
-        alice.key_package(KeyPackageKind::OneTime).expect("kp"),
-    )
-    .expect("KeyPackage");
+    let alice_kp =
+        KeyPackage::tls_deserialize_exact(alice.key_package(KeyPackageKind::OneTime).expect("kp"))
+            .expect("KeyPackage");
     show(
         "6d updateConsent grant (with a mimid KeyPackage)",
         client
-            .update_consent(haven, consent(ConsentOperation::Grant, N.bob, N.alice, vec![alice_kp]))
+            .update_consent(
+                haven,
+                consent(ConsentOperation::Grant, N.bob, N.alice, vec![alice_kp]),
+            )
             .await,
         "202",
     );
     show(
         "6e updateConsent revoke",
         client
-            .update_consent(haven, consent(ConsentOperation::Revoke, N.bob, N.alice, vec![]))
+            .update_consent(
+                haven,
+                consent(ConsentOperation::Revoke, N.bob, N.alice, vec![]),
+            )
             .await,
         "202",
     );
     show(
         "6f updateConsent carrying request (422 expected)",
         client
-            .update_consent(haven, consent(ConsentOperation::Request, N.bob, N.alice, vec![]))
+            .update_consent(
+                haven,
+                consent(ConsentOperation::Request, N.bob, N.alice, vec![]),
+            )
             .await,
         "202",
     );
@@ -784,7 +853,10 @@ async fn finish(client: &PeerClient, haven: &Domain, alice: &Identity) {
     // b4.sh enrols bob plus RUN_TAG.
     let tag = env_or("RUN_TAG", "");
     for (step, handle) in [
-        ("7a identifierQuery handle bob (enrolled)", format!("bob{tag}")),
+        (
+            "7a identifierQuery handle bob (enrolled)",
+            format!("bob{tag}"),
+        ),
         ("7b identifierQuery handle nobody", format!("nobody{tag}")),
     ] {
         let request = IdentifierRequest {
