@@ -1,0 +1,17 @@
+{
+  "id": "mimid-thf0",
+  "title": "openmls PR: low-S ECDSA signing (and verification policy) in openmls_rust_crypto for P-256/P-384",
+  "description": "Raised on mls@ 2026-12-01 (Mark's reply to Konrad, thread 'Signature verification can split an MLS group', Ronald Peters 2026-11-24; IETF notes/2026-12-01-mls-signature-split-sent.md).\n\nVerified 2026-12-01: openmls_rust_crypto/src/provider.rs signs and verifies P-256/P-384 via the generic RustCrypto ecdsa 0.16.9 path. hazmat.rs sign_prehashed does not normalize S (so ~half of signatures are high-S) and verify_prehashed accepts high-S; only k256 normalizes. Ed25519 verifies with ed25519_dalek verify_strict (refuses small-order R/A), so openmls disagrees with cofactored verifiers (ZIP-215, BouncyCastle) on crafted signatures.\n\nPR 1 (cheap, compatible): after signing, call Signature::normalize_s() for P-256 and P-384 so openmls emits low-S. Breaks no verifier. Note: existing test vectors with high-S signatures stay valid (verify still accepts).\nLater, only if the WG specifies it (Ronald's strongly_unforgeable_signatures extension, or an erratum): refuse high-S on verify, gated by the group setting; and a single named EdDSA equation. Don't change verify policy ahead of the WG.\nAlso check the libcrux provider's Ed25519 equation for the same question.\nmimid uses openmls, so it inherits whatever lands.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-01T04:50:55.182805789Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-01T04:50:55.182805789Z",
+  "labels": [
+    "upstream",
+    "openmls",
+    "crypto"
+  ]
+}
