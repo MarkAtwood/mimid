@@ -15,7 +15,7 @@
 set -euo pipefail
 BIN=${BIN:?release build of mimid-chat}
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/mimid-hackathon.pem}
-MIMID_HOST=${MIMID_HOST:-admin@172.31.40.235}
+MIMID_HOST=${MIMID_HOST:?user@host of the mimid host (the hackathon host is gone; .private/ops.md)}
 REMOTE=${REMOTE:-/home/admin/interop/chat}
 TAG=${TAG:-t$(date -u +%Y%m%d%H%M%S)}
 A=${1:-alice-$TAG} C=${2:-carol-$TAG} R=${3:-table-$TAG}

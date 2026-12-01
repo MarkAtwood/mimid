@@ -11,7 +11,7 @@ set -euo pipefail
 USER_NAME=${1:?usage: ./chat.sh USER [mimid-chat options...]}
 shift
 SSH_KEY=${SSH_KEY:-$HOME/.ssh/mimid-hackathon.pem}
-MIMID_HOST=${MIMID_HOST:-admin@172.31.40.235}
+MIMID_HOST=${MIMID_HOST:?user@host of the mimid host (the hackathon host is gone; .private/ops.md)}
 REMOTE=${REMOTE:-/home/admin/interop/chat}
 q() { [ $# -eq 0 ] || printf '%q ' "$@"; }
 exec ssh -t -i "$SSH_KEY" -o IdentitiesOnly=yes -o BatchMode=yes "$MIMID_HOST" \

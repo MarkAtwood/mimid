@@ -157,8 +157,8 @@ Probe of Haven's public hub (IETF 127 table)
   answers a bare 200 or 404 (mimid-1wgh.46.6.3).
   (cd $H/probe && CARGO_TARGET_DIR=/data/cargo/mimid-haven-live-target cargo build --release)
   scp -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes \
-     /data/cargo/mimid-haven-live-target/release/haven-probe admin@172.31.40.235:/home/admin/interop/
-  ssh -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes admin@172.31.40.235 \
+     /data/cargo/mimid-haven-live-target/release/haven-probe $MIMID_HOST:/home/admin/interop/
+  ssh -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes $MIMID_HOST \
      SSL_CERT_FILE=/home/admin/interop/trust.pem /home/admin/interop/haven-probe
 
 The driver covers every PeerClient call Haven's directory offers: directory,

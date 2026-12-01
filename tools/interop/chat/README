@@ -24,7 +24,7 @@ Build and copy to the mimid host
   export CARGO_TARGET_DIR=/data/cargo/mimid-chat-target
   (cd $MIMID/tools/interop/chat && cargo build --release)
   scp -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes \
-     $CARGO_TARGET_DIR/release/mimid-chat admin@172.31.40.235:/home/admin/interop/chat/
+     $CARGO_TARGET_DIR/release/mimid-chat $MIMID_HOST:/home/admin/interop/chat/
   The mimid host's outbound proxy (haven.reviewcommit.com is 127.0.0.3 in its
   /etc/hosts) adds mimid's mTLS client certificate, which names
   mimid.reviewcommit.com; /home/admin/interop/trust.pem trusts the hub. So
@@ -61,7 +61,7 @@ JMAP mode, against your own mimid server (bead mimid-1wgh.12.41)
 
 Running it (one terminal per user)
   From this dev box:
-    ssh -t -i ~/.ssh/mimid-hackathon.pem admin@172.31.40.235 \
+    ssh -t -i ~/.ssh/mimid-hackathon.pem $MIMID_HOST \
       SSL_CERT_FILE=/home/admin/interop/trust.pem \
       /home/admin/interop/chat/mimid-chat --user alice \
       --state-dir /home/admin/interop/chat/state-alice
