@@ -7,6 +7,11 @@ code and, for the live run, starts servers.
 To give a live mimid's local users KeyPackages for peers to fetch, see
 ../seed/README.
 
+mimid follows the drafts, not Haven. Where a harness step is shaped by
+how Haven behaves rather than by what a draft says, its comment starts
+HAVEN-ONLY and says which is which; `grep -rn HAVEN-ONLY` lists them.
+None of them changes mimid itself.
+
 The opposite direction (Haven-encoded messages decoded by mimid) is an
 ordinary offline test: crates/mimi-protocol/tests/haven_fixtures.rs.
 
@@ -57,7 +62,10 @@ Layout
                   and copies mimid's Commits and leave proposal to out/
     certs.sh      throwaway CA and certificates; the client certificate
                   names b.example, the driver's provider domain, because
-                  mimi-hubd checks the From header and the /notify source
+                  mimi-hubd checks the From header and the /notify source;
+                  a second, seed.pem, names haven.localhost, for b4.sh's
+                  consent grants, which mimi-hubd takes only from the
+                  target user's own provider (137b791)
                   against it (protocol-07 §4.1, §5.5)
     driver/       standalone crate: mimid crates by relative path, plus a copy
                   of the root Cargo.toml [patch] section (keep the two in step).
@@ -108,6 +116,10 @@ Live run
   HAVEN=... ./run.sh ./selftest.sh
   HAVEN=... DRIVER=$CARGO_TARGET_DIR/debug/mimid-haven-live \
      KP=$MIMID_HAVEN_VECTORS/haven_default_key_package.bin ./run.sh ./b4.sh
+  # KEEP_LOG=<file> keeps the hub's log, which run.sh otherwise deletes.
+  # b4.sh publishes Haven users' KeyPackages on the operator listener
+  # (operator/keyMaterial); against a public hub set SEED_LANE and
+  # SEED_CURL_OPTS to a lane and certificate of the hub's own provider.
   # Haven's own decoders on mimid's Commits and leave proposal:
   (cd $H/harness && CARGO_TARGET_DIR=$CACHE/mimid-haven-xcheck-target \
      cargo run -q -- decode-commit $H/live/out/update_commit.bin)

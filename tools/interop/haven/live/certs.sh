@@ -21,3 +21,9 @@ leaf proxy haven.localhost "DNS:haven.localhost"
 # carry (protocol-07 §4.1, Haven DIV-16) and takes /notify only from the
 # room's hub (§5.5). Bead mimid-1wgh.46.6.
 leaf client mimid-harness-proxy "DNS:b.example"
+# HAVEN-ONLY: a certificate in Haven's own name, never presented by mimid.
+# Haven's own provider, for b4.sh's setup only: since 137b791 mimi-hubd
+# takes a consent decision only from its user's own provider, so the grant
+# a Haven user gives mimid's alice is sent as haven.localhost, directly to
+# the hub, as Haven's examples/seed_table.sh does.
+leaf seed haven-harness-seed "DNS:haven.localhost"

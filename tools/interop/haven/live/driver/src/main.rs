@@ -13,11 +13,25 @@
 //!
 //! Each line starting with STEP is one request; its result is printed as
 //! Haven answered it, decoded by mimid where there is a body.
+//!
+//! # What this driver bends for Haven, and what it does not
+//!
+//! mimid follows the drafts, not Haven. Nothing here changes what mimid
+//! itself sends or accepts: the driver only decides which requests to
+//! make and in what order, and prints what Haven answers. Where a request
+//! is shaped by how Haven behaves rather than by what protocol-07 says, the
+//! comment beside it starts `HAVEN-ONLY:` and says what the draft says,
+//! what Haven does, and why the driver does what it does. `grep HAVEN-ONLY`
+//! lists them. When Haven moves to the draft, the step should go back to
+//! the draft's shape; a step that only works because of a `HAVEN-ONLY`
+//! accommodation is not evidence that mimid interoperates with the draft.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
 use mimi_mls::member::{AppDataUpdate, CommitBundle, ComponentOp, Member};
+use mimi_mls::mls_didwebvh::CodePoints;
+use mimi_mls::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{
     AppDataDictionary, CipherSuite, Credential, GroupInfo, KeyPackage, MLSMessage,
@@ -162,6 +176,21 @@ fn list(users: &[&str]) -> Vec<u8> {
     .expect("list")
 }
 
+/// Carol, if she joined, processes alice's accepted Commit, whose list
+/// after it is `listed`.
+fn follow(carol: &Identity, group: Option<&mut Member>, commit: &[u8], listed: &[&str]) {
+    if let Some(group) = group {
+        if let Err(e) = group.process(carol, commit, to(list(listed))) {
+            println!("  carol cannot process alice's Commit: {e:?}");
+        }
+    }
+}
+
+/// `listed` with `added` appended: the list after a change that adds them.
+fn with<'a>(listed: &[&'a str], added: &[&'a str]) -> Vec<&'a str> {
+    [listed, added].concat()
+}
+
 fn change(removed_indices: Vec<u32>, added: &[&str]) -> AppDataUpdate {
     AppDataUpdate::Update {
         component_id: PARTICIPANT_LIST,
@@ -289,6 +318,22 @@ async fn update(
     }
 }
 
+/// Submits a SubmitMessageRequest and prints Haven's answer.
+async fn submit_at_haven(client: &PeerClient, haven: &Domain, step: &str, request: Vec<u8>) {
+    match client.submit_message(haven, N.room, request).await {
+        Ok(body) => match SubmitMessageResponse::tls_deserialize_exact(&body[..]) {
+            Ok(r) => println!("STEP {step}: 200, {:?} {:?}", r.protocol, r.result),
+            Err(e) => {
+                println!(
+                    "STEP {step}: 200 but mimid cannot decode: {e:?} body={}",
+                    hex(&body)
+                )
+            }
+        },
+        Err(e) => println!("STEP {step}: FAIL - {e:?}"),
+    }
+}
+
 /// Commits `bundle` at Haven: merges it if Haven answers success, else
 /// clears it.
 async fn commit_at_haven(
@@ -367,10 +412,12 @@ async fn key_material(
                     }
                 }
             }
-            Err(e) => println!(
-                "STEP {step}: 200 but mimid cannot decode: {e:?} body={}",
-                hex(&body)
-            ),
+            Err(e) => {
+                println!(
+                    "STEP {step}: 200 but mimid cannot decode: {e:?} body={}",
+                    hex(&body)
+                )
+            }
         },
         Err(e) => println!("STEP {step}: FAIL - {e:?}"),
     }
@@ -549,21 +596,12 @@ async fn main() {
         ("3a submitMessage from alice", N.alice),
         ("3b submitMessage from erin (not a participant)", N.erin),
     ] {
-        match client.submit_message(&haven, N.room, submit(sender)).await {
-            Ok(body) => match SubmitMessageResponse::tls_deserialize_exact(&body[..]) {
-                Ok(r) => println!("STEP {step}: 200, {:?} {:?}", r.protocol, r.result),
-                Err(e) => println!(
-                    "STEP {step}: 200 but mimid cannot decode: {e:?} body={}",
-                    hex(&body)
-                ),
-            },
-            Err(e) => println!("STEP {step}: FAIL - {e:?}"),
-        }
+        submit_at_haven(&client, &haven, step, submit(sender)).await;
     }
 
     // 4. update (§5.3). Haven's room starts with alice (b4.sh); mimid's
     // group starts with the same list.
-    let alice = identity(N.alice);
+    let mut alice = identity(N.alice);
     let carol = identity(N.carol);
     let mut group = Member::create(
         &alice,
@@ -577,18 +615,30 @@ async fn main() {
     )
     .expect("create");
 
+    // The list as the hub accepted it: each step builds on this, so one
+    // refusal does not make every later Commit's list wrong.
+    let mut listed: Vec<&str> = vec![N.alice];
+
     // 4a: one AppDataUpdate (0x0022) adding dave, no Add: a participant
-    // listed before any client is added.
+    // listed before any client is added. protocol-07 §7.5: "The
+    // participant list may include inactive participants, which currently
+    // do not have any clients in the corresponding MLS group". This is the
+    // draft's case and stays first, so the run shows Haven's answer to it.
+    // As the room's first Commit it is also the seed, which mimi-hubd since
+    // 989f899 refuses unless every listed user has a leaf (room_tree.rs
+    // verify_seed, "a participant the hub lists is not in its tree"): a
+    // divergence from §7.5, reported to Haven 2026-12-01 (bead
+    // mimid-1wgh.46.20.10).
     let bundle = group
         .commit(
             &alice,
             &[],
             &[],
             &[change(vec![], &[N.dave])],
-            to(list(&[N.alice, N.dave])),
+            to(list(&with(&listed, &[N.dave]))),
         )
         .expect("commit 4a");
-    commit_at_haven(
+    if commit_at_haven(
         &client,
         &haven,
         "4a update: AppDataUpdate adds dave",
@@ -597,7 +647,10 @@ async fn main() {
         &bundle,
         "update_commit.bin",
     )
-    .await;
+    .await
+    {
+        listed.push(N.dave);
+    }
 
     // 4b: Add(carol's KeyPackage) beside the AppDataUpdate adding carol
     // (protocol-07 §3.2; Haven DIV-10 takes Adds since e8db28f).
@@ -610,10 +663,11 @@ async fn main() {
             &[&carol_kp],
             &[],
             &[change(vec![], &[N.carol])],
-            to(list(&[N.alice, N.dave, N.carol])),
+            to(list(&with(&listed, &[N.carol]))),
         )
         .expect("commit 4b");
     let mut carol_group = None;
+    let mut old_message = None;
     if commit_at_haven(
         &client,
         &haven,
@@ -625,6 +679,10 @@ async fn main() {
     )
     .await
     {
+        listed.push(N.carol);
+        // For 3d: an application message of this epoch, sent after the
+        // later Commits have moved the room on.
+        old_message = group.send(&alice, b"from an earlier epoch", &[]).ok();
         let tree = group.ratchet_tree().expect("tree");
         match Member::join_welcome(
             &carol,
@@ -635,22 +693,53 @@ async fn main() {
             Err(e) => println!("  carol cannot join from the Welcome: {e:?}"),
         }
     }
-    let listed: Vec<&str> = if carol_group.is_some() {
-        vec![N.alice, N.dave, N.carol]
-    } else {
-        vec![N.alice, N.dave]
-    };
+
+    // 4a2: 4a's change again, if it was refused, now that 4b's seed has
+    // made the room tracked.
+    //
+    // HAVEN-ONLY: protocol-07 needs no second try: 4a is a valid first
+    // Commit (§7.5). Haven refuses it only as a seed, so this step exists
+    // to show where its rule stops: a tracked room takes the same change.
+    // It runs only when 4a was refused, and mimid itself has no retry like
+    // it. Remove it when Haven seeds a room whose list has inactive
+    // participants.
+    if !listed.contains(&N.dave) {
+        let bundle = group
+            .commit(
+                &alice,
+                &[],
+                &[],
+                &[change(vec![], &[N.dave])],
+                to(list(&with(&listed, &[N.dave]))),
+            )
+            .expect("commit 4a2");
+        if commit_at_haven(
+            &client,
+            &haven,
+            "4a2 update: AppDataUpdate adds dave, after the seed",
+            &alice,
+            &mut group,
+            &bundle,
+            "update_commit_after_seed.bin",
+        )
+        .await
+        {
+            listed.push(N.dave);
+            follow(&carol, carol_group.as_mut(), &bundle.commit, &listed);
+        }
+    }
 
     // 4c: two changes in one Commit: two AppDataUpdates for 0x0022 (erin,
     // then frank). protocol-07 §7.5 allows more than one
-    // ParticipantListUpdate in a Commit; Haven DIV-10 refuses a second change.
+    // ParticipantListUpdate in a Commit. Haven DIV-10 refused a second
+    // change until 3a65aa4 and takes it at 989f899 (bead mimid-1wgh.46.6.4).
     let bundle = group
         .commit(
             &alice,
             &[],
             &[],
             &[change(vec![], &[N.erin]), change(vec![], &[N.frank])],
-            to(list(&[listed.as_slice(), &[N.erin, N.frank]].concat())),
+            to(list(&with(&listed, &[N.erin, N.frank]))),
         )
         .expect("commit 4c");
     if commit_at_haven(
@@ -664,7 +753,88 @@ async fn main() {
     )
     .await
     {
-        println!("  NOTE: accepted; the later steps assume it was refused");
+        // Haven DIV-10 takes several participant-list changes since
+        // 3a65aa4; carol's copy follows so her leave is for this epoch.
+        listed.extend([N.erin, N.frank]);
+        follow(&carol, carol_group.as_mut(), &bundle.commit, &listed);
+    }
+
+    // 3c-3f: submitMessage once the room is tracked. Haven's
+    // dev1/hub-submit-framing (84cbde9) checks a message's framing from its
+    // outer header and, in a tracked room, its group and epoch
+    // (protocol-07 §5.4: epochTooOld for an earlier epoch, notAllowed for
+    // another group or a later one).
+    let as_alice = |message: &[u8]| {
+        SubmitMessageRequest {
+            protocol: Protocol::Mls10,
+            app_message: MLSMessage::tls_deserialize_exact(message).expect("an MLSMessage"),
+            sending_uri: uri(N.alice),
+        }
+        .tls_serialize_detached()
+        .expect("SubmitMessageRequest")
+    };
+    match group.send(&alice, b"this epoch", &[]) {
+        Ok(m) => {
+            submit_at_haven(
+                &client,
+                &haven,
+                "3c submitMessage, this epoch (Accepted expected)",
+                as_alice(&m),
+            )
+            .await
+        }
+        Err(e) => println!("STEP 3c: alice cannot send: {e:?}"),
+    }
+    match &old_message {
+        Some(m) => {
+            submit_at_haven(
+                &client,
+                &haven,
+                "3d submitMessage, an earlier epoch (epochTooOld expected)",
+                as_alice(m),
+            )
+            .await
+        }
+        None => println!("STEP 3d: skipped (4b was refused)"),
+    }
+    submit_at_haven(
+        &client,
+        &haven,
+        "3e submitMessage, another group's message (notAllowed expected)",
+        as_alice(PRIVATE_APPLICATION),
+    )
+    .await;
+    match std::fs::read(work("update_commit_add.bin")) {
+        // A request that breaks protocol-07, sent on purpose to see that the
+        // hub refuses it: §5.4's appMessage is an application message, a
+        // PrivateMessage, and a Commit travels as a PublicMessage. mimid's
+        // encoder refuses to build this request (mimi-protocol
+        // SubmitMessageRequest: "appMessage is not a PrivateMessage"), and
+        // that refusal is right and stays. The driver goes around it here
+        // only: the Commit's bytes replace the inline MLSMessage (no length
+        // prefix) of a request mimid did encode. Nothing in mimid sends
+        // this.
+        Ok(commit) => {
+            let encoded = as_alice(PRIVATE_APPLICATION);
+            let at = encoded
+                .windows(PRIVATE_APPLICATION.len())
+                .position(|w| w == PRIVATE_APPLICATION)
+                .expect("the message inside its request");
+            let request = [
+                &encoded[..at],
+                &commit[..],
+                &encoded[at + PRIVATE_APPLICATION.len()..],
+            ]
+            .concat();
+            submit_at_haven(
+                &client,
+                &haven,
+                "3f submitMessage, a Commit (notAllowed expected)",
+                request,
+            )
+            .await;
+        }
+        Err(e) => println!("STEP 3f: skipped ({e})"),
     }
 
     // 4d-4g: carol leaves (protocol-07 §3.5). mimid's MLS layer builds the
@@ -675,9 +845,16 @@ async fn main() {
         return finish(&client, &haven, &alice).await;
     };
     let carol_leaf = carol_group.own_leaf_index();
-    // [alice, dave, carol]: carol is index 2.
+    let carol_index = u32::try_from(
+        listed
+            .iter()
+            .position(|u| *u == N.carol)
+            .expect("carol listed"),
+    )
+    .expect("short list");
+    let without_carol: Vec<&str> = listed.iter().copied().filter(|u| *u != N.carol).collect();
     let proposal = carol_group
-        .propose_app_data_update(&carol, &change(vec![2], &[]))
+        .propose_app_data_update(&carol, &change(vec![carol_index], &[]))
         .expect("carol's proposal");
     std::fs::write(work("leave_proposal.bin"), &proposal).unwrap();
     let held = update(
@@ -694,8 +871,8 @@ async fn main() {
                 &alice,
                 &[],
                 &[],
-                &[change(vec![], &[N.erin])],
-                to(list(&[N.alice, N.dave, N.carol, N.erin])),
+                &[change(vec![], &[N.grace])],
+                to(list(&with(&listed, &[N.grace]))),
             )
             .expect("commit 4e");
         if commit_at_haven(
@@ -714,18 +891,12 @@ async fn main() {
 
         // 4f: alice stores carol's proposal and commits it by reference,
         // with the Remove of carol's leaf by value.
-        match group.process(&alice, &proposal, to(list(&[N.alice, N.dave]))) {
+        match group.process(&alice, &proposal, to(list(&without_carol))) {
             Ok(incoming) => println!("  alice stored carol's proposal: {incoming:?}"),
             Err(e) => println!("  alice cannot process carol's proposal: {e:?}"),
         }
         let bundle = group
-            .commit(
-                &alice,
-                &[],
-                &[carol_leaf],
-                &[],
-                to(list(&[N.alice, N.dave])),
-            )
+            .commit(&alice, &[], &[carol_leaf], &[], to(list(&without_carol)))
             .expect("commit 4f");
         commit_at_haven(
             &client,
@@ -747,6 +918,58 @@ async fn main() {
         )
         .await;
     }
+
+    // 4h: the did:webvh revocation flow's first half (mimid bead
+    // mimid-1wgh.46.20.13; mimi-room-policy#56): a device hands the group
+    // its new log in an Update proposal whose leaf carries a did_webvh
+    // credential (draft-atwood-mls-didwebvh-credential-00 §Rules). Haven's
+    // hub was said to require a renewed leaf to carry a Basic credential
+    // with the identity of the leaf it replaces. mimi-hubd reads a
+    // standalone proposal only as a leave (lib.rs NOT_A_LEAVE), so the
+    // answer turns on the proposal's type, not on this leaf's credential.
+    //
+    // HAVEN-ONLY: the leaf is not one the did:webvh draft's flow would
+    // send. alice switches from Basic to did_webvh here, which mimid's own
+    // group rules refuse to commit (Identity::set_did_webvh_credential
+    // takes it, Member::commit answers NotASuccessor); the flow is a
+    // did_webvh leaf handing over a successor log. The shortcut is enough
+    // only because Haven refuses any standalone Update before it reads the
+    // leaf. When Haven takes Update proposals, replace this with a group
+    // whose leaves start as did_webvh and a successor log.
+    let key: mimi_mls::mls_didwebvh::PublicKey = alice
+        .signature_public_key()
+        .try_into()
+        .expect("Ed25519 key");
+    let first = UpdateKey::from_seed(&[7; 32]);
+    let log = DidLog::create(
+        "b.example",
+        "alice",
+        "2026-12-01T09:00:00Z",
+        &Parameters {
+            update_keys: Some(vec![first.multikey()]),
+            next_key_hashes: Some(vec![UpdateKey::from_seed(&[8; 32]).key_hash()]),
+        },
+        &first,
+        &[key],
+    )
+    .expect("did:webvh log");
+    match alice.set_did_webvh_credential(CodePoints::DEFAULT, log.credential().expect("credential"))
+    {
+        Ok(()) => match group.propose_credential_update(&alice) {
+            Ok(update_proposal) => {
+                std::fs::write(work("didwebvh_update_proposal.bin"), &update_proposal).unwrap();
+                update(
+                    &client,
+                    &haven,
+                    "4h update: alice's Update proposal, leaf with a did_webvh credential",
+                    proposal_request(&update_proposal),
+                )
+                .await;
+            }
+            Err(e) => println!("STEP 4h: alice cannot propose the Update: {e:?}"),
+        },
+        Err(e) => println!("STEP 4h: alice cannot take the did:webvh credential: {e:?}"),
+    }
     finish(&client, &haven, &alice).await;
 }
 
@@ -763,21 +986,26 @@ async fn finish(client: &PeerClient, haven: &Domain, alice: &Identity) {
     .tls_serialize_detached()
     .unwrap();
     // 5a: a room mimid hosts: Haven should accept it.
+    //
+    // Sequence 0: PeerClient::notify then sends no fanout-sequence header,
+    // which is mimid's own addition beside the message (decision
+    // mimid-1wgh.104), so these requests are exactly protocol-07 §5.5's.
+    // That is what this run tests, not an accommodation of Haven.
     show(
         "5a notify for mimid's room",
-        client.notify(haven, N.own_room, fanout.clone()).await,
+        client.notify(haven, N.own_room, fanout.clone(), 0).await,
         "201",
     );
     // 5b: the same body again: §5.5 answers a duplicate 201 too.
     show(
         "5b notify duplicate",
-        client.notify(haven, N.own_room, fanout.clone()).await,
+        client.notify(haven, N.own_room, fanout.clone(), 0).await,
         "201",
     );
     // 5c: a room Haven hosts: mimid is not its hub, so §5.5 rejects it.
     show(
         "5c notify for Haven's room (mimid is not its hub; rejection expected)",
-        client.notify(haven, N.room, fanout).await,
+        client.notify(haven, N.room, fanout, 0).await,
         "201",
     );
 
@@ -850,14 +1078,19 @@ async fn finish(client: &PeerClient, haven: &Domain, alice: &Identity) {
 
     // 7. identifierQuery (§5.8): one Handle element, for an enrolled handle
     // and for an unknown one.
-    // b4.sh enrols bob plus RUN_TAG.
+    // b4.sh enrols bob plus RUN_TAG. A handle search matches the entire
+    // handle URI (protocol-07 §5.8), not the bare name.
     let tag = env_or("RUN_TAG", "");
+    let domain = env_or("HAVEN_DOMAIN", "haven.localhost");
     for (step, handle) in [
         (
             "7a identifierQuery handle bob (enrolled)",
-            format!("bob{tag}"),
+            format!("im:bob{tag}@{domain}"),
         ),
-        ("7b identifierQuery handle nobody", format!("nobody{tag}")),
+        (
+            "7b identifierQuery handle nobody",
+            format!("im:nobody{tag}@{domain}"),
+        ),
     ] {
         let request = IdentifierRequest {
             query_elements: vec![QueryElement {

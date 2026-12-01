@@ -13,6 +13,6 @@ export HUBD="$CARGO_TARGET_DIR/debug/mimi-hubd"
 export WORK
 mkdir -p "$CACHE"
 WORK=$(mktemp -d "$CACHE/mimid-haven-live.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+trap '[ -n "${KEEP_LOG:-}" ] && cp -f "$WORK/hubd.log" "$KEEP_LOG" 2>/dev/null; rm -rf "$WORK"' EXIT
 "$HERE/certs.sh" "$WORK/certs"
 unshare --user --map-root-user --net "$HERE/up.sh" "$@"
