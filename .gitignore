@@ -10,3 +10,6 @@
 
 # Claude Code agent worktrees
 /.claude/worktrees/
+
+# Operations notes: host addresses, credential locations (see AGENTS.md)
+/.private/

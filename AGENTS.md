@@ -47,7 +47,11 @@ Every design decision is a closed `decision` bead under epic `mimid-1wgh`. Read 
 instructions had filled up with in-the-moment decisions hardened into
 policy. This file holds what applies to every task; `bd memories` holds
 what this machine or a peer repository needs, and standing
-authorizations too narrow for here; a `decision` bead holds why one
+authorizations too narrow for here; `.private/ops.md`, which is
+gitignored, holds host addresses, account names, credential locations
+and personal email addresses, because `.beads/` is committed and pushed
+(Mark, 2026-12-01, after Tailscale addresses reached a commit); a
+`decision` bead holds why one
 reading won, with its draft and section; `docs/design/` holds designs
 and any rule whose examples are what make it long. A rule in one is not
 repeated in another, and a rule that came from one incident says what it
