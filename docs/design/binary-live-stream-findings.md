@@ -7,7 +7,11 @@
 > time, ended with that decision. The entries stay as a record. The
 > stream is now specified on its own in docs/design/binary-live-stream.md;
 > section numbers below that point into it have been updated to its
-> rewritten form.
+> rewritten form. Code paths below are as they were before that
+> decision: `crates/mimid-server/src/jmap/` is now `src/stream/`
+> (`live.rs` is `connection.rs`), and the JMAP binding's own files
+> (`api.rs`, `session.rs`, `eventsource.rs`, mimid-agent-core's
+> `client.rs` and `push.rs`) are gone.
 
 The log of epic mimid-e64f (docs/design/binary-live-stream.md). Each
 entry is one gap in draft-atwood-jmap-chat-mimi-00 (jmap-chat-spec

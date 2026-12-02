@@ -2590,7 +2590,8 @@ ends (decision mimid-1wgh.80):
 Nothing ran in production, so there was no fallback from one binding to
 the other: an agent set to the stream failed if the server did not
 serve it. Decision mimid-1wgh.177 supersedes the switch; its removal is
-plan step 2 of epic mimid-1wgh.177.1.
+plan step 2 of epic mimid-1wgh.177.1. Both keys are now refused at
+start as unknown, so a configuration that still sets one fails loudly.
 
 ### C.5. One Behaviour, Two Shapes
 
