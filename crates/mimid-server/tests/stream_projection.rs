@@ -38,7 +38,7 @@ use mimi_mls::member::{AppDataUpdate, ComponentOp};
 use mimi_mls::tls_codec::Serialize;
 use mimi_protocol::component_id::ROOM_METADATA;
 use mimi_protocol::{IdentifierUri, RichDescription, RoomMetaData, UpdateResult, Utf8String};
-use mimid_live::{AckResult, ChatEntry, code};
+use mimid_live::{AckResult, ChatEntry, ProviderMessage, code};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::follower::Follower;
 use mimid_server::hub::Hub;
@@ -566,6 +566,51 @@ async fn a_pushed_position_already_shows_the_message() {
     let (delivered, reached) = again.subscribe(Some(&before)).await;
     assert_eq!(reached, announced);
     assert_eq!(delivered, pushed);
+    f.close().await;
+}
+
+/// Bead mimid-1wgh.177.1.27 (clean-room finding S10): a stored message
+/// neither moves the Chat state `ListChats` gives nor brings a `Changed`
+/// to a subscribed connection. Oracle: docs/design/binary-live-stream.md
+/// §7, "Stored messages need no notice: they arrive as `Deliver`s", and
+/// its list of what moves the Chat state (a Chat created, bound or
+/// unbound, its accepted record, the room's name), which a message is not.
+#[tokio::test]
+async fn a_stored_message_moves_no_chat_state() {
+    let f = fixture().await;
+    let since = f.store.follower_next_seq().await.unwrap();
+    f.join(common::ROOM_ID, ALICE, since, JOINED).await;
+    let mut alice = f.alice().await;
+    let (before, _) = chats(&mut alice).await;
+    alice.subscribe(None).await;
+
+    for (n, application) in [common_notify::APPLICATION_1, common_notify::APPLICATION_2]
+        .into_iter()
+        .enumerate()
+    {
+        f.follower
+            .deliver(
+                common::ROOM_ID,
+                &common_notify::application_fanout(common_notify::T2, application),
+                0,
+            )
+            .await
+            .unwrap();
+        // Up to this message's Position, with no Changed: a notice from the
+        // first message's pass would come before the second's Position,
+        // since one task makes the passes in turn.
+        let mut delivered = 0;
+        loop {
+            match alice.next_pushed().await {
+                Some(ProviderMessage::Deliver(_)) => delivered += 1,
+                Some(ProviderMessage::Position(_)) => break,
+                other => panic!("message {n}: expected Deliver or Position, got {other:?}"),
+            }
+        }
+        assert_eq!(delivered, 1, "message {n}");
+    }
+    let (after, _) = chats(&mut alice).await;
+    assert_eq!(after, before);
     f.close().await;
 }
 

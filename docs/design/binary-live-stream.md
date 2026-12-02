@@ -2464,7 +2464,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | `maxKeyPackageLifetime` | 365 days + 1 hour | decision mimid-1wgh.7.25 |
 | `messageRetention` | 7 days by default, configurable, or unlimited | decision mimid-1wgh.82 |
 | Key material limit | per account, a bucket of 30, refilled one per second; `retryAfter` the whole seconds until a token is back, at least 1 | bead mimid-e64f.21 |
-| Concurrent uploads | 4 per account | |
+| Concurrent uploads | 4 per account; over it, `rateLimited` with `retryAfter` 1 | bead mimid-1wgh.177.1.27 |
 | Keepalive pair | 30 s and 120 s, both ends | decision mimid-1wgh.137 |
 | Keepalive cap | 86 400 s per value | bead mimid-mm42 |
 | Accepted record | private metadata namespace `mimid.reviewcommit.com`, `{"accepted": true}` | decision mimid-1wgh.63 |

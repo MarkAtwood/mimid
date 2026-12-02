@@ -30,7 +30,7 @@
 //! | Refusal | Code |
 //! |---|---|
 //! | upload over [`MAX_BLOB_LEN`] | `tooLarge` |
-//! | more than [`super::MAX_CONCURRENT_UPLOAD`] uploads in flight | `rateLimited` |
+//! | more than [`super::MAX_CONCURRENT_UPLOAD`] uploads in flight | `rateLimited`, `retryAfter` [`super::UPLOAD_RETRY_AFTER`] |
 //! | account quota ([`crate::store::BlobQuota`], `StreamOptions::blob_quota`) | `overQuota` |
 //! | media type too long | `invalidArguments` |
 //! | not a member, no such asset | `notFound` |

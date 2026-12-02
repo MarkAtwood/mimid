@@ -136,6 +136,14 @@ pub const DEFAULT_MAX_KEY_PACKAGES: u64 = 97;
 /// when uploads were also JMAP's.
 pub const MAX_CONCURRENT_UPLOAD: usize = 4;
 
+/// The `retryAfter`, in seconds, of the `rateLimited` that refuses an
+/// upload over [`MAX_CONCURRENT_UPLOAD`]. INVENTED VALUE, NOT FROM SPEC:
+/// docs/design/binary-live-stream.md §5.6 says the refusal SHOULD carry
+/// one and leaves its value to the provider. One second is the wait
+/// mimid's agent chooses when none is given, so the value changes
+/// nothing for it (bead mimid-1wgh.177.1.27).
+pub const UPLOAD_RETRY_AFTER: u64 = 1;
+
 /// A refused operation: its code (a `mimid_live::code`, the name of the
 /// draft-atwood-jmap-chat-mimi-00 method-level error it was defined as;
 /// decision mimid-1wgh.79), a description saying which check failed
