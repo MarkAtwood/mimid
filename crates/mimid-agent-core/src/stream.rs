@@ -815,7 +815,10 @@ impl FailPoints {
             let _ = release.await;
         }
         if lock(&self.fails).remove(&kind) {
-            return Err(AgentError::Invalid(format!("fail point: {kind:?} request")));
+            return Err(stream_error(
+                &format!("{kind:?}"),
+                "fail point: the connection was lost before the request was sent",
+            ));
         }
         Ok(())
     }
@@ -1199,8 +1202,9 @@ impl Stream {
     }
 
     /// Test only: makes the next request of `kind` fail without being
-    /// sent, as one whose connection was lost would, counted all the
-    /// same. It fails after any hold of the same kind is released.
+    /// sent, with the [`AgentError::Stream`] a lost connection gives,
+    /// counted all the same. The connection itself stays open. It fails
+    /// after any hold of the same kind is released.
     #[cfg(feature = "fail-points")]
     pub fn fail_next_request(&self, kind: OpKind) {
         lock(&self.link.points.fails).insert(kind);
