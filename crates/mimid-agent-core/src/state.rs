@@ -234,7 +234,8 @@ pub(crate) struct State {
     pub withdrawn: Vec<String>,
     /// Rooms whose Chat the next [`crate::Agent::receive`] unbinds: a
     /// Commit this device processed removed the last of the account's
-    /// clients from the group (binary-live-stream.md Sections 8.1, 8.7).
+    /// clients from the group, or the user left the room as its last
+    /// participant (binary-live-stream.md Sections 8.1, 8.7).
     /// A room stays here until the server acknowledges the `Unbind`.
     #[serde(default)]
     pub unbind: Vec<String>,

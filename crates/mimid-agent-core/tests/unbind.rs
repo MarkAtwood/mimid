@@ -2,7 +2,9 @@
 //! clients leaves a room's group (docs/design/binary-live-stream.md
 //! Section 8.1: "a client that processes a Commit removing the last of
 //! its account's clients SHOULD then send `Unbind`", Section 8.7; bead
-//! mimid-1wgh.177.1.7), through a real mimid server.
+//! mimid-1wgh.177.1.7), or leaves a room as its last participant, when
+//! no Commit will ever remove it (bead mimid-1wgh.177.1.20), through a
+//! real mimid server.
 //!
 //! Oracles:
 //!
@@ -142,4 +144,49 @@ async fn leaving_with_every_device_unbinds_the_chat() {
     // a2 unbinds the unbound Chat again; poll_until fails on a problem.
     left(&mut a2, &server, &room).await;
     assert!(!bound(&server, ALICE, &room).await);
+}
+
+/// alice is the room's only participant and leaves it: no one is left to
+/// commit her Remove, so no Commit ever removes her, and she unbinds her
+/// Chat once the hub has accepted her leave (bead mimid-1wgh.177.1.20).
+#[tokio::test]
+async fn leaving_a_room_alone_unbinds_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    alice.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    assert!(bound(&server, ALICE, &room).await);
+
+    alice.leave(&room).await.unwrap();
+    assert!(!bound(&server, ALICE, &room).await);
+    // A later receive has nothing left to unbind and raises no problem.
+    let events = alice.poll().await.unwrap();
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Problem { .. })),
+        "{events:?}"
+    );
+    assert!(!bound(&server, ALICE, &room).await);
+}
+
+/// alice leaves a room bob is still in, and bob has not committed her
+/// leave yet: her clients are still in the group, so her Chat stays
+/// bound, however often she polls.
+#[tokio::test]
+async fn an_uncommitted_leave_keeps_the_chat_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    alice.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = bob.host_room(&HostOptions::named("r")).await.unwrap();
+    bob.invite(&room, ALICE).await.unwrap();
+    accept(&mut alice, &server, &room).await;
+    catch_up(&mut alice, &bob, &server, &room).await;
+
+    alice.leave(&room).await.unwrap();
+    alice.poll().await.unwrap();
+    alice.poll().await.unwrap();
+    assert!(bound(&server, ALICE, &room).await);
 }

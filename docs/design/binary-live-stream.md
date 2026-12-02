@@ -937,7 +937,11 @@ removes, so the client unbinds the Chat: a client that processes a
 Commit removing the last of its account's clients SHOULD then send
 `Unbind` (Section 8.7). A provider that can tell from a Commit it stored
 that the Commit removed the last of the account's clients MAY unbind the
-Chat itself.
+Chat itself. A user who leaves a room as its last participant has no
+member left to commit the Remove, so no Commit ever removes the account;
+its client SHOULD send `Unbind` once the hub has accepted its leave. A
+client whose leave is proposed but not yet committed while other users
+remain does not send `Unbind`: its account is still in the group.
 
 An unbound Chat keeps its room ID and its stored messages. The provider
 stores no further FanoutMessage in it, `FetchKeyMaterial` and `Send`
