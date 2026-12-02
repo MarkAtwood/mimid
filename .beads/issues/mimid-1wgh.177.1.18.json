@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.18",
   "title": "service.rs module rustdoc: the 'user@domain stands for' paragraph splits the command table, so later rows render as stray text",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T06:59:16.221857643Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T07:21:44.552974014Z",
+  "updated_at": "2026-12-02T07:26:46.778349224Z",
   "started_at": "2026-12-02T07:21:44.552974014Z",
-  "lease_expires_at": "2026-12-02T07:26:44.552974014Z",
-  "heartbeat_at": "2026-12-02T07:21:44.552974014Z",
+  "closed_at": "2026-12-02T07:26:46.778349224Z",
+  "close_reason": "c99cbd85, merged; verified one \u003ctable\u003e with all 16 rows in the private-items render.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.18",

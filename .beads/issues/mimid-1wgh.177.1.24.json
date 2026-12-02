@@ -1,0 +1,21 @@
+{
+  "id": "mimid-1wgh.177.1.24",
+  "title": "Keepalive docs wrong (cleanroom S7, measured): operating.md/agent.md say ping after 30 s quiet; mimid follows spec §13 (pings ~43/81/113 s, close ~150 s). §13.4 'noticed within two minutes' cannot hold (close up to 168 s)",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T07:34:53.996530929Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T07:34:53.996530929Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.24",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T07:34:54.188956702Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
