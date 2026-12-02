@@ -23,7 +23,7 @@ use std::time::SystemTime;
 
 use common::{ALICE, BOB, device, poll_until, server_with};
 use mimid_agent_core::{Event, HostOptions, MimiContent, OutgoingAttachment};
-use mimid_server::jmap::JmapOptions;
+use mimid_server::stream::StreamOptions;
 
 /// A lifetime no default uses: 2 hours and 1 second.
 const LIFETIME: u64 = 7_201;
@@ -37,7 +37,7 @@ fn now() -> u64 {
 
 /// alice sends bob a file through a server with `options`; the `expires`
 /// of the ExternalPart bob receives, and the send's start and end times.
-async fn sent_expiry(options: JmapOptions) -> (u32, u64, u64) {
+async fn sent_expiry(options: StreamOptions) -> (u32, u64, u64) {
     let dir = tempfile::tempdir().unwrap();
     let server = server_with(dir.path(), &[ALICE, BOB], options).await;
     let mut alice = device(&server, ALICE, dir.path(), "alice").await;
@@ -86,7 +86,7 @@ async fn sent_expiry(options: JmapOptions) -> (u32, u64, u64) {
 
 #[tokio::test]
 async fn expires_is_the_upload_time_plus_the_servers_asset_lifetime() {
-    let mut options = JmapOptions::default();
+    let mut options = StreamOptions::default();
     options.asset_lifetime = Some(LIFETIME);
     let (expires, before, after) = sent_expiry(options).await;
     let expires = u64::from(expires);
@@ -98,6 +98,6 @@ async fn expires_is_the_upload_time_plus_the_servers_asset_lifetime() {
 
 #[tokio::test]
 async fn without_an_asset_lifetime_the_part_does_not_expire() {
-    let (expires, _, _) = sent_expiry(JmapOptions::default()).await;
+    let (expires, _, _) = sent_expiry(StreamOptions::default()).await;
     assert_eq!(expires, 0);
 }

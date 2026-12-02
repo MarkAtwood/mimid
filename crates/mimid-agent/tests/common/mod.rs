@@ -23,9 +23,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -147,7 +147,7 @@ where
 }
 
 /// A running mimid server: its domain, its base URL, a bearer token per
-/// user, and the switch on its EventSource.
+/// user, and the switch on its live stream.
 pub struct Server {
     pub domain: String,
     pub base: String,
@@ -157,9 +157,11 @@ pub struct Server {
     pub store: Store,
 }
 
-/// What a test does to the server's EventSource (`/jmap/eventsource`),
-/// through a layer in front of mimid-server's router: refuse it, cut the
-/// open streams, and count both.
+/// What a test does to the server's live stream (`/mimid/live`): refuse
+/// the upgrade with `503`, through a layer in front of mimid-server's
+/// router, and cut every open connection, through a TCP front that
+/// forwards the server's port to the router's; and count the streams
+/// opened and refused.
 #[derive(Clone)]
 pub struct PushControl {
     refuse: Arc<AtomicBool>,
@@ -184,12 +186,13 @@ impl Default for PushControl {
 }
 
 impl PushControl {
-    /// From now on, answer `503` instead of opening a stream.
+    /// From now on, answer the upgrade `503` instead of opening a stream.
     pub fn refuse(&self, refuse: bool) {
         self.refuse.store(refuse, Ordering::SeqCst);
     }
 
-    /// Ends every open stream, as a server going away does.
+    /// Ends every open connection to the server, the streams with them,
+    /// as a server going away does.
     pub fn cut(&self) {
         self.cut.send_modify(|n| *n += 1);
     }
@@ -234,8 +237,7 @@ impl PushControl {
         next: axum::middleware::Next,
     ) -> axum::response::Response {
         use axum::response::IntoResponse;
-        use futures::StreamExt;
-        if request.uri().path() != "/jmap/eventsource" {
+        if request.uri().path() != "/mimid/live" {
             return next.run(request).await;
         }
         if control.refuse.load(Ordering::SeqCst) {
@@ -243,19 +245,33 @@ impl PushControl {
             control.moved.notify_waiters();
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        let mut cut = control.cut.subscribe();
-        cut.borrow_and_update();
         let response = next.run(request).await;
-        if !response.status().is_success() {
-            return response;
+        if response.status() == axum::http::StatusCode::SWITCHING_PROTOCOLS {
+            control.opened.fetch_add(1, Ordering::SeqCst);
+            control.moved.notify_waiters();
         }
-        control.opened.fetch_add(1, Ordering::SeqCst);
-        control.moved.notify_waiters();
-        let (parts, body) = response.into_parts();
-        let body = body.into_data_stream().take_until(async move {
-            let _ = cut.changed().await;
-        });
-        axum::response::Response::from_parts(parts, axum::body::Body::from_stream(body))
+        response
+    }
+
+    /// Forwards each connection to `front` to `back` until [`Self::cut`],
+    /// which closes every connection open at the time.
+    async fn front(self, front: tokio::net::TcpListener, back: SocketAddr) {
+        loop {
+            let Ok((mut inbound, _)) = front.accept().await else {
+                return;
+            };
+            let mut cut = self.cut.subscribe();
+            cut.borrow_and_update();
+            tokio::spawn(async move {
+                let Ok(mut outbound) = tokio::net::TcpStream::connect(back).await else {
+                    return;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = cut.changed() => {}
+                }
+            });
+        }
     }
 }
 
@@ -298,10 +314,11 @@ async fn bind() -> tokio::net::TcpListener {
     tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()
 }
 
-/// Starts `domain`'s stack on `listener`, as mimid-server's `main.rs`
+/// Starts `domain`'s stack behind `listener`, as mimid-server's `main.rs`
 /// wires it, with `peer_map` as its peer map and accounts for `users`, each
 /// of which must be on `domain`. Its database is `<domain>.sqlite` in
-/// `dir`.
+/// `dir`. `listener` is the [`PushControl`] front; the router serves on a
+/// port of its own behind it.
 async fn provider(
     listener: tokio::net::TcpListener,
     domain: &str,
@@ -357,22 +374,23 @@ async fn provider(
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    // The live stream on too, for daemons with binding = "stream".
-    let mut options = JmapOptions::default();
-    options.live_stream = true;
-    let jmap = jmap::router(
+    // The live stream, beside the protocol routes as in main.rs.
+    let live = stream::router(
         &base,
         store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
-        options,
+        StreamOptions::default(),
     )
     .unwrap();
     let push = PushControl::default();
-    let app = router(directory(&base), hub, follower).merge(jmap).layer(
+    let app = router(directory(&base), hub, follower).merge(live).layer(
         axum::middleware::from_fn_with_state(push.clone(), PushControl::layer),
     );
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let back = bind().await;
+    let back_addr = back.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(back, app).await.unwrap() });
+    tokio::spawn(push.clone().front(listener, back_addr));
     Server {
         domain: domain.to_string(),
         base: base_text,

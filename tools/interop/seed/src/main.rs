@@ -19,7 +19,7 @@
 //!
 //! 1. mints one client [`Identity`] for the user, or reloads the one it
 //!    minted before from `--state-dir`;
-//! 2. creates the user's JMAP account if there is none (see below);
+//! 2. creates the user's account if there is none (see below);
 //! 3. tops the client up to `N` (default 20) unexpired one-time KeyPackages
 //!    and one last-resort KeyPackage, each stored through
 //!    [`KeyPackages::upload_key_package`], the validated upload path.
@@ -37,11 +37,11 @@
 //! identity from these files and process a Welcome as the user. No private
 //! key is ever printed.
 //!
-//! The JMAP account is created because the store models one JMAP account
-//! per local user (`jmap_account`), and the JMAP surface keys everything on
-//! it; keyMaterial itself does not read it. No bearer token is issued: a
-//! token is a secret and the JMAP surface has nothing yet for a seeded user
-//! to do.
+//! The account is created because the store models one account per local
+//! user (the `account` table, `jmap_account` before migration 0026), and
+//! the live stream keys everything on it; keyMaterial itself does not read
+//! it. No bearer token is issued: a token is a secret, and a seeded user
+//! has no agent to use one.
 //!
 //! It is safe to run while mimid runs on the same database: [`Store::open`]
 //! uses WAL with a 5 s busy timeout, uploads take SQLite's write lock with
@@ -81,7 +81,7 @@ use mimid_server::config::{Config, Domain};
 use mimid_server::follower::key_packages::{KeyPackageEntry, KeyPackages, client_uri};
 use mimid_server::follower::relay::LocalUser;
 use mimid_server::hub::{Clock, SystemClock};
-use mimid_server::store::{JmapStoreError, Store};
+use mimid_server::store::{AccountStoreError, Store};
 use serde::Serialize;
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{ConnectOptions, Connection};
@@ -291,8 +291,8 @@ async fn seed_user(
         .await
     {
         Ok(_) => "created",
-        Err(JmapStoreError::AccountExists) => "already present",
-        Err(error) => return Err(error).context("creating the JMAP account"),
+        Err(AccountStoreError::AccountExists) => "already present",
+        Err(error) => return Err(error).context("creating the account"),
     };
 
     let ours = |entries: Vec<KeyPackageEntry>| -> Vec<KeyPackageEntry> {
@@ -372,7 +372,7 @@ async fn seed_user(
             "reloaded identity"
         }
     );
-    println!("  jmap account {account}");
+    println!("  account {account}");
     println!(
         "  stored now   {stored_one_time} one-time, last-resort {last_resort_action}; \
          unclaimed: {one_time} one-time + 1 last-resort"

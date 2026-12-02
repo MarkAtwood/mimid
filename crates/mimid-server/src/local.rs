@@ -1,7 +1,7 @@
 //! Local control routes: a loopback-only listener for operator and test
 //! actions that have no client protocol path yet (bead mimid-1wgh.47, the
 //! sideband control path). The first route is a narrow room creation
-//! (bead mimid-1wgh.12.4, the interim before JMAP `Room/create`), so a
+//! (bead mimid-1wgh.12.4, the interim before `Room/create`), so a
 //! room hosted here can be tested against another provider.
 //!
 //! The listener is off unless the configuration names `local_listen`, and
@@ -42,14 +42,14 @@
 //!   user is not a participant (`not-a-participant`); `409` if the hub
 //!   cannot propose in the room or refuses the proposals
 //!   (`proposal-refused`).
-//! - `GET /local/v1/users`: every JMAP account, as `{"users": [{"user",
+//! - `GET /local/v1/users`: every account, as `{"users": [{"user",
 //!   "accountId", "createdAt"}, ...]}` ordered by user URI, `createdAt` in
 //!   milliseconds (bead mimid-1wgh.47.3).
 //! - `POST /local/v1/users`: `{"user": "mimi://<domain>/u/<id>"}` creates
-//!   that local user's JMAP account; `201` with `{"user", "accountId"}`,
+//!   that local user's account; `201` with `{"user", "accountId"}`,
 //!   `400` for a URI that is not a user of this provider, `409` if the user
 //!   has an account.
-//! - `POST /local/v1/users/{user}/tokens`: issues a new JMAP bearer token
+//! - `POST /local/v1/users/{user}/tokens`: issues a new bearer token
 //!   for the user (URI percent-encoded as one path segment), with an
 //!   optional body `{"name"}` (or `null`) naming it (1 to
 //!   [`MAX_TOKEN_NAME_CHARS`](crate::store::MAX_TOKEN_NAME_CHARS)
@@ -64,8 +64,8 @@
 //!   `null` while valid; `404` if the user has no account (bead
 //!   mimid-v9co).
 //! - `POST /local/v1/tokens/{id}/revoke`: revokes the token at once:
-//!   the next request with it is refused, and its open EventSource and
-//!   live-stream connections close. `200` with `{"id", "result"}`,
+//!   the next request with it is refused, and its open live-stream
+//!   connections close. `200` with `{"id", "result"}`,
 //!   `result` `"revoked"`, or `"already-revoked"` for a token revoked
 //!   before; `404` (`no-such-token`) for an unknown id (bead mimid-v9co).
 //!
@@ -131,7 +131,7 @@ use sha2::{Digest, Sha256};
 
 use crate::http::{problem, problem_with};
 use crate::hub::{Hub, HubError, RoomSummary};
-use crate::store::{ConsentDecision, JmapStoreError, Store, TokenRevocation};
+use crate::store::{AccountStoreError, ConsentDecision, Store, TokenRevocation};
 
 /// The fewest characters a `local_token` may have. INVENTED, NOT FROM
 /// SPEC: 32 characters of a random token are enough that guessing is not a
@@ -720,7 +720,7 @@ async fn create_user(State(state): State<LocalState>, body: Json<CreateUser>) ->
                 name: "local_account_created",
                 user,
                 account_id,
-                "JMAP account created through the local control listener"
+                "account created through the local control listener"
             );
             (
                 StatusCode::CREATED,
@@ -728,11 +728,11 @@ async fn create_user(State(state): State<LocalState>, body: Json<CreateUser>) ->
             )
                 .into_response()
         }
-        Err(JmapStoreError::NotLocalUser) => {
+        Err(AccountStoreError::NotLocalUser) => {
             tracing::debug!(user, "local account creation refused: not a local user");
             problem(StatusCode::BAD_REQUEST, "not-local-user")
         }
-        Err(JmapStoreError::AccountExists) => {
+        Err(AccountStoreError::AccountExists) => {
             tracing::debug!(user, "local account creation refused: account exists");
             problem(StatusCode::CONFLICT, "account-exists")
         }
@@ -782,7 +782,7 @@ async fn issue_token(
                 user,
                 account_id,
                 token_id = issued.id,
-                "JMAP bearer token issued through the local control listener"
+                "bearer token issued through the local control listener"
             );
             (
                 StatusCode::CREATED,
@@ -794,7 +794,7 @@ async fn issue_token(
             )
                 .into_response()
         }
-        Err(JmapStoreError::BadTokenName) => {
+        Err(AccountStoreError::BadTokenName) => {
             tracing::debug!(user, "local token refused: bad name");
             problem(StatusCode::BAD_REQUEST, "bad-token-name")
         }
@@ -831,7 +831,7 @@ async fn revoke_token(State(store): State<Store>, Path(id): Path<String>) -> Res
             tracing::info!(
                 name: "local_token_revoked",
                 token_id = id,
-                "JMAP bearer token revoked through the local control listener"
+                "bearer token revoked through the local control listener"
             );
             "revoked"
         }

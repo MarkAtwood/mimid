@@ -386,7 +386,7 @@ async fn relay_must_be_set_once() {
 /// and leaving a room one is not in publish nothing.
 #[tokio::test]
 async fn joins_and_leavings_reach_the_change_bus() {
-    use mimid_server::jmap::bus::{Change, ChangeBus};
+    use mimid_server::stream::bus::{Change, ChangeBus};
     use tokio::sync::broadcast::error::TryRecvError;
 
     let membership = Change::Membership {

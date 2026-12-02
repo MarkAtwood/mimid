@@ -30,7 +30,7 @@ With a `[telemetry]` table, spans, the log events that `RUST_LOG` keeps, and met
 SIGINT and SIGTERM do the same thing. On either signal `mimid`:
 
 1. stops accepting connections;
-2. ends every open EventSource stream and live stream at once;
+2. ends every open live stream at once;
 3. gives the requests in flight, the local control listener and the database 10 seconds to finish;
 4. exits. Whatever is still running after the 10 seconds is abandoned, and `mimid` logs `shutdown_grace_expired` at WARN before it exits.
 
@@ -63,11 +63,10 @@ Value forms used below:
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `domain` | domain | required | This provider's domain, as in `mimi://<domain>`. User URIs of this provider are `mimi://<domain>/u/<id>`. |
-| `listen` | socket address | required | Where the protocol and JMAP listener binds. It speaks plain HTTP, or HTTPS with `[tls]`. |
-| `base_url` | base URL | required | The public URL other providers and JMAP clients use to reach this server. The directory document at `/.well-known/mimi-protocol-directory` and the JMAP Session's URLs are built from it. Peers sign requests to this URL, so it must be the URL they actually use. |
+| `listen` | socket address | required | Where the listener binds: the MIMI protocol routes and the live stream users' agents connect to. It speaks plain HTTP, or HTTPS with `[tls]`. |
+| `base_url` | base URL | required | The public URL other providers and agents use to reach this server. The directory document at `/.well-known/mimi-protocol-directory` and the URLs of uploaded attachments are built from it. Peers sign requests to this URL, so it must be the URL they actually use. |
 | `database` | path | required | The SQLite database file. It is created if missing. See [Files](#files). |
-| `max_key_packages` | integer, 0 or more | `97` | The most KeyPackages the server stores per account, advertised to JMAP clients as `maxKeyPackages`. |
-| `live_stream` | boolean | `false` | Serve mimid's live stream at `/mimid/live`, a second binding between agent and server beside JMAP. An agent with `binding = "stream"` needs it on. A connection quiet for 30 seconds is sent a WebSocket Ping, and one that has sent nothing at all by the next probe is closed, so a carrier a middlebox has reaped is noticed within a minute rather than at the next request (decision mimid-1wgh.133). The agent probes the same way. There is no setting for the interval. |
+| `max_key_packages` | integer, 0 or more | `97` | The most KeyPackages the server stores per account, stated to agents in the live stream's `ProviderHello` as `maxKeyPackages`. |
 | `reuse_last_resort_key_packages` | boolean | `false` | `false` hands out a client's last-resort KeyPackage once, as protocol-07 §5.2 requires; the client is then reported as out of key material until it publishes more. `true` hands it out, and keeps it, in every keyMaterial answer in which the client has no other usable KeyPackage, as mls-extensions-11 §6.4 allows and draft-atwood-jmap-chat-mimi-00 permits. |
 | `local_listen` | socket address | none | The address of the local control listener, which `mimid admin` talks to. It must be a loopback address, or `mimid` refuses to start. Without it there is no local control listener and `mimid admin` does not work. |
 | `local_token` | string, at least 32 visible ASCII characters | none | The bearer token every call to the local control listener must carry. Without it, anyone who can reach the host's loopback interface can use the listener. Set it on any host where other people have shells. |
@@ -77,7 +76,7 @@ Value forms used below:
 | `max_name_octets` | integer, octets | `1024` | The longest name accepted: role names, room names, room subjects and moods. |
 | `max_description_octets` | integer, octets | `4096` | The longest description accepted: role descriptions, room descriptions and abuse report notes. |
 | `max_uri_octets` | integer, octets | `2048` | The longest URI accepted: participant list users, room metadata URIs, a base policy's `parent_room`, and the URIs in identifierQuery, consent and keyMaterial requests. |
-| `blob_lifetime_secs` | integer, seconds, at least 3600 | `2592000` (30 days) | How long an uploaded attachment is kept. Every upload is deleted this long after it was uploaded, whether or not anyone fetched it, because the server cannot read the messages that refer to it. The JMAP Session reports it as `assetLifetime`. A value under 3600 is refused. |
+| `blob_lifetime_secs` | integer, seconds, at least 3600 | `2592000` (30 days) | How long an uploaded attachment is kept. Every upload is deleted this long after it was uploaded, whether or not anyone fetched it, because the server cannot read the messages that refer to it. The live stream's `ProviderHello` reports it as `assetLifetime`. A value under 3600 is refused. |
 | `message_retention_secs` | integer, seconds, at least 3600, or `"unlimited"` | `604800` (7 days) | How long a message is kept after the hub accepted it. See [Message retention](#message-retention). A value under 3600 is refused. |
 | `client_idle_unbind_secs` | integer, seconds, at least 86400, or `"unlimited"` | `7776000` (90 days) | How long a client's signature key may be idle before it is unbound from its account. See [Idle clients](#idle-clients). A value under 86400 is refused. |
 
@@ -122,7 +121,7 @@ On each request to a protocol endpoint (`/v1/...`), mimid tries these mechanisms
 3. the peer's TLS client certificate against TLSA records at `_mimi._client.<domain>` (`dane`);
 4. the peer's TLS client certificate against configured CA files (`pkix_anchors`).
 
-If none succeeds, the peer's mode decides: `enforce` refuses the request with `403`; `observe` logs the failure and lets the request through unauthenticated. JMAP clients are not affected; they authenticate with bearer tokens.
+If none succeeds, the peer's mode decides: `enforce` refuses the request with `403`; `observe` logs the failure and lets the request through unauthenticated. Agents on the live stream are not affected; they authenticate with bearer tokens.
 
 A client certificate reaches mimid only through `[tls]` or `[trusted_proxy]`. Without one of them, only request signatures can authenticate a peer.
 
@@ -261,7 +260,7 @@ Which spans you get depends on the span filter: `span_level` when it is set, and
 | `provider_auth` | every `/v1/` request carrying a `From` header | `peer`, `endpoint`, `outcome` (`authenticated`, `refused` or `observed`), then `mechanism` or `reason` |
 | `protocol_request` | every `/v1/` request that reaches its handler | `endpoint`, `peer`, and the path value under its own key (`room_id`, `target_user`, …) |
 
-At DEBUG there are more, two of them the hops a message takes. Besides `peer_call`, which each call to a peer opens, and `jmap_asset_fetch`:
+At DEBUG there are more, two of them the hops a message takes. Besides `peer_call`, which each call to a peer opens, and `asset_fetch` (a user's attachment fetch, with `room_id`):
 
 | Span | Opened for | Fields |
 |---|---|---|
@@ -296,7 +295,7 @@ The key `heads_extension_type` of earlier versions is gone and is refused as unk
 
 ### Idle clients
 
-Every KeyPackage upload or external join with a new signature key binds that key to the account as a client, and each bound key counts toward `maxClients` and gets KeyPackages handed out for it. Clients that no longer exist, such as reinstalled apps, would otherwise pile up. Once an hour, `mimid` unbinds every key that has been idle for `client_idle_unbind_secs`, as if the user had destroyed its Client record: its KeyPackages are deleted and JMAP `Client/changes` lists it as destroyed. A key is idle when, for the whole period:
+Every KeyPackage upload or external join with a new signature key binds that key to the account as a client, and each bound key counts toward `maxClients` and gets KeyPackages handed out for it. Clients that no longer exist, such as reinstalled apps, would otherwise pile up. Once an hour, `mimid` unbinds every key that has been idle for `client_idle_unbind_secs`, as if the user had destroyed its Client record: its KeyPackages are deleted and the account's Client records no longer list it. A key is idle when, for the whole period:
 
 - it had no KeyPackage on the server: none stored that had not expired, and none handed out to an invitation; and
 - the server saw it do nothing. Activity is what the server can tie to one key: a KeyPackage upload with the key, a `Room/update` the hub accepted whose Commit carries the key in its UpdatePath leaf, and a `GroupInfo/fetch` signed with the key that the hub answered.
@@ -307,14 +306,14 @@ With `client_idle_unbind_secs = "unlimited"` no key is unbound for being idle. E
 
 ### Message retention
 
-`mimid` keeps each message, its users' JMAP Messages and the events of the rooms it hosts as hub, for `message_retention_secs` after the hub accepted it, and then deletes it. The shortest accepted value is one hour (`3600`); `"unlimited"` keeps everything.
+`mimid` keeps each message, its users' stored Messages and the events of the rooms it hosts as hub, for `message_retention_secs` after the hub accepted it, and then deletes it. The shortest accepted value is one hour (`3600`); `"unlimited"` keeps everything.
 
 ```toml
 message_retention_secs = 604800       # the default, 7 days
 # message_retention_secs = "unlimited"
 ```
 
-The JMAP Session and the live stream's `ProviderHello` report the value as `messageRetention`, and leave it out when it is unlimited. A sweep runs every 10 minutes and deletes expired rows 500 at a time, so a large backlog never holds the database for long; each sweep that deletes anything logs `message_sweep`.
+The live stream's `ProviderHello` reports the value as `messageRetention`, and leaves it out when it is unlimited. A sweep runs every 10 minutes and deletes expired rows 500 at a time, so a large backlog never holds the database for long; each sweep that deletes anything logs `message_sweep`.
 
 - The server cannot read messages, so it cannot keep some and drop others: every message, Commit and Welcome is deleted on the same schedule.
 - A device that is offline longer than the retention misses messages, and the Commits among them, for good. `mimid-agent` then rejoins its rooms by external Commit, where room policy lets it, and the messages sent while it was away are lost to that device.
@@ -434,14 +433,16 @@ The whole file must parse, so `mimid admin` needs read access to it, including t
 | `room` | `<roomId>` | One `<room summary>`. | `404` `no-such-room` if the room is not hosted here. |
 | `remove` | `<roomId> <userUri>` | `{"result": "proposed"}`. The hub, as the room's external sender, proposes removing each of the user's clients and removing the user from the participant list. It takes effect when a member next commits; until then the user is still in the room. | `404` `no-such-room` or `not-a-participant`; `409` `proposal-refused`, also when the room's external senders do not name this hub. |
 | `ban` | `<roomId> <userUri>` | `{"result": "proposed"}`. As `remove`, except that the user stays in the participant list with role 1, the banned role of room-policy-04. | As `remove`. |
-| `users` | none | `{"users": [{"user", "accountId", "createdAt"}, ...]}`, every JMAP account, ordered by user URI; `createdAt` in milliseconds since the Unix epoch. | |
-| `add-user` | `<userUri>` | `{"user", "accountId"}`. Creates the JMAP account of a local user, `mimi://<domain>/u/<id>`. | `400` if the URI is not a user of this provider; `409` if the user has an account. |
-| `token` | `<userUri> [name]` | `{"token": "<token>", "id", "name"}`, a JSON object, not a bare token. Issues a new JMAP bearer token for the user, named `name` if given (1 to 64 characters, no control characters; quote it in the shell if it has spaces). The token is shown once; the server does not store it in clear and does not log it. `id` is what `tokens` lists and `revoke-token` takes. Issue one token per device or program, so that one can be revoked alone. | `400` `bad-token-name`; `404` if the user has no account. |
+| `users` | none | `{"users": [{"user", "accountId", "createdAt"}, ...]}`, every account, ordered by user URI; `createdAt` in milliseconds since the Unix epoch. | |
+| `add-user` | `<userUri>` | `{"user", "accountId"}`. Creates the account of a local user, `mimi://<domain>/u/<id>`. | `400` if the URI is not a user of this provider; `409` if the user has an account. |
+| `token` | `<userUri> [name]` | `{"token": "<token>", "id", "name"}`, a JSON object, not a bare token. Issues a new bearer token for the user, named `name` if given (1 to 64 characters, no control characters; quote it in the shell if it has spaces). The token is shown once; the server does not store it in clear and does not log it. `id` is what `tokens` lists and `revoke-token` takes. Issue one token per device or program, so that one can be revoked alone. | `400` `bad-token-name`; `404` if the user has no account. |
 | `tokens` | `<userUri>` | `{"tokens": [{"id", "name", "createdAt", "lastUsedAt", "revokedAt"}, ...]}`, every token of the user, valid and revoked, oldest first. Times are milliseconds since the Unix epoch; `lastUsedAt` is kept to the minute and is `null` for a token never used; `revokedAt` is `null` while the token is valid. The tokens themselves are never shown. | `404` if the user has no account. |
-| `revoke-token` | `<id>` | `{"id", "result"}`, `result` `"revoked"`, or `"already-revoked"` for a token revoked before. The revocation holds at once: the next request with the token is refused, and its open EventSource and live-stream connections close. | `404` `no-such-token` for an unknown id. |
+| `revoke-token` | `<id>` | `{"id", "result"}`, `result` `"revoked"`, or `"already-revoked"` for a token revoked before. The revocation holds at once: the next request with the token is refused, and its open live-stream connections close. | `404` `no-such-token` for an unknown id. |
 | `consent` | none | `{"consent": [{"requester", "target", "room", "decision", "from", "receivedAt"}, ...]}`, the consent entries other providers sent: held requests first (`decision` is `null`), then updates (`"grant"` or `"revoke"`). `room` is `null` for any room. | |
 | `provider-key` | none | `{"selector", "publicKey", "dnsName", "dnsTxt"}`: this server's request-signing selector, its Ed25519 public key in standard base64, the DNS name to publish it at (`<selector>._mimi.<domain>`), and the TXT record (`v=MIMI1; k=ed25519; p=<key>`). The record format is provisional. | |
 | `provider-key --private` | none | `{"selector", "privateKeyHex", "publicKey"}`: the 32-byte signing seed as hex, for backing up or moving this provider's identity. Logs `provider_key_exported` with the selector, never the key. Anything holding the seed can sign as this provider; it reads no message. | |
+| `dump tables` | none | Every table of this provider's database, its row count, and whether it holds key material. | |
+| `dump` | `<table> [--to <file>]` | The table's rows, each an object of its columns. A table holding key material (`hub_secret`, `token`, `provider_signing_key`) is served only with `--to`, to a file readable by its owner alone. The accounts and their bearer tokens are the tables `account` and `token`; before migration 0026 they were `jmap_account` and `jmap_token`, so a script that dumps those names needs the new ones. | `404` `no-such-table` for an unknown table. |
 
 A room summary is `{"roomId", "groupId", "epoch", "members", "participants", "roles"}`. `groupId` is base64url without padding. `members` is a list of `{"leaf", "identity"}`. `participants` is a list of `{"user", "role"}` and `roles` a list of `{"index", "name"}`; each is `null` when the room has no such component or it does not decode. Identities, users and role names are JSON strings when they are UTF-8, else `{"base64url": ...}`.
 
@@ -463,7 +464,7 @@ The local control listener also has `POST /local/v1/rooms`, a room creation rout
 - **The database** (`database`). `mimid` creates it with mode 0600 and refuses to open an existing file that its group or others can read, write or execute. SQLite's `-wal` and `-shm` files next to it get the same mode. It holds, unencrypted:
   - the hub's signing and franking keys;
   - this server's request-signing key;
-  - JMAP accounts (bearer tokens are not stored in clear);
+  - accounts (bearer tokens are not stored in clear);
   - uploaded attachments (at most 16 MiB each; at most 512 MiB and 4096 attachments per account), deleted `blob_lifetime_secs` after upload;
   - the rooms hosted here, the delivery queue to peers, received consent entries, and a record of accepted requests, kept 30 days, so a client that lost an answer can repeat a request and get the same answer.
 
@@ -479,9 +480,10 @@ On `listen`:
 
 - `/.well-known/mimi-protocol-directory`: the protocol-07 directory document;
 - `/v1/...`: the MIMI protocol endpoints, where provider authentication applies;
-- `/.well-known/jmap`, `/jmap/api`, `/jmap/eventsource` and the upload and download paths: the JMAP Chat endpoint for this provider's users, with bearer tokens from `mimid admin token`;
-- `/assets/<blobId>`: attachments;
-- `/mimid/live`: the live stream, only with `live_stream = true`.
+- `/mimid/live`: the live stream, a WebSocket and the only way this provider's users' agents reach it (decision mimid-1wgh.177), with bearer tokens from `mimid admin token`. It needs no client certificate. A connection quiet for 30 seconds is sent a WebSocket Ping, and one that has sent nothing at all by the next probe is closed, so a carrier a middlebox has reaped is noticed within a minute rather than at the next request (decision mimid-1wgh.133). There is no setting for the interval;
+- `/assets/<blobId>`: attachments.
+
+There is no JMAP endpoint on the server any more: `/.well-known/jmap` and `/jmap/...` answer `404`. The agent serves JMAP Chat to its own clients locally (see [agent.md](agent.md)). A configuration file that still has `live_stream` is refused at start as having an unknown key; remove the line.
 
 On `local_listen`, loopback only: `/local/v1/...`, the routes `mimid admin` uses.
 

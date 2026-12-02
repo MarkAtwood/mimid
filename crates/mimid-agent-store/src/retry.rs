@@ -11,9 +11,10 @@
 //! (refused, not found, expired, or content that does not open) is given
 //! up, as is one still failing after [`MAX_ATTEMPTS`].
 //!
-//! Which failures may pass: the server could not be reached, or answered
-//! 408, 429 or 5xx (the provider or the hub behind it was down), or the
-//! blob store could not be written. Everything else is final.
+//! Which failures may pass: the live stream to the server failed or timed
+//! out, or the server answered `serverFail`, `serverUnavailable` or
+//! `rateLimited` (it, the provider or the hub behind it was down or
+//! busy), or the blob store could not be written. Everything else is final.
 //!
 //! The ExternalPart holds the attachment's key, so it is never logged; it
 //! lives only in the 0600 plaintext store, which already holds the
@@ -55,8 +56,14 @@ pub const MAX_RETRIES_PER_SYNC: usize = 8;
 #[must_use]
 pub fn may_pass(error: &AgentError) -> bool {
     match error {
-        AgentError::Http { .. } => true,
-        AgentError::Status { status, .. } => *status >= 500 || matches!(status, 408 | 429),
+        // The stream to the server failed or timed out.
+        AgentError::Stream { .. } => true,
+        // The server, or the provider it asked, failed or was busy: the
+        // codes the server gives where a 5xx, 408 or 429 came back.
+        AgentError::Method { kind, .. } => matches!(
+            kind.as_str(),
+            "serverFail" | "serverUnavailable" | "rateLimited"
+        ),
         _ => false,
     }
 }
@@ -210,17 +217,27 @@ mod tests {
 
     #[test]
     fn only_unreachable_and_server_side_failures_may_pass() {
-        let status = |status| AgentError::Status {
-            what: "GET assetDownloadUrl".into(),
-            status,
-            body: String::new(),
+        let refused = |kind: &str| AgentError::Method {
+            method: "FetchAsset".into(),
+            kind: kind.into(),
+            description: String::new(),
         };
-        for passing in [500, 502, 503, 504, 408, 429] {
-            assert!(may_pass(&status(passing)), "{passing}");
+        for passing in ["serverFail", "serverUnavailable", "rateLimited"] {
+            assert!(may_pass(&refused(passing)), "{passing}");
         }
-        for fin in [400, 401, 403, 404, 410, 413] {
-            assert!(!may_pass(&status(fin)), "{fin}");
+        for fin in [
+            "invalidArguments",
+            "unauthorized",
+            "forbidden",
+            "notFound",
+            "tooLarge",
+        ] {
+            assert!(!may_pass(&refused(fin)), "{fin}");
         }
+        assert!(may_pass(&AgentError::Stream {
+            what: "FetchAsset".into(),
+            detail: "timed out".into(),
+        }));
         assert!(!may_pass(&AgentError::Invalid(
             "the attachment has expired".into()
         )));

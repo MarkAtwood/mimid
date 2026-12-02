@@ -1,7 +1,7 @@
 # PROVENANCE: mimid live stream v2 fixtures (bead mimid-e64f.2)
 #
 # Source: hand-encoded on 2026-11-20 from the CDDL of
-# docs/design/binary-live-stream.md §5.11, byte by byte, with a comment on
+# docs/design/binary-live-stream.md §14, byte by byte, with a comment on
 # each line. Nothing here was produced by the code under test
 # (crates/mimid-live). Integers above 2^32 were converted to hex with
 # Python's hex() before being written by hand.

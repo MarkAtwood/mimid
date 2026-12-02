@@ -42,8 +42,7 @@ pub fn topic_id(octets: &[u8]) -> Option<String> {
 }
 
 /// An RFC 8620 §1.4 UTCDate for `ms` milliseconds since the UNIX epoch,
-/// with the fraction omitted when it is zero. The same rendering as
-/// mimid-server's JMAP projection.
+/// with the fraction omitted when it is zero.
 #[must_use]
 pub fn utc_date(ms: u64) -> String {
     let secs = ms / 1000;

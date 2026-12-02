@@ -27,13 +27,10 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::Request;
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
-
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
 use mimid_agent_core::{Agent, AgentConfig, RoomStatus};
 use mimid_agent_jmap::{AgentChat, Options, SyncReport};
+use mimid_live::{Ack, AckResult, ClientMessage, ErrorMessage, Op, ProviderMessage};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -42,9 +39,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -66,23 +63,22 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     server_with(dir, users, None).await
 }
 
-/// A stand-in for mimid-server's attachment routes, so a test can see and
-/// alter what is stored: `POST /jmap/upload/{accountId}/` keeps the octets
-/// and answers a `blobId`; the Session's mimi account capability gets
-/// `assetUrl` `{base}/assets/{blobId}` and `assetDownloadUrl`
-/// `{base}/stub-download?r={roomId}&u={url}`, a path of the stand-in's
-/// own, so a fetch reaches it only through the template
-/// (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object; bead
-/// mimid-sqxc); `GET /stub-download` answers the octets stored for the
-/// URL's blobId. No authorization: the test's server is reached only by
-/// its agents.
+/// A stand-in for mimid-server's attachment operations, so a test can see
+/// and alter what is stored: a relay in front of the server's live stream
+/// (docs/design/binary-live-stream.md §12) that answers `Upload` itself,
+/// keeping the octets under a `blobId` of its own and giving the URL
+/// `{base}/assets/{blobId}`, and answers `FetchAsset` with the octets kept
+/// for the URL's blobId, recording the request's room. Every other frame
+/// passes on unchanged. No authorization of its own: the server behind it
+/// checks each connection's hello.
 #[derive(Clone, Default)]
 struct Assets {
     /// blobId to the stored (sealed) octets.
     stored: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-    /// The `roomId` of each fetch, as the stand-in decoded it.
+    /// The `room` of each `FetchAsset`, as the relay received it.
     fetched_rooms: Arc<Mutex<Vec<String>>>,
-    /// How many of the next `/stub-download` fetches answer 503.
+    /// How many of the next `FetchAsset`s answer `serverUnavailable`, the
+    /// code the server gives where the asset's provider failed.
     unavailable: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -95,60 +91,120 @@ impl Assets {
     fn ids(&self) -> Vec<String> {
         self.stored.lock().unwrap().keys().cloned().collect()
     }
+
+    /// The answer to `request` when the stand-in owns its operation:
+    /// `Upload` and `FetchAsset`; `None` for every other request.
+    fn answer(&self, request: &mimid_live::Request, base: &str) -> Option<ProviderMessage> {
+        use std::sync::atomic::Ordering;
+        let result = match &request.op {
+            Op::Upload { data, .. } => {
+                let mut stored = self.stored.lock().unwrap();
+                let blob_id = format!("blob{}", stored.len());
+                stored.insert(blob_id.clone(), data.clone());
+                AckResult::Upload {
+                    url: format!("{base}/assets/{blob_id}"),
+                    blob_id,
+                    size: data.len() as u64,
+                }
+            }
+            Op::FetchAsset { room, url } => {
+                if self
+                    .unavailable
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Some(ProviderMessage::Error(ErrorMessage::new(
+                        Some(request.id),
+                        "serverUnavailable",
+                    )));
+                }
+                self.fetched_rooms.lock().unwrap().push(room.clone());
+                let blob_id = url.strip_prefix(&format!("{base}/assets/")).unwrap();
+                match self.stored.lock().unwrap().get(blob_id) {
+                    Some(bytes) => AckResult::FetchAsset {
+                        data: bytes.clone(),
+                    },
+                    None => {
+                        return Some(ProviderMessage::Error(ErrorMessage::new(
+                            Some(request.id),
+                            "notFound",
+                        )));
+                    }
+                }
+            }
+            _ => return None,
+        };
+        Some(ProviderMessage::Ack(Ack {
+            v: request.v,
+            id: request.id,
+            result,
+            extra: Vec::new(),
+        }))
+    }
 }
 
-async fn assets_stub(
-    axum::extract::State((assets, base)): axum::extract::State<(Assets, String)>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let path = request.uri().path().to_owned();
-    if request.method() == axum::http::Method::POST && path.starts_with("/jmap/upload/") {
-        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let mut stored = assets.stored.lock().unwrap();
-        let blob_id = format!("blob{}", stored.len());
-        stored.insert(blob_id.clone(), bytes.to_vec());
-        return axum::Json(json!({"blobId": blob_id, "size": bytes.len()})).into_response();
-    }
-    if path == "/stub-download" {
-        use std::sync::atomic::Ordering;
-        if assets
-            .unavailable
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+/// Serves [`Assets`] as a relay in front of the live stream of the
+/// server at `upstream`: the base URL agents reach the server through.
+async fn assets_relay(assets: Assets, upstream: String) -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (assets, upstream) = (assets.clone(), upstream.clone());
+            tokio::spawn(async move {
+                let Ok(client) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let url = format!("{}{}", upstream.replacen("http", "ws", 1), mimid_live::PATH);
+                let Ok((server, _)) = tokio_tungstenite::connect_async(url).await else {
+                    return;
+                };
+                let (to_client, mut from_client) = client.split();
+                let (mut to_server, mut from_server) = server.split();
+                // Both directions write to the client: the relay's own
+                // answers and the server's frames.
+                let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+                let up = {
+                    let to_client = Arc::clone(&to_client);
+                    async move {
+                        while let Some(Ok(message)) = from_client.next().await {
+                            if let Message::Binary(bytes) = &message
+                                && let Ok(ClientMessage::Request(request)) =
+                                    ClientMessage::decode(bytes)
+                                && let Some(answer) = assets.answer(&request, &upstream)
+                            {
+                                let frame = Message::Binary(answer.encode().into());
+                                if to_client.lock().await.send(frame).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            if to_server.send(message).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                };
+                let down = async move {
+                    while let Some(Ok(message)) = from_server.next().await {
+                        if to_client.lock().await.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = up => {}
+                    () = down => {}
+                }
+            });
         }
-        let query: BTreeMap<String, String> =
-            axum::extract::Query::try_from_uri(request.uri()).unwrap().0;
-        assets
-            .fetched_rooms
-            .lock()
-            .unwrap()
-            .push(query["r"].clone());
-        let url = &query["u"];
-        let blob_id = url.strip_prefix(&format!("{base}/assets/")).unwrap();
-        return match assets.stored.lock().unwrap().get(blob_id) {
-            Some(bytes) => bytes.clone().into_response(),
-            None => axum::http::StatusCode::NOT_FOUND.into_response(),
-        };
-    }
-    let response = next.run(request).await;
-    if path != "/.well-known/jmap" {
-        return response;
-    }
-    let (mut parts, body) = response.into_parts();
-    let mut session: Value =
-        serde_json::from_slice(&axum::body::to_bytes(body, usize::MAX).await.unwrap()).unwrap();
-    for account in session["accounts"].as_object_mut().unwrap().values_mut() {
-        let mimi = &mut account["accountCapabilities"]["urn:ietf:params:jmap:chat:mimi"];
-        mimi["assetUrl"] = json!(format!("{base}/assets/{{blobId}}"));
-        mimi["assetDownloadUrl"] = json!(format!("{base}/stub-download?r={{roomId}}&u={{url}}"));
-    }
-    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
-    Response::from_parts(parts, axum::body::Body::from(session.to_string()))
+    });
+    base
 }
 
 /// As [`server`], with [`Assets`] in front of it when `assets` is given.
@@ -197,25 +253,21 @@ async fn server_with(dir: &Path, users: &[&'static str], assets: Option<Assets>)
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let mut app = router(directory(&base), hub, follower).merge(jmap);
-    if let Some(assets) = assets {
-        app = axum::Router::new()
-            .fallback_service(app)
-            .layer(middleware::from_fn_with_state(
-                (assets, base_text.clone()),
-                assets_stub,
-            ));
-    }
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_text = match assets {
+        Some(assets) => assets_relay(assets, base_text).await,
+        None => base_text,
+    };
     Server {
         base: base_text,
         tokens,
@@ -272,7 +324,6 @@ impl Client {
     ) -> Self {
         let mut agent = Agent::open(AgentConfig {
             server_url: server.base.clone(),
-            binding: mimid_agent_core::Binding::Jmap,
             token: server.tokens[user].clone(),
             user_uri: user.to_owned(),
             state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -916,7 +967,7 @@ async fn attachments_travel_sealed_and_arrive_whole() {
         .unwrap()
         .unwrap();
     assert_eq!(kept, content);
-    // bob fetched through the Session's assetDownloadUrl, for the room.
+    // bob fetched with FetchAsset, for the room.
     let room = bob.get("Chat", None).await[0]["roomId"]
         .as_str()
         .unwrap()
@@ -969,11 +1020,11 @@ async fn attachments_travel_sealed_and_arrive_whole() {
 /// kept and fetched again on a later sync (bead mimid-1wgh.14.5), also
 /// after a restart; a final failure gives it up.
 ///
-/// Oracles: the stand-in server answers 503 exactly as often as told, so
-/// the first sync cannot have the file and the retry can; the retried
-/// Attachment's `sha256` is that of the octets alice sent (FIPS 180-2
-/// checked through `sha256_hex`), and bob's blob holds them; a 404 (the
-/// stand-in has no such blob) is final.
+/// Oracles: the stand-in answers `serverUnavailable` exactly as often as
+/// told, so the first sync cannot have the file and the retry can; the
+/// retried Attachment's `sha256` is that of the octets alice sent (FIPS
+/// 180-2 checked through `sha256_hex`), and bob's blob holds them; a
+/// `notFound` (the stand-in has no such blob) is final.
 #[tokio::test]
 async fn a_failed_attachment_fetch_is_retried_until_it_arrives() {
     use std::sync::atomic::Ordering;
@@ -1074,7 +1125,8 @@ async fn a_failed_attachment_fetch_is_retried_until_it_arrives() {
     );
 
     // A failure that will not pass gives the attachment up: the server
-    // lost the blob (404) after the first attempt failed with a 503.
+    // lost the blob (`notFound`) after the first attempt failed with
+    // `serverUnavailable`.
     assets.unavailable.store(1, Ordering::SeqCst);
     send(b"third file", "three.txt").await;
     sync_to(&bob, &chat_b, 3).await;

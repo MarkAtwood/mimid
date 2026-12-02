@@ -1,6 +1,9 @@
 //! The client engine of mimid-agent (bead mimid-1wgh.13.8): everything a
 //! user's device does to take part in MIMI rooms, through the user's own
-//! mimid server's JMAP API (draft-atwood-jmap-chat-mimi-00). The device does
+//! mimid server's live stream (crate `mimid_live`; decision
+//! mimid-1wgh.177), the only protocol between agent and server. The
+//! operations below are named by the draft-atwood-jmap-chat-mimi-00
+//! methods they began as. The device does
 //! the MLS work (mimi-mls) and keeps its keys; the server hosts rooms,
 //! relays to other providers and stores what arrives.
 //!
@@ -34,11 +37,12 @@
 //!   decision mimid-1wgh.59); unfranked messages go unverified in mimid's
 //!   own `abuse_extensions` component (decision mimid-1wgh.60);
 //! - [`Agent::poll`]: everything the server stored since the last poll
-//!   (Message/changes), with each received message's frank checked
+//!   (the stream's `Subscribe` and `Deliver`s), with each received message's frank checked
 //!   ([`frank`], protocol-07 §5.4.1.3), as [`Event`]s for the caller (the future inward
 //!   JMAP layer, bead mimid-1wgh.13.9) to turn into its own objects;
-//! - [`Agent::push_source`]: the server's EventSource ([`push`]), which
-//!   tells the caller when to poll; it reads nothing itself.
+//! - [`Agent::stream_wake`]: notified when the stream has received
+//!   something, which tells the caller when to poll; it reads nothing
+//!   itself.
 //!
 //! The crate has no UI, no HTTP server and no runtime of its own: its
 //! async fns run on the caller's runtime, so a desktop daemon or a mobile
@@ -49,7 +53,7 @@
 //! The state directory (mode 0700) holds one SQLite database,
 //! `mimid.sqlite` ([`DATABASE_FILE`], mode 0600): OpenMLS's store with the
 //! identity's private keys and the groups, the agent's state (rooms,
-//! pending invites, held messages, the JMAP Message state, the digests of
+//! pending invites, held messages, the stream's Message position, the digests of
 //! sent messages, the device's `did_webvh` credential if it has one and
 //! the SCIDs pinned for contacts), and the delivery journal. OpenMLS
 //! writes through the agent's connection with no transaction of its own,
@@ -170,7 +174,6 @@
 mod agent;
 pub mod asset;
 pub mod call_signal;
-mod client;
 pub mod didwebvh;
 mod error;
 pub mod frank;
@@ -180,7 +183,6 @@ mod lock;
 pub mod media;
 mod outbox;
 mod provider;
-pub mod push;
 mod state;
 mod stream;
 pub mod uri;
@@ -195,7 +197,6 @@ pub use agent::{
     ReportOutcome, ReportedMessage, RoomInfo, Sent,
 };
 pub use call_signal::{CallSignal, SignalKind};
-pub use client::{ACCEPTED_NAMESPACE, ConsentRecord};
 pub use didwebvh::{DidWebvhConfig, RoomClient};
 pub use error::{AgentError, Source};
 pub use journal::Receipt;
@@ -204,6 +205,6 @@ pub use media::MediaSecret;
 pub use mimi_content::{ExternalPart, MessageId, MimiContent};
 pub use mimi_mls::mls_didwebvh;
 pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
-pub use provider::Binding;
+pub use provider::{ACCEPTED_NAMESPACE, ConsentRecord};
 pub use state::RoomStatus;
 pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync};

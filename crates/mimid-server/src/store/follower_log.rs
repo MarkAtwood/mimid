@@ -15,7 +15,7 @@
 use sqlx::{Sqlite, Transaction};
 use ulid::Ulid;
 
-use super::jmap::random_ulid;
+use super::accounts::random_ulid;
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 use crate::config::Domain;
 
