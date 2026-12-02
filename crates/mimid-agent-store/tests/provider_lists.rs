@@ -454,6 +454,56 @@ async fn a_send_completes_while_a_key_package_publish_is_held() {
     runner.join().await;
 }
 
+/// Bead mimid-1wgh.177.1.40.11 (regression; decision mimid-1wgh.184): a
+/// user's send does not wait for an attachment the same user is
+/// uploading, because the store uploads before it takes the agent's
+/// lock. Before, the upload ran under it, inside the agent's send.
+#[tokio::test]
+async fn a_send_completes_while_an_upload_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let blobs = mimid_agent_store::blobs::BlobStore::open(dir.path().join("bob-blobs")).unwrap();
+    let bob = Arc::new(
+        Store::new(
+            device(&server, BOB, dir.path(), "bob").await,
+            InvitePolicy::Any,
+        )
+        .with_blobs(blobs),
+    );
+    bob.open_database().unwrap();
+    let room = bob.new_key();
+    bob.create_room(room.clone(), "r", &[]).await.unwrap();
+    sync(&bob).await;
+    let blob = bob.blobs().unwrap().put(b"a file").unwrap();
+    let mut held = bob.provider().hold_next(OpKind::Upload);
+    let uploading = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        let room = room.clone();
+        async move {
+            let file = mimid_agent_store::action::OutgoingFile::new(
+                blob.id.to_string(),
+                "text/plain",
+                "a.txt",
+            );
+            bob.send(bob.new_key(), &room, "", &[file]).await
+        }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the send to upload");
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+        .await
+        .expect("the send waited for the held upload")
+        .unwrap();
+    held.release();
+    let sent = tokio::time::timeout(ANSWERS_WITHIN, uploading)
+        .await
+        .expect("the send with the file")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.attachments.len(), 1);
+}
+
 /// A KeyPackage of bob's handed out to alice's invite: the provider's
 /// `Changed` naming `KeyPackage` makes bob's next top-up list, learn it
 /// is gone, and publish one in its place (findings log F17); a top-up

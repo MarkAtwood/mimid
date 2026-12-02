@@ -196,7 +196,7 @@ pub use agent::{
     Agent, AgentConfig, ContentOptions, Device, DidWebvhApplied, Event, ForgottenDevice,
     HostOptions, InviteDetails, MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_REPORTED_MESSAGES,
     MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage,
-    ReportOutcome, ReportedMessage, RoomInfo, Sent,
+    ReportOutcome, ReportedMessage, RoomInfo, Sent, UploadedAttachment,
 };
 pub use call_signal::{CallSignal, SignalKind};
 pub use didwebvh::{DidWebvhConfig, RoomClient};
