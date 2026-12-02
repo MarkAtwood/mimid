@@ -737,8 +737,11 @@ step runs the full check list in AGENTS.md before its commit.
      in between are not shown, then brings every channel up to date from
      the records: JOIN for new rooms, PART for rooms gone, JOIN, PART and
      MODE for member changes. Channels still shown are not joined again.
-   - KICK removes the user's devices and tells the sender so in a NOTICE;
-     the nick stays in the channel, since the user stays a participant.
+   - KICK takes the user off the participant list and their devices out
+     of the group, in one Commit, and tells the sender so in a NOTICE;
+     the nick PARTs, and only a new invite brings them back. The MIMI
+     kick, which leaves them a participant and the nick in the channel,
+     is the service's `kick` (decision mimid-1wgh.182).
    - The daemon: `listen` is optional (`ConfigError::NoListen` with JMAP
      on), `Daemon::local_addr()` is an `Option`, `Daemon::irc_addr()` is
      new, the sync loop and the did:webvh log watch take the store, and
@@ -1072,7 +1075,7 @@ never change, so logs and scripts keep working.
 | This user left (`Event::Left`) | PART from the user's own nick, reason "no longer in this room", or the reason the user gave with PART on another IRC connection of the same daemon (§7.16). |
 | Role "admin" | `@`. `PREFIX=(o)@`. `MODE #c +o nick` and `-o` are `Store::change_role`. |
 | Bans | `MODE #c b` lists the room's banned users as 367 `nick!*@domain`, then 368. `MODE #c +b nick` (or `nick!*@*`) is `Store::ban`, `-b` is `unban`. Other masks are refused with a NOTICE and change nothing. |
-| Kick | `KICK #c nick :reason` is `Store::kick` (the user's clients leave; they stay a participant). |
+| Kick | `KICK #c nick :reason` removes the user (`Store::change_members`, `Agent::remove`; room-policy-04 §8.1.2 `canRemoveParticipant`): off the participant list, their clients out, in one Commit, so only a new invite brings them back, as an IRC user expects of KICK. The reason is not sent; MIMI carries none (§7.16). `/msg mimid remove #c nick` does the same, and `/msg mimid kick #c nick` is the MIMI kick, `Store::kick` (`canKick`: the user's clients leave; they stay a participant). Decision mimid-1wgh.182. |
 | Channel modes | `CHANMODES=b,,,nt`; 324 answers `+nt`, which is true: only members send, and the room policy says who sets the topic (§7.14). No 329 (§7.15). 004 lists the same modes. |
 | Message | PRIVMSG from the sender's hostmask, with `time` (`accepted_at`) and `msgid` (`senderMsgId`). A body with newlines, or longer than one line, is split on line breaks and UTF-8 boundaries; only the first line carries `msgid`. |
 | Own message sent elsewhere (JMAP, another IRC connection) | PRIVMSG from the user's own hostmask. Whether every client shows those well without echo-message is *unverified*. |
@@ -1255,9 +1258,11 @@ From docs/irc-lessons.md "Must do":
   before §7 were never built, since §7 gave each to an IRC verb: JOIN of
   an unknown name hosts the room and PART leaves it (§7.1), and JOIN of
   `#<channel>` or `&invite-<number>` accepts an invite (§7.5, §7.13).
-  `remove #c <nick>`, for taking someone off the participant list, was
-  never built either; KICK removes their clients and leaves them a
-  participant, and `MODE #c +b` bans them (The mapping, above).
+  `remove #c <nick> [reason]`, for taking someone off the participant
+  list, is built and does what KICK does, and `kick #c <nick> [reason]`
+  is the MIMI kick, which takes their clients out and leaves them a
+  participant: KICK became a removal, so the kick needed a route of its
+  own (decision mimid-1wgh.182). `MODE #c +b` bans (The mapping, above).
 
 #### Which class each Modern verb is in
 
@@ -1284,7 +1289,7 @@ Each verb gets a row here as it lands. Class 1 so far:
 
 | `WHOWAS` | 314 RPL_WHOWASUSER, 312 RPL_WHOISSERVER, then 369 RPL_ENDOFWHOWAS; 406 ERR_WASNOSUCHNICK then 369 for a nick this run has not given; a single 431 ERR_NONICKNAMEGIVEN with no nick at all | Which MIMI user a nick stands for and since when this run has had it, in 314's parameters and 312's server info. 314 is what WHOIS 311 says of the same user, down to the user URI as the realname, so the two verbs cannot disagree. Not which user a nick used to stand for: see "When a nick was given" in §4 "Names". Modern calls WHOWAS a question about "a nickname which no longer exists", and a mimid nick never stops existing, so answering for a live nick is mimid's own deviation and the only version of the verb with something true to say. The `mimid` service nick is 406, since it stands for no user and must not be shown as one. One nick is read, Modern's `<nick>`, not RFC 2812's comma list, and `<count>` is accepted and not read, there being at most one entry per nick. |
 
-| `MONITOR` | 730 RPL_MONONLINE, 731 RPL_MONOFFLINE, 732 RPL_MONLIST, 733 RPL_ENDOFMONLIST, 734 ERR_MONLISTFULL; 461 for a missing or empty target list, `FAIL MONITOR INVALID_PARAMS` for a modifier the spec does not define, a parameter too many or a target that is no nick here | Whether a nick's user has a client in the MLS group of a room this user shares: reachability, which is a fact mimid holds, and not availability, which MIMI defines nowhere. 730 carries the hostmask, which the spec allows and its Errata says implementations send. Not presence, not reading, not being at the device; and no count, only the yes or no. A participant whose devices a kick removed is reported offline while `NAMES` still lists them, which is the two verbs answering two questions. Nothing is fresher than the last sync. The list is per connection, never persisted, and bounded by 100 (§7.39). |
+| `MONITOR` | 730 RPL_MONONLINE, 731 RPL_MONOFFLINE, 732 RPL_MONLIST, 733 RPL_ENDOFMONLIST, 734 ERR_MONLISTFULL; 461 for a missing or empty target list, `FAIL MONITOR INVALID_PARAMS` for a modifier the spec does not define, a parameter too many or a target that is no nick here | Whether a nick's user has a client in the MLS group of a room this user shares: reachability, which is a fact mimid holds, and not availability, which MIMI defines nowhere. 730 carries the hostmask, which the spec allows and its Errata says implementations send. Not presence, not reading, not being at the device; and no count, only the yes or no. A participant whose devices the service's `kick` removed is reported offline while `NAMES` still lists them, which is the two verbs answering two questions. Nothing is fresher than the last sync. The list is per connection, never persisted, and bounded by 100 (§7.39). |
 
 Each of the first three answers while a sync holds the agent, touching
 neither it nor the store, and each of the five runs only after
@@ -2779,11 +2784,12 @@ Added on 2026-11-20:
       stop that, and the cost of answering the verb at all is that the
       word on the screen says more than mimid knows. The crate docs, the
       numeric's own documentation and this item are the only defences.
-    - **The sharp case, and the one the test pins.** `KICK` takes a
-      user's devices out of the group and leaves them a participant
-      (`Store::kick`). After it `NAMES` lists the nick and MONITOR
-      reports it offline. The two verbs answer two questions, and the
-      crate's `# Limitations` says so.
+    - **The sharp case, and the one the test pins.** The service's
+      `kick` takes a user's devices out of the group and leaves them a
+      participant (`Store::kick`; `KICK` itself removes the participant
+      since decision mimid-1wgh.182). After it `NAMES` lists the nick
+      and MONITOR reports it offline. The two verbs answer two
+      questions, and the crate's `# Limitations` says so.
     - **Where the fact lives.** `Person.clients`, a count on the
       plaintext record, written by `sync::refresh_clients` under the
       same moved-epoch gate as the DIDs: both are projections of leaf
@@ -2797,7 +2803,7 @@ Added on 2026-11-20:
       left as the record has it, because a contact who shares no group
       is unreachable; and this pass has no second call site on an event,
       because no event reports the membership change for this device's
-      own Commit on its first attempt, which is exactly the `KICK` above.
+      own Commit on its first attempt, which is exactly the `kick` above.
       `Change::PersonChanged` is published whenever the count moves. The
       JMAP projection does not render the field, so today only IRC shows
       it; bead mimid-1wgh.148 holds the JMAP side, and mimid-1wgh.149 the one gap the
@@ -2868,8 +2874,12 @@ Added on 2026-11-20:
       `monitor_answers_the_list_and_its_bound`,
       `monitor_refuses_a_list_past_its_bound`,
       `monitor_reports_reachability_not_participation` (two daemons: the
-      kick's flip to 731 with the nick still in NAMES, and a second
-      connection of the same user told nothing),
+      service `kick`'s flip to 731 with the nick still in NAMES, and a
+      second connection of the same user told nothing),
+      `kick_takes_the_user_off_the_participant_list` and
+      `service_remove_matches_kick_and_refusals` (decision
+      mimid-1wgh.182: KICK and `remove` take the nick out of NAMES, a
+      member is refused, an unknown channel or nick changes nothing),
       `setname_is_refused_and_never_advertised`,
       `monitor_and_setname_are_not_answered_before_registration`;
       mimid-agent-store `tests/groundwork.rs`

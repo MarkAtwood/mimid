@@ -8,8 +8,9 @@
 //! [`mimid_agent_store::record::Person::clients`] as the last sync
 //! counted it. MIMI defines no presence, and a participant with no
 //! clients receives nothing, which is the state room-policy-04 §5 leaves
-//! a user in who removed their devices and the state `KICK` leaves a
-//! participant in. A client will label a 730 "online" and a user will
+//! a user in who removed their devices and the state the service's
+//! `kick` leaves a participant in (decision mimid-1wgh.182). A client
+//! will label a 730 "online" and a user will
 //! read it as "here"; nothing in the protocol can stop that, so the crate
 //! docs, the design note and the numeric's own documentation say what it
 //! is (decision mimid-1wgh.146).
