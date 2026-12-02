@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.16",
   "title": "agent-frontends.md §4 lists a mimid service command 'create \u003cname\u003e' that the IRC front end answers 'unknown command'; JOIN #name creates the room. Fix the note or the service",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T02:07:34.734178663Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T02:07:34.734178663Z",
+  "updated_at": "2026-12-02T06:59:15.653654285Z",
+  "started_at": "2026-12-02T06:56:32.221961391Z",
+  "closed_at": "2026-12-02T06:59:15.653654285Z",
+  "close_reason": "e3625fc6: §4 bullet fixed; create, join \u003cnumber\u003e, leave and remove were never built (overridden by §7.1, §7.5, §7.13).",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.16",
