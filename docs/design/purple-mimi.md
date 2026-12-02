@@ -1202,10 +1202,10 @@ two would alternate.
 ### 7.1 The provider must serve it
 
 purple-mimi uses `Binding::Stream` only. A provider serves the stream
-only with `live_stream = true` (binary-live-stream.md §5.2; operating.md
+only with `live_stream = true` (binary-live-stream.md Appendix C.4; operating.md
 `live_stream`, default `false`); without it, `/mimid/live` does not
 exist and the WebSocket upgrade gets `404`. There is no fallback to JMAP
-(§5.2 of that note).
+(Appendix C.4 of that note).
 
 On a `404` at the upgrade, the library fails the connection with
 `MIMI_ERR_STREAM_OFF` and the text: "The provider at <url> does not

@@ -163,7 +163,8 @@ permissions and permissions are the authorization.
 Follow mimid-live's own pattern, which is the project's established
 answer to "the same thing, two bindings": a crate of its own, strict
 CBOR, synchronous and pure, behind a configuration switch, with the
-existing path as the default (`binary-live-stream.md` §5.2).
+existing path as the default (`binary-live-stream.md` Appendix C.4,
+since superseded by decision mimid-1wgh.177).
 
 1. **The protocol crate.** Messages and a strict CBOR codec, as
    `mimid-live` does it: deterministic encoding, unknown members kept

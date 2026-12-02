@@ -1,5 +1,14 @@
 # Findings: gaps in draft-atwood-jmap-chat-mimi-00 found by a second binding
 
+> **Closed.** Per decision mimid-1wgh.177 (2026-12-01) the live stream
+> is the only protocol between agent and provider, and the provider
+> capability of draft-atwood-jmap-chat-mimi-00 leaves the draft. This
+> log's purpose, finding gaps in that capability by writing it a second
+> time, ended with that decision. The entries stay as a record. The
+> stream is now specified on its own in docs/design/binary-live-stream.md;
+> section numbers below that point into it have been updated to its
+> rewritten form.
+
 The log of epic mimid-e64f (docs/design/binary-live-stream.md). Each
 entry is one gap in draft-atwood-jmap-chat-mimi-00 (jmap-chat-spec
 125749a), found while writing the same operations a second time for
@@ -60,8 +69,8 @@ at all.
 sends a `Position` (or the `Subscribe` `Ack`) after a run of
 `Deliver`s, with the state `Message/changes` itself returned for that
 run, and the agent keeps the ids handled since the last position, as
-it does on JMAP (docs/design/binary-live-stream.md §5.5). Mark's answer
-that a position is the JMAP Message state string (§9 question 4) holds,
+it does on JMAP (docs/design/binary-live-stream.md §6.4, §6.7). Mark's answer
+that a position is the JMAP Message state string (Appendix C.7 question 4) holds,
 but only because positions are sparse: the stream could not resume
 between two `Deliver`s without the `handled` list.
 
@@ -113,7 +122,7 @@ not on the draft.
 
 **Stream.** `Deliver`s come in the order `Message/get` lists them,
 which the stream makes part of its contract: a `Deliver` is never sent
-before one stored earlier for the same room (§5.5).
+before one stored earlier for the same room (note §6.3).
 
 **Proposed text.** In §application/mimi-fanout:
 
@@ -145,7 +154,7 @@ when present".
 `SubmitResult::Accepted` is dropped.
 
 **Stream.** The `Send` `Ack` carries `acceptedAt` and, when the hub
-gave one, `frank` (Mark's answer, §9 question 3).
+gave one, `frank` (Mark's answer, Appendix C.7 question 3).
 
 **Proposed text.** In §Room/send, after `acceptedAt`:
 
@@ -446,7 +455,7 @@ crates/mimid-agent-core/src/client.rs) and hands each to MLS again,
 which yields Problems for the old ones.
 
 **Stream.** `cannotResume`, then `Subscribe` without `since`: the same
-replay of everything (note §5.5).
+replay of everything (note §6.5).
 
 **Proposed text.** In §application/mimi-fanout:
 
@@ -528,7 +537,7 @@ is a SHOULD and resuming is left to the client.
 and keeps a fallback poll (bead mimid-ak29).
 
 **Stream.** Resume is part of the protocol: `Subscribe` carries the
-saved state and the provider replays from it (note §5.5). Nothing is
+saved state and the provider replays from it (note §6.5). Nothing is
 lost because the provider reads the store, not a buffer.
 
 **Proposed text.** In §mls-messages:

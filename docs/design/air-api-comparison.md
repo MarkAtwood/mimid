@@ -565,7 +565,7 @@ Air's DS, but the API would change in every rpc that names a group.
 
 ## 6. A mimid gRPC binding
 
-A third layer over the core functions of binary-live-stream.md §5.10,
+A third layer over the core functions of binary-live-stream.md Appendix C.5,
 next to JMAP and the CBOR stream, with the same behaviour. Names are
 INVENTED, NOT FROM SPEC.
 
