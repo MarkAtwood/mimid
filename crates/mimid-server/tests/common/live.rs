@@ -214,6 +214,21 @@ impl Live {
         }
     }
 
+    /// Waits until `Changed`s naming each of `kinds` have arrived, in one
+    /// notice or several, passing over anything else.
+    pub async fn changed_all(&mut self, kinds: &[&str]) {
+        let mut missing: Vec<&str> = kinds.to_vec();
+        while !missing.is_empty() {
+            match self.next_pushed().await {
+                Some(ProviderMessage::Changed(changed)) => {
+                    missing.retain(|kind| !changed.types.iter().any(|t| t == kind));
+                }
+                Some(_) => {}
+                None => panic!("closed before Changed {missing:?}"),
+            }
+        }
+    }
+
     /// Whether the provider closed the connection: the next frame is a
     /// close (after any `Error` without an id, which is returned).
     pub async fn closed(&mut self) -> Option<ErrorMessage> {

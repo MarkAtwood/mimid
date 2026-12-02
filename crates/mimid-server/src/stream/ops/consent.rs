@@ -16,6 +16,11 @@
 //! user's URI; an entry another provider did not take is
 //! `consentNotSent`, and the record does not change.
 //!
+//! Each change to a record of the account is published on the change bus
+//! as [`Change::Consent`], so that the account's subscribed connections
+//! are sent `Changed` naming Consent (docs/design/binary-live-stream.md
+//! §7; bead mimid-1wgh.177.1.40.4).
+//!
 //! # Limitations
 //!
 //! - A record whose scope another account of this server also holds is
@@ -28,6 +33,7 @@ use crate::follower::consent::ConsentSendError;
 use crate::hub::{lookup_uri, user_uri_domain};
 use crate::store::{ConsentDecision, ConsentKey, ConsentPatch, ConsentRecord, Store};
 use crate::stream::auth::Account;
+use crate::stream::bus::{Change, ChangeBus};
 use crate::stream::{OpError, Refusal};
 
 fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
@@ -131,22 +137,38 @@ fn send_error(error: ConsentSendError, as_target: bool) -> Result<Refusal, OpErr
 pub(crate) struct Cx<'a> {
     store: &'a Store,
     follower: &'a Follower,
+    /// Where a change to one of the account's records is published.
+    bus: &'a ChangeBus,
     /// The account's user, in RFC 3986 normal form.
     owner: String,
 }
 
 impl<'a> Cx<'a> {
     /// The Consent records of `caller`'s account.
-    pub(crate) fn new(store: &'a Store, follower: &'a Follower, caller: &Account) -> Self {
+    pub(crate) fn new(
+        store: &'a Store,
+        follower: &'a Follower,
+        bus: &'a ChangeBus,
+        caller: &Account,
+    ) -> Self {
         Self {
             store,
             follower,
+            bus,
             owner: lookup_uri(caller.user().as_str(), "userUri").into_owned(),
         }
     }
 }
 
 impl Cx<'_> {
+    /// Tells the account's subscribed connections that its Consent state
+    /// moved (§7).
+    fn changed(&self) {
+        self.bus.publish(Change::Consent {
+            user_uri: self.owner.clone(),
+        });
+    }
+
     pub(crate) async fn state(&self) -> Result<String, OpError> {
         Ok(self
             .store
@@ -254,7 +276,10 @@ impl Cx<'_> {
             .await
             .map_err(|e| server_fail(&e))?
         {
-            Ok(record) => Ok(Ok(record)),
+            Ok(record) => {
+                self.changed();
+                Ok(Ok(record))
+            }
             Err(existing_id) => Ok(Err(already_exists(existing_id))),
         }
     }
@@ -342,7 +367,10 @@ impl Cx<'_> {
             .await
             .map_err(|e| server_fail(&e))?
         {
-            Some(_) => Ok(Ok(())),
+            Some(_) => {
+                self.changed();
+                Ok(Ok(()))
+            }
             None => Ok(Err(refusal("notFound", None))),
         }
     }
@@ -373,6 +401,7 @@ impl Cx<'_> {
             .await
             .map_err(|e| server_fail(&e))?
         {
+            self.changed();
             Ok(Ok(()))
         } else {
             Ok(Err(refusal("notFound", None)))

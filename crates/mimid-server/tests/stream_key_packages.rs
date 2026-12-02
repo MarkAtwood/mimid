@@ -482,3 +482,99 @@ async fn refusals_say_which_check_failed() {
         assert!(description.contains(needle), "{error:?}");
     }
 }
+
+/// docs/design/binary-live-stream.md §7, the KeyPackage and Client
+/// bullets (bead mimid-1wgh.177.1.40.4): a KeyPackage published,
+/// replaced, destroyed or handed out, and a signature key bound or
+/// unbound, each reach a subscribed connection of the account as a
+/// `Changed` naming the kinds that moved, with nothing asked on that
+/// connection. The agent lists its KeyPackages and Clients only on such
+/// a notice, so a change that sends none is never seen: a client whose
+/// last KeyPackage went unnoticed is never asked to publish more.
+///
+/// The hand-out of a last-resort KeyPackage counts too (§9.4: "A
+/// KeyPackage handed out moves the KeyPackage state"), although the
+/// provider keeps the record: it is not handed out again (§9.4 rule 4),
+/// so the client has nothing left to give until it publishes more.
+///
+/// Each step has a watcher of its own, subscribed after the step before
+/// has finished, so a late notice of one step cannot stand in for a
+/// missing notice of the next. Waits have no deadline: a provider that
+/// sends no notice hangs the test. The one-time hand-out is
+/// [`key_package_changes_are_pushed`]'s.
+#[tokio::test]
+async fn every_key_package_and_client_change_section_7_names_is_pushed() {
+    let f = fixture(10).await;
+    let mut live = f.live().await;
+    let watch = || async {
+        let mut watcher = f.live().await;
+        watcher.subscribe(None).await;
+        watcher
+    };
+    let device = client(ALICE, DAY, &[]);
+
+    // The first KeyPackage of a key: published, and the key bound.
+    let mut watcher = watch().await;
+    let one_time = key_package(&device, false);
+    publish(&mut live, &one_time, None).await.unwrap();
+    watcher.changed_all(&["KeyPackage", "Client"]).await;
+
+    // Destroyed.
+    let mut watcher = watch().await;
+    assert_eq!(
+        live.ok(Op::DestroyKeyPackage {
+            key_package_ref: reference(&one_time),
+        })
+        .await,
+        AckResult::Done
+    );
+    watcher.changed("KeyPackage").await;
+
+    // A last-resort KeyPackage, then another that replaces it.
+    publish(&mut live, &key_package(&device, true), None)
+        .await
+        .unwrap();
+    let mut watcher = watch().await;
+    let last_resort = key_package(&device, true);
+    publish(&mut live, &last_resort, None).await.unwrap();
+    watcher.changed("KeyPackage").await;
+    let (_, listed) = list(&mut live).await;
+    assert_eq!(listed.len(), 1, "the second replaced the first");
+
+    // The last-resort KeyPackage handed out: the record stays, and the
+    // state moves.
+    let (before, _) = list(&mut live).await;
+    let mut watcher = watch().await;
+    let ask = Ask {
+        requesting_user: "mimi://c.example/u/carol",
+        credential_identity: "mimi://c.example/u/carol",
+        target_user: ALICE,
+        room_id: "mimi://c.example/r/den",
+        required_capabilities: NO_REQUIREMENTS,
+    };
+    f.key_packages
+        .serve_key_material(
+            &mimid_server::config::Domain::try_from("c.example".to_owned()).unwrap(),
+            ALICE,
+            &request(&ask),
+        )
+        .await
+        .unwrap();
+    watcher.changed("KeyPackage").await;
+    let (after, listed) = list(&mut live).await;
+    assert_eq!(listed.len(), 1, "the last-resort KeyPackage is kept");
+    assert_ne!(after, before);
+
+    // The key unbound, with its KeyPackage.
+    let (_, records) = clients(&mut live).await;
+    assert_eq!(records.len(), 1);
+    let mut watcher = watch().await;
+    assert_eq!(
+        live.ok(Op::DestroyClient {
+            client_id: records[0].client_id.clone(),
+        })
+        .await,
+        AckResult::Done
+    );
+    watcher.changed_all(&["KeyPackage", "Client"]).await;
+}

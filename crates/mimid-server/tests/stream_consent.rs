@@ -52,6 +52,7 @@ struct Fixture {
     base: String,
     alice: BearerToken,
     bob: BearerToken,
+    follower: Arc<Follower>,
 }
 
 async fn fixture() -> Fixture {
@@ -118,7 +119,7 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
         &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store,
         hub,
-        follower,
+        Arc::clone(&follower),
         StreamOptions::default(),
     )
     .unwrap();
@@ -130,6 +131,7 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
         base,
         alice,
         bob,
+        follower,
     }
 }
 
@@ -473,4 +475,91 @@ async fn a_peer_that_does_not_know_the_user_is_invalid_properties() {
     assert_eq!(refused.code, "invalidProperties", "{refused:?}");
     assert_eq!(properties(&refused), ["targetUri"]);
     assert!(f.records(&f.alice).await.is_empty());
+}
+
+/// docs/design/binary-live-stream.md §7, the Consent bullet (bead
+/// mimid-1wgh.177.1.40.4): a Consent record created, changed or destroyed
+/// by the account's own requests on another connection, and one created
+/// or changed by a request or decision from another provider (§11.7),
+/// each reach a subscribed connection of the account as a `Changed`
+/// naming Consent, with nothing asked on that connection. The agent lists
+/// its Consent records only on such a notice, so a change that sends
+/// none is never seen.
+///
+/// The other user is carol of c.example, so that no record of a local
+/// user moves with alice's and wakes her connection by chance. Each step
+/// has a watcher of its own, subscribed after the step before has
+/// finished. Waits have no deadline: a provider that sends no notice
+/// hangs the test.
+#[tokio::test]
+async fn every_consent_change_section_7_names_is_pushed() {
+    let (peers, _seen) = peer(StatusCode::ACCEPTED).await;
+    let f = fixture_with(peers).await;
+    let mut live = f.open(&f.alice).await;
+    let watch = || async {
+        let mut watcher = f.open(&f.alice).await;
+        watcher.subscribe(None).await;
+        watcher
+    };
+
+    // Created: alice asks carol.
+    let mut watcher = watch().await;
+    let AckResult::CreateConsent { record } = live.ok(create(ALICE, CAROL)).await else {
+        panic!("not created");
+    };
+    watcher.changed("Consent").await;
+
+    // Changed: alice withdraws the request.
+    let mut watcher = watch().await;
+    let withdraw = Op::UpdateConsent {
+        consent_id: record.consent_id.clone(),
+        requested: Some(false),
+        decision: None,
+    };
+    assert_eq!(live.ok(withdraw).await, AckResult::Done);
+    watcher.changed("Consent").await;
+
+    // Destroyed.
+    let mut watcher = watch().await;
+    let destroy = Op::DestroyConsent {
+        consent_id: record.consent_id,
+    };
+    assert_eq!(live.ok(destroy).await, AckResult::Done);
+    watcher.changed("Consent").await;
+
+    // From c.example: carol asks alice, then grants alice.
+    let c_example = Domain::try_from("c.example".to_owned()).unwrap();
+    let entry = |operation, requester: &str, target: &str| {
+        use mimi_mls::tls_codec::Serialize;
+        ConsentEntry {
+            consent_operation: operation,
+            requester_uri: mimi_protocol::IdentifierUri::new(requester).unwrap(),
+            target_uri: mimi_protocol::IdentifierUri::new(target).unwrap(),
+            room_id: None,
+            client_key_packages: vec![],
+            consent_extensions: mimi_mls::wire::AppDataDictionary::new(&[]).unwrap(),
+        }
+        .tls_serialize_detached()
+        .unwrap()
+    };
+    let mut watcher = watch().await;
+    f.follower
+        .request_consent(
+            "a.example",
+            &c_example,
+            &entry(ConsentOperation::Request, CAROL, ALICE),
+        )
+        .await
+        .unwrap();
+    watcher.changed("Consent").await;
+    let mut watcher = watch().await;
+    f.follower
+        .update_consent(
+            "a.example",
+            &c_example,
+            &entry(ConsentOperation::Grant, ALICE, CAROL),
+        )
+        .await
+        .unwrap();
+    watcher.changed("Consent").await;
 }
