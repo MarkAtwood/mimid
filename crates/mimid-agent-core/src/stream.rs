@@ -14,10 +14,14 @@
 //!   same token and `ClientHello` at the first transfer, and again at
 //!   the next after it failed; never subscribed; closed once no transfer
 //!   has used it for [`BULK_IDLE`]. It has its own keepalive. Its loss
-//!   wakes nothing and starts no reconnection delay.
+//!   wakes nothing and starts no reconnection delay. An open that fails
+//!   does: until it runs out, transfers fail without opening; it doubles
+//!   with each failed open in a row from [`BULK_REOPEN_MIN`] to
+//!   [`BULK_REOPEN_MAX`], with equal jitter ([`crate::backoff`]).
 //! - Reconnection: once a connection is lost, a task of the stream
 //!   notifies [`Stream::wake`] after a delay that doubles from
-//!   [`RETRY_MIN`] to [`RETRY_MAX`], with equal jitter, for as long as no
+//!   [`RETRY_MIN`] to [`RETRY_MAX`], with equal jitter
+//!   ([`crate::backoff`]), for as long as no
 //!   connection is open, so the caller's sync opens it again; a call in
 //!   between still opens one at once. The delay goes back to
 //!   [`RETRY_MIN`] when a connection that the provider spoke on after its
@@ -85,6 +89,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::AgentError;
+use crate::backoff::Backoff;
 use crate::provider::Fetched;
 
 /// How long one request, or the hello, may take.
@@ -105,6 +110,21 @@ pub const RETRY_MIN: Duration = Duration::from_secs(1);
 /// The longest delay before a lost connection is opened again. INVENTED,
 /// NOT FROM SPEC (as [`RETRY_MIN`]).
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The reconnection schedule, from [`RETRY_MIN`] to [`RETRY_MAX`].
+const RECONNECT: Backoff = Backoff::new(RETRY_MIN, RETRY_MAX);
+
+/// The first delay before the connection for attachments is opened again
+/// after an open failed. INVENTED, NOT FROM SPEC.
+pub const BULK_REOPEN_MIN: Duration = Duration::from_secs(1);
+
+/// The longest delay before the connection for attachments is opened
+/// again after opens failed. INVENTED, NOT FROM SPEC.
+pub const BULK_REOPEN_MAX: Duration = Duration::from_secs(60);
+
+/// The schedule for opening the connection for attachments again, from
+/// [`BULK_REOPEN_MIN`] to [`BULK_REOPEN_MAX`].
+const BULK_REOPEN: Backoff = Backoff::new(BULK_REOPEN_MIN, BULK_REOPEN_MAX);
 
 /// How long the connection for attachments stays open after its last
 /// transfer ended (decision mimid-1wgh.184, which leaves the value open;
@@ -274,6 +294,7 @@ pub(crate) fn method_error(method: &str, error: &ErrorMessage) -> AgentError {
         method: method.to_owned(),
         kind: error.code.clone(),
         description: error.detail.clone().unwrap_or_default(),
+        retry_after: error.retry_after,
     }
 }
 
@@ -668,6 +689,16 @@ struct Bulk {
     /// Notified when its reader or writer ends. Nothing waits for it:
     /// the next transfer opens another connection.
     lost: Arc<Notify>,
+    /// The opens that failed in a row, and when the next may be tried
+    /// ([`BULK_REOPEN`]).
+    reopen: Mutex<Reopen>,
+}
+
+/// What [`Bulk::reopen`] keeps.
+#[derive(Default)]
+struct Reopen {
+    failures: u32,
+    not_before: Option<tokio::time::Instant>,
 }
 
 /// What [`Bulk::usage`] counts.
@@ -687,6 +718,7 @@ impl Bulk {
             idle: Mutex::new(BULK_IDLE),
             reaper: Mutex::new(None),
             lost: Arc::new(Notify::new()),
+            reopen: Mutex::new(Reopen::default()),
         }
     }
 
@@ -865,7 +897,8 @@ impl Link {
 /// The delay restarts from [`RETRY_MIN`] when a connection the provider
 /// spoke on after its hello is lost. Runs until aborted.
 async fn keep(link: Arc<Link>) {
-    let mut delay = RETRY_MIN;
+    // Failed reconnections in a row, for the delay ([`RECONNECT`]).
+    let mut failures = 1;
     // The connection whose loss the current delay is for.
     let mut down: Option<Arc<Connection>> = None;
     let mut due = tokio::time::Instant::now();
@@ -880,9 +913,9 @@ async fn keep(link: Arc<Link>) {
             // so a provider that closes each connection at once is not
             // reconnected to faster than the delay allows.
             if current.heard() {
-                delay = RETRY_MIN;
+                failures = 1;
             }
-            let wait = jitter(delay);
+            let wait = RECONNECT.delay(failures, None);
             due = tokio::time::Instant::now() + wait;
             tracing::info!(
                 name: "agent_stream_lost",
@@ -899,25 +932,14 @@ async fn keep(link: Arc<Link>) {
                 // The sync this wakes opens the connection, or learns it
                 // cannot; while it stays down, again after the next delay.
                 link.wake.notify_one();
-                delay = (delay * 2).min(RETRY_MAX);
-                due = tokio::time::Instant::now() + jitter(delay);
+                failures = failures.saturating_add(1);
+                due = tokio::time::Instant::now() + RECONNECT.delay(failures, None);
             }
             // A connection opened in the meantime has gone too: look
             // again at which.
             () = link.lost.notified() => {}
         }
     }
-}
-
-/// A delay drawn uniformly from `[delay / 2, delay]` (equal jitter), so
-/// that the agents of a restarted server do not all come back at once.
-/// Without randomness, the whole delay.
-fn jitter(delay: Duration) -> Duration {
-    let Ok(bytes) = mimi_mls::label::random_array::<4>() else {
-        return delay;
-    };
-    let half = delay / 2;
-    half + half.mul_f64(f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX))
 }
 
 impl Stream {
@@ -1042,17 +1064,41 @@ impl Stream {
                 if let Some(dead) = slot.take() {
                     dead.close().await;
                 }
+                // After a failed open, the transfers until the backoff
+                // delay has passed fail without opening (bead
+                // mimid-1wgh.177.1.40.8), as a failed open would.
+                let now = tokio::time::Instant::now();
+                if lock(&bulk.reopen).not_before.is_some_and(|at| now < at) {
+                    return Err(stream_error(
+                        "live stream",
+                        "the connection for attachments could not be opened; \
+                         it is tried again after a delay",
+                    ));
+                }
                 // Never subscribed, so it wakes no sync: nothing is
                 // delivered on it, and no Changed (binary-live-stream.md
                 // Sections 4.6, 7).
-                let (connection, _) = Connection::open(
+                let opened = Connection::open(
                     &link.url,
                     &link.token,
                     &link.wake,
                     &bulk.lost,
                     &link.notices,
                 )
-                .await?;
+                .await;
+                let (connection, _) = match opened {
+                    Ok(opened) => {
+                        *lock(&bulk.reopen) = Reopen::default();
+                        opened
+                    }
+                    Err(e) => {
+                        let mut reopen = lock(&bulk.reopen);
+                        reopen.failures = reopen.failures.saturating_add(1);
+                        let wait = BULK_REOPEN.delay(reopen.failures, None);
+                        reopen.not_before = Some(tokio::time::Instant::now() + wait);
+                        return Err(e);
+                    }
+                };
                 let connection = Arc::new(connection);
                 *slot = Some(Arc::clone(&connection));
                 let reaper =
@@ -1452,6 +1498,77 @@ pub(crate) mod tests {
         stream.close().await;
     }
 
+    /// A provider that says hello on the first connection, keeps it, and
+    /// drops every later one at once, so no connection for attachments
+    /// opens: its base URL, how many connections it took, and the first.
+    async fn provider_refusing_more() -> (String, Arc<AtomicU64>, oneshot::Receiver<Socket>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let taken = Arc::new(AtomicU64::new(0));
+        let counted = Arc::clone(&taken);
+        let (first, kept) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut first = Some(first);
+            while let Ok((tcp, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let Some(first) = first.take() else {
+                    drop(tcp);
+                    continue;
+                };
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let Some(Ok(Message::Binary(_))) = socket.next().await else {
+                    panic!("no ClientHello")
+                };
+                let hello = ProviderMessage::Hello(provider_hello(None));
+                socket
+                    .send(Message::Binary(hello.encode().into()))
+                    .await
+                    .unwrap();
+                let _ = first.send(socket);
+            }
+        });
+        (base, taken, kept)
+    }
+
+    /// Bead mimid-1wgh.177.1.40.8 (regression): after the connection for
+    /// attachments fails to open, the next transfer does not open it
+    /// again at once but fails until a backoff delay has passed, which
+    /// doubles with each failed open. Before, every transfer opened one.
+    #[tokio::test]
+    async fn failed_bulk_opens_back_off() {
+        let (base, taken, kept) = provider_refusing_more().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        let _socket = kept.await.unwrap();
+        let fetch = || {
+            stream.transfer(
+                "FetchAsset",
+                Op::FetchAsset {
+                    room: "mimi://a.example/r/x".to_owned(),
+                    url: "https://a.example/a".to_owned(),
+                },
+            )
+        };
+        assert!(fetch().await.is_err());
+        assert_eq!(taken.load(Ordering::SeqCst), 2, "one open tried");
+        for _ in 0..3 {
+            assert!(fetch().await.is_err());
+        }
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            2,
+            "transfers opened again at once"
+        );
+        // Past the first delay's ceiling, the next transfer tries again;
+        // that open fails too, and the delay doubles.
+        tokio::time::sleep(BULK_REOPEN.ceiling(1) + Duration::from_millis(50)).await;
+        assert!(fetch().await.is_err());
+        assert_eq!(taken.load(Ordering::SeqCst), 3);
+        tokio::time::sleep(BULK_REOPEN.ceiling(1) * 9 / 10).await;
+        assert!(fetch().await.is_err());
+        assert_eq!(taken.load(Ordering::SeqCst), 3, "the delay did not grow");
+        stream.close().await;
+    }
+
     /// `Changed` naming `types`.
     fn changed(types: &[&str]) -> ProviderMessage {
         ProviderMessage::Changed(mimid_live::Changed {
@@ -1594,16 +1711,6 @@ pub(crate) mod tests {
         send(&mut socket, ack(request.id, result)).await;
         call.await.unwrap().unwrap();
         stream.close().await;
-    }
-
-    #[test]
-    fn jitter_stays_between_half_and_whole() {
-        for delay in [RETRY_MIN, RETRY_MAX] {
-            for _ in 0..1000 {
-                let got = jitter(delay);
-                assert!(got >= delay / 2 && got <= delay, "{got:?}");
-            }
-        }
     }
 
     /// Bead mimid-1wgh.177.1.35: the agent gives up on a provider that

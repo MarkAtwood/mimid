@@ -46,8 +46,9 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
 pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// What one fetch gave: the attachment, stored in the blob store, or why
-/// not and whether that may pass ([`crate::retry`]).
-pub(crate) type Fetched = Result<Attachment, (String, bool)>;
+/// not, whether that may pass ([`crate::retry`]), and the server's
+/// `retryAfter` in seconds, if it gave one.
+pub(crate) type Fetched = Result<Attachment, (String, bool, Option<u64>)>;
 
 /// Attachments fetched between a sync round's two phases, without the
 /// agent's lock ([`Store::prefetch`]), by the index of their event in the
@@ -92,7 +93,7 @@ impl Store {
         parts: &[&ExternalPart],
         (index, prefetched): (usize, &mut Prefetched),
         report: &mut SyncReport,
-    ) -> (Vec<Attachment>, Vec<(u32, ExternalPart)>) {
+    ) -> (Vec<Attachment>, Vec<(u32, ExternalPart, Option<u64>)>) {
         if parts.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -120,13 +121,13 @@ impl Store {
             };
             match fetched {
                 Ok(attachment) => attachments.push(attachment),
-                Err((e, true)) => {
+                Err((e, true, after)) => {
                     report.problems.push(format!(
                         "{room}: attachment {number} not fetched yet, will retry: {e}"
                     ));
-                    retry.push((number, (*part).clone()));
+                    retry.push((number, (*part).clone(), after));
                 }
-                Err((e, false)) => report
+                Err((e, false, _)) => report
                     .problems
                     .push(format!("{room}: attachment {number} left out: {e}")),
             }
@@ -207,14 +208,18 @@ impl Store {
     /// may pass ([`crate::retry`]; a blob store write failure may).
     async fn fetch_one(&self, room: &str, part: &ExternalPart) -> Fetched {
         let Some(blobs) = self.blobs.get() else {
-            return Err(("no blob store".to_owned(), false));
+            return Err(("no blob store".to_owned(), false, None));
         };
-        let plaintext = self
-            .provider()
-            .fetch_part(room, part)
-            .await
-            .map_err(|e| (e.to_string(), crate::retry::may_pass(&e)))?;
-        let info = blobs.put(&plaintext).map_err(|e| (e.to_string(), true))?;
+        let plaintext = self.provider().fetch_part(room, part).await.map_err(|e| {
+            (
+                e.to_string(),
+                crate::retry::may_pass(&e),
+                crate::retry::retry_after(&e),
+            )
+        })?;
+        let info = blobs
+            .put(&plaintext)
+            .map_err(|e| (e.to_string(), true, None))?;
         let media_type = if is_media_type(&part.content_type) {
             part.content_type.clone()
         } else {
@@ -258,7 +263,7 @@ impl Store {
         for entry in due {
             let (room, number) = (entry.room.clone(), entry.number);
             let outcome = match entry.part.external_part() {
-                None => Err(("the kept part is damaged".to_owned(), false)),
+                None => Err(("the kept part is damaged".to_owned(), false, None)),
                 Some(part) => self.fetch_one(&room, &part).await,
             };
             let mut state = self.state();
@@ -273,18 +278,18 @@ impl Store {
                         report.attachments_retried += 1;
                     }
                 }
-                Err((e, true)) if entry.attempts + 1 < MAX_ATTEMPTS => {
+                Err((e, true, after)) if entry.attempts + 1 < MAX_ATTEMPTS => {
                     let attempts = entry.attempts + 1;
                     keep = Some(PendingAttachment {
                         attempts,
-                        next_try: now.saturating_add(delay_after(attempts)),
+                        next_try: now.saturating_add(delay_after(attempts, after)),
                         ..entry.clone()
                     });
                     report.problems.push(format!(
                         "{room}: attachment {number} still not fetched, will retry: {e}"
                     ));
                 }
-                Err((e, _)) => report
+                Err((e, _, _)) => report
                     .problems
                     .push(format!("{room}: attachment {number} given up: {e}")),
             }

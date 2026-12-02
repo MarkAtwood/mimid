@@ -175,6 +175,7 @@
 
 mod agent;
 pub mod asset;
+pub mod backoff;
 pub mod call_signal;
 pub mod didwebvh;
 mod error;

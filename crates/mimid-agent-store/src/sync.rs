@@ -1624,30 +1624,32 @@ pub(crate) fn keep_reportable(
     }
 }
 
-/// Keeps `failed`, attachments of message `message` in room `room`, for
-/// retry; past [`crate::retry::MAX_PENDING`] they are given up.
+/// Keeps `failed`, attachments of message `message` in room `room`, each
+/// with the server's `retryAfter` if it gave one, for retry; past
+/// [`crate::retry::MAX_PENDING`] they are given up.
 fn keep_for_retry(
     state: &mut State,
     message: &str,
     room: &str,
-    failed: Vec<(u32, ExternalPart)>,
+    failed: Vec<(u32, ExternalPart, Option<u64>)>,
     report: &mut SyncReport,
 ) {
-    for (number, part) in failed {
+    for (number, part, retry_after) in failed {
         if state.pending_attachments.len() >= crate::retry::MAX_PENDING {
             report.problems.push(format!(
                 "{room}: attachment {number} left out: too many attachments waiting for retry"
             ));
             continue;
         }
-        state
-            .pending_attachments
-            .push(crate::retry::PendingAttachment::new(
-                message.to_owned(),
-                room.to_owned(),
-                number,
-                &part,
-            ));
+        let mut entry = crate::retry::PendingAttachment::new(
+            message.to_owned(),
+            room.to_owned(),
+            number,
+            &part,
+        );
+        entry.next_try = crate::retry::now_secs()
+            .saturating_add(crate::retry::delay_after(entry.attempts, retry_after));
+        state.pending_attachments.push(entry);
     }
 }
 

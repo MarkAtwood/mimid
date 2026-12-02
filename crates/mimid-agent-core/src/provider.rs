@@ -42,6 +42,7 @@ use mimid_live::{AckResult, Op, code};
 
 use crate::AgentError;
 use crate::agent::ReportOutcome;
+use crate::backoff::Backoff;
 use crate::stream::{Stream, method_error};
 
 /// The `privateMetadata` namespace in which a device records that the
@@ -63,22 +64,29 @@ pub const MAX_ASSET_LEN: usize = 16 * 1024 * 1024;
 /// INVENTED, NOT FROM SPEC, as the two bounds below.
 pub(crate) const RATE_LIMITED_RETRIES: u32 = 3;
 
-/// The wait before calling again after a `rateLimited` without
-/// `retryAfter`.
-pub(crate) const RATE_LIMITED_DEFAULT_WAIT: Duration = Duration::from_secs(1);
+/// The ceiling of the wait before calling again after a first
+/// `rateLimited`; it doubles with each answer in a row.
+pub(crate) const RATE_LIMITED_FIRST_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest wait after a `rateLimited`: a longer `retryAfter` is the
 /// caller's error at once, not a wait.
 pub(crate) const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
 
+/// The schedule of waits after `rateLimited` answers in a row.
+const RATE_LIMITED: Backoff = Backoff::new(RATE_LIMITED_FIRST_WAIT, RATE_LIMITED_MAX_WAIT);
+
 /// How long to wait after the `rateLimited` answer number `attempt`
-/// (from 0) with `retry_after`, or `None` to give up.
+/// (from 0) with `retry_after`, or `None` to give up: the backoff delay
+/// ([`crate::backoff`]), or the `retryAfter` if longer.
 pub(crate) fn rate_limited_wait(attempt: u32, retry_after: Option<u64>) -> Option<Duration> {
     if attempt >= RATE_LIMITED_RETRIES {
         return None;
     }
-    let wait = retry_after.map_or(RATE_LIMITED_DEFAULT_WAIT, Duration::from_secs);
-    (wait <= RATE_LIMITED_MAX_WAIT).then_some(wait)
+    let retry_after = retry_after.map(Duration::from_secs);
+    if retry_after.is_some_and(|wait| wait > RATE_LIMITED_MAX_WAIT) {
+        return None;
+    }
+    Some(RATE_LIMITED.delay(attempt.saturating_add(1), retry_after))
 }
 
 /// A deterministic 64-bit digest of an MLSMessage's bytes: SipHash with
@@ -1250,12 +1258,26 @@ mod tests {
         provider.close().await;
     }
 
-    /// Bead mimid-e64f.21: `retryAfter` as given, 1 s without it,
-    /// bounded in length and in number of retries.
+    /// Beads mimid-e64f.21, mimid-1wgh.177.1.40.8: without `retryAfter`
+    /// the wait is drawn from `[ceiling / 2, ceiling]`, the ceiling
+    /// doubling from 1 s with each answer; a `retryAfter` longer than that
+    /// is the wait; bounded in length and in number of retries.
     #[test]
-    fn rate_limited_waits_are_bounded() {
+    fn rate_limited_waits_are_jittered_and_bounded() {
+        for (attempt, ceiling) in (0..).zip([1, 2, 4]) {
+            let ceiling = Duration::from_secs(ceiling);
+            let waits: Vec<Duration> = (0..64)
+                .map(|_| rate_limited_wait(attempt, None).unwrap())
+                .collect();
+            for wait in &waits {
+                assert!(
+                    *wait >= ceiling / 2 && *wait <= ceiling,
+                    "attempt {attempt}: {wait:?}"
+                );
+            }
+            assert!(waits.iter().any(|w| *w != waits[0]), "attempt {attempt}");
+        }
         assert_eq!(rate_limited_wait(0, Some(2)), Some(Duration::from_secs(2)));
-        assert_eq!(rate_limited_wait(0, None), Some(RATE_LIMITED_DEFAULT_WAIT));
         assert_eq!(
             rate_limited_wait(2, Some(30)),
             Some(Duration::from_secs(30))
