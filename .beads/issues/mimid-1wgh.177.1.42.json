@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.177.1.42",
+  "title": "mtls_binaries test hung 8.5 h once (server child zombie); passes in 4 s on rerun",
+  "description": "Seen 2026-12-02 in the .32 worktree: the mtls_binaries test binary sat at 0% CPU for 8.5 hours with its spawned mimid child \u003cdefunct\u003e, so the test was waiting on a child that had already exited without reaping it or noticing. Rerun on main: 4 passed in 3.65 s. Likely a missing timeout on a read from or wait for the child. Not reproduced yet.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T17:25:55.427988074Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T17:25:55.427988074Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.42",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T17:25:55.513806328Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

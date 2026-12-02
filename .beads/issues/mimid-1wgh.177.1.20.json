@@ -1,6 +1,7 @@
 {
   "id": "mimid-1wgh.177.1.20",
   "title": "A participant alone in a room who leaves processes no Commit and so never sends Unbind",
+  "notes": "Mark confirmed the §8.1 lone-leave SHOULD on 2026-12-02.",
   "status": "closed",
   "priority": 2,
   "issue_type": "task",
@@ -8,7 +9,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:08:54.883112793Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:03:42.169806274Z",
+  "updated_at": "2026-12-02T17:33:43.36898549Z",
   "started_at": "2026-12-02T08:22:33.753793115Z",
   "closed_at": "2026-12-02T09:03:42.169806274Z",
   "close_reason": "3bc43963, merged: a lone leave queues and sends Unbind once the hub accepts it; uncommitted leave with others present stays bound. agent crates 726 passed. Adds a SHOULD to binary-live-stream.md §8.1 for Mark to review.",

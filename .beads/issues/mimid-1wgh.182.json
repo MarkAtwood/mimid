@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.182",
+  "title": "Decision: IRC KICK removes the user from the participant list; /msg mimid remove does the same; /msg mimid kick keeps the MIMI kick",
+  "description": "Bead mimid-1wgh.177.1.17. IRC had no verb for room-policy-04 §8.1.2 canRemoveParticipant (Agent::remove): KICK did the kick (clients removed, user stays a participant; protocol-07 §7.5 'temporarily kicked') and MODE +b bans. Readings: (A) a service command 'remove #c nick'; (B) KICK does a remove, matching what IRC users expect of KICK; (C) record that IRC lacks it. Mark 2026-12-02 chose A and B. So that the MIMI kick keeps an IRC route, 'kick #c nick' becomes a service command (chosen by Claude to avoid dropping a feature; Mark may strike it). Cost: an IRC KICK now needs a new invite to undo, as a JMAP remove does.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T17:35:08.62613307Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T17:35:13.322565233Z",
+  "closed_at": "2026-12-02T17:35:13.322565233Z",
+  "close_reason": "Approved by Mark 2026-12-02 (A and B)",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.182",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-02T17:35:08.675410642Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
