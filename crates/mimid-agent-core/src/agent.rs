@@ -3954,13 +3954,19 @@ impl Agent {
             .instrument(tracing::debug_span!("finish_outbox"))
             .await?;
         let since = self.state.message_state.clone();
+        // A device that has never received and whose key nothing names
+        // yet starts at the account's current position: what is stored
+        // before it is the account's other devices' and rooms', which it
+        // cannot open (`fromNow`, binary-live-stream.md §6.2; bead
+        // mimid-1wgh.177.1.38).
+        let from_now = self.state.is_fresh();
         // The fetch and the handling below are separate spans for the
         // same reason as the send's two halves: one is the provider's
         // answer, the other this agent's decryption and writes (bead
         // mimid-604m).
         let (state, messages) = self
             .provider
-            .messages_since(since.as_deref(), &self.state.last_handled)
+            .messages_since(since.as_deref(), &self.state.last_handled, from_now)
             .instrument(tracing::debug_span!("provider_fetch"))
             .await?;
         tracing::Span::current().record("fetched", messages.len());

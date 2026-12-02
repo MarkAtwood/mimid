@@ -202,6 +202,60 @@ async fn after_a_barrier_one_poll_has_every_message_stored_before_it() {
     );
 }
 
+/// The number of MLSMessages `agent` holds for rooms it has not joined,
+/// from its state row.
+fn held(agent: &Agent) -> u64 {
+    let database = rusqlite::Connection::open(agent.database_path()).unwrap();
+    let record: String = database
+        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
+        .unwrap();
+    mimid_agent_core::describe_state(&record).unwrap()["held"]
+        .as_u64()
+        .unwrap()
+}
+
+/// Bead mimid-1wgh.177.1.38: a new device of an account with history
+/// starts at the account's current position (`fromNow`, §6.2), so its
+/// first poll is replayed none of the account's stored messages, which
+/// it could not open and would hold; and what is stored after reaches
+/// it. Oracle: the plaintexts sent, and the count of held messages in
+/// the device's state row.
+#[tokio::test]
+async fn a_new_device_is_not_replayed_the_account_s_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = stream_server(dir.path()).await;
+    let account = server.store.account_of_user(ALICE).await.unwrap().unwrap();
+    let second = server
+        .store
+        .issue_named_token(&account, Some("laptop"), 3)
+        .await
+        .unwrap();
+    let mut a1 = device(&server, ALICE, dir.path()).await;
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    for text in ["old one", "old two"] {
+        a1.send_text(&room, text).await.unwrap();
+    }
+    a1.join_own_rooms().await.unwrap();
+
+    let mut a2 = device_with_token(
+        &server,
+        ALICE,
+        dir.path(),
+        "a2",
+        second.token.expose_secret(),
+    )
+    .await
+    .unwrap();
+    assert!(a2.poll().await.unwrap().is_empty());
+    assert_eq!(held(&a2), 0, "nothing of the history was replayed");
+
+    let joined = a2.join_own_rooms().await.unwrap();
+    assert_eq!(joined.joined, std::slice::from_ref(&room), "{joined:?}");
+    catch_up(&mut a1, &a2, &server, &room).await;
+    a1.send_text(&room, "new").await.unwrap();
+    wait_for_text(&mut a2, &server, "new").await;
+}
+
 /// Messages sent while the stream agent is closed arrive once when it
 /// opens again, and a crash before the position is saved gets the same
 /// Messages again, once.
@@ -335,6 +389,7 @@ async fn resumed(server: &Server, token: &str, since: &str) -> (Vec<String>, Str
         op: Op::Subscribe {
             since: Some(since.to_owned()),
             after: None,
+            from_now: None,
         },
         extra: Vec::new(),
     });
@@ -395,6 +450,7 @@ async fn a_membership_change_while_subscribed() {
         op: Op::Subscribe {
             since: None,
             after: None,
+            from_now: None,
         },
         extra: Vec::new(),
     });

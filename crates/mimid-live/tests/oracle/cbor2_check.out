@@ -44,6 +44,8 @@ send.hex: ok
   {"t": "Send", "v": 2, "id": 300, "room": "mimi://a.example/r/x", "message": h'000102'}
 subscribe-after.hex: ok
   {"t": "Subscribe", "v": 2, "id": 8, "after": {"C1": "M9"}}
+subscribe-from-now.hex: ok
+  {"t": "Subscribe", "v": 2, "id": 1, "fromNow": true}
 subscribe.hex: ok
   {"t": "Subscribe", "v": 2, "id": 7, "since": "12.3"}
 update-consent.hex: ok

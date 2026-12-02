@@ -732,6 +732,7 @@ async fn rows_deleted_out_of_band_are_answered_cleanly() {
         .refused(Op::Subscribe {
             since: Some(old.clone()),
             after: None,
+            from_now: None,
         })
         .await;
     assert_eq!(refused.code, code::CANNOT_RESUME);

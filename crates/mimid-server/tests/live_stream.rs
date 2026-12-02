@@ -566,6 +566,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )
@@ -586,6 +587,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )
@@ -601,6 +603,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: Some(state.clone()),
                 after: Some(std::collections::BTreeMap::new()),
+                from_now: None,
             },
         ),
     )
@@ -617,6 +620,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
                 Op::Subscribe {
                     since: Some(since.to_owned()),
                     after: None,
+                    from_now: None,
                 },
             ),
         )
@@ -766,7 +770,16 @@ async fn subscribe_from_before_a_deletion_cannot_resume() {
             .await
             .unwrap();
     }
-    let subscribe = |since: Option<String>| request(1, Op::Subscribe { since, after: None });
+    let subscribe = |since: Option<String>| {
+        request(
+            1,
+            Op::Subscribe {
+                since,
+                after: None,
+                from_now: None,
+            },
+        )
+    };
     let mut socket = server.open().await;
     send(&mut socket, &subscribe(None)).await;
     let (all, before) = replay(&mut socket).await;
@@ -867,6 +880,7 @@ async fn a_barrier_is_answered_after_every_message_stored_before_it() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )
@@ -902,6 +916,76 @@ async fn a_barrier_is_answered_after_every_message_stored_before_it() {
         Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 3),
         other => panic!("{other:?}"),
     }
+}
+
+/// Bead mimid-1wgh.177.1.38, §6.2: a `Subscribe` with `fromNow` replays
+/// nothing of an account with history; its `Ack`'s state is the
+/// account's current position, the one a Subscribe without `since`
+/// ends at, and a Message stored after it is delivered. With `since` or
+/// `after` it is `badMessage`, and the connection stays unsubscribed.
+#[tokio::test]
+async fn subscribe_from_now_replays_nothing_and_delivers_what_follows() {
+    const DEN: &str = "mimi://c.example/r/den";
+    let server = server().await;
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    assert!(
+        server
+            .store
+            .add_follower_member(DEN, &c, ALICE, 1, 1)
+            .await
+            .unwrap()
+    );
+    for bytes in [b"h0", b"h1"] {
+        store_quietly(&server, DEN, bytes).await;
+    }
+    let subscribe = |since: Option<&str>, after, from_now| {
+        request(
+            1,
+            Op::Subscribe {
+                since: since.map(str::to_owned),
+                after,
+                from_now,
+            },
+        )
+    };
+    let mut full = server.open().await;
+    send(&mut full, &subscribe(None, None, None)).await;
+    let (history, now) = replay(&mut full).await;
+    assert_eq!(history.len(), 2);
+
+    let mut refused = server.open().await;
+    send(&mut refused, &subscribe(Some(&now), None, Some(true))).await;
+    expect_error(&mut refused, Some(1), code::BAD_MESSAGE, false).await;
+    send(
+        &mut refused,
+        &subscribe(None, Some(BTreeMap::new()), Some(true)),
+    )
+    .await;
+    expect_error(&mut refused, Some(1), code::BAD_MESSAGE, false).await;
+    // Not subscribed: a Barrier is refused.
+    send(&mut refused, &request(2, Op::Barrier)).await;
+    expect_error(&mut refused, Some(2), code::INVALID_ARGUMENTS, false).await;
+
+    let mut socket = server.open().await;
+    send(&mut socket, &subscribe(None, None, Some(true))).await;
+    let (none, state) = replay(&mut socket).await;
+    assert!(none.is_empty(), "no replay: {none:?}");
+    assert_eq!(state, now);
+    store_quietly(&server, DEN, b"n0").await;
+    send(&mut socket, &request(2, Op::Barrier)).await;
+    let mut delivered = Vec::new();
+    loop {
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Deliver(deliver)) => delivered.push(deliver.fanout),
+            Some(ProviderMessage::Position(_) | ProviderMessage::Changed(_)) => {}
+            Some(ProviderMessage::Ack(ack)) => {
+                assert_eq!(ack.id, 2);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(delivered, [b"n0".to_vec()]);
 }
 
 /// The `Deliver`s of a Subscribe's replay, by Message id, and its `Ack`'s
@@ -1118,6 +1202,7 @@ async fn a_client_that_only_receives_is_closed_when_it_falls_silent() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )

@@ -95,6 +95,7 @@ fn subscribe() {
             Op::Subscribe {
                 since: Some("12.3".to_owned()),
                 after: None,
+                from_now: None,
             },
         ),
     );
@@ -110,6 +111,24 @@ fn subscribe_after() {
             Op::Subscribe {
                 since: None,
                 after: Some(BTreeMap::from([("C1".to_owned(), "M9".to_owned())])),
+                from_now: None,
+            },
+        ),
+    );
+}
+
+/// Bead mimid-1wgh.177.1.38: a Subscribe from the current position, with
+/// no replay.
+#[test]
+fn subscribe_from_now() {
+    client(
+        "subscribe-from-now.hex",
+        request(
+            1,
+            Op::Subscribe {
+                since: None,
+                after: None,
+                from_now: Some(true),
             },
         ),
     );

@@ -285,6 +285,30 @@ fn one() -> u64 {
 }
 
 impl State {
+    /// Whether this device has never received and nothing names its
+    /// signature key yet: no position saved, no Message handled, no
+    /// KeyPackage published or key bound, no room, invite or held
+    /// message. No Message stored for the account can be for such a
+    /// device, so its first `Subscribe` may start at the account's
+    /// current position (`fromNow`, docs/design/binary-live-stream.md
+    /// §6.2; bead mimid-1wgh.177.1.38). A device that published a
+    /// KeyPackage before its first receive is not fresh, and is replayed
+    /// the account's store, so a Welcome made from that KeyPackage is not
+    /// passed over.
+    pub fn is_fresh(&self) -> bool {
+        self.message_state.is_none()
+            && self.handled.is_empty()
+            && self.last_handled.is_empty()
+            && self.in_progress.is_none()
+            && !self.signature_key_bound
+            && self.key_packages.is_empty()
+            && self.rooms.is_empty()
+            && self.group_rooms.is_empty()
+            && self.invites.is_empty()
+            && self.held.is_empty()
+            && self.awaiting_tree.is_empty()
+    }
+
     /// Whether the Message `id` of Chat `chat` is in [`State::handled`].
     pub fn was_handled(&self, chat: &str, id: &str) -> bool {
         self.handled.iter().any(|handled| match handled {

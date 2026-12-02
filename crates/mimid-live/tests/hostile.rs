@@ -338,6 +338,7 @@ fn null_bytes_bidi_and_zero_width_text_are_data() {
             mimid_live::Op::Subscribe {
                 since: Some(odd.to_owned()),
                 after: None,
+                from_now: None,
             }
         );
     }

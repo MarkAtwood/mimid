@@ -69,6 +69,9 @@
 # CDDL's Barrier (decision mimid-1wgh.183), and checked with cbor2 as
 # above.
 #
+# subscribe-from-now.hex likewise, from Subscribe's fromNow (bead
+# mimid-1wgh.177.1.38).
+#
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes; for a frame to
 # be refused, it requires the decoder's refusal instead.
@@ -98,6 +101,7 @@
 #   6015d1aa6deb08f5d7152afe1ff24b18e552d7278d947be0b8cccb29577bf426  send-silent.hex
 #   1b8cb18b90e57a39030120e5d65747ca84805439bb3f19cd7a9c14c822304b8c  subscribe.hex
 #   621d72a7acaaaac744e1705123d9ae5733c6fecfaa599f9997e81ae746638ad1  subscribe-after.hex
+#   8cc571bfc53ce5644cc746c4faffd9c184fab6bb8d279edf39add8866e63009e  subscribe-from-now.hex
 #   7edfcc14826051d9652aa42963e790f8e6add2808fa6fea605df1a9aab3f50dd  update-consent.hex
 #   03c559c084749c2f31a9c584e740fc646fd0e94e450a683b58c91edade53b125  oracle/cbor2_check.py
-#   a64d0383522dd015ec339d48aa4aa4bac2feddf5bc08aa1925c6aff6c9228210  oracle/cbor2_check.out
+#   4e17e556d992ba68c3d262949b8d8be984139f052ff416f1b257bd1f4f53b541  oracle/cbor2_check.out

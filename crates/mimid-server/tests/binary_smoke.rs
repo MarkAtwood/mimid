@@ -657,6 +657,7 @@ async fn an_open_live_stream_does_not_block(signal: &str) {
         op: mimid_live::Op::Subscribe {
             since: None,
             after: None,
+            from_now: None,
         },
         extra: Vec::new(),
     });

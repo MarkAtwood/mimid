@@ -726,6 +726,7 @@ async fn two_providers_over_the_stream_only() {
             .refused(Op::Subscribe {
                 since: Some(old),
                 after: None,
+                from_now: None,
             })
             .await;
         assert_eq!(refused.code, code::CANNOT_RESUME, "{refused:?}");

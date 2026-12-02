@@ -71,6 +71,12 @@ pub enum Op {
         /// `Message/query` sorted by `id` with an `anchor`). A Chat not
         /// named is replayed whole.
         after: Option<BTreeMap<String, String>>,
+        /// `fromNow`: no replay; the `Ack`'s state is the account's
+        /// current position, and what is stored after it is delivered
+        /// (docs/design/binary-live-stream.md §6.2; bead
+        /// mimid-1wgh.177.1.38). `None` is `false`. Not with `since` or
+        /// `after`, which the provider refuses, not this codec.
+        from_now: Option<bool>,
     },
     /// `Barrier`: on a subscribed connection, every `Deliver` of a
     /// Message stored before the provider received it, and the
@@ -336,6 +342,7 @@ impl Op {
             OpKind::Subscribe => Self::Subscribe {
                 since: f.opt_text("since")?,
                 after: f.opt_value("after").map(text_map).transpose()?,
+                from_now: f.opt_bool("fromNow")?,
             },
             OpKind::Barrier => Self::Barrier,
             OpKind::Send => Self::Send {
@@ -413,8 +420,13 @@ impl Op {
 
     fn write(&self, w: &mut Writer) {
         match self {
-            Self::Subscribe { since, after } => {
-                w.opt_text("since", since.as_deref());
+            Self::Subscribe {
+                since,
+                after,
+                from_now,
+            } => {
+                w.opt_text("since", since.as_deref())
+                    .opt_bool("fromNow", *from_now);
                 if let Some(after) = after {
                     w.put(
                         "after",

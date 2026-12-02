@@ -547,13 +547,15 @@ impl Provider {
     }
 
     /// The Messages stored since the state `since` (every one when
-    /// `None`, after the per-Chat positions `after`), and the new state.
+    /// `None`, after the per-Chat positions `after`; none when `None` and
+    /// `from_now`), and the new state.
     pub async fn messages_since(
         &self,
         since: Option<&str>,
         after: &std::collections::BTreeMap<String, String>,
+        from_now: bool,
     ) -> Result<(String, Vec<Fetched>), AgentError> {
-        self.stream.messages_since(since, after).await
+        self.stream.messages_since(since, after, from_now).await
     }
 
     /// Sends the UpdateRequest `request` for `room`: the hub's

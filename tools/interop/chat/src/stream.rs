@@ -669,6 +669,7 @@ async fn subscribe(
         .call(Op::Subscribe {
             since: since.map(str::to_owned),
             after: None,
+            from_now: None,
         })
         .await?;
     // The server keeps no subscription after an Error (§6.2).

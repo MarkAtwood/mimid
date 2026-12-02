@@ -752,28 +752,43 @@ Request fields:
 
 `since` (tstr, optional):
 : A position the provider gave the client earlier (Section 6.4). Absent
-  for every stored message.
+  for every stored message, or, with `fromNow`, for none.
 
 `after` ({* tstr => tstr}, optional):
 : Only without `since`. Per Chat, a `chatId` mapped to the `messageId`
   of the last stored message the client handled in that Chat. An empty
   map is the same as none.
 
+`fromNow` (bool, optional, default false):
+: Only without `since` and `after`. When true, nothing is replayed: the
+  subscription starts at the account's current position. A client with
+  no saved position uses it when no stored message of the account can be
+  for it, as for a new client whose signature key nothing names yet,
+  which would otherwise be replayed the account's whole store (bead
+  mimid-1wgh.177.1.38, INVENTED, NOT FROM SPEC). mimid's agent sends it
+  on its first receive when it has no saved position, has published no
+  KeyPackage and is in no room.
+
 The provider:
 
-1. answers a second `Subscribe` on the same connection, and one with
-   both `since` and `after`, with `Error` `badMessage`;
+1. answers a second `Subscribe` on the same connection, one with both
+   `since` and `after`, and one with `fromNow` true and `since` or
+   `after` (an empty `after` included), with `Error` `badMessage`;
 2. with `since`, sends a `Deliver` for each stored message that became
    visible to the account after that position, in the order it stored
    them, or answers `Error` `cannotResume` (Section 6.5);
-3. without `since`, sends a `Deliver` for each stored message of the
-   account, in the order it stored them; in a Chat named in `after`,
-   only those whose `messageId` sorts after the one given (Section 6.1
-   rule 7). A `chatId` in `after` that names no Chat of the account is
-   ignored, and so is a `messageId` that names no stored message: the
-   comparison is by value;
-4. then answers the `Subscribe` with an `Ack` whose `state` is the
-   position that covers every `Deliver` before it.
+3. with neither `since` nor `fromNow` true, sends a `Deliver` for each
+   stored message of the account, in the order it stored them; in a
+   Chat named in `after`, only those whose `messageId` sorts after the
+   one given (Section 6.1 rule 7). A `chatId` in `after` that names no
+   Chat of the account is ignored, and so is a `messageId` that names
+   no stored message: the comparison is by value;
+4. with `fromNow` true, sends no `Deliver`;
+5. then answers the `Subscribe` with an `Ack` whose `state` is the
+   position that covers every `Deliver` before it, and, with `fromNow`
+   true, every message stored before the provider received the
+   request. Every message stored after that position is delivered as
+   Section 6.3 says.
 
 From then on the connection is subscribed (Section 6.3). A
 `Subscribe` answered with an `Error` leaves the connection
@@ -782,7 +797,8 @@ unsubscribed.
 `Ack` fields:
 
 `state` (tstr):
-: The position after the replay.
+: The position after the replay; with `fromNow`, the account's current
+  position.
 
 Errors: `badMessage`, `cannotResume`, `serverFail`.
 
@@ -2117,6 +2133,7 @@ request = Subscribe / Barrier / Send / Update / CreateRoom / Unbind
 Subscribe = { rq, "t": "Subscribe",
   ? "since": position,
   ? "after": { * chat-id => message-id },   ; only without since
+  ? "fromNow": bool,                        ; only without both
   ext }
 Barrier = { rq, "t": "Barrier", ext }       ; on a subscribed connection
 Send = { rq, "t": "Send",
@@ -2441,6 +2458,16 @@ handled in Chat `C1`:
 ```
 a461746953756273637269626561760262696408656166746572a1624331624d
 39
+```
+
+A new client, from the account's current position, with no replay:
+
+```
+{"v": 2, "t": "Subscribe", "id": 1, "fromNow": true}
+```
+
+```
+a4617469537562736372696265617602626964016766726f6d4e6f77f5
 ```
 
 A `Deliver`, and a `Position` carrying a member the CDDL does not name,
@@ -2838,6 +2865,9 @@ Shape differences a reader of the draft should know:
 - `Barrier` (Section 6.8; decision mimid-1wgh.183) has no counterpart
   in the draft: there each `Message/changes` call answered with every
   change up to its `newState`, so every call was such a point.
+- `Subscribe` `fromNow` (Section 6.2; bead mimid-1wgh.177.1.38) has
+  none either: a JMAP client read the current `Message` state from any
+  `Message/get` without being sent the Messages.
 
 ### C.7. Questions Answered by Mark
 
@@ -2964,6 +2994,28 @@ instead (bead mimid-mm42), which changed the hello's shape, so `v` is 2
 in every message but the hellos, which keep their version 1 form.
 Version 1 is not spoken: nothing ran in production, so there is no
 fallback.
+
+### C.11. Changes Within Version 2
+
+A clean-room client written from this document alone (findings S1 to
+S16, 2026-12-02) found gaps and contradictions, which Mark settled on
+2026-12-02 (beads mimid-1wgh.177.1.25, mimid-1wgh.177.1.26,
+mimid-1wgh.177.1.38). They changed version 2 in place, without a new
+version number, because nothing deployed speaks it yet:
+
+- A map key that is not text is refused (Section 3.3), where Section 14
+  had said such members were ignored.
+- Section 5.1 says which malformed frames are answered with their `id`;
+  Section 4.3 rule 3 names an empty `versions`.
+- mimid's `clientId` hashes the SignaturePublicKey with its length
+  prefix (Section 10.1; decision mimid-1wgh.7.8, amended).
+- Only the sender's copy is promised stored at a `Send` or `Update`
+  `Ack` (Section 6.1 rule 4).
+- A `messageId` is unique within its Chat only (Section 6.1 rule 7).
+- `Barrier` (Section 6.8; decision mimid-1wgh.183) and `Subscribe`
+  `fromNow` (Section 6.2) were added. An older provider ignores
+  `fromNow` and replays the whole store, and answers `Barrier`
+  `badMessage` as an unknown `t` (Section 3.4).
 
 ## Appendix D. Later, If Needed
 

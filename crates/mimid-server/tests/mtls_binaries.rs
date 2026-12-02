@@ -520,6 +520,7 @@ impl Agent {
             .ok(mimid_live::Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             })
             .await;
         agent
