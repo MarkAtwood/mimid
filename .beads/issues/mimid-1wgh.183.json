@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.183",
+  "title": "Decision: live stream adds Barrier: provider MUST answer, client MAY send; Ack follows every Deliver (and the Position) for messages stored before the request",
+  "description": "Bead mimid-1wgh.177.1.26, cleanroom S6: a subscribed client cannot ask whether it has everything stored up to now; only a new Subscribe on a new connection is such a point. Readings: (A) note it, client reconnects; (B) add a request. Mark 2026-12-02 chose B. binary-live-stream.md is mimid's own spec, so this is a design addition, not a departure from an IETF draft. Shape: request 'Barrier' (no fields). On a subscribed connection the provider runs its delivery step (Section 6.3), sends every Deliver for messages stored before it received the request and the Position if it moved, then the Ack. Without a subscription on the connection: invalidArguments. Provider MUST implement (a MAY would need discovery); client MAY send. Names Sync (Store::sync) and CatchUp (a MIMI protocol term) avoided. Costs a request type, CDDL, server and agent codec, tests.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T17:57:21.807129189Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T17:57:25.41365105Z",
+  "closed_at": "2026-12-02T17:57:25.41365105Z",
+  "close_reason": "Approved by Mark 2026-12-02",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.183",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-02T17:57:21.88386842Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

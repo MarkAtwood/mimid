@@ -1,17 +1,14 @@
 {
   "id": "mimid-1wgh.177.1.25",
   "title": "Spec contradictions from cleanroom: S2 (§3.3 text keys vs §14 ignore non-text; mimid accepts int keys), S13 (empty versions fits hello rules 3 and 4), S14 (strict-CBOR faults never answered with the request id though §5.1/§4.5 suggest so)",
-  "notes": "Mark 2026-12-02, S2: A, refuse. Add 'a map key that is not a text string' to the §3.3 MUST-reject list, delete the §14 sentence about ignoring non-text keys, and make mimid-live refuse such a frame (regression test with a hand-encoded frame first).",
+  "notes": "Mark 2026-12-02, S2: A, refuse. Add 'a map key that is not a text string' to the §3.3 MUST-reject list, delete the §14 sentence about ignoring non-text keys, and make mimid-live refuse such a frame (regression test with a hand-encoded frame first).\nMark 2026-12-02, S13: A. §4.3 rule 3 names 'an empty versions' explicitly (badMessage); spec-only, matches mimid.\nMark 2026-12-02, S14: A. §5.1: a frame that breaks §3.3 gets a connection-level badMessage wherever its id is; one that passes §3.3 but is not a well-formed request gets badMessage with its id when it has a uint id. Spec-only, matches mimid; fix §4.5's 'did not decode far enough' wording to match.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:34:54.561327021Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T17:39:35.718172873Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-02T17:43:38.688010691Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.25",

@@ -1,16 +1,14 @@
 {
   "id": "mimid-1wgh.177.1.26",
   "title": "Spec gaps from cleanroom: S4 (ListClients signatureKey octets vs clientId hash without length prefix), S5 (Update Ack before invitee's Welcome is stored), S6 (no barrier on a subscribed connection), S8 (messageId unique per Chat or account)",
+  "notes": "Mark 2026-12-02, S4: B. clientId/clientUri = base32(SHA-256(SignaturePublicKey exact octets incl. length prefix)); decision 7.8 amended. Code: client_uri in follower/key_packages.rs; fix the one hard-coded id; §10.1 says signatureKey starts with the prefix and the hash covers those same octets.\nMark 2026-12-02, S5: A. Spec says: at Update's Ack only the sender's own copy is promised stored; other local accounts' copies (Welcome, FanoutMessage) may be stored after it and reach them through their subscriptions. Spec-only.\nMark 2026-12-02, S6: B, decision mimid-1wgh.183 (Barrier).\nMark 2026-12-02, S8: B, unique per Chat. Spec: a messageId is unique within its Chat only; §6.7 has the client keep handled messageIds per Chat (chatId, messageId); Send/Update messageIds pair with their Chat. Agent follow-up: mimid-agent-core state.rs 'handled: Vec\u003cString\u003e' is account-wide; key it by (chatId, messageId) so a provider that reuses ids across Chats is handled (last_handled is per Chat already). mimid's server keeps its global ids, which satisfy this.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:34:55.172470501Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T07:34:55.172470501Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-02T17:58:50.41132404Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.26",
