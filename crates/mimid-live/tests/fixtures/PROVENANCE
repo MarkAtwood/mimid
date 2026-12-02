@@ -41,6 +41,13 @@
 # 120 satisfy it either way, so the hex bytes of both files are the ones
 # encoded on 2026-11-27 and only the comment and the SHA-256 below moved.
 #
+# The limits in the ProviderHello fixtures (maxMessageBytes 16842752,
+# maxRequestBytes 4259840 = 4 MiB + 64 KiB) are example values, valid in
+# any hello. They are not mimid's defaults: those are mimid-live's
+# constants, and MAX_REQUEST_BYTES has since become 2 x 4 MiB + 64 KiB
+# (8454144). No test compares a fixture with what mimid's provider sends,
+# so the bytes stay as encoded (bead mimid-1wgh.177.1.9).
+#
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes.
 #

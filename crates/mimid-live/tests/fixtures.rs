@@ -174,8 +174,10 @@ fn provider_hello() {
             cipher_suites: vec![1],
             max_key_packages: 100,
             max_key_package_lifetime: None,
-            // The values the fixture was written with (decision
-            // mimid-1wgh.78 before findings log F10), not the constants.
+            // The values the fixture carries. A hello may state any
+            // limit; these are wire examples, not mimid's defaults
+            // (MAX_MESSAGE_BYTES, MAX_REQUEST_BYTES), which no fixture
+            // has to follow.
             max_message_bytes: 16 * 1024 * 1024 + 64 * 1024,
             max_request_bytes: 4 * 1024 * 1024 + 64 * 1024,
             max_mls_object_size: None,

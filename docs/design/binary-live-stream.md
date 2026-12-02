@@ -2247,8 +2247,10 @@ a661746b436c69656e7448656c6c6f61760165746f6b656e63746f6b68766572
 657276616c5365636f6e6473181e
 ```
 
-The provider answers with version 2. This fixture's `maxRequestBytes`,
-4 MiB + 64 KiB, is from before mimid raised it (Appendix B):
+The provider answers with version 2. The limits are example values,
+which any hello may carry: this fixture's `maxRequestBytes` is
+4 MiB + 64 KiB (4 259 840). mimid's own provider sends its constant,
+2 × 4 MiB + 64 KiB (8 454 144; Appendix B):
 
 ```
 {"v": 1, "t": "ProviderHello", "version": 2,
