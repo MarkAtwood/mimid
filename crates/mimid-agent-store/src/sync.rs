@@ -60,10 +60,11 @@
 //!
 //! # Limitations
 //!
-//! - The sync holds the agent for its whole run but the Chats and
-//!   Consent lists before it, attachment fetches and the save (with every front end's part in
-//!   it) included. Syncs are one at a time (`Store::sync_lock`, taken
-//!   before the agent).
+//! - The sync holds the agent for its rounds, a received attachment's
+//!   first fetch and each round's save (with every front end's part in
+//!   it) included; not for the Chats and Consent lists before them, nor
+//!   for the attachment retries after them. Syncs are one at a time
+//!   (`Store::sync_lock`, taken before the agent).
 //! - Nothing lists the Chats or the Consent records again on a timer: a
 //!   `Changed` the provider never sends leaves a room accepted on another
 //!   device unjoined here, or an invite weighed against an old grant,
@@ -250,8 +251,8 @@ impl Store {
     /// agent is taken, only when the provider's notice says they changed.
     /// Syncs run one at a time. A round that
     /// joins is followed by one more, since a join's held messages come
-    /// with the next poll. Last, attachments due for a retry are fetched,
-    /// and saved if any changed.
+    /// with the next poll. Last, without the agent, attachments due for a
+    /// retry are fetched, and saved if any changed.
     ///
     /// # Errors
     ///
@@ -373,10 +374,10 @@ impl Store {
                 break;
             }
         }
-        if self
-            .retry_attachments(&mut agent, &mut report, &mut changes)
-            .await
-        {
+        // Retries fetch without the agent's lock (plan C1); the sync lock
+        // stays held, so no other sync's round runs meanwhile.
+        drop(agent);
+        if self.retry_attachments(&mut report, &mut changes).await {
             self.record(changes);
             self.save().await.map_err(SyncError::Save)?;
         }
@@ -1325,9 +1326,7 @@ impl Store {
                 return;
             }
         };
-        let (attachments, retry) = self
-            .fetch_attachments(agent, &received.room, &parts, report)
-            .await;
+        let (attachments, retry) = self.fetch_attachments(&received.room, &parts, report).await;
         let kept_frank = keep_reportable(&received, report);
         let content = &received.content;
         let (extensions, left_out) = crate::content::kept_extensions(&content.mimi_extensions);

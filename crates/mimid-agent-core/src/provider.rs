@@ -462,6 +462,32 @@ impl ProviderHandle {
         }
     }
 
+    /// Fetches attachment `part` of a message in `room` through the
+    /// server, checks it against its contentHash, and decrypts it
+    /// ([`crate::asset::open`]). An expired part (mimi-content-10 §4.5
+    /// `expires`) is not fetched. What [`crate::Agent::fetch_attachment`]
+    /// does, without the agent.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Invalid`] for an expired part, the errors of
+    /// [`ProviderHandle::fetch_attachment`], and [`AgentError::Asset`] if
+    /// the content does not open.
+    pub async fn fetch_part(
+        &self,
+        room: &str,
+        part: &mimi_content::ExternalPart,
+    ) -> Result<Vec<u8>, AgentError> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if part.expires != 0 && u64::from(part.expires) < now {
+            return Err(AgentError::Invalid("the attachment has expired".to_owned()));
+        }
+        let stored = self.fetch_attachment(room, &part.url).await?;
+        Ok(crate::asset::open(part, &stored)?)
+    }
+
     /// Uploads `bytes` (`Upload`): the attachment's URL.
     ///
     /// # Errors

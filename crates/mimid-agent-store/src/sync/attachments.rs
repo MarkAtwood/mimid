@@ -9,11 +9,14 @@
 //! - Without a blob store every received attachment is left out.
 //! - A received attachment's media type is not checked against its
 //!   content, and an invalid one becomes [`FALLBACK_CONTENT_TYPE`].
-//! - Attachments are fetched one at a time while the sync holds the
-//!   agent.
+//! - Attachments are fetched one at a time. A received attachment's
+//!   first fetch is made while the sync holds the agent; a retry is made
+//!   without it ([`Store::retry_attachments`]), after the sync's rounds.
+//! - A retry that arrives after its message was deleted leaves its blob
+//!   unreferenced in the blob store, which deletes such blobs only when
+//!   an upload needs room ([`crate::blobs`]).
 
 use mimi_content::ExternalPart;
-use mimid_agent_core::Agent;
 
 use super::SyncReport;
 use crate::blobs::{hex, is_media_type};
@@ -39,8 +42,6 @@ impl Store {
     /// store.
     pub(crate) async fn fetch_attachments(
         &self,
-        // Not &Agent: that is not Send across an await.
-        agent: &mut Agent,
         room: &str,
         parts: &[&ExternalPart],
         report: &mut SyncReport,
@@ -66,7 +67,7 @@ impl Store {
         // Problems name an attachment by its position, not its file name:
         // the daemon logs them, and a file name is message content.
         for (number, part) in (1..).zip(parts.iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
-            match self.fetch_one(agent, room, part).await {
+            match self.fetch_one(room, part).await {
                 Ok(attachment) => attachments.push(attachment),
                 Err((e, true)) => {
                     report.problems.push(format!(
@@ -86,15 +87,15 @@ impl Store {
     /// may pass ([`crate::retry`]; a blob store write failure may).
     async fn fetch_one(
         &self,
-        agent: &mut Agent,
         room: &str,
         part: &ExternalPart,
     ) -> Result<Attachment, (String, bool)> {
         let Some(blobs) = self.blobs.get() else {
             return Err(("no blob store".to_owned(), false));
         };
-        let plaintext = agent
-            .fetch_attachment(room, part)
+        let plaintext = self
+            .provider()
+            .fetch_part(room, part)
             .await
             .map_err(|e| (e.to_string(), crate::retry::may_pass(&e)))?;
         let info = blobs.put(&plaintext).map_err(|e| (e.to_string(), true))?;
@@ -115,9 +116,14 @@ impl Store {
     /// Fetches again up to [`MAX_RETRIES_PER_SYNC`] pending attachments
     /// that are due; one that arrives is added to its message. Returns
     /// whether the pending list or a message changed.
+    ///
+    /// Runs without the agent's lock (bead mimid-1wgh.177.1.40, plan C1):
+    /// each fetch goes through the provider handle, and what it brings is
+    /// recorded under the state lock against the records as they are
+    /// then, so a message deleted while the fetch was on its way stays
+    /// deleted, and an entry gone from the list meanwhile stays gone.
     pub(crate) async fn retry_attachments(
         &self,
-        agent: &mut Agent,
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) -> bool {
@@ -137,7 +143,7 @@ impl Store {
             let (room, number) = (entry.room.clone(), entry.number);
             let outcome = match entry.part.external_part() {
                 None => Err(("the kept part is damaged".to_owned(), false)),
-                Some(part) => self.fetch_one(agent, &room, &part).await,
+                Some(part) => self.fetch_one(&room, &part).await,
             };
             let mut state = self.state();
             // The entry leaves the list unless it is kept for another try.

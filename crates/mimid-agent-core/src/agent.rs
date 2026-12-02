@@ -3276,16 +3276,7 @@ impl Agent {
         // Only the provider handle is held across the await, so the future
         // is Send (see Agent::consents).
         let provider = self.provider.handle();
-        async move {
-            let now = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            if part.expires != 0 && u64::from(part.expires) < now {
-                return Err(AgentError::Invalid("the attachment has expired".to_owned()));
-            }
-            let stored = provider.fetch_attachment(room, &part.url).await?;
-            Ok(crate::asset::open(part, &stored)?)
-        }
+        async move { provider.fetch_part(room, part).await }
     }
 
     /// Sends `content` to `room` (Room/send), with a `frank_aad` item when
