@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.31",
   "title": "Flaky under load: mimid-agent-core tests/rate_limited.rs the_agent_waits_out_rate_limited ('waited 234ms', expects \u003e=1 s): the token bucket refills during a slow first invite",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:44:05.763727934Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T07:45:06.307325899Z",
+  "updated_at": "2026-12-02T08:24:22.433038212Z",
   "started_at": "2026-12-02T07:45:06.307325899Z",
-  "lease_expires_at": "2026-12-02T07:50:06.307325899Z",
-  "heartbeat_at": "2026-12-02T07:45:06.307325899Z",
+  "closed_at": "2026-12-02T08:24:22.433038212Z",
+  "close_reason": "Merged (23be669d).",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.31",
