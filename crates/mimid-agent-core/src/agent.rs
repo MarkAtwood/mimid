@@ -45,7 +45,9 @@ use crate::frank::{self, VerifiedFrank};
 use crate::journal::{self, Journaled, Receipt};
 use crate::media::MediaSecret;
 use crate::outbox;
-use crate::provider::{Accepted, ConsentRecord, Fetched, Provider};
+use crate::provider::{
+    Accepted, ChatList, ConsentRecord, Fetched, KeyPackageList, Provider, ProviderHandle,
+};
 use crate::state::{Held, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
 use mimi_protocol::components::apply_commit_op;
@@ -751,6 +753,16 @@ pub struct Agent {
     /// Rooms [`Agent::join_own_rooms`] does not try again until a restart
     /// (decision mimid-1wgh.61 item 5).
     not_joinable: std::collections::BTreeSet<String>,
+    /// The account's Chats as last given to [`Agent::set_chats`], which
+    /// [`Agent::join_known_own_rooms`] works from. In memory only.
+    chats: Option<ChatList>,
+    /// The [`crate::PublishedKeyPackage::sequence`] of each KeyPackage
+    /// recorded since the agent was opened ([`Agent::record_published`]),
+    /// so a list asked for before it was answered does not drop it
+    /// (bead mimid-1wgh.177.1.40, invariant I3). A KeyPackage not here
+    /// was recorded before any list this agent can still be given. In
+    /// memory only.
+    key_package_sequences: BTreeMap<String, u64>,
     /// The `roomId` of each Chat a Message came from, `None` for a Chat
     /// without one (draft-atwood-jmap-chat-mimi-00 §Chat.roomId), so that
     /// a Welcome is known by the room it was stored for (bead
@@ -871,6 +883,8 @@ impl Agent {
             deferred_leaver: None,
             did_webvh: config.did_webvh.clone(),
             not_joinable: std::collections::BTreeSet::new(),
+            chats: None,
+            key_package_sequences: BTreeMap::new(),
             chat_rooms: BTreeMap::new(),
             undelivered: Vec::new(),
             #[cfg(feature = "fail-points")]
@@ -1236,6 +1250,7 @@ impl Agent {
         let own = self.identity.signature_public_key().to_vec();
         Ok(self
             .provider
+            .handle()
             .clients()
             .await?
             .into_iter()
@@ -1521,9 +1536,34 @@ impl Agent {
     /// The errors of reaching the server, and [`AgentError::Database`] if
     /// the state cannot be written.
     pub async fn refresh_key_packages(&mut self) -> Result<u32, AgentError> {
-        let (state, ids) = self.provider.key_package_ids().await?;
-        self.state.key_packages.retain(|id| ids.contains(id));
-        self.state.key_package_state = Some(state);
+        let list = self.provider.handle().key_package_ids().await?;
+        self.apply_key_package_list(list)
+    }
+
+    /// The part of [`Agent::refresh_key_packages`] after the list: learns
+    /// from `list`, which [`ProviderHandle::key_package_ids`] gave with or
+    /// without this agent's lock, which of this device's KeyPackages the
+    /// server still holds. A KeyPackage missing from the list is dropped
+    /// only if it was recorded ([`Agent::record_published`]) before the
+    /// list was asked for: one published while the list was on its way
+    /// may be missing only because the provider answered the list first
+    /// (bead mimid-1wgh.177.1.40, invariant I3). Returns how many are left
+    /// ([`Agent::key_packages_outstanding`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the state cannot be written.
+    pub fn apply_key_package_list(&mut self, list: KeyPackageList) -> Result<u32, AgentError> {
+        let sequences = &self.key_package_sequences;
+        self.state.key_packages.retain(|id| {
+            list.ids.contains(id)
+                || sequences
+                    .get(id)
+                    .is_some_and(|sequence| *sequence > list.published_before)
+        });
+        let kept = &self.state.key_packages;
+        self.key_package_sequences.retain(|id, _| kept.contains(id));
+        self.state.key_package_state = Some(list.state);
         self.save()?;
         Ok(self.key_packages_outstanding())
     }
@@ -1557,16 +1597,52 @@ impl Agent {
             self.check_credential_type()?;
         }
         for _ in 0..n {
-            let bytes = self
-                .identity
-                .key_package(KeyPackageKind::OneTime)
-                .map_err(|e| AgentError::mls("minting a KeyPackage", e))?;
-            let id = self.provider.publish_key_package(&bytes).await?;
-            self.state.key_packages.push(id);
-            self.state.signature_key_bound = true;
-            self.save()?;
+            for bytes in self.mint_key_packages(1)? {
+                let published = self.provider.handle().publish_key_package(&bytes).await?;
+                self.record_published(published.id, published.sequence)?;
+            }
         }
         Ok(())
+    }
+
+    /// Mints `n` one-time KeyPackages for
+    /// [`ProviderHandle::publish_key_package`], each then recorded with
+    /// [`Agent::record_published`]: the first part of
+    /// [`Agent::publish_key_packages`]. Their private keys are in the
+    /// agent's database from now on.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::CredentialTypeNotAccepted`] when `n` is not 0 and the
+    /// provider does not accept this identity's credential type (see
+    /// [`Agent::publish_key_packages`]), before anything is minted, and
+    /// [`AgentError::Mls`] if minting fails.
+    pub fn mint_key_packages(&mut self, n: u32) -> Result<Vec<Vec<u8>>, AgentError> {
+        if n > 0 {
+            self.check_credential_type()?;
+        }
+        (0..n)
+            .map(|_| {
+                self.identity
+                    .key_package(KeyPackageKind::OneTime)
+                    .map_err(|e| AgentError::mls("minting a KeyPackage", e))
+            })
+            .collect()
+    }
+
+    /// Records that the provider took this device's KeyPackage `id`, its
+    /// publish number `sequence` ([`crate::PublishedKeyPackage`]): it
+    /// counts as outstanding, and the signature key as bound to the
+    /// account. The last part of [`Agent::publish_key_packages`].
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the state cannot be written.
+    pub fn record_published(&mut self, id: String, sequence: u64) -> Result<(), AgentError> {
+        self.key_package_sequences.insert(id.clone(), sequence);
+        self.state.key_packages.push(id);
+        self.state.signature_key_bound = true;
+        self.save()
     }
 
     /// [`AgentError::CredentialTypeNotAccepted`] if the provider listed
@@ -2146,8 +2222,35 @@ impl Agent {
     /// is not joined is in [`OwnRoomsJoined::failed`] or
     /// [`OwnRoomsJoined::skipped`], not an error.
     pub async fn join_own_rooms(&mut self) -> Result<OwnRoomsJoined, AgentError> {
+        let chats = self.provider.handle().chats().await?;
+        self.set_chats(chats);
+        self.join_known_own_rooms().await
+    }
+
+    /// Keeps `chats`, the account's Chats as
+    /// [`ProviderHandle::chats`] gave them with or without this agent's
+    /// lock, for [`Agent::join_known_own_rooms`]. Nothing is checked
+    /// here: that call applies the list against the agent's state as it
+    /// is then (bead mimid-1wgh.177.1.40, invariant I3).
+    pub fn set_chats(&mut self, chats: ChatList) {
+        self.chats = Some(chats);
+    }
+
+    /// [`Agent::join_own_rooms`] from the Chats last given to
+    /// [`Agent::set_chats`], without asking the provider for them: rooms
+    /// this device is in, cannot join or has an external Commit waiting
+    /// for are skipped, and acceptance is worked out from the state as it
+    /// is now. Before any list was given, it does nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Agent::join_own_rooms`], less the errors of reading the
+    /// Chats.
+    pub async fn join_known_own_rooms(&mut self) -> Result<OwnRoomsJoined, AgentError> {
         let mut outcome = OwnRoomsJoined::default();
-        let chats = self.provider.own_chats().await?;
+        let Some(chats) = self.chats.as_ref().map(ChatList::own) else {
+            return Ok(outcome);
+        };
         self.record_acceptance(&chats).await?;
         // A room whose external Commit is waiting in the outbox for an
         // answer is finished by the next Agent::receive, never joined again.
@@ -3129,9 +3232,9 @@ impl Agent {
         room: &'a str,
         part: &'a ExternalPart,
     ) -> impl Future<Output = Result<Vec<u8>, AgentError>> + Send + 'a {
-        // Only the provider client is held across the await, so the future is
-        // Send (see Agent::consents).
-        let provider = &self.provider;
+        // Only the provider handle is held across the await, so the future
+        // is Send (see Agent::consents).
+        let provider = self.provider.handle();
         async move {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -3139,7 +3242,7 @@ impl Agent {
             if part.expires != 0 && u64::from(part.expires) < now {
                 return Err(AgentError::Invalid("the attachment has expired".to_owned()));
             }
-            let stored = provider.fetch_asset(room, &part.url).await?;
+            let stored = provider.fetch_attachment(room, &part.url).await?;
             Ok(crate::asset::open(part, &stored)?)
         }
     }
@@ -3749,7 +3852,16 @@ impl Agent {
     ///
     /// The errors of reaching the server, and its refusal.
     pub async fn barrier(&self) -> Result<(), AgentError> {
-        self.provider.barrier().await
+        self.provider.handle().barrier().await
+    }
+
+    /// The requests to the provider that need no agent
+    /// ([`ProviderHandle`]): a clone over this agent's live stream, for a
+    /// caller to use without holding the agent. It stops working when
+    /// the agent is closed ([`Agent::close`]).
+    #[must_use]
+    pub fn provider_handle(&self) -> ProviderHandle {
+        self.provider.handle().clone()
     }
 
     /// The live stream's wake-up: notified when the stream has received
@@ -3775,7 +3887,7 @@ impl Agent {
     pub fn consents(
         &self,
     ) -> impl Future<Output = Result<Vec<ConsentRecord>, AgentError>> + Send + '_ {
-        let provider = &self.provider;
+        let provider = self.provider.handle();
         async move { provider.consents().await }
     }
 
@@ -4030,8 +4142,10 @@ impl Agent {
     /// [`Agent::chat_rooms`], and records the Chats of `messages` that
     /// have none.
     async fn read_chat_rooms(&mut self, messages: &[Fetched]) -> Result<(), AgentError> {
-        for chat in self.provider.chats().await? {
-            self.chat_rooms.insert(chat.id, Some(chat.room));
+        let chats = self.provider.handle().chats().await?;
+        for chat in chats.all() {
+            self.chat_rooms
+                .insert(chat.id.clone(), Some(chat.room.clone()));
         }
         for message in messages {
             self.chat_rooms.entry(message.chat.clone()).or_insert(None);
@@ -4400,6 +4514,7 @@ impl Agent {
         target: &str,
     ) -> Result<Option<String>, AgentError> {
         Ok(provider
+            .handle()
             .consents()
             .await?
             .into_iter()

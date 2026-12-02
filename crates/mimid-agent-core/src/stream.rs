@@ -26,11 +26,24 @@
 //! - Each `Deliver`, `Position` and `Changed` notifies [`Stream::wake`],
 //!   so a caller can sync at once; so does each reconnection delay as it
 //!   runs out (above).
+//! - Notices (binary-live-stream.md §7): one bit per kind of record
+//!   ([`Notice`]), set by each `Changed` that names the kind, by the `Ack`
+//!   of every `Subscribe` (whatever moved before it was not announced on
+//!   this connection), and when the stream is opened. A caller clears a
+//!   bit before it lists the kind and sets it again if the list fails
+//!   ([`Stream::take_changed`], [`Stream::mark_changed`]; bead
+//!   mimid-1wgh.177.1.40, invariant I4), so a change is never lost
+//!   between the two.
 //! - A `404` at the upgrade is [`AgentError::StreamOff`]: the provider
 //!   does not serve the stream, and trying again does not help.
 //! - [`Stream::close`] closes the connection and waits for its reader and
 //!   writer tasks to end (docs/design/purple-mimi.md §6.4); later calls
 //!   fail instead of connecting again.
+//! - A call that finds the connection lost and opens a new one notifies
+//!   [`Stream::wake`], so the caller's sync subscribes on it: a call made
+//!   outside the sync (through [`crate::ProviderHandle`]) would otherwise
+//!   leave the new connection unsubscribed until something else woke the
+//!   sync (bead mimid-1wgh.177.1.40.2).
 //! - The keepalive: the `ClientHello` states the pair the agent answers
 //!   as a responder, and the writer task probes a quiet connection on the
 //!   pair the `ProviderHello` stated, giving up once two probes have gone
@@ -48,7 +61,7 @@
 //!   are not sent again.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -116,6 +129,77 @@ struct Feed {
 
 type Answer = Result<AckResult, ErrorMessage>;
 
+/// A kind of record whose changes the provider announces with `Changed`
+/// (docs/design/binary-live-stream.md §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Notice {
+    /// `Chat` (§8.2).
+    Chat,
+    /// `KeyPackage` (§9.2).
+    KeyPackage,
+    /// `Client` (§10.1).
+    Client,
+    /// `Consent` (§11.2).
+    Consent,
+}
+
+impl Notice {
+    /// Every kind.
+    const ALL: [Self; 4] = [Self::Chat, Self::KeyPackage, Self::Client, Self::Consent];
+
+    /// The kind `Changed` names `name`, or `None` for a name this agent
+    /// does not know, which it ignores (§7).
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "Chat" => Some(Self::Chat),
+            "KeyPackage" => Some(Self::KeyPackage),
+            "Client" => Some(Self::Client),
+            "Consent" => Some(Self::Consent),
+            _ => None,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Chat => 1,
+            Self::KeyPackage => 2,
+            Self::Client => 4,
+            Self::Consent => 8,
+        }
+    }
+}
+
+/// The kinds whose records may have changed since the caller last
+/// listed them: one bit per [`Notice`], all set at first. Shared by the
+/// stream and each of its connections.
+#[derive(Debug)]
+struct Notices(AtomicU8);
+
+impl Notices {
+    fn all() -> Self {
+        Self(AtomicU8::new(
+            Notice::ALL
+                .iter()
+                .fold(0, |bits, notice| bits | notice.bit()),
+        ))
+    }
+
+    fn mark(&self, notice: Notice) {
+        self.0.fetch_or(notice.bit(), Ordering::SeqCst);
+    }
+
+    fn mark_all(&self) {
+        for notice in Notice::ALL {
+            self.mark(notice);
+        }
+    }
+
+    fn take(&self, notice: Notice) -> bool {
+        self.0.fetch_and(!notice.bit(), Ordering::SeqCst) & notice.bit() != 0
+    }
+}
+
 /// The state one connection's reader shares.
 struct Shared {
     /// When a frame of any kind last arrived, `None` before the first,
@@ -127,6 +211,9 @@ struct Shared {
     pending: Mutex<HashMap<u64, (OpKind, oneshot::Sender<Answer>)>>,
     feed: Mutex<Feed>,
     alive: AtomicBool,
+    /// The stream's notices, which `Changed` and the `Subscribe` `Ack`
+    /// set.
+    notices: Arc<Notices>,
 }
 
 /// One open connection.
@@ -184,13 +271,14 @@ impl Connection {
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
+        notices: &Arc<Notices>,
     ) -> Result<(Self, ProviderHello), AgentError> {
         // A seed the system's randomness refuses costs the
         // desynchronization and nothing else.
         let seed = mimi_mls::label::random_array::<8>()
             .map(u64::from_le_bytes)
             .unwrap_or_default();
-        Self::open_seeded(url, token, wake, lost, seed).await
+        Self::open_seeded(url, token, wake, lost, notices, seed).await
     }
 
     /// [`Connection::open`], jittering the keepalive probes from `seed`.
@@ -199,6 +287,7 @@ impl Connection {
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
+        notices: &Arc<Notices>,
         seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
@@ -267,6 +356,7 @@ impl Connection {
             pending: Mutex::default(),
             feed: Mutex::default(),
             alive: AtomicBool::new(true),
+            notices: Arc::clone(notices),
         });
         let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
         let writer_shared = Arc::clone(&shared);
@@ -469,6 +559,9 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
                 lock(&shared.feed)
                     .items
                     .push_back(Item::Position(state.clone()));
+                // Changes from before the subscription were announced on
+                // no connection of this one's (§7).
+                shared.notices.mark_all();
                 wake.notify_one();
             }
             let _ = answer.send(Ok(ack.result));
@@ -502,7 +595,10 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
             wake.notify_one();
             true
         }
-        ProviderMessage::Changed(_) => {
+        ProviderMessage::Changed(changed) => {
+            for notice in changed.types.iter().filter_map(|name| Notice::named(name)) {
+                shared.notices.mark(notice);
+            }
             wake.notify_one();
             true
         }
@@ -531,6 +627,71 @@ struct Link {
     lost: Arc<Notify>,
     /// Set by [`Stream::close`]: no connection is opened again.
     closed: AtomicBool,
+    /// The notices every connection sets ([`Stream::take_changed`]).
+    notices: Arc<Notices>,
+    /// Test only: the requests counted and held ([`Stream::hold_next`]).
+    #[cfg(feature = "fail-points")]
+    points: FailPoints,
+}
+
+/// Test only (feature `fail-points`): how many requests of each kind the
+/// stream sent, and the requests a test asked to hold before they are
+/// sent ([`Stream::hold_next`]), so a test can see what was asked of the
+/// provider and fix the order of two tasks' requests.
+#[cfg(feature = "fail-points")]
+#[derive(Default)]
+struct FailPoints {
+    counts: Mutex<HashMap<OpKind, u64>>,
+    holds: Mutex<HashMap<OpKind, Hold>>,
+}
+
+/// For a kind held: the sender that says the request has arrived, and
+/// the receiver that lets it go.
+#[cfg(feature = "fail-points")]
+type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(feature = "fail-points")]
+impl FailPoints {
+    /// Counts a request of `kind` and, if one is held, parks it until the
+    /// test lets it go.
+    async fn before(&self, kind: OpKind) {
+        *lock(&self.counts).entry(kind).or_default() += 1;
+        let hold = lock(&self.holds).remove(&kind);
+        if let Some((reached, release)) = hold {
+            let _ = reached.send(());
+            // A dropped HeldRequest lets it go as well.
+            let _ = release.await;
+        }
+    }
+}
+
+/// Test only (feature `fail-points`): the next request of one kind,
+/// parked before it is sent ([`crate::ProviderHandle::hold_next`]). It
+/// goes on when this is released or dropped.
+#[cfg(feature = "fail-points")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct HeldRequest {
+    reached: Option<oneshot::Receiver<()>>,
+    release: Option<oneshot::Sender<()>>,
+}
+
+#[cfg(feature = "fail-points")]
+impl HeldRequest {
+    /// Waits until the request has arrived and is parked. Returns at once
+    /// the second time.
+    pub async fn reached(&mut self) {
+        if let Some(reached) = self.reached.take() {
+            let _ = reached.await;
+        }
+    }
+
+    /// Lets the request go.
+    pub fn release(mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
 }
 
 impl Drop for Stream {
@@ -540,6 +701,15 @@ impl Drop for Stream {
 }
 
 impl Link {
+    /// What happens before each request of `kind` is sent: nothing,
+    /// except in tests ([`FailPoints::before`]).
+    async fn before_request(&self, kind: OpKind) {
+        #[cfg(feature = "fail-points")]
+        self.points.before(kind).await;
+        #[cfg(not(feature = "fail-points"))]
+        let _ = kind;
+    }
+
     /// The current connection once it has failed.
     async fn lost(&self) -> Arc<Connection> {
         loop {
@@ -633,7 +803,8 @@ impl Stream {
         };
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
-        let (connection, hello) = Connection::open(&url, token, &wake, &lost).await?;
+        let notices = Arc::new(Notices::all());
+        let (connection, hello) = Connection::open(&url, token, &wake, &lost, &notices).await?;
         let link = Arc::new(Link {
             url,
             token: token.to_owned(),
@@ -641,6 +812,9 @@ impl Stream {
             wake,
             lost,
             closed: AtomicBool::new(false),
+            notices,
+            #[cfg(feature = "fail-points")]
+            points: FailPoints::default(),
         });
         let keeper = tokio::spawn(keep(Arc::clone(&link))).abort_handle();
         Ok(Self {
@@ -679,9 +853,18 @@ impl Stream {
             return Err(Self::closed_error());
         }
         if !current.alive() {
-            let (connection, _) =
-                Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
+            let (connection, _) = Connection::open(
+                &link.url,
+                &link.token,
+                &link.wake,
+                &link.lost,
+                &link.notices,
+            )
+            .await?;
             *current = Arc::new(connection);
+            // The new connection is not subscribed: the sync subscribes it
+            // (module documentation).
+            link.wake.notify_one();
         }
         Ok(Arc::clone(&current))
     }
@@ -693,8 +876,14 @@ impl Stream {
         if link.closed.load(Ordering::SeqCst) {
             return Err(Self::closed_error());
         }
-        let (connection, _) =
-            Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
+        let (connection, _) = Connection::open(
+            &link.url,
+            &link.token,
+            &link.wake,
+            &link.lost,
+            &link.notices,
+        )
+        .await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -709,6 +898,7 @@ impl Stream {
     ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
         let mut attempt = 0;
         loop {
+            self.link.before_request(op.kind()).await;
             let answer = self.connection().await?.call(method, op.clone()).await?;
             let wait = match &answer {
                 Err(error) if error.code == mimid_live::code::RATE_LIMITED => {
@@ -728,6 +918,43 @@ impl Stream {
             tokio::time::sleep(wait).await;
             attempt += 1;
         }
+    }
+
+    /// Test only: how many requests of `kind` this stream has sent,
+    /// counting each one sent again after `rateLimited`.
+    #[cfg(feature = "fail-points")]
+    pub fn requests(&self, kind: OpKind) -> u64 {
+        lock(&self.link.points.counts)
+            .get(&kind)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Test only: parks the next request of `kind` before it is sent,
+    /// until the [`HeldRequest`] is released or dropped. A second hold of
+    /// the same kind before the first is reached replaces it.
+    #[cfg(feature = "fail-points")]
+    pub fn hold_next(&self, kind: OpKind) -> HeldRequest {
+        let (reached_tx, reached_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        lock(&self.link.points.holds).insert(kind, (reached_tx, release_rx));
+        HeldRequest {
+            reached: Some(reached_rx),
+            release: Some(release_tx),
+        }
+    }
+
+    /// Whether records of `notice`'s kind may have changed since the last
+    /// call, clearing the notice. A caller clears it before it lists the
+    /// kind and, if the list fails, sets it again with
+    /// [`Stream::mark_changed`] (invariant I4).
+    pub fn take_changed(&self, notice: Notice) -> bool {
+        self.link.notices.take(notice)
+    }
+
+    /// Sets the notice of `notice`'s kind, as for a list that failed.
+    pub fn mark_changed(&self, notice: Notice) {
+        self.link.notices.mark(notice);
     }
 
     /// `op`, whose `Error` is an error.
@@ -752,6 +979,7 @@ impl Stream {
         if !lock(&connection.shared.feed).subscribed {
             return Ok(());
         }
+        self.link.before_request(OpKind::Barrier).await;
         connection
             .call(WHAT, Op::Barrier)
             .await?
@@ -786,13 +1014,13 @@ impl Stream {
             } else {
                 None
             };
-            match subscribe(&connection, since, first_after, from_now).await? {
+            match subscribe(&self.link, &connection, since, first_after, from_now).await? {
                 Ok(()) => {}
                 // findings log F12: only what followed the last Message
                 // handled in each Chat.
                 Err(error) if error.code == code::CANNOT_RESUME && since.is_some() => {
                     connection = self.reconnect().await?;
-                    subscribe(&connection, None, Some(after), false)
+                    subscribe(&self.link, &connection, None, Some(after), false)
                         .await?
                         .map_err(|error| method_error(WHAT, &error))?;
                 }
@@ -828,6 +1056,7 @@ impl Stream {
 /// with `fromNow` and neither, on `connection` and waits for its `Ack`,
 /// after which the replay is in the feed.
 async fn subscribe(
+    link: &Link,
     connection: &Connection,
     since: Option<&str>,
     after: Option<&BTreeMap<String, String>>,
@@ -839,6 +1068,7 @@ async fn subscribe(
         feed.cursor = since.map(str::to_owned);
         feed.items.clear();
     }
+    link.before_request(OpKind::Subscribe).await;
     let answer = connection
         .call(
             "Subscribe",
@@ -860,6 +1090,277 @@ async fn subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// A `ProviderHello` for a fake provider, stating `keepalive`.
+    fn provider_hello(keepalive: Option<Keepalive>) -> ProviderHello {
+        ProviderHello {
+            version: VERSION,
+            user_uri: "mimi://a.example/u/alice".to_owned(),
+            room_id_prefix: "mimi://a.example/r/".to_owned(),
+            hub_sender: Vec::new(),
+            cipher_suites: vec![1],
+            credential_types: None,
+            max_key_packages: 10,
+            max_key_package_lifetime: None,
+            max_clients: None,
+            max_message_bytes: MAX_MESSAGE_BYTES as u64,
+            max_request_bytes: mimid_live::MAX_REQUEST_BYTES as u64,
+            max_mls_object_size: None,
+            stores_assets: false,
+            asset_lifetime: None,
+            message_retention: None,
+            fetches_assets: true,
+            accepted_rooms: false,
+            keepalive,
+            extra: Vec::new(),
+        }
+    }
+
+    /// A fake provider on loopback: its base URL, and each connection to
+    /// it, handed over once the hello is exchanged, for the test to
+    /// script.
+    async fn fake_provider() -> (String, mpsc::UnboundedReceiver<Socket>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (connections, accepted) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let Some(Ok(Message::Binary(_))) = socket.next().await else {
+                    panic!("no ClientHello")
+                };
+                let hello = ProviderMessage::Hello(provider_hello(None));
+                socket
+                    .send(Message::Binary(hello.encode().into()))
+                    .await
+                    .unwrap();
+                if connections.send(socket).is_err() {
+                    return;
+                }
+            }
+        });
+        (base, accepted)
+    }
+
+    /// The next request the agent sent on `socket`.
+    async fn next_request(socket: &mut Socket) -> Request {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => match ClientMessage::decode(&bytes) {
+                    Ok(ClientMessage::Request(request)) => return request,
+                    other => panic!("not a request: {other:?}"),
+                },
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                other => panic!("the agent closed: {other:?}"),
+            }
+        }
+    }
+
+    /// Sends `message` on `socket`.
+    async fn send(socket: &mut Socket, message: ProviderMessage) {
+        socket
+            .send(Message::Binary(message.encode().into()))
+            .await
+            .unwrap();
+    }
+
+    /// The `Ack` of request `id` with `result`.
+    fn ack(id: u64, result: AckResult) -> ProviderMessage {
+        ProviderMessage::Ack(mimid_live::Ack {
+            v: VERSION,
+            id,
+            result,
+            extra: Vec::new(),
+        })
+    }
+
+    /// Two requests outstanding on one connection, answered in the other
+    /// order: each caller gets the answer to its own request, matched by
+    /// id (decision mimid-1wgh.74), so a call through the provider handle
+    /// and one of the agent's can share the stream (bead
+    /// mimid-1wgh.177.1.40.2, invariant I1). Oracle: the fake provider
+    /// answers each `FetchAsset` with its own `url` as the data.
+    #[tokio::test]
+    async fn answers_out_of_order_are_matched_by_id() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let mut socket = accepted.recv().await.unwrap();
+        let fetch = |url: &str| {
+            let stream = Arc::clone(&stream);
+            let op = Op::FetchAsset {
+                room: "mimi://a.example/r/x".to_owned(),
+                url: url.to_owned(),
+            };
+            tokio::spawn(async move { stream.ok("FetchAsset", op).await })
+        };
+        let a = fetch("https://a.example/a");
+        let first = next_request(&mut socket).await;
+        let b = fetch("https://a.example/b");
+        let second = next_request(&mut socket).await;
+        assert_ne!(first.id, second.id);
+        for request in [second, first] {
+            let Op::FetchAsset { url, .. } = request.op else {
+                panic!("not a FetchAsset: {:?}", request.op)
+            };
+            let result = AckResult::FetchAsset {
+                data: url.into_bytes(),
+            };
+            send(&mut socket, ack(request.id, result)).await;
+        }
+        for (call, url) in [(a, "https://a.example/a"), (b, "https://a.example/b")] {
+            match call.await.unwrap().unwrap() {
+                AckResult::FetchAsset { data } => assert_eq!(data, url.as_bytes()),
+                other => panic!("{other:?}"),
+            }
+        }
+        stream.close().await;
+    }
+
+    /// `Changed` naming `types`.
+    fn changed(types: &[&str]) -> ProviderMessage {
+        ProviderMessage::Changed(mimid_live::Changed {
+            v: VERSION,
+            types: types.iter().map(|t| (*t).to_owned()).collect(),
+            extra: Vec::new(),
+        })
+    }
+
+    /// Which notices are set, clearing them.
+    fn take_all(stream: &Stream) -> Vec<Notice> {
+        Notice::ALL
+            .into_iter()
+            .filter(|notice| stream.take_changed(*notice))
+            .collect()
+    }
+
+    /// Sends `message` and waits until the reader has handled it: it
+    /// wakes the sync.
+    async fn deliver(stream: &Stream, socket: &mut Socket, message: ProviderMessage) {
+        let wake = stream.wake();
+        let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+        send(socket, message).await;
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .expect("the reader did not handle it");
+    }
+
+    /// Bead mimid-1wgh.177.1.40.3: every notice is set when the stream
+    /// opens; `Changed` sets the notices of the kinds it names and only
+    /// those, ignoring a name the agent does not know without ending the
+    /// connection (binary-live-stream.md §7).
+    #[tokio::test]
+    async fn changed_sets_the_notices_it_names() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        let mut socket = accepted.recv().await.unwrap();
+        assert_eq!(take_all(&stream), Notice::ALL);
+        assert_eq!(take_all(&stream), []);
+        deliver(&stream, &mut socket, changed(&["Chat", "Consent"])).await;
+        assert_eq!(take_all(&stream), [Notice::Chat, Notice::Consent]);
+        deliver(&stream, &mut socket, changed(&["Message", "Client"])).await;
+        assert_eq!(take_all(&stream), [Notice::Client]);
+        deliver(&stream, &mut socket, changed(&["KeyPackage", "chat"])).await;
+        assert_eq!(take_all(&stream), [Notice::KeyPackage]);
+        assert!(stream.link.connection.lock().await.alive());
+        stream.close().await;
+    }
+
+    /// Bead mimid-1wgh.177.1.40.3: the `Ack` of a `Subscribe` sets every
+    /// notice, since what changed before it was announced on no
+    /// subscribed connection; another request's `Ack` sets none.
+    #[tokio::test]
+    async fn every_subscribe_ack_sets_every_notice() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let mut socket = accepted.recv().await.unwrap();
+        take_all(&stream);
+        let calling = Arc::clone(&stream);
+        let call = tokio::spawn(async move { calling.ok("Chat/get", Op::ListChats).await });
+        let request = next_request(&mut socket).await;
+        let result = AckResult::ListChats {
+            state: "c".to_owned(),
+            chats: Vec::new(),
+        };
+        send(&mut socket, ack(request.id, result)).await;
+        call.await.unwrap().unwrap();
+        assert_eq!(take_all(&stream), []);
+        // The second subscription, from a state other than the one the
+        // first left, is on a new connection.
+        for round in 0..2 {
+            let calling = Arc::clone(&stream);
+            let call = tokio::spawn(async move {
+                calling
+                    .messages_since(None, &BTreeMap::new(), true)
+                    .await
+                    .map(drop)
+            });
+            if round > 0 {
+                socket = accepted.recv().await.unwrap();
+            }
+            let request = next_request(&mut socket).await;
+            assert!(matches!(request.op, Op::Subscribe { .. }), "{request:?}");
+            let result = AckResult::Subscribe {
+                state: "p".to_owned(),
+            };
+            send(&mut socket, ack(request.id, result)).await;
+            call.await.unwrap().unwrap();
+            assert_eq!(take_all(&stream), Notice::ALL);
+        }
+        stream.close().await;
+    }
+
+    /// Invariant I4's two halves: a taken notice stays clear until
+    /// something sets it, and a caller whose list failed sets it again.
+    #[tokio::test]
+    async fn a_notice_taken_stays_clear_until_marked() {
+        let (base, _accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        assert!(stream.take_changed(Notice::KeyPackage));
+        assert!(!stream.take_changed(Notice::KeyPackage));
+        stream.mark_changed(Notice::KeyPackage);
+        assert!(stream.take_changed(Notice::KeyPackage));
+        assert!(!stream.take_changed(Notice::KeyPackage));
+        assert!(stream.take_changed(Notice::Chat), "other kinds untouched");
+        stream.close().await;
+    }
+
+    /// Bead mimid-1wgh.177.1.40.2: a call that finds the connection lost
+    /// and opens another wakes the sync at once, so the new connection is
+    /// subscribed even when the call came through the provider handle
+    /// rather than the sync. The reconnection task, the only other thing
+    /// that wakes the sync while nothing arrives, is stopped first.
+    #[tokio::test]
+    async fn a_call_that_reconnects_wakes_the_sync() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        stream.keeper.abort();
+        let socket = accepted.recv().await.unwrap();
+        drop(socket);
+        let lost = tokio::time::Instant::now();
+        while stream.link.connection.lock().await.alive() {
+            assert!(lost.elapsed() < Duration::from_secs(5), "never lost");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let wake = stream.wake();
+        // Whatever woke it before this point is not what is tested.
+        let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+        let calling = Arc::clone(&stream);
+        let call = tokio::spawn(async move { calling.ok("Chat/get", Op::ListChats).await });
+        let mut socket = accepted.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .expect("the sync was not woken for the new connection");
+        let request = next_request(&mut socket).await;
+        let result = AckResult::ListChats {
+            state: "s".to_owned(),
+            chats: Vec::new(),
+        };
+        send(&mut socket, ack(request.id, result)).await;
+        call.await.unwrap().unwrap();
+        stream.close().await;
+    }
 
     #[test]
     fn jitter_stays_between_half_and_whole() {
@@ -936,27 +1437,7 @@ mod tests {
             let Some(Ok(Message::Binary(_))) = socket.next().await else {
                 panic!("no ClientHello")
             };
-            let hello = ProviderMessage::Hello(ProviderHello {
-                version: VERSION,
-                user_uri: "mimi://a.example/u/alice".to_owned(),
-                room_id_prefix: "mimi://a.example/r/".to_owned(),
-                hub_sender: Vec::new(),
-                cipher_suites: vec![1],
-                credential_types: None,
-                max_key_packages: 10,
-                max_key_package_lifetime: None,
-                max_clients: None,
-                max_message_bytes: MAX_MESSAGE_BYTES as u64,
-                max_request_bytes: mimid_live::MAX_REQUEST_BYTES as u64,
-                max_mls_object_size: None,
-                stores_assets: false,
-                asset_lifetime: None,
-                message_retention: None,
-                fetches_assets: false,
-                accepted_rooms: false,
-                keepalive: Some(pair),
-                extra: Vec::new(),
-            });
+            let hello = ProviderMessage::Hello(provider_hello(Some(pair)));
             socket
                 .send(Message::Binary(hello.encode().into()))
                 .await
@@ -970,7 +1451,8 @@ mod tests {
         });
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
-        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, SEED)
+        let notices = Arc::new(Notices::all());
+        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, &notices, SEED)
             .await
             .unwrap();
         let connection = Arc::new(connection);

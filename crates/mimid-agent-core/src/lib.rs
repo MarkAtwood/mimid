@@ -207,7 +207,13 @@ pub use media::MediaSecret;
 pub use mimi_content::{ExternalPart, MessageId, MimiContent};
 pub use mimi_mls::mls_didwebvh;
 pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
-pub use provider::{ACCEPTED_NAMESPACE, ConsentRecord};
+pub use provider::{
+    ACCEPTED_NAMESPACE, ChatList, ConsentRecord, KeyPackageList, ProviderHandle,
+    PublishedKeyPackage,
+};
 pub use state::RoomStatus;
 pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync};
-pub use stream::{RETRY_MAX, RETRY_MIN};
+#[cfg(feature = "fail-points")]
+#[doc(hidden)]
+pub use stream::HeldRequest;
+pub use stream::{Notice, RETRY_MAX, RETRY_MIN};

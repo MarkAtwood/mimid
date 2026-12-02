@@ -7,7 +7,22 @@
 //! UpdateRoomResponse), so the engine reasons in those, and recognises
 //! among the Messages the server stored for the user the ones this agent
 //! sent itself ([`Provider::is_own`]), so they are skipped.
+//!
+//! [`ProviderHandle`] is the part of it that needs no agent: the requests
+//! that change no MLS state, outbox or journal, over the same stream, so
+//! a caller can make them without the agent's lock (bead
+//! mimid-1wgh.177.1.40, invariant I1). The requests that do (`Send`,
+//! `Update`, `Unbind`, `SetChatAccepted`, `CreateRoom` and the rest) are
+//! [`Provider`]'s only, so the type keeps them under the lock.
+//!
+//! # Limitations
+//!
+//! - The handle shares the agent's one connection: a large `FetchAsset`
+//!   answer is one frame, and an answer the agent waits for under its
+//!   lock can queue behind it (decision mimid-1wgh.184 moves attachments
+//!   to a second connection, later).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -208,9 +223,317 @@ impl Sent {
 
 /// The provider client: the stream and what it keeps beside it.
 pub(crate) struct Provider {
-    stream: Stream,
+    handle: ProviderHandle,
     sent: Sent,
     hub_sender: HubSender,
+}
+
+/// The requests to the agent's provider that change no MLS state, no
+/// outbox and no journal, which a caller may make without holding the
+/// agent ([`crate::Agent::provider_handle`]; bead mimid-1wgh.177.1.40,
+/// invariant I1). A clone shares the agent's live stream: its answers are
+/// matched to their requests by id, so a call through the handle and one
+/// the agent makes at the same time each get their own. Once the agent is
+/// closed ([`crate::Agent::close`]) every call fails.
+///
+/// What a call returns is a snapshot of the provider's state when it
+/// answered; the agent applies it against its own state under its lock
+/// ([`crate::Agent::set_chats`], [`crate::Agent::apply_key_package_list`],
+/// [`crate::Agent::record_published`]).
+#[derive(Clone)]
+pub struct ProviderHandle {
+    inner: Arc<HandleInner>,
+}
+
+/// What the clones of a [`ProviderHandle`] share. Room for a second
+/// connection for attachments beside the stream (decision
+/// mimid-1wgh.184).
+struct HandleInner {
+    stream: Stream,
+    /// How many KeyPackages were published through this handle and
+    /// answered: each one's [`PublishedKeyPackage::sequence`], and the
+    /// value a [`KeyPackageList`] notes before it is asked for.
+    published: AtomicU64,
+}
+
+impl std::fmt::Debug for ProviderHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderHandle")
+            .field("user_uri", &self.inner.stream.hello.user_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The account's Chats as `ListChats` gave them
+/// ([`ProviderHandle::chats`]), for [`crate::Agent::set_chats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatList {
+    chats: Vec<OwnChat>,
+}
+
+impl ChatList {
+    /// The Chats, one per room: of a room's Chats, one whose room is
+    /// recorded as accepted if there is one.
+    pub(crate) fn own(&self) -> Vec<OwnChat> {
+        let mut chats = self.chats.clone();
+        chats.sort_by(|a, b| a.room.cmp(&b.room).then(b.accepted.cmp(&a.accepted)));
+        chats.dedup_by(|later, first| later.room == first.room);
+        chats
+    }
+
+    /// Every Chat, as listed.
+    pub(crate) fn all(&self) -> &[OwnChat] {
+        &self.chats
+    }
+
+    /// How many Chats the account has.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.chats.len()
+    }
+
+    /// Whether the account has no Chat.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.chats.is_empty()
+    }
+}
+
+/// The account's KeyPackages as `ListKeyPackages` gave them
+/// ([`ProviderHandle::key_package_ids`]), for
+/// [`crate::Agent::apply_key_package_list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPackageList {
+    /// The KeyPackage state.
+    pub(crate) state: String,
+    /// The id of each KeyPackage, the unpadded base64url of its
+    /// KeyPackageRef.
+    pub(crate) ids: Vec<String>,
+    /// How many publishes through the handle had been answered before
+    /// the list was asked for: a KeyPackage recorded with a
+    /// [`PublishedKeyPackage::sequence`] above this may be missing from
+    /// the list only because the provider answered the list first
+    /// (invariant I3).
+    pub(crate) published_before: u64,
+}
+
+impl KeyPackageList {
+    /// The KeyPackage ids listed.
+    #[must_use]
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+}
+
+/// A KeyPackage the provider took ([`ProviderHandle::publish_key_package`]),
+/// for [`crate::Agent::record_published`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PublishedKeyPackage {
+    /// Its id, the unpadded base64url of its KeyPackageRef.
+    pub id: String,
+    /// Its place among the handle's answered publishes, from 1.
+    pub sequence: u64,
+}
+
+impl ProviderHandle {
+    fn stream(&self) -> &Stream {
+        &self.inner.stream
+    }
+
+    /// The account's Chats (`ListChats`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn chats(&self) -> Result<ChatList, AgentError> {
+        match self.stream().ok("Chat/get", Op::ListChats).await? {
+            AckResult::ListChats { chats, .. } => Ok(ChatList {
+                chats: chats
+                    .into_iter()
+                    .map(|chat| OwnChat {
+                        id: chat.chat_id,
+                        room: chat.room,
+                        accepted: chat.accepted,
+                    })
+                    .collect(),
+            }),
+            other => Err(unexpected("Chat/get", &other)),
+        }
+    }
+
+    /// The KeyPackage state and the ids of the account's KeyPackages
+    /// (`ListKeyPackages`), noting how many publishes through this handle
+    /// were answered before it was asked.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn key_package_ids(&self) -> Result<KeyPackageList, AgentError> {
+        let published_before = self.inner.published.load(Ordering::SeqCst);
+        match self
+            .stream()
+            .ok("KeyPackage/get", Op::ListKeyPackages)
+            .await?
+        {
+            AckResult::ListKeyPackages {
+                state,
+                key_packages,
+            } => Ok(KeyPackageList {
+                state,
+                ids: key_packages
+                    .iter()
+                    .map(|k| URL_SAFE_NO_PAD.encode(&k.key_package_ref))
+                    .collect(),
+                published_before,
+            }),
+            other => Err(unexpected("KeyPackage/get", &other)),
+        }
+    }
+
+    /// Publishes `key_package` (`PublishKeyPackage`), minted by
+    /// [`crate::Agent::mint_key_packages`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn publish_key_package(
+        &self,
+        key_package: &[u8],
+    ) -> Result<PublishedKeyPackage, AgentError> {
+        let op = Op::PublishKeyPackage {
+            key_package: key_package.to_vec(),
+            last_resort: None,
+        };
+        match self.stream().ok("KeyPackage/set", op).await? {
+            AckResult::PublishKeyPackage {
+                key_package_ref, ..
+            } => Ok(PublishedKeyPackage {
+                id: URL_SAFE_NO_PAD.encode(key_package_ref),
+                sequence: self.inner.published.fetch_add(1, Ordering::SeqCst) + 1,
+            }),
+            other => Err(unexpected("KeyPackage/set", &other)),
+        }
+    }
+
+    /// Fetches the stored octets of the attachment at `url` of a message
+    /// of `room` (`FetchAsset`), through the server. They are opened with
+    /// [`crate::asset::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Invalid`] if the server does not fetch attachments,
+    /// [`AgentError::Malformed`] for one over 16 MiB (`MAX_ASSET_LEN`),
+    /// and the errors of reaching the server, and its refusal.
+    pub async fn fetch_attachment(&self, room: &str, url: &str) -> Result<Vec<u8>, AgentError> {
+        const WHAT: &str = "FetchAsset";
+        if !self.stream().hello.fetches_assets {
+            return Err(AgentError::Invalid(
+                "the server does not fetch attachments".to_owned(),
+            ));
+        }
+        let op = Op::FetchAsset {
+            room: room.to_owned(),
+            url: url.to_owned(),
+        };
+        match self.stream().ok(WHAT, op).await? {
+            AckResult::FetchAsset { data } if data.len() > MAX_ASSET_LEN => {
+                Err(malformed(WHAT, "the attachment is too large"))
+            }
+            AckResult::FetchAsset { data } => Ok(data),
+            other => Err(unexpected(WHAT, &other)),
+        }
+    }
+
+    /// The account's Consent records (`ListConsent`).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn consents(&self) -> Result<Vec<ConsentRecord>, AgentError> {
+        match self.stream().ok("Consent/get", Op::ListConsent).await? {
+            AckResult::ListConsent { records, .. } => Ok(records
+                .into_iter()
+                .map(|r| ConsentRecord {
+                    id: r.consent_id,
+                    requester: r.requester_uri,
+                    target: r.target_uri,
+                    room: r.room,
+                    decision: r.decision,
+                    requested: r.requested,
+                })
+                .collect()),
+            other => Err(unexpected("Consent/get", &other)),
+        }
+    }
+
+    /// The account's Client records (`ListClients`): id and signature key
+    /// octets.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Malformed`] for a signature key that does not decode,
+    /// and the errors of reaching the server, and its refusal.
+    pub async fn clients(&self) -> Result<Vec<(String, Vec<u8>)>, AgentError> {
+        const WHAT: &str = "Client/get";
+        match self.stream().ok(WHAT, Op::ListClients).await? {
+            AckResult::ListClients { clients, .. } => clients
+                .into_iter()
+                .map(|c| Ok((c.client_id, signature_key_octets(WHAT, &c.signature_key)?)))
+                .collect(),
+            other => Err(unexpected(WHAT, &other)),
+        }
+    }
+
+    /// Waits until every Message the provider stored before this call is
+    /// on its way to the agent's next receive (a `Barrier` on the
+    /// subscribed connection, docs/design/binary-live-stream.md §6.8).
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        self.stream().barrier().await
+    }
+
+    /// Whether the provider announced a change to records of `notice`'s
+    /// kind since the notice was last taken, clearing it. Every notice is
+    /// set when the stream opens and again at each subscription; after
+    /// that, by each `Changed` that names the kind
+    /// (docs/design/binary-live-stream.md §7). Take it before listing the
+    /// kind, and if the list fails, set it again with
+    /// [`ProviderHandle::mark_changed`] (bead mimid-1wgh.177.1.40,
+    /// invariant I4): a change announced while the list is on its way
+    /// sets it again, so the next look lists once more.
+    #[must_use]
+    pub fn take_changed(&self, notice: crate::Notice) -> bool {
+        self.stream().take_changed(notice)
+    }
+
+    /// Sets the notice of `notice`'s kind, as for a list that failed
+    /// ([`ProviderHandle::take_changed`]).
+    pub fn mark_changed(&self, notice: crate::Notice) {
+        self.stream().mark_changed(notice);
+    }
+
+    /// Test only (feature `fail-points`): how many requests of `kind` the
+    /// agent's stream has sent, by the agent and through every handle.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn requests(&self, kind: mimid_live::OpKind) -> u64 {
+        self.stream().requests(kind)
+    }
+
+    /// Test only (feature `fail-points`): parks the next request of
+    /// `kind`, the agent's or a handle's, before it is sent, until the
+    /// returned hold is released or dropped.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn hold_next(&self, kind: mimid_live::OpKind) -> crate::stream::HeldRequest {
+        self.stream().hold_next(kind)
+    }
 }
 
 /// A malformed answer of `what`.
@@ -229,16 +552,31 @@ impl Provider {
         let hub_sender = parse_hub_sender_bytes(&stream.hello.hub_sender)
             .map_err(|detail| malformed("ProviderHello", detail))?;
         Ok(Self {
-            stream,
+            handle: ProviderHandle {
+                inner: Arc::new(HandleInner {
+                    stream,
+                    published: AtomicU64::new(0),
+                }),
+            },
             sent: Sent::default(),
             hub_sender,
         })
     }
 
+    /// The requests that need no agent ([`ProviderHandle`]), over the
+    /// same stream.
+    pub fn handle(&self) -> &ProviderHandle {
+        &self.handle
+    }
+
+    fn stream(&self) -> &Stream {
+        self.handle.stream()
+    }
+
     /// The stream's wake-up: notified when the stream has something for
     /// the agent.
     pub fn wake(&self) -> Arc<tokio::sync::Notify> {
-        self.stream.wake()
+        self.stream().wake()
     }
 
     /// The hub's ExternalSender.
@@ -249,33 +587,33 @@ impl Provider {
     /// The account owner the provider names: `userUri` of
     /// `ProviderHello`.
     pub fn user_uri(&self) -> &str {
-        &self.stream.hello.user_uri
+        &self.stream().hello.user_uri
     }
 
     /// Closes the stream and waits for its tasks ([`Stream::close`]).
     pub async fn close(&self) {
-        self.stream.close().await;
+        self.stream().close().await;
     }
 
     /// `roomIdPrefix`.
     pub fn room_id_prefix(&self) -> &str {
-        &self.stream.hello.room_id_prefix
+        &self.stream().hello.room_id_prefix
     }
 
     /// `credentialTypes`: the credential types the provider accepts in a
     /// KeyPackage, or `None` if its hello did not say.
     pub fn credential_types(&self) -> Option<&[u16]> {
-        self.stream.hello.credential_types.as_deref()
+        self.stream().hello.credential_types.as_deref()
     }
 
     /// `assetLifetime`.
     pub fn asset_lifetime(&self) -> Option<u64> {
-        self.stream.hello.asset_lifetime
+        self.stream().hello.asset_lifetime
     }
 
     /// Whether the account can record accepted rooms.
     pub fn chat_metadata(&self) -> bool {
-        self.stream.hello.accepted_rooms
+        self.stream().hello.accepted_rooms
     }
 
     /// The digests of the MLSMessages this agent sent, most recent last,
@@ -302,7 +640,7 @@ impl Provider {
 
     /// Uploads `bytes` (`Upload`): the attachment's URL.
     pub async fn upload(&self, bytes: Vec<u8>) -> Result<String, AgentError> {
-        if !self.stream.hello.stores_assets {
+        if !self.stream().hello.stores_assets {
             return Err(AgentError::Invalid(
                 "the server does not store attachments".to_owned(),
             ));
@@ -311,49 +649,9 @@ impl Provider {
             data: bytes,
             media_type: Some("application/octet-stream".to_owned()),
         };
-        match self.stream.ok("upload", op).await? {
+        match self.stream().ok("upload", op).await? {
             AckResult::Upload { url, .. } => Ok(url),
             other => Err(unexpected("upload", &other)),
-        }
-    }
-
-    /// Fetches the attachment at `url` of a message of `room`
-    /// (`FetchAsset`), through the server.
-    pub async fn fetch_asset(&self, room: &str, url: &str) -> Result<Vec<u8>, AgentError> {
-        const WHAT: &str = "FetchAsset";
-        if !self.stream.hello.fetches_assets {
-            return Err(AgentError::Invalid(
-                "the server does not fetch attachments".to_owned(),
-            ));
-        }
-        let op = Op::FetchAsset {
-            room: room.to_owned(),
-            url: url.to_owned(),
-        };
-        match self.stream.ok(WHAT, op).await? {
-            AckResult::FetchAsset { data } if data.len() > MAX_ASSET_LEN => {
-                Err(malformed(WHAT, "the attachment is too large"))
-            }
-            AckResult::FetchAsset { data } => Ok(data),
-            other => Err(unexpected(WHAT, &other)),
-        }
-    }
-
-    /// The account's Consent records.
-    pub async fn consents(&self) -> Result<Vec<ConsentRecord>, AgentError> {
-        match self.stream.ok("Consent/get", Op::ListConsent).await? {
-            AckResult::ListConsent { records, .. } => Ok(records
-                .into_iter()
-                .map(|r| ConsentRecord {
-                    id: r.consent_id,
-                    requester: r.requester_uri,
-                    target: r.target_uri,
-                    room: r.room,
-                    decision: r.decision,
-                    requested: r.requested,
-                })
-                .collect()),
-            other => Err(unexpected("Consent/get", &other)),
         }
     }
 
@@ -372,7 +670,7 @@ impl Provider {
             requested: None,
             decision: decision.map(str::to_owned),
         };
-        self.stream.ok("Consent/set", op).await.map(drop)
+        self.stream().ok("Consent/set", op).await.map(drop)
     }
 
     /// Changes `requested` or `decision` of the Consent record `id`.
@@ -387,34 +685,7 @@ impl Provider {
             requested,
             decision: decision.map(|d| Some(d.to_owned())),
         };
-        self.stream.ok("Consent/set", op).await.map(drop)
-    }
-
-    /// Publishes `key_package`: its id, the unpadded base64url of its
-    /// KeyPackageRef.
-    pub async fn publish_key_package(&self, key_package: &[u8]) -> Result<String, AgentError> {
-        let op = Op::PublishKeyPackage {
-            key_package: key_package.to_vec(),
-            last_resort: None,
-        };
-        match self.stream.ok("KeyPackage/set", op).await? {
-            AckResult::PublishKeyPackage {
-                key_package_ref, ..
-            } => Ok(URL_SAFE_NO_PAD.encode(key_package_ref)),
-            other => Err(unexpected("KeyPackage/set", &other)),
-        }
-    }
-
-    /// The account's Client records: id and signature key octets.
-    pub async fn clients(&self) -> Result<Vec<(String, Vec<u8>)>, AgentError> {
-        const WHAT: &str = "Client/get";
-        match self.stream.ok(WHAT, Op::ListClients).await? {
-            AckResult::ListClients { clients, .. } => clients
-                .into_iter()
-                .map(|c| Ok((c.client_id, signature_key_octets(WHAT, &c.signature_key)?)))
-                .collect(),
-            other => Err(unexpected(WHAT, &other)),
-        }
+        self.stream().ok("Consent/set", op).await.map(drop)
     }
 
     /// Destroys the Client record `id`, unbinding its key.
@@ -422,28 +693,7 @@ impl Provider {
         let op = Op::DestroyClient {
             client_id: id.to_owned(),
         };
-        self.stream.ok("Client/set", op).await.map(drop)
-    }
-
-    /// The KeyPackage state and the ids of the account's KeyPackages.
-    pub async fn key_package_ids(&self) -> Result<(String, Vec<String>), AgentError> {
-        match self
-            .stream
-            .ok("KeyPackage/get", Op::ListKeyPackages)
-            .await?
-        {
-            AckResult::ListKeyPackages {
-                state,
-                key_packages,
-            } => Ok((
-                state,
-                key_packages
-                    .iter()
-                    .map(|k| URL_SAFE_NO_PAD.encode(&k.key_package_ref))
-                    .collect(),
-            )),
-            other => Err(unexpected("KeyPackage/get", &other)),
-        }
+        self.stream().ok("Client/set", op).await.map(drop)
     }
 
     /// Has the server host `room_id` from `group_info` and `tree`: the
@@ -459,32 +709,8 @@ impl Provider {
             group_info: group_info.to_vec(),
             ratchet_tree: tree.to_vec(),
         };
-        self.stream.ok("Room/create", op).await?;
+        self.stream().ok("Room/create", op).await?;
         Ok(room_id.to_owned())
-    }
-
-    /// [`Provider::chats`], one per room, by room: of a room's Chats, one
-    /// whose room is recorded as accepted if there is one.
-    pub async fn own_chats(&self) -> Result<Vec<OwnChat>, AgentError> {
-        let mut chats = self.chats().await?;
-        chats.sort_by(|a, b| a.room.cmp(&b.room).then(b.accepted.cmp(&a.accepted)));
-        chats.dedup_by(|later, first| later.room == first.room);
-        Ok(chats)
-    }
-
-    /// The account's Chats.
-    pub async fn chats(&self) -> Result<Vec<OwnChat>, AgentError> {
-        match self.stream.ok("Chat/get", Op::ListChats).await? {
-            AckResult::ListChats { chats, .. } => Ok(chats
-                .into_iter()
-                .map(|chat| OwnChat {
-                    id: chat.chat_id,
-                    room: chat.room,
-                    accepted: chat.accepted,
-                })
-                .collect()),
-            other => Err(unexpected("Chat/get", &other)),
-        }
     }
 
     /// Unbinds the account's Chat for `room`: the account has left the
@@ -494,7 +720,7 @@ impl Provider {
         let op = Op::Unbind {
             room: room.to_owned(),
         };
-        self.stream.ok("Room/unbind", op).await.map(drop)
+        self.stream().ok("Room/unbind", op).await.map(drop)
     }
 
     /// Records (or clears) Chat `chat_id`'s room as accepted.
@@ -503,7 +729,7 @@ impl Provider {
             chat_id: chat_id.to_owned(),
             accepted,
         };
-        self.stream.ok("Chat/set", op).await.map(drop)
+        self.stream().ok("Chat/set", op).await.map(drop)
     }
 
     /// Asks `room`'s hub for its GroupInfo with the signed
@@ -513,7 +739,7 @@ impl Provider {
             room: room.to_owned(),
             request: request.to_vec(),
         };
-        match self.stream.ok("GroupInfo/fetch", op).await? {
+        match self.stream().ok("GroupInfo/fetch", op).await? {
             AckResult::FetchGroupInfo { response, .. } => Ok(response),
             other => Err(unexpected("GroupInfo/fetch", &other)),
         }
@@ -529,7 +755,7 @@ impl Provider {
             room: decoded.tbs().room_id.as_str().to_owned(),
             request: request.to_vec(),
         };
-        match self.stream.ok(WHAT, op).await? {
+        match self.stream().ok(WHAT, op).await? {
             // The response as the hub sent it (findings log F5).
             AckResult::FetchKeyMaterial { response } => {
                 KeyMaterialResponse::tls_deserialize_exact(&response[..])
@@ -537,13 +763,6 @@ impl Provider {
             }
             other => Err(unexpected(WHAT, &other)),
         }
-    }
-
-    /// Waits until every Message the provider stored before this call is
-    /// on its way to the next [`Provider::messages_since`]
-    /// ([`crate::stream::Stream::barrier`]).
-    pub async fn barrier(&self) -> Result<(), AgentError> {
-        self.stream.barrier().await
     }
 
     /// The Messages stored since the state `since` (every one when
@@ -555,7 +774,7 @@ impl Provider {
         after: &std::collections::BTreeMap<String, String>,
         from_now: bool,
     ) -> Result<(String, Vec<Fetched>), AgentError> {
-        self.stream.messages_since(since, after, from_now).await
+        self.stream().messages_since(since, after, from_now).await
     }
 
     /// Sends the UpdateRequest `request` for `room`: the hub's
@@ -578,7 +797,7 @@ impl Provider {
                 .map_err(|e| malformed(WHAT, format!("errorDescription: {e:?}")))
         };
         let mut ids = Vec::new();
-        let (result, text) = match self.stream.call(WHAT, op).await? {
+        let (result, text) = match self.stream().call(WHAT, op).await? {
             Ok(AckResult::Update {
                 accepted_at,
                 error_description,
@@ -632,7 +851,7 @@ impl Provider {
             room: room.to_owned(),
             report: report.to_vec(),
         };
-        match self.stream.call(WHAT, op).await? {
+        match self.stream().call(WHAT, op).await? {
             Ok(_) => Ok(ReportOutcome::Accepted),
             Err(error) => match error.code.as_str() {
                 code::NOT_ALLOWED => Ok(ReportOutcome::NotAllowed),
@@ -662,7 +881,7 @@ impl Provider {
             message: bytes,
             silent: silent.then_some(true),
         };
-        match self.stream.call(WHAT, op).await? {
+        match self.stream().call(WHAT, op).await? {
             Ok(AckResult::Send {
                 accepted_at,
                 message_ids,
