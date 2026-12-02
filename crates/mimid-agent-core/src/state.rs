@@ -232,6 +232,12 @@ pub(crate) struct State {
     /// (decision mimid-1wgh.63 item 6).
     #[serde(default)]
     pub withdrawn: Vec<String>,
+    /// Rooms whose Chat the next [`crate::Agent::receive`] unbinds: a
+    /// Commit this device processed removed the last of the account's
+    /// clients from the group (binary-live-stream.md Sections 8.1, 8.7).
+    /// A room stays here until the server acknowledges the `Unbind`.
+    #[serde(default)]
+    pub unbind: Vec<String>,
     /// Per room, the hub acceptance time of the last MLS message this
     /// device took in for it: where a gap of lost messages starts
     /// (decision mimid-1wgh.83).
@@ -436,6 +442,7 @@ impl StateDir {
             did_webvh_credential: None,
             pinned_scids: BTreeMap::new(),
             withdrawn: Vec::new(),
+            unbind: Vec::new(),
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
         };
@@ -807,6 +814,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "consumed_welcomes": state.consumed_welcomes.len(),
         "pinned_scids": state.pinned_scids,
         "withdrawn": state.withdrawn,
+        "unbind": state.unbind,
         "next_invite": state.next_invite,
     }))
 }

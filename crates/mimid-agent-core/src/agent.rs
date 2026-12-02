@@ -12,7 +12,7 @@ use mimi_content::{
 };
 use mimi_mls::label::LabelSigner;
 use mimi_mls::member::{
-    AppDataUpdate, CommitBundle, ExternalSender, Incoming, Member, OutOfSync, Sender,
+    AppDataUpdate, CommitBundle, CommitSummary, ExternalSender, Incoming, Member, OutOfSync, Sender,
 };
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::{
@@ -2250,6 +2250,66 @@ impl Agent {
         Ok(())
     }
 
+    /// Sends `Unbind` for each room in the state's `unbind` list: a Commit
+    /// this device processed removed the last of the account's clients
+    /// from its group (binary-live-stream.md Sections 8.1, 8.7). A room
+    /// the server does not answer for stays on the list for the next
+    /// [`Agent::receive`]; `Unbind` of an unbound Chat is answered the
+    /// same way, so sending it again, or from each of the account's
+    /// devices, is harmless. A room this device is a member of again (a
+    /// later Welcome bound the Chat again) is dropped from the list
+    /// without a request.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::State`] if the state cannot be saved.
+    async fn send_unbinds(&mut self) -> Result<(), AgentError> {
+        if self.state.unbind.is_empty() {
+            return Ok(());
+        }
+        let rooms = std::mem::take(&mut self.state.unbind);
+        let mut keep = Vec::new();
+        for room in rooms {
+            if self
+                .state
+                .rooms
+                .get(&room)
+                .is_some_and(|r| r.status == RoomStatus::Active)
+            {
+                continue;
+            }
+            match self.provider.unbind(&room).await {
+                Ok(()) => tracing::info!(
+                    name: "chat_unbound",
+                    room_id = room.as_str(),
+                    "unbound the Chat of a room the account's last client left"
+                ),
+                // Section 8.7: the account has no Chat for the room, so
+                // there is nothing to unbind and nothing to try again.
+                Err(AgentError::Method { kind, .. })
+                    if kind == mimid_live::code::INVALID_ARGUMENTS =>
+                {
+                    tracing::warn!(
+                        name: "chat_unbind_refused",
+                        room_id = room.as_str(),
+                        "the server has no Chat to unbind for a room the account left"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        name: "chat_not_unbound",
+                        room_id = room.as_str(),
+                        error = &error as &dyn std::error::Error,
+                        "could not unbind the Chat of a room the account left; trying again later"
+                    );
+                    keep.push(room);
+                }
+            }
+        }
+        self.state.unbind = keep;
+        self.save()
+    }
+
     /// Queues `room`'s record of the user's acceptance for removal by the
     /// next [`Agent::join_own_rooms`] (decision mimid-1wgh.63 item 6).
     fn withdraw(&mut self, room: &str) {
@@ -3879,6 +3939,7 @@ impl Agent {
             self.maybe_commit_leave(&room, leaf, &mut events).await;
             self.deliver(events);
         }
+        self.send_unbinds().await?;
         self.fetch_trees().await?;
         self.recover_gaps().await?;
         self.state.message_state = Some(state);
@@ -5166,6 +5227,14 @@ impl Agent {
                     users_of(&before, &removed),
                     summary.epoch,
                 ));
+                // binary-live-stream.md Section 8.1: the Commit removed
+                // the last of the account's clients, so this device
+                // unbinds the account's Chat, after the transaction.
+                if !account_remains(&self.me, &before, &summary)
+                    && !self.state.unbind.contains(&room)
+                {
+                    self.state.unbind.push(room.clone());
+                }
                 if summary.self_removed {
                     self.finish_leaving(&room);
                     events.push(Event::Left { room });
@@ -5290,6 +5359,22 @@ fn users_of(clients: &[RoomClient], leaves: &[u32]) -> Vec<String> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+/// Whether a client of user `me` is in the group after the Commit
+/// `summary` describes: a leaf of `before` (the leaves before the Commit)
+/// whose identity is `me` and that the Commit does not remove, a member
+/// it adds, or the joiner of an external Commit (binary-live-stream.md
+/// Section 8.1).
+fn account_remains(me: &str, before: &[RoomClient], summary: &CommitSummary) -> bool {
+    let me = normalized_uri(me);
+    let is_me = |identity: &[u8]| normalized_uri(&String::from_utf8_lossy(identity)) == me;
+    before
+        .iter()
+        .any(|client| normalized_uri(&client.user) == me && !summary.removed.contains(&client.leaf))
+        || summary.added.iter().any(|identity| is_me(identity))
+        || (summary.committer == Sender::NewMemberCommit
+            && summary.committer_identity.as_deref().is_some_and(is_me))
 }
 
 /// An [`Event::RemovedWithoutAppDataUpdate`] per user in `users`.
