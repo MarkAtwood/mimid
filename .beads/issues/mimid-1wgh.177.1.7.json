@@ -1,6 +1,7 @@
 {
   "id": "mimid-1wgh.177.1.7",
   "title": "Agent never sends Unbind when its account's last client leaves a room; binary-live-stream.md says a client SHOULD",
+  "notes": "a41ff9ba on worktree-agent-ac9f2503330ee1093 (contains 61065a9d). Regression tests in mimid-agent-core/tests/unbind.rs failed first, pass now; agent-core 102 passed; clippy/fmt/typos clean. NOT YET: cargo test -p mimid-agent-store -p mimid-agent with the change (was running at handoff). Merge only after that is green. Gap left: a participant alone in a room who leaves processes no Commit, so sends no Unbind.",
   "status": "in_progress",
   "priority": 2,
   "issue_type": "bug",
@@ -8,7 +9,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T00:24:02.135750336Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T06:56:32.009084468Z",
+  "updated_at": "2026-12-02T07:08:54.780222256Z",
   "started_at": "2026-12-02T06:56:32.009084468Z",
   "lease_expires_at": "2026-12-02T07:01:32.009084468Z",
   "heartbeat_at": "2026-12-02T06:56:32.009084468Z",
