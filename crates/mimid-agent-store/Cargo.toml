@@ -54,6 +54,8 @@ hex = "0.4.3"
 # The crash tests (tests/crash.rs) make one step of receiving or
 # acknowledging fail (Agent::fail_next).
 mimid-agent-core = { path = "../mimid-agent-core", features = ["fail-points"] }
+# The request kinds the stream counts and holds (tests/provider_lists.rs).
+mimid-live = { path = "../mimid-live" }
 # The hub the crash tests' agents talk to.
 mimid-server = { path = "../mimid-server" }
 tempfile = "=3.23.0"

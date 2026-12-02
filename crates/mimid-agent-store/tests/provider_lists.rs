@@ -1,0 +1,338 @@
+//! What the store asks its provider for outside the agent's lock, and
+//! when (bead mimid-1wgh.177.1.40, plan B; sub-issues S3, S4, S4b): the
+//! account's Chats, KeyPackages and Consent records are listed only when
+//! the provider's `Changed` named their kind (docs/design/binary-live-
+//! stream.md §7), or every notice was set by a new subscription, or the
+//! last list failed (invariant I4); and a list, a KeyPackage publish or a
+//! device list on its way does not keep a user's send waiting.
+//!
+//! Oracles:
+//!
+//! - The stream's request counters (feature `fail-points`): what was
+//!   sent, by the agent and through the provider handle.
+//! - A request parked before it is sent (`ProviderHandle::hold_next`)
+//!   stands for a slow provider: a send that completes meanwhile did not
+//!   wait for it.
+//! - The rooms the agent is in, and the KeyPackages the server holds for
+//!   the account, as the agent counts them after a list.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::Outcome;
+use mimid_agent_core::{Agent, AgentConfig, HostOptions, Notice};
+use mimid_agent_store::{InvitePolicy, Store};
+use mimid_live::OpKind;
+use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::directory::directory;
+use mimid_server::follower::Follower;
+use mimid_server::follower::key_packages::KeyPackages;
+use mimid_server::follower::relay::Relay;
+use mimid_server::http::router;
+use mimid_server::hub::fanout::Fanout;
+use mimid_server::hub::{Clock, Hub, SystemClock};
+use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
+
+const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://a.example/u/bob";
+
+/// Idle syncs whose requests are counted.
+const IDLE: usize = 5;
+
+struct Server {
+    base: String,
+    addr: std::net::SocketAddr,
+    tokens: BTreeMap<&'static str, String>,
+    changes: common::Changes,
+}
+
+/// a.example's stack as in tests/messages_lost.rs.
+async fn server(dir: &Path, users: &[&'static str]) -> Server {
+    let domain = Domain::try_from("a.example".to_owned()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_text = format!("http://{addr}");
+    let base = BaseUrl::try_from(base_text.clone()).unwrap();
+    let store = mimid_server::store::Store::open(&dir.join("mimid.sqlite"), &domain)
+        .await
+        .unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let peers = || PeerClient::new(&domain, BTreeMap::new()).unwrap();
+    let key_packages = Arc::new(KeyPackages::new(
+        store.clone(),
+        domain.clone(),
+        Arc::clone(&clock),
+    ));
+    let follower = Arc::new(
+        Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+            .with_peers(peers())
+            .with_key_packages(Arc::clone(&key_packages)),
+    );
+    let fanout = Fanout::new(
+        store.clone(),
+        domain.clone(),
+        peers(),
+        Arc::clone(&follower),
+        Arc::clone(&clock),
+    )
+    .spawn();
+    let hub = Arc::new(
+        Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+            .await
+            .unwrap()
+            .with_fanout(fanout)
+            .with_peers(peers())
+            .with_local_key_material(Arc::clone(&key_packages) as _),
+    );
+    follower
+        .set_relay(Relay::new(Arc::clone(&hub), peers()))
+        .unwrap();
+    let mut tokens = BTreeMap::new();
+    for user in users {
+        let account = store.create_account(&domain, user, 1).await.unwrap();
+        let token = store.issue_token(&account, 2).await.unwrap();
+        tokens.insert(*user, token.expose_secret());
+    }
+    let stream_routes = stream::router(
+        &base,
+        store,
+        Arc::clone(&hub),
+        Arc::clone(&follower),
+        StreamOptions::default(),
+    )
+    .unwrap();
+    let changes = common::Changes::of(&follower);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        base: base_text,
+        addr,
+        tokens,
+        changes,
+    }
+}
+
+/// `user`'s device whose state directory is `name`, reaching the server
+/// at `url`.
+async fn device_at(
+    server: &Server,
+    url: &str,
+    user: &'static str,
+    dir: &Path,
+    name: &str,
+) -> Agent {
+    Agent::open(AgentConfig {
+        server_url: url.to_owned(),
+        token: server.tokens[user].clone(),
+        user_uri: user.to_owned(),
+        state_dir: dir.join(name),
+        full_tree_hubs: Vec::new(),
+        did_webvh: Default::default(),
+    })
+    .await
+    .unwrap()
+}
+
+async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
+    device_at(server, &server.base, user, dir, name).await
+}
+
+/// A store over `agent`, its records in the agent's database.
+fn store_over(agent: Agent, invites: InvitePolicy) -> Store {
+    let store = Store::new(agent, invites);
+    store.open_database().unwrap();
+    store
+}
+
+/// How many requests of `kind` `store`'s agent has sent.
+fn sent(store: &Store, kind: OpKind) -> u64 {
+    store.provider().requests(kind)
+}
+
+/// Syncs until a sync after a `Barrier` sends no `ListChats`: what the
+/// setup changed has been announced and listed. A `Barrier`'s `Ack`
+/// comes after the `Changed` of the provider's pass for it (decision
+/// mimid-1wgh.183), so the notices then cover every change before it.
+async fn settle(store: &Store) {
+    for _ in 0..10 {
+        store.provider().barrier().await.unwrap();
+        let before = sent(store, OpKind::ListChats);
+        let report = store.sync().await.unwrap();
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        if sent(store, OpKind::ListChats) == before {
+            return;
+        }
+    }
+    panic!("every sync listed the Chats");
+}
+
+/// A sync, with every problem it reports a failure.
+async fn sync(store: &Store) {
+    let report = store.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+}
+
+/// Bead mimid-1wgh.177.1.40.5 (regression): a sync lists the account's
+/// Chats only when a notice says they may have changed, so syncs with
+/// nothing new send no `ListChats`. Before, every sync sent one, under
+/// the agent's lock.
+#[tokio::test]
+async fn idle_syncs_list_no_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Any,
+    );
+    bob.create_room(bob.new_key(), "r", &[]).await.unwrap();
+    // The first sync lists: every notice is set when the stream opens.
+    let before = sent(&bob, OpKind::ListChats);
+    sync(&bob).await;
+    assert!(sent(&bob, OpKind::ListChats) > before);
+    settle(&bob).await;
+    let before = sent(&bob, OpKind::ListChats);
+    let accepted = sent(&bob, OpKind::SetChatAccepted);
+    for _ in 0..IDLE {
+        bob.provider().barrier().await.unwrap();
+        sync(&bob).await;
+    }
+    assert_eq!(sent(&bob, OpKind::ListChats), before, "idle syncs listed");
+    assert_eq!(
+        sent(&bob, OpKind::SetChatAccepted),
+        accepted,
+        "idle syncs recorded acceptance again"
+    );
+}
+
+/// A room alice accepts on her first device while her second, a store,
+/// is idle: the provider's `Changed` naming `Chat` makes the store's next
+/// sync list the Chats, and it joins the room by external Commit
+/// (decision mimid-1wgh.61).
+#[tokio::test]
+async fn a_room_accepted_on_another_device_is_joined_after_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let a2 = store_over(
+        device(&server, ALICE, dir.path(), "a2").await,
+        InvitePolicy::Any,
+    );
+    sync(&a2).await;
+    settle(&a2).await;
+    let listed = sent(&a2, OpKind::ListChats);
+
+    let mut a1 = device(&server, ALICE, dir.path(), "a1").await;
+    a1.publish_key_packages(1).await.unwrap();
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    // Records the room as accepted (decision mimid-1wgh.63).
+    a1.join_own_rooms().await.unwrap();
+
+    let mut watch = server.changes.watch(&a2);
+    watch
+        .until("a2 to join alice's room", async || {
+            sync(&a2).await;
+            let agent = a2.agent().lock().await;
+            if agent.rooms().iter().any(|r| r.uri == room) {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
+            }
+        })
+        .await;
+    assert!(sent(&a2, OpKind::ListChats) > listed);
+    assert!(a2.state().room_of_uri(&room).is_some());
+}
+
+/// Invariant I4: a `ListChats` that fails sets the notice again, so the
+/// next sync lists once more, and the failure is a problem of the sync,
+/// not its error.
+#[tokio::test]
+async fn a_failed_chat_list_is_listed_again_at_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Any,
+    );
+    sync(&bob).await;
+    settle(&bob).await;
+    bob.provider().mark_changed(Notice::Chat);
+    bob.provider().fail_next_request(OpKind::ListChats);
+    let before = sent(&bob, OpKind::ListChats);
+    let report = bob.sync().await.unwrap();
+    assert_eq!(sent(&bob, OpKind::ListChats), before + 1);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("listing this user's rooms")),
+        "{:?}",
+        report.problems
+    );
+    sync(&bob).await;
+    assert_eq!(sent(&bob, OpKind::ListChats), before + 2);
+    sync(&bob).await;
+    assert_eq!(sent(&bob, OpKind::ListChats), before + 2);
+}
+
+/// A TCP proxy to `target` whose open connections a test can cut, so the
+/// agent's stream has to open a new one. Its base URL.
+async fn cuttable_proxy(
+    target: std::net::SocketAddr,
+) -> (String, Arc<Mutex<Vec<tokio::task::AbortHandle>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let open: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
+    let tasks = Arc::clone(&open);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut server) = tokio::net::TcpStream::connect(target).await else {
+                return;
+            };
+            let task = tokio::spawn(async move {
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+            tasks.lock().unwrap().push(task.abort_handle());
+        }
+    });
+    (format!("http://{addr}"), open)
+}
+
+/// A connection opened again subscribes again, and every notice is set by
+/// that `Subscribe`'s `Ack` (invariant I4), so the sync after a reconnect
+/// lists the Chats: what changed while the stream was down is not
+/// missed.
+#[tokio::test]
+async fn a_reconnect_lists_the_chats_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let (url, connections) = cuttable_proxy(server.addr).await;
+    let bob = store_over(
+        device_at(&server, &url, BOB, dir.path(), "bob").await,
+        InvitePolicy::Any,
+    );
+    sync(&bob).await;
+    settle(&bob).await;
+    let before = sent(&bob, OpKind::ListChats);
+    for connection in connections.lock().unwrap().drain(..) {
+        connection.abort();
+    }
+    // The sync that finds the connection lost may fail; one after it
+    // opens a new connection and subscribes.
+    for _ in 0..50 {
+        if bob.sync().await.is_ok() && sent(&bob, OpKind::ListChats) > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no sync after the reconnect listed the Chats");
+}

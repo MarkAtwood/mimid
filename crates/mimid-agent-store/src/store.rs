@@ -75,14 +75,18 @@ pub trait Frontend: Send + Sync {
 /// ([`crate::action`]) and saves; each save publishes what changed to all
 /// of them ([`Frontend::before_save`], [`Store::subscribe`]).
 ///
-/// Lock order: the agent lock first, then the state lock. The state lock
-/// is a `std::sync::Mutex`, never held across an await
-/// (docs/design/agent-frontends.md §2); the feed's lock is taken last and
-/// alone. The invite policy's lock ([`Store::invite_policy`]) is outside
+/// Lock order: the sync lock ([`Store::sync`] only), then the agent
+/// lock, then the state lock. The state lock is a `std::sync::Mutex`,
+/// never held across an await (docs/design/agent-frontends.md §2); the
+/// feed's lock is taken last and alone. The invite policy's lock ([`Store::invite_policy`]) is outside
 /// that order: it is taken and dropped in one expression, holds no other
 /// lock while it is held, and is never held across an await, so it
 /// orders against nothing. Anything added beside it must keep that.
 pub struct Store {
+    /// Held through each [`Store::sync`], which lets go of the agent
+    /// between its steps to ask the provider (bead mimid-1wgh.177.1.40,
+    /// invariant I5), so syncs are one at a time. Taken before the agent.
+    pub(crate) sync_lock: AsyncMutex<()>,
     pub(crate) agent: Arc<AsyncMutex<Agent>>,
     pub(crate) user: String,
     /// Which pending invites a sync joins: the `invites` setting, which
@@ -157,6 +161,7 @@ impl Store {
             stream_wake,
             provider,
             database,
+            sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
             user,

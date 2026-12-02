@@ -2370,12 +2370,19 @@ impl Agent {
                 continue;
             };
             match self.provider.set_accepted(&chat.id, accepted).await {
-                Ok(()) => tracing::info!(
-                    name: "room_acceptance_recorded",
-                    room_id = chat.room.as_str(),
-                    accepted,
-                    "recorded whether this user accepted a room"
-                ),
+                Ok(()) => {
+                    // The list is kept until the provider says the Chats
+                    // changed (Agent::set_chats), so it learns this here.
+                    if let Some(list) = self.chats.as_mut() {
+                        list.set_accepted(&chat.id, accepted);
+                    }
+                    tracing::info!(
+                        name: "room_acceptance_recorded",
+                        room_id = chat.room.as_str(),
+                        accepted,
+                        "recorded whether this user accepted a room"
+                    );
+                }
                 Err(error) => {
                     tracing::warn!(
                         name: "room_acceptance_not_recorded",

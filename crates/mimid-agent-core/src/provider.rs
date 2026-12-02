@@ -286,6 +286,15 @@ impl ChatList {
         &self.chats
     }
 
+    /// Notes that Chat `id`'s room is now recorded as `accepted`, as
+    /// this agent just recorded it, so a list kept until the next
+    /// `Changed` does not have it recorded again.
+    pub(crate) fn set_accepted(&mut self, id: &str, accepted: bool) {
+        for chat in self.chats.iter_mut().filter(|chat| chat.id == id) {
+            chat.accepted = accepted;
+        }
+    }
+
     /// How many Chats the account has.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -533,6 +542,14 @@ impl ProviderHandle {
     #[must_use]
     pub fn hold_next(&self, kind: mimid_live::OpKind) -> crate::stream::HeldRequest {
         self.stream().hold_next(kind)
+    }
+
+    /// Test only (feature `fail-points`): makes the next request of
+    /// `kind`, the agent's or a handle's, fail without being sent.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn fail_next_request(&self, kind: mimid_live::OpKind) {
+        self.stream().fail_next_request(kind);
     }
 }
 
