@@ -28,8 +28,11 @@ mod live;
 #[path = "common/update.rs"]
 mod update;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::{FixedClock, domain, open_hub};
 use live::{Listener, Live, Op};
@@ -743,4 +746,125 @@ async fn the_hello_states_the_message_retention() {
         assert_eq!(f.alice().await.hello.message_retention, retention);
         f.close().await;
     }
+}
+
+/// Bead mimid-1wgh.177.1.29: every Message stored while subscriptions
+/// follow is delivered to each of them without a later write to wake it.
+///
+/// Writers store Messages in one room concurrently, each announcing its
+/// event the way the follower does (after the commit, through
+/// [`Follower::appended_sender`]), while more connections than the store
+/// has read connections subscribe, and others keep the read pool and the
+/// hub's room lock busy with `ListChats`. Nothing is written after the
+/// last Message, so a wake-up lost between a write and a subscriber's
+/// read leaves that subscriber short for good, and the deadline turns
+/// that hang into a failure naming who is short.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_messages_reach_every_subscriber_without_a_later_write() {
+    /// Accounts subscribed while the writers run.
+    const SUBSCRIBERS: usize = 8;
+    /// Connections asking `ListChats` over and over meanwhile.
+    const PRESSURE: usize = 4;
+    const WRITERS: usize = 4;
+    const PER_WRITER: usize = 50;
+    const TOTAL: usize = WRITERS * PER_WRITER;
+    /// Long enough for a loaded machine to catch up (a run has taken
+    /// 78 s at a load average of 100, against 2 s idle); only a stall
+    /// waits it out.
+    const DEADLINE: Duration = Duration::from_secs(300);
+
+    let f = fixture().await;
+    let mut tokens = Vec::new();
+    for i in 0..SUBSCRIBERS {
+        let user = format!("mimi://a.example/u/subscriber{i}");
+        let n = u64::try_from(i).unwrap();
+        let id = f
+            .store
+            .create_account(&domain(), &user, 100 + n)
+            .await
+            .unwrap();
+        tokens.push(f.store.issue_token(&id, 200 + n).await.unwrap());
+        f.join(DEN, &user, 1, JOINED).await;
+    }
+
+    let mut followers = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let mut live = Live::open(&f.base, &token.expose_secret()).await;
+        let (replayed, _) = live.subscribe(None).await;
+        assert!(replayed.is_empty(), "{replayed:?}");
+        followers.push(tokio::spawn(async move {
+            let mut seen = BTreeSet::new();
+            let got = tokio::time::timeout(DEADLINE, async {
+                while seen.len() < TOTAL {
+                    let (delivered, _) = live.deliveries().await;
+                    seen.extend(ids(&delivered));
+                }
+            })
+            .await;
+            assert!(
+                got.is_ok(),
+                "subscriber {i} stalled with {} of {TOTAL} Messages",
+                seen.len()
+            );
+            seen
+        }));
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut pressure = Vec::new();
+    for _ in 0..PRESSURE {
+        let mut live = f.alice().await;
+        let done = Arc::clone(&done);
+        pressure.push(tokio::spawn(async move {
+            while !done.load(Ordering::SeqCst) {
+                chats(&mut live).await;
+            }
+        }));
+    }
+
+    let mut writers = Vec::new();
+    for w in 0..WRITERS {
+        let store = f.store.clone();
+        let announce = f.follower.appended_sender();
+        writers.push(tokio::spawn(async move {
+            for n in 0..PER_WRITER {
+                let bytes = format!("writer {w} message {n}").into_bytes();
+                let appended = store
+                    .append_fanout(
+                        DEN,
+                        &hub_of(DEN),
+                        RECEIVED,
+                        &[fanout(&bytes, FanoutKind::Application, Vec::new())],
+                    )
+                    .await
+                    .unwrap();
+                for seq in appended.new_seqs {
+                    let _ = announce.send((DEN.to_owned(), seq));
+                }
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.unwrap();
+    }
+
+    let db = f.db().await;
+    let stored: BTreeSet<String> =
+        sqlx::query_scalar("SELECT message_id FROM follower_event WHERE room_id = ?")
+            .bind(DEN)
+            .fetch_all(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+    db.close().await;
+    assert_eq!(stored.len(), TOTAL);
+    for follower in followers {
+        assert_eq!(follower.await.unwrap(), stored);
+    }
+    done.store(true, Ordering::SeqCst);
+    for task in pressure {
+        task.await.unwrap();
+    }
+    f.close().await;
 }
