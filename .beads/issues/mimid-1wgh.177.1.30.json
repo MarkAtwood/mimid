@@ -1,0 +1,23 @@
+{
+  "id": "mimid-1wgh.177.1.30",
+  "title": "tools/interop/seed/Cargo.toml still pins openmls at f1680d98; root and interop/chat are at 983ba32c",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T07:41:43.695933612Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T07:43:48.810509743Z",
+  "closed_at": "2026-12-02T07:43:48.810509743Z",
+  "close_reason": "Done: seed pins moved to 983ba32c; builds and clippy clean.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.30",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T07:41:43.759753767Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
