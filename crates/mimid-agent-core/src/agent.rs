@@ -1994,7 +1994,10 @@ impl Agent {
     /// Joins the room of pending invite `number` from its Welcome, and
     /// returns the room URI. Messages for the room that arrived before the
     /// join are processed; their events come with the next
-    /// [`Agent::poll`].
+    /// [`Agent::poll`]. A message of an epoch before the one the Welcome
+    /// puts this device in, now or later, is skipped without an event:
+    /// the device holds no secret to read it with (decision
+    /// mimid-1wgh.181).
     ///
     /// # Errors
     ///
@@ -2048,13 +2051,17 @@ impl Agent {
             .group_rooms
             .insert(hex::encode(member.group_id()), room.clone());
         let held_key = format!("group:{}", hex::encode(member.group_id()));
+        // The epoch the Welcome put this device in: an event of an earlier
+        // one, which the server may show a joiner (decision
+        // mimid-1wgh.181), is skipped as from before the join.
+        let epoch = member.epoch();
         self.members.insert(room.clone(), member);
         self.state.rooms.insert(
             room.clone(),
             Room {
                 status: RoomStatus::Active,
                 out_of_sync: None,
-                joined_epoch: None,
+                joined_epoch: Some(epoch),
             },
         );
         let (replay, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.held)
@@ -5152,7 +5159,8 @@ impl Agent {
             Some(RoomStatus::Left) => return,
             Some(_) => {}
         }
-        // Decision mimid-1wgh.61 item 6: from before this device joined.
+        // Decision mimid-1wgh.61 item 6: from before this device joined,
+        // by external Commit or by Welcome (decision mimid-1wgh.181).
         if let (Some(joined), Some(epoch)) = (
             self.state.rooms.get(&room).and_then(|r| r.joined_epoch),
             message.epoch(),

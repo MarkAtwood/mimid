@@ -100,9 +100,11 @@ pub(crate) struct Room {
     /// A saved `OutOfSync` mark (decision mimid-1wgh.4.61): epoch, reason.
     #[serde(default)]
     pub out_of_sync: Option<(u64, String)>,
-    /// For a room this device joined by external Commit, the epoch it
-    /// joined in: earlier messages cannot be decrypted by it and are
-    /// skipped (decision mimid-1wgh.61).
+    /// For a room this device joined by external Commit or by Welcome,
+    /// the epoch it joined in: earlier messages cannot be decrypted by it
+    /// and are skipped (decisions mimid-1wgh.61, mimid-1wgh.181). `None`
+    /// for a room it created, and for a Welcome join saved before this
+    /// was set for one.
     #[serde(default)]
     pub joined_epoch: Option<u64>,
 }
