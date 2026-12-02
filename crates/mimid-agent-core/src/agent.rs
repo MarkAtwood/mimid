@@ -3964,7 +3964,7 @@ impl Agent {
             // up to a later id are (Message ids sort in the order they
             // were stored, findings log F2), as when Messages come again
             // after cannotCalculateChanges (F12).
-            if self.state.handled.contains(id)
+            if self.state.was_handled(chat, id)
                 || self
                     .state
                     .last_handled
@@ -4066,7 +4066,7 @@ impl Agent {
         }
         // Its events and that it was handled.
         self.deliver(events);
-        self.state.handled.push(id.to_owned());
+        self.state.mark_handled(chat, id);
         if !chat.is_empty()
             && self
                 .state

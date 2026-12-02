@@ -120,7 +120,8 @@ Chat:
 
 stored message:
 : One FanoutMessage the provider stored in a Chat (Section 6.1). Named
-  by `messageId`.
+  by its Chat's `chatId` and its `messageId`, which is unique within
+  that Chat only (Section 6.1 rule 7).
 
 position:
 : An opaque string the provider gives the client, naming how far the
@@ -718,7 +719,11 @@ how the client receives it.
    same thing for the stream (decision mimid-1wgh.12.24).
 7. **Order.** Within a Chat, the provider assigns `messageId`s so that
    comparing two of them as byte strings gives the order in which they
-   were stored. A client processes a room's handshake messages in that
+   were stored. A `messageId` is unique within its Chat only: two Chats
+   may hold stored messages with the same `messageId`, so a client names
+   a stored message by the pair of `chatId` and `messageId` (bead
+   mimid-1wgh.177.1.26). mimid's `messageId`s are unique across the
+   provider, which satisfies this. A client processes a room's handshake messages in that
    order. Stored messages are kept in arrival order, not reordered by
    the hub's `timestamp` (decision mimid-1wgh.7.17); a client copes with
    a Commit or message that arrives before an earlier epoch's Commit,
@@ -874,16 +879,18 @@ epoch of the next message it receives.
 
 ### 6.7. Client Processing
 
-The client SHOULD keep, besides its last position, the `messageId`s of
-the `Deliver`s it handled since that position, and clear them when it
-saves a new position. After a crash or reconnect it subscribes from the
+The client SHOULD keep, besides its last position, the `chatId` and
+`messageId` of each `Deliver` it handled since that position, and clear
+them when it saves a new position. It keeps the pair, not the
+`messageId` alone, because a `messageId` is unique only within its Chat
+(Section 6.1 rule 7). After a crash or reconnect it subscribes from the
 saved position, receives again the `Deliver`s after it, and skips those
 it already handled. Without that list it would handle them twice,
 because positions are sparse.
 
 The client's own messages come back as `Deliver`s (Section 6.1 rule
 4). It recognises them by the `messageIds` of the `Send` or `Update`
-`Ack`. A client that lost the `Ack` recognises them by comparing the
+`Ack`, paired with the Chat bound to the request's `room`. A client that lost the `Ack` recognises them by comparing the
 MLSMessage octets in the FanoutMessage with the ones it sent. On an
 accepted `Update` the client merges its own Commit and does not process
 the stored copy.
@@ -2009,7 +2016,7 @@ version    = 2
 req-id     = uint
 room-id    = tstr          ; a MIMI room ID
 chat-id    = tstr
-message-id = tstr          ; sorts in storage order within a Chat
+message-id = tstr          ; unique, and sorts in storage order, within a Chat
 position   = tstr          ; opaque to the client
 ms         = uint          ; milliseconds since the UNIX epoch
 tls        = bstr          ; exact octets of an MLS or MIMI structure
