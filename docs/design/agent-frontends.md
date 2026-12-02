@@ -215,20 +215,26 @@ a trait, so this needs no write to crate-jmap.
    MemoryBackend, EventSource  changes_since(last_seen)
 ```
 
-- `Store::sync` does what `AgentChat::sync` does now. It holds the agent
-  lock for the whole sync, as now (sync.rs:129), except where it asks the
-  provider for records that change no MLS state (bead
-  mimid-1wgh.177.1.40): the account's Chats and Consent records are
-  listed through the provider handle before the agent is taken, and only
-  when the stream's notice says they changed (§8); attachments due for a
-  retry are fetched through the handle after the rounds, with the agent
-  let go, and recorded under the state lock against the records as they
-  are then. A round has two phases: the first, under the agent, reads
-  the delivery and the tombstone generation; if the delivery has
+- `Store::sync` does what `AgentChat::sync` did. It holds the agent
+  lock for its rounds, each round's save included, and not where it
+  asks the provider for records that change no MLS state (bead
+  mimid-1wgh.177.1.40): those requests go through the provider handle
+  (`Store::provider`), which needs no agent. The account's Chats and
+  Consent records are listed before the agent is taken, and only when
+  the stream's notice says they changed (§8); attachments due for a
+  retry are fetched after the rounds, with the agent let go, and
+  recorded under the state lock against the records as they are then.
+  A round has two phases: the first, under the agent, reads the
+  delivery and the tombstone generation; if the delivery has
   attachments to fetch, the sync lets go of the agent, fetches them
   through the handle into the blob store, and takes the agent again for
   the second, the rest of the round, which puts each in its message, so
-  a message arrives in one `MessageAdded` with its attachments. Message
+  a message arrives in one `MessageAdded` with its attachments.
+  Attachments, fetched or uploaded, travel on the live stream's second
+  connection (decision mimid-1wgh.184), so a large one holds up no
+  answer the agent waits for under its lock. What stays under the agent
+  is what changes MLS state, the outbox or the journal: `Agent::receive`
+  and the Commits, joins and sends a round makes. Message
   tombstones carry a generation, and a round clears only those at or
   below the one it read, since a message sent and deleted between the
   phases has its journal copy still to come (bead mimid-1wgh.177.1.40,
@@ -252,7 +258,9 @@ a trait, so this needs no write to crate-jmap.
   (crates/mimid-agent-core/src/journal.rs:247-253) has one owner.
 - Writes from a front end (send, edit, retract, ban, kick, invite, leave)
   are `Store` methods that take store keys and user URIs. Each locks the
-  agent, sends, records the result, saves, and publishes a change. The
+  agent, sends, records the result, saves, and publishes a change; a
+  message's attachments are uploaded through the provider handle before
+  the agent is taken (bead mimid-1wgh.177.1.40.11). The
   caller gets the record back. Other front ends learn of it from the
   feed. The method also wakes the sync loop, as `sync_now` does now
   (crates/mimid-agent/src/http.rs:744-756). Changed by step 5: the
@@ -263,7 +271,12 @@ a trait, so this needs no write to crate-jmap.
 - Lock order: the sync lock (`Store::sync_lock`, held through each
   `Store::sync`), then the agent lock, then the store's state lock, then
   the feed's lock. The state lock is a `std::sync::Mutex` and is never
-  held across an await.
+  held across an await. The runner's KeyPackage top-up takes the agent
+  only to apply a list, mint one KeyPackage and record its publication,
+  and publishes between those without it (§8). How long a send waits
+  behind each of these is measured by mimid-agent-store
+  `tests/lock_latency.rs`; the numbers before and after this work are
+  in bead mimid-1wgh.177.1.40.
 
 ## 3. The migration
 

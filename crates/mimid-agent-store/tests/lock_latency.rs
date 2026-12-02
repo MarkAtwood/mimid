@@ -15,22 +15,50 @@
 //! decryption and SQLite.
 //!
 //! For each link, each case starts some work of bob's that takes his
-//! agent, waits until it holds the agent, and times a send of bob's
-//! behind it, [`SAMPLES`] times; the table gives min, median and max of
-//! the work's own duration and of the send's. The cases:
+//! agent, waits until it is seen holding the agent, and then times a send
+//! of bob's ([`Store::send_message`], text only), [`SAMPLES`] times. Each
+//! row gives min, median and max in milliseconds of two things:
 //!
-//! - a send with nothing in its way;
-//! - behind an idle sync: nothing new arrived;
-//! - behind a KeyPackage top-up ([`Store::top_up_key_packages`]) with
-//!   [`MISSING_KEY_PACKAGES`] missing from its target, which takes the
-//!   agent only between its requests;
-//! - behind a sync that receives [`PENDING`] text messages;
-//! - behind a sync that receives one message with an attachment of
-//!   [`ATTACHMENT_LEN`] octets;
-//! - behind a sync that retries one attachment of [`ATTACHMENT_LEN`]
-//!   octets: an entry put straight into the store's pending list, due at
+//! - **work**: the whole of the work, from its start to its end, whether
+//!   it held the agent throughout or only for parts of it;
+//! - **send**: the send, started at the first moment the work was seen
+//!   holding the agent. Since bead mimid-1wgh.177.1.40 a sync and a
+//!   top-up let go of the agent while they wait on the provider for
+//!   anything that changes no MLS state, so a send waits only for the
+//!   part of the work that holds the agent when it starts, plus its own
+//!   round trip; before, it waited for the whole of the work.
+//! - **missed**: tries at a sample whose work ended before it was seen
+//!   holding the agent; such a try is made again, at most
+//!   [`CATCH_TRIES`] times.
+//!
+//! The cases:
+//!
+//! - **send alone**: nothing in its way; the send's own cost on the link.
+//! - **behind an idle sync**: nothing new arrived. The sync lists nothing
+//!   (no notice is set), so it holds the agent only to read an empty
+//!   delivery.
+//! - **behind a KeyPackage top-up** ([`Store::top_up_key_packages`]) with
+//!   [`MISSING_KEY_PACKAGES`] missing from its target. The top-up takes
+//!   the agent only to mint each KeyPackage and record its publication
+//!   (and the case itself only to read the count before and after); the
+//!   publishes go without it, so the send waits for one of those brief
+//!   holds.
+//! - **behind a sync of [`PENDING`] text messages**: the decryption and
+//!   the SQLite writes of the round, all under the agent, as before.
+//! - **behind a sync that receives one message with an attachment of
+//!   [`ATTACHMENT_LEN`] octets**: the send waits for the round's first
+//!   phase; the `FetchAsset` between the phases runs without the agent,
+//!   over the stream's connection for attachments (decision
+//!   mimid-1wgh.184).
+//! - **behind a sync that retries one attachment of [`ATTACHMENT_LEN`]
+//!   octets**: an entry put straight into the store's pending list, due at
 //!   once, for a blob put straight into the server's store, which is what
-//!   a failed first fetch would have left.
+//!   a failed first fetch would have left. The send waits for the sync's
+//!   rounds; the retry's `FetchAsset` after them runs without the agent.
+//!
+//! The numbers from before bead mimid-1wgh.177.1.40 are in the notes of
+//! mimid-1wgh.177.1.40.1; those from after it, beside them, in the notes
+//! of mimid-1wgh.177.1.40 and the close reason of mimid-1wgh.177.1.40.10.
 
 #![forbid(unsafe_code)]
 

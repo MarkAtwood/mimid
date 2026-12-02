@@ -9,7 +9,9 @@
 //! - Without a blob store every received attachment is left out.
 //! - A received attachment's media type is not checked against its
 //!   content, and an invalid one becomes [`FALLBACK_CONTENT_TYPE`].
-//! - Attachments are fetched one at a time, without the agent's lock: a
+//! - Attachments are fetched one at a time, without the agent's lock and
+//!   over the live stream's connection for attachments (decision
+//!   mimid-1wgh.184), so a large one delays no answer on the agent's: a
 //!   received attachment between a sync round's two phases
 //!   (`Store::prefetch`), a retry after the sync's rounds
 //!   (`Store::retry_attachments`). Only an attachment the first phase
