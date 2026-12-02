@@ -2291,7 +2291,8 @@ impl Agent {
 
     /// Sends `Unbind` for each room in the state's `unbind` list: a Commit
     /// this device processed removed the last of the account's clients
-    /// from its group (binary-live-stream.md Sections 8.1, 8.7). A room
+    /// from its group, or the user left it as its last participant
+    /// (binary-live-stream.md Sections 8.1, 8.7). A room
     /// the server does not answer for stays on the list for the next
     /// [`Agent::receive`]; `Unbind` of an unbound Chat is answered the
     /// same way, so sending it again, or from each of the account's
@@ -3267,7 +3268,10 @@ impl Agent {
     /// update removing this user, sent together as proposals. The user
     /// leaves on every device. The room is `Leaving` until another user's
     /// member commits them ([`Event::Left`]); if this user is the last
-    /// participant the room is left at once.
+    /// participant the room is left at once, and, since no Commit will
+    /// ever remove the account, its Chat is unbound then
+    /// (binary-live-stream.md Section 8.1; a failed `Unbind` is sent
+    /// again by the next [`Agent::receive`]).
     ///
     /// The proposals go through the outbox (module outbox): they are
     /// stored in the group and written there with the leave in one
@@ -3293,7 +3297,8 @@ impl Agent {
                 entry.room == room && matches!(entry.finish, Some(outbox::Finish::Leave { .. }))
             });
         if let Some(entry) = waiting {
-            return self.send_update(&entry, "leave", false).await;
+            self.send_update(&entry, "leave", false).await?;
+            return self.send_unbinds().await;
         }
         let list = participants(self.member(room)?)?;
         let index = list
@@ -3324,7 +3329,9 @@ impl Agent {
                 Some(&outbox::Finish::Leave { alone }),
             )
         })?;
-        self.send_update(&entry, "leave", false).await
+        self.send_update(&entry, "leave", false).await?;
+        // A last participant's leave queued its room for Unbind.
+        self.send_unbinds().await
     }
 
     /// The UpdateRequest of a leave of `room` (see [`Agent::leave`]), the
@@ -4705,6 +4712,14 @@ impl Agent {
                     self.withdraw(room);
                     if *alone {
                         self.finish_leaving(room);
+                        // binary-live-stream.md Section 8.1: no member is
+                        // left to commit the Remove, so no Commit will
+                        // ever show that the account left. Its group is
+                        // over for it, and this device unbinds the Chat
+                        // after the transaction (bead mimid-1wgh.177.1.20).
+                        if !self.state.unbind.iter().any(|r| r == room) {
+                            self.state.unbind.push(room.to_owned());
+                        }
                         self.deliver(vec![Event::Left {
                             room: room.to_owned(),
                         }]);
