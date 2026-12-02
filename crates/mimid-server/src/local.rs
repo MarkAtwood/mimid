@@ -71,8 +71,8 @@
 //!
 //! - `GET /local/v1/users/{user}`, `POST /local/v1/users/{user}/profile`
 //!   and `DELETE /local/v1/users/{user}`: a local user's display name and
-//!   attributes, and deleting the account with its tokens, clients and
-//!   KeyPackages (INVENTED, NOT FROM SPEC; bead mimid-1wgh.172.5). The
+//!   attributes, and deleting the account with its tokens, clients,
+//!   KeyPackages and uploaded blobs (INVENTED, NOT FROM SPEC; bead mimid-1wgh.172.5). The
 //!   name and the attributes are the first thing in mimid that says what
 //!   a user calls themselves; `0025_account_profile.sql` says why a
 //!   provider has them and what they are not;
@@ -572,7 +572,7 @@ async fn set_profile(
 }
 
 /// `DELETE /local/v1/users/{user}`: delete the account, its tokens, its
-/// clients and their KeyPackages.
+/// clients, their KeyPackages and the blobs it uploaded.
 ///
 /// The answer says what was left as well as what went, because what it
 /// leaves is the part an operator has to act on separately: the claims
@@ -586,6 +586,8 @@ async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Re
                 tokens = gone.tokens,
                 clients = gone.clients,
                 key_packages = gone.key_packages,
+                blobs = gone.blobs,
+                blob_octets = gone.blob_octets,
                 "a local user was deleted through the local listener"
             );
             Json(serde_json::json!({
@@ -594,6 +596,8 @@ async fn delete_user(State(store): State<Store>, Path(user): Path<String>) -> Re
                     "tokens": gone.tokens,
                     "clients": gone.clients,
                     "keyPackages": gone.key_packages,
+                    "blobs": gone.blobs,
+                    "blobOctets": gone.blob_octets,
                 },
                 "left": {
                     "keyPackageClaims": gone.claims_left,

@@ -700,10 +700,11 @@ mod tests {
             .unwrap();
 
         let gone = store.delete_account(ALICE).await.unwrap().unwrap();
+        assert_eq!(gone.blobs, 2);
+        assert_eq!(gone.blob_octets, 8);
         assert_eq!(store.asset(&one).await.unwrap(), None);
         assert_eq!(store.asset(&two).await.unwrap(), None);
         // Bob's upload is his, and stays.
         assert_eq!(store.asset(&bobs).await.unwrap(), Some(vec![3; 7]));
-        let _ = gone;
     }
 }

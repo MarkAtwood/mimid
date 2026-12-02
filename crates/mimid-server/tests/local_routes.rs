@@ -1173,6 +1173,8 @@ async fn a_local_user_has_a_name_and_attributes_and_can_be_deleted() {
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let gone: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(gone["removed"]["tokens"], 1, "{gone:#?}");
+    assert_eq!(gone["removed"]["blobs"], 0, "{gone:#?}");
+    assert_eq!(gone["removed"]["blobOctets"], 0, "{gone:#?}");
     assert!(gone["left"].get("keyPackageClaims").is_some(), "{gone:#?}");
     assert!(gone["left"].get("hostedRooms").is_some(), "{gone:#?}");
 
