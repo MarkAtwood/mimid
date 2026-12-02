@@ -3737,6 +3737,21 @@ impl Agent {
         self.provider.update_consent(&id, Some(false), None).await
     }
 
+    /// Waits until every Message the provider stored before this call has
+    /// reached this agent's live stream, so that the next
+    /// [`Agent::receive`] handles it: a `Barrier` on the subscribed
+    /// connection (docs/design/binary-live-stream.md §6.8; decision
+    /// mimid-1wgh.183). Before the first receive, and after a lost
+    /// connection, it sends nothing: that receive subscribes, and the
+    /// `Subscribe`'s answer is such a point already.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        self.provider.barrier().await
+    }
+
     /// The live stream's wake-up: notified when the stream has received
     /// something for [`Agent::receive`], and, while its connection is
     /// down, each time the reconnection delay runs out (doubling from
@@ -3939,13 +3954,19 @@ impl Agent {
             .instrument(tracing::debug_span!("finish_outbox"))
             .await?;
         let since = self.state.message_state.clone();
+        // A device that has never received and whose key nothing names
+        // yet starts at the account's current position: what is stored
+        // before it is the account's other devices' and rooms', which it
+        // cannot open (`fromNow`, binary-live-stream.md §6.2; bead
+        // mimid-1wgh.177.1.38).
+        let from_now = self.state.is_fresh();
         // The fetch and the handling below are separate spans for the
         // same reason as the send's two halves: one is the provider's
         // answer, the other this agent's decryption and writes (bead
         // mimid-604m).
         let (state, messages) = self
             .provider
-            .messages_since(since.as_deref(), &self.state.last_handled)
+            .messages_since(since.as_deref(), &self.state.last_handled, from_now)
             .instrument(tracing::debug_span!("provider_fetch"))
             .await?;
         tracing::Span::current().record("fetched", messages.len());
@@ -3964,7 +3985,7 @@ impl Agent {
             // up to a later id are (Message ids sort in the order they
             // were stored, findings log F2), as when Messages come again
             // after cannotCalculateChanges (F12).
-            if self.state.handled.contains(id)
+            if self.state.was_handled(chat, id)
                 || self
                     .state
                     .last_handled
@@ -4066,7 +4087,7 @@ impl Agent {
         }
         // Its events and that it was handled.
         self.deliver(events);
-        self.state.handled.push(id.to_owned());
+        self.state.mark_handled(chat, id);
         if !chat.is_empty()
             && self
                 .state

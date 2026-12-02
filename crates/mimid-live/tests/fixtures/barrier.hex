@@ -1,0 +1,10 @@
+; Barrier = {"v": 2, "t": "Barrier", "id": 9}
+; (docs/design/binary-live-stream.md §6.8; decision mimid-1wgh.183)
+; Keys by length, then bytes: t, v, id.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 42 61 72 72 69 65 72             ; "Barrier" (7)
+61 76                               ; "v"
+02                                  ; 2
+62 69 64                            ; "id"
+09                                  ; 9

@@ -133,14 +133,40 @@ impl From<StoredKeyPackage> for KeyPackageEntry {
 }
 
 /// The URI of the client of provider `domain` whose leaf signature key is
-/// `signature_key`: `mimi://<domain>/d/` followed by the SHA-256 of the key
-/// in lowercase, unpadded RFC 4648 §6 base32. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.7.8).
+/// `signature_key`, given without its length prefix: `mimi://<domain>/d/`
+/// followed by the SHA-256 of the SignaturePublicKey's exact octets
+/// ([`signature_public_key_octets`]: the length prefix, then the key) in
+/// lowercase, unpadded RFC 4648 §6 base32. The octets hashed are those
+/// `ListClients` carries as `signatureKey`
+/// (docs/design/binary-live-stream.md §10.1). INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).
 pub fn client_uri(domain: &Domain, signature_key: &[u8]) -> String {
     format!(
         "mimi://{domain}/d/{}",
-        base32(Sha256::digest(signature_key).as_slice())
+        base32(Sha256::digest(signature_public_key_octets(signature_key)).as_slice())
     )
+}
+
+/// The exact octets of the SignaturePublicKey (RFC 9420 §5.1.1,
+/// `opaque signature_key<V>`) whose key is `key`: the variable-length
+/// prefix of RFC 9420 §2.1.2, then the key.
+///
+/// A key of 2^30 octets or more has no such prefix; no decoded MLS
+/// structure holds one. It is given the 8-octet form, which RFC 9420
+/// §2.1.2 refuses, so that every key still has distinct octets and the
+/// function cannot fail.
+#[must_use]
+pub fn signature_public_key_octets(key: &[u8]) -> Vec<u8> {
+    let len = key.len() as u64;
+    let mut out = Vec::with_capacity(key.len() + 8);
+    match len {
+        0..0x40 => out.push(len as u8),
+        0x40..0x4000 => out.extend((0x4000 | len as u16).to_be_bytes()),
+        0x4000..0x4000_0000 => out.extend((0x8000_0000 | len as u32).to_be_bytes()),
+        _ => out.extend((0xc000_0000_0000_0000 | len).to_be_bytes()),
+    }
+    out.extend_from_slice(key);
+    out
 }
 
 /// RFC 4648 §6 base32, lowercase, without padding.
@@ -176,7 +202,8 @@ pub const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
 
 /// The JMAP id of the Client record of the client `client_uri`
 /// ([`client_uri`]): its last path segment, the base32 of the SHA-256 of
-/// its signature key, which uses only JMAP Id characters (RFC 8620 §1.2).
+/// its SignaturePublicKey's exact octets, which uses only JMAP Id
+/// characters (RFC 8620 §1.2).
 #[must_use]
 pub fn client_record_id(client_uri: &str) -> &str {
     client_uri.rsplit('/').next().unwrap_or(client_uri)
@@ -932,15 +959,37 @@ mod tests {
         }
     }
 
+    /// Decision mimid-1wgh.7.8, amended (bead mimid-1wgh.177.1.26,
+    /// clean-room finding S4): the hash covers the SignaturePublicKey's
+    /// exact octets, its one-octet length prefix 0x20 included, the bytes
+    /// `ListClients` carries as `signatureKey`.
     #[test]
-    fn client_uri_hashes_the_signature_key() {
+    fn client_uri_hashes_the_signature_public_key_with_its_length_prefix() {
         // Oracle: Python 3,
         // 'mimi://b.example/d/' + base64.b32encode(
-        //     hashlib.sha256(bytes(range(32))).digest()).decode().lower().rstrip('=')
+        //     hashlib.sha256(bytes([0x20]) + bytes(range(32))).digest()
+        // ).decode().lower().rstrip('=')
         let key: Vec<u8> = (0..32).collect();
         assert_eq!(
             client_uri(&Domain::try_from("b.example".to_owned()).unwrap(), &key),
-            "mimi://b.example/d/mmg42klgyqzwneiskrelxms3j72bfje4omw3fsflyg4fqg6xcdoq"
+            "mimi://b.example/d/enx3tfyhyo7uea4jc27gemlqqqhaqymurefppvkjraabp3ixwygq"
         );
+    }
+
+    /// RFC 9420 §2.1.2: the length prefix of a vector of 63, 64, 16383
+    /// and 16384 octets, at each width's edge. Oracle: the RFC's table.
+    #[test]
+    fn signature_public_key_octets_carry_the_rfc_9420_length_prefix() {
+        for (len, prefix) in [
+            (0_usize, &[0x00][..]),
+            (63, &[0x3f]),
+            (64, &[0x40, 0x40]),
+            (16_383, &[0x7f, 0xff]),
+            (16_384, &[0x80, 0x00, 0x40, 0x00]),
+        ] {
+            let octets = signature_public_key_octets(&vec![7; len]);
+            assert_eq!(&octets[..prefix.len()], prefix, "{len}");
+            assert_eq!(octets.len(), prefix.len() + len, "{len}");
+        }
     }
 }

@@ -164,6 +164,7 @@ impl Live {
             .ok(Op::Subscribe {
                 since: since.map(str::to_owned),
                 after: None,
+                from_now: None,
             })
             .await
         {

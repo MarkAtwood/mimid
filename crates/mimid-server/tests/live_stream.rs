@@ -475,6 +475,86 @@ async fn a_request_that_does_not_decode_is_bad_message_with_its_id() {
     ));
 }
 
+/// Bead mimid-1wgh.177.1.25 (clean-room findings S2, S14), §5.1: a frame
+/// that breaks §3.3 gets a connection-level `badMessage` although its
+/// `id` comes first in the map, and an integer key is such a fault; a
+/// frame that passes §3.3 but is not a well-formed request gets
+/// `badMessage` with its uint `id`, a missing `t` included. The
+/// connection stays open after each (§4.5).
+#[tokio::test]
+async fn only_a_frame_that_passes_section_3_3_is_answered_with_its_id() {
+    let server = server().await;
+    let mut socket = server.open().await;
+    let binary = |bytes: Vec<u8>| Message::Binary(bytes.into());
+    // {"id": 5, "t": "ListChats", "v": 2, "x": float16 0.0}
+    let mut frame = vec![0xa4, 0x62, b'i', b'd', 0x05, 0x61, b't', 0x69];
+    frame.extend(b"ListChats");
+    frame.extend([0x61, b'v', 0x02, 0x61, b'x', 0xf9, 0x00, 0x00]);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, None, code::BAD_MESSAGE, false).await;
+    // {1: 0, "t": "ListChats", "v": 2, "id": 5}: mimid-live's fixture
+    // list-chats-integer-key.hex.
+    let mut frame = vec![0xa4, 0x01, 0x00, 0x61, b't', 0x69];
+    frame.extend(b"ListChats");
+    frame.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x05]);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, None, code::BAD_MESSAGE, false).await;
+    // {"id": 6, "v": 2}: no `t`.
+    let frame = vec![0xa2, 0x62, b'i', b'd', 0x06, 0x61, b'v', 0x02];
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, Some(6), code::BAD_MESSAGE, false).await;
+    // {"t": "Subscribe", "v": 2, "id": 7, "since": 1}: `since` not text.
+    let mut frame = vec![0xa4, 0x61, b't', 0x69];
+    frame.extend(b"Subscribe");
+    frame.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x07, 0x65]);
+    frame.extend(b"since");
+    frame.push(0x01);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, Some(7), code::BAD_MESSAGE, false).await;
+    send(&mut socket, &request(8, Op::ListConsent)).await;
+    assert!(matches!(
+        receive(&mut socket, Some(OpKind::ListConsent)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+}
+
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S13), §4.3 rule 3: a
+/// `ClientHello` with an empty `versions` is not well formed, so it is
+/// `badMessage`, not `unsupportedVersion`, and not `badKeepalive` even
+/// when its keepalive pair is broken too.
+#[tokio::test]
+async fn a_hello_with_no_versions_is_bad_message() {
+    use mimid_live::cbor::Value;
+    let server = server().await;
+    let token = server.token.expose_secret();
+    let hello_of = |pairs: &[(&str, Value)]| {
+        let mut map = vec![
+            (Value::Text("v".into()), Value::Uint(1)),
+            (Value::Text("t".into()), Value::Text("ClientHello".into())),
+            (Value::Text("versions".into()), Value::Array(Vec::new())),
+            (Value::Text("token".into()), Value::Text(token.to_string())),
+        ];
+        map.extend(
+            pairs
+                .iter()
+                .map(|(k, v)| (Value::Text((*k).into()), v.clone())),
+        );
+        mimid_live::cbor::encode(&Value::Map(map))
+    };
+    for frame in [
+        hello_of(&[]),
+        // A zero interval breaks §13.1 as well.
+        hello_of(&[
+            ("minIntervalSeconds", Value::Uint(0)),
+            ("maxIdleSeconds", Value::Uint(120)),
+        ]),
+    ] {
+        let mut socket = server.connect().await;
+        socket.send(Message::Binary(frame.into())).await.unwrap();
+        expect_error(&mut socket, None, code::BAD_MESSAGE, true).await;
+    }
+}
+
 #[tokio::test]
 async fn subscribe_without_messages_gives_the_message_state() {
     let server = server().await;
@@ -486,6 +566,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )
@@ -506,6 +587,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )
@@ -521,6 +603,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
             Op::Subscribe {
                 since: Some(state.clone()),
                 after: Some(std::collections::BTreeMap::new()),
+                from_now: None,
             },
         ),
     )
@@ -537,6 +620,7 @@ async fn subscribe_without_messages_gives_the_message_state() {
                 Op::Subscribe {
                     since: Some(since.to_owned()),
                     after: None,
+                    from_now: None,
                 },
             ),
         )
@@ -686,7 +770,16 @@ async fn subscribe_from_before_a_deletion_cannot_resume() {
             .await
             .unwrap();
     }
-    let subscribe = |since: Option<String>| request(1, Op::Subscribe { since, after: None });
+    let subscribe = |since: Option<String>| {
+        request(
+            1,
+            Op::Subscribe {
+                since,
+                after: None,
+                from_now: None,
+            },
+        )
+    };
     let mut socket = server.open().await;
     send(&mut socket, &subscribe(None)).await;
     let (all, before) = replay(&mut socket).await;
@@ -717,6 +810,182 @@ async fn subscribe_from_before_a_deletion_cannot_resume() {
     send(&mut socket, &subscribe(Some(now))).await;
     let (none, _) = replay(&mut socket).await;
     assert!(none.is_empty());
+}
+
+/// Stores one FanoutMessage of bytes `bytes` in room `room` of
+/// c.example straight into the store, as the follower would but without
+/// announcing it on the change bus, so no subscribed connection looks for
+/// it until something else makes it.
+async fn store_quietly(server: &Server, room: &str, bytes: &[u8]) {
+    use mimid_server::store::{FanoutKind, NewFanout};
+    use sha2::{Digest, Sha256};
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    let mut sender_msg_id = [0; 16];
+    sender_msg_id[6..].copy_from_slice(&hash[..10]);
+    server
+        .store
+        .append_fanout(
+            room,
+            &c,
+            2,
+            &[NewFanout {
+                bytes,
+                hash,
+                message_hash: Sha256::digest([b"inner ", bytes].concat()).into(),
+                sender_msg_id,
+                hub_timestamp: 2,
+                kind: FanoutKind::Application,
+                group_id: None,
+                welcome_refs: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+/// Decision mimid-1wgh.183, §6.8: on a subscribed connection, the `Ack`
+/// of a `Barrier` follows the `Deliver` of every Message stored before
+/// it, and the `Position` that covers them. The Message here is stored
+/// without a change-bus announcement, so only the Barrier's own delivery
+/// step can find it. Without a subscription the Barrier is
+/// `invalidArguments`, and the connection stays usable.
+#[tokio::test]
+async fn a_barrier_is_answered_after_every_message_stored_before_it() {
+    const DEN: &str = "mimi://c.example/r/den";
+    let server = server().await;
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    assert!(
+        server
+            .store
+            .add_follower_member(DEN, &c, ALICE, 1, 1)
+            .await
+            .unwrap()
+    );
+
+    let mut idle = server.open().await;
+    send(&mut idle, &request(1, Op::Barrier)).await;
+    expect_error(&mut idle, Some(1), code::INVALID_ARGUMENTS, false).await;
+    send(&mut idle, &request(2, Op::ListConsent)).await;
+    assert!(matches!(
+        receive(&mut idle, Some(OpKind::ListConsent)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+
+    let mut socket = server.open().await;
+    send(
+        &mut socket,
+        &request(
+            1,
+            Op::Subscribe {
+                since: None,
+                after: None,
+                from_now: None,
+            },
+        ),
+    )
+    .await;
+    let (none, start) = replay(&mut socket).await;
+    assert!(none.is_empty());
+    store_quietly(&server, DEN, b"m0").await;
+    send(&mut socket, &request(2, Op::Barrier)).await;
+    let mut delivered = Vec::new();
+    let mut position = None;
+    loop {
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Deliver(deliver)) => {
+                assert_eq!(deliver.fanout, b"m0");
+                delivered.push(deliver.message_id);
+            }
+            Some(ProviderMessage::Position(p)) => position = Some(p.state),
+            Some(ProviderMessage::Changed(_)) => {}
+            Some(ProviderMessage::Ack(ack)) => {
+                assert_eq!((ack.id, ack.result), (2, AckResult::Done));
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(delivered.len(), 1, "the Message stored before the Barrier");
+    let position = position.expect("a Position before the Ack");
+    assert_ne!(position, start, "it moved");
+
+    // With nothing new, the Ack comes alone.
+    send(&mut socket, &request(3, Op::Barrier)).await;
+    match receive(&mut socket, Some(OpKind::Barrier)).await {
+        Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 3),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Bead mimid-1wgh.177.1.38, §6.2: a `Subscribe` with `fromNow` replays
+/// nothing of an account with history; its `Ack`'s state is the
+/// account's current position, the one a Subscribe without `since`
+/// ends at, and a Message stored after it is delivered. With `since` or
+/// `after` it is `badMessage`, and the connection stays unsubscribed.
+#[tokio::test]
+async fn subscribe_from_now_replays_nothing_and_delivers_what_follows() {
+    const DEN: &str = "mimi://c.example/r/den";
+    let server = server().await;
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    assert!(
+        server
+            .store
+            .add_follower_member(DEN, &c, ALICE, 1, 1)
+            .await
+            .unwrap()
+    );
+    for bytes in [b"h0", b"h1"] {
+        store_quietly(&server, DEN, bytes).await;
+    }
+    let subscribe = |since: Option<&str>, after, from_now| {
+        request(
+            1,
+            Op::Subscribe {
+                since: since.map(str::to_owned),
+                after,
+                from_now,
+            },
+        )
+    };
+    let mut full = server.open().await;
+    send(&mut full, &subscribe(None, None, None)).await;
+    let (history, now) = replay(&mut full).await;
+    assert_eq!(history.len(), 2);
+
+    let mut refused = server.open().await;
+    send(&mut refused, &subscribe(Some(&now), None, Some(true))).await;
+    expect_error(&mut refused, Some(1), code::BAD_MESSAGE, false).await;
+    send(
+        &mut refused,
+        &subscribe(None, Some(BTreeMap::new()), Some(true)),
+    )
+    .await;
+    expect_error(&mut refused, Some(1), code::BAD_MESSAGE, false).await;
+    // Not subscribed: a Barrier is refused.
+    send(&mut refused, &request(2, Op::Barrier)).await;
+    expect_error(&mut refused, Some(2), code::INVALID_ARGUMENTS, false).await;
+
+    let mut socket = server.open().await;
+    send(&mut socket, &subscribe(None, None, Some(true))).await;
+    let (none, state) = replay(&mut socket).await;
+    assert!(none.is_empty(), "no replay: {none:?}");
+    assert_eq!(state, now);
+    store_quietly(&server, DEN, b"n0").await;
+    send(&mut socket, &request(2, Op::Barrier)).await;
+    let mut delivered = Vec::new();
+    loop {
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Deliver(deliver)) => delivered.push(deliver.fanout),
+            Some(ProviderMessage::Position(_) | ProviderMessage::Changed(_)) => {}
+            Some(ProviderMessage::Ack(ack)) => {
+                assert_eq!(ack.id, 2);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(delivered, [b"n0".to_vec()]);
 }
 
 /// The `Deliver`s of a Subscribe's replay, by Message id, and its `Ack`'s
@@ -933,6 +1202,7 @@ async fn a_client_that_only_receives_is_closed_when_it_falls_silent() {
             Op::Subscribe {
                 since: None,
                 after: None,
+                from_now: None,
             },
         ),
     )

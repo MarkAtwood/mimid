@@ -1,0 +1,15 @@
+; A ListChats with one more member under the integer key 1. It is
+; well-formed CBOR, but docs/design/binary-live-stream.md §3.3 makes every
+; map key a text string, so a receiver MUST reject the frame (bead
+; mimid-1wgh.177.1.25, clean-room finding S2).
+; {1: 0, "t": "ListChats", "v": 2, "id": 5}
+; Keys in RFC 8949 §4.2.1 order, by their encoded bytes: 01, "t", "v", "id".
+a4                                  ; map, 4 pairs
+01                                  ; key: unsigned integer 1, not text
+00                                  ; 0
+61 74                               ; "t"
+69 4c 69 73 74 43 68 61 74 73       ; "ListChats" (9)
+61 76                               ; "v"
+02                                  ; 2
+62 69 64                            ; "id"
+05                                  ; 5

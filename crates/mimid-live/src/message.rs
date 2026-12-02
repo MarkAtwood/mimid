@@ -71,7 +71,18 @@ pub enum Op {
         /// `Message/query` sorted by `id` with an `anchor`). A Chat not
         /// named is replayed whole.
         after: Option<BTreeMap<String, String>>,
+        /// `fromNow`: no replay; the `Ack`'s state is the account's
+        /// current position, and what is stored after it is delivered
+        /// (docs/design/binary-live-stream.md §6.2; bead
+        /// mimid-1wgh.177.1.38). `None` is `false`. Not with `since` or
+        /// `after`, which the provider refuses, not this codec.
+        from_now: Option<bool>,
     },
+    /// `Barrier`: on a subscribed connection, every `Deliver` of a
+    /// Message stored before the provider received it, and the
+    /// `Position` if it moved, come before its `Ack`
+    /// (docs/design/binary-live-stream.md §6.8; decision mimid-1wgh.183).
+    Barrier,
     /// `Send`: Room/send.
     Send {
         /// The room ID.
@@ -208,6 +219,7 @@ pub enum Op {
 #[allow(missing_docs, reason = "each is the Op of the same name")]
 pub enum OpKind {
     Subscribe,
+    Barrier,
     Send,
     Update,
     CreateRoom,
@@ -231,8 +243,9 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Subscribe,
+        Self::Barrier,
         Self::Send,
         Self::Update,
         Self::CreateRoom,
@@ -259,6 +272,7 @@ impl OpKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Subscribe => "Subscribe",
+            Self::Barrier => "Barrier",
             Self::Send => "Send",
             Self::Update => "Update",
             Self::CreateRoom => "CreateRoom",
@@ -299,6 +313,7 @@ impl Op {
     pub fn kind(&self) -> OpKind {
         match self {
             Self::Subscribe { .. } => OpKind::Subscribe,
+            Self::Barrier => OpKind::Barrier,
             Self::Send { .. } => OpKind::Send,
             Self::Update { .. } => OpKind::Update,
             Self::CreateRoom { .. } => OpKind::CreateRoom,
@@ -327,7 +342,9 @@ impl Op {
             OpKind::Subscribe => Self::Subscribe {
                 since: f.opt_text("since")?,
                 after: f.opt_value("after").map(text_map).transpose()?,
+                from_now: f.opt_bool("fromNow")?,
             },
+            OpKind::Barrier => Self::Barrier,
             OpKind::Send => Self::Send {
                 room: f.text("room")?,
                 message: f.bytes("message")?,
@@ -403,8 +420,13 @@ impl Op {
 
     fn write(&self, w: &mut Writer) {
         match self {
-            Self::Subscribe { since, after } => {
-                w.opt_text("since", since.as_deref());
+            Self::Subscribe {
+                since,
+                after,
+                from_now,
+            } => {
+                w.opt_text("since", since.as_deref())
+                    .opt_bool("fromNow", *from_now);
                 if let Some(after) = after {
                     w.put(
                         "after",
@@ -453,7 +475,11 @@ impl Op {
                 w.bytes("keyPackage", key_package)
                     .opt_bool("lastResort", *last_resort);
             }
-            Self::ListKeyPackages | Self::ListClients | Self::ListConsent | Self::ListChats => {}
+            Self::Barrier
+            | Self::ListKeyPackages
+            | Self::ListClients
+            | Self::ListConsent
+            | Self::ListChats => {}
             Self::DestroyClient { client_id } => {
                 w.text("clientId", client_id);
             }
@@ -581,41 +607,54 @@ impl ClientMessage {
     /// A [`FrameError`], with the request's `id` once it is known.
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
         let mut f = frame(bytes)?;
-        let (v, t) = envelope(&mut f).map_err(|e| FrameError::new(None, e))?;
-        if t == "ClientHello" {
-            let hello = (|| {
-                check_hello_version(v)?;
-                let versions = f
-                    .array("versions")?
-                    .into_iter()
-                    .map(|v| as_uint("versions", v))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if versions.is_empty() {
-                    return Err(DecodeError::Invalid("versions is empty"));
-                }
-                Ok(ClientHello {
-                    versions,
-                    token: f.text("token")?,
-                    keepalive: read_keepalive(&mut f)?,
-                    extra: Vec::new(),
-                })
-            })()
-            .map_err(|e| FrameError::new(None, e))?;
-            return Ok(Self::Hello(ClientHello {
+        // §5.1 (bead mimid-1wgh.177.1.25): a frame that passed §3.3 and is
+        // not a well-formed request is answered with its uint `id`, so a
+        // `v` or `t` at fault is reported only once the `id` is read. A
+        // `v` this crate does not speak is the exception (§3.4).
+        let v = f.opt_uint("v");
+        let t = f.opt_text("t");
+        if !matches!(&t, Ok(Some(t)) if t == "ClientHello") {
+            if let Ok(Some(v)) = v {
+                check_version(v).map_err(|e| FrameError::new(None, e))?;
+            }
+            let id = f.uint("id").map_err(|e| FrameError::new(None, e))?;
+            let fail = |e| FrameError::new(Some(id), e);
+            let v = v.and_then(|v| v.ok_or(DecodeError::MissingMember("v")));
+            let t = t.and_then(|t| t.ok_or(DecodeError::MissingMember("t")));
+            let (v, t) = (v.map_err(fail)?, t.map_err(fail)?);
+            let kind = OpKind::of(&t).ok_or_else(|| fail(DecodeError::UnknownType(t.clone())))?;
+            let op = Op::read(kind, &mut f).map_err(fail)?;
+            return Ok(Self::Request(Request {
+                v,
+                id,
+                op,
                 extra: f.rest(),
-                ..hello
             }));
         }
-        check_version(v).map_err(|e| FrameError::new(None, e))?;
-        let id = f.uint("id").map_err(|e| FrameError::new(None, e))?;
-        let fail = |e| FrameError::new(Some(id), e);
-        let kind = OpKind::of(&t).ok_or_else(|| fail(DecodeError::UnknownType(t.clone())))?;
-        let op = Op::read(kind, &mut f).map_err(fail)?;
-        Ok(Self::Request(Request {
-            v,
-            id,
-            op,
+        let hello = (|| {
+            check_hello_version(v.and_then(|v| v.ok_or(DecodeError::MissingMember("v")))?)?;
+            let versions = f
+                .array("versions")?
+                .into_iter()
+                .map(|v| as_uint("versions", v))
+                .collect::<Result<Vec<_>, _>>()?;
+            // §4.3 rule 3: an empty `versions` is not a well-formed hello,
+            // so it is badMessage whatever the keepalive pair, which is
+            // read after it (bead mimid-1wgh.177.1.25).
+            if versions.is_empty() {
+                return Err(DecodeError::Invalid("versions is empty"));
+            }
+            Ok(ClientHello {
+                versions,
+                token: f.text("token")?,
+                keepalive: read_keepalive(&mut f)?,
+                extra: Vec::new(),
+            })
+        })()
+        .map_err(|e| FrameError::new(None, e))?;
+        Ok(Self::Hello(ClientHello {
             extra: f.rest(),
+            ..hello
         }))
     }
 
@@ -770,7 +809,7 @@ pub enum AckResult {
         /// The new Chat.
         chat_id: String,
     },
-    /// `Unbind`, `ReportAbuse`, `DestroyKeyPackage`, `DestroyClient`, `UpdateConsent`,
+    /// `Barrier`, `Unbind`, `ReportAbuse`, `DestroyKeyPackage`, `DestroyClient`, `UpdateConsent`,
     /// `DestroyConsent`, `SetChatAccepted`: nothing.
     Done,
     /// `FetchGroupInfo`.
@@ -1137,7 +1176,8 @@ impl AckResult {
             OpKind::CreateRoom => Self::CreateRoom {
                 chat_id: f.text("chatId")?,
             },
-            OpKind::Unbind
+            OpKind::Barrier
+            | OpKind::Unbind
             | OpKind::ReportAbuse
             | OpKind::DestroyKeyPackage
             | OpKind::DestroyClient

@@ -13,6 +13,7 @@ fn ops() -> Vec<Op> {
         Op::Subscribe {
             since: None,
             after: None,
+            from_now: None,
         },
         Op::Send {
             room: room(),

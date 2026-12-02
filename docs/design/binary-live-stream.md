@@ -64,7 +64,8 @@ Out of scope:
    `Subscribe`, and from then on sends each newly stored message as a
    `Deliver`, followed by a `Position` the client saves. `Changed` tells
    the client that its Chats, KeyPackages, Clients or Consent records
-   changed.
+   changed. A `Barrier` is answered once every message stored before it
+   has been sent.
 4. Both ends probe a quiet connection with WebSocket Pings.
 
 ### 1.3. Status and History
@@ -120,7 +121,8 @@ Chat:
 
 stored message:
 : One FanoutMessage the provider stored in a Chat (Section 6.1). Named
-  by `messageId`.
+  by its Chat's `chatId` and its `messageId`, which is unique within
+  that Chat only (Section 6.1 rule 7).
 
 position:
 : An opaque string the provider gives the client, naming how far the
@@ -192,6 +194,9 @@ strictly (decision mimid-1wgh.76). A receiver MUST reject a frame that:
 - encodes an integer, a length or a count in a longer form than needed
   (RFC 8949 §4.2.1);
 - contains a map with two keys whose encodings are equal;
+- contains a map key that is not a text string, in any map of the
+  frame, members the receiver does not know included (bead
+  mimid-1wgh.177.1.25);
 - contains a text string that is not valid UTF-8;
 - contains a float, a tag, `undefined`, or any simple value other than
   `false`, `true` and `null`. These are refused even inside members the
@@ -387,8 +392,11 @@ The provider's answer to an acceptable `ClientHello`:
   2. a `ClientHello` that is otherwise well formed but whose keepalive
      pair breaks the rules of Section 13.1: `badKeepalive`;
   3. anything else that is not a well-formed `ClientHello` of version
-     1 (another message, or a frame that does not decode):
-     `badMessage`;
+     1 (another message, a frame that does not decode, or a
+     `ClientHello` with an empty `versions`): `badMessage`. An empty
+     `versions` breaks Section 4.1, so the hello is not well formed and
+     neither rule 2 nor rule 4 applies to it, whatever its keepalive
+     pair (bead mimid-1wgh.177.1.25);
   4. no version in `versions` that the provider speaks:
      `unsupportedVersion`;
   5. a token that does not authenticate an account: `unauthorized`
@@ -429,9 +437,9 @@ Either end may close the connection at any time with a WebSocket Close.
 - A connection-level `Error` (Section 5.3) concerns the whole
   connection. The provider MAY close the connection after sending one.
   mimid's provider does, except after a `badMessage` for a frame that
-  did not decode far enough to have an `id` (Sections 3.4, 5.1). A
-  client that receives a connection-level `Error` closes the
-  connection.
+  breaks Section 3.3, has no uint `id`, or has a `v` it does not speak
+  (Sections 3.4, 5.1). A client that receives a connection-level
+  `Error` closes the connection.
 - Requests outstanding when a connection ends are not answered. Their
   effect at the provider, or at a hub, is unknown to the client; it may
   send the same request again on a new connection (Section 5.7).
@@ -450,6 +458,7 @@ name), `id`, and the operation's fields. The operations are:
 | `t` | Section | Goes to a hub |
 |---|---|---|
 | `Subscribe` | 6.2 | no |
+| `Barrier` | 6.8 | no |
 | `ListChats` | 8.2 | no |
 | `SetChatAccepted` | 8.3 | no |
 | `CreateRoom` | 8.4 | no (the provider becomes the hub) |
@@ -481,13 +490,27 @@ mimid's agent numbers its requests from 1 on each connection.
 
 A provider answers every request it decodes, `Subscribe` included, with
 exactly one `Ack` or exactly one `Error` carrying the request's `id`.
-A request that does not decode but whose `id` was read is answered with
-an `Error` `badMessage` with that `id` and a `detail` saying what is
-wrong; one whose `id` could not be read gets a connection-level
-`Error` `badMessage`.
+A frame that does not decode is answered in one of two ways, by how far
+it fails (bead mimid-1wgh.177.1.25):
+
+- A frame that breaks Section 3.3 gets a connection-level `Error`
+  `badMessage`, wherever its `id` is in the map. Such a frame is not one
+  data item of the stream's CBOR, so no member of it, `id` included, is
+  trusted.
+- A frame that passes Section 3.3 but is not a well-formed request (an
+  unknown `t`, a member missing or of the wrong type) gets an `Error`
+  `badMessage` with its `id` when it has a uint `id`, and a
+  connection-level one when it has none. A message whose `v` the
+  provider does not speak is the exception: Section 3.4 answers it at
+  the connection level, since its other members may mean something else
+  in that version.
+
+Either `Error` carries a `detail` saying what is wrong. mimid's provider
+keeps the connection open after both (Section 4.5).
 
 At most 16 requests may be outstanding on one connection (INVENTED, NOT
-FROM SPEC; decision mimid-1wgh.78). `Subscribe` does not count. The
+FROM SPEC; decision mimid-1wgh.78). `Subscribe` and `Barrier` do not
+count. The
 provider answers a request beyond the limit with `Error` `rateLimited`
 without `retryAfter`, since the wait depends on the other requests.
 
@@ -676,7 +699,13 @@ how the client receives it.
    in every Chat of a local account bound to the room, the FanoutMessage
    the hub would have sent (Sections 8.5, 8.6; decision mimid-1wgh.7.30).
    This is how the user's other clients, and the room's other local
-   users, receive it.
+   users, receive it. Only the copy in the sending account's own Chat,
+   which the `Ack`'s `messageIds` name, is stored by the time of the
+   `Ack`. The copies for other local accounts, and a Welcome for a local
+   invitee (rule 2), may be stored after it; they reach those accounts
+   through their subscriptions like any other stored message (bead
+   mimid-1wgh.177.1.26). Neither a client nor a test can rely on
+   another account holding its copy when the `Ack` arrives.
 5. **Only from the hub.** A room's hub is the provider named by the
    authority of its room ID. The provider MUST NOT store a FanoutMessage
    for a room unless the MIMI transport authenticated its sender as that
@@ -693,7 +722,11 @@ how the client receives it.
    same thing for the stream (decision mimid-1wgh.12.24).
 7. **Order.** Within a Chat, the provider assigns `messageId`s so that
    comparing two of them as byte strings gives the order in which they
-   were stored. A client processes a room's handshake messages in that
+   were stored. A `messageId` is unique within its Chat only: two Chats
+   may hold stored messages with the same `messageId`, so a client names
+   a stored message by the pair of `chatId` and `messageId` (bead
+   mimid-1wgh.177.1.26). mimid's `messageId`s are unique across the
+   provider, which satisfies this. A client processes a room's handshake messages in that
    order. Stored messages are kept in arrival order, not reordered by
    the hub's `timestamp` (decision mimid-1wgh.7.17); a client copes with
    a Commit or message that arrives before an earlier epoch's Commit,
@@ -719,28 +752,43 @@ Request fields:
 
 `since` (tstr, optional):
 : A position the provider gave the client earlier (Section 6.4). Absent
-  for every stored message.
+  for every stored message, or, with `fromNow`, for none.
 
 `after` ({* tstr => tstr}, optional):
 : Only without `since`. Per Chat, a `chatId` mapped to the `messageId`
   of the last stored message the client handled in that Chat. An empty
   map is the same as none.
 
+`fromNow` (bool, optional, default false):
+: Only without `since` and `after`. When true, nothing is replayed: the
+  subscription starts at the account's current position. A client with
+  no saved position uses it when no stored message of the account can be
+  for it, as for a new client whose signature key nothing names yet,
+  which would otherwise be replayed the account's whole store (bead
+  mimid-1wgh.177.1.38, INVENTED, NOT FROM SPEC). mimid's agent sends it
+  on its first receive when it has no saved position, has published no
+  KeyPackage and is in no room.
+
 The provider:
 
-1. answers a second `Subscribe` on the same connection, and one with
-   both `since` and `after`, with `Error` `badMessage`;
+1. answers a second `Subscribe` on the same connection, one with both
+   `since` and `after`, and one with `fromNow` true and `since` or
+   `after` (an empty `after` included), with `Error` `badMessage`;
 2. with `since`, sends a `Deliver` for each stored message that became
    visible to the account after that position, in the order it stored
    them, or answers `Error` `cannotResume` (Section 6.5);
-3. without `since`, sends a `Deliver` for each stored message of the
-   account, in the order it stored them; in a Chat named in `after`,
-   only those whose `messageId` sorts after the one given (Section 6.1
-   rule 7). A `chatId` in `after` that names no Chat of the account is
-   ignored, and so is a `messageId` that names no stored message: the
-   comparison is by value;
-4. then answers the `Subscribe` with an `Ack` whose `state` is the
-   position that covers every `Deliver` before it.
+3. with neither `since` nor `fromNow` true, sends a `Deliver` for each
+   stored message of the account, in the order it stored them; in a
+   Chat named in `after`, only those whose `messageId` sorts after the
+   one given (Section 6.1 rule 7). A `chatId` in `after` that names no
+   Chat of the account is ignored, and so is a `messageId` that names
+   no stored message: the comparison is by value;
+4. with `fromNow` true, sends no `Deliver`;
+5. then answers the `Subscribe` with an `Ack` whose `state` is the
+   position that covers every `Deliver` before it, and, with `fromNow`
+   true, every message stored before the provider received the
+   request. Every message stored after that position is delivered as
+   Section 6.3 says.
 
 From then on the connection is subscribed (Section 6.3). A
 `Subscribe` answered with an `Error` leaves the connection
@@ -749,7 +797,8 @@ unsubscribed.
 `Ack` fields:
 
 `state` (tstr):
-: The position after the replay.
+: The position after the replay; with `fromNow`, the account's current
+  position.
 
 Errors: `badMessage`, `cannotResume`, `serverFail`.
 
@@ -849,16 +898,18 @@ epoch of the next message it receives.
 
 ### 6.7. Client Processing
 
-The client SHOULD keep, besides its last position, the `messageId`s of
-the `Deliver`s it handled since that position, and clear them when it
-saves a new position. After a crash or reconnect it subscribes from the
+The client SHOULD keep, besides its last position, the `chatId` and
+`messageId` of each `Deliver` it handled since that position, and clear
+them when it saves a new position. It keeps the pair, not the
+`messageId` alone, because a `messageId` is unique only within its Chat
+(Section 6.1 rule 7). After a crash or reconnect it subscribes from the
 saved position, receives again the `Deliver`s after it, and skips those
 it already handled. Without that list it would handle them twice,
 because positions are sparse.
 
 The client's own messages come back as `Deliver`s (Section 6.1 rule
 4). It recognises them by the `messageIds` of the `Send` or `Update`
-`Ack`. A client that lost the `Ack` recognises them by comparing the
+`Ack`, paired with the Chat bound to the request's `room`. A client that lost the `Ack` recognises them by comparing the
 MLSMessage octets in the FanoutMessage with the ones it sent. On an
 accepted `Update` the client merges its own Commit and does not process
 the stored copy.
@@ -872,6 +923,44 @@ join by external Commit instead. A client joined by a Welcome takes the
 room ID from its Chat (Section 8.1); if the group carries room metadata
 (draft-ietf-mimi-protocol-07 §7.6), it MAY check that its `room_uri`
 equals that room ID.
+
+### 6.8. Barrier
+
+`Barrier` lets a subscribed client learn that it has received every
+message stored up to a point. Without it, only the `Ack` of a
+`Subscribe` is such a point, and a connection takes one `Subscribe`
+(decision mimid-1wgh.183, INVENTED, NOT FROM SPEC).
+
+No request fields.
+
+A provider MUST implement `Barrier`; a client MAY send it. On a
+subscribed connection the provider:
+
+1. runs its delivery step (Section 6.3) at once, so that every stored
+   message that became visible to the account before the provider
+   received the request is covered;
+2. sends the `Deliver`s that step finds and, if the position moved, the
+   `Position`, as Section 6.3 says, and any `Changed` of that pass
+   (Section 7);
+3. then answers the `Barrier` with its `Ack`.
+
+So every `Deliver` of a message stored before the request, and the
+`Position` that covers it, precede the `Ack` on the connection. A client
+that has handled the frames before the `Ack` has handled every such
+message. Messages stored after the request may come before the `Ack`
+or after it.
+
+A `Barrier` on a connection with no subscription is refused with
+`invalidArguments`, and changes nothing. Like `Subscribe`, it does not
+count toward the requests outstanding (Section 5.1).
+
+`Ack`: no fields.
+
+Errors: `invalidArguments`. A delivery step that fails concerns the
+subscription, not the request: the provider answers it as it would
+outside a `Barrier`, with a connection-level `Error` (`cannotResume` as
+Section 6.5 says, or `serverFail`), and mimid's provider then closes the
+connection.
 
 ## 7. Notices
 
@@ -1154,8 +1243,11 @@ without submitting it again (Section 5.7).
 
 `messageIds` ([* tstr], optional):
 : The `messageId`s of the stored messages the provider stored for the
-  accepted handshake in this account (Section 6.7). mimid always sends
-  it.
+  accepted handshake in this account (Section 6.7), each in the account's
+  Chat bound to `room`. mimid always sends it. These are stored by the
+  time of the `Ack`; the copies for other local accounts, and the
+  Welcome for a local invitee, may be stored after it (Section 6.1 rule
+  4).
 
 Errors: `invalidArguments`; `forbidden`; the hub's refusals
 `wrongEpoch` (with `currentEpoch`), `notAllowed`, `invalidProposal`
@@ -1215,8 +1307,10 @@ without submitting it again (Section 5.7).
 
 `messageIds` ([* tstr], optional):
 : The `messageId`s of the stored messages the provider stored for the
-  accepted message in this account (Section 6.7). mimid always sends
-  it.
+  accepted message in this account (Section 6.7), each in the account's
+  Chat bound to `room`. mimid always sends it. These are stored by the
+  time of the `Ack`; the copies for other local accounts may be stored
+  after it (Section 6.1 rule 4).
 
 Errors: `invalidArguments`; the hub's refusals `notAllowed` and
 `epochTooOld` (with `currentEpoch`); `serverUnavailable`; `serverFail`.
@@ -1560,9 +1654,13 @@ Lists the account's Client records. No request fields.
 `clients` ([* client]):
 : Each record: `clientId` (tstr), its id, assigned by the provider and
   stable for the key; and `signatureKey` (bstr), the exact octets of the
-  client's SignaturePublicKey (RFC 9420 §5.1.1). mimid's `clientId` is
-  the base32 of the SHA-256 of the key, the last segment of the
-  `clientUri` it hands out for that client (Section 9.4).
+  client's SignaturePublicKey (RFC 9420 §5.1.1). Being a variable-size
+  vector, `signatureKey` begins with its length prefix (Section 2.2):
+  33 octets for an Ed25519 key, `0x20` then the key. mimid's `clientId`
+  is the lowercase unpadded base32 (RFC 4648 §6) of the SHA-256 of those
+  same octets, length prefix included, and is the last segment of the
+  `clientUri` it hands out for that client (Section 9.4; decision
+  mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).
 
 Errors: `serverFail`.
 
@@ -1963,8 +2061,8 @@ there is never a fifth.
 The messages of version 2, in CDDL (RFC 8610). The rules of Section 3.3
 apply on top of it: `any` covers only the CBOR the stream accepts. The
 keepalive floor of Section 13.1 is not expressible in CDDL. Each map
-may carry members not named here (`ext`), and a receiver also ignores
-members whose keys are not text.
+may carry members not named here (`ext`), whose keys are text like
+every other key (Section 3.3).
 
 ```cddl
 frame          = client-frame / provider-frame
@@ -1975,7 +2073,7 @@ version    = 2
 req-id     = uint
 room-id    = tstr          ; a MIMI room ID
 chat-id    = tstr
-message-id = tstr          ; sorts in storage order within a Chat
+message-id = tstr          ; unique, and sorts in storage order, within a Chat
 position   = tstr          ; opaque to the client
 ms         = uint          ; milliseconds since the UNIX epoch
 tls        = bstr          ; exact octets of an MLS or MIMI structure
@@ -2025,8 +2123,8 @@ ProviderHello = {
 
 rq = ( "v": version, "id": req-id )
 
-request = Subscribe / Send / Update / CreateRoom / Unbind / ReportAbuse
-        / FetchGroupInfo / FetchKeyMaterial / PublishKeyPackage
+request = Subscribe / Barrier / Send / Update / CreateRoom / Unbind
+        / ReportAbuse / FetchGroupInfo / FetchKeyMaterial / PublishKeyPackage
         / ListKeyPackages / DestroyKeyPackage / ListClients
         / DestroyClient / ListConsent / CreateConsent / UpdateConsent
         / DestroyConsent / ListChats / SetChatAccepted / Upload
@@ -2035,7 +2133,9 @@ request = Subscribe / Send / Update / CreateRoom / Unbind / ReportAbuse
 Subscribe = { rq, "t": "Subscribe",
   ? "since": position,
   ? "after": { * chat-id => message-id },   ; only without since
+  ? "fromNow": bool,                        ; only without both
   ext }
+Barrier = { rq, "t": "Barrier", ext }       ; on a subscribed connection
 Send = { rq, "t": "Send",
   "room": room-id, "message": tls,          ; MLSMessage
   ? "silent": bool, ext }
@@ -2092,8 +2192,9 @@ send-ack = ( "acceptedAt": ms, ? "frank": tls,
 update-ack = ( "acceptedAt": ms, ? "errorDescription": tstr,
                ? "messageIds": [* message-id] )
 create-room-ack = ( "chatId": chat-id )
-done-ack = ( )  ; Unbind, ReportAbuse, DestroyKeyPackage, DestroyClient,
-                ; UpdateConsent, DestroyConsent, SetChatAccepted
+done-ack = ( )  ; Barrier, Unbind, ReportAbuse, DestroyKeyPackage,
+                ; DestroyClient, UpdateConsent, DestroyConsent,
+                ; SetChatAccepted
 fetch-group-info-ack = ( "status": "success" / "notAuthorized"
                                    / "noSuchRoom",
                          "response": tls )      ; GroupInfoResponse
@@ -2359,6 +2460,16 @@ a461746953756273637269626561760262696408656166746572a1624331624d
 39
 ```
 
+A new client, from the account's current position, with no replay:
+
+```
+{"v": 2, "t": "Subscribe", "id": 1, "fromNow": true}
+```
+
+```
+a4617469537562736372696265617602626964016766726f6d4e6f77f5
+```
+
 A `Deliver`, and a `Position` carrying a member the CDDL does not name,
 which a receiver ignores:
 
@@ -2378,6 +2489,16 @@ a561746744656c69766572617602666368617449646243316666616e6f757442
 
 ```
 a4617468506f736974696f6e617602627a7a006573746174656431322e33
+```
+
+A `Barrier` on the subscribed connection (Section 6.8):
+
+```
+{"v": 2, "t": "Barrier", "id": 9}
+```
+
+```
+a36174674261727269657261760262696409
 ```
 
 A notice:
@@ -2741,6 +2862,12 @@ Shape differences a reader of the draft should know:
   `assetUrl` as a template (the `Upload` `Ack` gives the URL). It
   carried no `credentialTypes` either until bead mimid-1wgh.177.1.6
   added it to `ProviderHello`, with the draft's meaning.
+- `Barrier` (Section 6.8; decision mimid-1wgh.183) has no counterpart
+  in the draft: there each `Message/changes` call answered with every
+  change up to its `newState`, so every call was such a point.
+- `Subscribe` `fromNow` (Section 6.2; bead mimid-1wgh.177.1.38) has
+  none either: a JMAP client read the current `Message` state from any
+  `Message/get` without being sent the Messages.
 
 ### C.7. Questions Answered by Mark
 
@@ -2867,6 +2994,28 @@ instead (bead mimid-mm42), which changed the hello's shape, so `v` is 2
 in every message but the hellos, which keep their version 1 form.
 Version 1 is not spoken: nothing ran in production, so there is no
 fallback.
+
+### C.11. Changes Within Version 2
+
+A clean-room client written from this document alone (findings S1 to
+S16, 2026-12-02) found gaps and contradictions, which Mark settled on
+2026-12-02 (beads mimid-1wgh.177.1.25, mimid-1wgh.177.1.26,
+mimid-1wgh.177.1.38). They changed version 2 in place, without a new
+version number, because nothing deployed speaks it yet:
+
+- A map key that is not text is refused (Section 3.3), where Section 14
+  had said such members were ignored.
+- Section 5.1 says which malformed frames are answered with their `id`;
+  Section 4.3 rule 3 names an empty `versions`.
+- mimid's `clientId` hashes the SignaturePublicKey with its length
+  prefix (Section 10.1; decision mimid-1wgh.7.8, amended).
+- Only the sender's copy is promised stored at a `Send` or `Update`
+  `Ack` (Section 6.1 rule 4).
+- A `messageId` is unique within its Chat only (Section 6.1 rule 7).
+- `Barrier` (Section 6.8; decision mimid-1wgh.183) and `Subscribe`
+  `fromNow` (Section 6.2) were added. An older provider ignores
+  `fromNow` and replays the whole store, and answers `Barrier`
+  `badMessage` as an unknown `t` (Section 3.4).
 
 ## Appendix D. Later, If Needed
 

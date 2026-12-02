@@ -95,6 +95,7 @@ fn subscribe() {
             Op::Subscribe {
                 since: Some("12.3".to_owned()),
                 after: None,
+                from_now: None,
             },
         ),
     );
@@ -110,9 +111,41 @@ fn subscribe_after() {
             Op::Subscribe {
                 since: None,
                 after: Some(BTreeMap::from([("C1".to_owned(), "M9".to_owned())])),
+                from_now: None,
             },
         ),
     );
+}
+
+/// Bead mimid-1wgh.177.1.38: a Subscribe from the current position, with
+/// no replay.
+#[test]
+fn subscribe_from_now() {
+    client(
+        "subscribe-from-now.hex",
+        request(
+            1,
+            Op::Subscribe {
+                since: None,
+                after: None,
+                from_now: Some(true),
+            },
+        ),
+    );
+}
+
+/// Decision mimid-1wgh.183: `Barrier`, a request with no fields, whose
+/// `Ack` has none either.
+#[test]
+fn barrier() {
+    client("barrier.hex", request(9, Op::Barrier));
+    // {"v": 2, "t": "Ack", "id": 9}, as the ack of a Barrier.
+    let mut ack_bytes = vec![0xa3, 0x61, b't', 0x63];
+    ack_bytes.extend(b"Ack");
+    ack_bytes.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x09]);
+    let decoded = ProviderMessage::decode(&ack_bytes, |_| Some(OpKind::Barrier)).unwrap();
+    assert_eq!(decoded, ack(9, AckResult::Done));
+    assert_eq!(decoded.encode(), ack_bytes);
 }
 
 #[test]
@@ -605,4 +638,18 @@ fn any_key_order_decodes_to_the_same_message() {
     .concat();
     let decoded = ClientMessage::decode(&reversed).unwrap();
     assert_eq!(decoded.encode(), fixture("subscribe.hex"));
+}
+
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S2): a map key that is
+/// not a text string breaks §3.3, so the frame is refused at the CBOR
+/// layer, before its `id` is read, and is answered as a frame that does
+/// not decode (§5.1), not as a request.
+#[test]
+fn a_frame_with_an_integer_key_is_refused() {
+    let error = ClientMessage::decode(&fixture("list-chats-integer-key.hex")).unwrap_err();
+    assert_eq!(error.id, None);
+    assert_eq!(
+        error.error,
+        mimid_live::DecodeError::Cbor(mimid_live::cbor::CborError::NonTextKey)
+    );
 }

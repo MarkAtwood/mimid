@@ -142,6 +142,19 @@ pub(crate) struct Held {
     pub frank: Option<String>,
 }
 
+/// One Message in [`State::handled`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Handled {
+    /// The Message `id` of Chat `chat`.
+    InChat { chat: String, id: String },
+    /// A bare id, as a state saved before bead mimid-1wgh.177.1.26 holds
+    /// it: handled in whichever Chat has a Message of that id. mimid's
+    /// provider gives ids unique across the provider, so for it this
+    /// matched one Message, and still does.
+    Id(String),
+}
+
 /// The `agent_state` row. Holds no private key: those are in OpenMLS's
 /// tables only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,10 +203,13 @@ pub(crate) struct State {
     /// The JMAP Message state read up to, or none before the first poll.
     #[serde(default)]
     pub message_state: Option<String>,
-    /// The ids of the Messages after `message_state` already handled: a
-    /// poll interrupted part way does not handle them twice.
+    /// The Messages after `message_state` already handled, each by its
+    /// Chat and id: a poll interrupted part way does not handle them
+    /// twice. A `messageId` is unique within its Chat only
+    /// (docs/design/binary-live-stream.md §6.1 rule 7, §6.7; bead
+    /// mimid-1wgh.177.1.26). Read through [`State::was_handled`].
     #[serde(default)]
-    pub handled: Vec<String>,
+    pub handled: Vec<Handled>,
     /// The Message being handled when this agent committed a leave from
     /// inside it, and how many of its FanoutMessages were handled before:
     /// the transaction of a Message ends before that Commit is sent, and
@@ -269,6 +285,46 @@ fn one() -> u64 {
 }
 
 impl State {
+    /// Whether this device has never received and nothing names its
+    /// signature key yet: no position saved, no Message handled, no
+    /// KeyPackage published or key bound, no room, invite or held
+    /// message. No Message stored for the account can be for such a
+    /// device, so its first `Subscribe` may start at the account's
+    /// current position (`fromNow`, docs/design/binary-live-stream.md
+    /// §6.2; bead mimid-1wgh.177.1.38). A device that published a
+    /// KeyPackage before its first receive is not fresh, and is replayed
+    /// the account's store, so a Welcome made from that KeyPackage is not
+    /// passed over.
+    pub fn is_fresh(&self) -> bool {
+        self.message_state.is_none()
+            && self.handled.is_empty()
+            && self.last_handled.is_empty()
+            && self.in_progress.is_none()
+            && !self.signature_key_bound
+            && self.key_packages.is_empty()
+            && self.rooms.is_empty()
+            && self.group_rooms.is_empty()
+            && self.invites.is_empty()
+            && self.held.is_empty()
+            && self.awaiting_tree.is_empty()
+    }
+
+    /// Whether the Message `id` of Chat `chat` is in [`State::handled`].
+    pub fn was_handled(&self, chat: &str, id: &str) -> bool {
+        self.handled.iter().any(|handled| match handled {
+            Handled::InChat { chat: c, id: i } => c == chat && i == id,
+            Handled::Id(i) => i == id,
+        })
+    }
+
+    /// Records the Message `id` of Chat `chat` as handled.
+    pub fn mark_handled(&mut self, chat: &str, id: &str) {
+        self.handled.push(Handled::InChat {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+        });
+    }
+
     /// Adds an invite under the next number, and returns that number.
     pub fn push_invite(
         &mut self,
@@ -877,7 +933,8 @@ mod tests {
         );
         state.last_seen.insert(behind.to_owned(), 1_700_000_000_000);
         state.key_packages = vec!["k1".to_owned(), "k2".to_owned(), "k3".to_owned()];
-        state.handled = vec!["m1".to_owned(), "m2".to_owned()];
+        state.mark_handled("c1", "m1");
+        state.mark_handled("c1", "m2");
         state.invites.push(Invite {
             welcome: "aa".to_owned(),
             ratchet_tree: None,
@@ -1152,6 +1209,47 @@ mod tests {
             }
             assert!(!path.join(DATABASE_FILE).exists(), "{old}");
         }
+    }
+
+    /// Bead mimid-1wgh.177.1.26 (clean-room finding S8): a `messageId` is
+    /// unique within its Chat only (docs/design/binary-live-stream.md
+    /// §6.1 rule 7, §6.7), so a Message handled in one Chat does not make
+    /// another Chat's Message of the same id handled.
+    #[test]
+    fn a_message_is_handled_in_its_own_chat_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        state.mark_handled("C1", "M1");
+        assert!(state.was_handled("C1", "M1"));
+        assert!(!state.was_handled("C2", "M1"), "another Chat's M1");
+        assert!(!state.was_handled("C1", "M2"));
+    }
+
+    /// Bead mimid-1wgh.177.1.26: a state saved when `handled` held bare
+    /// ids still loads, and each such id counts as handled in any Chat,
+    /// which is what it meant then; what is saved now carries the Chat.
+    #[test]
+    fn a_state_with_handled_ids_of_no_chat_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        state.mark_handled("C1", "M1");
+        let mut record: serde_json::Value =
+            serde_json::from_str(&record_of(&state).unwrap()).unwrap();
+        assert_eq!(
+            record["handled"],
+            serde_json::json!([{"chat": "C1", "id": "M1"}]),
+            "saved with its Chat"
+        );
+        record["handled"] = serde_json::json!(["M0", {"chat": "C1", "id": "M1"}]);
+        let loaded: State = serde_json::from_value(record).unwrap();
+        assert!(loaded.was_handled("C1", "M0") && loaded.was_handled("C9", "M0"));
+        assert!(loaded.was_handled("C1", "M1") && !loaded.was_handled("C9", "M1"));
     }
 
     #[test]

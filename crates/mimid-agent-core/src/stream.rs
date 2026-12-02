@@ -737,13 +737,38 @@ impl Stream {
             .map_err(|error| method_error(method, &error))
     }
 
+    /// Sends `Barrier` on the current connection, if it is subscribed,
+    /// and waits for its `Ack`. The provider sends every `Deliver` of a
+    /// Message it stored before it received the request, and the
+    /// `Position` that covers them, before that `Ack`
+    /// (docs/design/binary-live-stream.md §6.8; decision mimid-1wgh.183),
+    /// and the reader puts them in the feed in the order they come, so
+    /// the next [`Stream::messages_since`] returns them. A connection that
+    /// is not subscribed needs none: the `Ack` of the `Subscribe` that
+    /// call sends is such a point already.
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        const WHAT: &str = "Barrier";
+        let connection = self.connection().await?;
+        if !lock(&connection.shared.feed).subscribed {
+            return Ok(());
+        }
+        connection
+            .call(WHAT, Op::Barrier)
+            .await?
+            .map(drop)
+            .map_err(|error| method_error(WHAT, &error))
+    }
+
     /// The Messages stored since `since` (every Message when `None`, or
     /// when the server cannot resume), as (id, body), and the new Message
-    /// state.
+    /// state. With `from_now` and no `since`, a new subscription replays
+    /// nothing and starts at the account's current position (`fromNow`,
+    /// docs/design/binary-live-stream.md §6.2; bead mimid-1wgh.177.1.38).
     pub async fn messages_since(
         &self,
         since: Option<&str>,
         after: &BTreeMap<String, String>,
+        from_now: bool,
     ) -> Result<(String, Vec<Fetched>), AgentError> {
         const WHAT: &str = "Subscribe";
         let mut connection = self.connection().await?;
@@ -755,14 +780,19 @@ impl Stream {
             if lock(&connection.shared.feed).subscribed {
                 connection = self.reconnect().await?;
             }
-            let first_after = if since.is_none() { Some(after) } else { None };
-            match subscribe(&connection, since, first_after).await? {
+            let from_now = from_now && since.is_none();
+            let first_after = if since.is_none() && !from_now {
+                Some(after)
+            } else {
+                None
+            };
+            match subscribe(&connection, since, first_after, from_now).await? {
                 Ok(()) => {}
                 // findings log F12: only what followed the last Message
                 // handled in each Chat.
                 Err(error) if error.code == code::CANNOT_RESUME && since.is_some() => {
                     connection = self.reconnect().await?;
-                    subscribe(&connection, None, Some(after))
+                    subscribe(&connection, None, Some(after), false)
                         .await?
                         .map_err(|error| method_error(WHAT, &error))?;
                 }
@@ -794,13 +824,14 @@ impl Stream {
     }
 }
 
-/// Sends `Subscribe` from `since`, or without it and with `after`, on
-/// `connection` and waits for its `Ack`, after which the replay is in the
-/// feed.
+/// Sends `Subscribe` from `since`, or without it and with `after`, or
+/// with `fromNow` and neither, on `connection` and waits for its `Ack`,
+/// after which the replay is in the feed.
 async fn subscribe(
     connection: &Connection,
     since: Option<&str>,
     after: Option<&BTreeMap<String, String>>,
+    from_now: bool,
 ) -> Result<Result<(), ErrorMessage>, AgentError> {
     {
         let mut feed = lock(&connection.shared.feed);
@@ -814,6 +845,7 @@ async fn subscribe(
             Op::Subscribe {
                 since: since.map(str::to_owned),
                 after: after.filter(|after| !after.is_empty()).cloned(),
+                from_now: from_now.then_some(true),
             },
         )
         .await?;

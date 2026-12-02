@@ -28,6 +28,9 @@
 //!    `Ack`; afterwards, on each change-bus event, the `Deliver`s of the
 //!    new Messages and a `Position` (decision mimid-1wgh.75), and a
 //!    `Changed` when the Chat, KeyPackage or Consent state moved.
+//!    `Barrier` is handled there too: the same pass, then its `Ack`
+//!    (decision mimid-1wgh.183). Neither counts toward
+//!    [`MAX_OUTSTANDING`].
 //! 5. The token is checked again before each request and each run of
 //!    `Deliver`s; once it fails the provider sends `Error` `unauthorized`
 //!    without `id` and closes. A revocation of the token
@@ -38,8 +41,9 @@
 //! A text frame, a frame over the limits ([`MAX_MESSAGE_BYTES`],
 //! [`MAX_REQUEST_BYTES`]), a frame that does not decode before the hello
 //! ends, or a second hello, ends the connection after an `Error`. A
-//! request that does not decode gets `Error` `badMessage` with its `id`
-//! when it has one.
+//! request that does not decode gets `Error` `badMessage`, with its `id`
+//! only when the frame passed the strict CBOR rules and has a uint `id`
+//! (docs/design/binary-live-stream.md §5.1; bead mimid-1wgh.177.1.25).
 //!
 //! # Limitations
 //!
@@ -372,6 +376,17 @@ struct Connection {
     keepalive: Keepalive,
 }
 
+/// Where a `Subscribe` starts (docs/design/binary-live-stream.md §6.2).
+enum Start {
+    /// `since`: the Messages that became visible after that position.
+    Since(String),
+    /// Neither `since` nor `fromNow`: every Message, after the one named
+    /// in `after` in each Chat it names.
+    Replay(Option<BTreeMap<String, String>>),
+    /// `fromNow`: none (bead mimid-1wgh.177.1.38).
+    Now,
+}
+
 /// The subscription of a connection: the last Message state sent and the
 /// last notice states.
 struct Subscription {
@@ -526,20 +541,37 @@ impl Connection {
             return false;
         }
         let id = request.id;
-        if let Op::Subscribe { since, after } = request.op {
-            if subscription.is_some() || (since.is_some() && after.is_some()) {
+        if let Op::Subscribe {
+            since,
+            after,
+            from_now,
+        } = request.op
+        {
+            let from_now = from_now.unwrap_or(false);
+            let refusal = if subscription.is_some() {
+                Some("one Subscribe per connection")
+            } else if since.is_some() && after.is_some() {
+                Some("since and after together")
+            } else if from_now && (since.is_some() || after.is_some()) {
+                // §6.2 (bead mimid-1wgh.177.1.38).
+                Some("fromNow with since or after")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
                 let mut answer = ErrorMessage::new(Some(id), code::BAD_MESSAGE);
-                answer.detail = Some(
-                    if subscription.is_some() {
-                        "one Subscribe per connection"
-                    } else {
-                        "since and after together"
-                    }
-                    .to_owned(),
-                );
+                answer.detail = Some(refusal.to_owned());
                 return self.sender.error(answer).await;
             }
-            return match self.subscribe(id, since.as_deref(), after.as_ref()).await {
+            let start = if from_now {
+                Start::Now
+            } else {
+                match since {
+                    Some(since) => Start::Since(since),
+                    None => Start::Replay(after),
+                }
+            };
+            return match self.subscribe(id, start).await {
                 Ok(Some(started)) => {
                     *subscription = Some(started);
                     true
@@ -547,6 +579,29 @@ impl Connection {
                 Ok(None) => true,
                 Err(()) => false,
             };
+        }
+        // §6.8 (decision mimid-1wgh.183): run the delivery step here, in
+        // the connection's own loop, so every Deliver and the Position it
+        // sends go out before the Ack, and nothing stored before this
+        // frame arrived is left for a later pass.
+        if request.op == Op::Barrier {
+            let Some(subscription) = subscription.as_mut() else {
+                let mut answer = ErrorMessage::new(Some(id), code::INVALID_ARGUMENTS);
+                answer.detail = Some("no Subscribe on this connection".to_owned());
+                return self.sender.error(answer).await;
+            };
+            if !self.follow(subscription).await {
+                return false;
+            }
+            return self
+                .sender
+                .send(&ProviderMessage::Ack(mimid_live::Ack {
+                    v: VERSION,
+                    id,
+                    result: AckResult::Done,
+                    extra: Vec::new(),
+                }))
+                .await;
         }
         if self.outstanding.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
             self.outstanding.fetch_sub(1, Ordering::SeqCst);
@@ -584,13 +639,11 @@ impl Connection {
     /// `Ok(None)` after an `Error` answer, or `Err(())` if the client is
     /// gone. Without `since`, every Message, except in a Chat named in
     /// `after` the Messages up to the id given for it (findings log F12:
-    /// ids sort in the order the Messages were stored, F2).
-    async fn subscribe(
-        &self,
-        id: u64,
-        since: Option<&str>,
-        after: Option<&BTreeMap<String, String>>,
-    ) -> Result<Option<Subscription>, ()> {
+    /// ids sort in the order the Messages were stored, F2). With
+    /// `fromNow`, none: the position is the account's current one, read
+    /// in the same transaction as an empty list of Messages (§6.2; bead
+    /// mimid-1wgh.177.1.38).
+    async fn subscribe(&self, id: u64, start: Start) -> Result<Option<Subscription>, ()> {
         let projection = &self.state.0.projection;
         let fail = |e: &(dyn std::error::Error + 'static)| {
             tracing::error!(
@@ -600,22 +653,25 @@ impl Connection {
             );
             ErrorMessage::new(Some(id), code::SERVER_FAIL)
         };
-        let replay = match since {
-            None => projection
-                .messages(&self.account, None)
-                .await
-                .map(|(state, mut rows)| {
-                    if let Some(after) = after {
-                        rows.retain(|row| {
-                            after
-                                .get(&row.chat_id)
-                                .is_none_or(|last| row.message_id > *last)
-                        });
-                    }
-                    (state, rows)
-                }),
-            Some(since) => match projection
-                .message_changes_since(&self.account, since, None, false)
+        let replay = match start {
+            Start::Now => projection.messages(&self.account, Some(&[])).await,
+            Start::Replay(after) => {
+                projection
+                    .messages(&self.account, None)
+                    .await
+                    .map(|(state, mut rows)| {
+                        if let Some(after) = after {
+                            rows.retain(|row| {
+                                after
+                                    .get(&row.chat_id)
+                                    .is_none_or(|last| row.message_id > *last)
+                            });
+                        }
+                        (state, rows)
+                    })
+            }
+            Start::Since(since) => match projection
+                .message_changes_since(&self.account, &since, None, false)
                 .await
             {
                 Ok(Some(changes)) => projection
