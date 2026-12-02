@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.177.1.44",
+  "title": "Server key_package_change log is never pruned; each last-resort hand-out now adds two rows",
+  "description": "Found merging 40-S2s (658fbde7): claim_key_packages logs a last-resort hand-out as removed+stored so the KeyPackage state moves (§9.4). Nothing deletes old key_package_change rows (grep finds no prune), so the table grows with every publish, destroy and now every hand-out. Prune rows older than any position a connection could still resume from (cannotResume bounds it), or compact per account.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T20:19:26.283890048Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T20:19:26.283890048Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.44",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T20:19:26.352282846Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
