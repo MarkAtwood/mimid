@@ -15,7 +15,10 @@
 //! the same draft-atwood-jmap-chat-mimi-00 `senderMsgId`, and refuses a
 //! `timestamp` above [`notify::MAX_FANOUT_TIMESTAMP`] (decision
 //! mimid-1wgh.12.26). A Welcome makes members of the local users holding a
-//! claim on one of its KeyPackageRefs (decision mimid-1wgh.7.7). Users read
+//! claim on one of its KeyPackageRefs (decision mimid-1wgh.7.7), from just
+//! after the Commit it accompanies, so that a message of the new epoch
+//! stored before the Welcome is not hidden from them (bead
+//! mimid-1wgh.177.1.34). Users read
 //! the log through [`Follower::rooms`] and [`Follower::events`], and learn
 //! of new events through [`Follower::subscribe`] and of relayed joins and
 //! leavings through [`Follower::subscribe_membership`].

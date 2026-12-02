@@ -639,7 +639,8 @@ async fn note_position(
 
 /// Inserts `message` in `tx` unless the room has its inner message or its
 /// `senderMsgId` already (or, from migration 0003, its hash), with
-/// its Welcome refs and the memberships and Chats they grant. Returns the
+/// its Welcome refs and the memberships and Chats they grant, starting
+/// where [`welcome_membership_start`] says. Returns the
 /// new event's sequence number, or `None` for a duplicate.
 async fn insert_fanout(
     tx: &mut Transaction<'_, Sqlite>,
@@ -668,6 +669,11 @@ async fn insert_fanout(
     let Some(seq) = seq else {
         return Ok(None);
     };
+    let since_seq = if message.welcome_refs.is_empty() {
+        seq
+    } else {
+        welcome_membership_start(tx, room_id, message.hub_timestamp, seq).await?
+    };
     for key_package_ref in &message.welcome_refs {
         // A Welcome may name a ref twice; the second adds nothing.
         sqlx::query("INSERT OR IGNORE INTO welcome_ref (event_seq, key_package_ref) VALUES (?, ?)")
@@ -688,7 +694,7 @@ async fn insert_fanout(
             )
             .bind(room_id)
             .bind(&user_uri)
-            .bind(seq)
+            .bind(since_seq)
             .bind(received_at)
             .execute(&mut **tx)
             .await?;
@@ -696,6 +702,41 @@ async fn insert_fanout(
         }
     }
     Ok(Some(seq))
+}
+
+/// The first seq a membership granted by the Welcome stored at
+/// `welcome_seq` shows (bead mimid-1wgh.177.1.34): just after the Commit
+/// it accompanies, if that is stored before it, and otherwise the Welcome
+/// itself.
+///
+/// The provider stores a local user's accepted message at once
+/// (`Follower::store_accepted`, decision mimid-1wgh.7.30), while a Welcome comes only through the hub's fanout.
+/// A message of the new epoch, sent once its sender holds the Commit, can
+/// therefore be stored between the Commit and the Welcome; started at the
+/// Welcome, the membership would hide it from the joiner for good. The
+/// joiner's agent holds what comes before the Welcome and replays it once
+/// it joins.
+///
+/// The Commit is the latest one before the Welcome with the Welcome's
+/// hub timestamp: the hub stamps both FanoutMessages with the Commit's
+/// accepted time (protocol-07 §5.5). Never later than `welcome_seq`, so
+/// a hub that stamps them differently leaves the start where it was.
+async fn welcome_membership_start(
+    tx: &mut Transaction<'_, Sqlite>,
+    room_id: &str,
+    hub_timestamp: u64,
+    welcome_seq: i64,
+) -> Result<i64, StoreError> {
+    let commit: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(seq) FROM follower_event \
+         WHERE room_id = ? AND kind = 'commit' AND hub_timestamp = ? AND seq < ?",
+    )
+    .bind(room_id)
+    .bind(to_sql_int(hub_timestamp)?)
+    .bind(welcome_seq)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(commit.map_or(welcome_seq, |commit| commit + 1))
 }
 
 /// The Message id for an event stored at `received_at`: a new ULID of that
