@@ -299,6 +299,13 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
         room_id_prefix: format!("mimi://{}/r/", state.0.hub.domain()),
         hub_sender: state.0.hub_sender.clone(),
         cipher_suites: CIPHER_SUITES.iter().map(|s| u64::from(*s)).collect(),
+        // What the upload check accepts; a server without KeyPackages
+        // accepts none and says nothing (bead mimid-1wgh.177.1.6).
+        credential_types: state
+            .0
+            .key_packages
+            .as_deref()
+            .map(crate::follower::key_packages::KeyPackages::credential_types),
         max_key_packages: state.0.max_key_packages,
         max_key_package_lifetime: Some(MAX_KEY_PACKAGE_LIFETIME),
         max_message_bytes: MAX_MESSAGE_BYTES as u64,

@@ -44,14 +44,23 @@ async fn fixture(max_key_packages: u64) -> Fixture {
 }
 
 async fn fixture_with(max_key_packages: u64, max_clients: Option<u64>) -> Fixture {
+    fixture_from(max_key_packages, |k| k.with_max_clients(max_clients)).await
+}
+
+/// A fixture whose KeyPackages are `configure`d from the defaults.
+async fn fixture_from(
+    max_key_packages: u64,
+    configure: impl FnOnce(KeyPackages) -> KeyPackages,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let account = store.create_account(&domain(), ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
-    let key_packages = Arc::new(
-        KeyPackages::new(store.clone(), domain(), Arc::new(FixedClock(now_ms())))
-            .with_max_clients(max_clients),
-    );
+    let key_packages = Arc::new(configure(KeyPackages::new(
+        store.clone(),
+        domain(),
+        Arc::new(FixedClock(now_ms())),
+    )));
     let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(now_ms())))
         .with_key_packages(Arc::clone(&key_packages));
     let mut options = StreamOptions::default();
@@ -385,6 +394,26 @@ async fn the_hello_states_max_clients() {
         let f = fixture_with(10, max).await;
         assert_eq!(f.live().await.hello.max_clients, expected);
     }
+}
+
+/// Bead mimid-1wgh.177.1.6: `ProviderHello` states as `credentialTypes`
+/// the types the upload check accepts, basic and did_webvh under the
+/// server's code points: the draft's suggested 0x0008 by default, and
+/// the configured one otherwise.
+#[tokio::test]
+async fn the_hello_states_the_accepted_credential_types() {
+    let f = fixture(10).await;
+    assert_eq!(
+        f.live().await.hello.credential_types,
+        Some(vec![0x0001, 0x0008])
+    );
+    assert_eq!(f.key_packages.credential_types(), vec![0x0001, 0x0008]);
+    let code_points = mimi_mls::mls_didwebvh::CodePoints::new(0xf008, 0xf014).unwrap();
+    let f = fixture_from(10, |k| k.with_did_webvh(code_points)).await;
+    assert_eq!(
+        f.live().await.hello.credential_types,
+        Some(vec![0x0001, 0xf008])
+    );
 }
 
 /// Clean-room finding C4: `ProviderHello` states maxKeyPackageLifetime, a

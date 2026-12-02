@@ -48,6 +48,15 @@
 # (8454144). No test compares a fixture with what mimid's provider sends,
 # so the bytes stay as encoded (bead mimid-1wgh.177.1.9).
 #
+# provider-hello-credential-types.hex was added on 2026-12-01 from the
+# CDDL's credentialTypes (bead mimid-1wgh.177.1.6): the lines of
+# provider-hello.hex, its map head changed by hand from ae (14 pairs) to
+# af (15), with the key "credentialTypes" and the array [1, 8] written by
+# hand after maxKeyPackages, the place the core deterministic order gives
+# them. cbor2 6.3.0, in a venv outside the repository, decoded it and
+# encoded it again to the same bytes (../oracle/cbor2_check.out, the
+# other files' lines unchanged).
+#
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes.
 #
@@ -66,6 +75,7 @@
 #   dfadeaffe0834c89484125fb92cc0f07b8a693dc42cacd95bff71c8ccd6d5360  position-unknown-member.hex
 #   12eae7287aa0b802731320434c6020f4516ec51e4374fc70486bc587bbbab3af  provider-hello.hex
 #   0a44c142eb9b22e5c5276c3c94729e56e4ccdd4af5020f47d71981f648f12b13  provider-hello-keepalive.hex
+#   15328ceee98946a0d3d61317c8957af26d4a8b80bd8e30cc7d8d1ffc00826608  provider-hello-credential-types.hex
 #   38831155dd165e5505d703638917335f0b455088a43e90db7dc4796f9fea0638  provider-hello-max-clients.hex
 #   fa22a70823ded903c750e26e98ff74e1147ebc107a007cb37dbac772dbe450c7  provider-hello-max-kp-lifetime.hex
 #   14f7167f3f7c59358640ab9120f86c285216e5c0c29695478c25c1102e1066e0  provider-hello-retention.hex
@@ -75,4 +85,4 @@
 #   621d72a7acaaaac744e1705123d9ae5733c6fecfaa599f9997e81ae746638ad1  subscribe-after.hex
 #   7edfcc14826051d9652aa42963e790f8e6add2808fa6fea605df1a9aab3f50dd  update-consent.hex
 #   03c559c084749c2f31a9c584e740fc646fd0e94e450a683b58c91edade53b125  oracle/cbor2_check.py
-#   89fd2db2c54f9744e1ee8de9e0c4bde368ac9801d0c1eb80607e8949f5453ab9  oracle/cbor2_check.out
+#   89612abf828b732f4aed6e483cea78c675a4215ca3edd802b1e7e0ff27be8264  oracle/cbor2_check.out
