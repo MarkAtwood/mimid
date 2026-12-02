@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.120",
+  "title": "wg: protocol-07 editorial PR: RFC 6125 -\u003e RFC 9525 (§4.1), '201 Accepted' -\u003e '201 Created' and the 'does not contain' wording (§5.5), SubmitResponseCode success(0) (§5.4)",
+  "description": "Queue item A1+A2 (mimid-1wgh.37 design). protocol-07 L984 cites RFC 6125, replaced by RFC 9525. §5.5 L2111-2117 says '201 Accepted' (201 is Created) and 'If the hub server does not contain an HTTP 201 response code'. A2 (.37.118 tail) is prepared as branch submit-response-success, fd140d3, in ~/PROJECT/IETF-wg/mimi-protocol, unpushed. One PR; mention #187 in the body, do not resend it. Send only with Mark's OK.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T22:43:13.968760232Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T22:43:13.968760232Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.120",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-02T22:43:14.041809749Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

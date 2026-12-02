@@ -1,0 +1,23 @@
+{
+  "id": "mimid-1wgh.177.1.45",
+  "title": "Agent skips an attachment fetch whose contentHash matches ciphertext it already fetched",
+  "description": "Mark 2026-12-02. mimi-content-10 §4.5: ExternalPart's contentHash (hashAlg) covers the content as stored at the URL, the ciphertext when encAlg is not zero. Each send encrypts with a fresh key, so this only matches when the same ExternalPart comes again: a forwarded message, the same message in two rooms, a retry. Today the agent's blob store dedupes by plaintext SHA-256 but only after downloading. Keep an index of fetched ciphertext hashes (hashAlg, contentHash) -\u003e blob id; before FetchAsset, if the pair is known and the blob is still held, reuse it (still decrypt-check against this part's key, nonce and aad, or map ciphertext hash -\u003e plaintext blob only when key/nonce also match). Not convergent encryption (rejected: confirmation-of-file attack). No upload dedup: protocol-07 leaves upload out of scope. Test: a forwarded attachment is not fetched twice (request counter) and opens.",
+  "notes": "Mark 2026-12-02, added: sender-side reuse. The sending agent keeps plaintext SHA-256 -\u003e its earlier upload's ExternalPart (url, key, nonce, aad, expires, contentHash). Sending the same file again before that upload expires reuses the ExternalPart and uploads nothing; receivers then hit the contentHash skip above. Safe: same key+nonce with identical plaintext gives identical ciphertext. Cost: the server can see one blob fetched for two conversations. Test: resending a file sends no Upload (request counter) and the receiver sends no second FetchAsset.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T22:33:03.810354417Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T22:35:48.090974922Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.45",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T22:33:03.861152132Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

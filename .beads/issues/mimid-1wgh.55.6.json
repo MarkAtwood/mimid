@@ -13,8 +13,7 @@
     "protocol",
     "hub",
     "interop",
-    "spec",
-    "wg"
+    "spec"
   ],
   "dependencies": [
     {

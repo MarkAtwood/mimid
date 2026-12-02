@@ -13,8 +13,7 @@
     "protocol",
     "follower",
     "interop",
-    "spec",
-    "wg"
+    "spec"
   ],
   "dependencies": [
     {

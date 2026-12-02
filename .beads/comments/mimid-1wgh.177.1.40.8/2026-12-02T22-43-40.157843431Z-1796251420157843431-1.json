@@ -1,0 +1,7 @@
+{
+  "id": "1796251420157843431-1",
+  "issue_id": "mimid-1wgh.177.1.40.8",
+  "author": "Mark Atwood",
+  "text": "Backoff addition (Mark, via coordinator): 4099f341 adds mimid_agent_core::backoff (exponential, capped, equal jitter, retryAfter as floor) used by stream reconnect, bulk reopen after failed open, rateLimited resends and attachment retries. Regression tests: retry::tests::the_wait_is_jittered..., provider::tests::rate_limited_waits_are_jittered_and_bounded, stream::tests::failed_bulk_opens_back_off (each failed before).",
+  "created_at": "2026-12-02T22:43:40.157843431Z"
+}

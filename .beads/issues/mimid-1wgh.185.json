@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.185",
+  "title": "wg: PR optional plaintext content identifiers into draft-ietf-mimi-content ExternalPart (sha-256, git, IPFS)",
+  "description": "Mark 2026-12-02. mimi-content-10 §4.5 ExternalPart has only contentHash over the stored ciphertext, so a receiver cannot tell it already holds a file until it downloads and decrypts. Proposal: an optional list of identifiers of the PLAINTEXT, carried inside the end-to-end encrypted message (only members who receive the file see them), so a receiving client can check what it already has (local store, S3, git, IPFS) and skip the fetch.\n\nMore than one, because stores name content differently: a plain SHA-256 of the bytes (local stores, S3 checksums; RFC 6920 ni URI, ni:///sha-256;..., which fits mimi-content's existing use of the IANA Named Information hash registry); a git object id, which hashes 'blob \u003clen\u003e\\0' + bytes, not the bytes (gitoid URI as used by OmniBOR, gitoid:blob:sha256:...); an IPFS CID, which is a multihash of the UnixFS DAG and equals a hash of the bytes only for single-block raw files. Sketch: contentIds: [* tstr], each a URI naming its scheme; receivers ignore schemes they do not know.\n\nWhy not convergent encryption or server dedup: a server that can match plaintext hashes can confirm who holds a file. Identifiers inside the E2E message reveal nothing the recipient does not get anyway. Security consideration to write: a sender can lie (an identifier that does not match the file), so a receiver that reuses a local copy MUST trust the sender as much as for the file itself, or verify the local copy against contentHash after re-encrypting is not possible, so: reuse only by identifiers the receiver's store verified itself, and treat a mismatch as the sender's assertion.\n\nPer don't-flood-upstream: draft text here first; send only with Mark's OK; no JMAP mention. Pairs with mimid bead .177.1.45 (local skip and sender reuse).",
+  "notes": "Correction to the security paragraph above, which was muddled. Two real considerations: (1) Mismatch: a sender can list identifiers of file X while attaching Y; a receiver that reuses its local X shows X. The sender could have sent X anyway, so this is no worse than the sender's own choice of content, but a receiver should label reused content as matched by identifier. (2) Confirmation of a file by fetch skipping: a sender colluding with the asset server lists the identifier of a file it guesses the receiver holds; if no FetchAsset arrives, the receiver holds it. Mitigations to discuss: always fetch (loses the saving), fetch only when the receiver's policy allows skipping for that sender (e.g. room members it trusts), or fetch a cover request. Same applies to mimid bead .177.1.45's contentHash skip, but there the hash is of ciphertext the receiver fetched before, so it reveals only that it saw that same message, which the server already knows.\nMark 2026-12-02: this goes as a PR into the mimi-content draft (like the catch-up PR, mimid-1wgh.37.104.17). Steps: find the WG's content draft repository and contribution rules; draft the PR text and a short issue; Mark reviews; send only with his OK.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T22:35:48.294619037Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T22:37:05.217388071Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.185",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-02T22:35:48.39504576Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -12,8 +12,7 @@
   "labels": [
     "protocol",
     "interop",
-    "spec",
-    "wg"
+    "spec"
   ],
   "dependencies": [
     {
