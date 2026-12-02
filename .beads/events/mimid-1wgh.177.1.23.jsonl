@@ -1,1 +1,2 @@
 {"id":"01a235ac-3318-7738-910e-1d70adbfed9d","issue_id":"mimid-1wgh.177.1.23","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-02T07:33:27.44847495Z"}
+{"id":"01a2378d-b073-779a-8f6e-f878ceaab905","issue_id":"mimid-1wgh.177.1.23","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed; private-items rustdoc has no warnings","created_at":"2026-12-02T16:19:22.355499284Z"}
