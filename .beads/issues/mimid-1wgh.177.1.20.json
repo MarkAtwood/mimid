@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.20",
   "title": "A participant alone in a room who leaves processes no Commit and so never sends Unbind",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:08:54.883112793Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T07:08:54.883112793Z",
+  "updated_at": "2026-12-02T08:22:33.753793115Z",
+  "started_at": "2026-12-02T08:22:33.753793115Z",
+  "lease_expires_at": "2026-12-02T08:27:33.753793115Z",
+  "heartbeat_at": "2026-12-02T08:22:33.753793115Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.20",

@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.27",
   "title": "mimid vs spec from cleanroom: S10 Changed[Chat] after every stored message (§7 says none needed); S11 no subscribe-from-now and bogus since 0.0.0 accepted; S15 upload cap rateLimited without retryAfter (§5.6 SHOULD)",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:34:55.737506851Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T07:34:55.737506851Z",
+  "updated_at": "2026-12-02T08:22:34.02440801Z",
+  "started_at": "2026-12-02T08:22:34.02440801Z",
+  "lease_expires_at": "2026-12-02T08:27:34.02440801Z",
+  "heartbeat_at": "2026-12-02T08:22:34.02440801Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.27",
