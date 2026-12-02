@@ -1,7 +1,7 @@
 {
   "id": "mimid-1wgh.177.1.5",
   "title": "jmap-mimi-cleanroom: port to the live stream from the rewritten spec alone, or retire",
-  "notes": "Mark, 2026-12-02: 'go': port jmap-mimi-cleanroom to the live stream, written from docs/design/binary-live-stream.md alone. Not pushed.",
+  "notes": "WIP at handoff: ~/PROJECT/jmap-mimi-cleanroom 43613cf (not pushed). Stream client written from the spec alone (src/stream.ts, src/cbor.ts strict). s1, s2 (with mimid-agent over IRC), s3 pass against mimid main 528f4968; npm test 30 pass. NOT DONE: s4, s6 unported (tsc fails on them and on bisect-update.ts, dump-km.ts), s5 ported not run, stream-probe scenario not written, README. Commit body and agent report list exact next steps; scripts/servers.sh and scripts/agent.sh start the servers. Findings S1-S9 in its FINDINGS.md: notably S2 (§3.3 vs §14 on non-text map keys contradict), S4 (ListClients signatureKey octets vs mimid clientId hashing without the length prefix), S5 (Update Ack before invitee's Welcome is stored), S7 (§13 keepalive timing differs from operating.md/agent.md).",
   "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
@@ -9,7 +9,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T00:09:52.394216616Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T06:56:31.935299809Z",
+  "updated_at": "2026-12-02T07:09:30.68481346Z",
   "started_at": "2026-12-02T06:56:31.935299809Z",
   "lease_expires_at": "2026-12-02T07:01:31.935299809Z",
   "heartbeat_at": "2026-12-02T06:56:31.935299809Z",
