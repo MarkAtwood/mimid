@@ -56,6 +56,33 @@ use tracing_subscriber::{EnvFilter, Layer as _};
 /// The environment variable that selects the log output format.
 pub const LOG_FORMAT_VAR: &str = "MIMID_LOG_FORMAT";
 
+/// Targets whose TRACE events carry secrets, each capped at DEBUG
+/// whatever `RUST_LOG` says ([`cap_secret_bearing`]). tungstenite writes
+/// every WebSocket frame's payload at TRACE (`received frame`, `writing
+/// frame`), and the live stream's `ClientHello` carries the bearer token
+/// (AGENTS.md: secrets never reach logs). Its DEBUG events say only that
+/// a handshake ended or a close frame came, with its reason.
+pub const SECRET_BEARING_TARGETS: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
+
+/// `directives`, as `RUST_LOG` spells them, with each of
+/// [`SECRET_BEARING_TARGETS`] capped at DEBUG. The caps come last, so
+/// they replace a directive for the same target the operator gave; a
+/// directive naming a more specific target under one of them (such as
+/// `tungstenite::protocol=trace`) is not overridden, and is the
+/// operator's explicit choice.
+#[must_use]
+pub fn cap_secret_bearing(directives: &str) -> String {
+    let mut capped = directives.trim().trim_end_matches(',').to_owned();
+    for target in SECRET_BEARING_TARGETS {
+        if !capped.is_empty() {
+            capped.push(',');
+        }
+        capped.push_str(target);
+        capped.push_str("=debug");
+    }
+    capped
+}
+
 /// A log output format, chosen by [`LOG_FORMAT_VAR`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -301,7 +328,7 @@ pub mod testing {
     }
 
     #[derive(Clone, Default)]
-    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    pub struct Buffer(pub Arc<Mutex<Vec<u8>>>);
 
     impl Write for Buffer {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -397,6 +424,45 @@ mod tests {
 
     /// An event without `name:` has no `event` key, and an event outside
     /// any span has no `spans` key.
+    /// A TRACE frame of the WebSocket layer, which carries the bearer
+    /// token of a `ClientHello`, is not written even under `RUST_LOG=trace`
+    /// once the directives are capped; mimid's own TRACE events are, and
+    /// so is the layer's DEBUG.
+    #[test]
+    fn secret_bearing_targets_are_capped_at_debug() {
+        assert_eq!(
+            cap_secret_bearing("trace"),
+            "trace,tungstenite=debug,tokio_tungstenite=debug"
+        );
+        assert_eq!(
+            cap_secret_bearing(""),
+            "tungstenite=debug,tokio_tungstenite=debug"
+        );
+        for directives in ["trace", "tungstenite=trace", "info,tungstenite=trace,"] {
+            let capped = cap_secret_bearing(directives);
+            let buffer = testing::Buffer::default();
+            let writer = buffer.clone();
+            let subscriber = json_subscriber(EnvFilter::new(&capped), move || writer.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::trace!(target: "tungstenite::protocol::frame", "received frame SECRET");
+                tracing::trace!(target: "tokio_tungstenite::compat", "SECRET");
+                tracing::debug!(target: "tungstenite::protocol", "Received close frame");
+                tracing::trace!(target: "mimid_server::stream", "ours");
+            });
+            let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+            assert!(!text.contains("SECRET"), "{directives}: {text}");
+            assert!(
+                text.contains("Received close frame"),
+                "{directives}: {text}"
+            );
+            assert_eq!(
+                text.contains("ours"),
+                directives.starts_with("trace"),
+                "{directives}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn json_line_of_unnamed_event_has_no_event_key() {
         let got = lines(|| tracing::debug!(count = 3_u64, "counted"));
