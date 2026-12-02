@@ -112,6 +112,8 @@ pub struct Store {
     wake: Arc<Notify>,
     /// The agent's live stream wake-up ([`Store::stream_wake`]).
     stream_wake: Arc<Notify>,
+    /// The agent's requests that need no agent ([`Store::provider`]).
+    provider: mimid_agent_core::ProviderHandle,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
     /// The blobs of messages deleted at their expiry, with when, which go
@@ -149,9 +151,11 @@ impl Store {
         let database = agent.database_path().to_owned();
         let state_lock = agent.state_lock();
         let stream_wake = agent.stream_wake();
+        let provider = agent.provider_handle();
         Self {
             state_lock,
             stream_wake,
+            provider,
             database,
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
@@ -452,6 +456,16 @@ impl Store {
     #[must_use]
     pub fn stream_wake(&self) -> Arc<Notify> {
         Arc::clone(&self.stream_wake)
+    }
+
+    /// The agent's requests to its provider that change no MLS state,
+    /// outbox or journal (`Agent::provider_handle`), taken when the store
+    /// was made, so a caller makes them without the agent's lock (bead
+    /// mimid-1wgh.177.1.40). What they return is applied to the agent
+    /// under its lock.
+    #[must_use]
+    pub fn provider(&self) -> &mimid_agent_core::ProviderHandle {
+        &self.provider
     }
 
     /// Wakes whatever waits on [`Store::sync_wanted`].

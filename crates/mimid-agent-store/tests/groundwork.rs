@@ -1597,3 +1597,23 @@ async fn a_blocked_persons_message_is_dropped_on_receive() {
     alice.send_text(&room, "after the unblock").await.unwrap();
     until_store(&bob, &changes, |s| key_of(s, "after the unblock").is_some()).await;
 }
+
+/// Bead mimid-1wgh.177.1.40.2: the store's provider handle answers while
+/// the store's agent lock is held, as by a sync or a send.
+#[tokio::test]
+async fn the_provider_handle_answers_while_the_agent_is_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    let held = alice.agent().lock().await;
+    let within = Duration::from_secs(10);
+    tokio::time::timeout(within, alice.provider().chats())
+        .await
+        .expect("ListChats did not answer")
+        .unwrap();
+    tokio::time::timeout(within, alice.provider().key_package_ids())
+        .await
+        .expect("ListKeyPackages did not answer")
+        .unwrap();
+    drop(held);
+}
