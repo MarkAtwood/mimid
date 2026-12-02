@@ -1063,3 +1063,57 @@ async fn an_announcement_handle_outlives_a_restart() {
         .expect("the restarted provider announced the event it stored");
     assert_eq!(room_id, ROOM_ID);
 }
+
+/// Bead mimid-1wgh.177.1.28: consent is asked before the target is added,
+/// so it cannot wait for the target's KeyPackages. alice@a asks bob@b,
+/// who has an account at b but has published nothing; b knows him
+/// (protocol-07 §5.7: 404 only when the targetUri is unknown) and takes
+/// the request, which bob then sees. A user b has no account or client
+/// for is still unknown.
+#[tokio::test]
+async fn consent_reaches_a_remote_user_with_no_key_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Provider::bind("a.example", dir.path()).await;
+    let mut b = Provider::bind("b.example", dir.path()).await;
+    let (a_peers, b_peers) = (peers(&b), peers(&a));
+    a.boot(&a_peers).await;
+    b.boot(&b_peers).await;
+    let alice_client = Client::open(&a, ALICE).await;
+    let bob_client = Client::open(&b, BOB).await;
+    let request = |target: &str| Op::CreateConsent {
+        requester_uri: text(ALICE).to_owned(),
+        target_uri: target.to_owned(),
+        room: None,
+        requested: None,
+        decision: None,
+    };
+
+    let answer = alice_client
+        .call(request(text(BOB)))
+        .await
+        .expect("b knows bob before he publishes a KeyPackage");
+    let AckResult::CreateConsent { record } = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(record.requested, "{record:?}");
+    let AckResult::ListConsent { records, .. } = bob_client.ok(Op::ListConsent).await else {
+        panic!("ListConsent");
+    };
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].requester_uri, text(ALICE));
+    assert_eq!(records[0].target_uri, text(BOB));
+    assert!(records[0].requested);
+    assert_eq!(records[0].decision, None);
+
+    let refused = alice_client
+        .refused(request("mimi://b.example/u/nobody"))
+        .await;
+    assert_eq!(refused.code, "invalidProperties", "{refused:?}");
+    let properties: Vec<&str> = refused
+        .properties
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(properties, ["targetUri"]);
+}

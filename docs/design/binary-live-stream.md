@@ -1759,6 +1759,10 @@ record as if it had sent and received the entry.
   sets `requested` to false.
 - It MAY destroy a record whose `requested` is false and whose
   `decision` is null.
+- It answers 404 only for a user it does not know: one with neither an
+  account nor a client. A user who has an account but has not yet
+  published a KeyPackage is known, because consent is asked before the
+  user is added (bead mimid-1wgh.177.1.28).
 
 When the provider answers a key material request for the user from a
 user of another provider (Section 9.4), a record with the user as
