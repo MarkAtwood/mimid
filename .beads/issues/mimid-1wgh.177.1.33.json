@@ -1,0 +1,21 @@
+{
+  "id": "mimid-1wgh.177.1.33",
+  "title": "Possible hang: mimid-agent-store expiry::deletions_survive_a_restart_and_a_failed_save sat \u003e13 min at ~0% CPU under machine load (passes alone in 4 s): look for a deadlock or an unbounded wait",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T08:18:08.55518952Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T08:18:08.55518952Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.33",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T08:18:10.395834418Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
