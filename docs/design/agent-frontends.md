@@ -1246,12 +1246,18 @@ From docs/irc-lessons.md "Must do":
   know gets 421; a verb it knows and cannot apply gets the numeric that
   says so, by class below.
 - **Flood control**: none on loopback.
-- **The `mimid` service nick** (INVENTED, NOT FROM SPEC, documented in the
-  crate): `allow <nick|uri|user@domain>`, `deny <nick|uri|user@domain>`,
-  `invites`, `join <number>`, `create <name>`, `leave #c`,
-  `remove #c <nick>` (the user leaves the participant list),
-  `report <msgid> [reason]`, `help`. These are what IRC has no command
-  for (question 5).
+- **The `mimid` service nick** (INVENTED, NOT FROM SPEC): what IRC has no
+  command for, among them `allow <nick|uri|user@domain>`,
+  `deny <nick|uri|user@domain>` (§7.5), `invites`, `report #c <msgid>...
+  [reason]` and `help`; the full list is the table in
+  crates/mimid-agent-irc/src/service.rs and `/msg mimid help`. The
+  `join <number>`, `create <name>` and `leave #c` that this bullet listed
+  before §7 were never built, since §7 gave each to an IRC verb: JOIN of
+  an unknown name hosts the room and PART leaves it (§7.1), and JOIN of
+  `#<channel>` or `&invite-<number>` accepts an invite (§7.5, §7.13).
+  `remove #c <nick>`, for taking someone off the participant list, was
+  never built either; KICK removes their clients and leaves them a
+  participant, and `MODE #c +b` bans them (The mapping, above).
 
 #### Which class each Modern verb is in
 
