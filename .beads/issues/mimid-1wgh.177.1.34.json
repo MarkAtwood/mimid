@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.34",
   "title": "Possible message loss: a sender's own accepted message is stored at once (store_accepted) while the Welcome goes through the hub fanout queue; if M is stored before the invitee's Welcome, M's seq precedes the invitee's membership start and the invitee never sees it (reasoned, not reproduced)",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T08:22:23.530175854Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T08:22:34.282850255Z",
+  "updated_at": "2026-12-02T09:12:56.211250152Z",
   "started_at": "2026-12-02T08:22:34.282850255Z",
-  "lease_expires_at": "2026-12-02T08:27:34.282850255Z",
-  "heartbeat_at": "2026-12-02T08:22:34.282850255Z",
+  "closed_at": "2026-12-02T09:12:56.211250152Z",
+  "close_reason": "6521c3f2, merged: real bug, reproduced deterministically (tests/follower_welcome_order.rs). A sender's own accepted message could be stored before the invitee's Welcome and fall below the invitee's membership start, lost for good. Membership from a Welcome now starts after its Commit.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.34",
