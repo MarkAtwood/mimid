@@ -227,20 +227,41 @@ fn key_of(store: &Store, text: &str) -> Option<Key> {
         .map(|m| m.key.clone())
 }
 
+/// What a sync reports for a message it did not store because its
+/// `senderExpiresAt` had passed (`Store::sync`).
+const PAST_ITS_TIME: &str = "a message whose expiry had passed";
+
 /// Syncs until `text` is stored; its key.
 ///
 /// Woken between syncs by `changes` or by what the last sync wrote
 /// ([`common::Watch::again`]).
+///
+/// # Panics
+///
+/// When a sync skips a message as past its time and `text` is not
+/// stored: such a message is never stored (draft-atwood-jmap-chat-00
+/// §Message `senderExpiresAt`), so no later change could end the wait.
+/// A test whose deadline is a few seconds away loses this race on a
+/// loaded machine, and without the refusal it hung at 0% CPU (bead
+/// mimid-1wgh.177.1.33).
 async fn sync_until_stored(store: &Store, changes: &common::Changes, text: &str) -> Key {
     let mut watch = changes.watch(store);
     let wanted = format!("the message {text:?} stored");
-    loop {
-        store.sync().await.unwrap();
-        if let Some(key) = key_of(store, text) {
-            return key;
-        }
-        watch.again(&wanted).await;
-    }
+    watch
+        .until(&wanted, async || {
+            let report = store.sync().await.unwrap();
+            if let Some(key) = key_of(store, text) {
+                return common::Outcome::Ready(key);
+            }
+            match report.skipped.iter().find(|s| s.contains(PAST_ITS_TIME)) {
+                Some(skipped) => common::Outcome::Refuted(format!(
+                    "a sync skipped a message as past its time ({skipped}), \
+                     and a message past its time is never stored"
+                )),
+                None => common::Outcome::Waiting,
+            }
+        })
+        .await
 }
 
 /// Syncs until a sync reports `what` among its skipped messages, as
@@ -657,6 +678,34 @@ async fn read_rules_go_in_the_standard_expires_on_the_wire() {
     );
 }
 
+/// A wait for a message that its time kept from being stored fails with
+/// the reason instead of waiting for ever: on a loaded machine,
+/// `deletions_survive_a_restart_and_a_failed_save` lost the race to
+/// store a message due a second later and sat at 0% CPU (bead
+/// mimid-1wgh.177.1.33).
+///
+/// The minute is this test's bound, not the helper's: before the
+/// helper refused, the wait hung, and the panic would have named the
+/// timeout instead.
+#[tokio::test]
+#[should_panic(expected = "a message past its time is never stored")]
+async fn a_wait_for_a_message_past_its_time_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    // The clock is the event, as in
+    // `a_message_past_its_time_is_not_stored_or_restored`.
+    let due = now_ms() + 1_200;
+    send(&pair, "late", at(due)).await;
+    tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 1)).await;
+    let waited = tokio::time::timeout(
+        Duration::from_secs(60),
+        sync_until_stored(&pair.bob, &pair.changes, "late"),
+    )
+    .await;
+    panic!("the wait ended without refusing: {waited:?}");
+}
+
 /// §7.21: a room's policy is local: it deletes the messages older than
 /// it, counted from their arrival here, and none of the other member's.
 #[tokio::test]
@@ -711,17 +760,27 @@ async fn deletions_survive_a_restart_and_a_failed_save() {
         changes,
         ..
     } = pair(&server, dir.path()).await;
-    let soon = (now_ms() + 2_000) / 1000 * 1000;
+    // "soon" must reach bob before its time and fall due soon after, so
+    // its time is set from how long "later" took to reach him: four
+    // round trips, at least two seconds, rounded up to the whole second
+    // that is sent. A fixed margin, rounded down, left as little as one
+    // second, which a loaded machine overran (bead mimid-1wgh.177.1.33).
     let later = (now_ms() + 120_000) / 1000 * 1000;
-    for (text, time) in [("soon", soon), ("later", later)] {
-        alice
-            .send_with(alice.new_key(), &room_a, text, &[], at(time))
-            .await
-            .unwrap();
-    }
+    let started = now_ms();
+    alice
+        .send_with(alice.new_key(), &room_a, "later", &[], at(later))
+        .await
+        .unwrap();
+    alice.save().await.unwrap();
+    sync_until_stored(&bob, &changes, "later").await;
+    let round_trip = now_ms().saturating_sub(started);
+    let soon = (now_ms() + (4 * round_trip).max(2_000)).div_ceil(1000) * 1000;
+    alice
+        .send_with(alice.new_key(), &room_a, "soon", &[], at(soon))
+        .await
+        .unwrap();
     alice.save().await.unwrap();
     sync_until_stored(&bob, &changes, "soon").await;
-    sync_until_stored(&bob, &changes, "later").await;
     drop((bob, bob_saves));
 
     // Stopped past "soon". Here the clock is the event: bob's store is
