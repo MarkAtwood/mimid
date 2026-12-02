@@ -695,7 +695,13 @@ how the client receives it.
    in every Chat of a local account bound to the room, the FanoutMessage
    the hub would have sent (Sections 8.5, 8.6; decision mimid-1wgh.7.30).
    This is how the user's other clients, and the room's other local
-   users, receive it.
+   users, receive it. Only the copy in the sending account's own Chat,
+   which the `Ack`'s `messageIds` name, is stored by the time of the
+   `Ack`. The copies for other local accounts, and a Welcome for a local
+   invitee (rule 2), may be stored after it; they reach those accounts
+   through their subscriptions like any other stored message (bead
+   mimid-1wgh.177.1.26). Neither a client nor a test can rely on
+   another account holding its copy when the `Ack` arrives.
 5. **Only from the hub.** A room's hub is the provider named by the
    authority of its room ID. The provider MUST NOT store a FanoutMessage
    for a room unless the MIMI transport authenticated its sender as that
@@ -1173,8 +1179,11 @@ without submitting it again (Section 5.7).
 
 `messageIds` ([* tstr], optional):
 : The `messageId`s of the stored messages the provider stored for the
-  accepted handshake in this account (Section 6.7). mimid always sends
-  it.
+  accepted handshake in this account (Section 6.7), each in the account's
+  Chat bound to `room`. mimid always sends it. These are stored by the
+  time of the `Ack`; the copies for other local accounts, and the
+  Welcome for a local invitee, may be stored after it (Section 6.1 rule
+  4).
 
 Errors: `invalidArguments`; `forbidden`; the hub's refusals
 `wrongEpoch` (with `currentEpoch`), `notAllowed`, `invalidProposal`
@@ -1234,8 +1243,10 @@ without submitting it again (Section 5.7).
 
 `messageIds` ([* tstr], optional):
 : The `messageId`s of the stored messages the provider stored for the
-  accepted message in this account (Section 6.7). mimid always sends
-  it.
+  accepted message in this account (Section 6.7), each in the account's
+  Chat bound to `room`. mimid always sends it. These are stored by the
+  time of the `Ack`; the copies for other local accounts may be stored
+  after it (Section 6.1 rule 4).
 
 Errors: `invalidArguments`; the hub's refusals `notAllowed` and
 `epochTooOld` (with `currentEpoch`); `serverUnavailable`; `serverFail`.
