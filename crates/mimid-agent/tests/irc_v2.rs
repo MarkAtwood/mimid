@@ -295,6 +295,11 @@ async fn private_queries_across_two_providers() {
     bi.send(&format!("PRIVMSG {ALICE_NICK} :back")).await;
     let got = privmsg_from(&mut ai, BOB_B_MASK).await;
     assert_eq!(got.params, [ALICE_NICK, "back"]);
+    // bob's daemon records "back" only when his provider answers the
+    // send, and the hub may hand it to alice first; its echo to bob is
+    // shown from the record, so it is what says bob's history has it.
+    let echo_back = privmsg_from(&mut bi, BOB_B_MASK).await;
+    assert_eq!(echo_back.params, [ALICE_NICK, "back"]);
     assert_eq!(direct_rooms(&alice).len(), 1);
     assert_eq!(direct_rooms(&bob).len(), 1);
     assert!(direct_rooms(&alice)[0].uri.starts_with("mimi://a.example/"));
@@ -339,13 +344,7 @@ async fn private_queries_across_two_providers() {
     assert_eq!(told.text(), format!("{ALICE_NICK} retracted a message"));
     // The read marker of the query, local to each side.
     let mut marked = register(&bob, &["server-time", "draft/read-marker"]).await;
-    let back = bi
-        .seen
-        .iter()
-        .rfind(|m| m.command == "PRIVMSG")
-        .unwrap()
-        .tags["time"]
-        .clone();
+    let back = echo_back.tags["time"].clone();
     marked
         .send(&format!("MARKREAD {ALICE_NICK} timestamp={back}"))
         .await;
