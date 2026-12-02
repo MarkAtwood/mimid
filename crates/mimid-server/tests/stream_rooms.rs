@@ -309,15 +309,18 @@ async fn a_one_member_group_becomes_a_hosted_room_and_a_bound_chat() {
 /// §Client/set (jmap-chat-spec bde5330; bead mimid-e64f.22): destroying
 /// the Client record of the key unbinds it, and `CreateRoom` then
 /// refuses a group whose leaf has that key. Oracle: the draft's text, and
-/// the record id computed here from the identity's key (base32 of
-/// SHA-256).
+/// the record id computed here from the identity's key (base32 of the
+/// SHA-256 of the SignaturePublicKey's octets, the one-octet length 32
+/// first: decision mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).
 #[tokio::test]
 async fn a_destroyed_client_cannot_create_a_room() {
     use sha2::Digest;
     let f = fixture().await;
     let alice = f.alice(true).await;
     let mut live = f.live().await;
-    let id = base32(&sha2::Sha256::digest(alice.signature_public_key()));
+    let key = alice.signature_public_key();
+    assert_eq!(key.len(), 32, "an Ed25519 key");
+    let id = base32(&sha2::Sha256::digest([&[0x20][..], key].concat()));
     assert_eq!(
         live.ok(Op::DestroyClient { client_id: id }).await,
         AckResult::Done

@@ -1579,9 +1579,13 @@ Lists the account's Client records. No request fields.
 `clients` ([* client]):
 : Each record: `clientId` (tstr), its id, assigned by the provider and
   stable for the key; and `signatureKey` (bstr), the exact octets of the
-  client's SignaturePublicKey (RFC 9420 §5.1.1). mimid's `clientId` is
-  the base32 of the SHA-256 of the key, the last segment of the
-  `clientUri` it hands out for that client (Section 9.4).
+  client's SignaturePublicKey (RFC 9420 §5.1.1). Being a variable-size
+  vector, `signatureKey` begins with its length prefix (Section 2.2):
+  33 octets for an Ed25519 key, `0x20` then the key. mimid's `clientId`
+  is the lowercase unpadded base32 (RFC 4648 §6) of the SHA-256 of those
+  same octets, length prefix included, and is the last segment of the
+  `clientUri` it hands out for that client (Section 9.4; decision
+  mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).
 
 Errors: `serverFail`.
 

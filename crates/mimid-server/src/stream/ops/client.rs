@@ -3,10 +3,11 @@
 //! mimid-e64f.22).
 //!
 //! A Client record is one signature key bound to the account
-//! ([`KeyPackages::clients`]). Its `id` is the base32 of the SHA-256 of
-//! the key, the last segment of the client URI mimid gives the client
-//! ([`client_record_id`]; decision mimid-1wgh.7.8), and its signature key
-//! the TLS-encoded SignaturePublicKey (RFC 9420 §5.1.1).
+//! ([`KeyPackages::clients`]). Its signature key is the TLS-encoded
+//! SignaturePublicKey (RFC 9420 §5.1.1), length prefix first, and its
+//! `id` the base32 of the SHA-256 of those same octets, the last segment
+//! of the client URI mimid gives the client ([`client_record_id`];
+//! decision mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).
 //!
 //! The type's state is the highest number of the account's rows in the
 //! client change log (`client_change`, written by triggers when a key is
@@ -22,9 +23,7 @@
 //! - A key bound before migration 0015 has no stored key and is not
 //!   listed.
 
-use mimi_mls::tls_codec::{Serialize, VLBytes};
-
-use crate::follower::key_packages::{KeyPackages, client_record_id};
+use crate::follower::key_packages::{KeyPackages, client_record_id, signature_public_key_octets};
 use crate::store::Store;
 use crate::stream::OpError;
 use crate::stream::auth::Account;
@@ -78,16 +77,11 @@ pub(crate) async fn list(
         .map_err(|e| server_fail(&e))?;
     let entries = rows
         .into_iter()
-        .map(|row| {
-            let signature_key = VLBytes::new(row.signature_key)
-                .tls_serialize_detached()
-                .map_err(|e| server_fail(&e))?;
-            Ok(ClientEntry {
-                id: client_record_id(&row.client_id).to_owned(),
-                signature_key,
-            })
+        .map(|row| ClientEntry {
+            id: client_record_id(&row.client_id).to_owned(),
+            signature_key: signature_public_key_octets(&row.signature_key),
         })
-        .collect::<Result<_, OpError>>()?;
+        .collect();
     Ok((state, entries))
 }
 

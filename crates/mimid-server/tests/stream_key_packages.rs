@@ -318,9 +318,10 @@ fn signature_key(key_package: &[u8]) -> Vec<u8> {
 /// key is overQuota; `DestroyClient` unbinds the key with its
 /// KeyPackages and frees the place, and moves the Client state.
 /// Oracles: the draft's text; ids and keys computed here from mls-rs's
-/// KeyPackages (the id is base32 of SHA-256 of the key; the signature
-/// key is the TLS SignaturePublicKey, a one-octet length 32 then the
-/// key).
+/// KeyPackages (the signature key is the TLS SignaturePublicKey, a
+/// one-octet length 32 then the key, and the id the base32 of the SHA-256
+/// of those same 33 octets: decision mimid-1wgh.7.8, amended by bead
+/// mimid-1wgh.177.1.26).
 #[tokio::test]
 async fn clients_are_bound_listed_limited_and_destroyed() {
     use sha2::Digest;
@@ -333,11 +334,11 @@ async fn clients_are_bound_listed_limited_and_destroyed() {
     ];
     let packages: Vec<Vec<u8>> = devices.iter().map(|d| key_package(d, false)).collect();
     let keys: Vec<Vec<u8>> = packages.iter().map(|kp| signature_key(kp)).collect();
+    let encoded = |key: &[u8]| [&[0x20][..], key].concat();
     let ids: Vec<String> = keys
         .iter()
-        .map(|key| base32(&sha2::Sha256::digest(key)))
+        .map(|key| base32(&sha2::Sha256::digest(encoded(key))))
         .collect();
-    let encoded = |key: &[u8]| [&[0x20][..], key].concat();
     let entries = |list: &[ClientEntry]| -> Vec<(String, Vec<u8>)> {
         list.iter()
             .map(|c| (c.client_id.clone(), c.signature_key.clone()))
