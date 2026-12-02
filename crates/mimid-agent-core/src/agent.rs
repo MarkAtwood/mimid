@@ -1248,18 +1248,7 @@ impl Agent {
     /// The errors of reaching the server.
     pub async fn devices(&mut self) -> Result<Vec<Device>, AgentError> {
         let own = self.identity.signature_public_key().to_vec();
-        Ok(self
-            .provider
-            .handle()
-            .clients()
-            .await?
-            .into_iter()
-            .map(|(id, signature_key)| Device {
-                this_device: signature_key == own,
-                id,
-                signature_key,
-            })
-            .collect())
+        self.provider.handle().devices(&own).await
     }
 
     /// Forgets another client of this user, such as a lost device: its

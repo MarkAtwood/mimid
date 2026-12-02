@@ -492,3 +492,119 @@ async fn a_key_package_handed_out_is_topped_up_after_changed() {
     assert_eq!(sent(&bob, OpKind::PublishKeyPackage), publishes + 1);
     assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
 }
+
+/// bob, a store that joins invites only from people he allowed
+/// (`InvitePolicy::FromAllowed`), in a room of his own, with alice's
+/// invite to another room left pending. The key of his own room.
+async fn bob_with_a_pending_invite(server: &Server, dir: &Path) -> (Arc<Store>, String) {
+    let bob = Arc::new(store_over(
+        device(server, BOB, dir, "bob").await,
+        InvitePolicy::FromAllowed,
+    ));
+    let own = bob.new_key();
+    bob.create_room(own.clone(), "own", &[]).await.unwrap();
+    bob.top_up_key_packages(2).await;
+    let mut alice = device(server, ALICE, dir, "alice").await;
+    alice.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    watch
+        .until("alice's invite to be pending at bob", async || {
+            let report = bob.sync().await.unwrap();
+            if report.pending_invites.is_empty() {
+                Outcome::Waiting
+            } else {
+                Outcome::Ready(())
+            }
+        })
+        .await;
+    (bob, own)
+}
+
+/// Bead mimid-1wgh.177.1.40.7 (regression): the sync reads the Consent
+/// records it weighs a pending invite against from a cache, listed
+/// before it takes the agent and only on the Consent notice, so a slow
+/// `ListConsent` does not keep a user's send waiting, and syncs with
+/// nothing new send none. Before, every sync with an invite pending
+/// listed them under the agent's lock.
+#[tokio::test]
+async fn a_send_completes_while_a_consent_list_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (bob, own) = bob_with_a_pending_invite(&server, dir.path()).await;
+
+    bob.provider().barrier().await.unwrap();
+    sync(&bob).await;
+    let listed = sent(&bob, OpKind::ListConsent);
+    for _ in 0..IDLE {
+        bob.provider().barrier().await.unwrap();
+        sync(&bob).await;
+    }
+    assert_eq!(sent(&bob, OpKind::ListConsent), listed, "idle syncs listed");
+    assert_eq!(bob.state().invites.len(), 1, "the invite stays pending");
+
+    bob.provider().mark_changed(Notice::Consent);
+    let mut held = bob.provider().hold_next(OpKind::ListConsent);
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        async move { bob.sync().await.map(drop) }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the sync to list the Consent records");
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &own, "now", &[]))
+        .await
+        .expect("the send waited for the held ListConsent")
+        .unwrap();
+    held.release();
+    syncing.await.unwrap().unwrap();
+    assert_eq!(sent(&bob, OpKind::ListConsent), listed + 1);
+}
+
+/// Bead mimid-1wgh.177.1.40.7: `Store::consents` and `Store::devices`
+/// ask the provider without the agent's lock, so a send completes while
+/// either is on its way; and a decision the user makes is listed at the
+/// next read, not served from the cache.
+#[tokio::test]
+async fn consents_and_devices_do_not_hold_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (bob, own) = bob_with_a_pending_invite(&server, dir.path()).await;
+
+    for (kind, call) in [
+        (OpKind::ListConsent, "consents"),
+        (OpKind::ListClients, "devices"),
+    ] {
+        bob.provider().mark_changed(Notice::Consent);
+        let mut held = bob.provider().hold_next(kind);
+        let reading = tokio::spawn({
+            let bob = Arc::clone(&bob);
+            async move {
+                if call == "consents" {
+                    bob.consents().await.map(drop)
+                } else {
+                    bob.devices().await.map(drop)
+                }
+            }
+        });
+        tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+            .await
+            .unwrap_or_else(|_| panic!("{call} to ask the provider"));
+        tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &own, call, &[]))
+            .await
+            .unwrap_or_else(|_| panic!("the send waited for {call}"))
+            .unwrap();
+        held.release();
+        reading.await.unwrap().unwrap();
+    }
+
+    let granted = |records: &[mimid_agent_core::ConsentRecord]| {
+        records
+            .iter()
+            .any(|r| r.requester == ALICE && r.decision.as_deref() == Some("grant"))
+    };
+    assert!(!granted(&bob.consents().await.unwrap()));
+    bob.allow(ALICE).await.unwrap();
+    assert!(granted(&bob.consents().await.unwrap()));
+}

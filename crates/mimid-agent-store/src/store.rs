@@ -81,7 +81,8 @@ pub trait Frontend: Send + Sync {
 /// feed's lock is taken last and alone. The invite policy's lock ([`Store::invite_policy`]) is outside
 /// that order: it is taken and dropped in one expression, holds no other
 /// lock while it is held, and is never held across an await, so it
-/// orders against nothing. Anything added beside it must keep that.
+/// orders against nothing. Anything added beside it must keep that, as
+/// the Consent cache's lock does ([`Store::consents`]).
 pub struct Store {
     /// Held through each [`Store::sync`], which lets go of the agent
     /// between its steps to ask the provider (bead mimid-1wgh.177.1.40,
@@ -118,6 +119,12 @@ pub struct Store {
     stream_wake: Arc<Notify>,
     /// The agent's requests that need no agent ([`Store::provider`]).
     provider: mimid_agent_core::ProviderHandle,
+    /// The account's Consent records as last listed, with the number of
+    /// the list they came from ([`Store::consents`]).
+    pub(crate) consents: Mutex<(u64, Option<Vec<mimid_agent_core::ConsentRecord>>)>,
+    /// The number the next Consent list gets, so an older list that
+    /// answers last does not replace a newer one in the cache.
+    pub(crate) consent_lists: std::sync::atomic::AtomicU64,
     /// Whether the last KeyPackage top-up ended short of its target
     /// ([`Store::top_up_key_packages`]), so the next one lists again.
     pub(crate) key_packages_short: std::sync::atomic::AtomicBool,
@@ -164,6 +171,8 @@ impl Store {
             stream_wake,
             provider,
             key_packages_short: std::sync::atomic::AtomicBool::new(false),
+            consents: Mutex::new((0, None)),
+            consent_lists: std::sync::atomic::AtomicU64::new(1),
             database,
             sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),

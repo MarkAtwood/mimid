@@ -494,6 +494,30 @@ impl ProviderHandle {
         }
     }
 
+    /// The user's clients as the provider lists them (`ListClients`),
+    /// the one whose signature key is `own_signature_key`
+    /// ([`crate::Agent::signature_public_key`]) marked as this device
+    /// ([`crate::Agent::devices`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ProviderHandle::clients`].
+    pub async fn devices(
+        &self,
+        own_signature_key: &[u8],
+    ) -> Result<Vec<crate::Device>, AgentError> {
+        Ok(self
+            .clients()
+            .await?
+            .into_iter()
+            .map(|(id, signature_key)| crate::Device {
+                this_device: signature_key == own_signature_key,
+                id,
+                signature_key,
+            })
+            .collect())
+    }
+
     /// Waits until every Message the provider stored before this call is
     /// on its way to the agent's next receive (a `Barrier` on the
     /// subscribed connection, docs/design/binary-live-stream.md §6.8).
@@ -687,7 +711,11 @@ impl Provider {
             requested: None,
             decision: decision.map(str::to_owned),
         };
-        self.stream().ok("Consent/set", op).await.map(drop)
+        let done = self.stream().ok("Consent/set", op).await.map(drop);
+        // The next look at the records lists them again, before the
+        // provider's Changed for this write comes (invariant I4).
+        self.handle.mark_changed(crate::Notice::Consent);
+        done
     }
 
     /// Changes `requested` or `decision` of the Consent record `id`.
@@ -702,7 +730,9 @@ impl Provider {
             requested,
             decision: decision.map(|d| Some(d.to_owned())),
         };
-        self.stream().ok("Consent/set", op).await.map(drop)
+        let done = self.stream().ok("Consent/set", op).await.map(drop);
+        self.handle.mark_changed(crate::Notice::Consent);
+        done
     }
 
     /// Destroys the Client record `id`, unbinding its key.

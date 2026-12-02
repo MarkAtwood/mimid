@@ -25,6 +25,10 @@
 //!   then joins, under the agent, the rooms of the last list this device
 //!   is not in (`Agent::join_known_own_rooms`), weighed against the
 //!   agent's state as it is then (invariant I3).
+//! - **Invites** ([`InvitePolicy`]): the Consent records a pending invite
+//!   is weighed against come from the store's cache ([`Store::consents`]),
+//!   listed through the provider handle before the sync takes the agent,
+//!   when the provider's Consent notice is set.
 //! - **Rooms**: every room the agent is in, and is not out of, has a
 //!   record, with its participants, their role indexes and the room's
 //!   role names as the agent reports them after the round's events.
@@ -56,14 +60,17 @@
 //!
 //! # Limitations
 //!
-//! - The sync holds the agent for its whole run but the Chats list before
-//!   it, attachment fetches and the save (with every front end's part in
+//! - The sync holds the agent for its whole run but the Chats and
+//!   Consent lists before it, attachment fetches and the save (with every front end's part in
 //!   it) included. Syncs are one at a time (`Store::sync_lock`, taken
 //!   before the agent).
-//! - Nothing lists the Chats again on a timer: a `Changed` the provider
-//!   never sends leaves a room accepted on another device unjoined here
+//! - Nothing lists the Chats or the Consent records again on a timer: a
+//!   `Changed` the provider never sends leaves a room accepted on another
+//!   device unjoined here, or an invite weighed against an old grant,
 //!   until the next subscription (a reconnect, a restart) sets every
 //!   notice.
+//! - Only when no Consent list has ever answered does a sync with an
+//!   invite pending list them under the agent's lock.
 //! - Events of a room deleted here and joined again before an earlier
 //!   delivery of it was acknowledged (a failed save, then a new invite
 //!   accepted) are stored in the new record.
@@ -271,6 +278,14 @@ impl Store {
         let _one_at_a_time = self.sync_lock.lock().await;
         let mut report = SyncReport::default();
         let chats = self.list_chats_if_changed(&mut report).await;
+        // What a pending invite is weighed against, listed now if the
+        // provider says it changed, so accept_invites reads it without
+        // asking under the agent (bead mimid-1wgh.177.1.40.7).
+        if let Err(e) = self.list_consents().await {
+            report
+                .problems
+                .push(format!("listing the consent records: {e}"));
+        }
         let mut agent = self.agent.lock().await;
         if let Some(chats) = chats {
             agent.set_chats(chats);
@@ -426,13 +441,16 @@ impl Store {
         // and the next under the new.
         let policy = self.invite_policy();
         let allowed: Vec<String> = match policy {
-            InvitePolicy::FromAllowed => agent
-                .consents()
-                .await?
-                .into_iter()
-                .filter(|r| r.target == self.user && r.decision.as_deref() == Some("grant"))
-                .map(|r| r.requester)
-                .collect(),
+            // The records listed before the sync took the agent; listed
+            // here, under it, only if no list has answered yet.
+            InvitePolicy::FromAllowed => match self.cached_consents() {
+                Some(records) => records,
+                None => self.list_consents().await?,
+            }
+            .into_iter()
+            .filter(|r| r.target == self.user && r.decision.as_deref() == Some("grant"))
+            .map(|r| r.requester)
+            .collect(),
             _ => Vec::new(),
         };
         let mut joined = 0;
