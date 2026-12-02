@@ -1142,7 +1142,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
         }
         Op::Upload { data, media_type } => {
             let Some(_admitted) = inner.uploads.admit(account.account_id()) else {
-                return Err(ErrorMessage::new(None, code::RATE_LIMITED));
+                return Err(uploads_in_flight());
             };
             let media_type = media_type.unwrap_or_else(|| "application/octet-stream".to_owned());
             let size = data.len() as u64;
@@ -1197,4 +1197,44 @@ fn key_packages(
         .key_packages
         .as_deref()
         .ok_or_else(|| ErrorMessage::new(None, code::SERVER_FAIL))
+}
+
+/// The refusal of an `Upload` while the account has
+/// [`super::MAX_CONCURRENT_UPLOAD`] in flight: `rateLimited` with
+/// `retryAfter`, as docs/design/binary-live-stream.md §5.6 says an
+/// account limit's SHOULD carry, and a `detail` that tells it from the
+/// outstanding-request limit of §5.1 (bead mimid-1wgh.177.1.27).
+fn uploads_in_flight() -> ErrorMessage {
+    ErrorMessage {
+        detail: Some(format!(
+            "the account already has {} uploads in flight",
+            super::MAX_CONCURRENT_UPLOAD
+        )),
+        retry_after: Some(super::UPLOAD_RETRY_AFTER),
+        ..ErrorMessage::new(None, code::RATE_LIMITED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bead mimid-1wgh.177.1.27 (clean-room finding S15): the upload
+    /// limit's `rateLimited` carries `retryAfter`, which
+    /// docs/design/binary-live-stream.md §5.6 says an account limit's
+    /// SHOULD, and a `detail` naming the limit, so that a client can tell
+    /// it from the outstanding-request limit of §5.1, which has neither.
+    #[test]
+    fn the_upload_limit_says_when_to_retry_and_which_limit() {
+        let error = uploads_in_flight();
+        assert_eq!(error.code, code::RATE_LIMITED);
+        assert_eq!(error.retry_after, Some(1));
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("uploads")),
+            "{error:?}"
+        );
+    }
 }
