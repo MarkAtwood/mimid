@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.33",
   "title": "Possible hang: mimid-agent-store expiry::deletions_survive_a_restart_and_a_failed_save sat \u003e13 min at ~0% CPU under machine load (passes alone in 4 s): look for a deadlock or an unbounded wait",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T08:18:08.55518952Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T08:22:34.155433676Z",
+  "updated_at": "2026-12-02T08:50:59.684879536Z",
   "started_at": "2026-12-02T08:22:34.155433676Z",
-  "lease_expires_at": "2026-12-02T08:27:34.155433676Z",
-  "heartbeat_at": "2026-12-02T08:22:34.155433676Z",
+  "closed_at": "2026-12-02T08:50:59.684879536Z",
+  "close_reason": "059eafd9, merged: test bug (deadline 1-2 s; under load the message expired before bob's sync, skipped correctly, nothing woke the wait). Deadline now from measured delivery time; the wait fails fast on a skipped message. 50/50 under load.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.33",
