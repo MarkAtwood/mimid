@@ -17,9 +17,6 @@
 //! | `tailnet` | whether the tailnet node let this connection in (docs/design/frontend-auth.md §4.6) |
 //! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) |
 //! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) |
-//!
-//! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
-//! here and in INVITE.
 //! | `invites` | lists the pending invites, each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` |
 //! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) |
 //! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) |
@@ -32,6 +29,9 @@
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it |
+//!
+//! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
+//! here and in INVITE.
 //!
 //! # Limitations
 //!
