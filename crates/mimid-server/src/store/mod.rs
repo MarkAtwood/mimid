@@ -50,7 +50,7 @@ pub use accounts::{
     MalformedToken, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
 };
 pub use blobs::{
-    Blob, BlobError, BlobId, BlobInfo, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS, ExpiredBlobs,
+    Blob, BlobError, BlobId, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS, ExpiredBlobs,
     MAX_ACCOUNT_BLOB_BYTES, MAX_ACCOUNT_BLOBS, MAX_BLOB_LEN, MAX_MEDIA_TYPE_LEN,
     MIN_BLOB_LIFETIME_SECS, MalformedBlobId,
 };
