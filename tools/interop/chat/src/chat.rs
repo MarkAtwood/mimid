@@ -56,7 +56,6 @@ use mimi_room_policy::{
     BaseRoomPolicy, Bool, Capability, Role, RoleData, SingleSourceRoleChangeTargets,
 };
 use mimid_server::hub::normalized_uri;
-use serde_json::json;
 
 use crate::hub::{Hub, encode};
 use crate::state::{Room, RoomStatus, State, StateDir};
@@ -343,7 +342,7 @@ impl Client {
         for line in [
             "/create <name>         create mimi://<hub>/r/<name> with you as its first participant",
             "/adopt <name>          as /create, for a room the hub already lists you in (no addParticipant)",
-            "/host <name> [--open] [--no-meta]  have a mimid hub host mimi://<hub>/r/<name> (needs --local-url);\n                       --open: no franking and no room policy;\n                       --no-meta: over JMAP, no room metadata, so members need not support room_metadata",
+            "/host <name> [--open] [--no-meta]  have a mimid hub host mimi://<hub>/r/<name> (needs --local-url);\n                       --open: no franking and no room policy;\n                       --no-meta: with --server-url, no room metadata, so members need not support room_metadata",
             "/invite <user>         add a user (a mimi:// URI, or a bare name on your domain)",
             "  ... --policy k=v ... the same Commit also changes base_room_policy",
             "  ... --roles          the same Commit also replaces roles_list (both hubs should refuse)",
@@ -357,7 +356,7 @@ impl Client {
             "/deny <user>           refuse <user> consent to fetch your KeyPackages (revoke)",
             "/request <user>        ask <user> for consent to fetch their KeyPackages (requestConsent)",
             "/cancel <user>         withdraw that request (requestConsent cancel)",
-            "/consents              your consent requests and decisions (JMAP mode)",
+            "/consents              your consent requests and decisions (--server-url only)",
             "/report [--message] <user> [note]\n                       report <user> in the current room (reportAbuse);\n                       --message attaches one AbusiveMessage",
             "/join [n]              accept pending invite #n (default: the oldest)",
             "/rooms                 list rooms; /room <name|uri> switches the current room",
@@ -446,14 +445,14 @@ impl Client {
             valid_name(name),
             "usage: /host <name> [--open] [--no-meta] (a-z 0-9 . _ -, up to 64)"
         );
-        // Over JMAP, Room/create wants roomIdPrefix and the base32 of 16
-        // random octets, a 16-octet random group ID, and the name in the
-        // room metadata (draft-atwood-jmap-chat-mimi-00 §Room/create rules
-        // 5, 6); otherwise the room is named <name> and the group ID is the
-        // room URI.
-        let (room, group_id) = match &self.hub.jmap {
-            Some(jmap) => (
-                format!("{}{}", jmap.room_id_prefix, base32(&random::<16>()?)),
+        // With the own server, CreateRoom wants roomIdPrefix and the
+        // base32 of 16 random octets, a 16-octet random group ID, and the
+        // name in the room metadata (binary-live-stream.md §8.4 rule 5);
+        // otherwise the room is named <name> and the group ID is the room
+        // URI.
+        let (room, group_id) = match &self.hub.live {
+            Some(live) => (
+                format!("{}{}", live.room_id_prefix, base32(&random::<16>()?)),
                 random::<16>()?.to_vec(),
             ),
             None => {
@@ -510,9 +509,9 @@ impl Client {
                 (BASE_ROOM_POLICY, encode(&default_base_policy())?),
             ]
         };
-        if self.hub.jmap.is_some() && !no_meta {
+        if self.hub.live.is_some() && !no_meta {
             // room_metadata (protocol-07 §7.6), listed in app_components.
-            // Optional (draft-atwood-jmap-chat-mimi Room/create rule 5); a
+            // Optional (binary-live-stream.md §8.4); a
             // room with it requires every member to support room_metadata
             // (mls-extensions-11 §5), so --no-meta leaves it out.
             let metadata = room_metadata(&room, name)?;
@@ -982,42 +981,40 @@ impl Client {
     }
 
     /// The id of the account's Consent record for requester `requester`,
-    /// target `target` and any room, over JMAP.
+    /// target `target` and any room, from the own server.
     async fn consent_id(&self, requester: &str, target: &str) -> anyhow::Result<Option<String>> {
-        let Some(jmap) = &self.hub.jmap else {
+        let Some(live) = &self.hub.live else {
             return Ok(None);
         };
-        Ok(jmap
+        Ok(live
             .consents()
             .await?
             .into_iter()
-            .find(|r| {
-                r["requesterUri"] == requester && r["targetUri"] == target && r["roomId"].is_null()
-            })
-            .and_then(|r| r["id"].as_str().map(str::to_owned)))
+            .find(|r| r.requester == requester && r.target == target && r.room.is_none())
+            .map(|r| r.id))
     }
 
-    /// In JMAP mode, records the account's decision about `requester`
-    /// (draft-atwood-jmap-chat-mimi-00 §Consent/set): the server sends the
-    /// grant or revoke to the requester's provider.
-    async fn decide_over_jmap(&mut self, requester: &str, decision: &str) -> anyhow::Result<()> {
+    /// With the own server, records the account's decision about
+    /// `requester` (binary-live-stream.md §11.3, §11.4): the server sends
+    /// the grant or revoke to the requester's provider.
+    async fn decide_on_server(&mut self, requester: &str, decision: &str) -> anyhow::Result<()> {
         let id = self.consent_id(requester, &self.me).await?;
-        let args = match id {
-            Some(id) => json!({"update": {id: {"decision": decision}}}),
-            None => json!({"create": {"c": {"requesterUri": requester, "targetUri": self.me,
-                                            "decision": decision}}}),
-        };
-        let jmap = self.hub.jmap.as_ref().context("JMAP mode")?;
-        jmap.consent_set(args).await?;
-        Ok(())
+        let live = self.hub.live.as_ref().context("--server-url")?;
+        match id {
+            Some(id) => live.update_consent(&id, None, Some(decision)).await,
+            None => {
+                live.create_consent(requester, &self.me, Some(decision))
+                    .await
+            }
+        }
     }
 
-    /// /deny: refuses `arg` consent to fetch your KeyPackages (JMAP mode:
-    /// Consent/set `revoke`; otherwise an updateConsent `revoke`).
+    /// /deny: refuses `arg` consent to fetch your KeyPackages (own server:
+    /// a `revoke` decision; otherwise an updateConsent `revoke`).
     async fn deny(&mut self, arg: &str) -> anyhow::Result<()> {
         let requester = self.user_uri(arg)?;
-        if self.hub.jmap.is_some() {
-            self.decide_over_jmap(&requester, "revoke").await?;
+        if self.hub.live.is_some() {
+            self.decide_on_server(&requester, "revoke").await?;
         } else {
             let entry = ConsentEntry {
                 consent_operation: ConsentOperation::Revoke,
@@ -1034,35 +1031,27 @@ impl Client {
         Ok(())
     }
 
-    /// /consents: the account's Consent records (JMAP mode only).
+    /// /consents: the account's Consent records (own server only).
     async fn consents(&mut self) -> anyhow::Result<()> {
-        let jmap = self
+        let live = self
             .hub
-            .jmap
+            .live
             .as_ref()
-            .context("/consents needs JMAP mode (--jmap-url)")?;
-        let records = jmap.consents().await?;
+            .context("/consents needs your own server (--server-url)")?;
+        let records = live.consents().await?;
         if records.is_empty() {
             self.say("* no consent records".to_owned());
         }
         for r in records {
-            let me_target = r["targetUri"] == self.me.as_str();
-            let other = if me_target {
-                &r["requesterUri"]
-            } else {
-                &r["targetUri"]
-            };
-            let other = other.as_str().unwrap_or("?");
-            let room = r["roomId"]
-                .as_str()
+            let me_target = r.target == self.me;
+            let other = if me_target { &r.requester } else { &r.target };
+            let room = r
+                .room
+                .as_deref()
                 .map(|room| format!(" in {room}"))
                 .unwrap_or_default();
-            let pending = if r["requested"] == true {
-                ", request pending"
-            } else {
-                ""
-            };
-            let decision = match r["decision"].as_str() {
+            let pending = if r.requested { ", request pending" } else { "" };
+            let decision = match r.decision.as_deref() {
                 Some("grant") => "allowed",
                 Some("revoke") => "refused",
                 _ => "no decision",
@@ -1078,8 +1067,8 @@ impl Client {
 
     async fn allow(&mut self, arg: &str) -> anyhow::Result<()> {
         let requester = self.user_uri(arg)?;
-        if self.hub.jmap.is_some() {
-            self.decide_over_jmap(&requester, "grant").await?;
+        if self.hub.live.is_some() {
+            self.decide_on_server(&requester, "grant").await?;
             self.say(format!("* {requester} may now fetch your KeyPackages"));
             return Ok(());
         }
@@ -1107,20 +1096,17 @@ impl Client {
         operation: ConsentOperation,
     ) -> anyhow::Result<()> {
         let target = self.user_uri(arg)?;
-        if self.hub.jmap.is_some() {
-            // draft-atwood-jmap-chat-mimi-00 §Consent/set: the server sends
-            // the request or cancel, to any provider.
+        if self.hub.live.is_some() {
+            // binary-live-stream.md §11.3, §11.4: the server sends the
+            // request or cancel, to any provider.
             let id = self.consent_id(&self.me, &target).await?;
             let requested = !matches!(operation, ConsentOperation::Cancel);
-            let args = match (id, requested) {
-                (Some(id), _) => json!({"update": {id: {"requested": requested}}}),
-                (None, true) => {
-                    json!({"create": {"c": {"requesterUri": self.me, "targetUri": target}}})
-                }
+            let live = self.hub.live.as_ref().context("--server-url")?;
+            match (id, requested) {
+                (Some(id), _) => live.update_consent(&id, Some(requested), None).await?,
+                (None, true) => live.create_consent(&self.me, &target, None).await?,
                 (None, false) => bail!("no consent request to {target} to withdraw"),
-            };
-            let jmap = self.hub.jmap.as_ref().context("JMAP mode")?;
-            jmap.consent_set(args).await?;
+            }
             self.say(if requested {
                 format!("* asked {target} for consent")
             } else {
@@ -1641,8 +1627,8 @@ impl Client {
 
     /// Pulls this user's queues and the current rooms' discard queues.
     pub async fn poll(&mut self) {
-        if self.hub.jmap.is_some() {
-            self.poll_jmap().await;
+        if self.hub.live.is_some() {
+            self.poll_server().await;
             return;
         }
         let mut errors = Vec::new();
@@ -1689,27 +1675,28 @@ impl Client {
         }
     }
 
-    /// Hands the JMAP transport the digests of messages sent in earlier
-    /// runs (bead mimid-1wgh.12.41).
-    pub fn restore_jmap_sent(&self) {
-        if let Some(jmap) = &self.hub.jmap {
-            jmap.restore_sent(&self.state.jmap_sent);
+    /// Hands the live stream the digests of messages sent in earlier runs
+    /// (bead mimid-1wgh.177.1.10).
+    pub fn restore_stream_sent(&self) {
+        if let Some(live) = &self.hub.live {
+            live.restore_sent(&self.state.stream_sent);
         }
     }
 
-    /// Polling over JMAP (bead mimid-1wgh.12.41): every Message the server
-    /// stored since the last poll, each a FanoutMessage, except those
-    /// carrying this process's own MLSMessages.
-    async fn poll_jmap(&mut self) {
-        let Some(jmap) = &self.hub.jmap else {
+    /// Receiving from the own server (bead mimid-1wgh.177.1.10): every
+    /// message the live stream delivered since the last poll, each a
+    /// FanoutMessage, except those carrying this process's own
+    /// MLSMessages.
+    async fn poll_server(&mut self) {
+        let Some(live) = &self.hub.live else {
             return;
         };
-        let since = self.state.jmap_message_state.clone();
-        let result = jmap.messages_since(since.as_deref()).await;
+        let since = self.state.stream_position.clone();
+        let result = live.messages_since(since.as_deref()).await;
         let error = match result {
-            Ok((state, messages)) => {
-                let own: Vec<bool> = messages.iter().map(|(_, body)| jmap.is_own(body)).collect();
-                for ((_, body), own) in messages.iter().zip(own) {
+            Ok((position, messages)) => {
+                let own: Vec<bool> = messages.iter().map(|body| live.is_own(body)).collect();
+                for (body, own) in messages.iter().zip(own) {
                     if !own {
                         self.incoming(body).await;
                     }
@@ -1717,15 +1704,17 @@ impl Client {
                 // Incoming items may have sent more (a leave's Commit).
                 let sent = self
                     .hub
-                    .jmap
+                    .live
                     .as_ref()
-                    .map(|jmap| jmap.sent_digests())
+                    .map(|live| live.sent_digests())
                     .unwrap_or_default();
-                if self.state.jmap_message_state.as_deref() != Some(state.as_str())
-                    || self.state.jmap_sent != sent
+                if (position.is_some() && self.state.stream_position != position)
+                    || self.state.stream_sent != sent
                 {
-                    self.state.jmap_message_state = Some(state);
-                    self.state.jmap_sent = sent;
+                    if position.is_some() {
+                        self.state.stream_position = position;
+                    }
+                    self.state.stream_sent = sent;
                     self.save();
                 }
                 None
