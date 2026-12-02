@@ -38,8 +38,9 @@
 //! A text frame, a frame over the limits ([`MAX_MESSAGE_BYTES`],
 //! [`MAX_REQUEST_BYTES`]), a frame that does not decode before the hello
 //! ends, or a second hello, ends the connection after an `Error`. A
-//! request that does not decode gets `Error` `badMessage` with its `id`
-//! when it has one.
+//! request that does not decode gets `Error` `badMessage`, with its `id`
+//! only when the frame passed the strict CBOR rules and has a uint `id`
+//! (docs/design/binary-live-stream.md §5.1; bead mimid-1wgh.177.1.25).
 //!
 //! # Limitations
 //!

@@ -192,6 +192,9 @@ strictly (decision mimid-1wgh.76). A receiver MUST reject a frame that:
 - encodes an integer, a length or a count in a longer form than needed
   (RFC 8949 §4.2.1);
 - contains a map with two keys whose encodings are equal;
+- contains a map key that is not a text string, in any map of the
+  frame, members the receiver does not know included (bead
+  mimid-1wgh.177.1.25);
 - contains a text string that is not valid UTF-8;
 - contains a float, a tag, `undefined`, or any simple value other than
   `false`, `true` and `null`. These are refused even inside members the
@@ -387,8 +390,11 @@ The provider's answer to an acceptable `ClientHello`:
   2. a `ClientHello` that is otherwise well formed but whose keepalive
      pair breaks the rules of Section 13.1: `badKeepalive`;
   3. anything else that is not a well-formed `ClientHello` of version
-     1 (another message, or a frame that does not decode):
-     `badMessage`;
+     1 (another message, a frame that does not decode, or a
+     `ClientHello` with an empty `versions`): `badMessage`. An empty
+     `versions` breaks Section 4.1, so the hello is not well formed and
+     neither rule 2 nor rule 4 applies to it, whatever its keepalive
+     pair (bead mimid-1wgh.177.1.25);
   4. no version in `versions` that the provider speaks:
      `unsupportedVersion`;
   5. a token that does not authenticate an account: `unauthorized`
@@ -429,9 +435,9 @@ Either end may close the connection at any time with a WebSocket Close.
 - A connection-level `Error` (Section 5.3) concerns the whole
   connection. The provider MAY close the connection after sending one.
   mimid's provider does, except after a `badMessage` for a frame that
-  did not decode far enough to have an `id` (Sections 3.4, 5.1). A
-  client that receives a connection-level `Error` closes the
-  connection.
+  breaks Section 3.3, has no uint `id`, or has a `v` it does not speak
+  (Sections 3.4, 5.1). A client that receives a connection-level
+  `Error` closes the connection.
 - Requests outstanding when a connection ends are not answered. Their
   effect at the provider, or at a hub, is unknown to the client; it may
   send the same request again on a new connection (Section 5.7).
@@ -481,10 +487,23 @@ mimid's agent numbers its requests from 1 on each connection.
 
 A provider answers every request it decodes, `Subscribe` included, with
 exactly one `Ack` or exactly one `Error` carrying the request's `id`.
-A request that does not decode but whose `id` was read is answered with
-an `Error` `badMessage` with that `id` and a `detail` saying what is
-wrong; one whose `id` could not be read gets a connection-level
-`Error` `badMessage`.
+A frame that does not decode is answered in one of two ways, by how far
+it fails (bead mimid-1wgh.177.1.25):
+
+- A frame that breaks Section 3.3 gets a connection-level `Error`
+  `badMessage`, wherever its `id` is in the map. Such a frame is not one
+  data item of the stream's CBOR, so no member of it, `id` included, is
+  trusted.
+- A frame that passes Section 3.3 but is not a well-formed request (an
+  unknown `t`, a member missing or of the wrong type) gets an `Error`
+  `badMessage` with its `id` when it has a uint `id`, and a
+  connection-level one when it has none. A message whose `v` the
+  provider does not speak is the exception: Section 3.4 answers it at
+  the connection level, since its other members may mean something else
+  in that version.
+
+Either `Error` carries a `detail` saying what is wrong. mimid's provider
+keeps the connection open after both (Section 4.5).
 
 At most 16 requests may be outstanding on one connection (INVENTED, NOT
 FROM SPEC; decision mimid-1wgh.78). `Subscribe` does not count. The
@@ -1963,8 +1982,8 @@ there is never a fifth.
 The messages of version 2, in CDDL (RFC 8610). The rules of Section 3.3
 apply on top of it: `any` covers only the CBOR the stream accepts. The
 keepalive floor of Section 13.1 is not expressible in CDDL. Each map
-may carry members not named here (`ext`), and a receiver also ignores
-members whose keys are not text.
+may carry members not named here (`ext`), whose keys are text like
+every other key (Section 3.3).
 
 ```cddl
 frame          = client-frame / provider-frame

@@ -31,9 +31,9 @@
 //! - [`keepalive::Prober`] counts the quiet periods it was told elapsed;
 //!   it reads no clock, so a caller that arms it with one wait and sleeps
 //!   another gets the idle tolerance it slept.
-//! - Floats, tags, `undefined` and other simple values are refused even
-//!   inside unknown members, so a later version cannot add one without a
-//!   new version number.
+//! - Floats, tags, `undefined`, other simple values and map keys that
+//!   are not text are refused even inside unknown members, so a later
+//!   version cannot add one without a new version number.
 //! - Frame size limits ([`MAX_MESSAGE_BYTES`], [`MAX_REQUEST_BYTES`]) are
 //!   checked by the caller, before decoding: the codec sees only whole
 //!   frames.

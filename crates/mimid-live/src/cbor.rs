@@ -5,6 +5,8 @@
 //!
 //! - indefinite-length items (RFC 8949 §3.2.2, §3.2.3);
 //! - an integer, length or count not in its shortest form (§4.2.1);
+//! - a map key that is not a text string, in any map
+//!   (docs/design/binary-live-stream.md §3.3; bead mimid-1wgh.177.1.25);
 //! - a map with two equal keys (§5.6), keys compared by their encoding;
 //! - text that is not UTF-8 (§3.1, major type 3);
 //! - floats, tags, `undefined` and every simple value but `false`,
@@ -101,6 +103,10 @@ pub enum CborError {
     /// Nesting deeper than [`MAX_DEPTH`].
     #[error("nesting deeper than {MAX_DEPTH}")]
     TooDeep,
+    /// A map key that is not a text string (docs/design/binary-live-stream.md
+    /// §3.3; bead mimid-1wgh.177.1.25).
+    #[error("a map key is not a text string")]
+    NonTextKey,
 }
 
 /// Decodes `bytes` as exactly one item.
@@ -211,6 +217,9 @@ impl Reader<'_> {
                     for _ in 0..n {
                         let start = self.at;
                         let key = self.item(depth + 1)?;
+                        if !matches!(key, Value::Text(_)) {
+                            return Err(CborError::NonTextKey);
+                        }
                         let encoded = self.bytes[start..self.at].to_vec();
                         if keys.contains(&encoded) {
                             return Err(CborError::DuplicateKey);

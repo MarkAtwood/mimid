@@ -475,6 +475,86 @@ async fn a_request_that_does_not_decode_is_bad_message_with_its_id() {
     ));
 }
 
+/// Bead mimid-1wgh.177.1.25 (clean-room findings S2, S14), §5.1: a frame
+/// that breaks §3.3 gets a connection-level `badMessage` although its
+/// `id` comes first in the map, and an integer key is such a fault; a
+/// frame that passes §3.3 but is not a well-formed request gets
+/// `badMessage` with its uint `id`, a missing `t` included. The
+/// connection stays open after each (§4.5).
+#[tokio::test]
+async fn only_a_frame_that_passes_section_3_3_is_answered_with_its_id() {
+    let server = server().await;
+    let mut socket = server.open().await;
+    let binary = |bytes: Vec<u8>| Message::Binary(bytes.into());
+    // {"id": 5, "t": "ListChats", "v": 2, "x": float16 0.0}
+    let mut frame = vec![0xa4, 0x62, b'i', b'd', 0x05, 0x61, b't', 0x69];
+    frame.extend(b"ListChats");
+    frame.extend([0x61, b'v', 0x02, 0x61, b'x', 0xf9, 0x00, 0x00]);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, None, code::BAD_MESSAGE, false).await;
+    // {1: 0, "t": "ListChats", "v": 2, "id": 5}: mimid-live's fixture
+    // list-chats-integer-key.hex.
+    let mut frame = vec![0xa4, 0x01, 0x00, 0x61, b't', 0x69];
+    frame.extend(b"ListChats");
+    frame.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x05]);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, None, code::BAD_MESSAGE, false).await;
+    // {"id": 6, "v": 2}: no `t`.
+    let frame = vec![0xa2, 0x62, b'i', b'd', 0x06, 0x61, b'v', 0x02];
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, Some(6), code::BAD_MESSAGE, false).await;
+    // {"t": "Subscribe", "v": 2, "id": 7, "since": 1}: `since` not text.
+    let mut frame = vec![0xa4, 0x61, b't', 0x69];
+    frame.extend(b"Subscribe");
+    frame.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x07, 0x65]);
+    frame.extend(b"since");
+    frame.push(0x01);
+    socket.send(binary(frame)).await.unwrap();
+    expect_error(&mut socket, Some(7), code::BAD_MESSAGE, false).await;
+    send(&mut socket, &request(8, Op::ListConsent)).await;
+    assert!(matches!(
+        receive(&mut socket, Some(OpKind::ListConsent)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+}
+
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S13), §4.3 rule 3: a
+/// `ClientHello` with an empty `versions` is not well formed, so it is
+/// `badMessage`, not `unsupportedVersion`, and not `badKeepalive` even
+/// when its keepalive pair is broken too.
+#[tokio::test]
+async fn a_hello_with_no_versions_is_bad_message() {
+    use mimid_live::cbor::Value;
+    let server = server().await;
+    let token = server.token.expose_secret();
+    let hello_of = |pairs: &[(&str, Value)]| {
+        let mut map = vec![
+            (Value::Text("v".into()), Value::Uint(1)),
+            (Value::Text("t".into()), Value::Text("ClientHello".into())),
+            (Value::Text("versions".into()), Value::Array(Vec::new())),
+            (Value::Text("token".into()), Value::Text(token.to_string())),
+        ];
+        map.extend(
+            pairs
+                .iter()
+                .map(|(k, v)| (Value::Text((*k).into()), v.clone())),
+        );
+        mimid_live::cbor::encode(&Value::Map(map))
+    };
+    for frame in [
+        hello_of(&[]),
+        // A zero interval breaks §13.1 as well.
+        hello_of(&[
+            ("minIntervalSeconds", Value::Uint(0)),
+            ("maxIdleSeconds", Value::Uint(120)),
+        ]),
+    ] {
+        let mut socket = server.connect().await;
+        socket.send(Message::Binary(frame.into())).await.unwrap();
+        expect_error(&mut socket, None, code::BAD_MESSAGE, true).await;
+    }
+}
+
 #[tokio::test]
 async fn subscribe_without_messages_gives_the_message_state() {
     let server = server().await;

@@ -397,6 +397,75 @@ fn unknown_type_and_version_are_named() {
     }
 }
 
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S14), §5.1: a frame
+/// that breaks §3.3 reports no `id`, wherever its `id` is; one that
+/// passes §3.3 but is not a well-formed request reports its uint `id`,
+/// whichever member is at fault, except a `v` this crate does not speak
+/// (§3.4).
+#[test]
+fn the_id_is_reported_exactly_for_frames_that_pass_section_3_3() {
+    let frame = |pairs: &[(&str, &[u8])]| {
+        let mut out = vec![0xa0 + pairs.len() as u8];
+        for (key, value) in pairs {
+            out.extend(text(key));
+            out.extend(*value);
+        }
+        out
+    };
+    let subscribe = text("Subscribe");
+    let id = [0x05];
+    let v = [0x02];
+    let reported = |bytes: &[u8]| ClientMessage::decode(bytes).unwrap_err().id;
+
+    // §3.3 faults with `id` before them in the map, as read: a float16,
+    // a tag, a non-shortest integer, a non-text key's map, invalid UTF-8.
+    for fault in [
+        &[0xf9, 0x00, 0x00][..],
+        &[0xc0, 0x00],
+        &[0x18, 0x01],
+        &[0xa1, 0x01, 0x00],
+        &[0x62, 0xc3, 0x28],
+    ] {
+        let bytes = frame(&[("id", &id), ("t", &subscribe), ("v", &v), ("x", fault)]);
+        assert_eq!(reported(&bytes), None, "{fault:02x?}");
+    }
+    // A duplicate key after `id`.
+    let bytes = frame(&[("id", &id), ("t", &subscribe), ("v", &v), ("id", &id)]);
+    assert_eq!(reported(&bytes), None, "a duplicate key");
+
+    // Good CBOR that is not a well-formed request: the id is reported.
+    let since_as_uint = [0x01];
+    for (what, bytes) in [
+        (
+            "since of the wrong type",
+            frame(&[
+                ("id", &id),
+                ("t", &subscribe),
+                ("v", &v),
+                ("since", &since_as_uint),
+            ]),
+        ),
+        ("no t", frame(&[("id", &id), ("v", &v)])),
+        (
+            "t not text",
+            frame(&[("id", &id), ("t", &[0x01]), ("v", &v)]),
+        ),
+        ("no v", frame(&[("id", &id), ("t", &subscribe)])),
+        (
+            "v not a uint",
+            frame(&[("id", &id), ("t", &subscribe), ("v", &[0x61, b'2'])]),
+        ),
+    ] {
+        assert_eq!(reported(&bytes), Some(5), "{what}");
+    }
+    // No uint id: none to report.
+    let bytes = frame(&[("id", &[0x61, b'5']), ("t", &subscribe), ("v", &v)]);
+    assert_eq!(reported(&bytes), None, "an id that is text");
+    // A version this crate does not speak: §3.4, at the connection level.
+    let bytes = frame(&[("id", &id), ("t", &subscribe), ("v", &[0x03])]);
+    assert_eq!(reported(&bytes), None, "v 3");
+}
+
 #[test]
 fn a_frame_that_is_not_a_map_is_refused() {
     assert_eq!(client_error(&[0x80]), DecodeError::NotAMap);
@@ -442,4 +511,52 @@ fn single_byte_corruptions_do_not_panic() {
             let _ = ProviderMessage::decode(&bytes, |_| Some(OpKind::Send));
         }
     }
+}
+
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S2): §3.3 refuses a map
+/// key that is not text in any map of the frame, an unknown member's
+/// value included, as it refuses a float there, and from either end.
+#[test]
+fn a_map_key_that_is_not_text_is_refused_at_any_depth() {
+    let keys: [&[u8]; 7] = [
+        &[0x01],       // 1
+        &[0x20],       // -1
+        &[0x41, b'x'], // h'78'
+        &[0xf5],       // true
+        &[0xf6],       // null
+        &[0x80],       // []
+        &[0xa0],       // {}
+    ];
+    for key in keys {
+        let mut top = key.to_vec();
+        top.push(0x00);
+        assert_eq!(
+            client_error(&subscribe_with(1, &top)),
+            DecodeError::Cbor(CborError::NonTextKey),
+            "{key:02x?} at the top"
+        );
+        let mut nested = text("x");
+        nested.push(0xa1);
+        nested.extend(key);
+        nested.push(0x00);
+        assert_eq!(
+            client_error(&subscribe_with(1, &nested)),
+            DecodeError::Cbor(CborError::NonTextKey),
+            "{key:02x?} inside an unknown member"
+        );
+    }
+    // A Position, from the provider, with the integer key 1.
+    let mut position = vec![0xa4, 0x01, 0x00];
+    position.extend(text("t"));
+    position.extend(text("Position"));
+    position.extend(text("v"));
+    position.push(0x02);
+    position.extend(text("state"));
+    position.extend(text("12.3"));
+    assert_eq!(
+        ProviderMessage::decode(&position, |_| None)
+            .unwrap_err()
+            .error,
+        DecodeError::Cbor(CborError::NonTextKey)
+    );
 }

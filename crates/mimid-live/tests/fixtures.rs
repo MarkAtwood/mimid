@@ -606,3 +606,17 @@ fn any_key_order_decodes_to_the_same_message() {
     let decoded = ClientMessage::decode(&reversed).unwrap();
     assert_eq!(decoded.encode(), fixture("subscribe.hex"));
 }
+
+/// Bead mimid-1wgh.177.1.25 (clean-room finding S2): a map key that is
+/// not a text string breaks §3.3, so the frame is refused at the CBOR
+/// layer, before its `id` is read, and is answered as a frame that does
+/// not decode (§5.1), not as a request.
+#[test]
+fn a_frame_with_an_integer_key_is_refused() {
+    let error = ClientMessage::decode(&fixture("list-chats-integer-key.hex")).unwrap_err();
+    assert_eq!(error.id, None);
+    assert_eq!(
+        error.error,
+        mimid_live::DecodeError::Cbor(mimid_live::cbor::CborError::NonTextKey)
+    );
+}

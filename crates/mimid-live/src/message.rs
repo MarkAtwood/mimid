@@ -581,41 +581,54 @@ impl ClientMessage {
     /// A [`FrameError`], with the request's `id` once it is known.
     pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
         let mut f = frame(bytes)?;
-        let (v, t) = envelope(&mut f).map_err(|e| FrameError::new(None, e))?;
-        if t == "ClientHello" {
-            let hello = (|| {
-                check_hello_version(v)?;
-                let versions = f
-                    .array("versions")?
-                    .into_iter()
-                    .map(|v| as_uint("versions", v))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if versions.is_empty() {
-                    return Err(DecodeError::Invalid("versions is empty"));
-                }
-                Ok(ClientHello {
-                    versions,
-                    token: f.text("token")?,
-                    keepalive: read_keepalive(&mut f)?,
-                    extra: Vec::new(),
-                })
-            })()
-            .map_err(|e| FrameError::new(None, e))?;
-            return Ok(Self::Hello(ClientHello {
+        // §5.1 (bead mimid-1wgh.177.1.25): a frame that passed §3.3 and is
+        // not a well-formed request is answered with its uint `id`, so a
+        // `v` or `t` at fault is reported only once the `id` is read. A
+        // `v` this crate does not speak is the exception (§3.4).
+        let v = f.opt_uint("v");
+        let t = f.opt_text("t");
+        if !matches!(&t, Ok(Some(t)) if t == "ClientHello") {
+            if let Ok(Some(v)) = v {
+                check_version(v).map_err(|e| FrameError::new(None, e))?;
+            }
+            let id = f.uint("id").map_err(|e| FrameError::new(None, e))?;
+            let fail = |e| FrameError::new(Some(id), e);
+            let v = v.and_then(|v| v.ok_or(DecodeError::MissingMember("v")));
+            let t = t.and_then(|t| t.ok_or(DecodeError::MissingMember("t")));
+            let (v, t) = (v.map_err(fail)?, t.map_err(fail)?);
+            let kind = OpKind::of(&t).ok_or_else(|| fail(DecodeError::UnknownType(t.clone())))?;
+            let op = Op::read(kind, &mut f).map_err(fail)?;
+            return Ok(Self::Request(Request {
+                v,
+                id,
+                op,
                 extra: f.rest(),
-                ..hello
             }));
         }
-        check_version(v).map_err(|e| FrameError::new(None, e))?;
-        let id = f.uint("id").map_err(|e| FrameError::new(None, e))?;
-        let fail = |e| FrameError::new(Some(id), e);
-        let kind = OpKind::of(&t).ok_or_else(|| fail(DecodeError::UnknownType(t.clone())))?;
-        let op = Op::read(kind, &mut f).map_err(fail)?;
-        Ok(Self::Request(Request {
-            v,
-            id,
-            op,
+        let hello = (|| {
+            check_hello_version(v.and_then(|v| v.ok_or(DecodeError::MissingMember("v")))?)?;
+            let versions = f
+                .array("versions")?
+                .into_iter()
+                .map(|v| as_uint("versions", v))
+                .collect::<Result<Vec<_>, _>>()?;
+            // §4.3 rule 3: an empty `versions` is not a well-formed hello,
+            // so it is badMessage whatever the keepalive pair, which is
+            // read after it (bead mimid-1wgh.177.1.25).
+            if versions.is_empty() {
+                return Err(DecodeError::Invalid("versions is empty"));
+            }
+            Ok(ClientHello {
+                versions,
+                token: f.text("token")?,
+                keepalive: read_keepalive(&mut f)?,
+                extra: Vec::new(),
+            })
+        })()
+        .map_err(|e| FrameError::new(None, e))?;
+        Ok(Self::Hello(ClientHello {
             extra: f.rest(),
+            ..hello
         }))
     }
 
