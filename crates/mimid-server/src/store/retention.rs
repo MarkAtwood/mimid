@@ -5,7 +5,7 @@
 //! What depends on a deleted `follower_event` learns of it through the
 //! triggers of migration 0014, which also run for rows an operator deletes
 //! by hand (decision mimid-1wgh.83): its Welcome refs go with it, its
-//! room's `gone` count rises (the JMAP Message and Chat states), and its
+//! room's `gone` count rises (the live stream's message position), and its
 //! Message id is kept as the highest one handed out if it was. Nothing
 //! else refers to a log row: memberships hold seqs as plain numbers,
 //! `accepted_request` and `room` (the hub's snapshot, from which it
