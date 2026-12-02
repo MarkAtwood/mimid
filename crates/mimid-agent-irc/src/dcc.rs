@@ -99,7 +99,7 @@ pub(crate) struct Send {
 /// A `DCC SEND <filename> <host> <port>` from the CTCP body `ctcp`,
 /// without its delimiters, or `None` for anything else.
 ///
-/// §"DCC Query Syntax": "DCC <type> <argument> <host> <port>", the type
+/// §"DCC Query Syntax": `DCC <type> <argument> <host> <port>`, the type
 /// case-insensitive like every CTCP verb. Port 0 is Reverse DCC, which
 /// asks this side to listen instead, and is not this function's (bead
 /// mimid-nc9z): it returns `None` so the caller refuses rather than

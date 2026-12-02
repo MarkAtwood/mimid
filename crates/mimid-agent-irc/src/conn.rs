@@ -71,8 +71,8 @@ pub(crate) struct Shared {
     peak_sessions: std::sync::atomic::AtomicUsize,
     /// Each command this front end has parsed, by its upper-case verb,
     /// with how many arrived and how many bytes they took: what `STATS
-    /// m` reports (RPL_STATSCOMMANDS, "<command> <count> <byte count>
-    /// <remote count>").
+    /// m` reports (RPL_STATSCOMMANDS, `<command> <count> <byte count>
+    /// <remote count>`).
     ///
     /// Over every connection of this user and not one, because the
     /// numeric describes the server's own usage. Ordered, so the report
