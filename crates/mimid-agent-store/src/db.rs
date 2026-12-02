@@ -159,6 +159,9 @@ const TABLES: [(&str, &[&str]); 8] = [
 const USER: &str = "user";
 const EXT: &str = "ext";
 const NEXT_SEQ: &str = "nextSeq";
+/// [`State::tombstone_generation`]. A database without it was saved
+/// before tombstones had generations: 0.
+const TOMBSTONE_GENERATION: &str = "tombstoneGeneration";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +196,12 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
     put("meta", USER.to_owned(), vec![], json(&state.user)?);
     put("meta", EXT.to_owned(), vec![], json(&state.ext)?);
     put("meta", NEXT_SEQ.to_owned(), vec![], json(&state.next_seq)?);
+    put(
+        "meta",
+        TOMBSTONE_GENERATION.to_owned(),
+        vec![],
+        json(&state.tombstone_generation)?,
+    );
     for r in state.rooms.values() {
         put("rooms", r.key.clone(), vec![text(&r.uri)], json(r)?);
     }
@@ -412,6 +421,9 @@ impl Database {
         }
         if let Some(row) = meta.get(NEXT_SEQ) {
             state.next_seq = from_json("meta", NEXT_SEQ, &row.record)?;
+        }
+        if let Some(row) = meta.get(TOMBSTONE_GENERATION) {
+            state.tombstone_generation = from_json("meta", TOMBSTONE_GENERATION, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

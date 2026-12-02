@@ -15,16 +15,18 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::Outcome;
-use mimid_agent_core::{Agent, AgentConfig, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, HeldRequest, HostOptions, OutgoingAttachment};
 use mimid_agent_store::blobs::BlobStore;
-use mimid_agent_store::record::Key;
+use mimid_agent_store::record::{Key, Tombstone};
 use mimid_agent_store::retry::PendingAttachment;
-use mimid_agent_store::{InvitePolicy, Store};
+use mimid_agent_store::{Change, Frontend, InvitePolicy, Store, SyncError, SyncReport};
 use mimid_live::OpKind;
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -238,4 +240,241 @@ async fn a_send_completes_while_a_retry_fetch_is_held() {
     assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
     assert_eq!(bob.pending_attachments(), 0);
     assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+}
+
+/// A file of `content`.
+fn file(content: &[u8]) -> OutgoingAttachment {
+    OutgoingAttachment {
+        content: content.to_vec(),
+        content_type: "text/plain".to_owned(),
+        filename: "a.txt".to_owned(),
+    }
+}
+
+/// Has alice send `text` with a file of `content`, and syncs bob, in a
+/// task, until he has stored it, with his first fetch of a received
+/// attachment held; returns once the fetch is held, the sync then between
+/// its two phases, without the agent's lock. The task gives the report
+/// of the sync that stored the message.
+async fn sync_held_at_the_fetch(
+    server: &Server,
+    bob: &Arc<Store>,
+    alice: &mut Agent,
+    uri: &str,
+    text: &'static str,
+    content: &[u8],
+) -> (Syncing, HeldRequest) {
+    let mut held = bob.provider().hold_next(OpKind::FetchAsset);
+    alice
+        .send_message(uri, text, &[file(content)])
+        .await
+        .unwrap();
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(bob);
+        let mut watch = server.changes.watch(&bob);
+        async move {
+            loop {
+                let report = bob.sync().await?;
+                if message_of(&bob, text).is_some() {
+                    return Ok(report);
+                }
+                watch.again("bob to store the message with a file").await;
+            }
+        }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the sync to fetch the attachment");
+    (syncing, held)
+}
+
+/// A task of [`sync_held_at_the_fetch`].
+type Syncing = tokio::task::JoinHandle<Result<SyncReport, SyncError>>;
+
+/// Bead mimid-1wgh.177.1.40.9 (regression): a user's send does not wait
+/// for an attachment the sync is receiving, because the sync fetches it
+/// between two phases, without the agent's lock. Before, the fetch ran
+/// under the lock, inside the round.
+#[tokio::test]
+async fn a_send_completes_while_a_received_attachment_fetch_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+        .await
+        .expect("the send waited for the held fetch")
+        .unwrap();
+    held.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let message = message_of(&bob, "with a file").expect("the message");
+    assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+    assert_eq!(bob.pending_attachments(), 0);
+}
+
+/// How many blobs bob's blob store in `dir` holds.
+fn blobs_on_disk(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("bob-blobs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with('s'))
+        .count()
+}
+
+/// Invariant I6 (bead mimid-1wgh.177.1.40.9): a message bob sends and
+/// deletes while a sync fetches between its phases stays deleted. The
+/// journal's copy of it came after the round's delivery was read, so the
+/// round must not clear its tombstone; the next round brings the copy and
+/// the tombstone keeps it out.
+#[tokio::test]
+async fn a_message_sent_and_deleted_while_a_fetch_is_held_stays_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
+    let mine = tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "mine", &[]))
+        .await
+        .expect("the send waited for the held fetch")
+        .unwrap();
+    bob.delete_message(&mine.key).expect("the message sent");
+    held.release();
+    tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        bob.sync().await.unwrap();
+        assert!(
+            message_of(&bob, "mine").is_none(),
+            "the deleted message came back"
+        );
+    }
+    assert!(
+        !bob.state()
+            .tombstones
+            .iter()
+            .any(|t| matches!(t, Tombstone::Message { .. })),
+        "the tombstone outlived the round that acknowledged the copy"
+    );
+}
+
+/// What a front end saw of the messages at each save: for each
+/// `MessageAdded`, the key and how many attachments the record had; and
+/// the keys of every `MessageChanged`.
+#[derive(Default)]
+struct Seen {
+    added: Mutex<Vec<(Key, usize)>>,
+    changed: Mutex<Vec<Key>>,
+}
+
+impl Frontend for Seen {
+    fn before_save<'a>(
+        &'a self,
+        store: &'a Store,
+        changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        for change in changes {
+            match change {
+                Change::MessageAdded(key) => {
+                    let attachments = store
+                        .state()
+                        .messages
+                        .get(key)
+                        .map_or(0, |m| m.attachments.len());
+                    self.added.lock().unwrap().push((key.clone(), attachments));
+                }
+                Change::MessageChanged(key) => self.changed.lock().unwrap().push(key.clone()),
+                _ => {}
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A received message reaches the front ends once, as one `MessageAdded`
+/// whose record already has its attachment, which the IRC front end
+/// needs: it renders a message once, when it is added
+/// (docs/design/agent-frontends.md §4). Fetched between the sync's
+/// phases, the attachment is put in the record in the second.
+#[tokio::test]
+async fn a_received_message_is_added_once_with_its_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let seen = Arc::new(Seen::default());
+    bob.add_frontend(Arc::clone(&seen) as Arc<dyn Frontend>);
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    alice
+        .send_message(&uri, "with a file", &[file(b"a file")])
+        .await
+        .unwrap();
+    let message = sync_until_stored(&server, &bob, "with a file").await;
+    bob.sync().await.unwrap();
+    let added: Vec<usize> = seen
+        .added
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| *key == message)
+        .map(|(_, attachments)| *attachments)
+        .collect();
+    assert_eq!(added, [1], "one MessageAdded, with the attachment");
+    assert!(!seen.changed.lock().unwrap().contains(&message));
+}
+
+/// A crash between the sync's phases, after the attachment was fetched
+/// into the blob store and before the round's records were written: the
+/// journal delivers the message again after the restart, and it is
+/// stored once, with its attachment, and the blob store holds the blob
+/// once (blobs are content-addressed, so the second fetch puts the same
+/// file).
+#[tokio::test]
+async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    assert_eq!(blobs_on_disk(dir.path()), 0);
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "crash", b"a file").await;
+    // The second phase waits for the agent, which this test holds, once
+    // the fetch has put the blob.
+    let agent = bob.agent().lock().await;
+    held.release();
+    tokio::time::timeout(ANSWERS_WITHIN, async {
+        while blobs_on_disk(dir.path()) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fetch to put the blob");
+    syncing.abort();
+    assert!(syncing.await.unwrap_err().is_cancelled());
+    assert!(message_of(&bob, "crash").is_none());
+    drop(agent);
+    drop(bob);
+
+    let bob = open_bob(&server, dir.path()).await;
+    sync_until_stored(&server, &bob, "crash").await;
+    bob.sync().await.unwrap();
+    let stored: Vec<usize> = bob
+        .state()
+        .messages
+        .values()
+        .filter(|m| m.body == "crash")
+        .map(|m| m.attachments.len())
+        .collect();
+    assert_eq!(stored, [1], "stored once, with its attachment");
+    assert_eq!(blobs_on_disk(dir.path()), 1);
+    assert_eq!(bob.pending_attachments(), 0);
 }

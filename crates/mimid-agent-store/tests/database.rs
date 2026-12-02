@@ -203,6 +203,7 @@ fn state() -> State {
     state.tombstones.insert(Tombstone::Message {
         room: "R1".to_owned(),
         reference: Octets([5; 10]),
+        generation: 0,
     });
     state.tombstones.insert(Tombstone::Room {
         key: "R9".to_owned(),
@@ -252,18 +253,18 @@ fn a_save_writes_only_what_changed() {
     let mut state = state();
     let mut db = database(&dir);
     let first = db.save(&state).unwrap();
-    // meta (3), one room, one person, four messages, one ban, one read
+    // meta (4), one room, one person, four messages, one ban, one read
     // position, one pending attachment, two tombstones.
-    assert_eq!(first, 14);
+    assert_eq!(first, 15);
     assert_eq!(db.save(&state).unwrap(), 0, "nothing changed");
 
     state.messages.get_mut("M2").unwrap().body = "changed".to_owned();
     assert_eq!(db.save(&state).unwrap(), 1);
     // A local delete: the message row goes, two tombstone rows come (its
-    // first version and its alias).
+    // first version and its alias), and the tombstone generation moves.
     state.delete_message("M1").unwrap();
-    assert_eq!(db.save(&state).unwrap(), 3);
-    state.clear_message_tombstones();
+    assert_eq!(db.save(&state).unwrap(), 4);
+    state.clear_message_tombstones(state.tombstone_generation);
     assert_eq!(db.save(&state).unwrap(), 3, "three message tombstones go");
     drop(db);
 
@@ -272,6 +273,61 @@ fn a_save_writes_only_what_changed() {
     let read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
     assert_eq!(db.save(&read).unwrap(), 0);
+}
+
+/// Bead mimid-1wgh.177.1.40.9: a store saved before message tombstones
+/// had generations, with no `tombstoneGeneration` in its meta and none
+/// in its tombstones, reads back with generation 0 for both, and the
+/// next save writes them in the new form.
+#[test]
+fn tombstones_saved_without_generations_read_as_generation_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut written = state();
+    written.delete_message("M1").unwrap();
+    database(&dir).save(&written).unwrap();
+    let connection = rusqlite::Connection::open(dir.path().join("chat.sqlite")).unwrap();
+    connection
+        .execute("DELETE FROM meta WHERE key = 'tombstoneGeneration'", [])
+        .unwrap();
+    let rows: Vec<(String, String)> = connection
+        .prepare("SELECT key, record FROM tombstones")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for (key, record) in rows {
+        let mut value: serde_json::Value = serde_json::from_str(&record).unwrap();
+        if let Some(message) = value.get_mut("message") {
+            message.as_object_mut().unwrap().remove("generation");
+            let old = value.to_string();
+            connection
+                .execute(
+                    "UPDATE tombstones SET key = ?1, record = ?1 WHERE key = ?2",
+                    [&old, &key],
+                )
+                .unwrap();
+        }
+    }
+    drop(connection);
+
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read.tombstone_generation, 0);
+    let message_tombstones = |state: &State| {
+        state
+            .tombstones
+            .iter()
+            .filter(|t| matches!(t, Tombstone::Message { generation: 0, .. }))
+            .count()
+    };
+    assert_eq!(message_tombstones(&read), 3);
+    assert!(read.is_deleted("R1", &[5; 10]));
+    // Three tombstones and the meta row, in the new form.
+    assert_eq!(db.save(&read).unwrap(), 7);
+    let mut cleared = read;
+    cleared.clear_message_tombstones(0);
+    assert_eq!(message_tombstones(&cleared), 0);
 }
 
 #[test]

@@ -223,7 +223,16 @@ a trait, so this needs no write to crate-jmap.
   when the stream's notice says they changed (§8); attachments due for a
   retry are fetched through the handle after the rounds, with the agent
   let go, and recorded under the state lock against the records as they
-  are then. Syncs are one at a time (`Store::sync_lock`).
+  are then. A round has two phases: the first, under the agent, reads
+  the delivery and the tombstone generation; if the delivery has
+  attachments to fetch, the sync lets go of the agent, fetches them
+  through the handle into the blob store, and takes the agent again for
+  the second, the rest of the round, which puts each in its message, so
+  a message arrives in one `MessageAdded` with its attachments. Message
+  tombstones carry a generation, and a round clears only those at or
+  below the one it read, since a message sent and deleted between the
+  phases has its journal copy still to come (bead mimid-1wgh.177.1.40,
+  invariant I6). Syncs are one at a time (`Store::sync_lock`).
 - Every committed change gets a sequence number. The store keeps a bounded
   log of `(seq, Change)` in memory. `Change` names what moved: room
   added, changed or gone; message added or changed (edit, retraction,
