@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.35",
   "title": "Server keepalive: the wait timer restarts on every select-loop turn, including sending a Deliver, so a client that receives pushes but never answers may be closed much later than maxIdle + 1.2P, or never",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T08:24:47.656421706Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:15:31.570246799Z",
+  "updated_at": "2026-12-02T09:32:09.079700681Z",
   "started_at": "2026-12-02T09:15:31.570246799Z",
-  "lease_expires_at": "2026-12-02T09:20:31.570246799Z",
-  "heartbeat_at": "2026-12-02T09:15:31.570246799Z",
+  "closed_at": "2026-12-02T09:32:09.079700681Z",
+  "close_reason": "914efdf6, merged: both ends keep the quiet deadline across loop turns, reset only by a frame from the far end; §13.2 corrected. Tests failed first on both ends.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.35",
