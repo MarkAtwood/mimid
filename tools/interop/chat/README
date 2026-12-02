@@ -15,8 +15,8 @@ Layout
                  module comment says how messages travel
   src/hub.rs     the hub: protocol-07 wire lane through mimid's PeerClient,
                  and mimi-hubd's JSON lane (/mimi/v1/*)
-  src/jmap.rs    JMAP to the user's own mimid server (--jmap-url)
   src/state.rs   the state directory
+  src/stream.rs  the live stream to the user's own mimid server (--server-url)
   chat.sh        runs mimid-chat interactively on the mimid host over ssh -t
   acceptance.sh  the two-user acceptance test on the mimid host
 
@@ -30,38 +30,48 @@ Build and copy to the mimid host
   mimid.reviewcommit.com; /home/admin/interop/trust.pem trusts the hub. So
   mimid-chat runs there, not on this dev box.
 
-JMAP mode, against your own mimid server (bead mimid-1wgh.12.41)
-  The JMAP lane below no longer works against a current mimid server: the
-  server dropped its JMAP API for the live stream (decision mimid-1wgh.177),
-  and this tool was not ported. The wire and JSON lanes are unaffected.
-
-  With --jmap-url and --jmap-token-file, mimid-chat talks to the user's own
-  mimid server over JMAP (draft-atwood-jmap-chat-mimi-00) instead of the wire
-  and JSON lanes: KeyPackage/set to publish, Room/create for /host,
-  KeyMaterial/fetch and Room/update for /invite and other changes, Room/send
-  for messages. /host then makes a draft-conformant room ID (roomIdPrefix
-  and base32 of 16 random octets) and a random 16-octet group ID, passes
-  the room ID to Room/create, and puts the name in the room metadata. With
-  --no-meta it leaves the metadata out, so users whose clients do not
-  support room_metadata (0x0023) can be invited: a room with metadata
-  requires every member to list it (mls-extensions-11 §5). The account and token come from the
-  server's admin CLI:
+Own-server mode, against your own mimid server (bead mimid-1wgh.177.1.10)
+  With --server-url and --token-file, mimid-chat talks to the user's own
+  mimid server over its live stream (docs/design/binary-live-stream.md: CBOR
+  messages over one WebSocket at <URL>/mimid/live) instead of the wire and
+  JSON lanes: PublishKeyPackage to publish, CreateRoom for /host,
+  FetchKeyMaterial and Update for /invite and other changes, Send for
+  messages. The messages, their codec and the keepalive pacing are mimid's
+  own (crate mimid-live); the connection handling is a smaller copy of
+  mimid-agent-core's, whose client is private to that crate. /host then
+  makes a conformant room ID (roomIdPrefix and base32 of 16 random octets)
+  and a random 16-octet group ID, passes the room ID to CreateRoom, and puts
+  the name in the room metadata. With --no-meta it leaves the metadata out,
+  so users whose clients do not support room_metadata (0x0023) can be
+  invited: a room with metadata requires every member to list it
+  (mls-extensions-11 §5). The account and token come from the server's
+  admin CLI:
     mimid admin mimid.toml add-user mimi://a.example/u/alice
     mimid admin mimid.toml token mimi://a.example/u/alice   # {"token": ...}
     mimid-chat --user alice --own-domain a.example --hub a.example \
-      --hub-url http://127.0.0.1:18080 --jmap-url http://127.0.0.1:18080 \
-      --jmap-token-file alice.token --state-dir state-alice
-  Receiving is by polling: every Message the first time, then
-  Message/changes; each body is a FanoutMessage, handled as one from the hub,
-  and the client's own handshakes and messages (which the server stores too)
-  are skipped by a digest kept in the state. A message for a room not joined
-  yet is held and replayed at /join. Tried locally: alice hosts and invites
-  bob and carol, each joins from the Welcome, and messages go both ways.
-  Consent goes through Consent/set (bead mimid-1wgh.12.43): /allow and
-  /deny record your grant or refusal, /request and /cancel ask or stop
-  asking, and the server sends each to the other user's provider, any
-  provider, not just the hub's. /consents lists your records, including
-  requests others sent you.
+      --hub-url http://127.0.0.1:18080 --server-url http://127.0.0.1:18080 \
+      --token-file alice.token --state-dir state-alice
+  This lane was JMAP (--jmap-url, --jmap-token-file) until mimid-server
+  dropped JMAP for the live stream (decision mimid-1wgh.177); those flags
+  are now refused with a pointer to the new ones. A state directory from
+  the JMAP lane is read as is: its Message state is offered as the stream
+  position, and if the server cannot resume from it every stored message
+  is read again (old ones then fail to decrypt and are reported).
+  Receiving: the first poll on a connection subscribes from the position
+  saved in the state; the server's Delivers are kept until its next
+  Position, and each poll handles those and saves the position. Each is a
+  FanoutMessage, handled as one from the hub, and the client's own
+  handshakes and messages (which the server stores too) are skipped by a
+  digest kept in the state. A message for a room not joined yet is held
+  and replayed at /join. A connection that fails is opened again on the
+  next call. Tried locally against one mimid server (users carol and dave
+  on a.example): carol hosts and invites dave, dave joins from the Welcome,
+  messages go both ways, and again after both restart from their state.
+  Consent goes through CreateConsent and UpdateConsent (bead
+  mimid-1wgh.12.43): /allow and /deny record your grant or refusal,
+  /request and /cancel ask or stop asking, and the server sends each to the
+  other user's provider, any provider, not just the hub's. /consents lists
+  your records (ListConsent), including requests others sent you.
 
 Running it (one terminal per user)
   From this dev box:
@@ -84,10 +94,13 @@ Running it (one terminal per user)
                          certificate must name it
     --poll-ms MS         100 to 600000 [2000]
     --no-publish         publish KeyPackages only on /publish, not at start-up
-                       or after a join (for a hub that asks visitors not to
-                       write through its JSON lane)
-  --script FILE        read commands from FILE, echoing each as "> line";
+                         or after a join (for a hub that asks visitors not to
+                         write through its JSON lane)
+    --script FILE        read commands from FILE, echoing each as "> line";
                          lines starting with # are skipped
+    --server-url URL     your own mimid server's base URL; the live stream
+                         replaces the wire and JSON lanes (above)
+    --token-file FILE    the account's bearer token, for --server-url
   A bad value is refused with a usage message and exit status 2.
 
   On a terminal (ssh -t, as above) input is read with rustyline:

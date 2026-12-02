@@ -33,9 +33,10 @@ pub struct Hub {
     lane: Option<Url>,
     /// mimid's local control listener ([`mimid_server::local`]), for /host.
     local: Option<Url>,
-    /// The client's own mimid provider over JMAP (bead mimid-1wgh.12.41):
-    /// when set, every call below goes through it instead.
-    pub jmap: Option<crate::jmap::Jmap>,
+    /// The client's own mimid server over the live stream (bead
+    /// mimid-1wgh.177.1.10): when set, every call below goes through it
+    /// instead.
+    pub live: Option<crate::stream::Live>,
     http: reqwest::Client,
     /// `mimi@<own domain>`, the From header of JSON-lane requests:
     /// mimi-hubd requires it there too since d750a8d (its DIV-16).
@@ -43,7 +44,7 @@ pub struct Hub {
 }
 
 /// The hub's external-sender identity, from mimid's local control listener
-/// or the JMAP Session.
+/// or the live stream's `ProviderHello`.
 #[derive(Clone)]
 pub struct HubSender {
     pub signature_key: [u8; 32],
@@ -84,7 +85,7 @@ impl Hub {
             local,
             peer,
             lane,
-            jmap: None,
+            live: None,
             http,
             from,
         })
@@ -94,8 +95,8 @@ impl Hub {
 
     /// §5.2 keyMaterial; returns the KeyMaterialResponse body.
     pub async fn key_material(&self, target: &str, body: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-        if let Some(jmap) = &self.jmap {
-            return jmap.key_material(&body).await;
+        if let Some(live) = &self.live {
+            return live.key_material(&body).await;
         }
         self.peer
             .key_material(&self.domain, target, body)
@@ -105,8 +106,8 @@ impl Hub {
 
     /// §5.3 update.
     pub async fn update(&self, room: &str, body: Vec<u8>) -> anyhow::Result<UpdateRoomResponse> {
-        if let Some(jmap) = &self.jmap {
-            return jmap.update(room, body).await;
+        if let Some(live) = &self.live {
+            return live.update(room, body).await;
         }
         let body = self
             .peer
@@ -131,8 +132,8 @@ impl Hub {
 
     /// §5.4 submitMessage; returns the hub's accepted timestamp.
     pub async fn submit(&self, room: &str, body: Vec<u8>) -> anyhow::Result<u64> {
-        if let Some(jmap) = &self.jmap {
-            return jmap.submit(room, &body).await;
+        if let Some(live) = &self.live {
+            return live.submit(room, &body).await;
         }
         let body = self
             .peer
@@ -239,8 +240,8 @@ impl Hub {
         user: &str,
         key_package: Vec<u8>,
     ) -> anyhow::Result<()> {
-        if let Some(jmap) = &self.jmap {
-            return jmap.publish_key_package(&key_package).await;
+        if let Some(live) = &self.live {
+            return live.publish_key_package(&key_package).await;
         }
         self.lane_post(
             "/mimi/v1/keyMaterial/ingest",
@@ -327,8 +328,8 @@ impl Hub {
 
     /// `GET /local/v1/hub-sender`.
     pub async fn hub_sender(&self) -> anyhow::Result<HubSender> {
-        if let Some(jmap) = &self.jmap {
-            return Ok(jmap.hub_sender.clone());
+        if let Some(live) = &self.live {
+            return Ok(live.hub_sender.clone());
         }
         let response = self
             .http
@@ -366,12 +367,8 @@ impl Hub {
         group_info: &[u8],
         ratchet_tree: &[u8],
     ) -> anyhow::Result<()> {
-        if let Some(jmap) = &self.jmap {
-            let created = jmap.create_room(room, group_info, ratchet_tree).await?;
-            if created != room {
-                bail!("Room/create hosted {created}, not {room}");
-            }
-            return Ok(());
+        if let Some(live) = &self.live {
+            return live.create_room(room, group_info, ratchet_tree).await;
         }
         let body = serde_json::json!({
             "roomId": room,

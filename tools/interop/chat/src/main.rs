@@ -46,8 +46,8 @@
 
 mod chat;
 mod hub;
-mod jmap;
 mod state;
+mod stream;
 
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
@@ -119,14 +119,22 @@ struct Args {
     /// http://127.0.0.1:9099 on the mimid host).
     #[arg(long, value_name = "URL")]
     local_url: Option<String>,
-    /// Talk to your own mimid server over JMAP at URL (its base, e.g.
-    /// https://mimi.reviewcommit.com) instead of the wire and JSON lanes
-    /// (bead mimid-1wgh.12.41). Needs --jmap-token-file; implies --no-lane,
-    /// but KeyPackages are still published, with KeyPackage/set.
-    #[arg(long, value_name = "URL", requires = "jmap_token_file")]
-    jmap_url: Option<String>,
-    /// A file holding the JMAP bearer token (from `mimid admin token`).
+    /// Talk to your own mimid server over its live stream at URL (its
+    /// base, e.g. https://mimi.reviewcommit.com; the stream is at
+    /// /mimid/live) instead of the wire and JSON lanes (bead
+    /// mimid-1wgh.177.1.10). Needs --token-file; implies --no-lane, but
+    /// KeyPackages are still published, with PublishKeyPackage.
+    #[arg(long, value_name = "URL", requires = "token_file")]
+    server_url: Option<String>,
+    /// A file holding the account's bearer token (from `mimid admin
+    /// token`).
     #[arg(long, value_name = "FILE")]
+    token_file: Option<PathBuf>,
+    /// The JMAP lane's flags, refused: mimid-server no longer serves JMAP
+    /// to clients (decision mimid-1wgh.177).
+    #[arg(long, hide = true, value_name = "URL")]
+    jmap_url: Option<String>,
+    #[arg(long, hide = true, value_name = "FILE")]
     jmap_token_file: Option<PathBuf>,
 }
 
@@ -178,15 +186,21 @@ async fn run() -> anyhow::Result<i32> {
         .lane_url
         .clone()
         .unwrap_or_else(|| format!("https://{}:8443", args.hub));
-    let jmap = match (&args.jmap_url, &args.jmap_token_file) {
+    if args.jmap_url.is_some() || args.jmap_token_file.is_some() {
+        anyhow::bail!(
+            "--jmap-url and --jmap-token-file are now --server-url and --token-file: \
+             mimid-server serves the live stream, not JMAP"
+        );
+    }
+    let live = match (&args.server_url, &args.token_file) {
         (Some(url), Some(file)) => {
             let token = std::fs::read_to_string(file)
                 .with_context(|| format!("reading {}", file.display()))?;
-            Some(jmap::Jmap::open(url, token.trim()).await?)
+            Some(stream::Live::open(url, token.trim()).await?)
         }
         _ => None,
     };
-    let no_lane = args.no_lane || jmap.is_some();
+    let no_lane = args.no_lane || live.is_some();
     let mut hub = Hub::new(
         &args.own_domain,
         &args.hub,
@@ -194,12 +208,12 @@ async fn run() -> anyhow::Result<i32> {
         (!no_lane).then_some(lane.as_str()),
         args.local_url.as_deref(),
     )?;
-    let jmap_mode = jmap.is_some();
-    hub.jmap = jmap;
+    let server_mode = live.is_some();
+    hub.live = live;
     let dir = StateDir::open(&args.state_dir)?;
     let mut client = Client::open(dir, me, hub)?;
-    client.restore_jmap_sent();
-    client.auto_publish = !(args.no_publish || (args.no_lane && !jmap_mode));
+    client.restore_stream_sent();
+    client.auto_publish = !(args.no_publish || (args.no_lane && !server_mode));
     client.top_up_key_packages().await;
     client.greet();
 

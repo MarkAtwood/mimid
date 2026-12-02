@@ -80,14 +80,17 @@ pub struct State {
     /// 16 random octets (bead mimid-1wgh.12.41).
     #[serde(default)]
     pub group_rooms: BTreeMap<String, String>,
-    /// The JMAP Message state read up to (bead mimid-1wgh.12.41), or none
-    /// before the first JMAP poll.
-    #[serde(default)]
-    pub jmap_message_state: Option<String>,
-    /// Digests of the MLSMessages sent over JMAP, newest last, so their
-    /// stored copies are skipped in later runs too.
-    #[serde(default)]
-    pub jmap_sent: Vec<u64>,
+    /// The live stream position read up to (binary-live-stream.md §6.4;
+    /// bead mimid-1wgh.177.1.10), or none before the first poll. Read
+    /// from `jmap_message_state` too, the JMAP lane's Message state: the
+    /// server answers one it cannot resume from with `cannotResume`, and
+    /// the client then reads every stored message again.
+    #[serde(default, alias = "jmap_message_state")]
+    pub stream_position: Option<String>,
+    /// Digests of the MLSMessages sent to the own server, newest last, so
+    /// their stored copies are skipped in later runs too.
+    #[serde(default, alias = "jmap_sent")]
+    pub stream_sent: Vec<u64>,
     /// The number the next invite gets (see [`Invite::number`]).
     #[serde(default)]
     pub next_invite: u64,
@@ -176,8 +179,8 @@ impl StateDir {
             consumed_welcomes: Vec::new(),
             key_packages_outstanding: 0,
             group_rooms: BTreeMap::new(),
-            jmap_message_state: None,
-            jmap_sent: Vec::new(),
+            stream_position: None,
+            stream_sent: Vec::new(),
             next_invite: 1,
         };
         self.save(&state)?;
@@ -270,8 +273,8 @@ mod tests {
             consumed_welcomes: Vec::new(),
             key_packages_outstanding: 0,
             group_rooms: BTreeMap::new(),
-            jmap_message_state: None,
-            jmap_sent: Vec::new(),
+            stream_position: None,
+            stream_sent: Vec::new(),
             next_invite,
         }
     }
