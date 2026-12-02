@@ -15,8 +15,10 @@
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
 //!   every [`EXPIRY_RECHECK`].
 //! - With the live stream ([`RunnerOptions::stream_wake`]), each
-//!   `Deliver`, `Position`, `Changed` or lost connection wakes the sync
-//!   loop. A JMAP EventSource is the caller's to follow.
+//!   `Deliver`, `Position` or `Changed` wakes the sync loop, and so does
+//!   each reconnection delay as it runs out while the stream is down
+//!   (doubling from `mimid_agent_core::RETRY_MIN` to `RETRY_MAX`), so the
+//!   sync opens it again. A JMAP EventSource is the caller's to follow.
 //!
 //! Every loop ends when the stop signal turns `true`, at the end of the
 //! step it is in: a sync or an expiry pass is not cut. [`Runner::join`]

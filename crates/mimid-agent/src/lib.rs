@@ -32,8 +32,10 @@
 //! `Message/set` and after any write the agent acts on
 //! ([`mimid_agent_store::Store::sync_wanted`]), whenever the server's
 //! live stream (`<server_url>/mimid/live`, the only protocol between
-//! agent and server; decision mimid-1wgh.177) delivers something or
-//! loses its connection, and after `sync_interval_ms` without a sync,
+//! agent and server; decision mimid-1wgh.177) delivers something, while
+//! that stream is down after a delay doubling from 1 s to 60 s
+//! (`mimid_agent_core::RETRY_MIN`, `RETRY_MAX`) so the sync opens it
+//! again, and after `sync_interval_ms` without a sync,
 //! the fallback for while that stream is down (see [`config`]). The agent's EventSource clients get
 //! a StateChange whenever the store publishes changes (each save that has
 //! some) or a request moves the state of `Chat`, `Message`, `ChatContact`

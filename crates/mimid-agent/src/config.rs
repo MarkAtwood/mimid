@@ -87,9 +87,12 @@
 //! mimid-1wgh.177), the only protocol between them, and syncs as soon as
 //! the stream delivers something. `sync_interval_ms` is only the
 //! fallback: the agent also syncs after that many milliseconds without a
-//! sync, which is how messages arrive after the stream was down (refused,
-//! or the server restarting); each sync opens the stream again if it
-//! closed. The default, [`DEFAULT_SYNC_INTERVAL_MS`], is 30 s; at least
+//! sync. A stream that ends or is refused is opened again by the sync a
+//! delay wakes: 1 s after the loss, doubling to 60 s while the stream
+//! stays down, back to 1 s once a connection the server spoke on is lost
+//! (`mimid_agent_core::RETRY_MIN`, `RETRY_MAX`). Any sync in between, the
+//! fallback poll's or one a front end's write wakes, opens it too. The
+//! default, [`DEFAULT_SYNC_INTERVAL_MS`], is 30 s; at least
 //! [`MIN_SYNC_INTERVAL_MS`] is accepted. There is no `binding` key any
 //! more: a file that still has one is refused as having an unknown key.
 //!

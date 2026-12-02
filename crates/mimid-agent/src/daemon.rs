@@ -607,8 +607,9 @@ impl Daemon {
             }
         });
         // The sync and expiry loops, and the live stream's wake-ups
-        // (each Deliver, Position, Changed or lost connection wakes the
-        // sync loop, which alone receives: Store::sync).
+        // (each Deliver, Position or Changed, and each reconnection delay
+        // while the stream is down, wakes the sync loop, which alone
+        // receives: Store::sync).
         let runner = Runner::start(
             &self.store,
             RunnerOptions::new(self.sync_interval, self.key_packages)

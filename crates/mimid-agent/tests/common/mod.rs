@@ -167,6 +167,8 @@ pub struct PushControl {
     refuse: Arc<AtomicBool>,
     opened: Arc<AtomicUsize>,
     refused: Arc<AtomicUsize>,
+    /// When each upgrade was refused, in order.
+    refused_at: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
     cut: Arc<watch::Sender<u64>>,
     /// Woken whenever a count moves, so [`PushControl::until`] awaits
     /// instead of sleeping between looks.
@@ -179,6 +181,7 @@ impl Default for PushControl {
             refuse: Arc::default(),
             opened: Arc::default(),
             refused: Arc::default(),
+            refused_at: Arc::default(),
             cut: Arc::new(watch::channel(0).0),
             moved: Arc::default(),
         }
@@ -205,6 +208,14 @@ impl PushControl {
     /// How many were refused.
     pub fn refused(&self) -> usize {
         self.refused.load(Ordering::SeqCst)
+    }
+
+    /// When each refusal happened, in order.
+    pub fn refused_at(&self) -> Vec<tokio::time::Instant> {
+        self.refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Waits until `count` returns at least `n`.
@@ -241,6 +252,11 @@ impl PushControl {
             return next.run(request).await;
         }
         if control.refuse.load(Ordering::SeqCst) {
+            control
+                .refused_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(tokio::time::Instant::now());
             control.refused.fetch_add(1, Ordering::SeqCst);
             control.moved.notify_waiters();
             return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
