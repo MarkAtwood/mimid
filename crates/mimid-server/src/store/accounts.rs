@@ -1042,6 +1042,10 @@ pub struct DeletedUser {
     pub key_packages: u64,
     /// Clients removed.
     pub clients: u64,
+    /// Blobs this user uploaded, removed (bead mimid-1wgh.177.1.12).
+    pub blobs: u64,
+    /// Those blobs' octets in all.
+    pub blob_octets: u64,
     /// Claims against this user's KeyPackages, which are left: the
     /// record that a one-time key was used outlives its owner.
     pub claims_left: u64,
@@ -1062,6 +1066,13 @@ impl Store {
     ///   go because a key nobody can use must not be handed out: a
     ///   claim on one would give the claimant a Welcome to a device
     ///   that is gone.
+    /// - **Removed with it**: every blob the account uploaded (bead
+    ///   mimid-1wgh.177.1.12). `blob.account_id` references the
+    ///   account, so the account cannot go while they stay. A blob is
+    ///   also served at `/assets/{blobId}` to whoever has the link, and
+    ///   other members' messages may carry one, so their links stop
+    ///   working; the answer counts the blobs and their octets so the
+    ///   operator knows what went.
     /// - **Left**: the claims already made against this user's
     ///   KeyPackages, because that record is what stops a one-time key
     ///   being claimed twice and it has to outlive the key's owner; and
@@ -1112,6 +1123,18 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         gone.clients = done.rows_affected();
+        let (blobs, octets): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(length(bytes)), 0) FROM blob WHERE account_id = ?1",
+        )
+        .bind(&account_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        gone.blobs = from_sql_int(blobs)?;
+        gone.blob_octets = from_sql_int(octets)?;
+        sqlx::query("DELETE FROM blob WHERE account_id = ?1")
+            .bind(&account_id)
+            .execute(&mut *tx)
+            .await?;
         let done = sqlx::query("DELETE FROM token WHERE account_id = ?1")
             .bind(&account_id)
             .execute(&mut *tx)

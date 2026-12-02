@@ -44,7 +44,9 @@
 //!   `set-name <userUri> [name]` and `set-attr <userUri> <key> [value]`
 //!   set them, and leaving the value off clears the name or removes the
 //!   attribute; `delete-user <userUri>` deletes the account with its
-//!   tokens, its clients and their KeyPackages, and its answer says what
+//!   tokens, its clients, their KeyPackages and the blobs it uploaded
+//!   (whose `/assets/` links in other members' messages then stop
+//!   working; bead mimid-1wgh.177.1.12), and its answer says what
 //!   it left -- the claims against those KeyPackages, which outlive
 //!   their owner, and the rooms this provider hosts, which a Commit and
 //!   not a delete removes a user from (bead mimid-1wgh.172.5). The name
@@ -174,8 +176,8 @@ enum Command {
         /// Its value, or none to remove it.
         value: Option<String>,
     },
-    /// `delete-user <userUri>`: the account, its tokens, its clients and
-    /// their KeyPackages. What it leaves is in the answer.
+    /// `delete-user <userUri>`: the account, its tokens, its clients,
+    /// their KeyPackages and its blobs. What it leaves is in the answer.
     DeleteUser(String),
 }
 

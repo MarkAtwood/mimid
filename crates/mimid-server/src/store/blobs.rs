@@ -676,4 +676,35 @@ mod tests {
             Err(BlobError::NoSuchAccount)
         ));
     }
+
+    /// Bead mimid-1wgh.177.1.12: deleting a user who has uploaded a blob.
+    /// `blob.account_id` references `jmap_account` and the store opens
+    /// every connection with `foreign_keys = ON`, so before the fix the
+    /// account's delete failed on the constraint and `delete-user`
+    /// answered 500 for any user with an attachment.
+    #[tokio::test]
+    async fn deleting_an_account_deletes_its_blobs_and_no_one_elses() {
+        let (_dir, store, alice, bob) = open().await;
+        let quota = BlobQuota::default();
+        let one = store
+            .insert_blob(&alice, "a/b", &[1; 3], 1, quota)
+            .await
+            .unwrap();
+        let two = store
+            .insert_blob(&alice, "a/b", &[2; 5], 1, quota)
+            .await
+            .unwrap();
+        let bobs = store
+            .insert_blob(&bob, "a/b", &[3; 7], 1, quota)
+            .await
+            .unwrap();
+
+        let gone = store.delete_account(ALICE).await.unwrap().unwrap();
+        assert_eq!(gone.blobs, 2);
+        assert_eq!(gone.blob_octets, 8);
+        assert_eq!(store.asset(&one).await.unwrap(), None);
+        assert_eq!(store.asset(&two).await.unwrap(), None);
+        // Bob's upload is his, and stays.
+        assert_eq!(store.asset(&bobs).await.unwrap(), Some(vec![3; 7]));
+    }
 }
