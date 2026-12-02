@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.32",
   "title": "mimid-server Store::blob is test-only (tests/stream_blobs.rs); Store::blob_info and Store::delete_blob have no callers: remove or justify",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T08:18:05.647446786Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T08:18:05.647446786Z",
+  "updated_at": "2026-12-02T08:24:42.069337891Z",
+  "started_at": "2026-12-02T08:24:42.069337891Z",
+  "lease_expires_at": "2026-12-02T08:29:42.069337891Z",
+  "heartbeat_at": "2026-12-02T08:24:42.069337891Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.32",
