@@ -266,16 +266,6 @@ impl BlobStore {
         self
     }
 
-    /// The quota of unreferenced blobs.
-    pub fn quota(&self) -> BlobQuota {
-        self.quota
-    }
-
-    /// The directory.
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Stores `content`, with no quota, and returns its id, size and
     /// digest: for content a Message references as soon as it is stored (a
     /// received attachment). Storing content the store already has
@@ -700,7 +690,7 @@ mod tests {
         assert_eq!(store.get(info.id.as_ref()).unwrap().unwrap(), b"abc");
         // The same content again: the same id, one file.
         assert_eq!(store.put(b"abc").unwrap(), info);
-        let files: Vec<_> = std::fs::read_dir(store.dir()).unwrap().collect();
+        let files: Vec<_> = std::fs::read_dir(&store.dir).unwrap().collect();
         assert_eq!(files.len(), 1, "{files:?}");
     }
 
@@ -728,7 +718,7 @@ mod tests {
             store.put(&too_large),
             Err(BlobError::TooLarge { len }) if len == MAX_ATTACHMENT_LEN + 1
         ));
-        assert_eq!(std::fs::read_dir(store.dir()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 0);
     }
 
     #[test]
@@ -797,7 +787,7 @@ mod tests {
     fn a_changed_file_is_an_error() {
         let (_dir, store) = store();
         let info = store.put(b"abc").unwrap();
-        let path = store.dir().join(info.id.as_ref());
+        let path = store.dir.join(info.id.as_ref());
         std::fs::write(&path, b"abx").unwrap();
         assert!(matches!(
             store.get(info.id.as_ref()),
@@ -994,9 +984,9 @@ mod tests {
     fn the_directory_is_0700_and_files_0600() {
         let (dir, store) = store();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(store.dir()), 0o700);
+        assert_eq!(mode(&store.dir), 0o700);
         let info = store.put(b"abc").unwrap();
-        assert_eq!(mode(&store.dir().join(info.id.as_ref())), 0o600);
+        assert_eq!(mode(&store.dir.join(info.id.as_ref())), 0o600);
         // An existing directory others can reach is refused.
         let open = dir.path().join("open");
         std::fs::create_dir(&open).unwrap();
