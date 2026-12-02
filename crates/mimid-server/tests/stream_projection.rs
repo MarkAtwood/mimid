@@ -617,6 +617,64 @@ async fn a_stored_message_moves_no_chat_state() {
     f.close().await;
 }
 
+/// Bead mimid-1wgh.177.1.39: deleting a stored message, as an operator
+/// does by hand (decision mimid-1wgh.83) and the retention sweep does
+/// through the same trigger (decision mimid-1wgh.82), neither moves the
+/// Chat state `ListChats` gives nor brings a `Changed` to a subscribed
+/// connection. Oracle: docs/design/binary-live-stream.md §7, whose list
+/// of what moves the Chat state (a Chat created, bound or unbound, its
+/// accepted record, the room's name) has no deletion, and §8.1, whose
+/// Chat fields (`chatId`, `room`, `bound`, `accepted`) no deletion
+/// changes.
+#[tokio::test]
+async fn a_deleted_message_moves_no_chat_state() {
+    let f = fixture().await;
+    let since = f.store.follower_next_seq().await.unwrap();
+    f.join(common::ROOM_ID, ALICE, since, JOINED).await;
+    let doomed = f.append(common::ROOM_ID, RECEIVED, b"doomed").await;
+    let mut alice = f.alice().await;
+    let (before, _) = chats(&mut alice).await;
+    let (delivered, _) = alice.subscribe(None).await;
+    assert_eq!(delivered.len(), 1);
+
+    let db = operator(&f.path).await;
+    sqlx::query("DELETE FROM follower_event WHERE seq = ?")
+        .bind(i64::try_from(doomed).unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+
+    // A deletion wakes no pass; each stored message does. The first pass
+    // after the deletion would end with the notice, before the second
+    // message's Position.
+    for (n, application) in [common_notify::APPLICATION_1, common_notify::APPLICATION_2]
+        .into_iter()
+        .enumerate()
+    {
+        f.follower
+            .deliver(
+                common::ROOM_ID,
+                &common_notify::application_fanout(common_notify::T2, application),
+                0,
+            )
+            .await
+            .unwrap();
+        let mut delivered = 0;
+        loop {
+            match alice.next_pushed().await {
+                Some(ProviderMessage::Deliver(_)) => delivered += 1,
+                Some(ProviderMessage::Position(_)) => break,
+                other => panic!("message {n}: expected Deliver or Position, got {other:?}"),
+            }
+        }
+        assert_eq!(delivered, 1, "message {n}");
+    }
+    let (after, _) = chats(&mut alice).await;
+    assert_eq!(after, before);
+    f.close().await;
+}
+
 /// Decision mimid-1wgh.83: rows an operator deletes by hand, while the
 /// server runs, not a prefix, a Welcome among them: a subscription from
 /// before is `cannotResume`, one from the start delivers what is left,
@@ -690,7 +748,7 @@ async fn rows_deleted_out_of_band_are_answered_cleanly() {
         "what is left"
     );
     let (new_chat, _) = chats(&mut alice).await;
-    assert_ne!(new_chat, old_chat, "a deletion moves the Chat state");
+    assert_eq!(new_chat, old_chat, "a deletion moves no Chat state");
 
     // New traffic: its id sorts after every id handed out, the deleted
     // newest included, and a subscription from the new position gives it.

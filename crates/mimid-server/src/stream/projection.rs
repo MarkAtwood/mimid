@@ -23,17 +23,18 @@
 //!   cannot be calculated, since the deleted Messages cannot be listed,
 //!   unless the caller passes over deletions
 //!   (`Projection::message_changes_since`).
-//! - Chat: `m.d.p.u.g`, where m, as for Messages, moves when a Chat is
+//! - Chat: `m.d.p.u`, where m, as for Messages, moves when a Chat is
 //!   created or bound (each is a new membership), d is 16 hex digits of
 //!   SHA-256 over the names and descriptions of the account's hosted-room
 //!   Chats, so it changes whenever one does, p the latest
 //!   `privateMetadata` write of the account's Chats (decision
-//!   mimid-1wgh.63), u the latest leaving of one of the account's rooms,
-//!   so that unbinding moves it (findings log F15), and g as for
-//!   Messages. It has no s: a stored message is no change to a Chat and
-//!   arrives as a `Deliver` (docs/design/binary-live-stream.md §7; bead
-//!   mimid-1wgh.177.1.27). Only compared for change, by `ListChats` and
-//!   the `Changed` notice.
+//!   mimid-1wgh.63), and u the latest leaving of one of the account's
+//!   rooms, so that unbinding moves it (findings log F15). It has neither
+//!   s nor g: a stored message, or its deletion, changes no field of a
+//!   Chat (docs/design/binary-live-stream.md §7, §8.1; beads
+//!   mimid-1wgh.177.1.27, mimid-1wgh.177.1.39). A deletion reaches the
+//!   client through the message position, whose g it moves. Only compared
+//!   for change, by `ListChats` and the `Changed` notice.
 //!
 //! Messages are never updated. They are destroyed only by deletion from
 //! the log (the retention sweep, or an operator).
@@ -269,14 +270,12 @@ impl Projection {
     }
 }
 
-/// The Chat state `m.d.p.u.g` (module docs; decision mimid-1wgh.63
-/// item 4; findings log F15). The cursor's seq is left out: a stored
-/// message moves no Chat (bead mimid-1wgh.177.1.27).
+/// The Chat state `m.d.p.u` (module docs; decision mimid-1wgh.63
+/// item 4; findings log F15). The cursor's seq and deletion count are
+/// left out: neither a stored message nor its deletion moves a Chat
+/// (beads mimid-1wgh.177.1.27, mimid-1wgh.177.1.39).
 fn chat_state(cursor: ProjectionCursor, digest: &str, metadata: u64, left: u64) -> String {
-    format!(
-        "{}.{digest}.{metadata}.{left}.{}",
-        cursor.member, cursor.gone
-    )
+    format!("{}.{digest}.{metadata}.{left}", cursor.member)
 }
 
 fn message_state(cursor: ProjectionCursor) -> String {
