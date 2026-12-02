@@ -10,7 +10,7 @@
 //!
 //! [`CallSignals`] is the socket's end of the store's change feed: it
 //! holds the client's `VTCStreamEnable` subscription, follows
-//! [`Change::CallSignal`](mimid_agent_store::Change::CallSignal), and
+//! [`Change::CallSignal`], and
 //! sends each one the subscription covers.
 //!
 //! # Limitations

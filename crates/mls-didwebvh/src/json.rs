@@ -1,6 +1,6 @@
 //! The I-JSON (RFC 7493) check the draft's profile requires of each log
 //! entry and of `witness_file` (§did:webvh Profile, Encoding: "Each log
-//! entry, and `witness_file`, MUST be I-JSON [RFC7493]; in particular, an
+//! entry, and `witness_file`, MUST be I-JSON \[RFC7493\]; in particular, an
 //! object with duplicate member names is rejected").
 //!
 //! `serde_json` already enforces UTF-8 (RFC 7493 §2.1), refuses lone

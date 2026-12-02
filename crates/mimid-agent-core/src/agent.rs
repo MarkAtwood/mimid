@@ -52,7 +52,7 @@ use mimi_protocol::components::apply_commit_op;
 use tracing::Instrument;
 
 /// `octets` as lowercase hex, the rendering a record keeps a message ID
-/// in ([`mimid_agent_store::record::Octets`], whose crate is above this
+/// in (`mimid_agent_store::record::Octets`, whose crate is above this
 /// one), so a span and a record join on the string (bead mimid-604m).
 ///
 /// An IRC `msgid` tag and a JMAP `senderMsgId` do not: both carry the

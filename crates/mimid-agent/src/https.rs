@@ -47,7 +47,7 @@ pub const MAX_HANDSHAKES: usize = 32;
 /// waits for one to be taken.
 pub const BACKLOG: usize = 16;
 
-/// A listener that gives [`axum::serve`] streams whose TLS handshake is
+/// A listener that gives [`axum::serve()`] streams whose TLS handshake is
 /// done. See the module documentation.
 pub(crate) struct TlsListener {
     local_addr: SocketAddr,

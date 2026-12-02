@@ -14,16 +14,16 @@
 //! mimid-1wgh.155).
 //!
 //! The classification is only of what crate-jmap lets through. It
-//! refuses a create that carries a [`SetObject::SERVER_SET`] property
+//! refuses a create that carries a `SetObject::SERVER_SET` property
 //! and an update that changes a `SERVER_SET` or
-//! [`SetObject::IMMUTABLE`] one, with `invalidProperties` of its own
+//! `SetObject::IMMUTABLE` one, with `invalidProperties` of its own
 //! (RFC 8620 §5.3), so a ChatContact's `presence`, `lastActiveAt`,
 //! `statusText`, `statusEmoji` and `endpoints` never reach this crate
 //! from a client: they are server-set, and mimid has no source for
 //! them.
 //!
 //! Each type's three lists partition its
-//! [`SetObject::CLIENT_SETTABLE`], which `every_property_is_classified`
+//! `SetObject::CLIENT_SETTABLE`, which `every_property_is_classified`
 //! tests. A property crate-jmap adds fails that test until someone
 //! classifies it, which is the part of this that lasts: the lists below
 //! are today's answer, and the test is why the next property gets an
@@ -158,7 +158,7 @@ pub(crate) const CHAT_BAN: Writable = Writable {
 /// group state that the agent does not set: accepted here they would
 /// show a description to this client that no other member of the room
 /// can see. `Chat/set` update refuses them on a room-bound Chat already
-/// ([`crate::backend::AgentChat::may_update_chat`]); this is the create.
+/// (`AgentChat::may_update_chat`); this is the create.
 pub(crate) const CHAT: Writable = Writable {
     type_name: "Chat",
     implemented: &[
@@ -183,7 +183,7 @@ pub(crate) const CHAT: Writable = Writable {
 /// otherwise, by `unsupported_message_property`, which also refuses the
 /// rest of `refused` on a create; `Message/set` update admits seven
 /// properties and refuses every other
-/// ([`crate::backend::AgentChat::may_update_message`]).
+/// (`AgentChat::may_update_message`).
 ///
 /// `topicId` is rendered from a received message's record but refused
 /// from a client, which has no way to make a MIMI topic here.

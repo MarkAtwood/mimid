@@ -33,7 +33,7 @@
 //! - State strings start again after a restart, so a client's `/changes`
 //!   from before the restart is `cannotCalculateChanges` and it resyncs.
 //! - A `VTCCall` is kept whole, not as what the record does not render
-//!   ([`call_object`]), so a call room's `ext["jmap"]` is larger than
+//!   (`call_object`), so a call room's `ext["jmap"]` is larger than
 //!   another record's by about the size of one call object.
 //! - A call the records keep that is not a `VTCCall` (a store from
 //!   before bead mimid-1wgh.121, whose call rooms kept Chats) is

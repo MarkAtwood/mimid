@@ -33,7 +33,7 @@
 //!
 //! - [`MAX_CATCH_UP_ENTRIES`] caps what one answer decodes, so a
 //!   follower behind by more than that asks again from the last sequence
-//!   it got. [`CatchUpResponse::highest_sequence`] is how it knows to.
+//!   it got. `CatchUpResponse::Served`'s `highest_sequence` is how it knows to.
 //! - An answer says nothing about which sequences are MISSING from it. A
 //!   hub bounds what it serves by retention (§6) and by the requester's
 //!   own participation (§8), so a gap in the returned sequences is

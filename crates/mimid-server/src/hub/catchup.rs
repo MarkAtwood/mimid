@@ -6,7 +6,7 @@
 //! no notification to anyone. `docs/design/mimi-catchup.md` is the
 //! design and bead mimid-1wgh.37.104 the proposal, to go to the working
 //! group as protocol-08 text (decision mimid-1wgh.105). The bodies are
-//! [`mimi_protocol::catchup`].
+//! `mimi_protocol::catchup`.
 //!
 //! The operation is discovered through the directory rather than
 //! negotiated: a provider that does not publish a `catchUp` template
@@ -23,7 +23,7 @@
 //!    fanout (§8), rather than answering emptily: an empty answer
 //!    carries a sequence number and would tell a stranger how much
 //!    traffic the room has.
-//! 4. Serve from [`Store::fanout_since`], which returns only fanouts
+//! 4. Serve from `Store::fanout_since`, which returns only fanouts
 //!    that went to this requester, so §8's bound holds without being
 //!    re-derived.
 //!

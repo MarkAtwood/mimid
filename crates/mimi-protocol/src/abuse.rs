@@ -13,7 +13,7 @@
 //! frank, which an [`AbusiveMessage`] cannot carry, travel unverified in
 //! the report's `abuse_extensions` as [`UnverifiedAbusiveMessages`] under
 //! the private-use component
-//! [`UNVERIFIED_ABUSIVE_MESSAGES`](crate::component_id::UNVERIFIED_ABUSIVE_MESSAGES).
+//! [`UNVERIFIED_ABUSIVE_MESSAGES`].
 //! A hub that does not know the component skips it.
 
 use std::io::Read;
@@ -125,7 +125,7 @@ pub struct UnverifiedAbusiveMessage {
 }
 
 /// The data of the
-/// [`UNVERIFIED_ABUSIVE_MESSAGES`](crate::component_id::UNVERIFIED_ABUSIVE_MESSAGES)
+/// [`UNVERIFIED_ABUSIVE_MESSAGES`]
 /// component of an [`AbuseReport`]'s `abuse_extensions`. INVENTED, NOT
 /// FROM SPEC (decision mimid-1wgh.60).
 ///
