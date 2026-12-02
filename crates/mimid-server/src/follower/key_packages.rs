@@ -170,6 +170,10 @@ fn base32(bytes: &[u8]) -> String {
 /// the server; ten devices of one person.
 pub const DEFAULT_MAX_CLIENTS: u64 = 10;
 
+/// RFC 9420 §17.5: the `basic` credential type, which an upload accepts
+/// when its identity is the user's URI (decision mimid-1wgh.6.1).
+pub const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
+
 /// The JMAP id of the Client record of the client `client_uri`
 /// ([`client_uri`]): its last path segment, the base32 of the SHA-256 of
 /// its signature key, which uses only JMAP Id characters (RFC 8620 §1.2).
@@ -244,6 +248,21 @@ impl KeyPackages {
     #[must_use]
     pub fn max_clients(&self) -> Option<u64> {
         self.max_clients
+    }
+
+    /// The credential types (RFC 9420 §17.5) an upload accepts, in
+    /// ascending order: [`BASIC_CREDENTIAL_TYPE`] and `did_webvh` under
+    /// the configured code points ([`KeyPackages::with_did_webvh`]). Any
+    /// other type fails [`KeyPackages::upload_key_package_with`]'s
+    /// identity check. Stated as `ProviderHello`'s `credentialTypes`
+    /// (draft-atwood-jmap-chat-mimi-00 §capability, which says a server
+    /// SHOULD advertise them; bead mimid-1wgh.177.1.6).
+    #[must_use]
+    pub fn credential_types(&self) -> Vec<u16> {
+        let mut types = vec![BASIC_CREDENTIAL_TYPE, self.did_webvh.credential_type()];
+        types.sort_unstable();
+        types.dedup();
+        types
     }
 
     /// The client URI of the client whose leaf signature key is

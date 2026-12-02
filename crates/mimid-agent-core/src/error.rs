@@ -66,6 +66,24 @@ pub enum AgentError {
         /// The user URI the provider named.
         provider: String,
     },
+    /// The provider's hello lists the credential types it accepts in a
+    /// KeyPackage (`credentialTypes` of `ProviderHello`), and this
+    /// identity's is not one of them, so the agent publishes no
+    /// KeyPackage: the provider would refuse it
+    /// (draft-atwood-jmap-chat-mimi-00 §capability; bead
+    /// mimid-1wgh.177.1.6). Trying again does not help; another
+    /// identity, or a provider that accepts this type, does.
+    #[error(
+        "the provider does not accept credential type {credential_type:#06x} in a KeyPackage; \
+         it accepts {}",
+        list_credential_types(.accepted)
+    )]
+    CredentialTypeNotAccepted {
+        /// This identity's credential type (RFC 9420 §17.5).
+        credential_type: u16,
+        /// The types the provider listed.
+        accepted: Vec<u16>,
+    },
     /// Another process, or another agent in this one, holds the state
     /// directory's lock (`<state_dir>/lock`; [`crate::StateLock`]).
     #[error("{}: the state directory is in use by another agent", .path.display())]
@@ -193,4 +211,16 @@ impl AgentError {
             detail: detail.into(),
         }
     }
+}
+
+/// `types` for a message: each as `0x` and four hex digits, or "none".
+fn list_credential_types(types: &[u16]) -> String {
+    if types.is_empty() {
+        return "none".to_owned();
+    }
+    types
+        .iter()
+        .map(|t| format!("{t:#06x}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }

@@ -172,6 +172,7 @@ fn provider_hello() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
+            credential_types: None,
             max_key_packages: 100,
             max_key_package_lifetime: None,
             // The values the fixture carries. A hello may state any
@@ -193,6 +194,37 @@ fn provider_hello() {
     );
 }
 
+/// Bead mimid-1wgh.177.1.6: `credentialTypes`, basic and did_webvh's
+/// suggested code point (draft-atwood-jmap-chat-mimi-00 §capability).
+#[test]
+fn provider_hello_with_credential_types() {
+    provider(
+        "provider-hello-credential-types.hex",
+        None,
+        ProviderMessage::Hello(ProviderHello {
+            version: 1,
+            user_uri: "mimi://a.example/u/alice".to_owned(),
+            room_id_prefix: "mimi://a.example/r/".to_owned(),
+            hub_sender: vec![1],
+            cipher_suites: vec![1],
+            credential_types: Some(vec![0x0001, 0x0008]),
+            max_key_packages: 100,
+            max_key_package_lifetime: None,
+            max_clients: None,
+            max_message_bytes: 16 * 1024 * 1024 + 64 * 1024,
+            max_request_bytes: 4 * 1024 * 1024 + 64 * 1024,
+            max_mls_object_size: None,
+            stores_assets: true,
+            asset_lifetime: Some(3600),
+            message_retention: None,
+            fetches_assets: true,
+            accepted_rooms: true,
+            keepalive: None,
+            extra: Vec::new(),
+        }),
+    );
+}
+
 /// Bead mimid-e64f.22: `maxClients`.
 #[test]
 fn provider_hello_with_max_clients() {
@@ -205,6 +237,7 @@ fn provider_hello_with_max_clients() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
+            credential_types: None,
             max_key_packages: 100,
             max_key_package_lifetime: None,
             max_clients: Some(10),
@@ -234,6 +267,7 @@ fn provider_hello_with_max_key_package_lifetime() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
+            credential_types: None,
             max_key_packages: 100,
             max_key_package_lifetime: Some(31_539_600),
             max_message_bytes: 16 * 1024 * 1024 + 64 * 1024,
@@ -264,6 +298,7 @@ fn provider_hello_with_a_keepalive() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
+            credential_types: None,
             max_key_packages: 100,
             max_key_package_lifetime: None,
             max_message_bytes: 16 * 1024 * 1024 + 64 * 1024,
@@ -293,6 +328,7 @@ fn provider_hello_with_message_retention() {
             room_id_prefix: "mimi://a.example/r/".to_owned(),
             hub_sender: vec![1],
             cipher_suites: vec![1],
+            credential_types: None,
             max_key_packages: 100,
             max_key_package_lifetime: None,
             max_message_bytes: 16 * 1024 * 1024 + 64 * 1024,
@@ -498,6 +534,57 @@ fn a_provider_hello_whose_keepalive_leaves_no_room_is_refused() {
         error,
         mimid_live::DecodeError::Keepalive(KeepaliveError::NoRoom { min: 30, max: 112 })
     );
+}
+
+/// provider-hello-credential-types.hex with `credentialTypes` set to
+/// `value`, encoded again.
+fn hello_with_credential_types(value: Value) -> Vec<u8> {
+    let Value::Map(mut pairs) =
+        mimid_live::cbor::decode(&fixture("provider-hello-credential-types.hex"))
+            .expect("the fixture decodes")
+    else {
+        panic!("not a map")
+    };
+    for (key, v) in &mut pairs {
+        if *key == Value::Text("credentialTypes".to_owned()) {
+            *v = value.clone();
+        }
+    }
+    mimid_live::cbor::encode(&Value::Map(pairs))
+}
+
+/// Bead mimid-1wgh.177.1.6: a credential type is an RFC 9420 §5.3
+/// `uint16`. 65535 is the largest that decodes; 65536 fails the hello,
+/// as do a member that is not an array and an item that is not a uint.
+#[test]
+fn credential_types_past_uint16_or_of_the_wrong_type_are_refused() {
+    let at_limit = hello_with_credential_types(Value::Array(vec![Value::Uint(0xffff)]));
+    match ProviderMessage::decode(&at_limit, |_| None).unwrap() {
+        ProviderMessage::Hello(hello) => assert_eq!(hello.credential_types, Some(vec![0xffff])),
+        other => panic!("not a ProviderHello: {other:?}"),
+    }
+    let past = hello_with_credential_types(Value::Array(vec![Value::Uint(0x1_0000)]));
+    assert!(matches!(
+        ProviderMessage::decode(&past, |_| None).unwrap_err().error,
+        mimid_live::DecodeError::Invalid(_)
+    ));
+    for wrong in [
+        Value::Uint(1),
+        Value::Array(vec![Value::Text("basic".to_owned())]),
+    ] {
+        assert_eq!(
+            ProviderMessage::decode(&hello_with_credential_types(wrong), |_| None)
+                .unwrap_err()
+                .error,
+            mimid_live::DecodeError::WrongType("credentialTypes")
+        );
+    }
+    // An empty list is a provider that accepts no credential type.
+    let empty = hello_with_credential_types(Value::Array(Vec::new()));
+    match ProviderMessage::decode(&empty, |_| None).unwrap() {
+        ProviderMessage::Hello(hello) => assert_eq!(hello.credential_types, Some(Vec::new())),
+        other => panic!("not a ProviderHello: {other:?}"),
+    }
 }
 
 /// Key order is free on input (decision mimid-1wgh.76): the members of

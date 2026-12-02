@@ -321,6 +321,16 @@ The provider's answer to an acceptable `ClientHello`:
 : The MLS cipher suites (RFC 9420 §17.1) the provider accepts in
   KeyPackages and new rooms. A provider MUST list at least one.
 
+`credentialTypes` ([* uint16], optional):
+: The MLS credential types (RFC 9420 §17.5) the provider accepts in a
+  KeyPackage's leaf (Section 9.1). A client that holds a credential
+  whose type is not listed knows not to offer it, rather than learning
+  so from a refused `PublishKeyPackage`. When absent, a client learns
+  which types the provider accepts only by offering one. The provider
+  authorizes a KeyPackage by the credential's identity in either case
+  (Section 9.1). A value above 65535 is not a credential type, and a
+  hello that carries one is malformed.
+
 `maxKeyPackages` (uint):
 : The most KeyPackages, last-resort ones included, the provider stores
   for the account.
@@ -1365,9 +1375,12 @@ This document does not constrain the credential's type (RFC 9420
 §5.3). What authorizes a KeyPackage for the account is that the
 credential's identity is `userUri`, which holds for a Basic credential,
 an X.509 credential, or any type registered later. A provider MAY
-refuse, the same way, a credential whose type it cannot verify. mimid
-accepts Basic credentials and, when configured, did:webvh credentials
-whose log names `userUri`.
+refuse, the same way, a credential whose type it cannot verify, and
+SHOULD list the types it accepts in `credentialTypes` (Section 4.2).
+A client SHOULD NOT publish a KeyPackage whose credential type a
+`credentialTypes` it was given leaves out. mimid accepts Basic
+credentials and did:webvh credentials, under its configured code
+point, whose log names `userUri` (Appendix B).
 
 The leaf node's signature key identifies the client: the first
 KeyPackage the provider accepts with a given signature key binds that
@@ -1946,6 +1959,7 @@ message-id = tstr          ; sorts in storage order within a Chat
 position   = tstr          ; opaque to the client
 ms         = uint          ; milliseconds since the UNIX epoch
 tls        = bstr          ; exact octets of an MLS or MIMI structure
+uint16     = 0..65535
 ext        = ( * tstr => any )
 
 keepalive-seconds = 1..86400
@@ -1971,6 +1985,7 @@ ProviderHello = {
   "roomIdPrefix": tstr,
   "hubSender": tls,                 ; ExternalSender
   "cipherSuites": [* uint],
+  ? "credentialTypes": [* uint16],  ; RFC 9420 §17.5
   "maxKeyPackages": uint,
   ? "maxKeyPackageLifetime": uint,  ; seconds
   ? "maxClients": uint,
@@ -2275,6 +2290,31 @@ b061746d50726f766964657248656c6c6f617601677573657255726978186d69
 00410000726d696e496e74657276616c5365636f6e6473181e
 ```
 
+A version 1 hello that lists the credential types the provider
+accepts, basic (1) and 8:
+
+```
+{"v": 1, "t": "ProviderHello", "version": 1,
+ "userUri": "mimi://a.example/u/alice",
+ "roomIdPrefix": "mimi://a.example/r/",
+ "hubSender": h'01', "cipherSuites": [1], "credentialTypes": [1, 8],
+ "maxKeyPackages": 100, "maxMessageBytes": 16842752,
+ "maxRequestBytes": 4259840, "storesAssets": true,
+ "assetLifetime": 3600, "fetchesAssets": true, "acceptedRooms": true}
+```
+
+```
+af61746d50726f766964657248656c6c6f617601677573657255726978186d69
+6d693a2f2f612e6578616d706c652f752f616c6963656776657273696f6e0169
+68756253656e64657241016c63697068657253756974657381016c726f6f6d49
+64507265666978736d696d693a2f2f612e6578616d706c652f722f6c73746f72
+6573417373657473f56d6163636570746564526f6f6d73f56d61737365744c69
+666574696d65190e106d66657463686573417373657473f56e6d61784b657950
+61636b6167657318646f63726564656e7469616c54797065738201086f6d6178
+4d65737361676542797465731a010100006f6d61785265717565737442797465
+731a00410000
+```
+
 ### A.2. Subscribing
 
 From a saved position:
@@ -2419,6 +2459,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
 | Client request timeout | 30 s (mimid's agent) | |
 | `cipherSuites` | `[1]` | |
+| `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential suggests; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |
 | `maxKeyPackageLifetime` | 365 days + 1 hour | decision mimid-1wgh.7.25 |
 | `messageRetention` | 7 days by default, configurable, or unlimited | decision mimid-1wgh.82 |
@@ -2676,9 +2717,10 @@ Shape differences a reader of the draft should know:
   named by the provider's ids, because nothing in MIMI names them (a
   Client's signature key would do, but the record's id is what
   `ListClients` gives the client to pick from).
-- The stream does not carry the draft's `credentialTypes`, a Chat's
-  `name` or `parentRoomId`, or `assetUrl` as a template (the `Upload`
-  `Ack` gives the URL).
+- The stream does not carry a Chat's `name` or `parentRoomId`, or
+  `assetUrl` as a template (the `Upload` `Ack` gives the URL). It
+  carried no `credentialTypes` either until bead mimid-1wgh.177.1.6
+  added it to `ProviderHello`, with the draft's meaning.
 
 ### C.7. Questions Answered by Mark
 

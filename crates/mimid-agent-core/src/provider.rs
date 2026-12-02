@@ -262,6 +262,12 @@ impl Provider {
         &self.stream.hello.room_id_prefix
     }
 
+    /// `credentialTypes`: the credential types the provider accepts in a
+    /// KeyPackage, or `None` if its hello did not say.
+    pub fn credential_types(&self) -> Option<&[u16]> {
+        self.stream.hello.credential_types.as_deref()
+    }
+
     /// `assetLifetime`.
     pub fn asset_lifetime(&self) -> Option<u64> {
         self.stream.hello.asset_lifetime

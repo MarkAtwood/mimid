@@ -73,6 +73,8 @@ fn hex(octets: &[u8]) -> String {
 const APP_COMPONENTS: u16 = 0x0001;
 /// mls-extensions-11 §5 `safe_aad` component.
 const SAFE_AAD: u16 = 0x0002;
+/// RFC 9420 §17.5 `basic` credential type.
+const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
 /// RFC 9420 §6 MLSMessage headers: mls10, then wire_format.
 const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
 const WELCOME_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
@@ -1526,12 +1528,34 @@ impl Agent {
         Ok(self.key_packages_outstanding())
     }
 
+    /// The credential type (RFC 9420 §17.5) of this identity's leaves:
+    /// its `did_webvh` credential's, or basic.
+    pub fn credential_type(&self) -> u16 {
+        match (
+            self.identity.did_webvh_credential(),
+            self.identity.did_webvh_code_points(),
+        ) {
+            (Some(_), Some(code_points)) => code_points.credential_type(),
+            _ => BASIC_CREDENTIAL_TYPE,
+        }
+    }
+
     /// Publishes `n` one-time KeyPackages (KeyPackage/set).
+    ///
+    /// When the provider's hello listed the credential types it accepts
+    /// (`credentialTypes`) and this identity's is not among them, nothing
+    /// is minted or sent (bead mimid-1wgh.177.1.6). When it listed none,
+    /// the provider's answer to the first one tells.
     ///
     /// # Errors
     ///
-    /// The first failure; those published before it stay published.
+    /// [`AgentError::CredentialTypeNotAccepted`] as above, before anything
+    /// is published; otherwise the first failure, those published before
+    /// it staying published.
     pub async fn publish_key_packages(&mut self, n: u32) -> Result<(), AgentError> {
+        if n > 0 {
+            self.check_credential_type()?;
+        }
         for _ in 0..n {
             let bytes = self
                 .identity
@@ -1543,6 +1567,21 @@ impl Agent {
             self.save()?;
         }
         Ok(())
+    }
+
+    /// [`AgentError::CredentialTypeNotAccepted`] if the provider listed
+    /// the credential types it accepts and this identity's is not one.
+    fn check_credential_type(&self) -> Result<(), AgentError> {
+        let credential_type = self.credential_type();
+        match self.provider.credential_types() {
+            Some(accepted) if !accepted.contains(&credential_type) => {
+                Err(AgentError::CredentialTypeNotAccepted {
+                    credential_type,
+                    accepted: accepted.to_vec(),
+                })
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Has the server host a new room (Room/create) with this user as its

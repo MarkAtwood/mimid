@@ -512,6 +512,12 @@ fn envelope(f: &mut Fields) -> Result<(u64, String), DecodeError> {
 /// (draft-atwood-mimi-keepalive-00 §4.1; bead mimid-mm42). One alone and
 /// a pair under the pacing floor are both refused here, at parse time,
 /// so no caller holds an unusable pair.
+/// One of `credentialTypes`: an RFC 9420 §5.3 `CredentialType`, a
+/// `uint16`.
+fn as_credential_type(n: u64) -> Result<u16, DecodeError> {
+    u16::try_from(n).map_err(|_| DecodeError::Invalid("a credentialTypes value is over 65535"))
+}
+
 fn read_keepalive(f: &mut Fields) -> Result<Option<Keepalive>, DecodeError> {
     let min = f.opt_uint("minIntervalSeconds")?;
     let max = f.opt_uint("maxIdleSeconds")?;
@@ -670,6 +676,13 @@ pub struct ProviderHello {
     pub hub_sender: Vec<u8>,
     /// `cipherSuites`.
     pub cipher_suites: Vec<u64>,
+    /// `credentialTypes`: the MLS credential types (RFC 9420 §17.5) the
+    /// provider accepts in a KeyPackage's leaf; `None` if it does not
+    /// say, when a client learns which it accepts only by offering one
+    /// (draft-atwood-jmap-chat-mimi-00 §capability; bead
+    /// mimid-1wgh.177.1.6). Each is a `uint16`, so a larger value fails
+    /// the hello.
+    pub credential_types: Option<Vec<u16>>,
     /// `maxKeyPackages`.
     pub max_key_packages: u64,
     /// `maxKeyPackageLifetime`, seconds: the longest leaf node lifetime the
@@ -1289,6 +1302,15 @@ impl ProviderMessage {
                         .into_iter()
                         .map(|v| as_uint("cipherSuites", v))
                         .collect::<Result<_, _>>()?,
+                    credential_types: f
+                        .opt_array("credentialTypes")?
+                        .map(|items| {
+                            items
+                                .into_iter()
+                                .map(|v| as_credential_type(as_uint("credentialTypes", v)?))
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?,
                     max_key_packages: f.uint("maxKeyPackages")?,
                     max_key_package_lifetime: f.opt_uint("maxKeyPackageLifetime")?,
                     max_clients: f.opt_uint("maxClients")?,
@@ -1407,8 +1429,14 @@ impl ProviderMessage {
                     .put(
                         "cipherSuites",
                         Value::Array(h.cipher_suites.iter().map(|s| Value::Uint(*s)).collect()),
-                    )
-                    .uint("maxKeyPackages", h.max_key_packages)
+                    );
+                if let Some(types) = &h.credential_types {
+                    w.put(
+                        "credentialTypes",
+                        Value::Array(types.iter().map(|t| Value::Uint(u64::from(*t))).collect()),
+                    );
+                }
+                w.uint("maxKeyPackages", h.max_key_packages)
                     .opt_uint("maxKeyPackageLifetime", h.max_key_package_lifetime)
                     .opt_uint("maxClients", h.max_clients)
                     .uint("maxMessageBytes", h.max_message_bytes)
