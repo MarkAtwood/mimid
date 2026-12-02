@@ -15,12 +15,16 @@
 //! `Update`, `Unbind`, `SetChatAccepted`, `CreateRoom` and the rest) are
 //! [`Provider`]'s only, so the type keeps them under the lock.
 //!
+//! Attachments, `Upload` and `FetchAsset`, go through the handle only,
+//! over the stream's second connection ([`Stream::transfer`]; decision
+//! mimid-1wgh.184), so that an answer the agent waits for under its lock
+//! does not queue behind a large one.
+//!
 //! # Limitations
 //!
-//! - The handle shares the agent's one connection: a large `FetchAsset`
-//!   answer is one frame, and an answer the agent waits for under its
-//!   lock can queue behind it (decision mimid-1wgh.184 moves attachments
-//!   to a second connection, later).
+//! - An attachment's transfer is one frame either way: a second
+//!   attachment waits behind the first on the connection for
+//!   attachments.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -245,9 +249,8 @@ pub struct ProviderHandle {
     inner: Arc<HandleInner>,
 }
 
-/// What the clones of a [`ProviderHandle`] share. Room for a second
-/// connection for attachments beside the stream (decision
-/// mimid-1wgh.184).
+/// What the clones of a [`ProviderHandle`] share: the stream, whose
+/// second connection carries attachments (decision mimid-1wgh.184).
 struct HandleInner {
     stream: Stream,
     /// How many KeyPackages were published through this handle and
@@ -445,13 +448,78 @@ impl ProviderHandle {
             room: room.to_owned(),
             url: url.to_owned(),
         };
-        match self.stream().ok(WHAT, op).await? {
+        let answer = self
+            .stream()
+            .transfer(WHAT, op)
+            .await?
+            .map_err(|error| method_error(WHAT, &error))?;
+        match answer {
             AckResult::FetchAsset { data } if data.len() > MAX_ASSET_LEN => {
                 Err(malformed(WHAT, "the attachment is too large"))
             }
             AckResult::FetchAsset { data } => Ok(data),
             other => Err(unexpected(WHAT, &other)),
         }
+    }
+
+    /// Uploads `bytes` (`Upload`): the attachment's URL.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Invalid`] if the server does not store attachments,
+    /// and the errors of reaching the server, and its refusal.
+    pub async fn upload(&self, bytes: Vec<u8>) -> Result<String, AgentError> {
+        const WHAT: &str = "upload";
+        if !self.stream().hello.stores_assets {
+            return Err(AgentError::Invalid(
+                "the server does not store attachments".to_owned(),
+            ));
+        }
+        let op = Op::Upload {
+            data: bytes,
+            media_type: Some("application/octet-stream".to_owned()),
+        };
+        match self
+            .stream()
+            .transfer(WHAT, op)
+            .await?
+            .map_err(|error| method_error(WHAT, &error))?
+        {
+            AckResult::Upload { url, .. } => Ok(url),
+            other => Err(unexpected(WHAT, &other)),
+        }
+    }
+
+    /// Encrypts `attachment` under a key of its own
+    /// ([`crate::asset::seal`]) and uploads it ([`ProviderHandle::upload`]),
+    /// for [`crate::Agent::send_uploaded_with`]. Its `expires` is the
+    /// upload time plus the server's `assetLifetime`, or 0 (never) if the
+    /// server states none ([`crate::asset::expiry`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ProviderHandle::upload`], and [`AgentError::Asset`] if it
+    /// cannot be sealed.
+    pub async fn upload_attachment(
+        &self,
+        attachment: &crate::OutgoingAttachment,
+    ) -> Result<crate::UploadedAttachment, AgentError> {
+        let sealed = crate::asset::seal(&attachment.content)?;
+        // The upload's answer has no time: the clock before the upload
+        // stands for the server's (asset.rs).
+        let uploaded_at = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let url = self.upload(sealed.stored.clone()).await?;
+        Ok(crate::UploadedAttachment {
+            part: sealed.part(
+                url,
+                attachment.content_type.clone(),
+                attachment.filename.clone(),
+                String::new(),
+                crate::asset::expiry(uploaded_at, self.stream().hello.asset_lifetime),
+            ),
+        })
     }
 
     /// The account's Consent records (`ListConsent`).
@@ -647,11 +715,6 @@ impl Provider {
         self.stream().hello.credential_types.as_deref()
     }
 
-    /// `assetLifetime`.
-    pub fn asset_lifetime(&self) -> Option<u64> {
-        self.stream().hello.asset_lifetime
-    }
-
     /// Whether the account can record accepted rooms.
     pub fn chat_metadata(&self) -> bool {
         self.stream().hello.accepted_rooms
@@ -677,23 +740,6 @@ impl Provider {
     /// Whether the FanoutMessage `body` carries a message this agent sent.
     pub fn is_own(&self, body: &[u8]) -> bool {
         self.sent.is_own(body)
-    }
-
-    /// Uploads `bytes` (`Upload`): the attachment's URL.
-    pub async fn upload(&self, bytes: Vec<u8>) -> Result<String, AgentError> {
-        if !self.stream().hello.stores_assets {
-            return Err(AgentError::Invalid(
-                "the server does not store attachments".to_owned(),
-            ));
-        }
-        let op = Op::Upload {
-            data: bytes,
-            media_type: Some("application/octet-stream".to_owned()),
-        };
-        match self.stream().ok("upload", op).await? {
-            AckResult::Upload { url, .. } => Ok(url),
-            other => Err(unexpected("upload", &other)),
-        }
     }
 
     /// Creates the any-room Consent record from `requester` to `target`,
@@ -953,6 +999,230 @@ impl Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::tests::{Socket, ack, fake_provider, next_request, send};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::AsyncWriteExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    /// How long a test waits for an answer that should come at once.
+    const PROMPTLY: Duration = Duration::from_secs(5);
+
+    /// The room the tests' requests name.
+    const ROOM: &str = "mimi://a.example/r/x";
+
+    /// Serves one connection of a fake provider: a `Send` is answered at
+    /// once; a `FetchAsset` is answered with the start of a 1 MiB binary
+    /// frame that never ends, written raw onto the socket (RFC 6455
+    /// §5.2: FIN and opcode 0x2, payload length 127 and a 64-bit length,
+    /// unmasked from a server), standing for a large `Ack` on its way
+    /// over a slow link. Whatever is written after it on this socket
+    /// arrives as part of that frame's payload. Each `FetchAsset` stalled
+    /// is reported on `stalled`.
+    async fn serve_stalling(mut socket: Socket, stalled: tokio::sync::mpsc::UnboundedSender<()>) {
+        loop {
+            let request = match socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    match mimid_live::ClientMessage::decode(&bytes) {
+                        Ok(mimid_live::ClientMessage::Request(request)) => request,
+                        _ => return,
+                    }
+                }
+                Some(Ok(_)) => continue,
+                _ => return,
+            };
+            match request.op {
+                Op::Send { .. } => {
+                    let result = AckResult::Send {
+                        accepted_at: 1,
+                        frank: None,
+                        message_ids: None,
+                    };
+                    let frame = ack(request.id, result).encode();
+                    if socket.send(Message::Binary(frame.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Op::FetchAsset { .. } => {
+                    let mut head = vec![0x82, 127];
+                    head.extend((1u64 << 20).to_be_bytes());
+                    head.extend([0u8; 16]);
+                    if socket.get_mut().write_all(&head).await.is_err() {
+                        return;
+                    }
+                    let _ = stalled.send(());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A `Send` as the agent sends it under its lock.
+    fn send_op() -> Op {
+        Op::Send {
+            room: ROOM.to_owned(),
+            message: vec![1, 2, 3],
+            silent: None,
+        }
+    }
+
+    /// A handle's fetch of `url`, spawned.
+    fn spawn_fetch(
+        handle: &ProviderHandle,
+        url: &str,
+    ) -> tokio::task::JoinHandle<Result<Vec<u8>, AgentError>> {
+        let handle = handle.clone();
+        let url = url.to_owned();
+        tokio::spawn(async move { handle.fetch_attachment(ROOM, &url).await })
+    }
+
+    /// Decision mimid-1wgh.184 (regression, bead
+    /// mimid-1wgh.177.1.40.11): a `Send`'s `Ack` is not held behind a
+    /// large `FetchAsset` answer still on its way. Oracle: the fake
+    /// provider stalls each `FetchAsset` answer partway through its frame
+    /// on whichever connection the request came on, and answers each
+    /// `Send` at once; on one shared connection the `Send`'s `Ack` would
+    /// be read as part of the stalled frame and never arrive.
+    #[tokio::test]
+    async fn a_send_is_answered_while_a_large_fetch_is_stalled() {
+        let (base, mut accepted) = fake_provider().await;
+        let (stalled, mut stalls) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(socket) = accepted.recv().await {
+                tokio::spawn(serve_stalling(socket, stalled.clone()));
+            }
+        });
+        let provider = Provider::open(&base, "token").await.unwrap();
+        let fetch = spawn_fetch(provider.handle(), "https://a.example/assets/big");
+        tokio::time::timeout(PROMPTLY, stalls.recv())
+            .await
+            .expect("the fetch to reach the provider");
+        let answer = tokio::time::timeout(PROMPTLY, provider.stream().ok("Room/send", send_op()))
+            .await
+            .expect("the Send's Ack waited behind the stalled fetch");
+        assert!(matches!(answer, Ok(AckResult::Send { .. })), "{answer:?}");
+        assert!(!fetch.is_finished(), "the fetch is still stalled");
+        fetch.abort();
+        provider.close().await;
+    }
+
+    /// Answers the next request on `socket`, a `FetchAsset`, with its
+    /// own `url` as the data.
+    async fn answer_fetch(socket: &mut Socket) {
+        let request = next_request(socket).await;
+        let Op::FetchAsset { url, .. } = request.op else {
+            panic!("not a FetchAsset: {:?}", request.op)
+        };
+        let result = AckResult::FetchAsset {
+            data: url.into_bytes(),
+        };
+        send(socket, ack(request.id, result)).await;
+    }
+
+    /// Fetches `url` through `handle`, answered by the fake provider on
+    /// a connection it accepts for the fetch, trying again while the
+    /// fetch fails on a connection the agent has not yet seen go (as any
+    /// request on a lost connection does). The connection it was
+    /// answered on.
+    async fn fetch_on_new_connection(
+        handle: &ProviderHandle,
+        accepted: &mut tokio::sync::mpsc::UnboundedReceiver<Socket>,
+        url: &str,
+    ) -> Socket {
+        let started = tokio::time::Instant::now();
+        loop {
+            assert!(started.elapsed() < PROMPTLY, "no connection for {url}");
+            let mut fetch = spawn_fetch(handle, url);
+            tokio::select! {
+                socket = accepted.recv() => {
+                    let mut socket = socket.unwrap();
+                    answer_fetch(&mut socket).await;
+                    assert_eq!(fetch.await.unwrap().unwrap(), url.as_bytes());
+                    return socket;
+                }
+                done = &mut fetch => {
+                    assert!(done.unwrap().is_err(), "answered on no new connection");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                () = tokio::time::sleep(PROMPTLY) => {
+                    panic!("the fetch opened no connection of its own");
+                }
+            }
+        }
+    }
+
+    /// Decision mimid-1wgh.184: the connection for attachments is opened
+    /// by the first transfer, not by the stream or by another request;
+    /// carries the transfers and nothing else (no `Subscribe`); serves a
+    /// second transfer while it is open; and is closed once it has been
+    /// idle for its period. Oracle: the frames the fake provider receives
+    /// on each connection, and when it sees the close.
+    #[tokio::test]
+    async fn the_bulk_connection_opens_at_the_first_transfer_and_closes_when_idle() {
+        const IDLE: Duration = Duration::from_millis(300);
+        let (base, mut accepted) = fake_provider().await;
+        let provider = Provider::open(&base, "token").await.unwrap();
+        provider.stream().set_bulk_idle(IDLE);
+        let handle = provider.handle().clone();
+        let mut main = accepted.recv().await.unwrap();
+        let chats = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.chats().await }
+        });
+        let request = next_request(&mut main).await;
+        let result = AckResult::ListChats {
+            state: "s".to_owned(),
+            chats: Vec::new(),
+        };
+        send(&mut main, ack(request.id, result)).await;
+        chats.await.unwrap().unwrap();
+        assert!(
+            accepted.try_recv().is_err(),
+            "a connection opened before any transfer"
+        );
+
+        let mut bulk =
+            fetch_on_new_connection(&handle, &mut accepted, "https://a.example/assets/1").await;
+        let fetch = spawn_fetch(&handle, "https://a.example/assets/2");
+        answer_fetch(&mut bulk).await;
+        assert_eq!(fetch.await.unwrap().unwrap(), b"https://a.example/assets/2");
+        let answered = tokio::time::Instant::now();
+        tokio::time::timeout(PROMPTLY, async {
+            loop {
+                match bulk.next().await {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        panic!(
+                            "more on the bulk connection: {:?}",
+                            mimid_live::ClientMessage::decode(&bytes)
+                        )
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                }
+            }
+        })
+        .await
+        .expect("the idle bulk connection to be closed");
+        assert!(answered.elapsed() >= IDLE, "closed before its idle period");
+        assert!(accepted.try_recv().is_err(), "a third connection");
+        provider.close().await;
+    }
+
+    /// Decision mimid-1wgh.184: a transfer goes over a connection of its
+    /// own, not the agent's; when the provider drops it, the next
+    /// transfer opens another and is answered on it.
+    #[tokio::test]
+    async fn a_dropped_bulk_connection_is_opened_again_for_the_next_transfer() {
+        let (base, mut accepted) = fake_provider().await;
+        let provider = Provider::open(&base, "token").await.unwrap();
+        let _main = accepted.recv().await.unwrap();
+        let handle = provider.handle().clone();
+        let bulk =
+            fetch_on_new_connection(&handle, &mut accepted, "https://a.example/assets/1").await;
+        drop(bulk);
+        let _bulk =
+            fetch_on_new_connection(&handle, &mut accepted, "https://a.example/assets/2").await;
+        provider.close().await;
+    }
 
     /// Bead mimid-e64f.21: `retryAfter` as given, 1 s without it,
     /// bounded in length and in number of retries.

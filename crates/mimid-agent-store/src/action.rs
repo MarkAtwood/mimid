@@ -1091,6 +1091,17 @@ impl Store {
             None => None,
         };
         let (outgoing, attachments) = self.read_files(files)?;
+        // Uploaded before the agent is locked, through the connection for
+        // attachments, so that an upload keeps no other send or sync
+        // waiting (decision mimid-1wgh.184). Text too long to send
+        // uploads nothing.
+        if !outgoing.is_empty() && text.len() > mimid_agent_core::MAX_TEXT_LEN {
+            return Err(AgentError::Invalid("message too long".to_owned()).into());
+        }
+        let mut uploaded = Vec::with_capacity(outgoing.len());
+        for file in &outgoing {
+            uploaded.push(self.provider().upload_attachment(file).await?);
+        }
         // The agent stays locked until the record is in: the agent has
         // journaled the message as this user's own (docs/design/
         // agent-frontends.md §3 step 10), and a sync in between would
@@ -1111,7 +1122,7 @@ impl Store {
             other: content.extensions.clone(),
         });
         let sent = agent
-            .send_message_with(&uri, text, &outgoing, &content)
+            .send_uploaded_with(&uri, text, &uploaded, &content)
             .await?;
         // The id the agent computed, on the outermost span of this send:
         // every line written below it names the message (bead

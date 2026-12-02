@@ -469,6 +469,27 @@ impl std::fmt::Debug for OutgoingAttachment {
     }
 }
 
+/// An attachment encrypted and uploaded through the provider handle
+/// ([`ProviderHandle::upload_attachment`]), to send with
+/// [`Agent::send_uploaded_with`]: the ExternalPart that names it, with
+/// its key. Its `Debug` shows neither the key nor the URL, which is the
+/// only credential for the stored blob (binary-live-stream.md Section
+/// 12.1).
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadedAttachment {
+    pub(crate) part: ExternalPart,
+}
+
+impl std::fmt::Debug for UploadedAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadedAttachment")
+            .field("size", &self.part.size)
+            .field("content_type", &self.part.content_type)
+            .field("filename", &self.part.filename)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The most octets of a reaction [`Agent::send_reaction`] sends, and that
 /// a received one may have ([`ReceivedMessage::reactions`]): room for the
 /// longest emoji sequences (a flag with tag characters is 28, the §5.3
@@ -3050,6 +3071,11 @@ impl Agent {
     /// [`Agent::send_message`], the message carrying `options`: an
     /// `expires` and further extensions (mimi-content-10 §4.1, §4.3).
     ///
+    /// The uploads hold `self` the whole time. A caller that shares the
+    /// agent behind a lock uploads first, without it
+    /// ([`ProviderHandle::upload_attachment`]), and sends with
+    /// [`Agent::send_uploaded_with`] (bead mimid-1wgh.177.1.40.11).
+    ///
     /// # Errors
     ///
     /// As [`Agent::send_message`]; an extension key the encoder refuses
@@ -3069,6 +3095,38 @@ impl Agent {
         }
         // Before any upload: an unknown room uploads nothing.
         self.member(room)?;
+        let provider = self.provider.handle().clone();
+        let mut uploaded = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            uploaded.push(provider.upload_attachment(attachment).await?);
+        }
+        self.send_uploaded_with(room, text, &uploaded, options)
+            .await
+    }
+
+    /// [`Agent::send_message_with`] with attachments already uploaded
+    /// ([`ProviderHandle::upload_attachment`]), which a caller does
+    /// without holding the agent, so that an upload keeps no other send
+    /// waiting (decision mimid-1wgh.184). Without attachments it sends
+    /// the text alone, as [`Agent::send_text`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Agent::send_message_with`], without the upload's.
+    pub async fn send_uploaded_with(
+        &mut self,
+        room: &str,
+        text: &str,
+        attachments: &[UploadedAttachment],
+        options: &ContentOptions,
+    ) -> Result<Sent, AgentError> {
+        if attachments.is_empty() {
+            return self.send_text_with(room, text, options).await;
+        }
+        if text.len() > MAX_TEXT_LEN {
+            return Err(AgentError::Invalid("message too long".to_owned()));
+        }
+        self.member(room)?;
         let mut parts = Vec::with_capacity(attachments.len() + 1);
         if !text.is_empty() {
             parts.push(NestedPart {
@@ -3081,23 +3139,10 @@ impl Agent {
             });
         }
         for attachment in attachments {
-            let sealed = crate::asset::seal(&attachment.content)?;
-            // The upload response has no time (RFC 8620 §6.1): the clock
-            // before the upload stands for the server's (asset.rs).
-            let uploaded_at = SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let url = self.provider.upload(sealed.stored.clone()).await?;
             parts.push(NestedPart {
                 disposition: Disposition::ATTACHMENT,
                 language: String::new(),
-                part: Part::External(sealed.part(
-                    url,
-                    attachment.content_type.clone(),
-                    attachment.filename.clone(),
-                    String::new(),
-                    crate::asset::expiry(uploaded_at, self.provider.asset_lifetime()),
-                )),
+                part: Part::External(attachment.part.clone()),
             });
         }
         let mut content = MimiContent {

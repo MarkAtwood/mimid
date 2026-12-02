@@ -14,8 +14,8 @@ client (RFC 9420) uses a MIMI provider (draft-ietf-mimi-protocol-07) to
 publish KeyPackages, create and join rooms, send messages and handshakes
 to a room's hub, receive what the hub fans out, manage consent, and
 store and fetch attachments. Messages are CBOR data items (RFC 8949)
-carried over one WebSocket connection (RFC 6455). The provider routes
-MLS messages and never decrypts them.
+carried over a WebSocket connection (RFC 6455), or over several. The
+provider routes MLS messages and never decrypts them.
 
 ## 1. Introduction
 
@@ -31,7 +31,8 @@ fans out, and speaks for the user to hubs.
 In scope:
 
 - the transport, framing and encoding (Section 3);
-- the session: hello, version, authentication, closing (Section 4);
+- the session: hello, version, authentication, closing, several
+  connections (Section 4);
 - requests and their answers (Section 5);
 - receiving stored messages, positions and resuming (Section 6), and
   notices of other changes (Section 7);
@@ -447,6 +448,33 @@ Either end may close the connection at any time with a WebSocket Close.
   `Error`.
 - The provider keeps no subscription across connections: a client that
   reconnects sends `Subscribe` again (Section 6.5).
+
+### 4.6. Several Connections
+
+A client MAY open more than one connection for the same account at the
+same time, with the same token. Each is a session of its own: it has
+its own hello (Section 4.3), authentication (Section 4.4), request
+`id`s and limit on outstanding requests (Section 5.1), and keepalive
+(Section 13). A provider MUST accept such a connection and answer it
+as it answers any other.
+
+A connection need not subscribe. One that never sends `Subscribe`
+receives no `Deliver`, `Position` or `Changed` (Sections 6.3, 7), and
+its requests are answered as on a subscribed connection, except
+`Barrier` (Section 6.8). A client may use such a connection for bulk
+transfer: an `Ack` is one frame, and an `Upload` or a `FetchAsset`
+carries up to `maxMessageBytes`, so on one shared connection a small
+answer can wait behind a large one still on its way.
+
+Limits that the provider sets per account (Section 5.6) are shared by
+all of the account's connections; opening more does not raise them.
+
+mimid's agent keeps one connection for everything but attachments, on
+which it subscribes, and sends `Upload` and `FetchAsset` over a second
+one, which it never subscribes (decision mimid-1wgh.184). It opens the
+second at its first transfer, opens it again at the next transfer after
+it was lost, and closes it once no transfer has used it for 30 seconds
+(Appendix B). It keeps at most one such connection.
 
 ## 5. Requests and Answers
 
@@ -2599,6 +2627,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Outstanding requests | 16 per connection | decision mimid-1wgh.78 |
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
 | Client request timeout | 30 s (mimid's agent) | |
+| Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
 | `cipherSuites` | `[1]` | |
 | `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential suggests; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |
@@ -3016,6 +3045,11 @@ version number, because nothing deployed speaks it yet:
   `fromNow` (Section 6.2) were added. An older provider ignores
   `fromNow` and replays the whole store, and answers `Barrier`
   `badMessage` as an unknown `t` (Section 3.4).
+- Section 4.6 states that a client MAY open several connections for one
+  account and that a connection need not subscribe, which mimid's
+  provider already allowed; mimid's agent moves attachments to a
+  second, unsubscribed connection (decision mimid-1wgh.184, 2026-12-02).
+  Nothing on the wire changed.
 
 ## Appendix D. Later, If Needed
 

@@ -4,9 +4,17 @@
 //! WebSocket at `<server_url>/mimid/live` (crate `mimid_live`), the only
 //! protocol between agent and server (decision mimid-1wgh.177).
 //!
-//! - One connection at a time, opened at [`Stream::open`] and again on
-//!   the next call after it failed. Requests share it; each waits for
-//!   its `Ack` or `Error` (decision mimid-1wgh.74).
+//! - One connection for everything but attachments, opened at
+//!   [`Stream::open`] and again on the next call after it failed.
+//!   Requests share it; each waits for its `Ack` or `Error` (decision
+//!   mimid-1wgh.74).
+//! - A second connection for attachments ([`Stream::transfer`]:
+//!   `Upload` and `FetchAsset`; decision mimid-1wgh.184), so that a
+//!   large frame on its way holds up no other answer: opened with the
+//!   same token and `ClientHello` at the first transfer, and again at
+//!   the next after it failed; never subscribed; closed once no transfer
+//!   has used it for [`BULK_IDLE`]. It has its own keepalive. Its loss
+//!   wakes nothing and starts no reconnection delay.
 //! - Reconnection: once a connection is lost, a task of the stream
 //!   notifies [`Stream::wake`] after a delay that doubles from
 //!   [`RETRY_MIN`] to [`RETRY_MAX`], with equal jitter, for as long as no
@@ -97,6 +105,13 @@ pub const RETRY_MIN: Duration = Duration::from_secs(1);
 /// The longest delay before a lost connection is opened again. INVENTED,
 /// NOT FROM SPEC (as [`RETRY_MIN`]).
 pub const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// How long the connection for attachments stays open after its last
+/// transfer ended (decision mimid-1wgh.184, which leaves the value open;
+/// docs/design/binary-live-stream.md Appendix B). INVENTED, NOT FROM
+/// SPEC: long enough that the attachments of one message, or of one
+/// sync, go over one connection.
+pub const BULK_IDLE: Duration = Duration::from_secs(30);
 
 /// What the writer task sends.
 enum Out {
@@ -629,9 +644,112 @@ struct Link {
     closed: AtomicBool,
     /// The notices every connection sets ([`Stream::take_changed`]).
     notices: Arc<Notices>,
+    /// The connection attachments go over ([`Stream::transfer`]).
+    bulk: Bulk,
     /// Test only: the requests counted and held ([`Stream::hold_next`]).
     #[cfg(feature = "fail-points")]
     points: FailPoints,
+}
+
+/// The second connection, for attachments (decision mimid-1wgh.184):
+/// opened at the first transfer, never subscribed, carrying only
+/// `Upload` and `FetchAsset`, closed once no transfer has used it for
+/// its idle period ([`BULK_IDLE`]). At most one at a time.
+struct Bulk {
+    /// The connection, while it is open.
+    slot: tokio::sync::Mutex<Option<Arc<Connection>>>,
+    /// The transfers on it, and when the last one ended.
+    usage: Mutex<Usage>,
+    /// How long it stays open unused.
+    idle: Mutex<Duration>,
+    /// The task that closes the current connection once it is idle
+    /// ([`reap`]), aborted when the stream is closed or dropped.
+    reaper: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Notified when its reader or writer ends. Nothing waits for it:
+    /// the next transfer opens another connection.
+    lost: Arc<Notify>,
+}
+
+/// What [`Bulk::usage`] counts.
+struct Usage {
+    in_flight: usize,
+    last: tokio::time::Instant,
+}
+
+impl Bulk {
+    fn new() -> Self {
+        Self {
+            slot: tokio::sync::Mutex::new(None),
+            usage: Mutex::new(Usage {
+                in_flight: 0,
+                last: tokio::time::Instant::now(),
+            }),
+            idle: Mutex::new(BULK_IDLE),
+            reaper: Mutex::new(None),
+            lost: Arc::new(Notify::new()),
+        }
+    }
+
+    /// Counts a transfer until the returned guard is dropped.
+    fn enter(&self) -> InUse<'_> {
+        lock(&self.usage).in_flight += 1;
+        InUse(self)
+    }
+
+    fn stop_reaper(&self) {
+        if let Some(reaper) = lock(&self.reaper).take() {
+            reaper.abort();
+        }
+    }
+}
+
+/// One transfer on the bulk connection, counted while it lasts.
+struct InUse<'a>(&'a Bulk);
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let mut usage = lock(&self.0.usage);
+        usage.in_flight = usage.in_flight.saturating_sub(1);
+        usage.last = tokio::time::Instant::now();
+    }
+}
+
+/// Closes `connection`, the bulk connection, once no transfer has used
+/// it for the idle period, and ends; ends at once if another connection
+/// has taken its place.
+async fn reap(link: Arc<Link>, connection: Arc<Connection>) {
+    let bulk = &link.bulk;
+    loop {
+        let idle = *lock(&bulk.idle);
+        let due = {
+            let usage = lock(&bulk.usage);
+            if usage.in_flight > 0 {
+                tokio::time::Instant::now() + idle
+            } else {
+                usage.last + idle
+            }
+        };
+        tokio::time::sleep_until(due).await;
+        let mut slot = bulk.slot.lock().await;
+        if !slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &connection))
+        {
+            return;
+        }
+        {
+            let usage = lock(&bulk.usage);
+            if usage.in_flight > 0 || usage.last + idle > tokio::time::Instant::now() {
+                continue;
+            }
+        }
+        *slot = None;
+        // Under the slot's lock, so a transfer that comes meanwhile waits
+        // for the close and opens a new connection.
+        connection.close().await;
+        tracing::debug!("the live stream's connection for attachments was idle; closed it");
+        return;
+    }
 }
 
 /// Test only (feature `fail-points`): how many requests of each kind the
@@ -703,6 +821,7 @@ impl HeldRequest {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.keeper.abort();
+        self.link.bulk.stop_reaper();
     }
 }
 
@@ -826,6 +945,7 @@ impl Stream {
             lost,
             closed: AtomicBool::new(false),
             notices,
+            bulk: Bulk::new(),
             #[cfg(feature = "fail-points")]
             points: FailPoints::default(),
         });
@@ -843,6 +963,11 @@ impl Stream {
     pub async fn close(&self) {
         self.link.closed.store(true, Ordering::SeqCst);
         self.keeper.abort();
+        self.link.bulk.stop_reaper();
+        let bulk = self.link.bulk.slot.lock().await.take();
+        if let Some(bulk) = bulk {
+            bulk.close().await;
+        }
         let current = self.link.connection.lock().await;
         current.close().await;
     }
@@ -901,6 +1026,47 @@ impl Stream {
         Ok(Arc::clone(&current))
     }
 
+    /// The connection for attachments, opened if there is none or it
+    /// failed, and the transfer counted on it (decision mimid-1wgh.184).
+    async fn bulk(&self) -> Result<(Arc<Connection>, InUse<'_>), AgentError> {
+        let link = &self.link;
+        let bulk = &link.bulk;
+        let mut slot = bulk.slot.lock().await;
+        if link.closed.load(Ordering::SeqCst) {
+            return Err(Self::closed_error());
+        }
+        let open = slot.as_ref().filter(|current| current.alive()).cloned();
+        let connection = match open {
+            Some(connection) => connection,
+            None => {
+                if let Some(dead) = slot.take() {
+                    dead.close().await;
+                }
+                // Never subscribed, so it wakes no sync: nothing is
+                // delivered on it, and no Changed (binary-live-stream.md
+                // Sections 4.6, 7).
+                let (connection, _) = Connection::open(
+                    &link.url,
+                    &link.token,
+                    &link.wake,
+                    &bulk.lost,
+                    &link.notices,
+                )
+                .await?;
+                let connection = Arc::new(connection);
+                *slot = Some(Arc::clone(&connection));
+                let reaper =
+                    tokio::spawn(reap(Arc::clone(link), Arc::clone(&connection))).abort_handle();
+                if let Some(old) = lock(&bulk.reaper).replace(reaper) {
+                    old.abort();
+                }
+                tracing::debug!("opened the live stream's connection for attachments");
+                connection
+            }
+        };
+        Ok((connection, bulk.enter()))
+    }
+
     /// `op`, answered: the `Ack`'s result, or the `Error`. A
     /// `rateLimited` answer is waited out and the request sent again
     /// ([`crate::provider::rate_limited_wait`]; bead mimid-e64f.21).
@@ -909,10 +1075,39 @@ impl Stream {
         method: &str,
         op: Op,
     ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
+        self.call_on(method, op, false).await
+    }
+
+    /// [`Stream::call`] for an `Upload` or a `FetchAsset`, over the
+    /// connection for attachments rather than the agent's (decision
+    /// mimid-1wgh.184), so that its large frame holds up no other
+    /// answer.
+    pub async fn transfer(
+        &self,
+        method: &str,
+        op: Op,
+    ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
+        debug_assert!(matches!(op.kind(), OpKind::Upload | OpKind::FetchAsset));
+        self.call_on(method, op, true).await
+    }
+
+    /// [`Stream::call`] on the agent's connection, or with `bulk` on the
+    /// connection for attachments.
+    async fn call_on(
+        &self,
+        method: &str,
+        op: Op,
+        bulk: bool,
+    ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
         let mut attempt = 0;
         loop {
             self.link.before_request(op.kind()).await?;
-            let answer = self.connection().await?.call(method, op.clone()).await?;
+            let answer = if bulk {
+                let (connection, _in_use) = self.bulk().await?;
+                connection.call(method, op.clone()).await?
+            } else {
+                self.connection().await?.call(method, op.clone()).await?
+            };
             let wait = match &answer {
                 Err(error) if error.code == mimid_live::code::RATE_LIMITED => {
                     crate::provider::rate_limited_wait(attempt, error.retry_after)
@@ -963,6 +1158,13 @@ impl Stream {
     #[cfg(feature = "fail-points")]
     pub fn fail_next_request(&self, kind: OpKind) {
         lock(&self.link.points.fails).insert(kind);
+    }
+
+    /// Test only: how long the connection for attachments stays open
+    /// unused, in place of [`BULK_IDLE`].
+    #[cfg(test)]
+    pub(crate) fn set_bulk_idle(&self, idle: Duration) {
+        *lock(&self.link.bulk.idle) = idle;
     }
 
     /// Whether records of `notice`'s kind may have changed since the last
@@ -1109,10 +1311,21 @@ async fn subscribe(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+    pub(crate) type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// The hub's ExternalSender a fake provider states (RFC 9420
+    /// §12.1.8.1, encoded by hand): a 32-octet key, BasicCredential
+    /// (0x0001), the identity `mimi://a.example`.
+    fn hub_sender() -> Vec<u8> {
+        let mut bytes = vec![0x20];
+        bytes.extend([7u8; 32]);
+        bytes.extend([0x00, 0x01, 0x10]);
+        bytes.extend(b"mimi://a.example");
+        bytes
+    }
 
     /// A `ProviderHello` for a fake provider, stating `keepalive`.
     fn provider_hello(keepalive: Option<Keepalive>) -> ProviderHello {
@@ -1120,7 +1333,7 @@ mod tests {
             version: VERSION,
             user_uri: "mimi://a.example/u/alice".to_owned(),
             room_id_prefix: "mimi://a.example/r/".to_owned(),
-            hub_sender: Vec::new(),
+            hub_sender: hub_sender(),
             cipher_suites: vec![1],
             credential_types: None,
             max_key_packages: 10,
@@ -1142,7 +1355,7 @@ mod tests {
     /// A fake provider on loopback: its base URL, and each connection to
     /// it, handed over once the hello is exchanged, for the test to
     /// script.
-    async fn fake_provider() -> (String, mpsc::UnboundedReceiver<Socket>) {
+    pub(crate) async fn fake_provider() -> (String, mpsc::UnboundedReceiver<Socket>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let (connections, accepted) = mpsc::unbounded_channel();
@@ -1166,7 +1379,7 @@ mod tests {
     }
 
     /// The next request the agent sent on `socket`.
-    async fn next_request(socket: &mut Socket) -> Request {
+    pub(crate) async fn next_request(socket: &mut Socket) -> Request {
         loop {
             match socket.next().await {
                 Some(Ok(Message::Binary(bytes))) => match ClientMessage::decode(&bytes) {
@@ -1180,7 +1393,7 @@ mod tests {
     }
 
     /// Sends `message` on `socket`.
-    async fn send(socket: &mut Socket, message: ProviderMessage) {
+    pub(crate) async fn send(socket: &mut Socket, message: ProviderMessage) {
         socket
             .send(Message::Binary(message.encode().into()))
             .await
@@ -1188,7 +1401,7 @@ mod tests {
     }
 
     /// The `Ack` of request `id` with `result`.
-    fn ack(id: u64, result: AckResult) -> ProviderMessage {
+    pub(crate) fn ack(id: u64, result: AckResult) -> ProviderMessage {
         ProviderMessage::Ack(mimid_live::Ack {
             v: VERSION,
             id,
