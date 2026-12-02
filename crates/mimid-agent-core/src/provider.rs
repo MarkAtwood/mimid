@@ -481,6 +481,16 @@ impl Provider {
         }
     }
 
+    /// Unbinds the account's Chat for `room`: the account has left the
+    /// room's MLS group (binary-live-stream.md Sections 8.1, 8.7). An
+    /// unbound Chat is answered the same way, so this is safe to repeat.
+    pub async fn unbind(&self, room: &str) -> Result<(), AgentError> {
+        let op = Op::Unbind {
+            room: room.to_owned(),
+        };
+        self.stream.ok("Room/unbind", op).await.map(drop)
+    }
+
     /// Records (or clears) Chat `chat_id`'s room as accepted.
     pub async fn set_accepted(&self, chat_id: &str, accepted: bool) -> Result<(), AgentError> {
         let op = Op::SetChatAccepted {
