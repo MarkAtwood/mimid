@@ -170,6 +170,38 @@ async fn devices_of_one_user_with_their_own_tokens_are_on_the_stream_at_once() {
     wait_for_text(&mut a1, &server, "to the first").await;
 }
 
+/// Decision mimid-1wgh.183: after [`Agent::barrier`], one poll handles
+/// every Message the provider stored before it, with no wait on the
+/// stream; and before the agent has subscribed it sends nothing and
+/// succeeds. Oracle: the plaintexts sent, in order.
+#[tokio::test]
+async fn after_a_barrier_one_poll_has_every_message_stored_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = stream_server(dir.path()).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
+    bob.barrier().await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    bob.join(number).unwrap();
+    catch_up(&mut bob, &alice, &server, &room).await;
+
+    for text in ["one", "two", "three"] {
+        alice.send_text(&room, text).await.unwrap();
+    }
+    bob.barrier().await.unwrap();
+    assert_eq!(
+        texts(&bob.poll().await.unwrap()),
+        ["one", "two", "three"].map(|t| Some(t.to_owned())),
+    );
+}
+
 /// Messages sent while the stream agent is closed arrive once when it
 /// opens again, and a crash before the position is saved gets the same
 /// Messages again, once.

@@ -8,6 +8,8 @@ ack-send-message-ids.hex: ok
   {"t": "Ack", "v": 2, "id": 301, "acceptedAt": 5, "messageIds": ["M1"]}
 ack-send.hex: ok
   {"t": "Ack", "v": 2, "id": 300, "frank": h'aabb', "acceptedAt": 1700000100123}
+barrier.hex: ok
+  {"t": "Barrier", "v": 2, "id": 9}
 changed.hex: ok
   {"t": "Changed", "v": 2, "types": ["Consent", "KeyPackage"]}
 client-hello-keepalive.hex: ok

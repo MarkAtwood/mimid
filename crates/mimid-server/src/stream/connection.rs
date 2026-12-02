@@ -28,6 +28,9 @@
 //!    `Ack`; afterwards, on each change-bus event, the `Deliver`s of the
 //!    new Messages and a `Position` (decision mimid-1wgh.75), and a
 //!    `Changed` when the Chat, KeyPackage or Consent state moved.
+//!    `Barrier` is handled there too: the same pass, then its `Ack`
+//!    (decision mimid-1wgh.183). Neither counts toward
+//!    [`MAX_OUTSTANDING`].
 //! 5. The token is checked again before each request and each run of
 //!    `Deliver`s; once it fails the provider sends `Error` `unauthorized`
 //!    without `id` and closes. A revocation of the token
@@ -548,6 +551,29 @@ impl Connection {
                 Ok(None) => true,
                 Err(()) => false,
             };
+        }
+        // §6.8 (decision mimid-1wgh.183): run the delivery step here, in
+        // the connection's own loop, so every Deliver and the Position it
+        // sends go out before the Ack, and nothing stored before this
+        // frame arrived is left for a later pass.
+        if request.op == Op::Barrier {
+            let Some(subscription) = subscription.as_mut() else {
+                let mut answer = ErrorMessage::new(Some(id), code::INVALID_ARGUMENTS);
+                answer.detail = Some("no Subscribe on this connection".to_owned());
+                return self.sender.error(answer).await;
+            };
+            if !self.follow(subscription).await {
+                return false;
+            }
+            return self
+                .sender
+                .send(&ProviderMessage::Ack(mimid_live::Ack {
+                    v: VERSION,
+                    id,
+                    result: AckResult::Done,
+                    extra: Vec::new(),
+                }))
+                .await;
         }
         if self.outstanding.fetch_add(1, Ordering::SeqCst) >= MAX_OUTSTANDING {
             self.outstanding.fetch_sub(1, Ordering::SeqCst);

@@ -737,6 +737,28 @@ impl Stream {
             .map_err(|error| method_error(method, &error))
     }
 
+    /// Sends `Barrier` on the current connection, if it is subscribed,
+    /// and waits for its `Ack`. The provider sends every `Deliver` of a
+    /// Message it stored before it received the request, and the
+    /// `Position` that covers them, before that `Ack`
+    /// (docs/design/binary-live-stream.md §6.8; decision mimid-1wgh.183),
+    /// and the reader puts them in the feed in the order they come, so
+    /// the next [`Stream::messages_since`] returns them. A connection that
+    /// is not subscribed needs none: the `Ack` of the `Subscribe` that
+    /// call sends is such a point already.
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        const WHAT: &str = "Barrier";
+        let connection = self.connection().await?;
+        if !lock(&connection.shared.feed).subscribed {
+            return Ok(());
+        }
+        connection
+            .call(WHAT, Op::Barrier)
+            .await?
+            .map(drop)
+            .map_err(|error| method_error(WHAT, &error))
+    }
+
     /// The Messages stored since `since` (every Message when `None`, or
     /// when the server cannot resume), as (id, body), and the new Message
     /// state.

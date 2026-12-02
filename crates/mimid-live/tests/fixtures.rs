@@ -115,6 +115,20 @@ fn subscribe_after() {
     );
 }
 
+/// Decision mimid-1wgh.183: `Barrier`, a request with no fields, whose
+/// `Ack` has none either.
+#[test]
+fn barrier() {
+    client("barrier.hex", request(9, Op::Barrier));
+    // {"v": 2, "t": "Ack", "id": 9}, as the ack of a Barrier.
+    let mut ack_bytes = vec![0xa3, 0x61, b't', 0x63];
+    ack_bytes.extend(b"Ack");
+    ack_bytes.extend([0x61, b'v', 0x02, 0x62, b'i', b'd', 0x09]);
+    let decoded = ProviderMessage::decode(&ack_bytes, |_| Some(OpKind::Barrier)).unwrap();
+    assert_eq!(decoded, ack(9, AckResult::Done));
+    assert_eq!(decoded.encode(), ack_bytes);
+}
+
 #[test]
 fn send() {
     client(

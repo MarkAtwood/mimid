@@ -65,6 +65,10 @@
 # decodes it and encodes it again to the same bytes: the frame is good
 # CBOR, and the key alone makes it no message.
 #
+# barrier.hex was added on 2026-12-02 the same way, by hand from the
+# CDDL's Barrier (decision mimid-1wgh.183), and checked with cbor2 as
+# above.
+#
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes; for a frame to
 # be refused, it requires the decoder's refusal instead.
@@ -72,6 +76,7 @@
 # SHA-256:
 #   73f178eef8ed33c865f55ec0f2855371f04521fd5b2f80a4b2be32b548ebc05d  ack-create-consent.hex
 #   f7dd793e67b7f0c14406a2ef7637172e58c702cf4cd6c36af0700cf49d3a67c7  ack-list-chats.hex
+#   b8df3d162f5e3e61fe0c9733a78ab24b3fe2ec9e93d8b93afdf3b253c5eb0d8b  barrier.hex
 #   4947f7d02ad78b4c6adda2daa16d135cab882254a80534b710bcdf0993dc6b62  ack-list-clients.hex
 #   864421e0edce2aff3fde075f9a4bc6e563710b83655ee3f3d2bbcf8189572cb1  ack-send.hex
 #   e5cf6d86bae933de2ad1caa33fd9227bb5c020fcfebcd8a7868ce0d52205f666  ack-send-message-ids.hex
@@ -95,4 +100,4 @@
 #   621d72a7acaaaac744e1705123d9ae5733c6fecfaa599f9997e81ae746638ad1  subscribe-after.hex
 #   7edfcc14826051d9652aa42963e790f8e6add2808fa6fea605df1a9aab3f50dd  update-consent.hex
 #   03c559c084749c2f31a9c584e740fc646fd0e94e450a683b58c91edade53b125  oracle/cbor2_check.py
-#   8d4f8845a58c8fe46d4781cd08388d46ad37ff50d6d92e1a68866a93e2426037  oracle/cbor2_check.out
+#   a64d0383522dd015ec339d48aa4aa4bac2feddf5bc08aa1925c6aff6c9228210  oracle/cbor2_check.out

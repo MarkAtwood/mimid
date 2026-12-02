@@ -72,6 +72,11 @@ pub enum Op {
         /// named is replayed whole.
         after: Option<BTreeMap<String, String>>,
     },
+    /// `Barrier`: on a subscribed connection, every `Deliver` of a
+    /// Message stored before the provider received it, and the
+    /// `Position` if it moved, come before its `Ack`
+    /// (docs/design/binary-live-stream.md §6.8; decision mimid-1wgh.183).
+    Barrier,
     /// `Send`: Room/send.
     Send {
         /// The room ID.
@@ -208,6 +213,7 @@ pub enum Op {
 #[allow(missing_docs, reason = "each is the Op of the same name")]
 pub enum OpKind {
     Subscribe,
+    Barrier,
     Send,
     Update,
     CreateRoom,
@@ -231,8 +237,9 @@ pub enum OpKind {
 }
 
 impl OpKind {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Subscribe,
+        Self::Barrier,
         Self::Send,
         Self::Update,
         Self::CreateRoom,
@@ -259,6 +266,7 @@ impl OpKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Subscribe => "Subscribe",
+            Self::Barrier => "Barrier",
             Self::Send => "Send",
             Self::Update => "Update",
             Self::CreateRoom => "CreateRoom",
@@ -299,6 +307,7 @@ impl Op {
     pub fn kind(&self) -> OpKind {
         match self {
             Self::Subscribe { .. } => OpKind::Subscribe,
+            Self::Barrier => OpKind::Barrier,
             Self::Send { .. } => OpKind::Send,
             Self::Update { .. } => OpKind::Update,
             Self::CreateRoom { .. } => OpKind::CreateRoom,
@@ -328,6 +337,7 @@ impl Op {
                 since: f.opt_text("since")?,
                 after: f.opt_value("after").map(text_map).transpose()?,
             },
+            OpKind::Barrier => Self::Barrier,
             OpKind::Send => Self::Send {
                 room: f.text("room")?,
                 message: f.bytes("message")?,
@@ -453,7 +463,11 @@ impl Op {
                 w.bytes("keyPackage", key_package)
                     .opt_bool("lastResort", *last_resort);
             }
-            Self::ListKeyPackages | Self::ListClients | Self::ListConsent | Self::ListChats => {}
+            Self::Barrier
+            | Self::ListKeyPackages
+            | Self::ListClients
+            | Self::ListConsent
+            | Self::ListChats => {}
             Self::DestroyClient { client_id } => {
                 w.text("clientId", client_id);
             }
@@ -783,7 +797,7 @@ pub enum AckResult {
         /// The new Chat.
         chat_id: String,
     },
-    /// `Unbind`, `ReportAbuse`, `DestroyKeyPackage`, `DestroyClient`, `UpdateConsent`,
+    /// `Barrier`, `Unbind`, `ReportAbuse`, `DestroyKeyPackage`, `DestroyClient`, `UpdateConsent`,
     /// `DestroyConsent`, `SetChatAccepted`: nothing.
     Done,
     /// `FetchGroupInfo`.
@@ -1150,7 +1164,8 @@ impl AckResult {
             OpKind::CreateRoom => Self::CreateRoom {
                 chat_id: f.text("chatId")?,
             },
-            OpKind::Unbind
+            OpKind::Barrier
+            | OpKind::Unbind
             | OpKind::ReportAbuse
             | OpKind::DestroyKeyPackage
             | OpKind::DestroyClient

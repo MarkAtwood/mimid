@@ -3737,6 +3737,21 @@ impl Agent {
         self.provider.update_consent(&id, Some(false), None).await
     }
 
+    /// Waits until every Message the provider stored before this call has
+    /// reached this agent's live stream, so that the next
+    /// [`Agent::receive`] handles it: a `Barrier` on the subscribed
+    /// connection (docs/design/binary-live-stream.md §6.8; decision
+    /// mimid-1wgh.183). Before the first receive, and after a lost
+    /// connection, it sends nothing: that receive subscribes, and the
+    /// `Subscribe`'s answer is such a point already.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the server, and its refusal.
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        self.provider.barrier().await
+    }
+
     /// The live stream's wake-up: notified when the stream has received
     /// something for [`Agent::receive`], and, while its connection is
     /// down, each time the reconnection delay runs out (doubling from

@@ -64,7 +64,8 @@ Out of scope:
    `Subscribe`, and from then on sends each newly stored message as a
    `Deliver`, followed by a `Position` the client saves. `Changed` tells
    the client that its Chats, KeyPackages, Clients or Consent records
-   changed.
+   changed. A `Barrier` is answered once every message stored before it
+   has been sent.
 4. Both ends probe a quiet connection with WebSocket Pings.
 
 ### 1.3. Status and History
@@ -457,6 +458,7 @@ name), `id`, and the operation's fields. The operations are:
 | `t` | Section | Goes to a hub |
 |---|---|---|
 | `Subscribe` | 6.2 | no |
+| `Barrier` | 6.8 | no |
 | `ListChats` | 8.2 | no |
 | `SetChatAccepted` | 8.3 | no |
 | `CreateRoom` | 8.4 | no (the provider becomes the hub) |
@@ -507,7 +509,8 @@ Either `Error` carries a `detail` saying what is wrong. mimid's provider
 keeps the connection open after both (Section 4.5).
 
 At most 16 requests may be outstanding on one connection (INVENTED, NOT
-FROM SPEC; decision mimid-1wgh.78). `Subscribe` does not count. The
+FROM SPEC; decision mimid-1wgh.78). `Subscribe` and `Barrier` do not
+count. The
 provider answers a request beyond the limit with `Error` `rateLimited`
 without `retryAfter`, since the wait depends on the other requests.
 
@@ -904,6 +907,44 @@ join by external Commit instead. A client joined by a Welcome takes the
 room ID from its Chat (Section 8.1); if the group carries room metadata
 (draft-ietf-mimi-protocol-07 §7.6), it MAY check that its `room_uri`
 equals that room ID.
+
+### 6.8. Barrier
+
+`Barrier` lets a subscribed client learn that it has received every
+message stored up to a point. Without it, only the `Ack` of a
+`Subscribe` is such a point, and a connection takes one `Subscribe`
+(decision mimid-1wgh.183, INVENTED, NOT FROM SPEC).
+
+No request fields.
+
+A provider MUST implement `Barrier`; a client MAY send it. On a
+subscribed connection the provider:
+
+1. runs its delivery step (Section 6.3) at once, so that every stored
+   message that became visible to the account before the provider
+   received the request is covered;
+2. sends the `Deliver`s that step finds and, if the position moved, the
+   `Position`, as Section 6.3 says, and any `Changed` of that pass
+   (Section 7);
+3. then answers the `Barrier` with its `Ack`.
+
+So every `Deliver` of a message stored before the request, and the
+`Position` that covers it, precede the `Ack` on the connection. A client
+that has handled the frames before the `Ack` has handled every such
+message. Messages stored after the request may come before the `Ack`
+or after it.
+
+A `Barrier` on a connection with no subscription is refused with
+`invalidArguments`, and changes nothing. Like `Subscribe`, it does not
+count toward the requests outstanding (Section 5.1).
+
+`Ack`: no fields.
+
+Errors: `invalidArguments`. A delivery step that fails concerns the
+subscription, not the request: the provider answers it as it would
+outside a `Barrier`, with a connection-level `Error` (`cannotResume` as
+Section 6.5 says, or `serverFail`), and mimid's provider then closes the
+connection.
 
 ## 7. Notices
 
@@ -2066,8 +2107,8 @@ ProviderHello = {
 
 rq = ( "v": version, "id": req-id )
 
-request = Subscribe / Send / Update / CreateRoom / Unbind / ReportAbuse
-        / FetchGroupInfo / FetchKeyMaterial / PublishKeyPackage
+request = Subscribe / Barrier / Send / Update / CreateRoom / Unbind
+        / ReportAbuse / FetchGroupInfo / FetchKeyMaterial / PublishKeyPackage
         / ListKeyPackages / DestroyKeyPackage / ListClients
         / DestroyClient / ListConsent / CreateConsent / UpdateConsent
         / DestroyConsent / ListChats / SetChatAccepted / Upload
@@ -2077,6 +2118,7 @@ Subscribe = { rq, "t": "Subscribe",
   ? "since": position,
   ? "after": { * chat-id => message-id },   ; only without since
   ext }
+Barrier = { rq, "t": "Barrier", ext }       ; on a subscribed connection
 Send = { rq, "t": "Send",
   "room": room-id, "message": tls,          ; MLSMessage
   ? "silent": bool, ext }
@@ -2133,8 +2175,9 @@ send-ack = ( "acceptedAt": ms, ? "frank": tls,
 update-ack = ( "acceptedAt": ms, ? "errorDescription": tstr,
                ? "messageIds": [* message-id] )
 create-room-ack = ( "chatId": chat-id )
-done-ack = ( )  ; Unbind, ReportAbuse, DestroyKeyPackage, DestroyClient,
-                ; UpdateConsent, DestroyConsent, SetChatAccepted
+done-ack = ( )  ; Barrier, Unbind, ReportAbuse, DestroyKeyPackage,
+                ; DestroyClient, UpdateConsent, DestroyConsent,
+                ; SetChatAccepted
 fetch-group-info-ack = ( "status": "success" / "notAuthorized"
                                    / "noSuchRoom",
                          "response": tls )      ; GroupInfoResponse
@@ -2419,6 +2462,16 @@ a561746744656c69766572617602666368617449646243316666616e6f757442
 
 ```
 a4617468506f736974696f6e617602627a7a006573746174656431322e33
+```
+
+A `Barrier` on the subscribed connection (Section 6.8):
+
+```
+{"v": 2, "t": "Barrier", "id": 9}
+```
+
+```
+a36174674261727269657261760262696409
 ```
 
 A notice:
@@ -2782,6 +2835,9 @@ Shape differences a reader of the draft should know:
   `assetUrl` as a template (the `Upload` `Ack` gives the URL). It
   carried no `credentialTypes` either until bead mimid-1wgh.177.1.6
   added it to `ProviderHello`, with the draft's meaning.
+- `Barrier` (Section 6.8; decision mimid-1wgh.183) has no counterpart
+  in the draft: there each `Message/changes` call answered with every
+  change up to its `newState`, so every call was such a point.
 
 ### C.7. Questions Answered by Mark
 

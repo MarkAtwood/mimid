@@ -539,6 +539,13 @@ impl Provider {
         }
     }
 
+    /// Waits until every Message the provider stored before this call is
+    /// on its way to the next [`Provider::messages_since`]
+    /// ([`crate::stream::Stream::barrier`]).
+    pub async fn barrier(&self) -> Result<(), AgentError> {
+        self.stream.barrier().await
+    }
+
     /// The Messages stored since the state `since` (every one when
     /// `None`, after the per-Chat positions `after`), and the new state.
     pub async fn messages_since(

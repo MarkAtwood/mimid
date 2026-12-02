@@ -799,6 +799,111 @@ async fn subscribe_from_before_a_deletion_cannot_resume() {
     assert!(none.is_empty());
 }
 
+/// Stores one FanoutMessage of bytes `bytes` in room `room` of
+/// c.example straight into the store, as the follower would but without
+/// announcing it on the change bus, so no subscribed connection looks for
+/// it until something else makes it.
+async fn store_quietly(server: &Server, room: &str, bytes: &[u8]) {
+    use mimid_server::store::{FanoutKind, NewFanout};
+    use sha2::{Digest, Sha256};
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    let mut sender_msg_id = [0; 16];
+    sender_msg_id[6..].copy_from_slice(&hash[..10]);
+    server
+        .store
+        .append_fanout(
+            room,
+            &c,
+            2,
+            &[NewFanout {
+                bytes,
+                hash,
+                message_hash: Sha256::digest([b"inner ", bytes].concat()).into(),
+                sender_msg_id,
+                hub_timestamp: 2,
+                kind: FanoutKind::Application,
+                group_id: None,
+                welcome_refs: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+}
+
+/// Decision mimid-1wgh.183, §6.8: on a subscribed connection, the `Ack`
+/// of a `Barrier` follows the `Deliver` of every Message stored before
+/// it, and the `Position` that covers them. The Message here is stored
+/// without a change-bus announcement, so only the Barrier's own delivery
+/// step can find it. Without a subscription the Barrier is
+/// `invalidArguments`, and the connection stays usable.
+#[tokio::test]
+async fn a_barrier_is_answered_after_every_message_stored_before_it() {
+    const DEN: &str = "mimi://c.example/r/den";
+    let server = server().await;
+    let c = Domain::try_from("c.example".to_owned()).unwrap();
+    assert!(
+        server
+            .store
+            .add_follower_member(DEN, &c, ALICE, 1, 1)
+            .await
+            .unwrap()
+    );
+
+    let mut idle = server.open().await;
+    send(&mut idle, &request(1, Op::Barrier)).await;
+    expect_error(&mut idle, Some(1), code::INVALID_ARGUMENTS, false).await;
+    send(&mut idle, &request(2, Op::ListConsent)).await;
+    assert!(matches!(
+        receive(&mut idle, Some(OpKind::ListConsent)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+
+    let mut socket = server.open().await;
+    send(
+        &mut socket,
+        &request(
+            1,
+            Op::Subscribe {
+                since: None,
+                after: None,
+            },
+        ),
+    )
+    .await;
+    let (none, start) = replay(&mut socket).await;
+    assert!(none.is_empty());
+    store_quietly(&server, DEN, b"m0").await;
+    send(&mut socket, &request(2, Op::Barrier)).await;
+    let mut delivered = Vec::new();
+    let mut position = None;
+    loop {
+        match receive(&mut socket, Some(OpKind::Barrier)).await {
+            Some(ProviderMessage::Deliver(deliver)) => {
+                assert_eq!(deliver.fanout, b"m0");
+                delivered.push(deliver.message_id);
+            }
+            Some(ProviderMessage::Position(p)) => position = Some(p.state),
+            Some(ProviderMessage::Changed(_)) => {}
+            Some(ProviderMessage::Ack(ack)) => {
+                assert_eq!((ack.id, ack.result), (2, AckResult::Done));
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(delivered.len(), 1, "the Message stored before the Barrier");
+    let position = position.expect("a Position before the Ack");
+    assert_ne!(position, start, "it moved");
+
+    // With nothing new, the Ack comes alone.
+    send(&mut socket, &request(3, Op::Barrier)).await;
+    match receive(&mut socket, Some(OpKind::Barrier)).await {
+        Some(ProviderMessage::Ack(ack)) => assert_eq!(ack.id, 3),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The `Deliver`s of a Subscribe's replay, by Message id, and its `Ack`'s
 /// state.
 async fn replay(socket: &mut Socket) -> (Vec<String>, String) {
