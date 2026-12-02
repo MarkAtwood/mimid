@@ -613,7 +613,12 @@ agent waits `retryAfter`, or 1 second without it, gives up at once if
 `retryAfter` is over 30, and gives up after three waits.
 
 mimid limits `FetchKeyMaterial` per account, as Section 15 asks, and the
-number of uploads one account runs at once (Appendix B).
+number of uploads one account runs at once (Appendix B). Both limits
+are per account, not per connection: the devices of one user share
+them, so one device's uploads can make another's wait, and a user does
+not raise the limit by opening more connections (decision
+mimid-1wgh.179). The limit on requests outstanding (Section 5.1) is
+per connection.
 
 ### 5.7. Retrying
 
@@ -1811,9 +1816,10 @@ Request fields:
 : The asset's URL, from the ExternalPart.
 
 The provider MUST refuse a `room` for which the account has no Chat,
-without contacting anyone; it MAY also refuse one whose Chat is
-unbound. mimid refuses unless the account's user is a current member
-of the room. For the provider's own asset it returns the
+or whose Chat is unbound, without contacting anyone: an account that
+has left a room's group fetches nothing of that room through its
+provider (decision mimid-1wgh.178). mimid refuses unless the account's
+user is a current member of the room. For the provider's own asset it returns the
 stored blob; for any other it asks the room's hub, which fetches it
 from the asset's provider.
 

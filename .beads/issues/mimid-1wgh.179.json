@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.179",
+  "title": "Decision: the stream's upload and key-material caps stay per account, shared by the account's devices",
+  "description": "Mark, 2026-12-02: 'go', taking the default offered: keep the caps per account and document it. Bead mimid-1wgh.177.1.15.\n\nFACTS. MAX_OUTSTANDING is 16 requests per connection. Uploads in flight are capped at 4 per account; FetchKeyMaterial has a token bucket per account (burst 30, then 1 per second). One user runs several agents on one account (bd memory 'deployment shape').\n\nREADINGS. Per connection: a user's devices never wait on each other, but a user multiplies the allowance by opening connections. Per account: the allowance is the user's whatever the number of devices, and a busy device can make another wait.\n\nCHOSEN. Per account, unchanged. The caps protect the provider and other providers' key material from one user; a per-connection cap would let any user raise their own limit. Cost: four simultaneous uploads from one device make a fifth from another device get rateLimited and retry. binary-live-stream.md documents that the two caps are per account.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T06:55:54.342005714Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T06:55:54.651596874Z",
+  "closed_at": "2026-12-02T06:55:54.651596874Z",
+  "close_reason": "Decided by Mark 2026-12-02.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.179",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-02T06:55:54.379218862Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
