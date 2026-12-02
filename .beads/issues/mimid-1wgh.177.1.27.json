@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.27",
   "title": "mimid vs spec from cleanroom: S10 Changed[Chat] after every stored message (§7 says none needed); S11 no subscribe-from-now and bogus since 0.0.0 accepted; S15 upload cap rateLimited without retryAfter (§5.6 SHOULD)",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T07:34:55.737506851Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T08:22:34.02440801Z",
+  "updated_at": "2026-12-02T09:15:09.503950304Z",
   "started_at": "2026-12-02T08:22:34.02440801Z",
-  "lease_expires_at": "2026-12-02T08:27:34.02440801Z",
-  "heartbeat_at": "2026-12-02T08:22:34.02440801Z",
+  "closed_at": "2026-12-02T09:15:09.503950304Z",
+  "close_reason": "f7c7283d, merged: Chat state no longer moves per stored message (S10); upload rateLimited carries retryAfter 1 and a detail (S15). S11: 0.0.0 is a position the server can issue; no change.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.27",
