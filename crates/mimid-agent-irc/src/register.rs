@@ -163,11 +163,9 @@ pub fn cap_ls_lines(caps: &[String], overhead: usize, multiline: bool) -> Vec<(b
 impl Session {
     /// A line before registration: only CAP, AUTHENTICATE, PASS, NICK,
     /// USER, PING, PONG and QUIT are read.
-    /// The verb alone, for the reason [`Conn::command`] gives: this arm
+    /// The verb alone, for the reason [`Session::command`] gives: this arm
     /// is where `PASS` and the SASL exchange arrive, so a parameter
     /// recorded here would be a credential.
-    ///
-    /// [`Conn::command`]: crate::conn::Conn::command
     #[tracing::instrument(
         level = "debug",
         name = "irc_unregistered",
@@ -460,10 +458,7 @@ impl Session {
     /// then `ERROR` and close.
     /// No fields: what this decides is whether a credential checked
     /// out, and the outcome is already an event of its own
-    /// ([`Conn::log_login`], [`Conn::login_failed`]).
-    ///
-    /// [`Conn::log_login`]: crate::conn::Conn::log_login
-    /// [`Conn::login_failed`]: crate::conn::Conn::login_failed
+    /// ([`Session::log_login`], [`Session::login_failed`]).
     #[tracing::instrument(level = "debug", name = "irc_register", skip_all)]
     async fn try_register(&mut self) {
         if self.me.is_some()

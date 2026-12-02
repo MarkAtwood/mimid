@@ -256,11 +256,11 @@ fn config_file_param(server: &str, client: &str, path: &str, with_tags: bool) ->
 }
 
 /// The CTCP messages the service answers, which is also what it reports
-/// for `CLIENTINFO` ("CLIENTINFO <token>{ <token>}",
+/// for `CLIENTINFO` (`CLIENTINFO <token>{ <token>}`,
 /// ircdocs-ctcp.html).
 ///
 /// One list, so the report cannot name a message
-/// [`Conn::service_ctcp`] does not handle. Only what it answers: ACTION
+/// [`Session::service_ctcp`] does not handle. Only what it answers: ACTION
 /// is not here, because a query of it means nothing and this service
 /// sends none of its own.
 ///

@@ -878,7 +878,7 @@ impl Session {
     }
 
     /// Offers attachment `index` of `msgid` to this connection over DCC
-    /// (beads mimid-t7z3, mimid-jphx), as [`Conn::attachment_link`]
+    /// (beads mimid-t7z3, mimid-jphx), as [`Session::attachment_link`]
     /// offers the same bytes as a URL.
     ///
     /// The offer is a PRIVMSG and not a NOTICE: draft-oakley-irc-ctcp-02
