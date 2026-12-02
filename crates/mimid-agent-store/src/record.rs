@@ -788,6 +788,11 @@ pub enum Tombstone {
         /// The reference octets of the message's first version or of a
         /// later one.
         reference: Octets<10>,
+        /// Its [`crate::State::tombstone_generation`]; 0 in one saved
+        /// before tombstones had generations, which the next sync round
+        /// clears as it cleared every message tombstone then.
+        #[serde(default)]
+        generation: u64,
     },
     /// A room deleted here with everything in it
     /// ([`crate::State::remove_room`]; docs/design/agent-frontends.md

@@ -1,5 +1,5 @@
 //! Received attachments (bead mimid-1wgh.14): fetched through the user's
-//! server and decrypted (`Agent::fetch_attachment`), put in the blob
+//! server and decrypted (`ProviderHandle::fetch_part`), put in the blob
 //! store, and listed in their message with the part's file name (made
 //! safe) and media type and the plaintext's size and SHA-256. A fetch
 //! that may pass later is kept and retried ([`crate::retry`]).
@@ -9,16 +9,31 @@
 //! - Without a blob store every received attachment is left out.
 //! - A received attachment's media type is not checked against its
 //!   content, and an invalid one becomes [`FALLBACK_CONTENT_TYPE`].
-//! - Attachments are fetched one at a time while the sync holds the
-//!   agent.
+//! - Attachments are fetched one at a time, without the agent's lock: a
+//!   received attachment between a sync round's two phases
+//!   (`Store::prefetch`), a retry after the sync's rounds
+//!   (`Store::retry_attachments`). Only an attachment the first phase
+//!   did not foresee (`Store::attachments_wanted`) is fetched under the
+//!   lock, in the second.
+//! - An attachment fetched for a message the second phase does not keep
+//!   (one deleted, or a room deleted, between the phases), and a retry
+//!   that arrives after its message was deleted, leave their blobs
+//!   unreferenced in the blob store, which deletes such blobs only when
+//!   an upload needs room ([`crate::blobs`]). A blob fetched between the
+//!   phases is unreferenced until the second phase records it, and is
+//!   kept that long by the blob store's
+//!   [`crate::blobs::MIN_UNREFERENCED_AGE`], if the phases take less.
+
+use std::collections::BTreeMap;
 
 use mimi_content::ExternalPart;
-use mimid_agent_core::Agent;
+use mimid_agent_core::{CallSignal, Event, ReceivedMessage};
 
-use super::SyncReport;
+use super::{SyncReport, now_ms};
 use crate::blobs::{hex, is_media_type};
 use crate::change::Change;
 use crate::content::safe_filename;
+use crate::convert::message_ref;
 use crate::record::Attachment;
 use crate::retry::{MAX_ATTEMPTS, MAX_RETRIES_PER_SYNC, PendingAttachment, delay_after, now_secs};
 use crate::store::Store;
@@ -30,6 +45,37 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 8;
 /// The media type of a received attachment whose own is not one.
 pub const FALLBACK_CONTENT_TYPE: &str = "application/octet-stream";
 
+/// What one fetch gave: the attachment, stored in the blob store, or why
+/// not, whether that may pass ([`crate::retry`]), and the server's
+/// `retryAfter` in seconds, if it gave one.
+pub(crate) type Fetched = Result<Attachment, (String, bool, Option<u64>)>;
+
+/// Attachments fetched between a sync round's two phases, without the
+/// agent's lock ([`Store::prefetch`]), by the index of their event in the
+/// round's delivery and their number in their message, from 1.
+pub(crate) type Prefetched = BTreeMap<(usize, u32), Fetched>;
+
+/// An attachment to fetch before the second phase: its event's index,
+/// its number, its room's URI and its part.
+pub(crate) type Wanted = (usize, u32, String, ExternalPart);
+
+/// The parts of `received` to fetch when it is stored as a new message:
+/// its attachments (session parts are calls, never fetched), and none
+/// for an edit, a retraction, a reaction or a call signal, which are
+/// never stored as one. The store fetches these when it stores the
+/// message (`Store::store_message`), and [`Store::attachments_wanted`]
+/// reads them before the round's records are written, so the two agree
+/// on which parts a message has to fetch.
+pub(crate) fn attachment_parts(received: &ReceivedMessage) -> Vec<&ExternalPart> {
+    if received.content.replaces.is_some()
+        || received.reactions().is_some()
+        || CallSignal::of_content(&received.content).is_some()
+    {
+        return Vec::new();
+    }
+    received.attachments()
+}
+
 impl Store {
     /// Fetches, opens and stores the attachments `parts` of a message in
     /// `room`. Also returns, by position, the ones whose fetch failed in a
@@ -37,14 +83,17 @@ impl Store {
     /// reported in `report.problems` and left out, as are those past
     /// [`MAX_ATTACHMENTS_PER_MESSAGE`] and all of them without a blob
     /// store.
+    ///
+    /// An attachment fetched before the round's second phase is taken
+    /// from `prefetched`, under its event's `index`; one not there is
+    /// fetched now.
     pub(crate) async fn fetch_attachments(
         &self,
-        // Not &Agent: that is not Send across an await.
-        agent: &mut Agent,
         room: &str,
         parts: &[&ExternalPart],
+        (index, prefetched): (usize, &mut Prefetched),
         report: &mut SyncReport,
-    ) -> (Vec<Attachment>, Vec<(u32, ExternalPart)>) {
+    ) -> (Vec<Attachment>, Vec<(u32, ExternalPart, Option<u64>)>) {
         if parts.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -66,15 +115,19 @@ impl Store {
         // Problems name an attachment by its position, not its file name:
         // the daemon logs them, and a file name is message content.
         for (number, part) in (1..).zip(parts.iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
-            match self.fetch_one(agent, room, part).await {
+            let fetched = match prefetched.remove(&(index, number)) {
+                Some(fetched) => fetched,
+                None => self.fetch_one(room, part).await,
+            };
+            match fetched {
                 Ok(attachment) => attachments.push(attachment),
-                Err((e, true)) => {
+                Err((e, true, after)) => {
                     report.problems.push(format!(
                         "{room}: attachment {number} not fetched yet, will retry: {e}"
                     ));
-                    retry.push((number, (*part).clone()));
+                    retry.push((number, (*part).clone(), after));
                 }
-                Err((e, false)) => report
+                Err((e, false, _)) => report
                     .problems
                     .push(format!("{room}: attachment {number} left out: {e}")),
             }
@@ -82,22 +135,91 @@ impl Store {
         (attachments, retry)
     }
 
+    /// The attachments of `events`, a round's delivery, that its second
+    /// phase would fetch ([`attachment_parts`]), at most
+    /// [`MAX_ATTACHMENTS_PER_MESSAGE`] a message: none without a blob
+    /// store, and none of a message the store would not keep as a new
+    /// one: from a user this user blocks, in a room deleted here, already
+    /// stored or deleted here, or discarded or past its expiry on
+    /// arrival (`Store::store_message`).
+    ///
+    /// Read before the round's records are written, so it may be wrong
+    /// either way. An attachment fetched and then not kept leaves its blob
+    /// unreferenced in the blob store; one not fetched here is fetched
+    /// under the agent's lock in the second phase.
+    pub(crate) fn attachments_wanted(&self, events: &[Event]) -> Vec<Wanted> {
+        if self.blobs.get().is_none() {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let state = self.state();
+        let mut wanted = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let (received, sent_here) = match event {
+                Event::Message(message) => (&**message, false),
+                Event::Sent(message) => (&**message, true),
+                _ => continue,
+            };
+            let parts = attachment_parts(received);
+            if parts.is_empty()
+                || (!sent_here && state.is_blocked(&received.sender))
+                || (state.is_forgotten(&received.room) && !state.is_hidden(&received.room))
+            {
+                continue;
+            }
+            if let Some(room) = state.room_of_uri(&received.room) {
+                let reference = message_ref(&received.message_id);
+                if state.message_of_ref(room, &reference).is_some()
+                    || state.reaction_of_ref(room, &reference).is_some()
+                    || state.is_deleted(room, &reference)
+                {
+                    continue;
+                }
+            }
+            let kept = match crate::expiry::received(&received.content, now) {
+                crate::expiry::Received::Expiry(expiry, _) => {
+                    !expiry.sender_expires_at.is_some_and(|at| at <= now)
+                }
+                crate::expiry::Received::Discard(_) => false,
+            };
+            if !kept {
+                continue;
+            }
+            for (number, part) in (1..).zip(parts.into_iter().take(MAX_ATTACHMENTS_PER_MESSAGE)) {
+                wanted.push((index, number, received.room.clone(), part.clone()));
+            }
+        }
+        wanted
+    }
+
+    /// Fetches `wanted` one at a time into the blob store, without the
+    /// agent's lock (bead mimid-1wgh.177.1.40, plan C2): what the round's
+    /// second phase then puts in its messages.
+    pub(crate) async fn prefetch(&self, wanted: Vec<Wanted>) -> Prefetched {
+        let mut prefetched = Prefetched::new();
+        for (index, number, room, part) in wanted {
+            let fetched = self.fetch_one(&room, &part).await;
+            prefetched.insert((index, number), fetched);
+        }
+        prefetched
+    }
+
     /// Fetches, opens and stores one attachment. The error says whether it
     /// may pass ([`crate::retry`]; a blob store write failure may).
-    async fn fetch_one(
-        &self,
-        agent: &mut Agent,
-        room: &str,
-        part: &ExternalPart,
-    ) -> Result<Attachment, (String, bool)> {
+    async fn fetch_one(&self, room: &str, part: &ExternalPart) -> Fetched {
         let Some(blobs) = self.blobs.get() else {
-            return Err(("no blob store".to_owned(), false));
+            return Err(("no blob store".to_owned(), false, None));
         };
-        let plaintext = agent
-            .fetch_attachment(room, part)
-            .await
-            .map_err(|e| (e.to_string(), crate::retry::may_pass(&e)))?;
-        let info = blobs.put(&plaintext).map_err(|e| (e.to_string(), true))?;
+        let plaintext = self.provider().fetch_part(room, part).await.map_err(|e| {
+            (
+                e.to_string(),
+                crate::retry::may_pass(&e),
+                crate::retry::retry_after(&e),
+            )
+        })?;
+        let info = blobs
+            .put(&plaintext)
+            .map_err(|e| (e.to_string(), true, None))?;
         let media_type = if is_media_type(&part.content_type) {
             part.content_type.clone()
         } else {
@@ -115,9 +237,14 @@ impl Store {
     /// Fetches again up to [`MAX_RETRIES_PER_SYNC`] pending attachments
     /// that are due; one that arrives is added to its message. Returns
     /// whether the pending list or a message changed.
+    ///
+    /// Runs without the agent's lock (bead mimid-1wgh.177.1.40, plan C1):
+    /// each fetch goes through the provider handle, and what it brings is
+    /// recorded under the state lock against the records as they are
+    /// then, so a message deleted while the fetch was on its way stays
+    /// deleted, and an entry gone from the list meanwhile stays gone.
     pub(crate) async fn retry_attachments(
         &self,
-        agent: &mut Agent,
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) -> bool {
@@ -136,8 +263,8 @@ impl Store {
         for entry in due {
             let (room, number) = (entry.room.clone(), entry.number);
             let outcome = match entry.part.external_part() {
-                None => Err(("the kept part is damaged".to_owned(), false)),
-                Some(part) => self.fetch_one(agent, &room, &part).await,
+                None => Err(("the kept part is damaged".to_owned(), false, None)),
+                Some(part) => self.fetch_one(&room, &part).await,
             };
             let mut state = self.state();
             // The entry leaves the list unless it is kept for another try.
@@ -151,18 +278,18 @@ impl Store {
                         report.attachments_retried += 1;
                     }
                 }
-                Err((e, true)) if entry.attempts + 1 < MAX_ATTEMPTS => {
+                Err((e, true, after)) if entry.attempts + 1 < MAX_ATTEMPTS => {
                     let attempts = entry.attempts + 1;
                     keep = Some(PendingAttachment {
                         attempts,
-                        next_try: now.saturating_add(delay_after(attempts)),
+                        next_try: now.saturating_add(delay_after(attempts, after)),
                         ..entry.clone()
                     });
                     report.problems.push(format!(
                         "{room}: attachment {number} still not fetched, will retry: {e}"
                     ));
                 }
-                Err((e, _)) => report
+                Err((e, _, _)) => report
                     .problems
                     .push(format!("{room}: attachment {number} given up: {e}")),
             }

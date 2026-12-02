@@ -37,6 +37,9 @@ pub enum AgentError {
         kind: String,
         /// The `Error`'s `detail`, or empty.
         description: String,
+        /// The `Error`'s `retryAfter`, in seconds: how long the server
+        /// asks the client to wait before it calls again.
+        retry_after: Option<u64>,
     },
     /// The live stream to the server failed: it could not be opened, or
     /// it closed, or a request timed out (docs/design/binary-live-stream.md).

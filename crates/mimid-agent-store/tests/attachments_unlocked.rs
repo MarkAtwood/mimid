@@ -1,0 +1,480 @@
+//! Received attachments are fetched without the agent's lock (bead
+//! mimid-1wgh.177.1.40, plan C; sub-issues S5, S6): a retry of an
+//! attachment whose first fetch failed, and the first fetch of one a
+//! sync receives, do not keep a user's send waiting.
+//!
+//! Oracles:
+//!
+//! - A `FetchAsset` parked before it is sent
+//!   (`ProviderHandle::hold_next`) stands for a slow provider: a send
+//!   that completes meanwhile did not wait for it.
+//! - The records: the message, its attachments, the pending list.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::Outcome;
+use mimid_agent_core::{Agent, AgentConfig, HeldRequest, HostOptions, OutgoingAttachment};
+use mimid_agent_store::blobs::BlobStore;
+use mimid_agent_store::record::{Key, Tombstone};
+use mimid_agent_store::retry::PendingAttachment;
+use mimid_agent_store::{Change, Frontend, InvitePolicy, Store, SyncError, SyncReport};
+use mimid_live::OpKind;
+use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::directory::directory;
+use mimid_server::follower::Follower;
+use mimid_server::follower::key_packages::KeyPackages;
+use mimid_server::follower::relay::Relay;
+use mimid_server::http::router;
+use mimid_server::hub::fanout::Fanout;
+use mimid_server::hub::{Clock, Hub, SystemClock};
+use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
+
+const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://a.example/u/bob";
+
+/// Long enough for anything the in-process server answers; a send that
+/// takes longer is waiting for something else.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+struct Server {
+    base: String,
+    tokens: BTreeMap<&'static str, String>,
+    changes: common::Changes,
+}
+
+/// a.example's stack as in tests/provider_lists.rs.
+async fn server(dir: &Path, users: &[&'static str]) -> Server {
+    let domain = Domain::try_from("a.example".to_owned()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_text = format!("http://{}", listener.local_addr().unwrap());
+    let base = BaseUrl::try_from(base_text.clone()).unwrap();
+    let store = mimid_server::store::Store::open(&dir.join("mimid.sqlite"), &domain)
+        .await
+        .unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let peers = || PeerClient::new(&domain, BTreeMap::new()).unwrap();
+    let key_packages = Arc::new(KeyPackages::new(
+        store.clone(),
+        domain.clone(),
+        Arc::clone(&clock),
+    ));
+    let follower = Arc::new(
+        Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+            .with_peers(peers())
+            .with_key_packages(Arc::clone(&key_packages)),
+    );
+    let fanout = Fanout::new(
+        store.clone(),
+        domain.clone(),
+        peers(),
+        Arc::clone(&follower),
+        Arc::clone(&clock),
+    )
+    .spawn();
+    let hub = Arc::new(
+        Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+            .await
+            .unwrap()
+            .with_fanout(fanout)
+            .with_peers(peers())
+            .with_local_key_material(Arc::clone(&key_packages) as _),
+    );
+    follower
+        .set_relay(Relay::new(Arc::clone(&hub), peers()))
+        .unwrap();
+    let mut tokens = BTreeMap::new();
+    for user in users {
+        let account = store.create_account(&domain, user, 1).await.unwrap();
+        let token = store.issue_token(&account, 2).await.unwrap();
+        tokens.insert(*user, token.expose_secret());
+    }
+    let stream_routes = stream::router(
+        &base,
+        store,
+        Arc::clone(&hub),
+        Arc::clone(&follower),
+        StreamOptions::default(),
+    )
+    .unwrap();
+    let changes = common::Changes::of(&follower);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        base: base_text,
+        tokens,
+        changes,
+    }
+}
+
+/// `user`'s agent, its state in `dir`/`name`.
+async fn agent(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
+    Agent::open(AgentConfig {
+        server_url: server.base.clone(),
+        token: server.tokens[user].clone(),
+        user_uri: user.to_owned(),
+        state_dir: dir.join(name),
+        full_tree_hubs: Vec::new(),
+        did_webvh: Default::default(),
+    })
+    .await
+    .unwrap()
+}
+
+/// bob's store over his agent, the records in the agent's database, the
+/// blobs in `dir`/bob-blobs, joining every invite.
+async fn open_bob(server: &Server, dir: &Path) -> Arc<Store> {
+    let blobs = BlobStore::open(dir.join("bob-blobs")).unwrap();
+    let bob = Store::new(agent(server, BOB, dir, "bob").await, InvitePolicy::Any).with_blobs(blobs);
+    bob.open_database().unwrap();
+    Arc::new(bob)
+}
+
+/// alice, in a room of hers that bob has joined: alice, the room's URI
+/// and the key of bob's record of it.
+async fn alice_with_bob(server: &Server, dir: &Path, bob: &Store) -> (Agent, String, Key) {
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(2)
+        .await
+        .unwrap();
+    let mut alice = agent(server, ALICE, dir, "alice").await;
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let mut watch = server.changes.watch(bob);
+    let key = watch
+        .until("bob to join alice's room", async || {
+            bob.sync().await.unwrap();
+            match bob.state().room_of_uri(&room) {
+                Some(key) => Outcome::Ready(key.clone()),
+                None => Outcome::Waiting,
+            }
+        })
+        .await;
+    (alice, room, key)
+}
+
+/// The key of the message bob stored with `text`, if he has.
+fn message_of(bob: &Store, text: &str) -> Option<Key> {
+    bob.state()
+        .messages
+        .iter()
+        .find(|(_, m)| m.body == text)
+        .map(|(key, _)| key.clone())
+}
+
+/// Syncs bob until he has stored the message with `text`; its key.
+async fn sync_until_stored(server: &Server, bob: &Store, text: &str) -> Key {
+    let mut watch = server.changes.watch(bob);
+    watch
+        .until(&format!("bob to store {text:?}"), async || {
+            bob.sync().await.unwrap();
+            match message_of(bob, text) {
+                Some(key) => Outcome::Ready(key),
+                None => Outcome::Waiting,
+            }
+        })
+        .await
+}
+
+/// Puts `content`, sealed, at the server, and an entry for it into bob's
+/// pending list, due now, against `message` of room `uri`: what a first
+/// fetch that failed in a way that may pass would have left.
+async fn pending_for(bob: &Store, uri: &str, message: &Key, content: &[u8]) {
+    let sealed = mimid_agent_core::asset::seal(content).unwrap();
+    let url = bob.provider().upload(sealed.stored.clone()).await.unwrap();
+    let part = sealed.part(
+        url,
+        "text/plain".to_owned(),
+        "a.txt".to_owned(),
+        String::new(),
+        0,
+    );
+    let mut entry = PendingAttachment::new(message.clone(), uri.to_owned(), 1, &part);
+    entry.next_try = 0;
+    bob.state().pending_attachments.push(entry);
+}
+
+/// Bead mimid-1wgh.177.1.40.8 (regression): a user's send does not wait
+/// for an attachment the sync is fetching again, because the retry runs
+/// without the agent's lock. Before, the retry held it across the fetch.
+#[tokio::test]
+async fn a_send_completes_while_a_retry_fetch_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+
+    alice.send_text(&uri, "for a file").await.unwrap();
+    let message = sync_until_stored(&server, &bob, "for a file").await;
+    pending_for(&bob, &uri, &message, b"a file").await;
+
+    let mut held = bob.provider().hold_next(OpKind::FetchAsset);
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(&bob);
+        async move { bob.sync().await }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the sync to fetch the attachment again");
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+        .await
+        .expect("the send waited for the held retry")
+        .unwrap();
+    held.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.attachments_retried, 1, "{:?}", report.problems);
+    assert_eq!(bob.pending_attachments(), 0);
+    assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+}
+
+/// A file of `content`.
+fn file(content: &[u8]) -> OutgoingAttachment {
+    OutgoingAttachment {
+        content: content.to_vec(),
+        content_type: "text/plain".to_owned(),
+        filename: "a.txt".to_owned(),
+    }
+}
+
+/// Has alice send `text` with a file of `content`, and syncs bob, in a
+/// task, until he has stored it, with his first fetch of a received
+/// attachment held; returns once the fetch is held, the sync then between
+/// its two phases, without the agent's lock. The task gives the report
+/// of the sync that stored the message.
+async fn sync_held_at_the_fetch(
+    server: &Server,
+    bob: &Arc<Store>,
+    alice: &mut Agent,
+    uri: &str,
+    text: &'static str,
+    content: &[u8],
+) -> (Syncing, HeldRequest) {
+    let mut held = bob.provider().hold_next(OpKind::FetchAsset);
+    alice
+        .send_message(uri, text, &[file(content)])
+        .await
+        .unwrap();
+    let syncing = tokio::spawn({
+        let bob = Arc::clone(bob);
+        let mut watch = server.changes.watch(&bob);
+        async move {
+            loop {
+                let report = bob.sync().await?;
+                if message_of(&bob, text).is_some() {
+                    return Ok(report);
+                }
+                watch.again("bob to store the message with a file").await;
+            }
+        }
+    });
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the sync to fetch the attachment");
+    (syncing, held)
+}
+
+/// A task of [`sync_held_at_the_fetch`].
+type Syncing = tokio::task::JoinHandle<Result<SyncReport, SyncError>>;
+
+/// Bead mimid-1wgh.177.1.40.9 (regression): a user's send does not wait
+/// for an attachment the sync is receiving, because the sync fetches it
+/// between two phases, without the agent's lock. Before, the fetch ran
+/// under the lock, inside the round.
+#[tokio::test]
+async fn a_send_completes_while_a_received_attachment_fetch_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+        .await
+        .expect("the send waited for the held fetch")
+        .unwrap();
+    held.release();
+    let report = tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let message = message_of(&bob, "with a file").expect("the message");
+    assert_eq!(bob.state().messages[&message].attachments.len(), 1);
+    assert_eq!(bob.pending_attachments(), 0);
+}
+
+/// How many blobs bob's blob store in `dir` holds.
+fn blobs_on_disk(dir: &Path) -> usize {
+    std::fs::read_dir(dir.join("bob-blobs"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with('s'))
+        .count()
+}
+
+/// Invariant I6 (bead mimid-1wgh.177.1.40.9): a message bob sends and
+/// deletes while a sync fetches between its phases stays deleted. The
+/// journal's copy of it came after the round's delivery was read, so the
+/// round must not clear its tombstone; the next round brings the copy and
+/// the tombstone keeps it out.
+#[tokio::test]
+async fn a_message_sent_and_deleted_while_a_fetch_is_held_stays_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, room) = alice_with_bob(&server, dir.path(), &bob).await;
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "with a file", b"a file").await;
+    let mine = tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "mine", &[]))
+        .await
+        .expect("the send waited for the held fetch")
+        .unwrap();
+    bob.delete_message(&mine.key).expect("the message sent");
+    held.release();
+    tokio::time::timeout(ANSWERS_WITHIN, syncing)
+        .await
+        .expect("the sync")
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        bob.sync().await.unwrap();
+        assert!(
+            message_of(&bob, "mine").is_none(),
+            "the deleted message came back"
+        );
+    }
+    assert!(
+        !bob.state()
+            .tombstones
+            .iter()
+            .any(|t| matches!(t, Tombstone::Message { .. })),
+        "the tombstone outlived the round that acknowledged the copy"
+    );
+}
+
+/// What a front end saw of the messages at each save: for each
+/// `MessageAdded`, the key and how many attachments the record had; and
+/// the keys of every `MessageChanged`.
+#[derive(Default)]
+struct Seen {
+    added: Mutex<Vec<(Key, usize)>>,
+    changed: Mutex<Vec<Key>>,
+}
+
+impl Frontend for Seen {
+    fn before_save<'a>(
+        &'a self,
+        store: &'a Store,
+        changes: &'a [Change],
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        for change in changes {
+            match change {
+                Change::MessageAdded(key) => {
+                    let attachments = store
+                        .state()
+                        .messages
+                        .get(key)
+                        .map_or(0, |m| m.attachments.len());
+                    self.added.lock().unwrap().push((key.clone(), attachments));
+                }
+                Change::MessageChanged(key) => self.changed.lock().unwrap().push(key.clone()),
+                _ => {}
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A received message reaches the front ends once, as one `MessageAdded`
+/// whose record already has its attachment, which the IRC front end
+/// needs: it renders a message once, when it is added
+/// (docs/design/agent-frontends.md §4). Fetched between the sync's
+/// phases, the attachment is put in the record in the second.
+#[tokio::test]
+async fn a_received_message_is_added_once_with_its_attachment() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let seen = Arc::new(Seen::default());
+    bob.add_frontend(Arc::clone(&seen) as Arc<dyn Frontend>);
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    alice
+        .send_message(&uri, "with a file", &[file(b"a file")])
+        .await
+        .unwrap();
+    let message = sync_until_stored(&server, &bob, "with a file").await;
+    bob.sync().await.unwrap();
+    let added: Vec<usize> = seen
+        .added
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| *key == message)
+        .map(|(_, attachments)| *attachments)
+        .collect();
+    assert_eq!(added, [1], "one MessageAdded, with the attachment");
+    assert!(!seen.changed.lock().unwrap().contains(&message));
+}
+
+/// A crash between the sync's phases, after the attachment was fetched
+/// into the blob store and before the round's records were written: the
+/// journal delivers the message again after the restart, and it is
+/// stored once, with its attachment, and the blob store holds the blob
+/// once (blobs are content-addressed, so the second fetch puts the same
+/// file).
+#[tokio::test]
+async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let (mut alice, uri, _) = alice_with_bob(&server, dir.path(), &bob).await;
+    assert_eq!(blobs_on_disk(dir.path()), 0);
+    let (syncing, held) =
+        sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "crash", b"a file").await;
+    // The second phase waits for the agent, which this test holds, once
+    // the fetch has put the blob.
+    let agent = bob.agent().lock().await;
+    held.release();
+    tokio::time::timeout(ANSWERS_WITHIN, async {
+        while blobs_on_disk(dir.path()) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fetch to put the blob");
+    syncing.abort();
+    assert!(syncing.await.unwrap_err().is_cancelled());
+    assert!(message_of(&bob, "crash").is_none());
+    drop(agent);
+    drop(bob);
+
+    let bob = open_bob(&server, dir.path()).await;
+    sync_until_stored(&server, &bob, "crash").await;
+    bob.sync().await.unwrap();
+    let stored: Vec<usize> = bob
+        .state()
+        .messages
+        .values()
+        .filter(|m| m.body == "crash")
+        .map(|m| m.attachments.len())
+        .collect();
+    assert_eq!(stored, [1], "stored once, with its attachment");
+    assert_eq!(blobs_on_disk(dir.path()), 1);
+    assert_eq!(bob.pending_attachments(), 0);
+}

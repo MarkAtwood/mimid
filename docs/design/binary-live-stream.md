@@ -670,8 +670,10 @@ A provider MAY limit how often an account makes a request. It answers a
 request over its limit with `Error` `rateLimited`, and SHOULD include
 `retryAfter`. A client that receives `rateLimited` waits before it sends
 the request again: at least `retryAfter` seconds when present. mimid's
-agent waits `retryAfter`, or 1 second without it, gives up at once if
-`retryAfter` is over 30, and gives up after three waits.
+agent waits a delay drawn from `[c / 2, c]`, where `c` is 1 second
+doubled with each `rateLimited` in a row, or `retryAfter` if that is
+longer; it gives up at once if `retryAfter` is over 30, and gives up
+after three waits.
 
 mimid limits `FetchKeyMaterial` per account, as Section 15 asks, and the
 number of uploads one account runs at once (Appendix B). Both limits
@@ -2628,6 +2630,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Hello deadline | 10 s | decision mimid-1wgh.73 |
 | Client request timeout | 30 s (mimid's agent) | |
 | Idle period of the agent's connection for attachments | 30 s (mimid's agent; Section 4.6) | decision mimid-1wgh.184 |
+| Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
 | `cipherSuites` | `[1]` | |
 | `credentialTypes` | `[1, 8]`: basic and the did:webvh credential type at the code point draft-atwood-mls-didwebvh-credential suggests; the configured one in place of 8 when `[did_webvh] credential_type` is set. Absent only from a server without KeyPackages. Not invented: the types are what the upload check accepts, the code points RFC 9420 §17.5's and the draft's | bead mimid-1wgh.177.1.6 |
 | `maxKeyPackages` | 97 by default, configurable | |

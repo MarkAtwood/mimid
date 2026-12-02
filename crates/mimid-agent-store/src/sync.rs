@@ -15,6 +15,20 @@
 //! so is one deleted here since: [`State::delete_message`] keeps a
 //! tombstone until the next acknowledgement).
 //!
+//! A round has two phases (bead mimid-1wgh.177.1.40, plan C2). The first,
+//! under the agent, reads the agent's delivery, settles the tombstones of
+//! rooms deleted here, and reads the tombstone generation
+//! ([`State::tombstone_generation`]). If the delivery has attachments to
+//! fetch ([`attachments`]), the sync then lets go of the agent and fetches
+//! them one at a time through the provider handle into the blob store.
+//! The second, under the agent again, is the rest of the round, taking
+//! each attachment from what was fetched. So a message arrives in one
+//! [`Change::MessageAdded`] whose record has its attachments. Between the
+//! phases a front end may send, and delete what it sent: that message's
+//! copy in the journal comes after the delivery, so the round clears only
+//! the message tombstones at or below the generation it read, and the
+//! later one keeps the copy out at the next round (invariant I6).
+//!
 //! - **The user's rooms on other devices** (decision mimid-1wgh.61): the
 //!   account's Chats are listed through the provider handle
 //!   ([`Store::provider`]) before the sync takes the agent, and only when
@@ -43,10 +57,11 @@
 //!   message they name, which keeps their whole IDs as its later versions
 //!   ([`replace`]). A reaction (mimi-content-10 §5.3) is kept on the
 //!   message it names, and taken back by its sender's unlike (§5.7).
-//!   Attachments are fetched into the blob store, or kept
-//!   for a retry ([`attachments`]). A part of disposition `session` is a
-//!   call to join, kept in the message as a [`crate::record::Call`] and
-//!   never fetched (docs/design/agent-frontends.md §7.24).
+//!   Attachments are fetched into the blob store between a round's
+//!   phases, or kept for a retry ([`attachments`]). A part of disposition
+//!   `session` is a call to join, kept in the message as a
+//!   [`crate::record::Call`] and never fetched
+//!   (docs/design/agent-frontends.md §7.24).
 //! - **Notices**: the identity-change and removed-without-AppDataUpdate
 //!   notices are messages from [`Sender::Agent`], once per key
 //!   ([`crate::notice`]).
@@ -60,10 +75,15 @@
 //!
 //! # Limitations
 //!
-//! - The sync holds the agent for its whole run but the Chats and
-//!   Consent lists before it, attachment fetches and the save (with every front end's part in
-//!   it) included. Syncs are one at a time (`Store::sync_lock`, taken
-//!   before the agent).
+//! - The sync holds the agent for its rounds, each round's save (with
+//!   every front end's part in it) included; not for the Chats and
+//!   Consent lists before them, the fetch of a round's attachments
+//!   between its phases, or the attachment retries after the rounds.
+//!   Syncs are one at a time (`Store::sync_lock`, taken before the agent),
+//!   since a sync lets go of the agent mid-round.
+//! - An attachment the first phase did not foresee
+//!   ([`attachments`]'s `Store::attachments_wanted`) is fetched under the
+//!   agent in the second.
 //! - Nothing lists the Chats or the Consent records again on a timer: a
 //!   `Changed` the provider never sends leaves a room accepted on another
 //!   device unjoined here, or an invite weighed against an old grant,
@@ -77,8 +97,11 @@
 //! - The save has every front end show the changes and bring its `ext` up
 //!   to date first ([`crate::Frontend`]), so what a front end keeps in the
 //!   records is saved with them.
-//! - The tombstones count on this being the only caller of
-//!   `Agent::receive`, `Agent::acknowledge` and `Agent::acknowledge_in`.
+//! - The tombstones, and the delivery's receipt kept across the phases,
+//!   count on this being the only caller of `Agent::receive`,
+//!   `Agent::acknowledge` and `Agent::acknowledge_in`, and on a front end
+//!   keeping the agent until its message's record is in
+//!   (docs/design/agent-frontends.md §3 step 10, invariant I7).
 
 use std::collections::BTreeMap;
 
@@ -107,6 +130,7 @@ pub mod bans;
 pub mod replace;
 
 pub use attachments::MAX_ATTACHMENTS_PER_MESSAGE;
+use attachments::Prefetched;
 pub use replace::{MAX_ALIASES, MAX_EDIT_HISTORY};
 
 /// Which pending invites [`Store::sync`] joins.
@@ -248,10 +272,11 @@ impl Store {
     /// (`Agent::join_known_own_rooms`; decision mimid-1wgh.61), from the
     /// account's Chats as last listed; they are listed again, before the
     /// agent is taken, only when the provider's notice says they changed.
-    /// Syncs run one at a time. A round that
+    /// Syncs run one at a time. A round lets go of the agent while it
+    /// fetches the attachments of what it received. A round that
     /// joins is followed by one more, since a join's held messages come
-    /// with the next poll. Last, attachments due for a retry are fetched,
-    /// and saved if any changed.
+    /// with the next poll. Last, without the agent, attachments due for a
+    /// retry are fetched, and saved if any changed.
     ///
     /// # Errors
     ///
@@ -294,8 +319,24 @@ impl Store {
         self.expire_bans(&mut agent, &mut changes, &mut report.problems)
             .await;
         for _ in 0..2 {
+            // Phase 1, under the agent: what the agent delivered, and the
+            // tombstone generation as it is now (invariant I6).
             let (events, receipt) = agent.receive().await?;
             let settled = self.settle_forgotten_rooms(&agent);
+            let generation = self.state().tombstone_generation;
+            // The delivery's attachments, fetched without the agent so a
+            // front end's write need not wait for them (plan C2). The
+            // receipt stays good meanwhile: only this sync, which holds
+            // the sync lock, reads or acknowledges the journal, and what
+            // is journaled meanwhile comes after the delivery.
+            let wanted = self.attachments_wanted(&events);
+            let mut prefetched = Prefetched::new();
+            if !wanted.is_empty() {
+                drop(agent);
+                prefetched = self.prefetch(wanted).await;
+                agent = self.agent.lock().await;
+            }
+            // Phase 2, under the agent: the rest of the round.
             let mut joined = self
                 .accept_invites(&mut agent, &mut report, &mut changes)
                 .await?;
@@ -322,15 +363,21 @@ impl Store {
             self.fill_roles(&agent);
             self.reconcile_rooms(&agent, &mut changes);
             let mut committers = bans::Committers::default();
-            for event in events {
+            for (index, event) in events.into_iter().enumerate() {
                 if let Event::MembersChanged {
                     room, committer, ..
                 } = &event
                 {
                     committers.saw(room, committer.as_deref());
                 }
-                self.apply(&mut agent, event, &mut report, &mut changes)
-                    .await;
+                self.apply(
+                    &mut agent,
+                    event,
+                    (index, &mut prefetched),
+                    &mut report,
+                    &mut changes,
+                )
+                .await;
             }
             self.mirror_bans(&agent, &committers, &mut changes);
             // A Commit or a join may bring or change a person's did_webvh
@@ -361,22 +408,25 @@ impl Store {
             self.save_acknowledging(Some((&mut agent, receipt)))
                 .await
                 .map_err(SyncError::Save)?;
-            // Every event that stored a message deleted since is
-            // acknowledged now (receive returned all those not yet
-            // acknowledged), so none of them comes again.
+            // Every event that stored a message deleted before the
+            // delivery was read is acknowledged now (receive returned all
+            // those not yet acknowledged), so none of them comes again. A
+            // message sent and deleted since, between the phases, has its
+            // copy still in the journal: its tombstone, of a later
+            // generation, stays (invariant I6).
             {
                 let mut state = self.state();
-                state.clear_message_tombstones();
+                state.clear_message_tombstones(generation);
                 state.clear_room_tombstones(&settled);
             }
             if joined == 0 {
                 break;
             }
         }
-        if self
-            .retry_attachments(&mut agent, &mut report, &mut changes)
-            .await
-        {
+        // Retries fetch without the agent's lock (plan C1); the sync lock
+        // stays held, so no other sync's round runs meanwhile.
+        drop(agent);
+        if self.retry_attachments(&mut report, &mut changes).await {
             self.record(changes);
             self.save().await.map_err(SyncError::Save)?;
         }
@@ -769,10 +819,14 @@ impl Store {
         key
     }
 
+    /// Writes `event` into the records; an attachment of it fetched before
+    /// the round's second phase is in `prefetched`, under its `index` in
+    /// the round's delivery.
     async fn apply(
         &self,
         agent: &mut Agent,
         event: Event,
+        prefetched: (usize, &mut Prefetched),
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) {
@@ -821,11 +875,11 @@ impl Store {
             // record of it that Store::send made already has its MIMI
             // message ID, so it is not stored twice.
             Event::Message(message) => {
-                self.store_message(agent, *message, false, report, changes)
+                self.store_message(agent, *message, false, prefetched, report, changes)
                     .await;
             }
             Event::Sent(message) => {
-                self.store_message(agent, *message, true, report, changes)
+                self.store_message(agent, *message, true, prefetched, report, changes)
                     .await;
             }
             Event::MembersChanged {
@@ -1166,6 +1220,9 @@ impl Store {
     /// message it replaces ([`replace`]). `sent_here`: this device sent
     /// it (`Event::Sent`), so it arrived when the hub accepted it; any
     /// other message arrives now (docs/design/agent-frontends.md §7.18).
+    /// Its attachments ([`attachments::attachment_parts`]) are taken from
+    /// `prefetched` when they were fetched before the round's second
+    /// phase, and fetched now otherwise.
     #[tracing::instrument(
         level = "debug",
         name = "store_received",
@@ -1181,6 +1238,7 @@ impl Store {
         agent: &mut Agent,
         received: ReceivedMessage,
         sent_here: bool,
+        prefetched: (usize, &mut Prefetched),
         report: &mut SyncReport,
         changes: &mut Vec<Change>,
     ) {
@@ -1310,9 +1368,10 @@ impl Store {
             return;
         }
         // Session parts are calls to join, never fetched (mimi-content-10
-        // §5.10; docs/design/agent-frontends.md §7.24); attachments()
-        // leaves them out.
-        let parts = received.attachments();
+        // §5.10; docs/design/agent-frontends.md §7.24); attachment_parts()
+        // leaves them out. The parts attachments_wanted read before this
+        // phase.
+        let parts = attachments::attachment_parts(&received);
         let calls = calls_of(&received, report);
         let text = match received.text.clone() {
             Some(text) => text,
@@ -1326,7 +1385,7 @@ impl Store {
             }
         };
         let (attachments, retry) = self
-            .fetch_attachments(agent, &received.room, &parts, report)
+            .fetch_attachments(&received.room, &parts, prefetched, report)
             .await;
         let kept_frank = keep_reportable(&received, report);
         let content = &received.content;
@@ -1565,30 +1624,32 @@ pub(crate) fn keep_reportable(
     }
 }
 
-/// Keeps `failed`, attachments of message `message` in room `room`, for
-/// retry; past [`crate::retry::MAX_PENDING`] they are given up.
+/// Keeps `failed`, attachments of message `message` in room `room`, each
+/// with the server's `retryAfter` if it gave one, for retry; past
+/// [`crate::retry::MAX_PENDING`] they are given up.
 fn keep_for_retry(
     state: &mut State,
     message: &str,
     room: &str,
-    failed: Vec<(u32, ExternalPart)>,
+    failed: Vec<(u32, ExternalPart, Option<u64>)>,
     report: &mut SyncReport,
 ) {
-    for (number, part) in failed {
+    for (number, part, retry_after) in failed {
         if state.pending_attachments.len() >= crate::retry::MAX_PENDING {
             report.problems.push(format!(
                 "{room}: attachment {number} left out: too many attachments waiting for retry"
             ));
             continue;
         }
-        state
-            .pending_attachments
-            .push(crate::retry::PendingAttachment::new(
-                message.to_owned(),
-                room.to_owned(),
-                number,
-                &part,
-            ));
+        let mut entry = crate::retry::PendingAttachment::new(
+            message.to_owned(),
+            room.to_owned(),
+            number,
+            &part,
+        );
+        entry.next_try = crate::retry::now_secs()
+            .saturating_add(crate::retry::delay_after(entry.attempts, retry_after));
+        state.pending_attachments.push(entry);
     }
 }
 

@@ -44,6 +44,13 @@ pub struct State {
     /// and the rooms whose events the agent may still deliver
     /// ([`State::remove_room`]).
     pub tombstones: BTreeSet<Tombstone>,
+    /// The generation of the newest message tombstone: each
+    /// [`State::delete_message`] takes the next. A sync round reads it
+    /// when it reads the agent's delivery and, once that is
+    /// acknowledged, clears only the tombstones at or below it
+    /// ([`State::clear_message_tombstones`]; bead mimid-1wgh.177.1.40,
+    /// invariant I6).
+    pub tombstone_generation: u64,
     /// Pending invites, read from the agent; not saved.
     pub invites: Vec<Invite>,
     /// The user's own did:webvh DID, read from their own leaves at each
@@ -208,12 +215,15 @@ impl State {
     }
 
     /// Deletes message `key` here (a front end's local delete) and keeps
-    /// a [`Tombstone`] for its first version and each alias, so that the
-    /// journal delivering it again, after a crash or a failed save, does
-    /// not store it again ([`State::is_deleted`]). Returns the message, or
-    /// `None` if there is none.
+    /// a [`Tombstone`] for its first version and each alias, of the next
+    /// [`State::tombstone_generation`], so that the journal delivering it
+    /// again, after a crash or a failed save, does not store it again
+    /// ([`State::is_deleted`]). Returns the message, or `None` if there is
+    /// none.
     pub fn delete_message(&mut self, key: &str) -> Option<Message> {
         let message = self.messages.remove(key)?;
+        self.tombstone_generation = self.tombstone_generation.saturating_add(1);
+        let generation = self.tombstone_generation;
         let references = reference_of(&message.sender_msg_id)
             .into_iter()
             .chain(message.aliases.iter().map(alias_ref));
@@ -229,6 +239,7 @@ impl State {
             self.tombstones.insert(Tombstone::Message {
                 room: message.room.clone(),
                 reference: Octets(reference),
+                generation,
             });
         }
         Some(message)
@@ -469,18 +480,25 @@ impl State {
     /// deleted here since the last acknowledgement.
     #[must_use]
     pub fn is_deleted(&self, room: &str, reference: &MessageRef) -> bool {
-        self.tombstones.contains(&Tombstone::Message {
+        let of = |generation| Tombstone::Message {
             room: room.to_owned(),
             reference: Octets(*reference),
-        })
+            generation,
+        };
+        self.tombstones.range(of(0)..=of(u64::MAX)).next().is_some()
     }
 
-    /// Forgets the tombstones of messages: the agent's delivery has been
-    /// acknowledged, so no event that stored one of them comes again.
-    /// Room tombstones stay.
-    pub fn clear_message_tombstones(&mut self) {
-        self.tombstones
-            .retain(|t| !matches!(t, Tombstone::Message { .. }));
+    /// Forgets the tombstones of messages of generation `up_to` or below:
+    /// those made before a sync round read the agent's delivery, which
+    /// is now acknowledged, so no event that stored one of them comes
+    /// again. A later one, of a message sent and deleted while the round
+    /// ran without the agent's lock, stays: its event came after the
+    /// delivery (bead mimid-1wgh.177.1.40, invariant I6). Room tombstones
+    /// stay.
+    pub fn clear_message_tombstones(&mut self, up_to: u64) {
+        self.tombstones.retain(
+            |t| !matches!(t, Tombstone::Message { generation, .. } if *generation <= up_to),
+        );
     }
 
     /// The next message sequence number, taken.
@@ -752,6 +770,7 @@ mod tests {
             state.tombstones.insert(Tombstone::Message {
                 room: room.into(),
                 reference: Octets([9; 10]),
+                generation: 0,
             });
         }
 
@@ -779,6 +798,7 @@ mod tests {
                 Tombstone::Message {
                     room: "R2".into(),
                     reference: Octets([9; 10]),
+                    generation: 0,
                 },
                 Tombstone::Room {
                     key: "R1".into(),
@@ -795,15 +815,54 @@ mod tests {
 
         // A message acknowledgement leaves the room tombstone; clearing it
         // by URI does not touch the message tombstones.
-        state.clear_message_tombstones();
+        state.clear_message_tombstones(state.tombstone_generation);
         assert!(state.is_forgotten(ONE));
         state.tombstones.insert(Tombstone::Message {
             room: "R2".into(),
             reference: Octets([9; 10]),
+            generation: 0,
         });
         state.clear_room_tombstones(&[ONE.to_owned()]);
         assert!(!state.is_forgotten(ONE));
         assert!(state.is_deleted("R2", &[9; 10]));
+    }
+
+    /// Bead mimid-1wgh.177.1.40.9, invariant I6: clearing up to a
+    /// generation leaves the tombstones of messages deleted after it was
+    /// read, and a tombstone saved before generations (none in its JSON)
+    /// reads as generation 0, cleared by any round.
+    #[test]
+    fn message_tombstones_are_cleared_up_to_a_generation() {
+        let mut state = State::new(ALICE);
+        state.insert_room(room("R1", "mimi://a.example/r/one"));
+        for (key, id) in [
+            ("M1", "01M7VA1QTK2Y4V6ER4Z3A3V6QN"),
+            ("M2", "01M7VA1QTK2Y4V6ER4Z3A3V6QP"),
+        ] {
+            let mut message = message(key, "R1", "x");
+            message.sender_msg_id = id.into();
+            state.insert_message(message);
+        }
+        let reference =
+            |key: &str| reference_of(&state.messages[key].sender_msg_id).expect("a reference");
+        let (first, second) = (reference("M1"), reference("M2"));
+        state.delete_message("M1").unwrap();
+        let read = state.tombstone_generation;
+        state.delete_message("M2").unwrap();
+        state.clear_message_tombstones(read);
+        assert!(!state.is_deleted("R1", &first));
+        assert!(state.is_deleted("R1", &second));
+        state.clear_message_tombstones(state.tombstone_generation);
+        assert!(!state.is_deleted("R1", &second));
+
+        let saved: Tombstone = serde_json::from_value(serde_json::json!(
+            {"message": {"room": "R1", "reference": "09090909090909090909"}}
+        ))
+        .unwrap();
+        state.tombstones.insert(saved);
+        assert!(state.is_deleted("R1", &[9; 10]));
+        state.clear_message_tombstones(0);
+        assert!(!state.is_deleted("R1", &[9; 10]));
     }
 
     #[test]

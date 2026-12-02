@@ -11,6 +11,11 @@
 //! (refused, not found, expired, or content that does not open) is given
 //! up, as is one still failing after [`MAX_ATTEMPTS`].
 //!
+//! The wait before the next attempt is drawn from `[c / 2, c]`, `c`
+//! doubling from [`FIRST_DELAY_SECS`] to [`MAX_DELAY_SECS`] with each
+//! failed attempt, or is the server's `retryAfter` if that is longer
+//! ([`delay_after`]).
+//!
 //! Which failures may pass: the live stream to the server failed or timed
 //! out, or the server answered `serverFail`, `serverUnavailable` or
 //! `rateLimited` (it, the provider or the hub behind it was down or
@@ -29,8 +34,9 @@
 //! - A retried attachment is appended to its message's attachments, so
 //!   the order can differ from the sender's.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use mimid_agent_core::backoff::Backoff;
 use mimid_agent_core::{AgentError, ExternalPart};
 use serde::{Deserialize, Serialize};
 
@@ -38,12 +44,19 @@ use serde::{Deserialize, Serialize};
 /// INVENTED, NOT FROM SPEC.
 pub const MAX_ATTEMPTS: u32 = 12;
 
-/// The wait after the first failed attempt; it doubles after each.
-/// INVENTED, NOT FROM SPEC.
+/// The ceiling of the wait after the first failed attempt; it doubles
+/// after each ([`delay_after`]). INVENTED, NOT FROM SPEC.
 pub const FIRST_DELAY_SECS: u64 = 30;
 
-/// The longest wait between attempts. INVENTED, NOT FROM SPEC.
+/// The longest ceiling of the wait between attempts. INVENTED, NOT FROM
+/// SPEC.
 pub const MAX_DELAY_SECS: u64 = 3600;
+
+/// The schedule of waits between attempts.
+const BACKOFF: Backoff = Backoff::new(
+    Duration::from_secs(FIRST_DELAY_SECS),
+    Duration::from_secs(MAX_DELAY_SECS),
+);
 
 /// The most attachments kept for retry. INVENTED, NOT FROM SPEC.
 pub const MAX_PENDING: usize = 256;
@@ -76,13 +89,25 @@ pub fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The wait after `attempts` failed attempts.
+/// The wait, in seconds, after `attempts` failed attempts, the last
+/// answered with `retry_after` (a server's `retryAfter`, in seconds):
+/// drawn from `[ceiling / 2, ceiling]`, the ceiling doubling from
+/// [`FIRST_DELAY_SECS`] up to [`MAX_DELAY_SECS`], and at least
+/// `retry_after` ([`mimid_agent_core::backoff`]).
 #[must_use]
-pub fn delay_after(attempts: u32) -> u64 {
-    let doublings = attempts.saturating_sub(1).min(32);
-    FIRST_DELAY_SECS
-        .saturating_mul(1u64 << doublings)
-        .min(MAX_DELAY_SECS)
+pub fn delay_after(attempts: u32, retry_after: Option<u64>) -> u64 {
+    BACKOFF
+        .delay(attempts, retry_after.map(Duration::from_secs))
+        .as_secs()
+}
+
+/// The `retryAfter` the server gave with `error`, in seconds.
+#[must_use]
+pub fn retry_after(error: &AgentError) -> Option<u64> {
+    match error {
+        AgentError::Method { retry_after, .. } => *retry_after,
+        _ => None,
+    }
 }
 
 /// An attachment waiting for another fetch.
@@ -126,7 +151,7 @@ impl PendingAttachment {
             number,
             part: StoredPart::from(part),
             attempts: 1,
-            next_try: now_secs().saturating_add(delay_after(1)),
+            next_try: now_secs().saturating_add(delay_after(1, None)),
         }
     }
 }
@@ -208,11 +233,45 @@ impl StoredPart {
 mod tests {
     use super::*;
 
+    /// Bead mimid-1wgh.177.1.40.8 (regression): the wait after a failed
+    /// attempt is drawn from `[ceiling / 2, ceiling]`, the ceiling
+    /// doubling from [`FIRST_DELAY_SECS`] up to [`MAX_DELAY_SECS`], so
+    /// the agents of a provider that comes back do not all retry at
+    /// once. Before, it was the ceiling itself, every time.
     #[test]
-    fn the_wait_doubles_from_thirty_seconds_up_to_an_hour() {
-        let waits: Vec<u64> = (1..=9).map(delay_after).collect();
-        assert_eq!(waits, [30, 60, 120, 240, 480, 960, 1920, 3600, 3600]);
-        assert_eq!(delay_after(u32::MAX), MAX_DELAY_SECS);
+    fn the_wait_is_jittered_and_doubles_from_thirty_seconds_up_to_an_hour() {
+        let ceilings = [30, 60, 120, 240, 480, 960, 1920, 3600, 3600];
+        for (attempts, ceiling) in (1..).zip(ceilings) {
+            let waits: Vec<u64> = (0..64).map(|_| delay_after(attempts, None)).collect();
+            for wait in &waits {
+                assert!(
+                    (ceiling / 2..=ceiling).contains(wait),
+                    "attempt {attempts}: {wait} not in [{}, {ceiling}]",
+                    ceiling / 2
+                );
+            }
+            assert!(
+                waits.iter().any(|w| *w != waits[0]),
+                "attempt {attempts}: every wait was {}",
+                waits[0]
+            );
+        }
+        assert!(delay_after(u32::MAX, None) <= MAX_DELAY_SECS);
+    }
+
+    /// Bead mimid-1wgh.177.1.40.8: a server's `retryAfter` longer than
+    /// the drawn wait is the wait; a shorter one changes nothing.
+    #[test]
+    fn a_longer_retry_after_is_honoured() {
+        assert_eq!(delay_after(1, Some(7200)), 7200);
+        assert!((15..=30).contains(&delay_after(1, Some(1))));
+        let limited = AgentError::Method {
+            method: "FetchAsset".into(),
+            kind: "rateLimited".into(),
+            description: String::new(),
+            retry_after: Some(90),
+        };
+        assert_eq!(retry_after(&limited), Some(90));
     }
 
     #[test]
@@ -221,6 +280,7 @@ mod tests {
             method: "FetchAsset".into(),
             kind: kind.into(),
             description: String::new(),
+            retry_after: None,
         };
         for passing in ["serverFail", "serverUnavailable", "rateLimited"] {
             assert!(may_pass(&refused(passing)), "{passing}");
