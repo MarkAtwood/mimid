@@ -152,7 +152,11 @@ async fn an_unchanged_state_is_not_written_before_a_transaction() {
             break writes.take();
         }
         if events.is_empty() {
-            look_again("the second message", &mut changed, None).await;
+            // The stream's wake-up too: the server's announcement may
+            // have come before a poll that found the stream had not yet
+            // delivered, and then it alone never wakes this (look_again).
+            let stream = bob.stream_wake();
+            look_again("the second message", &mut changed, Some(&stream)).await;
         }
     };
     assert_eq!(
