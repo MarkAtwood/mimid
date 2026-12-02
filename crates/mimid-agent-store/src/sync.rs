@@ -15,6 +15,20 @@
 //! so is one deleted here since: [`State::delete_message`] keeps a
 //! tombstone until the next acknowledgement).
 //!
+//! - **The user's rooms on other devices** (decision mimid-1wgh.61): the
+//!   account's Chats are listed through the provider handle
+//!   ([`Store::provider`]) before the sync takes the agent, and only when
+//!   the provider's notice says they may have changed: a `Changed` naming
+//!   `Chat`, or a new subscription, which sets every notice
+//!   (docs/design/binary-live-stream.md §7). A list that fails sets the
+//!   notice again (bead mimid-1wgh.177.1.40, invariant I4). Each round
+//!   then joins, under the agent, the rooms of the last list this device
+//!   is not in (`Agent::join_known_own_rooms`), weighed against the
+//!   agent's state as it is then (invariant I3).
+//! - **Invites** ([`InvitePolicy`]): the Consent records a pending invite
+//!   is weighed against come from the store's cache ([`Store::consents`]),
+//!   listed through the provider handle before the sync takes the agent,
+//!   when the provider's Consent notice is set.
 //! - **Rooms**: every room the agent is in, and is not out of, has a
 //!   record, with its participants, their role indexes and the room's
 //!   role names as the agent reports them after the round's events.
@@ -46,8 +60,17 @@
 //!
 //! # Limitations
 //!
-//! - The sync holds the agent for its whole run, attachment fetches and
-//!   the save (with every front end's part in it) included.
+//! - The sync holds the agent for its whole run but the Chats and
+//!   Consent lists before it, attachment fetches and the save (with every front end's part in
+//!   it) included. Syncs are one at a time (`Store::sync_lock`, taken
+//!   before the agent).
+//! - Nothing lists the Chats or the Consent records again on a timer: a
+//!   `Changed` the provider never sends leaves a room accepted on another
+//!   device unjoined here, or an invite weighed against an old grant,
+//!   until the next subscription (a reconnect, a restart) sets every
+//!   notice.
+//! - Only when no Consent list has ever answered does a sync with an
+//!   invite pending list them under the agent's lock.
 //! - Events of a room deleted here and joined again before an earlier
 //!   delivery of it was acknowledged (a failed save, then a new invite
 //!   accepted) are stored in the new record.
@@ -61,7 +84,9 @@ use std::collections::BTreeMap;
 
 use mimi_content::{ExternalPart, MessageId};
 use mimid_agent_core::uri::normalized_uri;
-use mimid_agent_core::{Agent, AgentError, Event, ReceivedMessage, ReportedMessage, RoomStatus};
+use mimid_agent_core::{
+    Agent, AgentError, Event, Notice, ReceivedMessage, ReportedMessage, RoomStatus,
+};
 use mimid_telemetry::refusals::Refusal;
 
 use crate::change::Change;
@@ -220,7 +245,10 @@ impl Store {
     /// messages, membership changes participants. Pending invites are
     /// joined as the [`InvitePolicy`] allows, then the user's rooms this
     /// device is not in are joined by external Commit
-    /// (`Agent::join_own_rooms`; decision mimid-1wgh.61). A round that
+    /// (`Agent::join_known_own_rooms`; decision mimid-1wgh.61), from the
+    /// account's Chats as last listed; they are listed again, before the
+    /// agent is taken, only when the provider's notice says they changed.
+    /// Syncs run one at a time. A round that
     /// joins is followed by one more, since a join's held messages come
     /// with the next poll. Last, attachments due for a retry are fetched,
     /// and saved if any changed.
@@ -242,12 +270,26 @@ impl Store {
         )
     )]
     pub async fn sync(&self) -> Result<SyncReport, SyncError> {
-        // Taking the agent is the first thing a sync does and the thing
-        // every front end then waits for, so the span starts before it:
-        // a sync that waited for another sync shows it here (bead
-        // mimid-604m).
-        let mut agent = self.agent.lock().await;
+        // Taking the sync lock, then the agent, is the first thing a sync
+        // does, so the span starts before it: a sync that waited for
+        // another sync, or for a front end's write, shows it here (bead
+        // mimid-604m). Syncs are one at a time because this one lets go
+        // of the agent mid-round (bead mimid-1wgh.177.1.40, invariant I5).
+        let _one_at_a_time = self.sync_lock.lock().await;
         let mut report = SyncReport::default();
+        let chats = self.list_chats_if_changed(&mut report).await;
+        // What a pending invite is weighed against, listed now if the
+        // provider says it changed, so accept_invites reads it without
+        // asking under the agent (bead mimid-1wgh.177.1.40.7).
+        if let Err(e) = self.list_consents().await {
+            report
+                .problems
+                .push(format!("listing the consent records: {e}"));
+        }
+        let mut agent = self.agent.lock().await;
+        if let Some(chats) = chats {
+            agent.set_chats(chats);
+        }
         let mut changes = Vec::new();
         self.expire_bans(&mut agent, &mut changes, &mut report.problems)
             .await;
@@ -260,8 +302,10 @@ impl Store {
             // This user's rooms that this device is not in yet: a new
             // device joins them by external Commit (decision
             // mimid-1wgh.61). After the invites, so a room this device
-            // was invited to is joined from its Welcome.
-            match agent.join_own_rooms().await {
+            // was invited to is joined from its Welcome. From the Chats
+            // as last listed, against the agent's state as it is now
+            // (invariant I3).
+            match agent.join_known_own_rooms().await {
                 Ok(own) => {
                     joined += own.joined.len();
                     report.joined.extend(own.joined);
@@ -273,7 +317,7 @@ impl Store {
                 }
                 Err(e) => report
                     .problems
-                    .push(format!("listing this user's rooms: {e}")),
+                    .push(format!("joining this user's rooms: {e}")),
             }
             self.fill_roles(&agent);
             self.reconcile_rooms(&agent, &mut changes);
@@ -343,6 +387,41 @@ impl Store {
         Ok(report)
     }
 
+    /// Holds off every [`Store::sync`] until the guard is dropped: one
+    /// running finishes first, and one started meanwhile waits. For a
+    /// caller that changes records a sync rebuilds (a test that sets a
+    /// room's participants by hand), so no sync lands between its steps.
+    /// The caller must not call [`Store::sync`] while it holds the guard.
+    pub async fn hold_syncs(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.sync_lock.lock().await
+    }
+
+    /// The account's Chats through the provider handle, without the
+    /// agent's lock, when the provider's notice says they may have
+    /// changed (docs/design/binary-live-stream.md §7: a `Changed` naming
+    /// `Chat`, or a new subscription); `None` otherwise. A list that
+    /// fails sets the notice again, so the next sync lists once more
+    /// (invariant I4), and is a problem of this sync.
+    async fn list_chats_if_changed(
+        &self,
+        report: &mut SyncReport,
+    ) -> Option<mimid_agent_core::ChatList> {
+        let provider = self.provider();
+        if !provider.take_changed(Notice::Chat) {
+            return None;
+        }
+        match provider.chats().await {
+            Ok(chats) => Some(chats),
+            Err(e) => {
+                provider.mark_changed(Notice::Chat);
+                report
+                    .problems
+                    .push(format!("listing this user's rooms: {e}"));
+                None
+            }
+        }
+    }
+
     /// Joins the pending invites the policy allows; returns how many. The
     /// rest are kept in [`State::invites`], refused.
     async fn accept_invites(
@@ -362,13 +441,16 @@ impl Store {
         // and the next under the new.
         let policy = self.invite_policy();
         let allowed: Vec<String> = match policy {
-            InvitePolicy::FromAllowed => agent
-                .consents()
-                .await?
-                .into_iter()
-                .filter(|r| r.target == self.user && r.decision.as_deref() == Some("grant"))
-                .map(|r| r.requester)
-                .collect(),
+            // The records listed before the sync took the agent; listed
+            // here, under it, only if no list has answered yet.
+            InvitePolicy::FromAllowed => match self.cached_consents() {
+                Some(records) => records,
+                None => self.list_consents().await?,
+            }
+            .into_iter()
+            .filter(|r| r.target == self.user && r.decision.as_deref() == Some("grant"))
+            .map(|r| r.requester)
+            .collect(),
             _ => Vec::new(),
         };
         let mut joined = 0;

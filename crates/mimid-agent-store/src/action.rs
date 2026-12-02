@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mimid_agent_core::frank::{decode_abusive_message, decode_unverified_message};
 use mimid_agent_core::{
-    AbuseType, AgentError, HostOptions, MediaSecret, OutgoingAttachment, ReportOutcome,
+    AbuseType, AgentError, HostOptions, MediaSecret, Notice, OutgoingAttachment, ReportOutcome,
     ReportedMessage, RoomStatus,
 };
 use sha2::{Digest, Sha256};
@@ -1834,29 +1834,77 @@ impl Store {
         Ok(())
     }
 
-    /// The account's Consent records as the server holds them
-    /// (`Agent::consents`), so a front end can show who has asked and
-    /// what was decided (bead mimid-1wgh.93).
+    /// The account's Consent records as the server holds them, so a
+    /// front end can show who has asked and what was decided (bead
+    /// mimid-1wgh.93).
     ///
-    /// The records are the server's, not the store's: consent is kept by
-    /// the provider, and nothing here caches it.
+    /// The records are the server's: consent is kept by the provider.
+    /// They are listed through the provider handle, without the agent's
+    /// lock, when the provider's Consent notice is set (a `Changed`
+    /// naming `Consent`, a new subscription, a list that failed, or a
+    /// Consent record this agent wrote, as [`Store::allow`] and
+    /// [`Store::deny`] do), and
+    /// otherwise come from the last list (bead mimid-1wgh.177.1.40.7).
     ///
     /// # Errors
     ///
     /// [`ActionError::Agent`] if the server cannot be reached.
     pub async fn consents(&self) -> Result<Vec<mimid_agent_core::ConsentRecord>, ActionError> {
-        let agent = self.agent.lock().await;
-        Ok(agent.consents().await?)
+        Ok(self.list_consents().await?)
     }
 
     /// The user's devices as the server lists them (`Agent::devices`;
-    /// draft-atwood-jmap-chat-mimi-00 §Clients).
+    /// draft-atwood-jmap-chat-mimi-00 §Clients), asked through the
+    /// provider handle without holding the agent across the request.
     ///
     /// # Errors
     ///
     /// [`ActionError::Agent`] if the server cannot be reached.
     pub async fn devices(&self) -> Result<Vec<mimid_agent_core::Device>, ActionError> {
-        Ok(self.agent.lock().await.devices().await?)
+        let own = self.agent.lock().await.signature_public_key().to_vec();
+        Ok(self.provider().devices(&own).await?)
+    }
+
+    /// [`Store::consents`] as the agent's error: the cached records, or a
+    /// new list when the Consent notice is set or nothing was listed yet.
+    /// A list that fails sets the notice again (invariant I4).
+    pub(crate) async fn list_consents(
+        &self,
+    ) -> Result<Vec<mimid_agent_core::ConsentRecord>, AgentError> {
+        let provider = self.provider();
+        if !provider.take_changed(Notice::Consent)
+            && let Some(cached) = self.cached_consents()
+        {
+            return Ok(cached);
+        }
+        let number = self
+            .consent_lists
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match provider.consents().await {
+            Ok(records) => {
+                let mut cache = self
+                    .consents
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if number > cache.0 {
+                    *cache = (number, Some(records.clone()));
+                }
+                Ok(records)
+            }
+            Err(error) => {
+                provider.mark_changed(Notice::Consent);
+                Err(error)
+            }
+        }
+    }
+
+    /// The Consent records as last listed, if any list answered.
+    pub(crate) fn cached_consents(&self) -> Option<Vec<mimid_agent_core::ConsentRecord>> {
+        self.consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
+            .clone()
     }
 
     /// Forgets the user's device `id`, such as a lost one: its Client

@@ -286,6 +286,15 @@ impl ChatList {
         &self.chats
     }
 
+    /// Notes that Chat `id`'s room is now recorded as `accepted`, as
+    /// this agent just recorded it, so a list kept until the next
+    /// `Changed` does not have it recorded again.
+    pub(crate) fn set_accepted(&mut self, id: &str, accepted: bool) {
+        for chat in self.chats.iter_mut().filter(|chat| chat.id == id) {
+            chat.accepted = accepted;
+        }
+    }
+
     /// How many Chats the account has.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -485,6 +494,30 @@ impl ProviderHandle {
         }
     }
 
+    /// The user's clients as the provider lists them (`ListClients`),
+    /// the one whose signature key is `own_signature_key`
+    /// ([`crate::Agent::signature_public_key`]) marked as this device
+    /// ([`crate::Agent::devices`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`ProviderHandle::clients`].
+    pub async fn devices(
+        &self,
+        own_signature_key: &[u8],
+    ) -> Result<Vec<crate::Device>, AgentError> {
+        Ok(self
+            .clients()
+            .await?
+            .into_iter()
+            .map(|(id, signature_key)| crate::Device {
+                this_device: signature_key == own_signature_key,
+                id,
+                signature_key,
+            })
+            .collect())
+    }
+
     /// Waits until every Message the provider stored before this call is
     /// on its way to the agent's next receive (a `Barrier` on the
     /// subscribed connection, docs/design/binary-live-stream.md §6.8).
@@ -533,6 +566,14 @@ impl ProviderHandle {
     #[must_use]
     pub fn hold_next(&self, kind: mimid_live::OpKind) -> crate::stream::HeldRequest {
         self.stream().hold_next(kind)
+    }
+
+    /// Test only (feature `fail-points`): makes the next request of
+    /// `kind`, the agent's or a handle's, fail without being sent.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn fail_next_request(&self, kind: mimid_live::OpKind) {
+        self.stream().fail_next_request(kind);
     }
 }
 
@@ -670,7 +711,11 @@ impl Provider {
             requested: None,
             decision: decision.map(str::to_owned),
         };
-        self.stream().ok("Consent/set", op).await.map(drop)
+        let done = self.stream().ok("Consent/set", op).await.map(drop);
+        // The next look at the records lists them again, before the
+        // provider's Changed for this write comes (invariant I4).
+        self.handle.mark_changed(crate::Notice::Consent);
+        done
     }
 
     /// Changes `requested` or `decision` of the Consent record `id`.
@@ -685,7 +730,9 @@ impl Provider {
             requested,
             decision: decision.map(|d| Some(d.to_owned())),
         };
-        self.stream().ok("Consent/set", op).await.map(drop)
+        let done = self.stream().ok("Consent/set", op).await.map(drop);
+        self.handle.mark_changed(crate::Notice::Consent);
+        done
     }
 
     /// Destroys the Client record `id`, unbinding its key.

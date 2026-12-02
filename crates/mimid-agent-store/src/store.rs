@@ -75,14 +75,19 @@ pub trait Frontend: Send + Sync {
 /// ([`crate::action`]) and saves; each save publishes what changed to all
 /// of them ([`Frontend::before_save`], [`Store::subscribe`]).
 ///
-/// Lock order: the agent lock first, then the state lock. The state lock
-/// is a `std::sync::Mutex`, never held across an await
-/// (docs/design/agent-frontends.md §2); the feed's lock is taken last and
-/// alone. The invite policy's lock ([`Store::invite_policy`]) is outside
+/// Lock order: the sync lock ([`Store::sync`] only), then the agent
+/// lock, then the state lock. The state lock is a `std::sync::Mutex`,
+/// never held across an await (docs/design/agent-frontends.md §2); the
+/// feed's lock is taken last and alone. The invite policy's lock ([`Store::invite_policy`]) is outside
 /// that order: it is taken and dropped in one expression, holds no other
 /// lock while it is held, and is never held across an await, so it
-/// orders against nothing. Anything added beside it must keep that.
+/// orders against nothing. Anything added beside it must keep that, as
+/// the Consent cache's lock does ([`Store::consents`]).
 pub struct Store {
+    /// Held through each [`Store::sync`], which lets go of the agent
+    /// between its steps to ask the provider (bead mimid-1wgh.177.1.40,
+    /// invariant I5), so syncs are one at a time. Taken before the agent.
+    pub(crate) sync_lock: AsyncMutex<()>,
     pub(crate) agent: Arc<AsyncMutex<Agent>>,
     pub(crate) user: String,
     /// Which pending invites a sync joins: the `invites` setting, which
@@ -114,6 +119,15 @@ pub struct Store {
     stream_wake: Arc<Notify>,
     /// The agent's requests that need no agent ([`Store::provider`]).
     provider: mimid_agent_core::ProviderHandle,
+    /// The account's Consent records as last listed, with the number of
+    /// the list they came from ([`Store::consents`]).
+    pub(crate) consents: Mutex<(u64, Option<Vec<mimid_agent_core::ConsentRecord>>)>,
+    /// The number the next Consent list gets, so an older list that
+    /// answers last does not replace a newer one in the cache.
+    pub(crate) consent_lists: std::sync::atomic::AtomicU64,
+    /// Whether the last KeyPackage top-up ended short of its target
+    /// ([`Store::top_up_key_packages`]), so the next one lists again.
+    pub(crate) key_packages_short: std::sync::atomic::AtomicBool,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
     /// The blobs of messages deleted at their expiry, with when, which go
@@ -156,7 +170,11 @@ impl Store {
             state_lock,
             stream_wake,
             provider,
+            key_packages_short: std::sync::atomic::AtomicBool::new(false),
+            consents: Mutex::new((0, None)),
+            consent_lists: std::sync::atomic::AtomicU64::new(1),
             database,
+            sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
             user,

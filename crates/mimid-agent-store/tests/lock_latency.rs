@@ -21,8 +21,9 @@
 //!
 //! - a send with nothing in its way;
 //! - behind an idle sync: nothing new arrived;
-//! - behind a KeyPackage top-up ([`runner::top_up_key_packages`]) with
-//!   [`MISSING_KEY_PACKAGES`] missing from its target;
+//! - behind a KeyPackage top-up ([`Store::top_up_key_packages`]) with
+//!   [`MISSING_KEY_PACKAGES`] missing from its target, which takes the
+//!   agent only between its requests;
 //! - behind a sync that receives [`PENDING`] text messages;
 //! - behind a sync that receives one message with an attachment of
 //!   [`ATTACHMENT_LEN`] octets;
@@ -46,7 +47,7 @@ use mimid_agent_store::action::SendOptions;
 use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::record::Key;
 use mimid_agent_store::retry::PendingAttachment;
-use mimid_agent_store::{InvitePolicy, Store, runner};
+use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -530,10 +531,10 @@ async fn measure(link: Link) {
                 |b| {
                     let bob = Arc::clone(&b.bob);
                     async move {
-                        let mut agent = bob.agent().lock().await;
-                        let target = agent.key_packages_outstanding() + MISSING_KEY_PACKAGES;
-                        runner::top_up_key_packages(&mut agent, target).await;
-                        assert_eq!(agent.key_packages_outstanding(), target);
+                        let target = bob.agent().lock().await.key_packages_outstanding()
+                            + MISSING_KEY_PACKAGES;
+                        bob.top_up_key_packages(target).await;
+                        assert_eq!(bob.agent().lock().await.key_packages_outstanding(), target);
                     }
                 },
             )

@@ -635,9 +635,12 @@ async fn starting_a_call_makes_one_under_its_rooms_key() {
 /// and the request leaves the ceiling reading two and the call is
 /// allowed. The harness syncs every 100 ms by default, which is how
 /// that happened once under full-suite load (bead mimid-h5c2); here the
-/// interval is an hour, so no tick can land inside the test. That is a
-/// configuration and not a deadline: nothing is timed against it, and
-/// the test does not wait for anything the sync would bring.
+/// interval is an hour, so no tick can land inside the test, and the
+/// test holds syncs off (`Store::hold_syncs`) from the push to the end,
+/// since the sync `create_room` wakes lists the account's Chats before
+/// it takes the agent and can land after the push. Neither is a
+/// deadline: nothing is timed, and the test does not wait for anything
+/// the sync would bring.
 ///
 /// The participant count is still asserted before the refusal, because
 /// the interval stops the runner and not a sync called by hand: a lost
@@ -681,6 +684,9 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     alice.store.save().await.unwrap();
 
     // Two more people in the chat, so the call room would hold three.
+    // No sync from here to the end: the one create_room woke lists the
+    // Chats before it takes the agent, so it can land after the push.
+    let no_sync = alice.store.hold_syncs().await;
     {
         let mut state = alice.store.state();
         let room = state.rooms.get_mut(&chat.key).expect("the chat");
@@ -755,5 +761,6 @@ async fn a_call_is_refused_when_the_participant_list_holds_three() {
     assert_eq!(call_rooms, 0, "a refused call hosts no room");
     assert_eq!(messages, 0, "and announces nothing");
 
+    drop(no_sync);
     alice.stop().await;
 }

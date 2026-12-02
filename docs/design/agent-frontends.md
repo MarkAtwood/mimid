@@ -216,7 +216,12 @@ a trait, so this needs no write to crate-jmap.
 ```
 
 - `Store::sync` does what `AgentChat::sync` does now. It holds the agent
-  lock for the whole sync, as now (sync.rs:129).
+  lock for the whole sync, as now (sync.rs:129), except where it asks the
+  provider for records that change no MLS state (bead
+  mimid-1wgh.177.1.40): the account's Chats and Consent records are
+  listed through the provider handle before the agent is taken, and only
+  when the stream's notice says they changed (§8). Syncs are one at a time
+  (`Store::sync_lock`).
 - Every committed change gets a sequence number. The store keeps a bounded
   log of `(seq, Change)` in memory. `Change` names what moved: room
   added, changed or gone; message added or changed (edit, retraction,
@@ -244,8 +249,10 @@ a trait, so this needs no write to crate-jmap.
   `Store::save`, and every save runs each registered front end's
   `before_save` first (§3 step 5). Changed by step 6: the method records
   its changes and the save publishes them (§3 step 6).
-- Lock order: the agent lock first, then the store's state lock. The state
-  lock is a `std::sync::Mutex` and is never held across an await.
+- Lock order: the sync lock (`Store::sync_lock`, held through each
+  `Store::sync`), then the agent lock, then the store's state lock, then
+  the feed's lock. The state lock is a `std::sync::Mutex` and is never
+  held across an await.
 
 ## 3. The migration
 
@@ -3141,6 +3148,24 @@ section described before (below, under History) is gone from both ends.
   the only caller of `Agent::receive` and `Agent::acknowledge`. A
   `Changed` naming `KeyPackage` wakes it too, so a KeyPackage handed out
   leads to a top-up (findings log F17).
+- **What a `Changed` makes the agent list** (bead mimid-1wgh.177.1.40,
+  plan B). Each `Changed` sets a notice per kind it names; every
+  `Subscribe` `Ack`, so every new connection, sets them all. A list
+  takes its kind's notice first and sets it again if it fails. The sync
+  lists the account's Chats only when the `Chat` notice is set, through
+  the provider handle and before it takes the agent, and joins the
+  user's rooms on other devices from the last list in each round. The
+  runner's KeyPackage top-up (`Store::top_up_key_packages`) lists the
+  KeyPackages only when the `KeyPackage` notice is set or its last
+  top-up ended short, and publishes each one through the handle, taking
+  the agent only to apply the list, mint one and record it. The Consent
+  records a pending invite is weighed against are cached by the store,
+  listed before the sync takes the agent when the `Consent` notice is
+  set, and `Store::consents` reads the same cache; each Consent record
+  the agent writes sets the notice, so the next read lists the decision.
+  `Store::devices` lists the clients through the handle. No
+  timer lists again (Mark, 2026-12-02): the server sends every `Changed`
+  binary-live-stream.md §7 asks for (bead mimid-1wgh.177.1.40.4).
 - **Reconnection** (bead mimid-1wgh.177.1.13). A connection that fails
   is opened again by the next request that needs it, a sync included.
   So that this happens promptly and not only at the fallback poll, a

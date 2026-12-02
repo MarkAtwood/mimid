@@ -635,14 +635,16 @@ struct Link {
 }
 
 /// Test only (feature `fail-points`): how many requests of each kind the
-/// stream sent, and the requests a test asked to hold before they are
-/// sent ([`Stream::hold_next`]), so a test can see what was asked of the
-/// provider and fix the order of two tasks' requests.
+/// stream sent, the requests a test asked to hold before they are sent
+/// ([`Stream::hold_next`]), so a test can see what was asked of the
+/// provider and fix the order of two tasks' requests, and the kinds whose
+/// next request fails unsent ([`Stream::fail_next_request`]).
 #[cfg(feature = "fail-points")]
 #[derive(Default)]
 struct FailPoints {
     counts: Mutex<HashMap<OpKind, u64>>,
     holds: Mutex<HashMap<OpKind, Hold>>,
+    fails: Mutex<std::collections::HashSet<OpKind>>,
 }
 
 /// For a kind held: the sender that says the request has arrived, and
@@ -653,8 +655,8 @@ type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 #[cfg(feature = "fail-points")]
 impl FailPoints {
     /// Counts a request of `kind` and, if one is held, parks it until the
-    /// test lets it go.
-    async fn before(&self, kind: OpKind) {
+    /// test lets it go; fails it unsent if the test asked for that.
+    async fn before(&self, kind: OpKind) -> Result<(), AgentError> {
         *lock(&self.counts).entry(kind).or_default() += 1;
         let hold = lock(&self.holds).remove(&kind);
         if let Some((reached, release)) = hold {
@@ -662,6 +664,10 @@ impl FailPoints {
             // A dropped HeldRequest lets it go as well.
             let _ = release.await;
         }
+        if lock(&self.fails).remove(&kind) {
+            return Err(AgentError::Invalid(format!("fail point: {kind:?} request")));
+        }
+        Ok(())
     }
 }
 
@@ -703,11 +709,18 @@ impl Drop for Stream {
 impl Link {
     /// What happens before each request of `kind` is sent: nothing,
     /// except in tests ([`FailPoints::before`]).
-    async fn before_request(&self, kind: OpKind) {
+    #[allow(
+        clippy::unused_async,
+        reason = "awaits a held request under the fail-points feature"
+    )]
+    async fn before_request(&self, kind: OpKind) -> Result<(), AgentError> {
         #[cfg(feature = "fail-points")]
-        self.points.before(kind).await;
+        return self.points.before(kind).await;
         #[cfg(not(feature = "fail-points"))]
-        let _ = kind;
+        {
+            let _ = kind;
+            Ok(())
+        }
     }
 
     /// The current connection once it has failed.
@@ -898,7 +911,7 @@ impl Stream {
     ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
         let mut attempt = 0;
         loop {
-            self.link.before_request(op.kind()).await;
+            self.link.before_request(op.kind()).await?;
             let answer = self.connection().await?.call(method, op.clone()).await?;
             let wait = match &answer {
                 Err(error) if error.code == mimid_live::code::RATE_LIMITED => {
@@ -944,6 +957,14 @@ impl Stream {
         }
     }
 
+    /// Test only: makes the next request of `kind` fail without being
+    /// sent, as one whose connection was lost would, counted all the
+    /// same. It fails after any hold of the same kind is released.
+    #[cfg(feature = "fail-points")]
+    pub fn fail_next_request(&self, kind: OpKind) {
+        lock(&self.link.points.fails).insert(kind);
+    }
+
     /// Whether records of `notice`'s kind may have changed since the last
     /// call, clearing the notice. A caller clears it before it lists the
     /// kind and, if the list fails, sets it again with
@@ -979,7 +1000,7 @@ impl Stream {
         if !lock(&connection.shared.feed).subscribed {
             return Ok(());
         }
-        self.link.before_request(OpKind::Barrier).await;
+        self.link.before_request(OpKind::Barrier).await?;
         connection
             .call(WHAT, Op::Barrier)
             .await?
@@ -1068,7 +1089,7 @@ async fn subscribe(
         feed.cursor = since.map(str::to_owned);
         feed.items.clear();
     }
-    link.before_request(OpKind::Subscribe).await;
+    link.before_request(OpKind::Subscribe).await?;
     let answer = connection
         .call(
             "Subscribe",

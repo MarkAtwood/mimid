@@ -2783,6 +2783,7 @@ dependencies = [
  "hmac 0.13.0",
  "mimi-content",
  "mimid-agent-core",
+ "mimid-live",
  "mimid-server",
  "mimid-telemetry",
  "p256",

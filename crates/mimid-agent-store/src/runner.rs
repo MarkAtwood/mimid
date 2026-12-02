@@ -9,7 +9,9 @@
 //!   [`RunnerOptions::sync_interval`] without a wake-up. Before each sync
 //!   it runs the caller's [`BeforeSync`] hook, if any; after it, it hands
 //!   the outcome to the caller's [`AfterSync`] hook, if any, and tops the
-//!   KeyPackages up ([`top_up_key_packages`]).
+//!   KeyPackages up ([`Store::top_up_key_packages`]): it lists them only
+//!   when the provider's notice says they changed or the last top-up
+//!   ended short, and publishes without the agent's lock.
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
@@ -35,13 +37,17 @@
 //!   blocks holds the next sync up.
 //! - Nothing here watches the state lock or takes an account over; that
 //!   is the embedder's.
+//! - Nothing lists the KeyPackages again on a timer: a KeyPackage handed
+//!   out with no `Changed` from the provider is replaced at the next
+//!   subscription (a reconnect, a restart), not before.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mimid_agent_core::Agent;
+use mimid_agent_core::{Agent, Notice};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -301,9 +307,13 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 }
 
 /// Learns which of the agent's KeyPackages were handed out
-/// ([`Agent::refresh_key_packages`]: `KeyPackage/changes`, findings log
-/// F9) and publishes KeyPackages until `target` are outstanding. A failure
-/// is logged; publishing then goes by what the agent knew before.
+/// ([`Agent::refresh_key_packages`]: `ListKeyPackages`, findings log F9)
+/// and publishes KeyPackages until `target` are outstanding, all under
+/// the caller's hold of the agent: for a caller with no store yet, such
+/// as the daemon before it builds one. The runner uses
+/// [`Store::top_up_key_packages`], which asks the provider without the
+/// agent's lock. A failure is logged; publishing then goes by what the
+/// agent knew before.
 pub async fn top_up_key_packages(agent: &mut Agent, target: u32) {
     if let Err(error) = agent.refresh_key_packages().await {
         tracing::warn!(
@@ -328,6 +338,106 @@ pub async fn top_up_key_packages(agent: &mut Agent, target: u32) {
             error = &error as &dyn std::error::Error,
             "publishing KeyPackages failed"
         ),
+    }
+}
+
+impl Store {
+    /// Publishes KeyPackages until `target` are outstanding, asking the
+    /// provider through its handle ([`Store::provider`]) and taking the
+    /// agent only briefly between the requests (bead
+    /// mimid-1wgh.177.1.40, plan B):
+    ///
+    /// 1. The account's KeyPackages are listed only when the provider's
+    ///    notice says they changed (a `Changed` naming `KeyPackage`, as
+    ///    when one is handed out, or a new subscription;
+    ///    docs/design/binary-live-stream.md §7), or the last top-up ended
+    ///    short of its target. The agent learns from the list which of
+    ///    its own were handed out (`Agent::apply_key_package_list`; a
+    ///    KeyPackage published while the list was on its way is kept,
+    ///    invariant I3).
+    /// 2. For each one missing: one is minted under the agent
+    ///    (`Agent::mint_key_packages`), published without it, and
+    ///    recorded under it (`Agent::record_published`).
+    ///
+    /// A list or publish that fails sets the notice again (invariant I4),
+    /// and a top-up that ends short lists at the next one. Failures are
+    /// logged, as by [`top_up_key_packages`].
+    pub async fn top_up_key_packages(&self, target: u32) {
+        let provider = self.provider();
+        let short = self.key_packages_short.load(Ordering::SeqCst);
+        if provider.take_changed(Notice::KeyPackage) || short {
+            match provider.key_package_ids().await {
+                Ok(list) => {
+                    if let Err(error) = self.agent.lock().await.apply_key_package_list(list) {
+                        tracing::warn!(
+                            name: "agent_key_packages_unknown",
+                            error = &error as &dyn std::error::Error,
+                            "which KeyPackages were handed out could not be recorded"
+                        );
+                    }
+                }
+                Err(error) => {
+                    provider.mark_changed(Notice::KeyPackage);
+                    tracing::warn!(
+                        name: "agent_key_packages_unknown",
+                        error = &error as &dyn std::error::Error,
+                        "which KeyPackages were handed out could not be read"
+                    );
+                }
+            }
+        }
+        let have = self.agent.lock().await.key_packages_outstanding();
+        let wanted = target.saturating_sub(have);
+        let mut published = 0;
+        let mut failure = None;
+        for _ in 0..wanted {
+            // One at a time, so a publish that fails leaves at most one
+            // minted KeyPackage that was never sent.
+            let minted = self.agent.lock().await.mint_key_packages(1);
+            let bytes = match minted.map(|mut minted| minted.pop()) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => break,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
+            let recorded = match provider.publish_key_package(&bytes).await {
+                Ok(done) => self
+                    .agent
+                    .lock()
+                    .await
+                    .record_published(done.id, done.sequence),
+                Err(error) => {
+                    // What the provider holds is not known now.
+                    provider.mark_changed(Notice::KeyPackage);
+                    Err(error)
+                }
+            };
+            match recorded {
+                Ok(()) => published += 1,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        self.key_packages_short
+            .store(published < wanted, Ordering::SeqCst);
+        if published > 0 {
+            tracing::info!(
+                name: "agent_key_packages_published",
+                count = published,
+                "KeyPackages published"
+            );
+        }
+        if let Some(error) = failure {
+            tracing::warn!(
+                name: "agent_key_packages_failed",
+                error = &error as &dyn std::error::Error,
+                "publishing KeyPackages failed"
+            );
+        }
     }
 }
 
@@ -359,7 +469,7 @@ async fn sync_loop(
         if let Some(hook) = hooks.after_sync.as_mut() {
             hook.after_sync(&store, outcome.as_ref()).await;
         }
-        top_up_key_packages(&mut *store.agent().lock().await, key_packages).await;
+        store.top_up_key_packages(key_packages).await;
         tokio::select! {
             () = stopped(&mut stop) => return,
             () = tokio::time::sleep(interval) => {}
