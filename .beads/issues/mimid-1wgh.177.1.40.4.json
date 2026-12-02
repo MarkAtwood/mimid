@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.177.1.40.4",
+  "title": "40-S2s: server sends every Changed binary-live-stream.md §7 requires (Unbind publishes none)",
+  "description": "Plan S2s in mimid-1wgh.177.1.40 design. One test per §7 bullet: after X, Changed names Y. Known gap: ops/room_unbind.rs publishes nothing; check DestroyKeyPackage, DestroyClient, PublishKeyPackage.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T19:22:35.219941698Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T19:22:35.219941698Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.40.4",
+      "depends_on_id": "mimid-1wgh.177.1.40",
+      "type": "parent-child",
+      "created_at": "2026-12-02T19:22:35.599811307Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

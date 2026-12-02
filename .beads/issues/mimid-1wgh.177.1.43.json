@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.177.1.43",
+  "title": "Agent own_ids is account-wide; pair each with its Chat (S8 follow-up)",
+  "description": "binary-live-stream.md §6.1 rule 7 now says a messageId is unique within its Chat only, and §6.7 has a client recognise its own messages by the Send/Update Ack's messageIds paired with the Chat bound to the request's room (bead mimid-1wgh.177.1.26). mimid-agent-core State::handled is keyed by (chatId, messageId) since commit 'fix(mimid-agent-core): key the handled Messages by Chat', but State::own_ids (the Ack's messageIds, matched in Agent::handle_message) is still a flat list of ids: against a provider that reuses ids across Chats, another Chat's Message with the same id would be skipped as this device's own. Not decided by Mark; mimid's own provider keeps ids unique across the provider, so it does not show there. Fix would store (room, id) and compare through chat_rooms, with a state migration like handled's.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T19:20:09.598182897Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T19:20:09.598182897Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.43",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T19:20:09.717437092Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

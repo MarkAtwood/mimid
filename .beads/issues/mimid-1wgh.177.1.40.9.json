@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.177.1.40.9",
+  "title": "40-S6: receive attachments outside the agent lock (split round, tombstone generations)",
+  "description": "Plan S6 (C2) in mimid-1wgh.177.1.40 design. Regression first: a send completes while a received attachment's fetch is held. Then: send+delete in the window does not resurrect (I6); one MessageAdded with the attachment; crash between phases redelivers without duplicating the blob.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T19:22:50.845332799Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T19:22:50.845332799Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.40.9",
+      "depends_on_id": "mimid-1wgh.177.1.40",
+      "type": "parent-child",
+      "created_at": "2026-12-02T19:22:53.319930386Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.177.1.40.9",
+      "depends_on_id": "mimid-1wgh.177.1.40.8",
+      "type": "blocks",
+      "created_at": "2026-12-02T19:23:07.104120929Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

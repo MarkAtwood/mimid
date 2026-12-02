@@ -1,0 +1,15 @@
+{
+  "id": "mimid-q6ek",
+  "title": "Idea: Wasm modules shared in a room, run by the client in a capability sandbox (own companion draft)",
+  "description": "Captured 2026-12-02 from a discussion Mark pasted in. Not for the MIMI list until there is a working demo (don't flood upstream).\n\nPrecedents: Discord Activities, Telegram Mini Apps, Slack interactive apps; ActiveX, Java applets and Flash as warnings. Wasm with a capability-based host (WASI component model) is the first credible sandbox: the module gets exactly the functions it is given.\n\nWhy MIMI makes it interesting: the module arrives end-to-end encrypted from an authenticated MLS sender (provenance; also no server can scan it). Room-scoped capabilities: post as itself, clearly labelled; read messages only from when it starts; its own exported key or a data channel on the call transport. Shared state can ride on the room's messages: every member runs the same module over the same ordered inputs, like a lockstep multiplayer game.\n\nDangers: who may run it (always an explicit, informed opt-in per module; code signing raises who issues the keys); file system (only files the user picks, never a path the module asks for); data leaving (anything it reads it can send to the room or the call transport, so its read access must be much less than the history); resources (CPU, memory, message floods: hard limits and fuel metering); spoofing (output never looks like a person's).\n\nPlacement: not in the agent (AGENTS.md: the agent passes content as data and never interprets it; rendering safety is the client's). A content type (application/wasm or a new disposition) plus a client-side runtime, written up as a companion draft of Mark's.",
+  "status": "open",
+  "priority": 4,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T19:27:42.327257095Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T19:27:42.327257095Z",
+  "labels": [
+    "idea"
+  ]
+}
