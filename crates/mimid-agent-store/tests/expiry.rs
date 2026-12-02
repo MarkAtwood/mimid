@@ -43,8 +43,8 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -105,16 +105,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -126,7 +126,6 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
 async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -623,7 +622,7 @@ async fn read_rules_go_in_the_standard_expires_on_the_wire() {
 
     // Bob's agent, past his store: what arrives is not acknowledged.
     let mut wire: BTreeMap<String, MimiContent> = BTreeMap::new();
-    let mut watch = pair.changes.watch_server();
+    let mut watch = pair.changes.watch_agent(&*pair.bob.agent().lock().await);
     while wire.len() < 3 {
         let (events, _receipt) = pair.bob.agent().lock().await.receive().await.unwrap();
         let progressed = !events.is_empty();

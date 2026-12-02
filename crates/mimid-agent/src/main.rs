@@ -87,6 +87,9 @@ async fn main() -> anyhow::Result<()> {
         Ok(value) if EnvFilter::try_new(&value).is_ok() => value,
         _ => "info".to_owned(),
     };
+    // The WebSocket layer writes frames, the live stream's bearer token
+    // among them, at TRACE: capped whatever RUST_LOG says.
+    let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
     let filter = EnvFilter::new(&log_directives);
     match format {
         LogFormat::Json => json_subscriber(filter, std::io::stdout)

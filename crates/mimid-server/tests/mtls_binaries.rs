@@ -8,7 +8,9 @@
 //!   b.example each serve HTTPS (`[tls]`), present a client certificate
 //!   (`[peer_tls.identity]`, with the other named in
 //!   `[peer_tls.peers]`) and trust the test CA for the other's
-//!   (a.example per peer, b.example for every peer). A JMAP-driven room
+//!   (a.example per peer, b.example for every peer). A room driven over
+//!   each binary's live stream, on its `listen` address with no client
+//!   certificate,
 //!   exercises b → a `updateConsent`, `submitMessage`, `groupInfo` and
 //!   `update`, and a → b `keyMaterial` and `notify`. Each side logs every
 //!   request as authenticated by `pkix` with the other's certificate.
@@ -69,6 +71,7 @@ use common::{
     ALICE, APP_COMPONENTS, BOB, FRANK_AAD_ONLY, HUB_IDENTITY, ROOM_APP_COMPONENTS, SAFE_AAD,
     base_room_policy, franking_agent, no_components,
 };
+use futures_util::{SinkExt, StreamExt};
 use key_packages::{Ask, NO_REQUIREMENTS};
 use mimi_mls::member::{AppDataUpdate, ComponentOp, ExternalSender, Incoming, Member};
 use mimi_mls::tls_codec::Serialize;
@@ -112,7 +115,7 @@ const UNTRUSTED_SPKI_SHA256: &str =
 const CA_SHA256: &str = "bb95af8387a45662ae338174ef803406bbf75d29e7475143016ea3e3fbfba9c2";
 
 /// The bound on the one wait in this file that has nothing to wait on
-/// (`Jmap::next`, bead mimid-67e0.2). Generous: fanout retries use the
+/// (`Agent::next`, bead mimid-67e0.2). Generous: fanout retries use the
 /// real backoff (1 s, then 2 s), and this test runs two binaries.
 const WAIT: Duration = Duration::from_secs(60);
 
@@ -121,21 +124,12 @@ const AUTHENTICATED: &str = "provider authenticated";
 /// The log message of an enforce-mode refusal.
 const REFUSED: &str = "request refused: provider not authenticated";
 
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
 /// Role 2: listed users may add participants and their own clients, and
 /// send.
 const ROLE_MEMBER: u32 = 2;
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
-}
-
-fn b64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 fn unb64(value: &Value) -> Vec<u8> {
@@ -392,7 +386,7 @@ impl Mimid {
 /// her (decision mimid-1wgh.7.36).
 async fn publish_alice(a: &Mimid, a_base: &str) {
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
-    Jmap::open(a, a_base, ALICE).await.publish(&alice).await;
+    Agent::open(a, a_base, ALICE).await.publish(&alice).await;
 }
 
 /// Unpadded lowercase RFC 4648 §6 base32.
@@ -430,27 +424,69 @@ fn authentications(mimid: &Mimid, peer: &str) -> BTreeSet<(String, String, Strin
         .collect()
 }
 
-/// One JMAP account at one binary, and what it has read so far.
-struct Jmap {
-    http: reqwest::Client,
-    api: String,
-    token: String,
-    account: String,
-    state: Option<String>,
+/// What a live stream connection runs over: TCP, or TLS on TCP.
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Io for T {}
+
+type Socket = tokio_tungstenite::WebSocketStream<Box<dyn Io>>;
+
+/// One account at one binary, as its agent reaches it: the live stream
+/// at `/mimid/live` on the binary's `listen` address (HTTPS when the
+/// binary terminates TLS), with no client certificate, subscribed from
+/// the start; and the FanoutMessages delivered so far and not yet read.
+struct Agent {
+    socket: Socket,
+    next_id: u64,
     queue: VecDeque<FanoutMessage>,
-    /// The provider's log sink and its reader's notify, so [`Jmap::next`]
-    /// waits for the provider to store a fanout instead of asking it
-    /// again every so often (bead mimid-67e0.2).
-    logs: Arc<Mutex<Vec<Value>>>,
-    logged: Arc<tokio::sync::Notify>,
-    /// How many `fanout accepted` events were logged when this client
-    /// last looked, so a wait is for one it has not seen.
-    seen: usize,
 }
 
-impl Jmap {
-    /// A new account for `user` at `mimid`, whose JMAP API is under
-    /// `base_url`, with a bearer token from the local listener.
+/// Connects to `base_url`'s live stream: TLS trusting the test CA for an
+/// `https` base, plain TCP for an `http` one.
+async fn connect_live(base_url: &str) -> Socket {
+    use tokio_rustls::rustls;
+
+    let (tls, authority) = match base_url.split_once("://") {
+        Some(("https", authority)) => (true, authority),
+        Some(("http", authority)) => (false, authority),
+        _ => panic!("not an http or https base: {base_url}"),
+    };
+    let tcp = tokio::net::TcpStream::connect(authority).await.unwrap();
+    let io: Box<dyn Io> = if tls {
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(rustls::pki_types::CertificateDer::from(der(&format!(
+                "{TLS}/ca.pem"
+            ))))
+            .unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let host = authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _)| host);
+        let name = rustls::pki_types::ServerName::try_from(host.to_owned()).unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        Box::new(stream)
+    } else {
+        Box::new(tcp)
+    };
+    let scheme = if tls { "wss" } else { "ws" };
+    let url = format!("{scheme}://{authority}{}", mimid_live::PATH);
+    tokio_tungstenite::client_async(url, io).await.unwrap().0
+}
+
+impl Agent {
+    /// A new account for `user` at `mimid`, whose protocol listener is at
+    /// `base_url`, with a bearer token from the local listener; its
+    /// stream is open and subscribed.
     async fn open(mimid: &Mimid, base_url: &str, user: &[u8]) -> Self {
         let (status, created) = post_json(
             &format!("{}/users", mimid.local),
@@ -464,171 +500,171 @@ impl Jmap {
         )
         .await;
         assert_eq!(status, 201, "{token}");
-        Self {
-            http: client(None),
-            api: format!("{base_url}/jmap/api"),
-            token: token["token"].as_str().unwrap().to_owned(),
-            account: created["accountId"].as_str().unwrap().to_owned(),
-            state: None,
+        let mut agent = Self {
+            socket: connect_live(base_url).await,
+            next_id: 1,
             queue: VecDeque::new(),
-            logs: Arc::clone(&mimid.logs),
-            logged: Arc::clone(&mimid.logged),
-            seen: 0,
+        };
+        let hello = mimid_live::ClientMessage::Hello(mimid_live::ClientHello {
+            versions: vec![mimid_live::VERSION],
+            token: token["token"].as_str().unwrap().to_owned(),
+            keepalive: None,
+            extra: Vec::new(),
+        });
+        agent.write(&hello).await;
+        match agent.read(None).await {
+            mimid_live::ProviderMessage::Hello(hello) => assert_eq!(hello.user_uri, text(user)),
+            other => panic!("no ProviderHello: {other:?}"),
         }
+        agent
+            .ok(mimid_live::Op::Subscribe {
+                since: None,
+                after: None,
+            })
+            .await;
+        agent
     }
 
-    /// How many fanouts the provider has stored, from its log.
-    fn fanouts(&self) -> usize {
-        self.logs
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line["message"] == "fanout accepted")
-            .count()
-    }
-
-    /// Waits until the provider stores a fanout this client has not seen.
-    ///
-    /// The waiter is registered before the count is read, so one stored
-    /// in between is waiting rather than missed.
-    async fn another_fanout(&mut self) {
-        loop {
-            let logged = self.logged.notified();
-            let stored = self.fanouts();
-            if stored > self.seen {
-                self.seen = stored;
-                return;
-            }
-            logged.await;
-        }
-    }
-
-    async fn call(&self, method: &str, mut args: Value) -> (String, Value) {
-        args["accountId"] = json!(self.account);
-        let body = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .http
-            .post(&self.api)
-            .bearer_auth(&self.token)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
+    async fn write(&mut self, message: &mimid_live::ClientMessage) {
+        self.socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                message.encode().into(),
+            ))
             .await
             .unwrap();
-        assert_eq!(response.status(), 200, "{method}");
-        let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-        let call = &body["methodResponses"][0];
-        (call[0].as_str().unwrap().to_owned(), call[1].clone())
     }
 
-    async fn ok(&self, method: &str, args: Value) -> Value {
-        let (name, answer) = self.call(method, args).await;
-        assert_eq!(name, method, "{method} failed: {answer}");
-        answer
+    /// The next message, an `Ack` decoded as `kind`. A `Deliver`'s
+    /// FanoutMessages are queued as they pass.
+    async fn read(&mut self, kind: Option<mimid_live::OpKind>) -> mimid_live::ProviderMessage {
+        use tokio_tungstenite::tungstenite::Message;
+        loop {
+            match self.socket.next().await {
+                Some(Ok(Message::Binary(bytes))) => {
+                    let message = mimid_live::ProviderMessage::decode(&bytes, |_| kind).unwrap();
+                    if let mimid_live::ProviderMessage::Deliver(deliver) = &message {
+                        self.queue.extend(
+                            FanoutMessage::decode_all(&deliver.fanout)
+                                .expect("a FanoutMessage body"),
+                        );
+                    }
+                    return message;
+                }
+                Some(Ok(_)) => {}
+                other => panic!("the stream ended: {other:?}"),
+            }
+        }
     }
 
-    async fn publish(&self, identity: &Identity) -> Vec<u8> {
+    /// Runs `op`: its `Ack`'s result, or the `Error`.
+    #[allow(
+        clippy::result_large_err,
+        reason = "a test's one refusal, read at once"
+    )]
+    async fn call(
+        &mut self,
+        op: mimid_live::Op,
+    ) -> Result<mimid_live::AckResult, mimid_live::ErrorMessage> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let kind = op.kind();
+        self.write(&mimid_live::ClientMessage::Request(mimid_live::Request {
+            v: mimid_live::VERSION,
+            id,
+            op,
+            extra: Vec::new(),
+        }))
+        .await;
+        loop {
+            match self.read(Some(kind)).await {
+                mimid_live::ProviderMessage::Ack(ack) if ack.id == id => return Ok(ack.result),
+                mimid_live::ProviderMessage::Error(error) if error.id == Some(id) => {
+                    return Err(error);
+                }
+                mimid_live::ProviderMessage::Error(error) => panic!("{error:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn ok(&mut self, op: mimid_live::Op) -> mimid_live::AckResult {
+        let kind = op.kind();
+        match self.call(op).await {
+            Ok(result) => result,
+            Err(error) => panic!("{kind:?} failed: {error:?}"),
+        }
+    }
+
+    async fn publish(&mut self, identity: &Identity) -> Vec<u8> {
         let key_package = identity.key_package(KeyPackageKind::OneTime).unwrap();
-        let answer = self
-            .ok(
-                "KeyPackage/set",
-                json!({"create": {"k": {"keyPackage": b64(&key_package)}}}),
-            )
-            .await;
-        assert!(answer["created"]["k"].is_object(), "{answer}");
+        self.ok(mimid_live::Op::PublishKeyPackage {
+            key_package: key_package.clone(),
+            last_resort: None,
+        })
+        .await;
         key_package
     }
 
-    /// Consent/set granting `requester`; the answer for the one record.
-    async fn grant(&self, requester: &[u8], target: &[u8]) -> Value {
-        self.ok(
-            "Consent/set",
-            json!({"create": {"c": {
-                "requesterUri": text(requester),
-                "targetUri": text(target),
-                "decision": "grant",
-            }}}),
-        )
+    /// `CreateConsent` granting `requester`: `Ok` once the record is
+    /// made, or the `Error`'s code.
+    async fn grant(&mut self, requester: &[u8], target: &[u8]) -> Result<(), String> {
+        self.call(mimid_live::Op::CreateConsent {
+            requester_uri: text(requester).to_owned(),
+            target_uri: text(target).to_owned(),
+            room: None,
+            requested: None,
+            decision: Some("grant".to_owned()),
+        })
         .await
+        .map(drop)
+        .map_err(|error| error.code)
     }
 
-    async fn update(&self, room_id: &str, request: &[u8]) {
-        let answer = self
-            .ok(
-                "Room/update",
-                json!({"roomId": room_id, "request": b64(request)}),
-            )
-            .await;
-        assert_eq!(answer["responseCode"], "success", "{answer}");
-    }
-
-    async fn send(&self, room_id: &str, message: &[u8]) {
-        let answer = self
-            .ok(
-                "Room/send",
-                json!({"roomId": room_id, "message": b64(message)}),
-            )
-            .await;
-        assert_eq!(answer["responseCode"], "accepted", "{answer}");
-    }
-
-    async fn read(&mut self) {
-        let ids = match &self.state {
-            None => Value::Null,
-            Some(since) => {
-                let changes = self
-                    .ok("Message/changes", json!({"sinceState": since}))
-                    .await;
-                self.state = Some(changes["newState"].as_str().unwrap().to_owned());
-                let created = changes["created"].as_array().unwrap().clone();
-                if created.is_empty() {
-                    return;
-                }
-                Value::Array(created)
-            }
-        };
-        let answer = self
-            .ok("Message/get", json!({"ids": ids, "properties": ["body"]}))
-            .await;
-        if self.state.is_none() {
-            self.state = Some(answer["state"].as_str().unwrap().to_owned());
-        }
-        let mut list = answer["list"].as_array().unwrap().clone();
-        list.sort_by(|x, y| x["id"].as_str().cmp(&y["id"].as_str()));
-        for message in list {
-            let body = unb64(&message["body"]);
-            self.queue
-                .extend(FanoutMessage::decode_all(&body).expect("a FanoutMessage body"));
+    async fn update(&mut self, room_id: &str, request: &[u8]) {
+        match self
+            .ok(mimid_live::Op::Update {
+                room: room_id.to_owned(),
+                request: request.to_vec(),
+            })
+            .await
+        {
+            mimid_live::AckResult::Update { .. } => {}
+            other => panic!("{other:?}"),
         }
     }
 
-    /// The next FanoutMessage stored for this account.
+    async fn send(&mut self, room_id: &str, message: &[u8]) {
+        match self
+            .ok(mimid_live::Op::Send {
+                room: room_id.to_owned(),
+                message: message.to_vec(),
+                silent: None,
+            })
+            .await
+        {
+            mimid_live::AckResult::Send { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The next FanoutMessage stored for this account: one queued, or
+    /// the next the subscription delivers.
     ///
-    /// The providers are separate processes, so the signal is their log:
-    /// `fanout accepted` is an INFO event at the level they run at
-    /// (bead mimid-67e0.2), and this reads again when one is stored
-    /// rather than every twenty milliseconds. A fanout for another
-    /// account wakes it too, and the read then finds nothing and it
-    /// waits again.
-    ///
-    /// [`WAIT`] stays as a liveness backstop and is not a latency
-    /// measurement: nothing here is timed against it, and crossing it
-    /// means the signal never came rather than that the machine was
-    /// slow. Without it a fanout that is never stored would hang the
-    /// test instead of naming what did not arrive.
+    /// The socket is the event. [`WAIT`] stays as a liveness backstop
+    /// and is not a latency measurement: crossing it means the delivery
+    /// never came rather than that the machine was slow. Without it a
+    /// fanout that is never stored would hang the test instead of naming
+    /// what did not arrive.
     async fn next(&mut self) -> FanoutMessage {
         let deadline = Instant::now() + WAIT;
         loop {
             if let Some(message) = self.queue.pop_front() {
                 return message;
             }
-            self.read().await;
-            if self.queue.is_empty() {
-                tokio::select! {
-                    () = self.another_fanout() => {}
-                    () = tokio::time::sleep_until(deadline.into()) => {
-                        panic!("no fanout was stored within {WAIT:?}")
-                    }
+            tokio::select! {
+                _ = self.read(None) => {}
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    panic!("no fanout was delivered within {WAIT:?}")
                 }
             }
         }
@@ -836,14 +872,13 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
 
     // Accounts and KeyPackages; bob's consent for alice goes b -> a
     // (updateConsent).
-    let mut alice_jmap = Jmap::open(&a, &a_base, ALICE).await;
-    let mut bob_jmap = Jmap::open(&b, &b_base, BOB).await;
+    let mut alice_agent = Agent::open(&a, &a_base, ALICE).await;
+    let mut bob_agent = Agent::open(&b, &b_base, BOB).await;
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
     let bob = Identity::generate(BOB, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
-    alice_jmap.publish(&alice).await;
-    let bob_key_package = bob_jmap.publish(&bob).await;
-    let consent = bob_jmap.grant(ALICE, BOB).await;
-    assert!(consent["created"]["c"].is_object(), "{consent}");
+    alice_agent.publish(&alice).await;
+    let bob_key_package = bob_agent.publish(&bob).await;
+    bob_agent.grant(ALICE, BOB).await.unwrap();
     assert_eq!(
         a.consent_from("b.example").await,
         [json!({"requester": text(ALICE), "target": text(BOB), "decision": "grant"})]
@@ -866,17 +901,17 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
         .commit(&alice, &[], &[], &[], no_components)
         .unwrap();
     alice_group.merge_pending_commit(&alice).unwrap();
-    let created = alice_jmap
-        .ok(
-            "Room/create",
-            json!({
-                "roomId": room_id,
-                "groupInfo": b64(&bundle.group_info),
-                "ratchetTree": b64(&alice_group.ratchet_tree().unwrap()),
-            }),
-        )
+    let created = alice_agent
+        .ok(mimid_live::Op::CreateRoom {
+            room: room_id.clone(),
+            group_info: bundle.group_info.clone(),
+            ratchet_tree: alice_group.ratchet_tree().unwrap(),
+        })
         .await;
-    assert_eq!(created["roomId"], room_id.as_str(), "{created}");
+    assert!(
+        matches!(created, mimid_live::AckResult::CreateRoom { .. }),
+        "{created:?}"
+    );
 
     // a -> b keyMaterial: the KeyPackage served is the one bob published.
     let request = key_packages::request(&Ask {
@@ -886,15 +921,30 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
         room_id: &room_id,
         required_capabilities: NO_REQUIREMENTS,
     });
-    let material = alice_jmap
-        .ok(
-            "KeyMaterial/fetch",
-            json!({"roomId": room_id, "request": b64(&request)}),
-        )
-        .await;
-    assert_eq!(material["userStatus"], "success", "{material}");
-    let clients = material["clients"].as_array().unwrap();
-    assert_eq!(unb64(&clients[0]["keyPackage"]), bob_key_package);
+    let material = match alice_agent
+        .ok(mimid_live::Op::FetchKeyMaterial {
+            room: room_id.clone(),
+            request,
+        })
+        .await
+    {
+        mimid_live::AckResult::FetchKeyMaterial { response } => {
+            <mimi_protocol::KeyMaterialResponse as mimi_mls::tls_codec::Deserialize>::tls_deserialize_exact(&response[..])
+                .unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        material.user_status,
+        mimi_protocol::KeyMaterialUserCode::Success
+    );
+    let mimi_protocol::ClientKeyMaterial::Success { key_package, .. } = &material.clients[0] else {
+        panic!("{:?}", material.clients[0]);
+    };
+    assert_eq!(
+        key_package.tls_serialize_detached().unwrap(),
+        bob_key_package
+    );
 
     // Epoch 2: the Add; a -> b notify carries bob's Welcome.
     let bundle = alice_group
@@ -907,7 +957,7 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
         )
         .unwrap();
     alice_group.merge_pending_commit(&alice).unwrap();
-    alice_jmap
+    alice_agent
         .update(
             &room_id,
             &update::commit_request(
@@ -918,8 +968,8 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
             ),
         )
         .await;
-    alice_jmap.next().await;
-    let message = bob_jmap.next().await;
+    alice_agent.next().await;
+    let message = bob_agent.next().await;
     let FanoutEvent::Welcome {
         message: welcome,
         ratchet_tree_option,
@@ -940,31 +990,34 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
     // a -> b notify of alice's message; b -> a submitMessage of bob's.
     let hello = b"hello bob, over mTLS";
     let sent = franked(&alice, &mut alice_group, hello);
-    alice_jmap.send(&room_id, &sent).await;
-    alice_jmap.next().await;
-    assert_decrypts(&bob, &mut bob_group, &bob_jmap.next().await, hello);
+    alice_agent.send(&room_id, &sent).await;
+    alice_agent.next().await;
+    assert_decrypts(&bob, &mut bob_group, &bob_agent.next().await, hello);
     let reply = b"hi alice, from b over mTLS";
     let sent = franked(&bob, &mut bob_group, reply);
-    bob_jmap.send(&room_id, &sent).await;
-    bob_jmap.next().await;
-    assert_decrypts(&alice, &mut alice_group, &alice_jmap.next().await, reply);
+    bob_agent.send(&room_id, &sent).await;
+    bob_agent.next().await;
+    assert_decrypts(&alice, &mut alice_group, &alice_agent.next().await, reply);
 
     // b -> a groupInfo, relayed for bob.
     let requester = group_info::Requester::new(BOB);
-    let fetched = bob_jmap
-        .ok(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": b64(&requester.request(None))}),
-        )
+    let fetched = bob_agent
+        .ok(mimid_live::Op::FetchGroupInfo {
+            room: room_id.clone(),
+            request: requester.request(None),
+        })
         .await;
-    assert_eq!(fetched["status"], "success", "{fetched}");
+    assert!(
+        matches!(&fetched, mimid_live::AckResult::FetchGroupInfo { status, .. } if status == "success"),
+        "{fetched:?}"
+    );
 
     // Epoch 3: b -> a update, bob's empty Commit.
     let bundle = bob_group
         .commit(&bob, &[], &[], &[], no_components)
         .unwrap();
     bob_group.merge_pending_commit(&bob).unwrap();
-    bob_jmap
+    bob_agent
         .update(
             &room_id,
             &update::commit_request(
@@ -975,7 +1028,7 @@ async fn pkix_mtls_both_directions_between_two_binaries() {
             ),
         )
         .await;
-    let commit = alice_jmap.next().await;
+    let commit = alice_agent.next().await;
     match alice_group
         .process(&alice, mls_bytes(&commit), no_components)
         .unwrap()
@@ -1261,7 +1314,10 @@ async fn pkix_through_a_trusted_proxy() {
         ),
     )
     .await;
-    publish_alice(&a, &a_base).await;
+    // Alice's agent reaches a.example directly: this test's proxy
+    // forwards plain requests through reqwest and cannot carry a
+    // WebSocket upgrade, and the agent's path is not what it tests.
+    publish_alice(&a, &a_upstream).await;
     let b_port = free_port();
     let b_base = format!("http://127.0.0.1:{b_port}");
     let b = Mimid::start(
@@ -1313,9 +1369,8 @@ async fn pkix_through_a_trusted_proxy() {
     );
 
     // b.example's binary, through the proxy: bob's grant reaches a.
-    let bob_jmap = Jmap::open(&b, &b_base, BOB).await;
-    let consent = bob_jmap.grant(ALICE, BOB).await;
-    assert!(consent["created"]["c"].is_object(), "{consent}");
+    let mut bob_agent = Agent::open(&b, &b_base, BOB).await;
+    bob_agent.grant(ALICE, BOB).await.unwrap();
     assert_eq!(
         a.consent_from("b.example").await,
         [json!({"requester": text(ALICE), "target": text(BOB), "decision": "grant"})]
@@ -1500,7 +1555,7 @@ async fn dane_authenticates_a_binary_by_its_tlsa_records() {
         ),
     )
     .await;
-    let bob_jmap = Jmap::open(&b, &b_base, BOB).await;
+    let mut bob_agent = Agent::open(&b, &b_base, BOB).await;
 
     let cases = [
         (tlsa(3, 1, 1, B_SPKI_SHA256, DnssecStatus::Secure), true),
@@ -1515,15 +1570,12 @@ async fn dane_authenticates_a_binary_by_its_tlsa_records() {
     let mut granted = Vec::new();
     for (i, ((answer, accepted), requester)) in cases.into_iter().zip(requesters).enumerate() {
         zone.set(answer);
-        let consent = bob_jmap.grant(requester, BOB).await;
+        let consent = bob_agent.grant(requester, BOB).await;
         if accepted {
-            assert!(consent["created"]["c"].is_object(), "case {i}: {consent}");
+            assert_eq!(consent, Ok(()), "case {i}");
             granted.push((text(requester).to_owned(), "b.example".to_owned()));
         } else {
-            assert_eq!(
-                consent["notCreated"]["c"]["type"], "consentNotSent",
-                "case {i}: {consent}"
-            );
+            assert_eq!(consent, Err("consentNotSent".to_owned()), "case {i}");
         }
     }
     let rows: Vec<(String, String)> = store

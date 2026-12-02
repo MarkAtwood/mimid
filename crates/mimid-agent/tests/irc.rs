@@ -2666,7 +2666,7 @@ async fn the_service_answers_the_nick_and_the_raw_verb() {
     let who = service_says(&mut a).await;
     assert_eq!(who, format!("you are {ALICE}"), "{who}");
     let binding = service_says(&mut a).await;
-    assert!(binding.contains("JMAP"), "{binding}");
+    assert!(binding.contains("live stream"), "{binding}");
     let state = service_says(&mut a).await;
     assert!(state.contains("mimid.sqlite"), "{state}");
     assert!(!state.contains(&token), "whoami must never show the token");
@@ -2743,6 +2743,13 @@ async fn burn_and_expire_from_irc() {
     a.send("PRIVMSG mimid :burn #lobby  secret  words").await;
     b.until("the burn line", shown("secret  words")).await;
     until_gone(&bob.store, "secret  words").await;
+    // The sender's record is written when its send is answered, which on
+    // the live stream can come after bob's daemon was pushed the line and
+    // burned it; so it is waited for, and then must still be there.
+    common::until_store("the sender's copy", &alice.store, |store| {
+        holds(store, "secret  words")
+    })
+    .await;
     assert!(
         holds(&alice.store, "secret  words"),
         "the sender's copy stays"

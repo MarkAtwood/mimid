@@ -31,10 +31,10 @@
 //! only journal consumer, at once after a client's `Chat/set` or
 //! `Message/set` and after any write the agent acts on
 //! ([`mimid_agent_store::Store::sync_wanted`]), whenever the server's
-//! EventSource (the Session's `eventSourceUrl`, RFC 8620 §7.3) reports a
-//! change to `Message`, `Chat` or `Consent` or opens again, and after
-//! `sync_interval_ms` without a sync, the fallback for while that stream
-//! is down (see [`config`]). The agent's EventSource clients get
+//! live stream (`<server_url>/mimid/live`, the only protocol between
+//! agent and server; decision mimid-1wgh.177) delivers something or
+//! loses its connection, and after `sync_interval_ms` without a sync,
+//! the fallback for while that stream is down (see [`config`]). The agent's EventSource clients get
 //! a StateChange whenever the store publishes changes (each save that has
 //! some) or a request moves the state of `Chat`, `Message`, `ChatContact`
 //! or `ReadPosition`, and a `ping` event at the interval they asked for
@@ -139,18 +139,16 @@
 //!   clients resync after a restart). A `chat.json`, or a state directory
 //!   of the layout before (`state.json`, `mls.sqlite`, `chat.sqlite`), is
 //!   not read.
-//! - The server's EventSource only says when to sync; each wake-up is
-//!   still `Message/changes` and `Message/get` (two round trips). The
-//!   stream is not resumed from an event ID unless the server sets one
-//!   (mimid-server does not), so each reconnection syncs once in case
-//!   something changed meanwhile. While the stream is down, incoming
-//!   messages wait for the fallback poll.
+//! - While the server's live stream is down, incoming messages wait for
+//!   the fallback poll, whose sync opens it again and resumes from the
+//!   saved position.
 //! - The endpoint serves `Message/reportAbuse` (mimid-agent-jmap's
 //!   `report` module), a method no JMAP Chat draft defines (INVENTED, NOT
 //!   FROM SPEC), under the JMAP Chat capability.
 //! - Consent decisions are made with `Consent/get`, `Consent/query` and
 //!   `Consent/set` (mimid-agent-jmap's `consent` module, bead
-//!   mimid-1wgh.93), as on mimid-server's provider endpoint, and from
+//!   mimid-1wgh.93), each turned into the live stream's Consent
+//!   operations to the server, and from
 //!   IRC with `/msg mimid allow <nick>`. The agent's EventSource does
 //!   not push the Consent type: consent is the provider's, so the agent
 //!   has no local record to compare, and Mark decided on 2026-11-22
@@ -278,7 +276,6 @@ pub mod dump;
 mod http;
 mod https;
 pub mod local_ca;
-mod push;
 mod reload;
 pub use reload::log_reloaded;
 pub mod tailnet;

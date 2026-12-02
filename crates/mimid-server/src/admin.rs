@@ -12,7 +12,7 @@
 //! - `remove <roomId> <userUri>` and `ban <roomId> <userUri>`: the hub
 //!   proposes the user's removal or ban (it takes effect at the next
 //!   Commit);
-//! - `users`: every JMAP account; `add-user <userUri>`: create one;
+//! - `users`: every account; `add-user <userUri>`: create one;
 //!   `token <userUri> [name]`: issue a bearer token for it, optionally
 //!   named (one token per device, so that one can be revoked alone);
 //!   `tokens <userUri>`: its tokens, with their ids, names, creation, last

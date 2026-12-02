@@ -38,12 +38,11 @@
 //!   serves HTTPS and asks for client certificates ([`mimid_server::tls`]).
 //! - `/notify` is accepted only from configured peers (decision
 //!   mimid-1wgh.7.4), so fanout from any other provider is refused (`403`).
-//! - The JMAP endpoint ([`mimid_server::jmap`]) serves the Session, the
-//!   Chat, Message and ChatContact projection, EventSource, and
-//!   `KeyPackage/get`, `KeyPackage/set` and `KeyMaterial/fetch`, so local
-//!   users can publish KeyPackages, fetch other users', create rooms
-//!   hosted here, update, send to and unbind rooms, and fetch a room's
-//!   GroupInfo for an external join.
+//! - The live stream ([`mimid_server::stream`]) is how local users'
+//!   agents reach the server: they publish KeyPackages, fetch other
+//!   users', create rooms hosted here, update, send to and unbind rooms,
+//!   fetch a room's GroupInfo for an external join, upload and fetch
+//!   attachments, and receive what arrives for them.
 //! - The hub, follower, relay and fanout worker each have their own
 //!   [`PeerClient`], so each fetches and caches peer directories
 //!   separately.
@@ -51,7 +50,7 @@
 //!   up; one that arrives during startup stops it as soon as it serves. A
 //!   signal before that (while the configuration loads) kills it. Unix
 //!   only. On the signal it stops accepting connections and ends every
-//!   EventSource and live stream at once; requests in flight get
+//!   live stream at once; requests in flight get
 //!   [`SHUTDOWN_GRACE`] to finish, and whatever is still running then is
 //!   abandoned and the process exits (bead mimid-9q1u).
 //! - On shutdown the fanout worker is abandoned mid-request; the row is
@@ -79,8 +78,6 @@ use mimid_server::httpsig::SigningKey;
 use mimid_server::hub::HubRequirements;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::blobs::BlobSweeper;
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::peer_clock::{self, PeerClocks};
 use mimid_server::provider_auth::{
@@ -88,6 +85,8 @@ use mimid_server::provider_auth::{
     check_validation,
 };
 use mimid_server::store::Store;
+use mimid_server::stream::blobs::BlobSweeper;
+use mimid_server::stream::{self, StreamOptions};
 use mimid_server::tls::ProxyPolicy;
 use mimid_telemetry::Telemetry;
 use mimid_telemetry::logging::{LogFormat, json_subscriber};
@@ -139,6 +138,9 @@ async fn main() -> anyhow::Result<()> {
         Ok(value) if EnvFilter::try_new(&value).is_ok() => value,
         _ => "info".to_owned(),
     };
+    // The WebSocket layer writes frames, the live stream's bearer token
+    // among them, at TRACE: capped whatever RUST_LOG says.
+    let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
     let filter = EnvFilter::new(&log_directives);
     match format {
         LogFormat::Json => json_subscriber(filter, std::io::stdout)
@@ -261,23 +263,23 @@ async fn main() -> anyhow::Result<()> {
         bail!("the follower already has a relay");
     }
 
-    // JMAP shares the protocol listener (decision mimid-1wgh.12.28).
-    let mut jmap_options = JmapOptions::default();
-    jmap_options.max_key_packages = config.max_key_packages;
-    jmap_options.live_stream = config.live_stream;
-    // Fired when shutdown starts, so open EventSource streams end and the
+    // The live stream shares the protocol listener (decision
+    // mimid-1wgh.12.28).
+    let mut stream_options = StreamOptions::default();
+    stream_options.max_key_packages = config.max_key_packages;
+    // Fired when shutdown starts, so open live streams end and the
     // graceful shutdown below can finish.
     let (stop_streams, streams_stopped) = tokio::sync::watch::channel(false);
-    jmap_options.stop = Some(streams_stopped.clone());
+    stream_options.stop = Some(streams_stopped.clone());
     let mut stopping = streams_stopped;
     let shutdown = async move {
         signals.await;
         let _ = stop_streams.send(true);
     };
-    jmap_options.clock = Arc::clone(&clock);
+    stream_options.clock = Arc::clone(&clock);
     // Uploads expire (decision mimid-1wgh.67); the sweep runs until exit,
-    // and the Session says when (assetLifetime).
-    jmap_options.asset_lifetime = Some(config.blob_lifetime_secs);
+    // and the live stream says when (assetLifetime).
+    stream_options.asset_lifetime = Some(config.blob_lifetime_secs);
     let _blob_sweep = BlobSweeper::new(
         store.clone(),
         Arc::clone(&clock),
@@ -285,10 +287,10 @@ async fn main() -> anyhow::Result<()> {
     )
     .spawn();
     // Messages expire (decision mimid-1wgh.82): the sweep runs until exit,
-    // and the Session and the live stream say when (messageRetention).
-    jmap_options.message_retention = config.message_retention_secs.seconds();
+    // and the live stream says when (messageRetention).
+    stream_options.message_retention = config.message_retention_secs.seconds();
     // Bead mimid-e64f.21.
-    jmap_options.key_material_limit = config.key_material_rate.limit();
+    stream_options.key_material_limit = config.key_material_rate.limit();
     let _message_sweep = config.message_retention_secs.seconds().map(|seconds| {
         mimid_server::retention::MessageSweeper::new(
             store.clone(),
@@ -313,14 +315,14 @@ async fn main() -> anyhow::Result<()> {
         )
         .spawn()
     });
-    let jmap = jmap::router(
+    let stream = stream::router(
         &config.base_url,
         store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
-        jmap_options,
+        stream_options,
     )
-    .context("building the JMAP router")?;
+    .context("building the live stream router")?;
     // The local control listener, loopback only (bead mimid-1wgh.47).
     let (stop_local, local_stopped) = tokio::sync::watch::channel(());
     let local = match config.local_listen {
@@ -356,7 +358,7 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     // Provider authentication on the protocol routes only (bead
-    // mimid-75nk.1); JMAP clients authenticate with bearer tokens.
+    // mimid-75nk.1); live stream clients authenticate with bearer tokens.
     let mut provider_auth =
         ProviderAuth::new(&config.provider_auth, &config.base_url, Arc::clone(&clock));
     // One validating resolver for DNS key records and TLSA records.
@@ -417,7 +419,7 @@ async fn main() -> anyhow::Result<()> {
             proxy_policy,
             mimid_server::tls::forwarded_certificate,
         ))
-        .merge(jmap)
+        .merge(stream)
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&clocks),
             peer_clock::check_request,

@@ -2,8 +2,8 @@
 //! (bead mimid-vx7s): bob (mimid agent, JMAP) hosts a room on a.example and
 //! adds alice's two did:webvh devices and erin's mimid device. erin's
 //! second client is a plain OpenMLS client whose leaf lacks the
-//! AppDataUpdate proposal type; it joins by external Commit through
-//! JMAP's GroupInfo/fetch and Room/update. alice's controller revokes her
+//! AppDataUpdate proposal type; it joins by external Commit through the
+//! server's live stream (`FetchGroupInfo` and `Update`). alice's controller revokes her
 //! second device, and her first device's Commit, which changes the
 //! did_webvh record, removes that device and erin's plain client
 //! (mls-extensions-11 §4.7; decision mimid-1wgh.4.81.37). bob's JMAP Chat
@@ -49,13 +49,14 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
 use mimi_mls::label::{HpkePrivateKey, SignatureKeyPair as RequestKey};
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
@@ -79,9 +80,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
 use openmls::prelude::{
     Capabilities, Ciphersuite, CredentialType, CredentialWithKey, Extension, ExtensionType,
@@ -163,16 +164,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), Arc::clone(&hub), follower).merge(jmap);
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -185,7 +186,6 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
 async fn agent(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -218,7 +218,7 @@ async fn poll_until<T>(
     server: &Server,
     mut found: impl FnMut(&Event) -> Option<T>,
 ) -> T {
-    let mut watch = server.changes.watch_server();
+    let mut watch = server.changes.watch_agent(agent);
     let what = format!("{}: the expected event", agent.user());
     loop {
         let events = agent.poll().await.unwrap();
@@ -240,7 +240,7 @@ async fn poll_until<T>(
 
 /// Polls `agent` until it is at `epoch` in `room`, as [`poll_until`].
 async fn poll_to_epoch(agent: &mut Agent, server: &Server, room: &str, epoch: u64) {
-    let mut watch = server.changes.watch_server();
+    let mut watch = server.changes.watch_agent(agent);
     let what = format!("{}: epoch {epoch}", agent.user());
     loop {
         if agent.epoch(room).unwrap() == epoch {
@@ -341,66 +341,24 @@ impl Bob {
     }
 }
 
-/// A JMAP Chat MIMI account, called over HTTP as any client would.
-struct Jmap {
-    http: reqwest::Client,
-    api: String,
+/// A MIMI account at its server, reached over the live stream with the
+/// user's token as an agent would reach it, by a client that is not a
+/// mimid agent. Each call opens its own connection.
+struct Account {
+    base: String,
     token: String,
-    account: String,
 }
 
-impl Jmap {
-    async fn open(server: &Server, user: &str) -> Self {
-        let http = reqwest::Client::new();
-        let token = server.tokens[user].clone();
-        let session = http
-            .get(format!("{}/.well-known/jmap", server.base))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let session: Value = serde_json::from_slice(&session).unwrap();
-        let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat:mimi"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let api = session["apiUrl"].as_str().unwrap().to_owned();
+impl Account {
+    fn open(server: &Server, user: &str) -> Self {
         Self {
-            http,
-            api,
-            token,
-            account,
+            base: server.base.clone(),
+            token: server.tokens[user].clone(),
         }
     }
 
-    async fn call(&self, method: &str, mut args: Value) -> Value {
-        args["accountId"] = json!(self.account);
-        let body = json!({
-            "using": [
-                "urn:ietf:params:jmap:core",
-                "urn:ietf:params:jmap:chat",
-                "urn:ietf:params:jmap:chat:mimi",
-            ],
-            "methodCalls": [[method, args, "c"]],
-        });
-        let response = self
-            .http
-            .post(&self.api)
-            .bearer_auth(&self.token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let response: Value = serde_json::from_slice(&response).unwrap();
-        assert_eq!(response["methodResponses"][0][0], method, "{response}");
-        response["methodResponses"][0][1].clone()
+    async fn connect(&self) -> live::Live {
+        live::Live::open(&self.base, &self.token).await
     }
 }
 
@@ -448,12 +406,12 @@ impl PlainClient {
         capabilities
     }
 
-    /// Joins `room` by external Commit: GroupInfo/fetch (protocol-07 §5.6)
-    /// and Room/update, both through erin's JMAP account. Its leaf lists
+    /// Joins `room` by external Commit: `FetchGroupInfo` (protocol-07
+    /// §5.6) and `Update`, both through erin's account on the live stream. Its leaf lists
     /// the components the room's GroupContext requires (mls-extensions-11
     /// §5), copied from the GroupInfo. Returns the hub's `responseCode`.
-    async fn join(&self, jmap: &Jmap, room: &str) -> Value {
-        let (group_info, tree) = fetch_group_info(jmap, room).await;
+    async fn join(&self, account: &Account, room: &str) -> Value {
+        let (group_info, tree) = fetch_group_info(account, room).await;
         let MlsMessageBodyIn::GroupInfo(group_info) =
             MlsMessageIn::tls_deserialize_exact(&group_info[..])
                 .unwrap()
@@ -522,7 +480,7 @@ impl PlainClient {
             .unwrap();
         let (commit, _, group_info) = bundle.into_messages();
         submit_external_commit(
-            jmap,
+            account,
             room,
             &commit.tls_serialize_detached().unwrap(),
             &group_info.unwrap().tls_serialize_detached().unwrap(),
@@ -531,11 +489,11 @@ impl PlainClient {
     }
 }
 
-/// GroupInfo/fetch (protocol-07 §5.6) for `room` through erin's JMAP
-/// account, with a GroupInfoRequest signed by a key of its own. Returns
+/// `FetchGroupInfo` (protocol-07 §5.6) for `room` through erin's
+/// account on the live stream, with a GroupInfoRequest signed by a key of its own. Returns
 /// the GroupInfo as an MLSMessage and the ratchet tree, if the hub sent
 /// one.
-async fn fetch_group_info(jmap: &Jmap, room: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+async fn fetch_group_info(account: &Account, room: &str) -> (Vec<u8>, Option<Vec<u8>>) {
     let (hpke_key, hpke_public) = HpkePrivateKey::generate().unwrap();
     let request_key = RequestKey::generate().unwrap();
     let credential = [&[0x00, 0x01][..], &vl(ERIN.as_bytes())].concat();
@@ -554,19 +512,21 @@ async fn fetch_group_info(jmap: &Jmap, room: &str) -> (Vec<u8>, Option<Vec<u8>>)
     .unwrap()
     .tls_serialize_detached()
     .unwrap();
-    let answer = jmap
-        .call(
-            "GroupInfo/fetch",
-            json!({"roomId": room, "request": URL_SAFE_NO_PAD.encode(request)}),
-        )
+    let answer = account
+        .connect()
+        .await
+        .ok(live::Op::FetchGroupInfo {
+            room: room.to_owned(),
+            request,
+        })
         .await;
-    let response = URL_SAFE_NO_PAD
-        .decode(answer["response"].as_str().unwrap())
-        .unwrap();
+    let mimid_live::AckResult::FetchGroupInfo { status, response } = answer else {
+        panic!("{answer:?}");
+    };
     let GroupInfoResponse::Success(success) =
         GroupInfoResponse::tls_deserialize_exact(&response[..]).unwrap()
     else {
-        panic!("GroupInfo/fetch refused: {answer}");
+        panic!("FetchGroupInfo refused: {status}");
     };
     success.verify().unwrap();
     let tbe = mimi_protocol::decrypt_group_info(
@@ -585,11 +545,11 @@ async fn fetch_group_info(jmap: &Jmap, room: &str) -> (Vec<u8>, Option<Vec<u8>>)
     (group_info, tree)
 }
 
-/// Room/update through erin's JMAP account with an external `commit` and
-/// the joiner's `group_info`, both MLSMessages. Returns the hub's
-/// `responseCode`.
+/// `Update` through erin's account on the live stream with an external
+/// `commit` and the joiner's `group_info`, both MLSMessages. Returns the
+/// hub's `responseCode`.
 async fn submit_external_commit(
-    jmap: &Jmap,
+    account: &Account,
     room: &str,
     commit: &[u8],
     group_info: &[u8],
@@ -607,16 +567,21 @@ async fn submit_external_commit(
             ratchet_tree_option: RatchetTreeOption::distribution_service(),
         },
     };
-    let answer = jmap
-        .call(
-            "Room/update",
-            json!({
-                "roomId": room,
-                "request": URL_SAFE_NO_PAD.encode(request.tls_serialize_detached().unwrap()),
-            }),
-        )
+    let answer = account
+        .connect()
+        .await
+        .call(live::Op::Update {
+            room: room.to_owned(),
+            request: request.tls_serialize_detached().unwrap(),
+        })
         .await;
-    answer["responseCode"].clone()
+    // The stream answers success with an `Ack`, and the hub's refusal
+    // with an `Error` named as the responseCode.
+    match answer {
+        Ok(mimid_live::AckResult::Update { .. }) => json!("success"),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => json!(error.code),
+    }
 }
 
 /// How many of the hub's leaves in `room` are erin's BasicCredential
@@ -764,9 +729,9 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
 
     // erin's plain client joins by external Commit; the hub accepts it.
     let epoch = server.hub.public_state(&room).await.unwrap().epoch;
-    let erin_jmap = Jmap::open(&server, ERIN).await;
+    let erin_account = Account::open(&server, ERIN);
     let plain = PlainClient::new();
-    assert_eq!(plain.join(&erin_jmap, &room).await, "success");
+    assert_eq!(plain.join(&erin_account, &room).await, "success");
     assert_eq!(
         server.hub.public_state(&room).await.unwrap().epoch,
         epoch + 1
@@ -809,7 +774,7 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
     let found = {
         let mut agent = agent(&server, BOB, dir.path(), "bob").await;
         let mut found = Vec::new();
-        let mut watch = server.changes.watch_server();
+        let mut watch = server.changes.watch_agent(&agent);
         while found.is_empty() {
             let (events, _receipt) = agent.receive().await.unwrap();
             found = removals(&events);
@@ -1071,34 +1036,17 @@ fn encode_dictionary(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
     vl(&components)
 }
 
-/// Every stored Message of erin's MIMI account, as (id, body).
-async fn stored_messages(jmap: &Jmap) -> Vec<(String, Vec<u8>)> {
-    let answer = jmap
-        .call(
-            "Message/get",
-            json!({"ids": Value::Null, "properties": ["body"]}),
-        )
-        .await;
-    answer["list"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|message| {
-            (
-                message["id"].as_str().unwrap().to_owned(),
-                URL_SAFE_NO_PAD
-                    .decode(message["body"].as_str().unwrap())
-                    .unwrap(),
-            )
-        })
-        .collect()
+/// Every stored Message of erin's MIMI account, as (id, body): what a
+/// `Subscribe` from the start delivers before its `Ack`.
+async fn stored_messages(account: &Account) -> Vec<(String, Vec<u8>)> {
+    account.connect().await.subscribe(None).await.0
 }
 
 /// The Commits (MLSMessages) of the FanoutMessages stored in erin's
 /// account whose ids are not in `seen`; adds their ids to `seen`.
-async fn new_commits(jmap: &Jmap, seen: &mut Vec<String>) -> Vec<Vec<u8>> {
+async fn new_commits(account: &Account, seen: &mut Vec<String>) -> Vec<Vec<u8>> {
     let mut commits = Vec::new();
-    for (id, body) in stored_messages(jmap).await {
+    for (id, body) in stored_messages(account).await {
         if seen.contains(&id) {
             continue;
         }
@@ -1124,8 +1072,8 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
         signer,
     } = hosted(dir.path()).await;
     let epoch = server.hub.public_state(&room).await.unwrap().epoch;
-    let erin_jmap = Jmap::open(&server, ERIN).await;
-    let mut seen: Vec<String> = stored_messages(&erin_jmap)
+    let erin_account = Account::open(&server, ERIN);
+    let mut seen: Vec<String> = stored_messages(&erin_account)
         .await
         .into_iter()
         .map(|(id, _)| id)
@@ -1133,7 +1081,7 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
 
     // mls-rs reads the GroupInfo and tree from the hub. Its leaf lists
     // the components the GroupContext requires.
-    let (group_info, tree) = fetch_group_info(&erin_jmap, &room).await;
+    let (group_info, tree) = fetch_group_info(&erin_account, &room).await;
     let mut leaf = mls_rs::ExtensionList::new();
     leaf.set(mls_rs::Extension::new(
         erin_mls_rs::APP_DATA_DICTIONARY,
@@ -1177,7 +1125,7 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
         .to_bytes()
         .unwrap();
     assert_eq!(
-        submit_external_commit(&erin_jmap, &room, &commit, &joiner_group_info).await,
+        submit_external_commit(&erin_account, &room, &commit, &joiner_group_info).await,
         "success"
     );
     assert_eq!(group.current_epoch(), epoch + 1);
@@ -1251,7 +1199,7 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
     let mut commits = Vec::new();
     let mut watch = server.changes.watch_server();
     while commits.is_empty() {
-        commits.extend(new_commits(&erin_jmap, &mut seen).await);
+        commits.extend(new_commits(&erin_account, &mut seen).await);
         commits.retain(|c| *c != commit);
         if !commits.is_empty() {
             break;

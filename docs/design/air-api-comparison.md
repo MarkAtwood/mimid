@@ -444,7 +444,8 @@ document's methods.
 All of mimid-server's limits on the draft's methods: a token
 bucket per account on `KeyMaterial/fetch` (the draft's SHOULD; burst 30,
 then one a second, INVENTED; `[key_material_rate]`, `burst = 0` for
-none), shared by both bindings and answered `rateLimited` with
+none), on the live stream (once shared with the JMAP binding, removed
+by decision mimid-1wgh.177) and answered `rateLimited` with
 `retryAfter`; and the stream's own limits, 16 outstanding requests and
 4 concurrent uploads per account, answered `rateLimited` without
 `retryAfter`. JMAP's `maxConcurrentRequests` and `maxConcurrentUpload`

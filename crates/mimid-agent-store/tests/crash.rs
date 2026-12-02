@@ -48,8 +48,8 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -110,16 +110,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -131,7 +131,6 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
 async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -142,7 +141,11 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     .unwrap()
 }
 
-/// A front end whose part in every save fails while it is set.
+/// A front end whose part in a save fails while it is set, when the save
+/// adds a message: the save of the sync that brought the message the test
+/// sent. Over the live stream a sync can run before that message has
+/// arrived and save a round that brought nothing (`Store::sync` saves
+/// after every round), and failing that save would fail the wrong sync.
 #[derive(Default)]
 struct FailingSaves(AtomicBool);
 
@@ -150,9 +153,10 @@ impl Frontend for FailingSaves {
     fn before_save<'a>(
         &'a self,
         _store: &'a Store,
-        _changes: &'a [Change],
+        changes: &'a [Change],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        let failing = self.0.load(Ordering::SeqCst);
+        let failing = self.0.load(Ordering::SeqCst)
+            && changes.iter().any(|c| matches!(c, Change::MessageAdded(_)));
         Box::pin(async move {
             if failing {
                 Err("this test fails the save".to_owned())

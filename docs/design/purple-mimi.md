@@ -643,7 +643,7 @@ The Rust library embeds **mimid-agent-core and mimid-agent-store**, and
 nothing above them.
 
 - **mimid-agent-core** is the engine: MLS keys, groups, the journal, the
-  outbox, the provider binding (`Binding::Stream`). It was built to be
+  outbox, the live stream to the provider. It was built to be
   embedded: "no UI, no HTTP server and no runtime of its own" (its
   `lib.rs`; decision mimid-1wgh.39).
 - **mimid-agent-store** is the plaintext layer every mimid front end
@@ -957,10 +957,10 @@ the C glue only places lines.
 ### 5.7 What the library runs per account
 
 The library's account task, on the runtime, does what the daemon does
-(`Daemon::start` and `serve`), with the stream binding:
+(`Daemon::start` and `serve`), over the live stream:
 
 1. Take the state lock (§6.2).
-2. `Agent::open` with `binding: Binding::Stream`, the provider URL, the
+2. `Agent::open` with the provider URL, the
    token, the user URI and the state directory; `did_webvh` at its
    default (BasicCredential; decision PQ10).
 3. Top up KeyPackages (`refresh_key_packages`, `publish_key_packages`,
@@ -1201,16 +1201,17 @@ two would alternate.
 
 ### 7.1 The provider must serve it
 
-purple-mimi uses `Binding::Stream` only. A provider serves the stream
-only with `live_stream = true` (binary-live-stream.md §5.2; operating.md
-`live_stream`, default `false`); without it, `/mimid/live` does not
-exist and the WebSocket upgrade gets `404`. There is no fallback to JMAP
-(§5.2 of that note).
+Every mimid provider serves the stream: since decision mimid-1wgh.177 it
+is the only protocol between agent and provider, at `/mimid/live` on the
+provider's one listener, and there is no switch (the `live_stream`
+setting this section once named is gone). A provider that is not mimid,
+or a mimid provider from before that decision, has no such route, and the
+WebSocket upgrade gets `404`.
 
 On a `404` at the upgrade, the library fails the connection with
 `MIMI_ERR_STREAM_OFF` and the text: "The provider at <url> does not
-serve mimid's live stream. purple-mimi needs a mimid provider with
-`live_stream = true`; ask its operator." It is fatal: reconnecting does
+serve mimid's live stream. purple-mimi needs a current mimid provider;
+ask its operator." It is fatal: reconnecting does
 not help. agent-core reports it as `AgentError::StreamOff` (built in
 step 3a).
 
@@ -1611,9 +1612,9 @@ tracks the latest alpha only.
   UTF-8, a wrong thread and a closed account, under AddressSanitizer
   and UndefinedBehaviorSanitizer, and under valgrind with Pidgin's
   suppressions file.
-- **Providers:** two mimid providers with the live stream on, from
-  `acceptance_fixture --two-providers`. Its test providers already set
-  `live_stream = true` (`crates/mimid-agent/tests/common/mod.rs`), but
+- **Providers:** two mimid providers, from
+  `acceptance_fixture --two-providers`, which serve the live stream as
+  every mimid provider does (`crates/mimid-agent/tests/common/mod.rs`), but
   the fixture prints its daemons' local tokens, not provider tokens.
   Step 3a adds a switch that starts the providers only and prints each
   provider's URL and fresh tokens for alice (twice: two devices) and

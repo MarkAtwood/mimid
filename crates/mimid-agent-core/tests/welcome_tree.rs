@@ -35,29 +35,18 @@ use common::{
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{RatchetTreeOption, RatchetTreeRepresentation};
 use mimi_protocol::{FanoutEvent, FanoutMessage};
-use mimid_agent_core::{Agent, AgentConfig, Binding, DidWebvhConfig, Event, HostOptions};
-use mimid_server::jmap::JmapOptions;
+use mimid_agent_core::{Agent, AgentConfig, DidWebvhConfig, Event, HostOptions};
 use mimid_server::store::FanoutKind;
+use mimid_server::stream::StreamOptions;
 
-/// bob's devices and how each reaches the server: one Welcome with three
+/// bob's devices: one Welcome with three
 /// `EncryptedGroupSecrets`, which is what makes the `full` Welcome longer
 /// than the groupInfo response (see the hub's test hub_welcome_tree.rs).
-const BOB_DEVICES: [(&str, Binding); 3] = [
-    ("bob1", Binding::Jmap),
-    ("bob2", Binding::Stream),
-    ("bob3", Binding::Jmap),
-];
+const BOB_DEVICES: [&str; 3] = ["bob1", "bob2", "bob3"];
 
-async fn device_on(
-    server: &Server,
-    user: &'static str,
-    dir: &Path,
-    name: &str,
-    binding: Binding,
-) -> Agent {
+async fn device_on(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -80,14 +69,12 @@ struct Scene {
 
 async fn scene(limit: Option<usize>) -> Scene {
     let dir = tempfile::tempdir().unwrap();
-    let mut options = JmapOptions::default();
-    options.live_stream = true;
-    let server = server_limited(dir.path(), &[ALICE, BOB], options, limit).await;
-    let mut alice = device_on(&server, ALICE, dir.path(), "alice", Binding::Jmap).await;
+    let server = server_limited(dir.path(), &[ALICE, BOB], StreamOptions::default(), limit).await;
+    let mut alice = device_on(&server, ALICE, dir.path(), "alice").await;
     alice.publish_key_packages(1).await.unwrap();
     let mut bobs = Vec::new();
-    for (name, binding) in BOB_DEVICES {
-        let mut bob = device_on(&server, BOB, dir.path(), name, binding).await;
+    for name in BOB_DEVICES {
+        let mut bob = device_on(&server, BOB, dir.path(), name).await;
         bob.publish_key_packages(1).await.unwrap();
         bobs.push(bob);
     }

@@ -37,9 +37,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -103,16 +103,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -139,7 +139,6 @@ impl Client {
         let name = user.rsplit('/').next().unwrap();
         let mut agent = Agent::open(AgentConfig {
             server_url: server.base.clone(),
-            binding: mimid_agent_core::Binding::Jmap,
             token: server.tokens[user].clone(),
             user_uri: user.to_owned(),
             state_dir: dir.join(name),
@@ -301,9 +300,11 @@ async fn send(alice: &Client, chat: &str, body: &str) -> String {
         .await
 }
 
-/// A front end whose part in every save fails while it is set, so the
-/// save writes nothing and the delivery it would acknowledge is not:
-/// the failed save the test needs, now that the records share the
+/// A front end whose part in a save that adds a message fails while it
+/// is set, so the save writes nothing and the delivery it would
+/// acknowledge is not. Only such a save: over the live stream a sync can
+/// run before the message arrives and save a round that brought nothing.
+/// It is the failed save the test needs, now that the records share the
 /// agent's database (bead mimid-1vul.10) and an unwritable directory
 /// would stop the agent too.
 #[derive(Default)]
@@ -313,9 +314,10 @@ impl Frontend for FailingSaves {
     fn before_save<'a>(
         &'a self,
         _store: &'a mimid_agent_store::Store,
-        _changes: &'a [Change],
+        changes: &'a [Change],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-        let failing = self.0.load(Ordering::SeqCst);
+        let failing = self.0.load(Ordering::SeqCst)
+            && changes.iter().any(|c| matches!(c, Change::MessageAdded(_)));
         Box::pin(async move {
             if failing {
                 Err("this test fails the save".to_owned())

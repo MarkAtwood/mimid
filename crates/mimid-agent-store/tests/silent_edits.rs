@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mimid_agent_core::{Agent, AgentConfig, Binding, Event, FailPoint, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, Event, FailPoint, HostOptions};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
@@ -28,8 +28,8 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -90,14 +90,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(&base, store, Arc::clone(&hub), Arc::clone(&follower), {
-        let mut options = JmapOptions::default();
-        options.live_stream = true;
-        options
-    })
+    let stream_routes = stream::router(
+        &base,
+        store,
+        Arc::clone(&hub),
+        Arc::clone(&follower),
+        StreamOptions::default(),
+    )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -114,7 +116,6 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
 async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -163,27 +164,23 @@ async fn until_text(agent: &mut Agent, server: &Server, text: &str) {
         if progressed {
             continue;
         }
-        watch.next(&what).await;
+        // The server, or the agent's own stream: a Deliver that arrives
+        // after the poll read wakes only the stream (bead mimid-oeue).
+        let stream = agent.stream_wake();
+        tokio::select! {
+            () = stream.notified() => {}
+            () = watch.next(&what) => {}
+        }
     }
 }
 
 #[tokio::test]
-async fn edits_go_silent_over_jmap() {
-    edits_go_silent_as_the_store_says(Binding::Jmap).await;
-}
-
-#[tokio::test]
-async fn edits_go_silent_over_the_stream() {
-    edits_go_silent_as_the_store_says(Binding::Stream).await;
-}
-
-async fn edits_go_silent_as_the_store_says(binding: Binding) {
+async fn edits_go_silent_as_the_store_says() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = agent(&server, ALICE, dir.path()).await;
     let bob = Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding,
         token: server.tokens[BOB].clone(),
         user_uri: BOB.to_owned(),
         state_dir: dir.path().join("bob"),
@@ -206,7 +203,7 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
     // afterwards never sees what preceded it, so an announcement that
     // landed in between is lost and the loop below waits for a second
     // one that a quiet server never sends. bob's first sync misses the
-    // Welcome in about nine runs of ten, the stream binding's subscribe
+    // Welcome in about nine runs of ten, the stream's subscribe
     // and read beating the fanout, so the wake-up is what the loop runs
     // on rather than a nicety; losing it hung this test about a quarter
     // of the time (bead mimid-oeue).
@@ -221,7 +218,7 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
             break;
         }
         // Woken by whichever speaks first: the server storing something,
-        // or bob's own stream receiving it. With the stream binding the
+        // or bob's own stream receiving it. On the stream the
         // two are different events and only the second is reliable here.
         // The server announces as it stores, and that announcement can
         // be consumed by a sync that is still too early; the Deliver
@@ -231,14 +228,9 @@ async fn edits_go_silent_as_the_store_says(binding: Binding) {
         // problem -- `RunnerOptions::stream_wake` drives its sync loop
         // from exactly this signal -- and the test drives sync by hand,
         // so it has to ask for the same wake-up (bead mimid-oeue).
-        match &stream_wake {
-            Some(wake) => {
-                tokio::select! {
-                    () = wake.notified() => {}
-                    () = watch.again("bob to join the room") => {}
-                }
-            }
-            None => watch.again("bob to join the room").await,
+        tokio::select! {
+            () = stream_wake.notified() => {}
+            () = watch.again("bob to join the room") => {}
         }
     }
     let room_key = key.expect("bob joined");

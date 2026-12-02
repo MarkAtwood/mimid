@@ -542,8 +542,8 @@ async fn telemetry_exports_to_the_collector() {
     }
 }
 
-/// The configuration of one provider with a local control listener and
-/// the live stream on, in `dir`.
+/// The configuration of one provider with a local control listener, in
+/// `dir`.
 fn one_provider(dir: &Path) -> impl Fn(&Addrs) -> String + '_ {
     move |addrs: &Addrs| {
         format!(
@@ -551,8 +551,7 @@ fn one_provider(dir: &Path) -> impl Fn(&Addrs) -> String + '_ {
          listen = \"{listen}\"\n\
          base_url = \"{base}\"\n\
          database = \"{database}\"\n\
-         local_listen = \"{local}\"\n\
-         live_stream = true\n",
+         local_listen = \"{local}\"\n",
             listen = addrs.listen,
             base = addrs.base(),
             local = addrs.local,
@@ -596,67 +595,49 @@ impl Server {
     }
 }
 
-/// An open EventSource stream does not hold up a graceful shutdown on
-/// `signal`: the stream ends and the binary exits within a few seconds.
-/// The clean-room client found SIGTERM ignored while one was open (bead
-/// mimid-9q1u).
-///
-/// Oracle: the process exits successfully within the deadline while the
-/// client still holds the stream open, and the client then sees the
-/// stream end.
-async fn an_open_eventsource_stream_does_not_block(signal: &str) {
-    let dir = tempfile::tempdir().unwrap();
-    // The local listener is bound before the other one: waiting for the
-    // local one only raced the eventsource request below (bead
-    // mimid-fchx). Server::start waits for both.
-    let (mut server, addrs) = Server::start(
-        dir.path(),
-        &[("RUST_LOG", "warn,mimid=info")],
-        one_provider(dir.path()),
-    )
-    .await;
-    let http = reqwest::Client::new();
-    let token = alice_token(&http, &addrs).await;
-    let mut stream = http
-        .get(format!(
-            "{}/jmap/eventsource?types=*&closeafter=no&ping=30",
-            addrs.base()
-        ))
-        .bearer_auth(&token)
-        .send()
+/// Opens the live stream at `addrs`' protocol listener with `token`, the
+/// address the MIMI protocol routes answer on, without a client
+/// certificate: the `ProviderHello`.
+async fn open_live(
+    addrs: &Addrs,
+    token: &str,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    mimid_live::ProviderHello,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let url = format!("ws://{}{}", addrs.listen, mimid_live::PATH);
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let hello = mimid_live::ClientMessage::Hello(mimid_live::ClientHello {
+        versions: vec![mimid_live::VERSION],
+        token: token.to_owned(),
+        keepalive: Some(mimid_live::Keepalive::default()),
+        extra: Vec::new(),
+    });
+    socket
+        .send(Message::Binary(hello.encode().into()))
         .await
         .unwrap();
-    // The headers are in, so the stream is open; it sends nothing until a
-    // change or a ping, and neither comes in this test.
-    assert_eq!(stream.status(), StatusCode::OK);
-
-    let exit = server.signal(signal).await;
-    assert!(exit.success(), "{exit:?}");
-    assert!(server.logs().contains("mimid stopped"), "{}", server.logs());
-    // The stream ended (cleanly or by the connection closing), and the
-    // server has already exited above, so nothing can send on it again:
-    // this read ends rather than waiting.
-    let end = stream.chunk().await;
-    assert!(!matches!(end, Ok(Some(_))));
+    // The socket is the event: `next` is an await on the connection.
+    let frame = socket.next().await;
+    let Some(Ok(Message::Binary(bytes))) = frame else {
+        panic!("no answer: {frame:?}");
+    };
+    match mimid_live::ProviderMessage::decode(&bytes, |_| None).unwrap() {
+        mimid_live::ProviderMessage::Hello(hello) => (socket, hello),
+        other => panic!("{other:?}"),
+    }
 }
 
-#[tokio::test]
-async fn an_open_eventsource_stream_does_not_block_sigint() {
-    an_open_eventsource_stream_does_not_block("INT").await;
-}
-
-#[tokio::test]
-async fn an_open_eventsource_stream_does_not_block_sigterm() {
-    an_open_eventsource_stream_does_not_block("TERM").await;
-}
-
-/// An open live stream, subscribed, ends on SIGTERM and the binary exits
-/// within a few seconds (bead mimid-9q1u).
+/// An open live stream, subscribed, ends on `signal` and the binary exits
+/// within a few seconds. The clean-room client found SIGTERM ignored while
+/// a push stream was open (bead mimid-9q1u).
 ///
 /// Oracle: the exit status, and the socket closing after the hello and
 /// the Subscribe answer, written out from docs/design/binary-live-stream.md.
-#[tokio::test]
-async fn an_open_live_stream_does_not_block_sigterm() {
+async fn an_open_live_stream_does_not_block(signal: &str) {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
 
@@ -669,14 +650,7 @@ async fn an_open_live_stream_does_not_block_sigterm() {
     .await;
     let http = reqwest::Client::new();
     let token = alice_token(&http, &addrs).await;
-    let url = format!("ws://{}{}", addrs.listen, mimid_live::PATH);
-    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-    let hello = mimid_live::ClientMessage::Hello(mimid_live::ClientHello {
-        versions: vec![mimid_live::VERSION],
-        token,
-        keepalive: Some(mimid_live::Keepalive::default()),
-        extra: Vec::new(),
-    });
+    let (mut socket, _) = open_live(&addrs, &token).await;
     let subscribe = mimid_live::ClientMessage::Request(mimid_live::Request {
         v: mimid_live::VERSION,
         id: 1,
@@ -686,32 +660,25 @@ async fn an_open_live_stream_does_not_block_sigterm() {
         },
         extra: Vec::new(),
     });
-    // ProviderHello, then the Subscribe's Ack.
-    for (message, kind) in [
-        (hello, None),
-        (subscribe, Some(mimid_live::OpKind::Subscribe)),
-    ] {
-        socket
-            .send(Message::Binary(message.encode().into()))
-            .await
+    socket
+        .send(Message::Binary(subscribe.encode().into()))
+        .await
+        .unwrap();
+    let frame = socket.next().await;
+    let Some(Ok(Message::Binary(bytes))) = frame else {
+        panic!("no answer: {frame:?}");
+    };
+    let answer =
+        mimid_live::ProviderMessage::decode(&bytes, |_| Some(mimid_live::OpKind::Subscribe))
             .unwrap();
-        // The socket is the event: `next` is an await on the connection.
-        let frame = socket.next().await;
-        let Some(Ok(Message::Binary(bytes))) = frame else {
-            panic!("no answer: {frame:?}");
-        };
-        let answer = mimid_live::ProviderMessage::decode(&bytes, |_| kind).unwrap();
-        assert!(
-            matches!(
-                answer,
-                mimid_live::ProviderMessage::Hello(_) | mimid_live::ProviderMessage::Ack(_)
-            ),
-            "{answer:?}"
-        );
-    }
+    assert!(
+        matches!(answer, mimid_live::ProviderMessage::Ack(_)),
+        "{answer:?}"
+    );
 
-    let exit = server.signal("TERM").await;
+    let exit = server.signal(signal).await;
     assert!(exit.success(), "{exit:?}");
+    assert!(server.logs().contains("mimid stopped"), "{}", server.logs());
     // The socket is closed: a close frame, an error or the end. The
     // server has already exited above, so nothing can send on it again
     // and these reads end rather than waiting.
@@ -722,6 +689,16 @@ async fn an_open_live_stream_does_not_block_sigterm() {
             _ => break,
         }
     }
+}
+
+#[tokio::test]
+async fn an_open_live_stream_does_not_block_sigint() {
+    an_open_live_stream_does_not_block("INT").await;
+}
+
+#[tokio::test]
+async fn an_open_live_stream_does_not_block_sigterm() {
+    an_open_live_stream_does_not_block("TERM").await;
 }
 
 /// A request in flight that never completes holds up shutdown no longer
@@ -746,14 +723,12 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
         one_provider(dir.path()),
     )
     .await;
-    let http = reqwest::Client::new();
-    let token = alice_token(&http, &addrs).await;
     let mut stuck = tokio::net::TcpStream::connect(&addrs.listen).await.unwrap();
     stuck
         .write_all(
             format!(
-                "POST /jmap/api HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\
-                 Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{",
+                "POST /v1/identifierQuery/a.example HTTP/1.1\r\nHost: {}\r\n\
+                 Content-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\n\x00",
                 addrs.listen
             )
             .as_bytes(),
@@ -787,12 +762,15 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
     drop(stuck);
 }
 
-/// The Session's `assetLifetime` is the config file's
+/// The `ProviderHello`'s `assetLifetime` is the config file's
 /// `blob_lifetime_secs` (draft-atwood-jmap-chat-mimi-00 §Account-Level
-/// Capability Object, jmap-chat-spec 120db2c; bead mimid-1wgh.14.6).
+/// Capability Object, jmap-chat-spec 120db2c; bead mimid-1wgh.14.6). The
+/// stream answers on the `listen` address, beside the MIMI directory and
+/// protocol routes, and needs no client certificate (decision
+/// mimid-1wgh.177: no listener of its own).
 /// Oracle: the value written into the config file.
 #[tokio::test]
-async fn the_session_advertises_the_configured_blob_lifetime() {
+async fn the_hello_states_the_configured_blob_lifetime_on_the_protocol_listener() {
     let dir = tempfile::tempdir().unwrap();
     let config = |addrs: &Addrs| {
         format!(
@@ -811,44 +789,20 @@ async fn the_session_advertises_the_configured_blob_lifetime() {
     let (_server, addrs) =
         Server::start(dir.path(), &[("RUST_LOG", "warn,mimid=info")], config).await;
     let http = reqwest::Client::new();
-    let local_base = format!("http://{}/local/v1", addrs.local);
-    let response = http
-        .post(format!("{local_base}/users"))
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::json!({"user": ALICE}).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let token: serde_json::Value = http
-        .post(format!(
-            "{local_base}/users/{}/tokens",
-            "mimi%3A%2F%2Fa.example%2Fu%2Falice"
+    let directory = http
+        .get(format!(
+            "{}/.well-known/mimi-protocol-directory",
+            addrs.base()
         ))
         .send()
         .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|b| serde_json::from_slice(&b).unwrap())
         .unwrap();
-    let session: serde_json::Value = http
-        .get(format!("{}/.well-known/jmap", addrs.base()))
-        .bearer_auth(token["token"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|b| serde_json::from_slice(&b).unwrap())
-        .unwrap();
-    let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat:mimi"]
-        .as_str()
-        .unwrap();
-    let mimi =
-        &session["accounts"][account]["accountCapabilities"]["urn:ietf:params:jmap:chat:mimi"];
-    assert_eq!(mimi["assetLifetime"], serde_json::json!(7201), "{mimi}");
-    assert!(mimi["assetUrl"].is_string(), "{mimi}");
+    assert_eq!(directory.status(), StatusCode::OK);
+    let token = alice_token(&http, &addrs).await;
+    let (_socket, hello) = open_live(&addrs, &token).await;
+    assert_eq!(hello.user_uri, ALICE);
+    assert_eq!(hello.asset_lifetime, Some(7201));
+    assert!(hello.stores_assets);
 }
 
 /// SIGINT at any point once startup has logged something stops the binary

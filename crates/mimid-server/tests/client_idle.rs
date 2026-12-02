@@ -1,7 +1,8 @@
 //! Idle Client records are unbound (draft-atwood-jmap-chat-mimi-00
 //! §Client/set, jmap-chat-spec 735503c; clean-room finding C6;
 //! `mimid_server::client_idle`), with an idle period of two days on a
-//! clock the test moves.
+//! clock the test moves, as the live stream's Client and KeyPackage
+//! operations show them.
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
@@ -9,36 +10,30 @@ mod common;
 #[path = "common/key_packages.rs"]
 mod key_packages;
 
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{domain, open_hub};
+use live::{Listener, Live, Op};
 use mimi_mls::tls_codec::{Deserialize, VLBytes};
+use mimid_live::AckResult;
 use mimid_server::client_idle::IdleClientSweeper;
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::LocalUser;
 use mimid_server::hub::Clock;
-use mimid_server::jmap::{self, JmapOptions};
-use mimid_server::store::BearerToken;
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use mimid_server::stream::{self, StreamOptions};
+use tokio::sync::Mutex;
 
 use key_packages::{DAY, client, key_package, now_ms};
 
 const ALICE: &str = "mimi://a.example/u/alice";
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
 const PERIOD: Duration = Duration::from_secs(2 * DAY);
 
 /// A clock the test sets.
@@ -52,11 +47,9 @@ impl Clock for MovingClock {
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    app: Router,
+    live: Mutex<Live>,
     key_packages: Arc<KeyPackages>,
     clock: Arc<MovingClock>,
-    token: BearerToken,
-    account: String,
 }
 
 async fn fixture() -> Fixture {
@@ -76,75 +69,53 @@ async fn fixture() -> Fixture {
         Arc::clone(&clock) as Arc<dyn Clock>,
     )
     .with_key_packages(Arc::clone(&key_packages));
-    let app = jmap::router(
-        &BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap(),
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store,
         Arc::new(hub),
         Arc::new(follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
+    let base = listener.serve(app);
+    let live = Mutex::new(Live::open(&base, &token.expose_secret()).await);
     Fixture {
         _dir: dir,
-        app,
+        live,
         key_packages,
         clock,
-        token,
-        account,
     }
 }
 
 impl Fixture {
-    async fn call(&self, method: &str, mut args: Value) -> Value {
-        args["accountId"] = json!(self.account);
-        let request = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/jmap/api")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", self.token.expose_secret()),
-                    )
-                    .body(Body::from(request.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        let call = &body["methodResponses"][0];
-        assert_eq!(call[0], method, "{call}");
-        call[1].clone()
-    }
-
     /// Uploads a KeyPackage of a new client whose KeyPackages live
-    /// `lifetime` seconds; returns the client's Client record id.
+    /// `lifetime` seconds; returns the client's Client record id and its
+    /// signature key.
     async fn new_client(&self, lifetime: u64) -> (String, Vec<u8>) {
         let device = client(ALICE, lifetime, &[]);
         let bytes = key_package(&device, false);
         let before = self.client_ids().await;
-        let created = self
-            .call(
-                "KeyPackage/set",
-                json!({"create": {"k": {"keyPackage": URL_SAFE_NO_PAD.encode(&bytes)}}}),
-            )
+        let published = self
+            .live
+            .lock()
+            .await
+            .ok(Op::PublishKeyPackage {
+                key_package: bytes,
+                last_resort: None,
+            })
             .await;
-        assert!(created["created"]["k"].is_object(), "{created}");
-        let after = self.client_ids().await;
-        let id = after
+        assert!(
+            matches!(published, AckResult::PublishKeyPackage { .. }),
+            "{published:?}"
+        );
+        let (_, after) = self.clients().await;
+        let (id, encoded) = after
             .into_iter()
-            .find(|id| !before.contains(id))
+            .find(|(id, _)| !before.contains(id))
             .expect("a new Client record");
-        let record = self.call("Client/get", json!({"ids": [id]})).await;
-        // signatureKey is the TLS-encoded SignaturePublicKey, opaque<V>.
-        let encoded = URL_SAFE_NO_PAD
-            .decode(record["list"][0]["signatureKey"].as_str().unwrap())
-            .unwrap();
+        // The signature key is the TLS-encoded SignaturePublicKey,
+        // opaque<V>.
         let key = VLBytes::tls_deserialize_exact(&encoded[..])
             .unwrap()
             .as_slice()
@@ -152,12 +123,26 @@ impl Fixture {
         (id, key)
     }
 
+    /// The Client state and each record's id and signature key.
+    async fn clients(&self) -> (String, Vec<(String, Vec<u8>)>) {
+        match self.live.lock().await.ok(Op::ListClients).await {
+            AckResult::ListClients { state, clients } => (
+                state,
+                clients
+                    .into_iter()
+                    .map(|c| (c.client_id, c.signature_key))
+                    .collect(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
     async fn client_ids(&self) -> Vec<String> {
-        self.call("Client/get", json!({"ids": null})).await["list"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["id"].as_str().unwrap().to_owned())
+        self.clients()
+            .await
+            .1
+            .into_iter()
+            .map(|(id, _)| id)
             .collect()
     }
 
@@ -174,7 +159,7 @@ impl Fixture {
 }
 
 /// A client is unbound only once it has had no unexpired KeyPackage and
-/// no activity for the period; Client/changes then lists it as destroyed.
+/// no activity for the period; the Client state then moves.
 #[tokio::test]
 async fn idle_clients_are_unbound_and_listed_as_destroyed() {
     let f = fixture().await;
@@ -183,7 +168,7 @@ async fn idle_clients_are_unbound_and_listed_as_destroyed() {
     let (long, _) = f.new_client(10 * DAY).await;
     // `active`'s KeyPackage expires after a day too, but it acts later.
     let (active, active_key) = f.new_client(DAY).await;
-    let state = f.call("Client/get", json!({"ids": []})).await["state"].clone();
+    let (state, _) = f.clients().await;
     assert_eq!(f.sweep().await, 0, "nothing is idle yet");
 
     // Two and a half days on: short's KeyPackage expired a day and a half
@@ -210,8 +195,8 @@ async fn idle_clients_are_unbound_and_listed_as_destroyed() {
     let mut expected = vec![long.clone(), active.clone()];
     expected.sort();
     assert_eq!(left, expected);
-    let changes = f.call("Client/changes", json!({"sinceState": state})).await;
-    assert_eq!(changes["destroyed"], json!([short]), "{changes}");
+    assert!(!left.contains(&short));
+    assert_ne!(f.clients().await.0, state, "the unbinding moves the state");
 
     // Two more days without activity: active goes too; long stays while
     // its KeyPackage lives.
@@ -231,21 +216,25 @@ async fn idle_clients_are_unbound_and_listed_as_destroyed() {
     assert!(f.client_ids().await.is_empty());
 }
 
-/// A KeyPackage/set create is activity even when the KeyPackage is gone:
+/// A `PublishKeyPackage` is activity even when the KeyPackage is gone:
 /// a client whose owner destroyed its only KeyPackage stays bound for the
 /// period after the upload.
 #[tokio::test]
 async fn an_upload_is_activity() {
     let f = fixture().await;
     let (id, _) = f.new_client(10 * DAY).await;
-    let ids = f.call("KeyPackage/get", json!({"ids": null})).await["list"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|k| k["id"].clone())
-        .collect::<Vec<_>>();
-    let destroyed = f.call("KeyPackage/set", json!({"destroy": ids})).await;
-    assert!(destroyed["notDestroyed"].is_null(), "{destroyed}");
+    let mut live = f.live.lock().await;
+    let refs = match live.ok(Op::ListKeyPackages).await {
+        AckResult::ListKeyPackages { key_packages, .. } => key_packages
+            .into_iter()
+            .map(|k| k.key_package_ref)
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    for key_package_ref in refs {
+        live.ok(Op::DestroyKeyPackage { key_package_ref }).await;
+    }
+    drop(live);
     f.advance(DAY + DAY / 2);
     assert_eq!(f.sweep().await, 0, "the upload was within the period");
     assert_eq!(f.client_ids().await, vec![id]);

@@ -23,7 +23,7 @@
 //! - a `GroupInfo/fetch` whose GroupInfoRequest names that key as
 //!   `requestingSignatureKey` and that the hub answered `success`.
 //!
-//! Both bindings record it, through the methods' shared core functions.
+//! The live stream's operations record it (`crate::stream`).
 //!
 //! The [`IdleClientSweeper`] looks every [`IDLE_SWEEP_INTERVAL`].
 //!

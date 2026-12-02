@@ -1,0 +1,447 @@
+//! Uploads, the asset server and attachment fetches (bead mimid-1wgh.14).
+//!
+//! - `Upload` (`upload_core`): stores the octets as a blob of the
+//!   account, with the given media type (`application/octet-stream` when
+//!   there is none), and answers its id and its URL at the asset server.
+//! - `GET /assets/{blobId}`: the asset server (the path is mimid's own;
+//!   [`super::ASSET_URL_TEMPLATE`]). No authentication: the blob id, 128
+//!   random bits, is the capability, and the content is ciphertext the
+//!   client encrypted. Served as `application/octet-stream` with
+//!   `X-Content-Type-Options: nosniff` and no CORS headers. An unknown or
+//!   deleted id is `404` with an RFC 7807 `about:blank` problem body.
+//! - `FetchAsset` (`fetch_asset_core`): a user's fetch of an attachment,
+//!   which may live at any provider. Only for a current member of a room
+//!   this provider follows (else `notFound`, as for an unknown room;
+//!   draft-atwood-jmap-chat-mimi-00: "The server MUST refuse a `roomId`
+//!   that no Chat of the account has"). This server's own asset URL
+//!   (`{base}/assets/{blobId}`) is served from the store. Any other URL
+//!   goes through the room's hub: when this server is the hub, after
+//!   [`crate::hub::assets::check_url`], as for a peer's proxyDownload;
+//!   when a peer is, by a provider-authenticated protocol-07 §5.10.2
+//!   proxyDownload to it ([`crate::peer::PeerClient::proxy_download`]).
+//!   At most [`crate::hub::assets::MAX_ASSET_LEN`] octets.
+//!
+//! [`BlobSweeper`] deletes every blob a lifetime after its upload
+//! (decision mimid-1wgh.67), every [`BLOB_SWEEP_INTERVAL`]; then the asset
+//! server and `FetchAsset` answer as for an id never issued.
+//!
+//! A refusal's code (decision mimid-1wgh.79):
+//!
+//! | Refusal | Code |
+//! |---|---|
+//! | upload over [`MAX_BLOB_LEN`] | `tooLarge` |
+//! | more than [`super::MAX_CONCURRENT_UPLOAD`] uploads in flight | `rateLimited` |
+//! | account quota ([`crate::store::BlobQuota`], `StreamOptions::blob_quota`) | `overQuota` |
+//! | media type too long | `invalidArguments` |
+//! | not a member, no such asset | `notFound` |
+//! | the asset's hub refused it | `forbidden` |
+//! | the asset's provider or the peer hub failed | `serverUnavailable` |
+//!
+//! # Limitations
+//!
+//! - A blob is deleted a fixed lifetime after upload ([`BlobSweeper`];
+//!   decision mimid-1wgh.67), whether or not a message still names it. An
+//!   expired blob may be served for up to [`BLOB_SWEEP_INTERVAL`] longer,
+//!   and counts against the quota until then.
+//! - The sending agent does not set the ExternalPart's `expires`
+//!   (mimi-content-10 §4.5) to the server's lifetime, so a recipient is
+//!   not told when an attachment will be gone.
+//! - `/assets` sets no caching headers and has no rate limit; anyone who
+//!   learns an asset URL can fetch it.
+//! - `FetchAsset` checks room membership from the follower's records only,
+//!   not the room's participant list, and caches nothing. A peer hub's
+//!   `Content-Type` is not passed on.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use super::StreamState;
+use super::auth::Account;
+use crate::config::Domain;
+use crate::hub::assets::local_asset_id;
+use crate::hub::{Clock, HubError};
+use crate::peer::{PeerError, RejectionFields};
+use crate::store::{BlobError, BlobId};
+
+pub use crate::store::MAX_BLOB_LEN;
+
+/// How often [`BlobSweeper::spawn`] deletes expired blobs. INVENTED,
+/// NOT FROM SPEC (decision mimid-1wgh.67).
+pub const BLOB_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The type the asset server serves everything as.
+const OCTET_STREAM: &str = "application/octet-stream";
+
+const NOSNIFF: (HeaderName, HeaderValue) = (
+    HeaderName::from_static("x-content-type-options"),
+    HeaderValue::from_static("nosniff"),
+);
+
+/// An RFC 7807 §4.2 `about:blank` problem response.
+fn blank_problem(status: StatusCode) -> Response {
+    tracing::debug!(status = status.as_u16(), "asset request refused");
+    let mut body = serde_json::Map::new();
+    body.insert("type".to_owned(), "about:blank".into());
+    body.insert(
+        "title".to_owned(),
+        status.canonical_reason().unwrap_or_default().into(),
+    );
+    body.insert("status".to_owned(), status.as_u16().into());
+    (
+        status,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        )],
+        serde_json::Value::Object(body).to_string(),
+    )
+        .into_response()
+}
+
+/// Logs a store failure once, here.
+fn log_store_failed(error: &(dyn std::error::Error + 'static)) {
+    tracing::error!(
+        name: "blob_store_failed",
+        error,
+        "blob request failed: store error"
+    );
+}
+
+/// A refused upload or fetch: its code (decision mimid-1wgh.79) and which
+/// check failed (clean-room finding C5).
+pub(super) struct Refused {
+    /// The stream's code.
+    pub(super) code: &'static str,
+    /// Which check failed, for the `Error`'s `detail`.
+    pub(super) detail: Option<String>,
+}
+
+impl Refused {
+    fn new(code: &'static str) -> Self {
+        Self { code, detail: None }
+    }
+
+    fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    fn store(error: &(dyn std::error::Error + 'static)) -> Self {
+        log_store_failed(error);
+        Self::new("serverFail")
+    }
+}
+
+/// Stores the upload `body` of type `media_type` for `account`: the
+/// blob's id. The caller has admitted the upload against
+/// [`super::MAX_CONCURRENT_UPLOAD`].
+pub(super) async fn upload_core(
+    state: &StreamState,
+    account: &Account,
+    media_type: &str,
+    body: &[u8],
+) -> Result<String, Refused> {
+    let stored = state
+        .0
+        .store
+        .insert_blob(
+            account.account_id(),
+            media_type,
+            body,
+            state.0.clock.now_ms(),
+            state.0.blob_quota,
+        )
+        .await;
+    let blob_id = match stored {
+        Ok(blob_id) => blob_id,
+        Err(BlobError::TooLarge { .. }) => {
+            return Err(
+                Refused::new("tooLarge").with_detail("the blob is larger than maxSizeUpload")
+            );
+        }
+        Err(BlobError::OverQuota) => {
+            return Err(Refused::new("overQuota").with_detail("the account's blob quota is full"));
+        }
+        Err(BlobError::MediaTypeTooLong) => {
+            return Err(Refused::new("invalidArguments").with_detail("the media type is too long"));
+        }
+        Err(error) => return Err(Refused::store(&error)),
+    };
+    tracing::debug!(
+        account_id = account.account_id(),
+        blob_id = %blob_id,
+        size = body.len(),
+        "blob uploaded"
+    );
+    Ok(blob_id.to_string())
+}
+
+/// `GET /assets/{blobId}`: the asset server (see the module
+/// documentation).
+pub(super) async fn asset(
+    State(state): State<StreamState>,
+    Path(blob_id): Path<String>,
+) -> Response {
+    let Ok(blob_id) = BlobId::parse(&blob_id) else {
+        return blank_problem(StatusCode::NOT_FOUND);
+    };
+    match state.0.store.asset(&blob_id).await {
+        Ok(Some(bytes)) => (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM)),
+                NOSNIFF,
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(None) => blank_problem(StatusCode::NOT_FOUND),
+        Err(error) => {
+            log_store_failed(&error);
+            blank_problem(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
+/// Fetches the attachment at `url` for a message of `room` for
+/// `account`: this server's own asset from the store, anything else
+/// through the room's hub.
+#[tracing::instrument(name = "asset_fetch", skip_all, fields(room_id = room))]
+pub(super) async fn fetch_asset_core(
+    state: &StreamState,
+    account: &Account,
+    room: &str,
+    url: &str,
+) -> Result<Vec<u8>, Refused> {
+    let inner = &state.0;
+    // Only for a member of a room this provider follows
+    // (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object:
+    // "The server MUST refuse a `roomId` that no Chat of the account
+    // has"). A room the user is not in looks like one this provider does
+    // not know.
+    let access = match inner
+        .store
+        .follower_room_access(room, account.user().as_str())
+        .await
+    {
+        Ok(Some(access)) if access.member => access,
+        Ok(_) => {
+            return Err(refused(
+                StatusCode::NOT_FOUND,
+                "no-such-room",
+                "not a member of a followed room",
+            ));
+        }
+        Err(error) => return Err(Refused::store(&error)),
+    };
+    // This server's own asset is read from the store; anything else goes
+    // through the room's hub.
+    if let Some(blob_id) = local_asset_id(&inner.base_url, url) {
+        return match inner.store.asset(&blob_id).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(refused(
+                StatusCode::NOT_FOUND,
+                "no-such-asset",
+                "no such asset",
+            )),
+            Err(error) => Err(Refused::store(&error)),
+        };
+    }
+    let Ok(hub_domain) = Domain::try_from(access.hub_domain) else {
+        tracing::error!(
+            name: "asset_bad_hub_domain",
+            "stored hub domain of a followed room is not a domain"
+        );
+        return Err(Refused::new("serverFail"));
+    };
+    let fetched = if &hub_domain == inner.hub.domain() {
+        inner.hub.fetch_asset(url).await.map(|asset| asset.body)
+    } else {
+        let Some(peers) = inner.hub.peers() else {
+            return Err(refused(
+                StatusCode::NOT_IMPLEMENTED,
+                "not-implemented",
+                "no peer client",
+            ));
+        };
+        match peers.proxy_download(&hub_domain, url).await {
+            Ok(body) => Ok(body),
+            Err(error) => return Err(peer_failed(&hub_domain, &error)),
+        }
+    };
+    fetched.map_err(|error| hub_failed(&error))
+}
+
+/// The stream code of a refusal with `status`.
+fn code_of(status: StatusCode) -> &'static str {
+    match status.as_u16() {
+        400 => "invalidArguments",
+        403 => "forbidden",
+        404 => "notFound",
+        502 => "serverUnavailable",
+        _ => "serverFail",
+    }
+}
+
+/// A refusal of `FetchAsset`, logged at DEBUG with the status the
+/// protocol routes would give it and `why`.
+fn refused(status: StatusCode, kind: &str, why: &str) -> Refused {
+    tracing::debug!(
+        status = status.as_u16(),
+        kind,
+        reason = why,
+        "asset fetch refused"
+    );
+    Refused::new(code_of(status)).with_detail(why)
+}
+
+/// Maps this hub's own fetch failure as the proxyDownload route does
+/// (`crate::http`): `403` refused, `404` no such own asset, `502` the
+/// asset provider failed.
+fn hub_failed(error: &HubError) -> Refused {
+    let (status, kind) = match error {
+        HubError::AssetRefused(_) => (StatusCode::FORBIDDEN, "asset-refused"),
+        HubError::NoSuchAsset => (StatusCode::NOT_FOUND, "no-such-asset"),
+        HubError::AssetFetch(_) | HubError::AssetTooLarge => {
+            (StatusCode::BAD_GATEWAY, "asset-provider-failed")
+        }
+        HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),
+        _ => {
+            tracing::error!(
+                name: "asset_fetch_failed",
+                error = error as &dyn std::error::Error,
+                "asset fetch failed"
+            );
+            return Refused::new("serverFail");
+        }
+    };
+    // The user chose the URL: a refusal or a failing asset provider is
+    // the request's outcome, not this server's failure.
+    tracing::debug!(
+        status = status.as_u16(),
+        error = error as &dyn std::error::Error,
+        "asset fetch refused"
+    );
+    Refused::new(code_of(status)).with_detail(kind)
+}
+
+/// Maps a failed proxyDownload at the peer hub `hub`: its `403` and
+/// `404` pass through, anything else is `502`.
+fn peer_failed(hub: &Domain, error: &PeerError) -> Refused {
+    let (status, kind) = match error {
+        PeerError::Rejected { status: 403, .. } => (StatusCode::FORBIDDEN, "asset-refused"),
+        PeerError::Rejected { status: 404, .. } => (StatusCode::NOT_FOUND, "no-such-asset"),
+        PeerError::Rejected { .. } | PeerError::ResponseTooLarge => {
+            (StatusCode::BAD_GATEWAY, "peer-provider-failed")
+        }
+        _ => {
+            let rejection = RejectionFields::of(error);
+            tracing::error!(
+                name: "asset_peer_failed",
+                peer = %hub,
+                error = error as &dyn std::error::Error,
+                status = rejection.status,
+                "proxyDownload at the room's hub failed"
+            );
+            return Refused::new("serverUnavailable");
+        }
+    };
+    tracing::debug!(
+        peer = %hub,
+        status = status.as_u16(),
+        error = error as &dyn std::error::Error,
+        "proxyDownload at the room's hub refused"
+    );
+    Refused::new(code_of(status)).with_detail(kind)
+}
+
+/// Deletes blobs a lifetime after their upload (decision mimid-1wgh.67;
+/// see the module documentation).
+pub struct BlobSweeper {
+    store: crate::store::Store,
+    clock: Arc<dyn Clock>,
+    lifetime: Duration,
+}
+
+impl std::fmt::Debug for BlobSweeper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobSweeper")
+            .field("lifetime", &self.lifetime)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlobSweeper {
+    /// A sweeper of `store`'s blobs, which deletes each `lifetime` after
+    /// its upload by `clock`.
+    #[must_use]
+    pub fn new(store: crate::store::Store, clock: Arc<dyn Clock>, lifetime: Duration) -> Self {
+        Self {
+            store,
+            clock,
+            lifetime,
+        }
+    }
+
+    /// Deletes every blob uploaded `lifetime` or longer ago, and logs how
+    /// many: one event per sweep, never one per blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error, already logged; nothing is deleted then,
+    /// and the next sweep tries again.
+    pub async fn sweep(&self) -> Result<crate::store::ExpiredBlobs, crate::store::StoreError> {
+        let lifetime_ms = u64::try_from(self.lifetime.as_millis()).unwrap_or(u64::MAX);
+        // Uploaded at or before now - lifetime: expired. A lifetime longer
+        // than the clock's reading expires nothing.
+        let cutoff_ms = self
+            .clock
+            .now_ms()
+            .checked_sub(lifetime_ms)
+            .map_or(0, |oldest_kept| oldest_kept.saturating_add(1));
+        match self.store.delete_blobs_created_before(cutoff_ms).await {
+            Ok(expired) if expired.count > 0 => {
+                tracing::info!(
+                    name: "blob_sweep",
+                    count = expired.count,
+                    octets = expired.octets,
+                    "expired blobs deleted"
+                );
+                Ok(expired)
+            }
+            Ok(expired) => {
+                tracing::debug!(name: "blob_sweep", count = 0, "no expired blobs");
+                Ok(expired)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    name: "blob_sweep_failed",
+                    error = &error as &dyn std::error::Error,
+                    "expired blobs not deleted; the next sweep retries"
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// Sweeps now and then every [`BLOB_SWEEP_INTERVAL`], until the task
+    /// is aborted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside a Tokio runtime.
+    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(BLOB_SWEEP_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                // A failure is logged in sweep and retried next tick.
+                let _ = self.sweep().await;
+            }
+        })
+    }
+}

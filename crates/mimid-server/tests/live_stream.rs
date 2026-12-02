@@ -1,11 +1,12 @@
 //! The live stream's route (docs/design/binary-live-stream.md): the
-//! switch, the hello and its token check (the stream's row of the
-//! AGENTS.md boundary table: a wrong identity is refused), the limits and
-//! hostile frames, and the requests that need no MLS group. Scenarios with
-//! groups run through agents in crates/mimid-agent-core/tests/bindings.rs.
+//! hello and its token check (the stream's row of the AGENTS.md boundary
+//! table: a wrong identity is refused), the limits and hostile frames,
+//! and the requests that need no MLS group. Scenarios with groups run in
+//! the `stream_*` tests here and through agents in
+//! crates/mimid-agent-core/tests.
 //!
 //! Oracles: the expected messages are written out from the note's CDDL
-//! and §5.
+//! and its sections on requests and answers.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,9 +24,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::{BearerToken, Store};
+use mimid_server::stream::{self, StreamOptions};
 use tokio_tungstenite::tungstenite::Message;
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -40,17 +41,16 @@ struct Server {
     token: BearerToken,
 }
 
-/// a.example's stack as main.rs wires it, with the live stream `on` or
-/// off, and Alice's account.
-async fn server(on: bool) -> Server {
-    server_pinged(on, Keepalive::default()).await
+/// a.example's stack as main.rs wires it, and Alice's account.
+async fn server() -> Server {
+    server_pinged(Keepalive::default()).await
 }
 
 /// [`server`], offering `keepalive` instead of the deployed pair, so the
 /// keepalive tests take seconds rather than minutes (decision
 /// mimid-1wgh.133, bead mimid-mm42). The pair is what the provider offers
 /// and what it probes a client that states none on.
-async fn server_pinged(on: bool, keepalive: Keepalive) -> Server {
+async fn server_pinged(keepalive: Keepalive) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let domain = Domain::try_from("a.example".to_owned()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -92,16 +92,15 @@ async fn server_pinged(on: bool, keepalive: Keepalive) -> Server {
         .unwrap();
     let account = store.create_account(&domain, ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
-    let mut options = JmapOptions::default();
-    options.live_stream = on;
+    let mut options = StreamOptions::default();
     options.live_keepalive = keepalive;
     options.message_retention = Some(3600);
     // Two KeyMaterial/fetch calls, then one an hour (bead mimid-e64f.21).
-    options.key_material_limit = Some(mimid_server::jmap::rate::RateLimit {
+    options.key_material_limit = Some(mimid_server::stream::rate::RateLimit {
         burst: 2,
         refill_ms: 3_600_000,
     });
-    let jmap = jmap::router(
+    let stream = stream::router(
         &base,
         store.clone(),
         Arc::clone(&hub),
@@ -109,7 +108,7 @@ async fn server_pinged(on: bool, keepalive: Keepalive) -> Server {
         options,
     )
     .unwrap();
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         dir,
@@ -147,15 +146,13 @@ impl Server {
                     hello.max_message_bytes,
                     mimid_live::MAX_MESSAGE_BYTES as u64
                 );
-                // findings log F10, bead mimid-e64f.18: 4 MiB less 64 KiB,
-                // as the JMAP capability states it.
+                // findings log F10, bead mimid-e64f.18: 4 MiB less 64 KiB.
                 assert_eq!(hello.max_mls_object_size, Some(4_128_768));
                 // Decision mimid-1wgh.82: as the options give it.
                 assert_eq!(hello.message_retention, Some(3600));
                 // Bead mimid-e64f.22: the default maxClients.
                 assert_eq!(hello.max_clients, Some(10));
-                // Clean-room finding C4: 365 days and an hour, as the JMAP
-                // capability states it.
+                // Clean-room finding C4: 365 days and an hour.
                 assert_eq!(hello.max_key_package_lifetime, Some(31_539_600));
             }
             other => panic!("no ProviderHello: {other:?}"),
@@ -238,90 +235,32 @@ async fn expect_error(socket: &mut Socket, id: Option<u64>, code: &str, closed: 
     }
 }
 
+/// The stream is always served (decision mimid-1wgh.177), at the same
+/// address as the MIMI protocol routes: the directory document and
+/// `/mimid/live` answer on the one listener, as main.rs merges them, and
+/// the stream needs no client certificate.
 #[tokio::test]
-async fn the_route_exists_only_when_switched_on() {
-    let off = server(false).await;
-    let refused = tokio_tungstenite::connect_async(off.url()).await;
-    match refused {
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-            assert_eq!(response.status(), 404);
-        }
-        other => panic!("expected 404, got {:?}", other.map(|_| ())),
-    }
-    let on = server(true).await;
-    on.open().await;
-}
-
-/// The Session lists the stream under its vendor capability, with the
-/// URL the stream answers at, only with the stream on (Mark 2026-11-21 on
-/// decision mimid-1wgh.77), and a request may name it in `using` only
-/// then. The stream itself needs no Session: the other tests here never
-/// read one.
-#[tokio::test]
-async fn the_session_lists_the_stream_only_when_switched_on() {
-    let client = reqwest::Client::new();
-    for on in [true, false] {
-        let server = server(on).await;
-        let session = client
-            .get(format!("{}/.well-known/jmap", server.base))
-            .bearer_auth(server.token.expose_secret())
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-        let session: serde_json::Value = serde_json::from_slice(&session).unwrap();
-        let capability = &session["capabilities"][mimid_live::SESSION_CAPABILITY];
-        let api = client
-            .post(format!("{}/jmap/api", server.base))
-            .bearer_auth(server.token.expose_secret())
-            .header("content-type", "application/json")
-            .body(
-                serde_json::json!({
-                    "using": ["urn:ietf:params:jmap:core", mimid_live::SESSION_CAPABILITY],
-                    "methodCalls": [],
-                })
-                .to_string(),
-            )
-            .send()
-            .await
-            .unwrap();
-        if on {
-            assert_eq!(
-                capability,
-                &serde_json::json!({"url": server.url()}),
-                "{session}"
-            );
-            assert_eq!(
-                mimid_live::SESSION_CAPABILITY,
-                "tag:reviewcommit.com,2026:mimid:live"
-            );
-            // The advertised URL is the one the stream answers at.
-            let url = capability["url"].as_str().unwrap().to_owned();
-            let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-            send(&mut socket, &hello(&server.token.expose_secret())).await;
-            assert!(matches!(
-                receive(&mut socket, None).await,
-                Some(ProviderMessage::Hello(_))
-            ));
-            assert_eq!(api.status(), 200);
-        } else {
-            assert!(capability.is_null(), "{session}");
-            assert_eq!(api.status(), 400);
-            let problem: serde_json::Value =
-                serde_json::from_slice(&api.bytes().await.unwrap()).unwrap();
-            assert_eq!(
-                problem["type"],
-                "urn:ietf:params:jmap:error:unknownCapability"
-            );
-        }
-    }
+async fn the_stream_is_served_beside_the_protocol_routes() {
+    let server = server().await;
+    let directory = reqwest::get(format!(
+        "{}{}",
+        server.base,
+        mimid_server::directory::DIRECTORY_PATH
+    ))
+    .await
+    .unwrap();
+    assert_eq!(directory.status(), 200);
+    let url = server.url();
+    assert!(
+        url.starts_with(&server.base.replacen("http", "ws", 1)),
+        "{url}"
+    );
+    server.open().await;
 }
 
 #[tokio::test]
 async fn a_wrong_malformed_or_revoked_token_is_refused_alike() {
-    let server = server(true).await;
+    let server = server().await;
     // Never issued, and well formed.
     for token in [
         "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
@@ -354,7 +293,7 @@ async fn a_wrong_malformed_or_revoked_token_is_refused_alike() {
 /// stays open.
 #[tokio::test]
 async fn revoking_a_token_by_id_closes_its_idle_connections() {
-    let server = server(true).await;
+    let server = server().await;
     let account = server
         .store
         .account_for_token(&server.token)
@@ -394,7 +333,7 @@ async fn revoking_a_token_by_id_closes_its_idle_connections() {
 
 #[tokio::test]
 async fn the_hello_comes_first_and_once() {
-    let server = server(true).await;
+    let server = server().await;
     let mut socket = server.connect().await;
     send(&mut socket, &request(1, Op::ListChats)).await;
     expect_error(&mut socket, None, code::BAD_MESSAGE, true).await;
@@ -414,7 +353,7 @@ async fn the_hello_comes_first_and_once() {
 
 #[tokio::test]
 async fn a_text_frame_closes_the_connection() {
-    let server = server(true).await;
+    let server = server().await;
     let mut socket = server.open().await;
     socket.send(Message::Text("{}".into())).await.unwrap();
     expect_error(&mut socket, None, code::BAD_MESSAGE, true).await;
@@ -422,7 +361,7 @@ async fn a_text_frame_closes_the_connection() {
 
 #[tokio::test]
 async fn frames_past_the_limits_are_refused_and_at_them_accepted() {
-    let server = server(true).await;
+    let server = server().await;
     // An Upload at maxMessageBytes is read; one byte more is tooLarge.
     let upload = |len: usize| {
         let empty = request(
@@ -489,7 +428,7 @@ async fn frames_past_the_limits_are_refused_and_at_them_accepted() {
         3,
         Op::Send {
             room: "mimi://a.example/r/x".to_owned(),
-            message: vec![0; mimid_server::jmap::MAX_MLS_OBJECT_SIZE + 1],
+            message: vec![0; mimid_server::stream::MAX_MLS_OBJECT_SIZE + 1],
             silent: None,
         },
     );
@@ -513,7 +452,7 @@ async fn frames_past_the_limits_are_refused_and_at_them_accepted() {
 
 #[tokio::test]
 async fn a_request_that_does_not_decode_is_bad_message_with_its_id() {
-    let server = server(true).await;
+    let server = server().await;
     let mut socket = server.open().await;
     // {"t": "Teleport", "v": 2, "id": 5}
     let mut frame = vec![0xa3, 0x61, b't', 0x68];
@@ -534,8 +473,8 @@ async fn a_request_that_does_not_decode_is_bad_message_with_its_id() {
 }
 
 #[tokio::test]
-async fn subscribe_without_messages_gives_the_jmap_state() {
-    let server = server(true).await;
+async fn subscribe_without_messages_gives_the_message_state() {
+    let server = server().await;
     let mut socket = server.open().await;
     send(
         &mut socket,
@@ -604,8 +543,8 @@ async fn subscribe_without_messages_gives_the_jmap_state() {
 }
 
 #[tokio::test]
-async fn requests_are_answered_by_the_jmap_core_functions() {
-    let server = server(true).await;
+async fn requests_are_answered_by_the_operations() {
+    let server = server().await;
     let mut socket = server.open().await;
     send(&mut socket, &request(1, Op::ListKeyPackages)).await;
     match receive(&mut socket, Some(OpKind::ListKeyPackages)).await {
@@ -710,7 +649,7 @@ async fn subscribe_from_before_a_deletion_cannot_resume() {
     use mimid_server::store::{FanoutKind, NewFanout};
     use sha2::{Digest, Sha256};
     const DEN: &str = "mimi://c.example/r/den";
-    let server = server(true).await;
+    let server = server().await;
     let c = Domain::try_from("c.example".to_owned()).unwrap();
     assert!(
         server
@@ -793,74 +732,32 @@ async fn replay(socket: &mut Socket) -> (Vec<String>, String) {
     }
 }
 
-/// Bead mimid-e64f.21: past the account's KeyMaterial/fetch limit, both
-/// bindings answer `rateLimited` with `retryAfter`, from one bucket the
-/// account shares between them. Oracle: draft-atwood-jmap-chat-mimi-00
-/// §capability (jmap-chat-spec 43ee02c) and the limit the server was
-/// given (2, then one an hour).
+/// Bead mimid-e64f.21: past the account's key material limit, the
+/// stream answers `rateLimited` with `retryAfter`, before the request is
+/// checked. Oracle: draft-atwood-jmap-chat-mimi-00 §capability
+/// (jmap-chat-spec 43ee02c) and the limit the server was given (2, then
+/// one an hour).
 #[tokio::test]
-async fn key_material_over_the_limit_is_rate_limited_on_both_bindings() {
-    let server = server(true).await;
-    let client = reqwest::Client::new();
-    let session: serde_json::Value = client
-        .get(format!("{}/.well-known/jmap", server.base))
-        .bearer_auth(server.token.expose_secret())
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .map(|b| serde_json::from_slice(&b).unwrap())
-        .unwrap();
-    let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat:mimi"].clone();
-    let fetch = || async {
-        let answer: serde_json::Value = client
-            .post(format!("{}/jmap/api", server.base))
-            .bearer_auth(server.token.expose_secret())
-            .header("content-type", "application/json")
-            .body(
-                serde_json::json!({
-                    "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat:mimi"],
-                    "methodCalls": [["KeyMaterial/fetch", {
-                        "accountId": account,
-                        "roomId": "mimi://a.example/r/x",
-                        "request": "AAAA",
-                    }, "c"]],
-                })
-                .to_string(),
-            )
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .map(|b| serde_json::from_slice(&b).unwrap())
-            .unwrap();
-        answer["methodResponses"][0].clone()
-    };
-    // Within the limit, the call is checked as before.
-    for _ in 0..2 {
-        let answer = fetch().await;
-        assert_eq!(answer[1]["type"], "invalidArguments", "{answer}");
-    }
-    let answer = fetch().await;
-    assert_eq!(answer[0], "error", "{answer}");
-    assert_eq!(answer[1]["type"], "rateLimited", "{answer}");
-    let retry_after = answer[1]["retryAfter"].as_u64().unwrap();
-    assert!((3599..=3600).contains(&retry_after), "{answer}");
-
+async fn key_material_over_the_limit_is_rate_limited() {
+    let server = server().await;
     let mut socket = server.open().await;
-    send(
-        &mut socket,
-        &request(
-            7,
+    let fetch = |id| {
+        request(
+            id,
             Op::FetchKeyMaterial {
                 room: "mimi://a.example/r/x".to_owned(),
                 request: vec![0; 3],
             },
-        ),
-    )
-    .await;
+        )
+    };
+    // Within the limit, the request is checked as before.
+    for id in 1..=2 {
+        send(&mut socket, &fetch(id)).await;
+        expect_error(&mut socket, Some(id), code::INVALID_ARGUMENTS, false).await;
+    }
+    // A second connection of the account shares its bucket.
+    let mut socket = server.open().await;
+    send(&mut socket, &fetch(7)).await;
     match receive(&mut socket, Some(OpKind::FetchKeyMaterial)).await {
         Some(ProviderMessage::Error(error)) => {
             assert_eq!(error.id, Some(7));
@@ -898,7 +795,7 @@ fn probe_pair() -> Keepalive {
 /// hangs this test rather than failing it on a loaded machine.
 #[tokio::test]
 async fn a_quiet_connection_that_states_no_keepalive_is_pinged() {
-    let server = server_pinged(true, probe_pair()).await;
+    let server = server_pinged(probe_pair()).await;
     let mut socket = server.open().await;
     loop {
         match socket.next().await {
@@ -924,7 +821,7 @@ async fn a_quiet_connection_that_states_no_keepalive_is_pinged() {
 /// only a provider pacing itself by the client's pair meets it.
 #[tokio::test]
 async fn a_connection_is_probed_on_the_pair_it_stated() {
-    let server = server_pinged(true, Keepalive::default()).await;
+    let server = server_pinged(Keepalive::default()).await;
     let mut socket = server.connect().await;
     send(
         &mut socket,
@@ -959,7 +856,7 @@ async fn a_connection_is_probed_on_the_pair_it_stated() {
 #[tokio::test]
 async fn a_connection_that_answers_no_ping_is_closed() {
     let pair = probe_pair();
-    let server = server_pinged(true, pair).await;
+    let server = server_pinged(pair).await;
     let mut socket = server.open().await;
     tokio::time::sleep(pair.max_idle() * 2).await;
     loop {
@@ -981,7 +878,7 @@ async fn a_hello_whose_keepalive_leaves_no_room_is_refused() {
     use mimid_live::cbor::{Value, encode};
 
     let text = |t: &str| Value::Text(t.to_owned());
-    let server = server(true).await;
+    let server = server().await;
     // Three times the interval at the idle tolerance, one second more
     // than that (the pair of bead mimid-f9x4.1, which leaves a prober no
     // legal base period), a pair of ones, and a zero interval.
