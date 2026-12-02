@@ -1936,7 +1936,14 @@ mimid states `minIntervalSeconds` 30 and `maxIdleSeconds` 120 at both
 ends (INVENTED, NOT FROM SPEC). 15 × 30 = 450 is under 4 × 120 = 480. P
 is 39.999 seconds, so the longest interval is 48 seconds, under the 60
 seconds after which deployed NATs and load balancers reap an idle TCP
-connection; a dead connection is noticed within two minutes.
+connection. A dead connection is noticed between 120 and 168 seconds
+after the far end was last heard, not within two minutes: the prober
+closes at the end of the first quiet period by which two probes have
+gone unanswered and 120 seconds have passed (Section 13.3). Each
+interval is 32 to 48 seconds, so that is the third or the fourth. Three
+take at most 144 seconds, and a fourth is waited only when three took
+under 120, so it ends before 120 + 48 = 168; four take at least 128, so
+there is never a fifth.
 
 ## 14. CDDL
 

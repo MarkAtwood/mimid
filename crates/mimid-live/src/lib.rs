@@ -103,7 +103,8 @@ pub const PING_AFTER: Duration = Duration::from_secs(30);
 /// pace itself by: [`keepalive::PACING_FLOOR_NUMERATOR`] times
 /// [`PING_AFTER`] is 450, under the 480 that is
 /// [`keepalive::PACING_FLOOR_DENOMINATOR`] times this, so a dead carrier
-/// is noticed within two minutes rather than within one. The probe
+/// is noticed 120 to 168 seconds after it was last heard (the arithmetic
+/// is in docs/design/binary-live-stream.md §13.4). The probe
 /// cadence stays under the 60 seconds where a NAT reaps an idle carrier:
 /// the period [`Keepalive::period`] picks here is just under 40 seconds
 /// and the jitter takes it to at most 48.
