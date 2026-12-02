@@ -29,6 +29,8 @@
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it |
+//! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) |
+//! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
 //! here and in INVITE.
@@ -37,10 +39,11 @@
 //!
 //! - English only.
 //! - Rooms are made with JOIN and left with PART (§7.1), so the service
-//!   has no `create` or `leave`; reports and removing participants have
-//!   no command in v1.
+//!   has no `create` or `leave`.
+//! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
+//!   neither MIMI operation carries one.
 
-use crate::command::Who;
+use crate::command::{TakeOut, TakeOutError, Who};
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
 use crate::names::SERVICE_NICK;
@@ -122,6 +125,10 @@ pub(crate) const HELP: &[&str] = &[
     "  whoami        which agent this is: your user, your provider, where its",
     "                state lives, and which binding it speaks",
     "  sync          sync now, and say what the last one did",
+    "  remove #channel <nick> [<reason>]  take someone out of the room, as",
+    "                KICK does: only a new invite brings them back",
+    "  kick #channel <nick> [<reason>]  take someone's devices out of the room;",
+    "                they stay a participant, and their devices can rejoin",
     "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
     "                as abusive; <reason> is a number 0-255, then free text",
     "  xdcc list [#channel]  number the newest attachments, here or in one",
@@ -136,7 +143,8 @@ pub(crate) const HELP: &[&str] = &[
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "Rooms: JOIN #name hosts a new room; PART leaves a room for good;",
-    "INVITE <user> #channel invites someone; TOPIC #channel :text sets the",
+    "INVITE <user> #channel invites someone; KICK #channel <nick> removes",
+    "someone from the room; TOPIC #channel :text sets the",
     "room's subject, if your role may. No private messages.",
 ];
 
@@ -171,6 +179,34 @@ impl Session {
                 );
             }
             Err(error) => self.service_says(&format!("password add failed: {error}")),
+        }
+    }
+
+    /// `remove` or `kick` (`command`) of `nicks` from `channel`, through
+    /// [`Session::take_out`] (decision mimid-1wgh.182).
+    async fn take_out_service(&mut self, command: &str, channel: &str, nicks: &str) {
+        let how = if command == "kick" {
+            TakeOut::Kick
+        } else {
+            TakeOut::Remove
+        };
+        match self.take_out(channel, nicks, how).await {
+            Ok(()) if command == "kick" => self.service_says(&format!(
+                "kicked {nicks} from {channel}: their devices left; they stay a participant \
+                 and their devices can rejoin"
+            )),
+            Ok(()) => self.service_says(&format!(
+                "removed {nicks} from {channel}: only a new invite brings them back"
+            )),
+            Err(TakeOutError::NoChannel) => {
+                self.service_says(&format!("{channel}: no such channel here"));
+            }
+            Err(TakeOutError::NoNick(nick)) => self.service_says(&format!(
+                "{nick} is no nick here; give a nick or a user URI (mimi://<domain>/u/<name>)"
+            )),
+            Err(TakeOutError::Failed(error)) => {
+                self.service_says(&format!("{command} {nicks} from {channel} failed: {error}"));
+            }
         }
     }
 
@@ -434,6 +470,17 @@ impl Session {
             }
             ("report", None) => {
                 self.service_says("usage: report #channel <msgid>... [<reason 0-255>] [<note>]")
+            }
+            // Decision mimid-1wgh.182: `remove` is KICK, and `kick` keeps
+            // the MIMI kick, which KICK no longer does, an IRC route. A
+            // reason after the nick is taken and not sent: neither MIMI
+            // operation has a field for one.
+            ("remove" | "kick", Some(channel)) => match words.next() {
+                Some(nicks) => self.take_out_service(&command, channel, nicks).await,
+                None => self.service_says(&format!("usage: {command} #channel <nick> [<reason>]")),
+            },
+            ("remove" | "kick", None) => {
+                self.service_says(&format!("usage: {command} #channel <nick> [<reason>]"));
             }
             // Bead mimid-i0id.9: IRC has no attachment story, and DCC is
             // not it; the agent already serves the blob over its loopback

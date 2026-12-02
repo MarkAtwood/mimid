@@ -3462,8 +3462,9 @@ async fn monitor_refuses_a_list_past_its_bound() {
 /// group this user shares, not that they are present, and not that they
 /// are a participant (bead mimid-1wgh.140.5; decision mimid-1wgh.146).
 ///
-/// Oracle: `KICK` takes bob's devices out of the group and leaves him a
-/// participant (`Store::kick`), so after it `NAMES #lobby` still lists
+/// Oracle: the service's `kick` takes bob's devices out of the group and
+/// leaves him a participant (`Store::kick`; decision mimid-1wgh.182), so
+/// after it `NAMES #lobby` still lists
 /// bob's nick while MONITOR reports him offline. The 731 is also proof
 /// that the count reached the front end on the committer's own side,
 /// where no event reports the membership change. The second connection
@@ -3496,7 +3497,8 @@ async fn monitor_reports_reachability_not_participation() {
     assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
 
     // The kick removes his devices and leaves him a participant.
-    a.send(&format!("KICK #lobby {BOB_NICK}")).await;
+    a.send(&format!("PRIVMSG mimid :kick #lobby {BOB_NICK}"))
+        .await;
     let offline = a.until_command("731").await;
     assert_eq!(offline.params, [ALICE_NICK, BOB_NICK]);
     a.send("NAMES #lobby").await;
@@ -3526,6 +3528,166 @@ async fn monitor_reports_reachability_not_participation() {
         "{:#?}",
         quiet.seen
     );
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// The nicks of the NAMES reply to `NAMES channel`, prefixes stripped.
+async fn names_of(irc: &mut Irc, channel: &str) -> Vec<String> {
+    irc.send(&format!("NAMES {channel}")).await;
+    let mut names = Vec::new();
+    loop {
+        let m = irc.line().await;
+        match m.command.as_str() {
+            "353" if m.params[2] == channel => names.extend(
+                m.text()
+                    .split(' ')
+                    .map(|n| n.trim_start_matches(['@', '+']).to_owned()),
+            ),
+            "366" if m.params[1] == channel => return names,
+            _ => {}
+        }
+    }
+}
+
+/// Waits for the PART of `channel` by `mask`, unless one was read
+/// already while waiting for something else.
+async fn parted(irc: &mut Irc, mask: &str, channel: &str) {
+    let part = |m: &Msg| m.command == "PART" && m.source == mask && m.params[0] == channel;
+    if !irc.seen.iter().any(part) {
+        irc.until(&format!("{mask}'s PART of {channel}"), part)
+            .await;
+    }
+}
+
+/// Oracle: decision mimid-1wgh.182 (bead mimid-1wgh.177.1.17). `KICK`
+/// takes the user off the room's participant list and all their clients
+/// out of the group (room-policy-04 §8.1.2 `canRemoveParticipant`,
+/// `Agent::remove`), as an IRC user expects of KICK: bob leaves NAMES,
+/// alice sees him PART, and bob's own client sees itself PART.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kick_takes_the_user_off_the_participant_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &[]).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    a.until("bob's JOIN", |m| {
+        m.command == "JOIN" && m.source == BOB_MASK
+    })
+    .await;
+
+    // The participant list is read again before the answer, so NAMES
+    // right after it already leaves bob out.
+    a.send(&format!("KICK #lobby {BOB_NICK} :bye")).await;
+    let said = a
+        .until("the answer", |m| {
+            m.command == "NOTICE" && m.text().starts_with("mimid: ")
+        })
+        .await;
+    let names = names_of(&mut a, "#lobby").await;
+    assert!(
+        !names.iter().any(|n| n == BOB_NICK),
+        "no longer a participant: {names:?}; {}",
+        said.raw
+    );
+    assert!(names.iter().any(|n| n == ALICE_NICK), "{names:?}");
+    parted(&mut a, BOB_MASK, "#lobby").await;
+    parted(&mut b, BOB_MASK, "#lobby").await;
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// Oracle: decision mimid-1wgh.182. The service's `remove` does what
+/// `KICK` does; a member whose role lacks room-policy-04 §8.1.2
+/// `canRemoveParticipant` and `canKick` is refused by KICK and by both
+/// service commands, and nothing changes; a channel or nick not known
+/// here is refused before anything is sent: 403 and 401 to KICK, a
+/// NOTICE from the service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_remove_matches_kick_and_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &[]).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    a.until("bob's JOIN", |m| {
+        m.command == "JOIN" && m.source == BOB_MASK
+    })
+    .await;
+
+    // bob is a member, not an admin: each way of taking alice out is
+    // refused, and she stays.
+    b.send(&format!("KICK #lobby {ALICE_NICK}")).await;
+    let refused = b
+        .until("the refusal", |m| {
+            m.command == "NOTICE" && m.text().starts_with("mimid: removing")
+        })
+        .await;
+    assert!(refused.text().contains(ALICE_NICK), "{}", refused.raw);
+    for command in ["remove", "kick"] {
+        b.send(&format!("PRIVMSG mimid :{command} #lobby {ALICE_NICK}"))
+            .await;
+        let said = service_says(&mut b).await;
+        assert!(said.contains("failed"), "{command}: {said}");
+    }
+    let names = names_of(&mut b, "#lobby").await;
+    assert!(names.iter().any(|n| n == ALICE_NICK), "{names:?}");
+
+    // What is not known here is refused before anything is sent.
+    a.send(&format!("KICK #nowhere {BOB_NICK}")).await;
+    let m = a.until_command("403").await;
+    assert_eq!(m.params, [ALICE_NICK, "#nowhere", "No such channel"]);
+    a.send("KICK #lobby nobody-here").await;
+    let m = a.until_command("401").await;
+    assert_eq!(
+        m.params,
+        [ALICE_NICK, "nobody-here", "No such nick/channel"]
+    );
+    a.send("KICK #lobby").await;
+    let m = a.until_command("461").await;
+    assert_eq!(m.params[1], "KICK");
+    for command in ["remove", "kick"] {
+        a.send(&format!("PRIVMSG mimid :{command} #nowhere {BOB_NICK}"))
+            .await;
+        let said = service_says(&mut a).await;
+        assert!(said.contains("no such channel"), "{command}: {said}");
+        a.send(&format!("PRIVMSG mimid :{command} #lobby nobody-here"))
+            .await;
+        let said = service_says(&mut a).await;
+        assert!(said.contains("is no nick here"), "{command}: {said}");
+        a.send(&format!("PRIVMSG mimid :{command} #lobby")).await;
+        let said = service_says(&mut a).await;
+        assert!(said.starts_with(&format!("usage: {command} ")), "{said}");
+    }
+    let names = names_of(&mut a, "#lobby").await;
+    assert!(names.iter().any(|n| n == BOB_NICK), "{names:?}");
+
+    // alice, the room's admin, removes bob through the service: as KICK.
+    a.send(&format!("PRIVMSG mimid :remove #lobby {BOB_NICK} spam"))
+        .await;
+    let said = service_says(&mut a).await;
+    assert!(said.contains("removed"), "{said}");
+    let names = names_of(&mut a, "#lobby").await;
+    assert!(!names.iter().any(|n| n == BOB_NICK), "{names:?}");
+    parted(&mut a, BOB_MASK, "#lobby").await;
+    parted(&mut b, BOB_MASK, "#lobby").await;
 
     bob.stop().await;
     alice.stop().await;

@@ -44,7 +44,9 @@
 //!   TOPIC line comes with the room's change. A role without
 //!   room-policy-04 `canChangeRoomSubject` gets 482, any other failure a
 //!   NOTICE saying why.
-//! - `KICK`, `INVITE` (nick, user URI or `user@domain`, §7.15), `NAMES`,
+//! - `KICK` (a removal from the participant list, as the service's
+//!   `remove`; decision mimid-1wgh.182), `INVITE` (nick, user URI or
+//!   `user@domain`, §7.15), `NAMES`,
 //!   `LIST`, `WHO` (always ends 315), `WHOIS` (always ends 318, 330 giving
 //!   the user URI as the account), `ISON`, `USERHOST`,
 //!   `AWAY` (305, 306), `MOTD` (422), `PING`, `PONG`, `QUIT`, `CAP`.
@@ -445,6 +447,31 @@ pub(crate) enum Who {
     Service,
     /// Not a nick given here, nor a user URI.
     Unknown,
+}
+
+/// How [`Session::take_out`] takes users out of a room (decision
+/// mimid-1wgh.182).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TakeOut {
+    /// Off the participant list, every client with them, in one Commit
+    /// each: room-policy-04 §8.1.2 `canRemoveParticipant`. `KICK` and the
+    /// service's `remove`.
+    Remove,
+    /// Every client out of the group, the user still a participant:
+    /// room-policy-04 §8.1.2 `canKick`. The service's `kick`.
+    Kick,
+}
+
+/// Why [`Session::take_out`] took nobody out, or stopped.
+#[derive(Debug)]
+pub(crate) enum TakeOutError {
+    /// No room is shown under that channel name here.
+    NoChannel,
+    /// This name is not a nick given here, nor a user URI.
+    NoNick(String),
+    /// The store's, the agent's or the hub's refusal; the users before
+    /// the one refused stay taken out.
+    Failed(mimid_agent_store::action::ActionError),
 }
 
 impl Session {
@@ -3058,37 +3085,62 @@ impl Session {
         self.numeric("365", &["*", "End of /LINKS list"]);
     }
 
+    /// `KICK <channel> <nick>[,<nick>...] [:<reason>]`: removes each user
+    /// from the room, participant list and clients both, as the service's
+    /// `remove` does (decision mimid-1wgh.182). The reason is not sent:
+    /// a MIMI removal has no field for one.
     async fn kick(&mut self, line: &Line) {
         let (Some(channel), Some(nicks)) = (line.param(0), line.param(1)) else {
             self.numeric("461", &["KICK", "Not enough parameters"]);
             return;
         };
-        let Some(key) = self.shown_room(channel) else {
-            self.numeric("403", &[channel, "No such channel"]);
-            return;
-        };
+        match self.take_out(channel, nicks, TakeOut::Remove).await {
+            Ok(()) => self.server_notice(&format!(
+                "mimid: {nicks} removed from {channel}; only a new invite brings them back"
+            )),
+            Err(TakeOutError::NoChannel) => self.numeric("403", &[channel, "No such channel"]),
+            Err(TakeOutError::NoNick(nick)) => {
+                self.numeric("401", &[&nick, "No such nick/channel"]);
+            }
+            Err(TakeOutError::Failed(error)) => {
+                self.server_notice(&format!("mimid: removing {nicks} from {channel}: {error}"));
+            }
+        }
+    }
+
+    /// Takes the users `nicks` (comma-separated nicks or user URIs) out of
+    /// the room shown as `channel`, as `how` says: the shared part of
+    /// `KICK` and the service's `remove` and `kick` (decision
+    /// mimid-1wgh.182). Nothing is sent unless every name is known.
+    pub(crate) async fn take_out(
+        &mut self,
+        channel: &str,
+        nicks: &str,
+        how: TakeOut,
+    ) -> Result<(), TakeOutError> {
+        let key = self.shown_room(channel).ok_or(TakeOutError::NoChannel)?;
         let mut users = Vec::new();
         for nick in nicks.split(',').filter(|n| !n.is_empty()) {
             match self.who(nick) {
                 Who::User(uri) => users.push(uri),
-                _ => {
-                    self.numeric("401", &[nick, "No such nick/channel"]);
-                    return;
-                }
+                _ => return Err(TakeOutError::NoNick(nick.to_owned())),
             }
+        }
+        if users.is_empty() {
+            return Err(TakeOutError::NoNick(nicks.to_owned()));
         }
         let store = self.store();
-        match store.kick(&key, &users).await {
-            Ok(()) => {
-                self.server_notice(&format!(
-                    "mimid: {nicks}'s devices were removed from {channel}; they stay a participant"
-                ));
-                self.save().await;
+        let result = match how {
+            TakeOut::Remove => {
+                let mut changes = MemberChanges::new();
+                changes.remove = users;
+                store.change_members(&key, &changes).await
             }
-            Err(error) => {
-                self.server_notice(&format!("mimid: kicking {nicks} from {channel}: {error}"))
-            }
-        }
+            TakeOut::Kick => store.kick(&key, &users).await,
+        };
+        result.map_err(TakeOutError::Failed)?;
+        self.save().await;
+        Ok(())
     }
 
     async fn invite(&mut self, line: &Line) {

@@ -165,8 +165,11 @@
 //!   octets 005 advertises as `LINELEN`.
 //! - A user not seen yet has no nick: a first private message to them
 //!   names them by user URI or `user@domain`.
-//! - `KICK` removes the user's devices from the room (`Store::kick`); they
-//!   stay a participant, so the nick stays in the channel. `MONITOR`
+//! - `KICK` takes the user off the room's participant list, so only a
+//!   new invite brings them back; the MIMI kick, which leaves them a
+//!   participant, is the service's `kick` (decision mimid-1wgh.182).
+//!   The reason a `KICK` gives is not sent: MIMI carries none. After the
+//!   service's `kick` the nick stays in the channel, and `MONITOR`
 //!   then reports that nick offline while `NAMES` still lists it, which
 //!   is the two verbs answering two different questions and not a
 //!   disagreement. Neither is fresher than the last sync.
