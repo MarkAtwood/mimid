@@ -32,9 +32,10 @@ What it is for:
   reason is in §2.
 
 What it is **not**: it is not a binding of any draft, and nothing in it
-goes to a working group. Compare mimid-live, which is a second binding
-of the client-provider operations of draft-atwood-jmap-chat-mimi-00,
-written to find gaps in that draft (decision mimid-1wgh.72): every
+goes to a working group. Compare mimid-live, the protocol between agent
+and provider, whose operations began as a binding of
+draft-atwood-jmap-chat-mimi-00's provider capability, written to find
+gaps in that draft (decisions mimid-1wgh.72, mimid-1wgh.177): every
 message of that stream answers to something someone proposed. Here
 there is nothing to answer to. The whole protocol is INVENTED, NOT FROM
 SPEC, and its only judge is whether a front end is pleasant to write
@@ -148,7 +149,7 @@ front end on another machine is a thing someone may want. It stays
 possible -- `ssh -L`, `socat`, or any other tunnel presents the socket
 where it is needed -- but it is the operator's to arrange, and nothing
 in this protocol knows about it. If that becomes common, the answer is a
-second binding over HTTP, which is what mimid-live already is for the
+second binding over HTTP, as mimid-live is a WebSocket one for the
 other boundary, and not a redesign of this one.
 
 Two practical notes. A socket path on Linux fits in about 108 bytes, so
