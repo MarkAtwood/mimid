@@ -445,8 +445,13 @@ async fn stock_rust_client_chats_through_two_daemons() {
         None,
         Default::default(),
     );
-    b.post(&chat_b, "one more").await;
+    // The stream connects when it is first read, and sends no state at
+    // connection (RFC 8620 §7.3), so the post waits for its first frame,
+    // a ping: a post before then can reach alice's daemon, pushed over the
+    // live stream, before this stream is open to report it.
     let mut seen: Vec<String> = Vec::new();
+    next_frame(&mut again, "the reconnecting stream to open", &mut seen).await;
+    b.post(&chat_b, "one more").await;
     let what = "a StateChange on the reconnecting stream";
     eprintln!("waiting for {what}");
     let frame = loop {

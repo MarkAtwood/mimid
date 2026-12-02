@@ -1,8 +1,9 @@
 //! The canary of AGENTS.md's "secrets never reach logs": a daemon's whole
 //! `tracing` output, at TRACE for the agent crates, through start, served
 //! and refused requests, IRC connections with a right and a wrong `PASS`
-//! and with the token mistyped as `OPER`'s password, sync, the server's
-//! EventSource opened, lost, refused and opened again, and shutdown,
+//! and with the token mistyped as `OPER`'s password, sync, the live
+//! stream to the server opened, lost, refused and opened again (its hello
+//! carries the server token), and shutdown,
 //! contains neither the local token nor the user's token at the server,
 //! nor an app password in any spelling it was used in (as PASS and as a
 //! bearer token) or any SCRAM value, and has the start event with both
@@ -203,7 +204,7 @@ async fn no_token_reaches_the_log() {
     wrong.send("NICK alice").await;
     wrong.send("USER alice 0 * :x").await;
     assert_eq!(wrong.line().await.command, "464");
-    // The server's EventSource, which the agent opens with the server
+    // The live stream to the server, whose hello carries the server
     // token: opened, cut, refused, then opened again.
     server.push.until("stream opened", 1, |p| p.opened()).await;
     server.push.refuse(true);
@@ -239,8 +240,8 @@ async fn no_token_reaches_the_log() {
     assert!(log.contains(&addr.to_string()), "{log}");
     assert!(log.contains(&irc_addr.to_string()), "{log}");
     assert!(log.contains("mimid-agent stopped"), "{log}");
-    assert!(log.contains("following the server's EventSource"), "{log}");
-    assert!(log.contains("the server's EventSource is"), "{log}");
+    // The refused reconnections failed syncs, and were logged as such.
+    assert!(log.contains("sync with the server failed"), "{log}");
     assert!(!log.contains(&token), "the local token is in the log");
     assert!(!log.contains(push_path), "a push endpoint is in the log");
     for part in register_keys.split(';') {

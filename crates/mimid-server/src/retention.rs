@@ -1,12 +1,12 @@
 //! Message retention (decision mimid-1wgh.82; draft-atwood-jmap-chat-mimi-00
 //! §capability `messageRetention`).
 //!
-//! mimid-server keeps the events of its logs, the follower log the JMAP
-//! Messages are read from and the hub log of the rooms it hosts, for
+//! mimid-server keeps the events of its logs, the follower log a
+//! subscription delivers from and the hub log of the rooms it hosts, for
 //! [`DEFAULT_MESSAGE_RETENTION_SECS`] (7 days) after the hub accepted
 //! them, unless the operator sets another interval or `"unlimited"`
-//! (`message_retention_secs` in the configuration file). The mimi
-//! capability and the live stream's `ProviderHello` state the interval as
+//! (`message_retention_secs` in the configuration file). The live
+//! stream's `ProviderHello` states the interval as
 //! `messageRetention`, and leave it out when it is unlimited.
 //!
 //! The [`MessageSweeper`] deletes expired events every

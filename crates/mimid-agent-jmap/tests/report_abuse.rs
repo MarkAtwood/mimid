@@ -44,6 +44,9 @@
 #![forbid(unsafe_code)]
 
 mod common;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -52,8 +55,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use axum::extract::Request;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jmap_server::{Dispatcher, Id, JmapRequest, State};
 use mimi_content::MimiContent;
 use mimi_mls::tls_codec::{Deserialize, Serialize};
@@ -75,9 +76,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, HubRequirements, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -198,18 +199,18 @@ async fn serve(
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let seen = Seen::default();
     let changes = common::Changes::of(&follower);
     let app = router(directory(&base), Arc::clone(&hub), follower)
-        .merge(jmap)
+        .merge(stream_routes)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&seen),
             record_reports,
@@ -227,7 +228,6 @@ async fn serve(
 async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -724,46 +724,16 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
     // 5. Identity: bob's server relays only reports by bob.
     let mut forged = report.clone();
     forged.reporting_user = uri("mimi://b.example/u/mallory");
-    let http = reqwest::Client::new();
-    let api = format!("{}/jmap/api", b.base);
-    let session = http
-        .get(format!("{}/.well-known/jmap", b.base))
-        .bearer_auth(&b.tokens[BOB])
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let session: Value = serde_json::from_slice(&session).unwrap();
-    let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat:mimi"].clone();
-    let body = json!({
-        "using": [
-            "urn:ietf:params:jmap:core",
-            "urn:ietf:params:jmap:chat",
-            "urn:ietf:params:jmap:chat:mimi",
-        ],
-        "methodCalls": [["Room/reportAbuse", {
-            "accountId": account,
-            "roomId": allowed,
-            "report": URL_SAFE_NO_PAD.encode(forged.tls_serialize_detached().unwrap()),
-        }, "c0"]],
-    });
-    let answer = http
-        .post(&api)
-        .bearer_auth(&b.tokens[BOB])
-        .header("content-type", "application/json")
-        .body(body.to_string())
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let answer: Value = serde_json::from_slice(&answer).unwrap();
-    let call = &answer["methodResponses"][0];
-    assert_eq!(call[0], json!("error"), "{answer}");
-    assert_eq!(call[1]["type"], json!("invalidArguments"), "{answer}");
+    // Sent as bob's agent would send it, over bob's live stream with
+    // bob's token; the server checks `reportingUser` before relaying.
+    let mut stream = live::Live::open(&b.base, &b.tokens[BOB]).await;
+    let refused = stream
+        .refused(live::Op::ReportAbuse {
+            room: allowed.clone(),
+            report: forged.tls_serialize_detached().unwrap(),
+        })
+        .await;
+    assert_eq!(refused.code, "invalidArguments", "{refused:?}");
     assert_eq!(a.seen.lock().unwrap().len(), seen_before);
 
     // 6. After a restart of bob's agent and account, the kept frank still

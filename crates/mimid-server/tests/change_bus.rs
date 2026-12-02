@@ -15,7 +15,7 @@ mod common_notify;
 
 use axum::http::StatusCode;
 use common_notify::*;
-use mimid_server::jmap::bus::{Change, ChangeBus};
+use mimid_server::stream::bus::{Change, ChangeBus};
 use tokio::sync::broadcast::error::TryRecvError;
 
 const A: &str = "a.example";

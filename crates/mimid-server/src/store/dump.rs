@@ -27,7 +27,7 @@ use super::{Store, StoreError};
 /// migrations and a new one is added by the same hand that would
 /// classify it. The local listener refuses to serve one of these to a
 /// caller that is not writing it to a file, and logs that it served it.
-pub const KEY_MATERIAL: [&str; 3] = ["hub_secret", "jmap_token", "provider_signing_key"];
+pub const KEY_MATERIAL: [&str; 3] = ["hub_secret", "token", "provider_signing_key"];
 
 /// `name` as an SQLite identifier, which is the only way a name from
 /// `sqlite_master` reaches a statement here.

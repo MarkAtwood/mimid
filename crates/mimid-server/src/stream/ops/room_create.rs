@@ -1,21 +1,20 @@
-//! `Room/create` (draft-atwood-jmap-chat-mimi-00 §Room/create; bead
+//! `CreateRoom` (draft-atwood-jmap-chat-mimi-00 §Room/create; bead
 //! mimid-1wgh.12.4).
 //!
-//! Arguments: `accountId`, `roomId`, `groupInfo` (an MLSMessage of wire
-//! format `mls_group_info`) and `ratchetTree`, both unpadded base64url. The
-//! client built the MLS group alone; this server becomes its hub.
+//! It carries `room`, `groupInfo` (an MLSMessage of wire format
+//! `mls_group_info`) and `ratchetTree`. The client built the MLS group
+//! alone; this server becomes its hub.
 //!
-//! The draft's rules, each `invalidArguments` when broken:
+//! The rules, each `invalidArguments` when broken:
 //!
 //! 1. the GroupInfo verifies and its suite is offered (the hub checks, in
 //!    [`Hub::create_room`]);
 //! 2. the tree matches the GroupInfo and has exactly one leaf, whose
 //!    credential identity is the account's user and whose signature key is
-//!    bound to the account: some KeyPackage the account published used it
-//!    (§KeyPackage/set);
+//!    bound to the account: some KeyPackage the account published used it;
 //! 3. `external_senders` is exactly the hub (the hub checks);
 //! 4. the participant list is exactly the account's user;
-//! 5. `roomId` is `roomIdPrefix` followed by the unpadded lowercase base32
+//! 5. `room` is `roomIdPrefix` followed by the unpadded lowercase base32
 //!    of 16 octets, not hosted here yet, and the room metadata, which is
 //!    optional, names it as its `room_uri` when present (bead
 //!    mimid-1wgh.12.45: a room with metadata requires every member to
@@ -28,7 +27,7 @@
 //!    franking only with `require_franking` (decision mimid-1wgh.52).
 //!
 //! On success the room is hosted, the account's Chat is bound to it, and
-//! the answer is `{accountId, roomId, chatId}`.
+//! the answer is the Chat's id.
 //!
 //! # Limitations
 //!
@@ -36,67 +35,29 @@
 //!   second fails, the room is hosted without a Chat (logged at ERROR, and
 //!   the call is `serverFail`).
 
-use std::sync::Arc;
-
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jmap_server::{CallContext, HandlerFuture, HandlerOutput, JmapError, JmapHandler};
 use mimi_mls::observer::Observer;
 use mimi_protocol::component_id::{PARTICIPANT_LIST, ROOM_METADATA};
-use mimi_protocol::{ParticipantListData, RoomMetaData};
-use serde_json::{Value, json};
-
-use super::Services;
-use crate::follower::key_packages::client_uri;
 use mimi_protocol::components;
+use mimi_protocol::{ParticipantListData, RoomMetaData};
 
+use crate::follower::key_packages::client_uri;
 use crate::hub::{Hub, HubError};
-use crate::jmap::api::Methods;
-use crate::jmap::auth::Account;
-use crate::jmap::bus::{Change, ChangeBus};
 use crate::store::Store;
+use crate::stream::OpError;
+use crate::stream::auth::Account;
+use crate::stream::bus::{Change, ChangeBus};
 
 /// Rules 5 and 6: the octets behind a room ID and a group ID.
 const ID_OCTETS: usize = 16;
 
-/// Registers `Room/create`.
-pub(super) fn register(methods: &mut Methods, services: &Services) {
-    methods.add(
-        "Room/create",
-        Arc::new(Handler {
-            hub: Arc::clone(&services.hub),
-            store: services.store.clone(),
-            bus: services.bus.clone(),
-        }),
-    );
-}
-
-struct Handler {
-    hub: Arc<Hub>,
-    store: Store,
-    bus: ChangeBus,
-}
-
-impl JmapHandler<Account> for Handler {
-    fn call(&self, cx: CallContext<Account>) -> HandlerFuture {
-        let CallContext { args, caller, .. } = cx;
-        let (hub, store, bus) = (Arc::clone(&self.hub), self.store.clone(), self.bus.clone());
-        Box::pin(async move {
-            create(&hub, &store, &bus, &caller, args)
-                .await
-                .map(HandlerOutput::new)
-        })
-    }
-}
-
-fn invalid(why: &str) -> JmapError {
+fn invalid(why: &str) -> OpError {
     tracing::debug!(reason = why, "Room/create refused");
-    JmapError::invalid_arguments(why)
+    OpError::invalid_arguments(why)
 }
 
-fn server_fail(error: &(dyn std::error::Error + 'static)) -> JmapError {
-    tracing::error!(name: "jmap_room_create_failed", error, "Room/create failed");
-    JmapError::server_fail("internal error")
+fn server_fail(error: &(dyn std::error::Error + 'static)) -> OpError {
+    tracing::error!(name: "room_create_failed", error, "Room/create failed");
+    OpError::server_fail("internal error")
 }
 
 /// Whether `text` is the unpadded lowercase RFC 4648 §6 base32 of exactly
@@ -125,58 +86,13 @@ fn is_base32_of(text: &str, octets: usize) -> bool {
     out == octets && bits == 0
 }
 
-fn base64(args: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<u8>, JmapError> {
-    match args.get(key) {
-        Some(Value::String(text)) => URL_SAFE_NO_PAD
-            .decode(text)
-            .map_err(|_| invalid(&format!("{key} is not unpadded base64url"))),
-        _ => Err(invalid(&format!("{key} is required"))),
-    }
-}
-
-async fn create(
-    hub: &Hub,
-    store: &Store,
-    bus: &ChangeBus,
-    caller: &Account,
-    args: Value,
-) -> Result<Value, JmapError> {
-    let Value::Object(args) = args else {
-        return Err(invalid("arguments must be an object"));
-    };
-    let account_id = match args.get("accountId") {
-        Some(Value::String(id)) => id.clone(),
-        _ => return Err(invalid("accountId is required")),
-    };
-    caller
-        .check_account_id(&account_id)
-        .map_err(|_| JmapError::account_not_found())?;
-    let requested_room_id = match args.get("roomId") {
-        Some(Value::String(id)) => id.clone(),
-        _ => return Err(invalid("roomId is required")),
-    };
-    let group_info = base64(&args, "groupInfo")?;
-    let ratchet_tree = base64(&args, "ratchetTree")?;
-    let chat_id = create_core(
-        hub,
-        store,
-        bus,
-        caller,
-        requested_room_id.clone(),
-        &group_info,
-        &ratchet_tree,
-    )
-    .await?;
-    Ok(json!({ "accountId": account_id, "roomId": requested_room_id, "chatId": chat_id }))
-}
-
 /// `Room/create` of `requested_room_id` from `group_info` and
-/// `ratchet_tree`, as both bindings call it: every check, the room at the
+/// `ratchet_tree`, with every check, the room at the
 /// hub, and the creator's Chat, whose id it returns.
 ///
 /// # Errors
 ///
-/// The method's `invalidArguments` and `serverFail`.
+/// The operation's `invalidArguments` and `serverFail`.
 pub(crate) async fn create_core(
     hub: &Hub,
     store: &Store,
@@ -185,7 +101,7 @@ pub(crate) async fn create_core(
     requested_room_id: String,
     group_info: &[u8],
     ratchet_tree: &[u8],
-) -> Result<String, JmapError> {
+) -> Result<String, OpError> {
     super::room_common::check_mls_object("Room/create", "groupInfo", group_info)?;
     super::room_common::check_mls_object("Room/create", "ratchetTree", ratchet_tree)?;
     let (group_info, ratchet_tree) = (group_info.to_vec(), ratchet_tree.to_vec());
@@ -198,7 +114,7 @@ pub(crate) async fn create_core(
             .map_err(|e| {
                 invalid(&format!(
                     "groupInfo and ratchetTree are not a valid group: {}",
-                    crate::jmap::error_chain(&e)
+                    crate::stream::error_chain(&e)
                 ))
             })?
             .observer;
@@ -209,7 +125,7 @@ pub(crate) async fn create_core(
             .map_err(|e| {
                 invalid(&format!(
                     "the group fails the did_webvh rules: {}",
-                    crate::jmap::error_chain(&e)
+                    crate::stream::error_chain(&e)
                 ))
             })?;
 
@@ -251,7 +167,7 @@ pub(crate) async fn create_core(
                 components::decode::<RoomMetaData>(ROOM_METADATA, data).map_err(|e| {
                     invalid(&format!(
                         "the room metadata does not decode: {}",
-                        crate::jmap::error_chain(&e)
+                        crate::stream::error_chain(&e)
                     ))
                 })?;
             if metadata.room_uri.as_str() != requested_room_id {
@@ -301,9 +217,9 @@ pub(crate) async fn create_core(
                 error = &error as &dyn std::error::Error,
                 "Room/create refused by the hub"
             );
-            return Err(JmapError::invalid_arguments(format!(
+            return Err(OpError::invalid_arguments(format!(
                 "the hub refuses this group: {}",
-                crate::jmap::error_chain(&error)
+                crate::stream::error_chain(&error)
             )));
         }
         Err(error) => return Err(server_fail(&error)),
@@ -335,7 +251,7 @@ pub(crate) async fn create_core(
         user_uri: user.to_owned(),
     });
     tracing::info!(
-        name: "jmap_room_created",
+        name: "room_created",
         room_id,
         user,
         "room created"

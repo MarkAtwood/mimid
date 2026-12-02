@@ -1,48 +1,35 @@
-//! What the room methods share (draft-atwood-jmap-chat-mimi-00 §Rooms):
-//! argument checks, the bound-Chat rule, and how a relay failure maps to a
-//! JMAP error (decision JM-6).
-
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jmap_server::JmapError;
-use serde_json::{Map, Value};
+//! What the room operations share (draft-atwood-jmap-chat-mimi-00
+//! §Rooms): the size check, the bound-Chat rule, and how a relay failure
+//! maps to an operation error (decision JM-6).
 
 use crate::follower::FollowerError;
 use crate::follower::relay::RelayError;
-use crate::jmap::MAX_MLS_OBJECT_SIZE;
-use crate::jmap::auth::Account;
 use crate::peer::PeerError;
 use crate::store::Store;
+use crate::stream::auth::Account;
+use crate::stream::{MAX_MLS_OBJECT_SIZE, OpError};
 
-/// The checked common arguments of a room method.
-pub(super) struct RoomCall {
-    pub(super) account_id: String,
-    pub(super) room_id: String,
-    pub(super) args: Map<String, Value>,
-}
-
-pub(crate) fn invalid(method: &'static str, why: &str) -> JmapError {
-    tracing::debug!(method, reason = why, "room method refused");
-    JmapError::invalid_arguments(why)
+pub(crate) fn invalid(method: &'static str, why: &str) -> OpError {
+    tracing::debug!(method, reason = why, "room operation refused");
+    OpError::invalid_arguments(why)
 }
 
 pub(super) fn server_fail(
     method: &'static str,
     error: &(dyn std::error::Error + 'static),
-) -> JmapError {
-    tracing::error!(name: "jmap_room_method_failed", method, error, "room method failed");
-    JmapError::server_fail("internal error")
+) -> OpError {
+    tracing::error!(name: "room_op_failed", method, error, "room operation failed");
+    OpError::server_fail("internal error")
 }
 
 /// Refuses `bytes`, the MLS or MIMI structure argument `name` of
 /// `method`, if it is larger than `maxMlsObjectSize`
-/// ([`MAX_MLS_OBJECT_SIZE`]; findings log F10). Both bindings call it
-/// through the methods' core functions, so they enforce the one limit.
+/// ([`MAX_MLS_OBJECT_SIZE`]; findings log F10).
 pub(crate) fn check_mls_object(
     method: &'static str,
     name: &str,
     bytes: &[u8],
-) -> Result<(), JmapError> {
+) -> Result<(), OpError> {
     if bytes.len() > MAX_MLS_OBJECT_SIZE {
         Err(invalid(
             method,
@@ -51,41 +38,6 @@ pub(crate) fn check_mls_object(
     } else {
         Ok(())
     }
-}
-
-/// Checks `accountId` and reads `roomId`, as every room method does
-/// first.
-fn call_args(method: &'static str, caller: &Account, args: Value) -> Result<RoomCall, JmapError> {
-    let Value::Object(args) = args else {
-        return Err(invalid(method, "arguments must be an object"));
-    };
-    let account_id = match args.get("accountId") {
-        Some(Value::String(id)) => id.clone(),
-        _ => return Err(invalid(method, "accountId is required")),
-    };
-    caller
-        .check_account_id(&account_id)
-        .map_err(|_| JmapError::account_not_found())?;
-    let room_id = match args.get("roomId") {
-        Some(Value::String(room_id)) => room_id.clone(),
-        _ => return Err(invalid(method, "roomId is required")),
-    };
-    Ok(RoomCall {
-        account_id,
-        room_id,
-        args,
-    })
-}
-
-/// Checks `accountId` and reads `roomId`; the method's core function
-/// checks the room ([`require_chat`] or [`require_room_uri`]), so that the
-/// live stream, which calls the core function, gets the same checks.
-pub(super) fn room_call(
-    method: &'static str,
-    caller: &Account,
-    args: Value,
-) -> Result<RoomCall, JmapError> {
-    call_args(method, caller, args)
 }
 
 /// Requires a Chat of `caller`'s account with `room_id`. With `bound`, it
@@ -97,7 +49,7 @@ pub(crate) async fn require_chat(
     caller: &Account,
     room_id: &str,
     bound: bool,
-) -> Result<(), JmapError> {
+) -> Result<(), OpError> {
     let (_, chats) = store
         .projection_chats(caller.user().as_str())
         .await
@@ -124,7 +76,7 @@ pub(crate) async fn require_chat(
 /// Room/update reach a room the account is not in yet
 /// (draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch, §Room/update; bead
 /// mimid-1wgh.12.46).
-pub(crate) fn require_room_uri(method: &'static str, room_id: &str) -> Result<(), JmapError> {
+pub(crate) fn require_room_uri(method: &'static str, room_id: &str) -> Result<(), OpError> {
     if crate::hub::room_uri_domain(room_id).is_some() {
         Ok(())
     } else {
@@ -138,7 +90,7 @@ pub(super) async fn has_bound_chat(
     store: &Store,
     caller: &Account,
     room_id: &str,
-) -> Result<bool, JmapError> {
+) -> Result<bool, OpError> {
     let (_, chats) = store
         .projection_chats(caller.user().as_str())
         .await
@@ -148,25 +100,11 @@ pub(super) async fn has_bound_chat(
         .any(|chat| chat.room_id == room_id && chat.bound))
 }
 
-/// The unpadded base64url argument `key`.
-pub(super) fn bytes(
-    method: &'static str,
-    args: &Map<String, Value>,
-    key: &str,
-) -> Result<Vec<u8>, JmapError> {
-    match args.get(key) {
-        Some(Value::String(text)) => URL_SAFE_NO_PAD
-            .decode(text)
-            .map_err(|_| invalid(method, &format!("{key} is not unpadded base64url"))),
-        _ => Err(invalid(method, &format!("{key} is required"))),
-    }
-}
-
-/// A relay failure as a JMAP error: a hub that does not answer, answers
+/// A relay failure as an operation error: a hub that does not answer, answers
 /// 5xx or has a broken directory is `serverUnavailable`; a 4xx, or a
 /// request the relay refuses as malformed, is `invalidArguments`
 /// (decision JM-6).
-pub(super) fn relay_error(method: &'static str, error: FollowerError) -> JmapError {
+pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError {
     match error {
         FollowerError::Relay(
             RelayError::Peer(error) | RelayError::Hub(crate::hub::HubError::Peer(error)),
@@ -209,7 +147,7 @@ pub(super) fn relay_error(method: &'static str, error: FollowerError) -> JmapErr
             method,
             &format!(
                 "the request is not valid for this room: {}",
-                crate::jmap::error_chain(&error)
+                crate::stream::error_chain(&error)
             ),
         ),
         error => server_fail(method, &error),
@@ -220,13 +158,11 @@ pub(super) fn relay_error(method: &'static str, error: FollowerError) -> JmapErr
 /// asked (the room's hub, or the target user's provider) answered an
 /// error status or could not be reached (clean-room finding C5). The
 /// transport error itself stays in the log: it can name local files.
-pub(crate) fn unavailable(error: &PeerError) -> JmapError {
-    let mut unavailable = JmapError::server_unavailable();
-    unavailable.description = Some(match error {
+pub(crate) fn unavailable(error: &PeerError) -> OpError {
+    OpError::server_unavailable(match error {
         PeerError::Rejected { status, .. } => {
             format!("the provider asked answered HTTP {status}")
         }
         _ => "the provider asked could not be reached".to_owned(),
-    });
-    unavailable
+    })
 }

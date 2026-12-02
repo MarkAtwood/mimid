@@ -348,14 +348,19 @@ impl Write for CaptureWriter {
 }
 
 /// Installs, once per test binary, a global `tracing` subscriber at TRACE
-/// that also receives `log` records, and returns its capture.
+/// that also receives `log` records, and returns its capture. Its filter
+/// is what the binaries make of `RUST_LOG=trace`: TRACE, with the
+/// secret-bearing targets capped
+/// (`mimid_telemetry::logging::cap_secret_bearing`).
 pub fn capture_logs() -> &'static CapturedLogs {
     static CAPTURE: OnceLock<CapturedLogs> = OnceLock::new();
     CAPTURE.get_or_init(|| {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buffer);
         tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                mimid_telemetry::logging::cap_secret_bearing("trace"),
+            ))
             .with_ansi(false)
             .with_writer(move || CaptureWriter(Arc::clone(&writer)))
             .try_init()

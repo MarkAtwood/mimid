@@ -29,9 +29,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -81,15 +81,15 @@ async fn server(dir: &Path) -> (String, String) {
         .unwrap();
     let account = store.create_account(&domain, ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_text, token.expose_secret())
 }
@@ -104,7 +104,6 @@ impl Client {
         let (server_url, token) = server(dir).await;
         let agent = Agent::open(AgentConfig {
             server_url,
-            binding: mimid_agent_core::Binding::Jmap,
             token,
             user_uri: ALICE.to_owned(),
             state_dir: dir.join("alice"),

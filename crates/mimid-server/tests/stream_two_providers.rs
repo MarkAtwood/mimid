@@ -1,25 +1,24 @@
-//! Two providers, clients on JMAP only (bead mimid-1wgh.7.1): a.example
-//! hosts the room and b.example follows it, each a full provider stack on
-//! loopback (`common/providers.rs`, with the JMAP API mounted as `main.rs`
-//! mounts it). The MLS clients are mimi-mls Members, and every request
-//! they make goes through their own provider's JMAP API
-//! (draft-atwood-jmap-chat-mimi-00): KeyPackage/set, Consent/set,
-//! Room/create, KeyMaterial/fetch, Room/update, Room/send, GroupInfo/fetch,
-//! and Message/get and Message/changes to read what arrives.
+//! Two providers, clients on the live stream only (bead mimid-1wgh.7.1):
+//! a.example hosts the room and b.example follows it, each a full
+//! provider stack on loopback (`common/providers.rs`, with the stream
+//! mounted as `main.rs` mounts it). The MLS clients are mimi-mls Members,
+//! and every request they make goes through their own provider's stream
+//! (docs/design/binary-live-stream.md): PublishKeyPackage, CreateConsent,
+//! CreateRoom, FetchKeyMaterial, Update, Send, FetchGroupInfo, and
+//! Subscribe to read what arrives.
 //!
 //! The scenario:
 //!
 //! 1. alice@a and bob@b publish KeyPackages; bob consents to alice.
-//! 2. alice creates the room over JMAP (Room/create with `roomId`); epoch 1.
-//! 3. alice fetches bob's KeyPackage (KeyMaterial/fetch: a's hub asks b),
-//!    adds him (Room/update); bob reads the Welcome from b and joins;
-//!    epoch 2.
-//! 4. alice and bob each send (Room/send) and each reads the other's
-//!    message from their own provider.
-//! 5. bob's second client joins by external Commit: GroupInfo/fetch at b
-//!    (relayed to a's hub), then Room/update at b; epoch 3.
+//! 2. alice creates the room (CreateRoom with `room`); epoch 1.
+//! 3. alice fetches bob's KeyPackage (FetchKeyMaterial: a's hub asks b),
+//!    adds him (Update); bob reads the Welcome from b and joins; epoch 2.
+//! 4. alice and bob each send (Send) and each reads the other's message
+//!    from their own provider.
+//! 5. bob's second client joins by external Commit: FetchGroupInfo at b
+//!    (relayed to a's hub), then Update at b; epoch 3.
 //! 6. alice leaves (protocol-07 §3.5): her Remove of her own client and the
-//!    participant-list update, one Room/update at a; bob commits them by
+//!    participant-list update, one Update at a; bob commits them by
 //!    reference through b; epoch 4. alice sees her removal.
 //!
 //! Oracles:
@@ -28,7 +27,7 @@
 //!   `epoch_authenticator`, exporter output and ratchet tree as a's hub.
 //! - Plaintext equality: each receiver decrypts exactly what was sent, from
 //!   the right sender.
-//! - KeyPackages: the one served through KeyMaterial/fetch is the one bob
+//! - KeyPackages: the one served through FetchKeyMaterial is the one bob
 //!   published.
 //! - Removal: alice processes the Commit that removes her and is no
 //!   longer active.
@@ -45,6 +44,9 @@ mod group_info;
 #[path = "common/key_packages.rs"]
 mod key_packages;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/providers.rs"]
 mod providers;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
@@ -53,28 +55,27 @@ mod update;
 
 use std::collections::{BTreeMap, VecDeque};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{
     ALICE, BOB, HUB_IDENTITY, ROOM_APP_COMPONENTS, ROOM_ID, base_room_policy, franking_agent,
     no_components,
 };
 use group_info::{GROUP_INFO_HEADER, Requester};
 use key_packages::{Ask, NO_REQUIREMENTS};
+use live::{Live, Op};
 use mimi_mls::member::{AppDataUpdate, ComponentOp, ExternalSender, Incoming, Member};
-use mimi_mls::tls_codec::Serialize;
+use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::{ErrorSource, Identity, KeyPackageKind};
 use mimi_protocol::component_id::{FRANK_AAD, FRANKING_AGENT, PARTICIPANT_LIST};
 use mimi_protocol::{
-    FanoutEvent, FanoutMessage, ParticipantListData, ParticipantListUpdate, UserRolePair,
-    franking_tag,
+    ClientKeyMaterial, FanoutEvent, FanoutMessage, KeyMaterialResponse, KeyMaterialUserCode,
+    ParticipantListData, ParticipantListUpdate, UserRolePair, franking_tag,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
+use mimid_live::{AckResult, ErrorMessage, code};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::hub::Hub;
 use providers::Provider;
-use serde_json::{Value, json};
 
 /// Role 2: listed users may add participants and their own clients,
 /// leave, and send.
@@ -84,12 +85,7 @@ const APP_COMPONENTS: u16 = 0x0001;
 const SAFE_AAD: u16 = 0x0002;
 /// mls-extensions-11 §5 `ComponentsList` naming `frank_aad` (0x0020).
 const FRANK_AAD_ONLY: [u8; 3] = [0x02, 0x00, 0x20];
-const EXPORTER_LABEL: &str = "mimid jmap e2e";
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
+const EXPORTER_LABEL: &str = "mimid stream e2e";
 
 fn text(bytes: &[u8]) -> &str {
     std::str::from_utf8(bytes).unwrap()
@@ -101,16 +97,6 @@ fn memory() -> mimi_mls::Store {
 
 fn now_ms() -> u64 {
     key_packages::now_ms()
-}
-
-fn b64(bytes: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
-fn unb64(value: &Value) -> Vec<u8> {
-    URL_SAFE_NO_PAD
-        .decode(value.as_str().expect("a base64url string"))
-        .unwrap()
 }
 
 /// Unpadded lowercase RFC 4648 §6 base32.
@@ -256,25 +242,26 @@ fn franked(identity: &Identity, member: &mut Member, data: &[u8]) -> Vec<u8> {
         .unwrap()
 }
 
-/// One JMAP account at one provider, and what it has read so far.
-struct Jmap {
-    http: reqwest::Client,
-    api: String,
+/// One account at one provider, and what it has read so far.
+struct Client {
+    /// The provider's base URL.
+    base: String,
     token: String,
-    account: String,
+    /// The user, for the log.
+    user: String,
     /// The Message state read up to; `None` before the first read.
     state: Option<String>,
     /// FanoutMessages read but not yet taken.
     queue: VecDeque<FanoutMessage>,
     /// The provider's announcement of each event it stores, which is
-    /// what [`Jmap::next`] waits on. The provider's handle, not its
+    /// what [`Client::next`] waits on. The provider's handle, not its
     /// follower's sender: the follower is replaced by the restart of
     /// step 4b, and a reader holding the old sender would wait on a
     /// channel nothing sends to (bead mimid-kb9a).
     appended: providers::Appended,
 }
 
-impl Jmap {
+impl Client {
     /// A new account for `user` at `provider`, with a bearer token.
     async fn open(provider: &Provider, user: &[u8]) -> Self {
         let store = &provider.stack().store;
@@ -284,107 +271,96 @@ impl Jmap {
             .unwrap();
         let token = store.issue_token(&account, now_ms()).await.unwrap();
         Self {
-            http: reqwest::Client::new(),
-            api: format!(
-                "{}/jmap/api",
-                provider.base.to_string().trim_end_matches('/')
-            ),
+            base: provider.base.to_string().trim_end_matches('/').to_owned(),
             token: token.expose_secret().to_owned(),
-            account,
+            user: text(user).to_owned(),
             state: None,
             queue: VecDeque::new(),
             appended: provider.appended(),
         }
     }
 
-    /// One method call; returns the response's name and arguments.
-    async fn call(&self, method: &str, mut args: Value) -> (String, Value) {
-        args["accountId"] = json!(self.account);
-        let body = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .http
-            .post(&self.api)
-            .bearer_auth(&self.token)
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200, "{method}");
-        let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-        let call = &body["methodResponses"][0];
-        (call[0].as_str().unwrap().to_owned(), call[1].clone())
+    /// A connection of this account. Each request opens its own, so a
+    /// provider's restart between two requests costs nothing.
+    async fn live(&self) -> Live {
+        Live::open(&self.base, &self.token).await
     }
 
-    /// A call that must answer under its own name, not as an error.
-    async fn ok(&self, method: &str, args: Value) -> Value {
-        let (name, answer) = self.call(method, args).await;
-        assert_eq!(name, method, "{method} failed: {answer}");
-        answer
+    /// One request; its answer or its `Error`.
+    #[allow(clippy::result_large_err, reason = "a test reads each Error at once")]
+    async fn call(&self, op: Op) -> Result<AckResult, ErrorMessage> {
+        self.live().await.call(op).await
+    }
+
+    /// A request that must succeed.
+    async fn ok(&self, op: Op) -> AckResult {
+        self.live().await.ok(op).await
+    }
+
+    /// A request that must fail; its `Error`.
+    async fn refused(&self, op: Op) -> ErrorMessage {
+        self.live().await.refused(op).await
     }
 
     async fn publish(&self, identity: &Identity) -> Vec<u8> {
         let key_package = identity.key_package(KeyPackageKind::OneTime).unwrap();
         let answer = self
-            .ok(
-                "KeyPackage/set",
-                json!({"create": {"k": {"keyPackage": b64(&key_package)}}}),
-            )
+            .ok(Op::PublishKeyPackage {
+                key_package: key_package.clone(),
+                last_resort: None,
+            })
             .await;
-        assert!(answer["created"]["k"].is_object(), "{answer}");
+        assert!(
+            matches!(answer, AckResult::PublishKeyPackage { .. }),
+            "{answer:?}"
+        );
         key_package
     }
 
-    /// Room/update of `request`; the hub must accept it.
+    /// `Update` of `request`; the hub must accept it.
     async fn update(&self, room_id: &str, request: &[u8]) {
         let answer = self
-            .ok(
-                "Room/update",
-                json!({"roomId": room_id, "request": b64(request)}),
-            )
+            .ok(Op::Update {
+                room: room_id.to_owned(),
+                request: request.to_vec(),
+            })
             .await;
-        assert_eq!(answer["responseCode"], "success", "{answer}");
+        assert!(matches!(answer, AckResult::Update { .. }), "{answer:?}");
     }
 
-    /// Room/send of `message`; the hub must accept it.
-    async fn send(&self, room_id: &str, message: &[u8]) {
+    /// `Send` of `message`; the hub must accept it.
+    async fn send(&self, room_id: &str, message: &[u8], silent: Option<bool>) {
         let answer = self
-            .ok(
-                "Room/send",
-                json!({"roomId": room_id, "message": b64(message)}),
-            )
+            .ok(Op::Send {
+                room: room_id.to_owned(),
+                message: message.to_vec(),
+                silent,
+            })
             .await;
-        assert_eq!(answer["responseCode"], "accepted", "{answer}");
+        assert!(matches!(answer, AckResult::Send { .. }), "{answer:?}");
     }
 
-    /// Reads the Messages stored since the last read, oldest first.
-    async fn read(&mut self) {
-        let ids = match &self.state {
-            None => Value::Null,
-            Some(since) => {
-                let changes = self
-                    .ok("Message/changes", json!({"sinceState": since}))
-                    .await;
-                assert_ne!(changes["hasMoreChanges"], true, "one page is enough");
-                self.state = Some(changes["newState"].as_str().unwrap().to_owned());
-                let created = changes["created"].as_array().unwrap().clone();
-                if created.is_empty() {
-                    return;
-                }
-                Value::Array(created)
-            }
-        };
-        let answer = self
-            .ok("Message/get", json!({"ids": ids, "properties": ["body"]}))
-            .await;
-        if self.state.is_none() {
-            self.state = Some(answer["state"].as_str().unwrap().to_owned());
+    /// `FetchGroupInfo` of `request`; the status and the response.
+    async fn group_info(&self, room_id: &str, request: Vec<u8>) -> (String, Vec<u8>) {
+        match self
+            .ok(Op::FetchGroupInfo {
+                room: room_id.to_owned(),
+                request,
+            })
+            .await
+        {
+            AckResult::FetchGroupInfo { status, response } => (status, response),
+            other => panic!("{other:?}"),
         }
-        let mut list = answer["list"].as_array().unwrap().clone();
-        // Message ids are ULIDs: their order is the order of storage.
-        list.sort_by(|x, y| x["id"].as_str().cmp(&y["id"].as_str()));
-        for message in list {
-            let body = unb64(&message["body"]);
+    }
+
+    /// Reads the Messages stored since the last read, oldest first: a
+    /// `Subscribe` from the state read up to, whose `Deliver`s come
+    /// before its `Ack`.
+    async fn read(&mut self) {
+        let (delivered, state) = self.live().await.subscribe(self.state.as_deref()).await;
+        self.state = Some(state);
+        for (_, body) in delivered {
             self.queue
                 .extend(FanoutMessage::decode_all(&body).expect("a FanoutMessage body"));
         }
@@ -410,7 +386,7 @@ impl Jmap {
             if !self.queue.is_empty() {
                 continue;
             }
-            eprintln!("waiting for fanout to reach {}", self.account);
+            eprintln!("waiting for fanout to reach {}", self.user);
             let _ = appended.recv().await;
         }
     }
@@ -514,7 +490,7 @@ fn peers(other: &Provider) -> BTreeMap<Domain, BaseUrl> {
 }
 
 #[tokio::test]
-async fn two_providers_over_jmap_only() {
+async fn two_providers_over_the_stream_only() {
     let dir = tempfile::tempdir().unwrap();
     let mut a = Provider::bind("a.example", dir.path()).await;
     let mut b = Provider::bind("b.example", dir.path()).await;
@@ -524,23 +500,25 @@ async fn two_providers_over_jmap_only() {
     let hub = std::sync::Arc::clone(&a.stack().hub);
 
     // 1. Accounts, KeyPackages, and bob's consent for alice (sent to a).
-    let mut alice_jmap = Jmap::open(&a, ALICE).await;
-    let mut bob_jmap = Jmap::open(&b, BOB).await;
+    let mut alice_client = Client::open(&a, ALICE).await;
+    let mut bob_client = Client::open(&b, BOB).await;
     let alice = Identity::generate(ALICE, memory()).unwrap();
     let bob = Identity::generate(BOB, memory()).unwrap();
-    alice_jmap.publish(&alice).await;
-    let bob_key_package = bob_jmap.publish(&bob).await;
-    let consent = bob_jmap
-        .ok(
-            "Consent/set",
-            json!({"create": {"c": {
-                "requesterUri": text(ALICE),
-                "targetUri": text(BOB),
-                "decision": "grant",
-            }}}),
-        )
+    alice_client.publish(&alice).await;
+    let bob_key_package = bob_client.publish(&bob).await;
+    let consent = bob_client
+        .ok(Op::CreateConsent {
+            requester_uri: text(ALICE).to_owned(),
+            target_uri: text(BOB).to_owned(),
+            room: None,
+            requested: None,
+            decision: Some("grant".to_owned()),
+        })
         .await;
-    assert!(consent["created"]["c"].is_object(), "{consent}");
+    assert!(
+        matches!(consent, AckResult::CreateConsent { .. }),
+        "{consent:?}"
+    );
 
     // 2. Epoch 1: alice builds the group alone and has a host it.
     let room_id = format!(
@@ -559,21 +537,21 @@ async fn two_providers_over_jmap_only() {
         .commit(&alice, &[], &[], &[], no_components)
         .unwrap();
     alice_group.merge_pending_commit(&alice).unwrap();
-    let created = alice_jmap
-        .ok(
-            "Room/create",
-            json!({
-                "roomId": room_id,
-                "groupInfo": b64(&bundle.group_info),
-                "ratchetTree": b64(&alice_group.ratchet_tree().unwrap()),
-            }),
-        )
+    let created = alice_client
+        .ok(Op::CreateRoom {
+            room: room_id.clone(),
+            group_info: bundle.group_info.clone(),
+            ratchet_tree: alice_group.ratchet_tree().unwrap(),
+        })
         .await;
-    assert_eq!(created["roomId"], room_id.as_str());
+    assert!(
+        matches!(&created, AckResult::CreateRoom { chat_id } if !chat_id.is_empty()),
+        "{created:?}"
+    );
     assert_agreement(&hub, &room_id, 1, &[(&alice, &alice_group)]).await;
-    alice_jmap.assert_empty().await;
+    alice_client.assert_empty().await;
 
-    // 3. Epoch 2: KeyMaterial/fetch at a, which asks b; then the Add.
+    // 3. Epoch 2: FetchKeyMaterial at a, which asks b; then the Add.
     let request = key_packages::request(&Ask {
         requesting_user: text(ALICE),
         credential_identity: text(ALICE),
@@ -581,18 +559,25 @@ async fn two_providers_over_jmap_only() {
         room_id: &room_id,
         required_capabilities: NO_REQUIREMENTS,
     });
-    let material = alice_jmap
-        .ok(
-            "KeyMaterial/fetch",
-            json!({"roomId": room_id, "request": b64(&request)}),
-        )
-        .await;
-    assert_eq!(material["userStatus"], "success", "{material}");
-    assert_eq!(material["userUri"], text(BOB));
-    let clients = material["clients"].as_array().unwrap();
-    assert_eq!(clients.len(), 1, "{material}");
-    assert_eq!(clients[0]["clientStatus"], "success");
-    let key_package = unb64(&clients[0]["keyPackage"]);
+    let material = match alice_client
+        .ok(Op::FetchKeyMaterial {
+            room: room_id.clone(),
+            request,
+        })
+        .await
+    {
+        AckResult::FetchKeyMaterial { response } => {
+            KeyMaterialResponse::tls_deserialize_exact(response.as_slice()).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(material.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(material.user_uri.as_str(), text(BOB));
+    assert_eq!(material.clients.len(), 1, "{material:?}");
+    let ClientKeyMaterial::Success { key_package, .. } = &material.clients[0] else {
+        panic!("not a success: {material:?}");
+    };
+    let key_package = key_package.tls_serialize_detached().unwrap();
     assert_eq!(key_package, bob_key_package, "served verbatim, a -> b");
     let bundle = alice_group
         .commit(
@@ -604,7 +589,7 @@ async fn two_providers_over_jmap_only() {
         )
         .unwrap();
     alice_group.merge_pending_commit(&alice).unwrap();
-    alice_jmap
+    alice_client
         .update(
             &room_id,
             &update::commit_request(
@@ -616,11 +601,11 @@ async fn two_providers_over_jmap_only() {
         )
         .await;
     assert_eq!(
-        commit_bytes(&alice_jmap.next().await),
+        commit_bytes(&alice_client.next().await),
         bundle.commit,
         "alice's own Commit is stored for her account"
     );
-    let message = bob_jmap.next().await;
+    let message = bob_client.next().await;
     let FanoutEvent::Welcome {
         message: welcome,
         ratchet_tree_option,
@@ -644,54 +629,39 @@ async fn two_providers_over_jmap_only() {
     .await;
 
     // 4. Each sends; each reads the other's message from its own provider.
-    let hello = b"hello bob, over JMAP";
+    let hello = b"hello bob, over the stream";
     let sent = franked(&alice, &mut alice_group, hello);
-    alice_jmap.send(&room_id, &sent).await;
-    assert_eq!(mls_bytes(&alice_jmap.next().await), sent, "alice's own");
-    assert_decrypts(&bob, &mut bob_group, &bob_jmap.next().await, ALICE, hello);
+    alice_client.send(&room_id, &sent, None).await;
+    assert_eq!(mls_bytes(&alice_client.next().await), sent, "alice's own");
+    assert_decrypts(&bob, &mut bob_group, &bob_client.next().await, ALICE, hello);
     let reply = b"hi alice, from b";
     let sent = franked(&bob, &mut bob_group, reply);
-    bob_jmap.send(&room_id, &sent).await;
-    assert_eq!(mls_bytes(&bob_jmap.next().await), sent, "bob's own");
+    bob_client.send(&room_id, &sent, None).await;
+    assert_eq!(mls_bytes(&bob_client.next().await), sent, "bob's own");
     assert_decrypts(
         &alice,
         &mut alice_group,
-        &alice_jmap.next().await,
+        &alice_client.next().await,
         BOB,
         reply,
     );
 
     // 4. A silent message (draft-atwood-jmap-chat-mimi-00 §Room/send;
     // bead mimid-e64f.20): accepted and stored like any other, and the
-    // recipient reads it as before (mimid has no push to skip; its
-    // EventSource still reports the new state). A non-Boolean `silent` is
-    // invalidArguments.
+    // recipient reads it as before (mimid has no push to skip; a
+    // subscription still delivers it).
     let quiet = b"an edit, say";
     let sent = franked(&alice, &mut alice_group, quiet);
-    let answer = alice_jmap
-        .ok(
-            "Room/send",
-            json!({"roomId": room_id, "message": b64(&sent), "silent": true}),
-        )
-        .await;
-    assert_eq!(answer["responseCode"], "accepted", "{answer}");
-    assert_eq!(mls_bytes(&alice_jmap.next().await), sent, "alice's own");
-    assert_decrypts(&bob, &mut bob_group, &bob_jmap.next().await, ALICE, quiet);
-    let (name, refused) = alice_jmap
-        .call(
-            "Room/send",
-            json!({"roomId": room_id, "message": b64(&sent), "silent": "yes"}),
-        )
-        .await;
-    assert_eq!(name, "error", "{refused}");
-    assert_eq!(refused["type"], "invalidArguments", "{refused}");
+    alice_client.send(&room_id, &sent, Some(true)).await;
+    assert_eq!(mls_bytes(&alice_client.next().await), sent, "alice's own");
+    assert_decrypts(&bob, &mut bob_group, &bob_client.next().await, ALICE, quiet);
 
     // 4a. maxMlsObjectSize (bead mimid-e64f.18): a message of exactly
     // that many octets passes a's relay as a SubmitMessageRequest and
     // reaches b's /notify as a FanoutMessage, each within the protocol
     // routes' body cap; bob decrypts it. One octet more is refused by
-    // Room/send itself.
-    let limit = mimid_server::jmap::MAX_MLS_OBJECT_SIZE;
+    // Send itself.
+    let limit = mimid_server::stream::MAX_MLS_OBJECT_SIZE;
     // The ciphertext's overhead does not depend on the plaintext's length
     // in this range (no padding; the same length-prefix widths), so a
     // probe, never sent, measures it.
@@ -700,28 +670,30 @@ async fn two_providers_over_jmap_only() {
     let big = vec![b'x'; limit - overhead];
     let sent = franked(&alice, &mut alice_group, &big);
     assert_eq!(sent.len(), limit, "the message is exactly maxMlsObjectSize");
-    alice_jmap.send(&room_id, &sent).await;
-    assert_eq!(mls_bytes(&alice_jmap.next().await), sent, "alice's own");
-    assert_decrypts(&bob, &mut bob_group, &bob_jmap.next().await, ALICE, &big);
-    let (name, refused) = alice_jmap
-        .call(
-            "Room/send",
-            json!({"roomId": room_id, "message": b64(&vec![0; limit + 1])}),
-        )
+    alice_client.send(&room_id, &sent, None).await;
+    assert_eq!(mls_bytes(&alice_client.next().await), sent, "alice's own");
+    assert_decrypts(&bob, &mut bob_group, &bob_client.next().await, ALICE, &big);
+    let refused = alice_client
+        .refused(Op::Send {
+            room: room_id.clone(),
+            message: vec![0; limit + 1],
+            silent: None,
+        })
         .await;
-    assert_eq!(name, "error", "{refused}");
-    assert_eq!(refused["type"], "invalidArguments", "{refused}");
+    assert_eq!(refused.code, code::INVALID_ARGUMENTS, "{refused:?}");
     assert!(
-        refused["description"]
-            .as_str()
+        refused
+            .detail
+            .as_deref()
             .is_some_and(|d| d.contains("maxMlsObjectSize")),
-        "{refused}"
+        "{refused:?}"
     );
 
     // 4b. Decision mimid-1wgh.83: the operators delete messages by hand,
     // not a prefix: a's while it runs, b's while it is stopped, before it
-    // starts again. A state from before is cannotCalculateChanges; read
-    // from the current state, everything below goes on as before.
+    // starts again. A subscription from a state from before cannot
+    // resume; read from the current state, everything below goes on as
+    // before.
     let operator = |path: std::path::PathBuf| async move {
         sqlx::SqlitePool::connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -748,27 +720,27 @@ async fn two_providers_over_jmap_only() {
     }
     db.close().await;
     b.boot(&b_peers).await;
-    for jmap in [&mut alice_jmap, &mut bob_jmap] {
-        let old = jmap.state.clone().unwrap();
-        let (name, refused) = jmap
-            .call("Message/changes", json!({"sinceState": old}))
+    for client in [&mut alice_client, &mut bob_client] {
+        let old = client.state.clone().unwrap();
+        let refused = client
+            .refused(Op::Subscribe {
+                since: Some(old),
+                after: None,
+            })
             .await;
-        assert_eq!(name, "error", "{refused}");
-        assert_eq!(refused["type"], "cannotCalculateChanges", "{refused}");
-        let now = jmap.ok("Message/get", json!({"ids": []})).await;
-        jmap.state = Some(now["state"].as_str().unwrap().to_owned());
+        assert_eq!(refused.code, code::CANNOT_RESUME, "{refused:?}");
+        // The current state: what is left was read before.
+        let (_, now) = client.live().await.subscribe(None).await;
+        client.state = Some(now);
     }
 
     // 5. Epoch 3: bob's second client joins by external Commit through b.
     let requester = Requester::new(BOB);
-    let fetched = bob_jmap
-        .ok(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": b64(&requester.request(None))}),
-        )
+    let (status, response) = bob_client
+        .group_info(&room_id, requester.request(None))
         .await;
-    assert_eq!(fetched["status"], "success", "{fetched}");
-    let served = group_info::open(&hub, &room_id, &requester, &unb64(&fetched["response"]));
+    assert_eq!(status, "success");
+    let served = group_info::open(&hub, &room_id, &requester, &response);
     let bob2 = Identity::generate(BOB, memory()).unwrap();
     let join = Member::join_external(
         &bob2,
@@ -777,7 +749,7 @@ async fn two_providers_over_jmap_only() {
     )
     .unwrap();
     let mut bob2_group = join.member;
-    bob_jmap
+    bob_client
         .update(
             &room_id,
             &update::commit_request(
@@ -791,12 +763,12 @@ async fn two_providers_over_jmap_only() {
     commit(
         &alice,
         &mut alice_group,
-        &alice_jmap.next().await,
+        &alice_client.next().await,
         no_components,
     );
     // bob's account stores the Commit once, for both his clients; the
     // first processes it, and the second, which sent it, already merged it.
-    let stored = bob_jmap.next().await;
+    let stored = bob_client.next().await;
     assert_eq!(commit_bytes(&stored), join.commit_bundle.commit);
     commit(&bob, &mut bob_group, &stored, no_components);
     assert_agreement(
@@ -816,28 +788,25 @@ async fn two_providers_over_jmap_only() {
     // b lists two Clients for bob. A third client's external Commit is past
     // maxClients (2 here): refused with forbidden before it reaches the
     // hub, whose epoch stays 3.
-    let clients = bob_jmap.ok("Client/get", json!({})).await;
-    let mut keys: Vec<String> = clients["list"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["signatureKey"].as_str().unwrap().to_owned())
-        .collect();
+    let mut keys: Vec<Vec<u8>> = match bob_client.ok(Op::ListClients).await {
+        AckResult::ListClients { clients, .. } => {
+            clients.into_iter().map(|c| c.signature_key).collect()
+        }
+        other => panic!("{other:?}"),
+    };
     keys.sort();
-    let mut expected: Vec<String> = [&bob, &bob2]
+    // The TLS-encoded SignaturePublicKey: a one-octet length, 32.
+    let mut expected: Vec<Vec<u8>> = [&bob, &bob2]
         .iter()
-        .map(|id| b64(&[&[0x20][..], id.signature_public_key()].concat()))
+        .map(|id| [&[0x20][..], id.signature_public_key()].concat())
         .collect();
     expected.sort();
-    assert_eq!(keys, expected, "{clients}");
+    assert_eq!(keys, expected);
     let requester = Requester::new(BOB);
-    let fetched = bob_jmap
-        .ok(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": b64(&requester.request(None))}),
-        )
+    let (_, response) = bob_client
+        .group_info(&room_id, requester.request(None))
         .await;
-    let served = group_info::open(&hub, &room_id, &requester, &unb64(&fetched["response"]));
+    let served = group_info::open(&hub, &room_id, &requester, &response);
     let bob3 = Identity::generate(BOB, memory()).unwrap();
     let join3 = Member::join_external(
         &bob3,
@@ -845,19 +814,18 @@ async fn two_providers_over_jmap_only() {
         served.ratchet_tree_option.ratchet_tree(),
     )
     .unwrap();
-    let (name, refused) = bob_jmap
-        .call(
-            "Room/update",
-            json!({"roomId": room_id, "request": b64(&update::commit_request(
+    let refused = bob_client
+        .refused(Op::Update {
+            room: room_id.clone(),
+            request: update::commit_request(
                 &join3.commit_bundle.commit,
                 None,
                 &join3.commit_bundle.group_info,
                 &join3.member.ratchet_tree().unwrap(),
-            ))}),
-        )
+            ),
+        })
         .await;
-    assert_eq!(name, "error", "{refused}");
-    assert_eq!(refused["type"], "forbidden", "{refused}");
+    assert_eq!(refused.code, code::FORBIDDEN, "{refused:?}");
     assert_eq!(hub.public_state(&room_id).await.unwrap().epoch, 3);
 
     // 6. Epoch 4: alice leaves (protocol-07 §3.5): her Remove and the
@@ -866,15 +834,15 @@ async fn two_providers_over_jmap_only() {
     let leave = alice_group
         .propose_app_data_update(&alice, &list_update(vec![0], &[]))
         .unwrap();
-    alice_jmap
+    alice_client
         .update(&room_id, &update::proposal_request(&remove, &[&leave]))
         .await;
-    let own = alice_jmap.next().await;
+    let own = alice_client.next().await;
     assert!(
         matches!(own.event, FanoutEvent::Proposal { .. }),
         "alice's own proposals: {own:?}"
     );
-    let message = bob_jmap.next().await;
+    let message = bob_client.next().await;
     let FanoutEvent::Proposal {
         message: first,
         more_proposals,
@@ -896,7 +864,7 @@ async fn two_providers_over_jmap_only() {
         .commit(&bob, &[], &[], &[], list_becomes(&[BOB]))
         .unwrap();
     bob_group.merge_pending_commit(&bob).unwrap();
-    bob_jmap
+    bob_client
         .update(
             &room_id,
             &update::commit_request(
@@ -910,12 +878,12 @@ async fn two_providers_over_jmap_only() {
     let summary = commit(
         &alice,
         &mut alice_group,
-        &alice_jmap.next().await,
+        &alice_client.next().await,
         list_becomes(&[BOB]),
     );
     assert!(summary.self_removed, "alice sees her own removal");
     assert!(!alice_group.is_active());
-    let stored = bob_jmap.next().await;
+    let stored = bob_client.next().await;
     assert_eq!(commit_bytes(&stored), bundle.commit);
     commit(&bob2, &mut bob2_group, &stored, list_becomes(&[BOB]));
     assert_agreement(
@@ -925,38 +893,40 @@ async fn two_providers_over_jmap_only() {
         &[(&bob, &bob_group), (&bob2, &bob2_group)],
     )
     .await;
-    alice_jmap.assert_empty().await;
-    bob_jmap.assert_empty().await;
+    alice_client.assert_empty().await;
+    bob_client.assert_empty().await;
 
     // 7. alice, removed, unbinds her Chat (draft §Chat.roomId). With no
     // bound Chat her account may send only an external Commit (bead
     // mimid-1wgh.12.46): a proposal is refused before it reaches the hub.
-    alice_jmap
-        .ok("Room/unbind", json!({"roomId": room_id}))
-        .await;
-    let refused = |answer: (String, Value)| {
-        assert_eq!(answer.0, "error", "{answer:?}");
-        assert_eq!(answer.1["type"], "invalidArguments", "{answer:?}");
+    assert_eq!(
+        alice_client
+            .ok(Op::Unbind {
+                room: room_id.clone()
+            })
+            .await,
+        AckResult::Done
+    );
+    let refused = |answer: Result<AckResult, ErrorMessage>| match answer {
+        Err(error) => assert_eq!(error.code, code::INVALID_ARGUMENTS, "{error:?}"),
+        Ok(result) => panic!("{result:?}"),
     };
     refused(
-        alice_jmap
-            .call(
-                "Room/update",
-                json!({"roomId": room_id, "request": b64(&update::proposal_request(&remove, &[]))}),
-            )
+        alice_client
+            .call(Op::Update {
+                room: room_id.clone(),
+                request: update::proposal_request(&remove, &[]),
+            })
             .await,
     );
 
     // 8. An external Commit must join as the account's own user: bob's
     // account cannot join a client whose credential names alice.
     let bob_requester = Requester::new(BOB);
-    let fetched = bob_jmap
-        .ok(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": b64(&bob_requester.request(None))}),
-        )
+    let (_, response) = bob_client
+        .group_info(&room_id, bob_requester.request(None))
         .await;
-    let served = group_info::open(&hub, &room_id, &bob_requester, &unb64(&fetched["response"]));
+    let served = group_info::open(&hub, &room_id, &bob_requester, &response);
     let impostor = Identity::generate(ALICE, memory()).unwrap();
     let forged = Member::join_external(
         &impostor,
@@ -965,34 +935,31 @@ async fn two_providers_over_jmap_only() {
     )
     .unwrap();
     refused(
-        bob_jmap
-            .call(
-                "Room/update",
-                json!({"roomId": room_id, "request": b64(&update::commit_request(
+        bob_client
+            .call(Op::Update {
+                room: room_id.clone(),
+                request: update::commit_request(
                     &forged.commit_bundle.commit,
                     None,
                     &forged.commit_bundle.group_info,
                     &forged.member.ratchet_tree().unwrap(),
-                ))}),
-            )
+                ),
+            })
             .await,
     );
 
     // 9. Epoch 5: alice rejoins the open room with a new client, with no
-    // bound Chat (bead mimid-1wgh.12.46): GroupInfo/fetch for a room her
+    // bound Chat (bead mimid-1wgh.12.46): FetchGroupInfo for a room her
     // account is not in (the hub allows it: role 0 holds canOpenJoin),
     // then an external Commit that also adds her to the participant list
     // (Member::join_external_with, bead mimid-1wgh.4.80), at a. The hub's
     // acceptance binds her Chat again.
     let requester = Requester::new(ALICE);
-    let fetched = alice_jmap
-        .ok(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": b64(&requester.request(None))}),
-        )
+    let (status, response) = alice_client
+        .group_info(&room_id, requester.request(None))
         .await;
-    assert_eq!(fetched["status"], "success", "{fetched}");
-    let served = group_info::open(&hub, &room_id, &requester, &unb64(&fetched["response"]));
+    assert_eq!(status, "success");
+    let served = group_info::open(&hub, &room_id, &requester, &response);
     let alice2 = Identity::generate(ALICE, memory()).unwrap();
     let join = Member::join_external_with(
         &alice2,
@@ -1003,7 +970,7 @@ async fn two_providers_over_jmap_only() {
     )
     .unwrap();
     let mut alice2_group = join.member;
-    alice_jmap
+    alice_client
         .update(
             &room_id,
             &update::commit_request(
@@ -1014,23 +981,21 @@ async fn two_providers_over_jmap_only() {
             ),
         )
         .await;
-    // Chat.roomId is present only while the Chat is bound (draft
-    // §Chat.roomId).
-    let chats = alice_jmap.ok("Chat/get", json!({"ids": null})).await;
+    // The Chat is bound to the room again (findings log F4).
+    let chats = match alice_client.ok(Op::ListChats).await {
+        AckResult::ListChats { chats, .. } => chats,
+        other => panic!("{other:?}"),
+    };
     assert!(
-        chats["list"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|chat| chat["roomId"] == room_id.as_str()),
-        "alice's Chat is bound again: {chats}"
+        chats.iter().any(|chat| chat.room == room_id && chat.bound),
+        "alice's Chat is bound again: {chats:?}"
     );
     assert_eq!(
-        commit_bytes(&alice_jmap.next().await),
+        commit_bytes(&alice_client.next().await),
         join.commit_bundle.commit,
         "alice's own external Commit"
     );
-    let stored = bob_jmap.next().await;
+    let stored = bob_client.next().await;
     assert_eq!(commit_bytes(&stored), join.commit_bundle.commit);
     commit(&bob, &mut bob_group, &stored, list_becomes(&[BOB, ALICE]));
     commit(&bob2, &mut bob2_group, &stored, list_becomes(&[BOB, ALICE]));
@@ -1049,23 +1014,23 @@ async fn two_providers_over_jmap_only() {
     // bob's next message reaches alice's new client.
     let back = b"welcome back, alice";
     let sent = franked(&bob, &mut bob_group, back);
-    bob_jmap.send(&room_id, &sent).await;
-    assert_eq!(mls_bytes(&bob_jmap.next().await), sent, "bob's own");
+    bob_client.send(&room_id, &sent, None).await;
+    assert_eq!(mls_bytes(&bob_client.next().await), sent, "bob's own");
     assert_decrypts(
         &alice2,
         &mut alice2_group,
-        &alice_jmap.next().await,
+        &alice_client.next().await,
         BOB,
         back,
     );
-    alice_jmap.assert_empty().await;
-    bob_jmap.assert_empty().await;
+    alice_client.assert_empty().await;
+    bob_client.assert_empty().await;
 }
 
 /// Bead mimid-kb9a: a reader's announcement handle outlives the restart
 /// of step 4b, so the restarted provider's follower still wakes it.
 ///
-/// [`Jmap::next`] reads, and waits on the handle when the read finds
+/// [`Client::next`] reads, and waits on the handle when the read finds
 /// nothing. A handle that went deaf at the restart leaves that wait
 /// registered on a channel nothing sends to, with everything else idle:
 /// the test then hangs for as long as it is given, and whether it hangs

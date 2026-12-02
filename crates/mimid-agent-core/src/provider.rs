@@ -1,47 +1,168 @@
-//! The agent's provider client: one interface over the two bindings of
-//! draft-atwood-jmap-chat-mimi-00's operations (docs/design/binary-live-stream.md
-//! §5.2; decision mimid-1wgh.80), JMAP ([`crate::client::Jmap`], the
-//! default) and the live stream ([`crate::stream::Stream`]), chosen by
-//! [`Binding`] in the agent's configuration. The agent calls only this,
-//! so the same agent code runs over either, and the side-by-side tests
-//! compare what it reports.
+//! The agent's provider client: the operations the agent asks of its own
+//! mimid server, over the live stream ([`crate::stream::Stream`]; CBOR
+//! over one WebSocket at `<server_url>/mimid/live`;
+//! docs/design/binary-live-stream.md), the only protocol between agent
+//! and server (decision mimid-1wgh.177). It turns the stream's answers
+//! back into protocol-07 terms (a KeyMaterialResponse, an
+//! UpdateRoomResponse), so the engine reasons in those, and recognises
+//! among the Messages the server stored for the user the ones this agent
+//! sent itself ([`Provider::is_own`]), so they are skipped.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use mimi_mls::tls_codec::{Deserialize, Serialize};
+use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::ProposalRef;
 use mimi_protocol::{
     FanoutEvent, FanoutMessage, KeyMaterialResponse, UpdateRequest, UpdateResult,
     UpdateRoomResponse, Utf8String,
 };
 use mimid_live::{AckResult, Op, code};
-use serde_json::json;
 
 use crate::AgentError;
 use crate::agent::ReportOutcome;
-use crate::client::{
-    Accepted, ConsentRecord, Fetched, HubSender, Jmap, MAX_ASSET_LEN, MAX_SENT, OwnChat, digest,
-};
 use crate::stream::{Stream, method_error};
 
-/// Which binding the agent speaks to its provider (decision
-/// mimid-1wgh.80).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Binding {
-    /// JMAP (draft-atwood-jmap-chat-mimi-00): the standard, and the
-    /// default.
-    #[default]
-    Jmap,
-    /// mimid's live stream: CBOR over a WebSocket at `/mimid/live`
-    /// (INVENTED, NOT FROM SPEC). The server must have it switched on.
-    Stream,
+/// The `privateMetadata` namespace in which a device records that the
+/// user accepted a room (decision mimid-1wgh.63 item 5). INVENTED, NOT
+/// FROM SPEC.
+pub const ACCEPTED_NAMESPACE: &str = "mimid.reviewcommit.com";
+
+/// How many sent-message digests are kept.
+pub(crate) const MAX_SENT: usize = 1024;
+
+/// The largest attachment fetched, in stored octets. INVENTED, NOT FROM
+/// SPEC; mimid-server stores blobs up to 16 MiB.
+pub const MAX_ASSET_LEN: usize = 16 * 1024 * 1024;
+
+/// How often a request answered `rateLimited` is made again before the
+/// error is the caller's (draft-atwood-jmap-chat-mimi-00 §capability: "A
+/// client that receives `rateLimited` waits before it calls again, at
+/// least `retryAfter` seconds when it is present"; bead mimid-e64f.21).
+/// INVENTED, NOT FROM SPEC, as the two bounds below.
+pub(crate) const RATE_LIMITED_RETRIES: u32 = 3;
+
+/// The wait before calling again after a `rateLimited` without
+/// `retryAfter`.
+pub(crate) const RATE_LIMITED_DEFAULT_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest wait after a `rateLimited`: a longer `retryAfter` is the
+/// caller's error at once, not a wait.
+pub(crate) const RATE_LIMITED_MAX_WAIT: Duration = Duration::from_secs(30);
+
+/// How long to wait after the `rateLimited` answer number `attempt`
+/// (from 0) with `retry_after`, or `None` to give up.
+pub(crate) fn rate_limited_wait(attempt: u32, retry_after: Option<u64>) -> Option<Duration> {
+    if attempt >= RATE_LIMITED_RETRIES {
+        return None;
+    }
+    let wait = retry_after.map_or(RATE_LIMITED_DEFAULT_WAIT, Duration::from_secs);
+    (wait <= RATE_LIMITED_MAX_WAIT).then_some(wait)
 }
 
-/// The digests of the MLSMessages this agent sent, as [`Jmap`] keeps
-/// them, for the stream binding.
+/// A deterministic 64-bit digest of an MLSMessage's bytes: SipHash with
+/// fixed keys, the same in every run. Enough to recognise one's own
+/// messages among a room's.
+pub(crate) fn digest(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    #[allow(deprecated, reason = "SipHasher's fixed keys are what is wanted")]
+    let mut hasher = std::hash::SipHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The hub's ExternalSender (RFC 9420 §12.1.8.1): an Ed25519 key and a
+/// BasicCredential identity, the provider URI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HubSender {
+    pub signature_key: [u8; 32],
+    pub identity: String,
+}
+
+/// One Chat of the account with a room (draft-atwood-jmap-chat-mimi-00
+/// §Chat.roomId), and whether a device of the user recorded the room as
+/// accepted (decision mimid-1wgh.63).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnChat {
+    /// The Chat's id.
+    pub id: String,
+    /// The room.
+    pub room: String,
+    /// `{"accepted": true}` in [`ACCEPTED_NAMESPACE`].
+    pub accepted: bool,
+}
+
+/// One Consent record of the account (draft-atwood-jmap-chat-mimi-00
+/// §Consent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsentRecord {
+    /// The record's id.
+    pub id: String,
+    /// The user asking to fetch KeyPackages.
+    pub requester: String,
+    /// The user whose KeyPackages they are.
+    pub target: String,
+    /// The room the consent is for, or `None` for any room.
+    pub room: Option<String>,
+    /// `grant`, `revoke`, or `None` before a decision.
+    pub decision: Option<String>,
+    /// Whether a request is pending.
+    pub requested: bool,
+}
+
+/// What the provider answered for a message the hub accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Accepted {
+    /// The hub's acceptance time, milliseconds.
+    pub accepted_at: u64,
+    /// The ids of the Messages the server stored for it in the account
+    /// (findings log F18); empty when it names none.
+    pub message_ids: Vec<String>,
+}
+
+/// One stored Message as the agent reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Fetched {
+    /// The Message id.
+    pub id: String,
+    /// The id of its Chat.
+    pub chat: String,
+    /// The FanoutMessage.
+    pub body: Vec<u8>,
+}
+
+/// The octets of a TLS-encoded SignaturePublicKey (RFC 9420 §5.1.1), as a
+/// Client record carries it.
+fn signature_key_octets(what: &str, encoded: &[u8]) -> Result<Vec<u8>, AgentError> {
+    VLBytes::tls_deserialize_exact(encoded)
+        .map(|key| key.as_slice().to_vec())
+        .map_err(|e| AgentError::malformed(what, format!("signatureKey: {e:?}")))
+}
+
+/// The hub's ExternalSender from its TLS encoding, as `ProviderHello`
+/// carries it.
+fn parse_hub_sender_bytes(bytes: &[u8]) -> Result<HubSender, String> {
+    let mut reader = bytes;
+    let key = VLBytes::tls_deserialize(&mut reader)
+        .map_err(|e| format!("hubSender signature key: {e:?}"))?;
+    let signature_key = <[u8; 32]>::try_from(key.as_slice())
+        .map_err(|_| "hubSender signature key is not 32 octets".to_owned())?;
+    let mut reader = reader
+        .strip_prefix(&[0x00, 0x01][..])
+        .ok_or_else(|| "hubSender credential is not a BasicCredential".to_owned())?;
+    let identity =
+        VLBytes::tls_deserialize(&mut reader).map_err(|e| format!("hubSender identity: {e:?}"))?;
+    Ok(HubSender {
+        signature_key,
+        identity: String::from_utf8(identity.as_slice().to_vec())
+            .map_err(|_| "hubSender identity is not UTF-8".to_owned())?,
+    })
+}
+
+/// The digests of the MLSMessages this agent sent, so its own come back
+/// recognised.
 #[derive(Default)]
 struct Sent(Mutex<Vec<u64>>);
 
@@ -85,17 +206,11 @@ impl Sent {
     }
 }
 
-/// The stream binding and what it keeps beside the connection.
-pub(crate) struct StreamProvider {
+/// The provider client: the stream and what it keeps beside it.
+pub(crate) struct Provider {
     stream: Stream,
     sent: Sent,
     hub_sender: HubSender,
-}
-
-/// The provider client.
-pub(crate) enum Provider {
-    Jmap(Box<Jmap>),
-    Stream(Box<StreamProvider>),
 }
 
 /// A malformed answer of `what`.
@@ -108,367 +223,238 @@ fn unexpected(what: &str, result: &AckResult) -> AgentError {
 }
 
 impl Provider {
-    /// Opens `binding` to the server at `server_url` with `token`.
-    pub async fn open(binding: Binding, server_url: &str, token: &str) -> Result<Self, AgentError> {
-        Ok(match binding {
-            Binding::Jmap => Self::Jmap(Box::new(Jmap::open(server_url, token).await?)),
-            Binding::Stream => {
-                let stream = Stream::open(server_url, token).await?;
-                let hub_sender = crate::client::parse_hub_sender_bytes(&stream.hello.hub_sender)
-                    .map_err(|detail| malformed("ProviderHello", detail))?;
-                Self::Stream(Box::new(StreamProvider {
-                    stream,
-                    sent: Sent::default(),
-                    hub_sender,
-                }))
-            }
+    /// Opens the live stream to the server at `server_url` with `token`.
+    pub async fn open(server_url: &str, token: &str) -> Result<Self, AgentError> {
+        let stream = Stream::open(server_url, token).await?;
+        let hub_sender = parse_hub_sender_bytes(&stream.hello.hub_sender)
+            .map_err(|detail| malformed("ProviderHello", detail))?;
+        Ok(Self {
+            stream,
+            sent: Sent::default(),
+            hub_sender,
         })
     }
 
-    /// The binding's wake-up: notified when the stream has something for
-    /// the agent. `None` on JMAP, which is polled.
-    pub fn wake(&self) -> Option<Arc<tokio::sync::Notify>> {
-        match self {
-            Self::Jmap(_) => None,
-            Self::Stream(s) => Some(s.stream.wake()),
-        }
-    }
-
-    /// The server's EventSource, on JMAP; `None` on the stream, which
-    /// pushes by itself ([`Provider::wake`]).
-    pub fn push_source(&self) -> Result<Option<crate::push::PushSource>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.push_source(),
-            Self::Stream(_) => Ok(None),
-        }
+    /// The stream's wake-up: notified when the stream has something for
+    /// the agent.
+    pub fn wake(&self) -> Arc<tokio::sync::Notify> {
+        self.stream.wake()
     }
 
     /// The hub's ExternalSender.
     pub fn hub_sender(&self) -> &HubSender {
-        match self {
-            Self::Jmap(j) => &j.hub_sender,
-            Self::Stream(s) => &s.hub_sender,
-        }
+        &self.hub_sender
     }
 
-    /// Which binding this is, so a front end can tell the user
-    /// (bead mimid-i0id.10).
-    #[must_use]
-    pub fn binding(&self) -> Binding {
-        match self {
-            Self::Jmap(_) => Binding::Jmap,
-            Self::Stream(_) => Binding::Stream,
-        }
-    }
-
-    /// The account owner the provider names: `userUri` of the mimi
-    /// account capability on JMAP, of `ProviderHello` on the stream.
+    /// The account owner the provider names: `userUri` of
+    /// `ProviderHello`.
     pub fn user_uri(&self) -> &str {
-        match self {
-            Self::Jmap(j) => &j.user_uri,
-            Self::Stream(s) => &s.stream.hello.user_uri,
-        }
+        &self.stream.hello.user_uri
     }
 
-    /// Ends the binding's connection: on the stream, closes it and waits
-    /// for its tasks ([`Stream::close`]); on JMAP, nothing is open between
-    /// requests.
+    /// Closes the stream and waits for its tasks ([`Stream::close`]).
     pub async fn close(&self) {
-        if let Self::Stream(s) = self {
-            s.stream.close().await;
-        }
+        self.stream.close().await;
     }
 
     /// `roomIdPrefix`.
     pub fn room_id_prefix(&self) -> &str {
-        match self {
-            Self::Jmap(j) => &j.room_id_prefix,
-            Self::Stream(s) => &s.stream.hello.room_id_prefix,
-        }
+        &self.stream.hello.room_id_prefix
     }
 
     /// `assetLifetime`.
     pub fn asset_lifetime(&self) -> Option<u64> {
-        match self {
-            Self::Jmap(j) => j.asset_lifetime,
-            Self::Stream(s) => s.stream.hello.asset_lifetime,
-        }
+        self.stream.hello.asset_lifetime
     }
 
     /// Whether the account can record accepted rooms.
     pub fn chat_metadata(&self) -> bool {
-        match self {
-            Self::Jmap(j) => j.chat_metadata,
-            Self::Stream(s) => s.stream.hello.accepted_rooms,
-        }
+        self.stream.hello.accepted_rooms
     }
 
-    /// See [`Jmap::sent_digests`].
+    /// The digests of the MLSMessages this agent sent, most recent last,
+    /// for the state to keep across restarts.
     pub fn sent_digests(&self) -> Vec<u64> {
-        match self {
-            Self::Jmap(j) => j.sent_digests(),
-            Self::Stream(s) => s.sent.digests(),
-        }
+        self.sent.digests()
     }
 
-    /// See [`Jmap::restore_sent`].
+    /// Restores the digests [`Provider::sent_digests`] gave.
     pub fn restore_sent(&self, digests: &[u64]) {
-        match self {
-            Self::Jmap(j) => j.restore_sent(digests),
-            Self::Stream(s) => s.sent.restore(digests),
-        }
+        self.sent.restore(digests);
     }
 
-    /// See [`Jmap::remember_sent`].
+    /// Remembers `message` as sent by this agent, keeping the last
+    /// [`MAX_SENT`].
     pub fn remember_sent(&self, message: &impl Serialize) {
-        match self {
-            Self::Jmap(j) => j.remember_sent(message),
-            Self::Stream(s) => s.sent.remember(message),
-        }
+        self.sent.remember(message);
     }
 
-    /// See [`Jmap::is_own`].
+    /// Whether the FanoutMessage `body` carries a message this agent sent.
     pub fn is_own(&self, body: &[u8]) -> bool {
-        match self {
-            Self::Jmap(j) => j.is_own(body),
-            Self::Stream(s) => s.sent.is_own(body),
-        }
+        self.sent.is_own(body)
     }
 
-    /// See [`Jmap::upload`].
+    /// Uploads `bytes` (`Upload`): the attachment's URL.
     pub async fn upload(&self, bytes: Vec<u8>) -> Result<String, AgentError> {
-        match self {
-            Self::Jmap(j) => j.upload(bytes).await,
-            Self::Stream(s) => {
-                if !s.stream.hello.stores_assets {
-                    return Err(AgentError::Invalid(
-                        "the server does not store attachments".to_owned(),
-                    ));
-                }
-                let op = Op::Upload {
-                    data: bytes,
-                    media_type: Some("application/octet-stream".to_owned()),
-                };
-                match s.stream.ok("upload", op).await? {
-                    AckResult::Upload { url, .. } => Ok(url),
-                    other => Err(unexpected("upload", &other)),
-                }
-            }
+        if !self.stream.hello.stores_assets {
+            return Err(AgentError::Invalid(
+                "the server does not store attachments".to_owned(),
+            ));
+        }
+        let op = Op::Upload {
+            data: bytes,
+            media_type: Some("application/octet-stream".to_owned()),
+        };
+        match self.stream.ok("upload", op).await? {
+            AckResult::Upload { url, .. } => Ok(url),
+            other => Err(unexpected("upload", &other)),
         }
     }
 
-    /// See [`Jmap::fetch_asset`].
+    /// Fetches the attachment at `url` of a message of `room`
+    /// (`FetchAsset`), through the server.
     pub async fn fetch_asset(&self, room: &str, url: &str) -> Result<Vec<u8>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.fetch_asset(room, url).await,
-            Self::Stream(s) => {
-                const WHAT: &str = "GET assetDownloadUrl";
-                if !s.stream.hello.fetches_assets {
-                    return Err(AgentError::Invalid(
-                        "the server does not fetch attachments".to_owned(),
-                    ));
-                }
-                let op = Op::FetchAsset {
-                    room: room.to_owned(),
-                    url: url.to_owned(),
-                };
-                match s.stream.ok(WHAT, op).await? {
-                    AckResult::FetchAsset { data } if data.len() > MAX_ASSET_LEN => {
-                        Err(malformed(WHAT, "the attachment is too large"))
-                    }
-                    AckResult::FetchAsset { data } => Ok(data),
-                    other => Err(unexpected(WHAT, &other)),
-                }
+        const WHAT: &str = "FetchAsset";
+        if !self.stream.hello.fetches_assets {
+            return Err(AgentError::Invalid(
+                "the server does not fetch attachments".to_owned(),
+            ));
+        }
+        let op = Op::FetchAsset {
+            room: room.to_owned(),
+            url: url.to_owned(),
+        };
+        match self.stream.ok(WHAT, op).await? {
+            AckResult::FetchAsset { data } if data.len() > MAX_ASSET_LEN => {
+                Err(malformed(WHAT, "the attachment is too large"))
             }
+            AckResult::FetchAsset { data } => Ok(data),
+            other => Err(unexpected(WHAT, &other)),
         }
     }
 
     /// The account's Consent records.
     pub async fn consents(&self) -> Result<Vec<ConsentRecord>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.consents().await,
-            Self::Stream(s) => match s.stream.ok("Consent/get", Op::ListConsent).await? {
-                AckResult::ListConsent { records, .. } => Ok(records
-                    .into_iter()
-                    .map(|r| ConsentRecord {
-                        id: r.consent_id,
-                        requester: r.requester_uri,
-                        target: r.target_uri,
-                        room: r.room,
-                        decision: r.decision,
-                        requested: r.requested,
-                    })
-                    .collect()),
-                other => Err(unexpected("Consent/get", &other)),
-            },
+        match self.stream.ok("Consent/get", Op::ListConsent).await? {
+            AckResult::ListConsent { records, .. } => Ok(records
+                .into_iter()
+                .map(|r| ConsentRecord {
+                    id: r.consent_id,
+                    requester: r.requester_uri,
+                    target: r.target_uri,
+                    room: r.room,
+                    decision: r.decision,
+                    requested: r.requested,
+                })
+                .collect()),
+            other => Err(unexpected("Consent/get", &other)),
         }
     }
 
     /// Creates the any-room Consent record from `requester` to `target`,
-    /// with `decision` when the user is the target (Consent/set create).
+    /// with `decision` when the user is the target.
     pub async fn create_consent(
         &self,
         requester: &str,
         target: &str,
         decision: Option<&str>,
     ) -> Result<(), AgentError> {
-        match self {
-            Self::Jmap(j) => {
-                let mut record = json!({"requesterUri": requester, "targetUri": target});
-                if let Some(decision) = decision {
-                    record["decision"] = json!(decision);
-                }
-                j.consent_set(json!({"create": {"c": record}})).await
-            }
-            Self::Stream(s) => {
-                let op = Op::CreateConsent {
-                    requester_uri: requester.to_owned(),
-                    target_uri: target.to_owned(),
-                    room: None,
-                    requested: None,
-                    decision: decision.map(str::to_owned),
-                };
-                s.stream.ok("Consent/set", op).await.map(drop)
-            }
-        }
+        let op = Op::CreateConsent {
+            requester_uri: requester.to_owned(),
+            target_uri: target.to_owned(),
+            room: None,
+            requested: None,
+            decision: decision.map(str::to_owned),
+        };
+        self.stream.ok("Consent/set", op).await.map(drop)
     }
 
-    /// Changes `requested` or `decision` of the Consent record `id`
-    /// (Consent/set update).
+    /// Changes `requested` or `decision` of the Consent record `id`.
     pub async fn update_consent(
         &self,
         id: &str,
         requested: Option<bool>,
         decision: Option<&str>,
     ) -> Result<(), AgentError> {
-        match self {
-            Self::Jmap(j) => {
-                let mut patch = json!({});
-                if let Some(requested) = requested {
-                    patch["requested"] = json!(requested);
-                }
-                if let Some(decision) = decision {
-                    patch["decision"] = json!(decision);
-                }
-                j.consent_set(json!({"update": {id: patch}})).await
-            }
-            Self::Stream(s) => {
-                let op = Op::UpdateConsent {
-                    consent_id: id.to_owned(),
-                    requested,
-                    decision: decision.map(|d| Some(d.to_owned())),
-                };
-                s.stream.ok("Consent/set", op).await.map(drop)
-            }
-        }
+        let op = Op::UpdateConsent {
+            consent_id: id.to_owned(),
+            requested,
+            decision: decision.map(|d| Some(d.to_owned())),
+        };
+        self.stream.ok("Consent/set", op).await.map(drop)
     }
 
-    /// See [`Jmap::publish_key_package`]: the KeyPackage's id, the
-    /// unpadded base64url of its KeyPackageRef.
+    /// Publishes `key_package`: its id, the unpadded base64url of its
+    /// KeyPackageRef.
     pub async fn publish_key_package(&self, key_package: &[u8]) -> Result<String, AgentError> {
-        match self {
-            Self::Jmap(j) => j.publish_key_package(key_package).await,
-            Self::Stream(s) => {
-                let op = Op::PublishKeyPackage {
-                    key_package: key_package.to_vec(),
-                    last_resort: None,
-                };
-                match s.stream.ok("KeyPackage/set", op).await? {
-                    AckResult::PublishKeyPackage {
-                        key_package_ref, ..
-                    } => Ok(URL_SAFE_NO_PAD.encode(key_package_ref)),
-                    other => Err(unexpected("KeyPackage/set", &other)),
-                }
-            }
+        let op = Op::PublishKeyPackage {
+            key_package: key_package.to_vec(),
+            last_resort: None,
+        };
+        match self.stream.ok("KeyPackage/set", op).await? {
+            AckResult::PublishKeyPackage {
+                key_package_ref, ..
+            } => Ok(URL_SAFE_NO_PAD.encode(key_package_ref)),
+            other => Err(unexpected("KeyPackage/set", &other)),
         }
     }
 
-    /// See [`Jmap::key_package_changes`]. The stream has no
-    /// `KeyPackage/changes`: its `Changed` `KeyPackage` is followed by
-    /// `ListKeyPackages` ([`Provider::key_package_ids`]), so this is
-    /// `None` there.
-    pub async fn key_package_changes(
-        &self,
-        since: &str,
-    ) -> Result<Option<(Vec<String>, String)>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.key_package_changes(since).await,
-            Self::Stream(_) => Ok(None),
-        }
-    }
-
-    /// See [`Jmap::clients`].
+    /// The account's Client records: id and signature key octets.
     pub async fn clients(&self) -> Result<Vec<(String, Vec<u8>)>, AgentError> {
         const WHAT: &str = "Client/get";
-        match self {
-            Self::Jmap(j) => j.clients().await,
-            Self::Stream(s) => match s.stream.ok(WHAT, Op::ListClients).await? {
-                AckResult::ListClients { clients, .. } => clients
-                    .into_iter()
-                    .map(|c| {
-                        Ok((
-                            c.client_id,
-                            crate::client::signature_key_octets(WHAT, &c.signature_key)?,
-                        ))
-                    })
-                    .collect(),
-                other => Err(unexpected(WHAT, &other)),
-            },
+        match self.stream.ok(WHAT, Op::ListClients).await? {
+            AckResult::ListClients { clients, .. } => clients
+                .into_iter()
+                .map(|c| Ok((c.client_id, signature_key_octets(WHAT, &c.signature_key)?)))
+                .collect(),
+            other => Err(unexpected(WHAT, &other)),
         }
     }
 
-    /// See [`Jmap::destroy_client`].
+    /// Destroys the Client record `id`, unbinding its key.
     pub async fn destroy_client(&self, id: &str) -> Result<(), AgentError> {
-        match self {
-            Self::Jmap(j) => j.destroy_client(id).await,
-            Self::Stream(s) => {
-                let op = Op::DestroyClient {
-                    client_id: id.to_owned(),
-                };
-                s.stream.ok("Client/set", op).await.map(drop)
-            }
-        }
+        let op = Op::DestroyClient {
+            client_id: id.to_owned(),
+        };
+        self.stream.ok("Client/set", op).await.map(drop)
     }
 
-    /// See [`Jmap::key_package_ids`].
+    /// The KeyPackage state and the ids of the account's KeyPackages.
     pub async fn key_package_ids(&self) -> Result<(String, Vec<String>), AgentError> {
-        match self {
-            Self::Jmap(j) => j.key_package_ids().await,
-            Self::Stream(s) => match s.stream.ok("KeyPackage/get", Op::ListKeyPackages).await? {
-                AckResult::ListKeyPackages {
-                    state,
-                    key_packages,
-                } => Ok((
-                    state,
-                    key_packages
-                        .iter()
-                        .map(|k| URL_SAFE_NO_PAD.encode(&k.key_package_ref))
-                        .collect(),
-                )),
-                other => Err(unexpected("KeyPackage/get", &other)),
-            },
+        match self
+            .stream
+            .ok("KeyPackage/get", Op::ListKeyPackages)
+            .await?
+        {
+            AckResult::ListKeyPackages {
+                state,
+                key_packages,
+            } => Ok((
+                state,
+                key_packages
+                    .iter()
+                    .map(|k| URL_SAFE_NO_PAD.encode(&k.key_package_ref))
+                    .collect(),
+            )),
+            other => Err(unexpected("KeyPackage/get", &other)),
         }
     }
 
-    /// See [`Jmap::create_room`].
+    /// Has the server host `room_id` from `group_info` and `tree`: the
+    /// room's id.
     pub async fn create_room(
         &self,
         room_id: &str,
         group_info: &[u8],
         tree: &[u8],
     ) -> Result<String, AgentError> {
-        match self {
-            Self::Jmap(j) => j.create_room(room_id, group_info, tree).await,
-            Self::Stream(s) => {
-                let op = Op::CreateRoom {
-                    room: room_id.to_owned(),
-                    group_info: group_info.to_vec(),
-                    ratchet_tree: tree.to_vec(),
-                };
-                s.stream.ok("Room/create", op).await?;
-                Ok(room_id.to_owned())
-            }
-        }
+        let op = Op::CreateRoom {
+            room: room_id.to_owned(),
+            group_info: group_info.to_vec(),
+            ratchet_tree: tree.to_vec(),
+        };
+        self.stream.ok("Room/create", op).await?;
+        Ok(room_id.to_owned())
     }
 
     /// [`Provider::chats`], one per room, by room: of a room's Chats, one
@@ -480,101 +466,80 @@ impl Provider {
         Ok(chats)
     }
 
-    /// See [`Jmap::chats`].
+    /// The account's Chats.
     pub async fn chats(&self) -> Result<Vec<OwnChat>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.chats().await,
-            Self::Stream(s) => match s.stream.ok("Chat/get", Op::ListChats).await? {
-                AckResult::ListChats { chats, .. } => Ok(chats
-                    .into_iter()
-                    .map(|chat| OwnChat {
-                        id: chat.chat_id,
-                        room: chat.room,
-                        accepted: chat.accepted,
-                    })
-                    .collect()),
-                other => Err(unexpected("Chat/get", &other)),
-            },
+        match self.stream.ok("Chat/get", Op::ListChats).await? {
+            AckResult::ListChats { chats, .. } => Ok(chats
+                .into_iter()
+                .map(|chat| OwnChat {
+                    id: chat.chat_id,
+                    room: chat.room,
+                    accepted: chat.accepted,
+                })
+                .collect()),
+            other => Err(unexpected("Chat/get", &other)),
         }
     }
 
-    /// See [`Jmap::set_accepted`].
+    /// Records (or clears) Chat `chat_id`'s room as accepted.
     pub async fn set_accepted(&self, chat_id: &str, accepted: bool) -> Result<(), AgentError> {
-        match self {
-            Self::Jmap(j) => j.set_accepted(chat_id, accepted).await,
-            Self::Stream(s) => {
-                let op = Op::SetChatAccepted {
-                    chat_id: chat_id.to_owned(),
-                    accepted,
-                };
-                s.stream.ok("Chat/set", op).await.map(drop)
-            }
-        }
+        let op = Op::SetChatAccepted {
+            chat_id: chat_id.to_owned(),
+            accepted,
+        };
+        self.stream.ok("Chat/set", op).await.map(drop)
     }
 
-    /// See [`Jmap::group_info`].
+    /// Asks `room`'s hub for its GroupInfo with the signed
+    /// GroupInfoRequest `request`: the whole GroupInfoResponse.
     pub async fn group_info(&self, room: &str, request: &[u8]) -> Result<Vec<u8>, AgentError> {
-        match self {
-            Self::Jmap(j) => j.group_info(room, request).await,
-            Self::Stream(s) => {
-                let op = Op::FetchGroupInfo {
-                    room: room.to_owned(),
-                    request: request.to_vec(),
-                };
-                match s.stream.ok("GroupInfo/fetch", op).await? {
-                    AckResult::FetchGroupInfo { response, .. } => Ok(response),
-                    other => Err(unexpected("GroupInfo/fetch", &other)),
-                }
-            }
+        let op = Op::FetchGroupInfo {
+            room: room.to_owned(),
+            request: request.to_vec(),
+        };
+        match self.stream.ok("GroupInfo/fetch", op).await? {
+            AckResult::FetchGroupInfo { response, .. } => Ok(response),
+            other => Err(unexpected("GroupInfo/fetch", &other)),
         }
     }
 
-    /// See [`Jmap::key_material`].
+    /// Asks for key material with the signed KeyMaterialRequest
+    /// `request`.
     pub async fn key_material(&self, request: &[u8]) -> Result<KeyMaterialResponse, AgentError> {
-        match self {
-            Self::Jmap(j) => j.key_material(request).await,
-            Self::Stream(s) => {
-                const WHAT: &str = "KeyMaterial/fetch";
-                let decoded = mimi_protocol::KeyMaterialRequest::tls_deserialize_exact(request)
-                    .map_err(|e| AgentError::tls("own KeyMaterialRequest", e))?;
-                let op = Op::FetchKeyMaterial {
-                    room: decoded.tbs().room_id.as_str().to_owned(),
-                    request: request.to_vec(),
-                };
-                match s.stream.ok(WHAT, op).await? {
-                    // The response as the hub sent it (findings log F5).
-                    AckResult::FetchKeyMaterial { response } => {
-                        KeyMaterialResponse::tls_deserialize_exact(&response[..])
-                            .map_err(|e| malformed(WHAT, format!("{e:?}")))
-                    }
-                    other => Err(unexpected(WHAT, &other)),
-                }
+        const WHAT: &str = "KeyMaterial/fetch";
+        let decoded = mimi_protocol::KeyMaterialRequest::tls_deserialize_exact(request)
+            .map_err(|e| AgentError::tls("own KeyMaterialRequest", e))?;
+        let op = Op::FetchKeyMaterial {
+            room: decoded.tbs().room_id.as_str().to_owned(),
+            request: request.to_vec(),
+        };
+        match self.stream.ok(WHAT, op).await? {
+            // The response as the hub sent it (findings log F5).
+            AckResult::FetchKeyMaterial { response } => {
+                KeyMaterialResponse::tls_deserialize_exact(&response[..])
+                    .map_err(|e| malformed(WHAT, format!("{e:?}")))
             }
+            other => Err(unexpected(WHAT, &other)),
         }
     }
 
-    /// See [`Jmap::messages_since`].
+    /// The Messages stored since the state `since` (every one when
+    /// `None`, after the per-Chat positions `after`), and the new state.
     pub async fn messages_since(
         &self,
         since: Option<&str>,
         after: &std::collections::BTreeMap<String, String>,
     ) -> Result<(String, Vec<Fetched>), AgentError> {
-        match self {
-            Self::Jmap(j) => j.messages_since(since, after).await,
-            Self::Stream(s) => s.stream.messages_since(since, after).await,
-        }
+        self.stream.messages_since(since, after).await
     }
 
-    /// See [`Jmap::update`].
+    /// Sends the UpdateRequest `request` for `room`: the hub's
+    /// UpdateRoomResponse and the ids of the Messages stored for it.
     pub async fn update(
         &self,
         room: &str,
         request: &UpdateRequest,
     ) -> Result<(UpdateRoomResponse, Vec<String>), AgentError> {
-        let s = match self {
-            Self::Jmap(j) => return j.update(room, request).await,
-            Self::Stream(s) => s,
-        };
         const WHAT: &str = "Room/update";
         let bytes = request
             .tls_serialize_detached()
@@ -588,7 +553,7 @@ impl Provider {
                 .map_err(|e| malformed(WHAT, format!("errorDescription: {e:?}")))
         };
         let mut ids = Vec::new();
-        let (result, text) = match s.stream.call(WHAT, op).await? {
+        let (result, text) = match self.stream.call(WHAT, op).await? {
             Ok(AckResult::Update {
                 accepted_at,
                 error_description,
@@ -631,22 +596,18 @@ impl Provider {
         ))
     }
 
-    /// See [`Jmap::report_abuse`].
+    /// Sends the AbuseReport `report` of `room` to its hub.
     pub async fn report_abuse(
         &self,
         room: &str,
         report: &[u8],
     ) -> Result<ReportOutcome, AgentError> {
-        let s = match self {
-            Self::Jmap(j) => return j.report_abuse(room, report).await,
-            Self::Stream(s) => s,
-        };
         const WHAT: &str = "Room/reportAbuse";
         let op = Op::ReportAbuse {
             room: room.to_owned(),
             report: report.to_vec(),
         };
-        match s.stream.call(WHAT, op).await? {
+        match self.stream.call(WHAT, op).await? {
             Ok(_) => Ok(ReportOutcome::Accepted),
             Err(error) => match error.code.as_str() {
                 code::NOT_ALLOWED => Ok(ReportOutcome::NotAllowed),
@@ -660,17 +621,13 @@ impl Provider {
         }
     }
 
-    /// See [`Jmap::send`].
+    /// Sends the PrivateMessage `message` to `room`.
     pub async fn send(
         &self,
         room: &str,
         message: &mimi_mls::wire::MLSMessage,
         silent: bool,
     ) -> Result<Accepted, AgentError> {
-        let s = match self {
-            Self::Jmap(j) => return j.send(room, message, silent).await,
-            Self::Stream(s) => s,
-        };
         const WHAT: &str = "Room/send";
         let bytes = message
             .tls_serialize_detached()
@@ -680,7 +637,7 @@ impl Provider {
             message: bytes,
             silent: silent.then_some(true),
         };
-        match s.stream.call(WHAT, op).await? {
+        match self.stream.call(WHAT, op).await? {
             Ok(AckResult::Send {
                 accepted_at,
                 message_ids,
@@ -690,8 +647,7 @@ impl Provider {
                 message_ids: message_ids.unwrap_or_default(),
             }),
             Ok(other) => Err(unexpected(WHAT, &other)),
-            // As Jmap::send: the hub's refusal is Refused, named by its
-            // responseCode.
+            // The hub's refusal is Refused, named by its responseCode.
             Err(error) if error.code == code::NOT_ALLOWED || error.code == code::EPOCH_TOO_OLD => {
                 Err(AgentError::Refused {
                     what: WHAT.to_owned(),
@@ -700,5 +656,40 @@ impl Provider {
             }
             Err(error) => Err(method_error(WHAT, &error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bead mimid-e64f.21: `retryAfter` as given, 1 s without it,
+    /// bounded in length and in number of retries.
+    #[test]
+    fn rate_limited_waits_are_bounded() {
+        assert_eq!(rate_limited_wait(0, Some(2)), Some(Duration::from_secs(2)));
+        assert_eq!(rate_limited_wait(0, None), Some(RATE_LIMITED_DEFAULT_WAIT));
+        assert_eq!(
+            rate_limited_wait(2, Some(30)),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(rate_limited_wait(0, Some(31)), None);
+        assert_eq!(rate_limited_wait(RATE_LIMITED_RETRIES, Some(1)), None);
+    }
+
+    /// RFC 9420 §12.1.8.1 ExternalSender, encoded by hand: a 32-octet
+    /// key, BasicCredential (0x0001), the identity.
+    #[test]
+    fn the_hub_sender_parses() {
+        let mut bytes = vec![0x20];
+        bytes.extend([7u8; 32]);
+        bytes.extend([0x00, 0x01, 0x10]);
+        bytes.extend(b"mimi://a.example");
+        let sender = parse_hub_sender_bytes(&bytes).unwrap();
+        assert_eq!(sender.signature_key, [7; 32]);
+        assert_eq!(sender.identity, "mimi://a.example");
+        assert!(parse_hub_sender_bytes(&[0x01]).is_err());
+        bytes[33] = 0x02;
+        assert!(parse_hub_sender_bytes(&bytes).is_err());
     }
 }

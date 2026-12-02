@@ -4,7 +4,7 @@
 //! §capability `messageRetention`): it missed a Commit the server no
 //! longer has, finds that its group fell behind at the next message,
 //! rejoins the room by external Commit, reports the lost messages once,
-//! and then exchanges messages again. On JMAP and on the live stream.
+//! and then exchanges messages again.
 //!
 //! Oracles: the draft's text quoted above (a client away longer "MAY
 //! rejoin the room by external join; the application messages it missed
@@ -20,25 +20,17 @@ use common::{
     ALICE, BOB, CAROL, Server, assert_agreement, poll_until, roles_without_add_own_client,
     server_with,
 };
-use mimid_agent_core::{
-    Agent, AgentConfig, Binding, DidWebvhConfig, Event, HostOptions, RoomStatus,
-};
+use mimid_agent_core::{Agent, AgentConfig, DidWebvhConfig, Event, HostOptions, RoomStatus};
 use mimid_server::hub::SystemClock;
-use mimid_server::jmap::JmapOptions;
 use mimid_server::retention::MessageSweeper;
+use mimid_server::stream::StreamOptions;
 
 /// The retention the test server states and sweeps by.
 const RETENTION: Duration = Duration::from_millis(1500);
 
-async fn device(
-    server: &Server,
-    user: &'static str,
-    dir: &std::path::Path,
-    binding: Binding,
-) -> Agent {
+async fn device(server: &Server, user: &'static str, dir: &std::path::Path) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -106,20 +98,19 @@ async fn lost(agent: &mut Agent, server: &Server, room: &str) -> (Option<u64>, u
         common::look_again(
             &format!("MessagesLost in {room}"),
             &mut changed,
-            stream.as_ref(),
+            Some(&stream),
         )
         .await;
     }
 }
 
-async fn away_past_retention(binding: Binding, loss: Loss) {
+async fn away_past_retention(loss: Loss) {
     let dir = tempfile::tempdir().unwrap();
-    let mut options = JmapOptions::default();
-    options.live_stream = true;
+    let mut options = StreamOptions::default();
     options.message_retention = Some(1);
     let server = server_with(dir.path(), &[ALICE, BOB], options).await;
-    let mut alice = device(&server, ALICE, dir.path(), Binding::Jmap).await;
-    let mut bob = device(&server, BOB, dir.path(), binding).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     bob.publish_key_packages(1).await.unwrap();
     let room = alice
         .host_room(&HostOptions::named("planning"))
@@ -178,7 +169,7 @@ async fn away_past_retention(binding: Binding, loss: Loss) {
     // A message of the new epoch reaches bob after he is back: his group
     // is behind, so he rejoins.
     alice.send_text(&room, "after the gap").await.unwrap();
-    let mut bob = device(&server, BOB, dir.path(), binding).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     let (from, to) = lost(&mut bob, &server, &room).await;
     assert!(from.is_some_and(|from| from >= before), "{from:?} {before}");
     assert!(to >= from.unwrap_or(0));
@@ -218,7 +209,7 @@ async fn away_past_retention(binding: Binding, loss: Loss) {
 
     // The gap is reported once: a restart does not report it again.
     drop(bob);
-    let mut bob = device(&server, BOB, dir.path(), binding).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     for event in bob.poll().await.unwrap() {
         assert!(
             !matches!(event, Event::MessagesLost { .. } | Event::Problem { .. }),
@@ -228,23 +219,13 @@ async fn away_past_retention(binding: Binding, loss: Loss) {
 }
 
 #[tokio::test]
-async fn an_agent_away_past_the_retention_rejoins_over_jmap() {
-    away_past_retention(Binding::Jmap, Loss::Sweep).await;
+async fn an_agent_away_past_the_retention_rejoins() {
+    away_past_retention(Loss::Sweep).await;
 }
 
 #[tokio::test]
-async fn an_agent_away_past_the_retention_rejoins_over_the_stream() {
-    away_past_retention(Binding::Stream, Loss::Sweep).await;
-}
-
-#[tokio::test]
-async fn an_agent_whose_messages_were_deleted_by_hand_rejoins_over_jmap() {
-    away_past_retention(Binding::Jmap, Loss::ByHand).await;
-}
-
-#[tokio::test]
-async fn an_agent_whose_messages_were_deleted_by_hand_rejoins_over_the_stream() {
-    away_past_retention(Binding::Stream, Loss::ByHand).await;
+async fn an_agent_whose_messages_were_deleted_by_hand_rejoins() {
+    away_past_retention(Loss::ByHand).await;
 }
 
 /// A room whose policy lets no client of a participant in by external
@@ -254,9 +235,9 @@ async fn an_agent_whose_messages_were_deleted_by_hand_rejoins_over_the_stream() 
 #[tokio::test]
 async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
     let dir = tempfile::tempdir().unwrap();
-    let server = server_with(dir.path(), &[ALICE, BOB, CAROL], JmapOptions::default()).await;
-    let mut alice = device(&server, ALICE, dir.path(), Binding::Jmap).await;
-    let mut bob = device(&server, BOB, dir.path(), Binding::Jmap).await;
+    let server = server_with(dir.path(), &[ALICE, BOB, CAROL], StreamOptions::default()).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     bob.publish_key_packages(1).await.unwrap();
     let options = HostOptions {
         roles: Some(roles_without_add_own_client()),
@@ -273,7 +254,7 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
     bob.poll().await.unwrap();
     drop(bob);
     // A Commit bob misses: carol is added.
-    let mut carol = device(&server, CAROL, dir.path(), Binding::Jmap).await;
+    let mut carol = device(&server, CAROL, dir.path()).await;
     carol.publish_key_packages(1).await.unwrap();
     alice.invite(&room, CAROL).await.unwrap();
     by_hand(
@@ -283,7 +264,7 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
     .await;
     alice.send_text(&room, "after the gap").await.unwrap();
 
-    let mut bob = device(&server, BOB, dir.path(), Binding::Jmap).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     let (mut problems, mut lost, mut left) = (Vec::new(), 0, false);
     let mut changed = server.changed();
     while !left {
@@ -307,7 +288,7 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
         common::look_again(
             &format!("bob to be told he is out of {room}"),
             &mut changed,
-            stream.as_ref(),
+            Some(&stream),
         )
         .await;
     }

@@ -3,14 +3,13 @@
 //!
 //! One server plays both MIMI roles at once: hub for the rooms this provider
 //! hosts and follower for rooms hosted elsewhere (decision mimid-1wgh.15).
-//! It also serves the provider's JMAP Chat endpoint to local users
-//! ([`jmap`]). The binary is a thin wrapper; the modules live here so
-//! integration tests can use them.
+//! Local users' agents reach it over the live stream ([`stream`];
+//! decision mimid-1wgh.177), the only protocol between agent and server.
+//! The binary is a thin wrapper; the modules live here so integration
+//! tests can use them.
 //!
 //! # Limitations
 //!
-//! - The JMAP Chat endpoint is a subset of draft-atwood-jmap-chat-00 and
-//!   -mimi-00; [`jmap`] lists what is missing (decision mimid-1wgh.12.22).
 //! - Providers authenticate with RFC 9421 request signatures (keys
 //!   configured per peer or published in DNS), PKIX client certificates
 //!   or DANE (mimid-75nk; decision mimid-1wgh.17 reversed), but a peer in
@@ -29,9 +28,9 @@
 //!   franks, counts unfranked messages (mimid's own `abuse_extensions`
 //!   component 0xF020, INVENTED, NOT FROM SPEC; decision mimid-1wgh.60) as
 //!   unverified and logs the outcome; no action follows (decision
-//!   mimid-1wgh.21). A user sends one with `Room/reportAbuse`, a JMAP
-//!   method draft-atwood-jmap-chat-mimi-00 does not define (INVENTED,
-//!   NOT FROM SPEC; decision mimid-1wgh.58).
+//!   mimid-1wgh.21). A user sends one with the live stream's `ReportAbuse`,
+//!   an operation draft-atwood-jmap-chat-mimi-00 does not define
+//!   (INVENTED, NOT FROM SPEC; decision mimid-1wgh.58).
 //! - [`peer`] sends `/notify` requests to configured peers, and
 //!   [`hub::fanout`] delivers the outbox through it, at least once, so
 //!   followers must deduplicate ([`follower`] does, decision
@@ -39,7 +38,7 @@
 //! - Attachments (bead mimid-1wgh.14): the server stores encrypted blobs
 //!   and serves them at an unauthenticated asset URL, and fetches a
 //!   room's attachments for its members through the room's hub
-//!   ([`jmap::blobs`]). Every blob is deleted a fixed lifetime after
+//!   ([`stream::blobs`]). Every blob is deleted a fixed lifetime after
 //!   upload (30 days by default, `blob_lifetime_secs`; decision
 //!   mimid-1wgh.67), whether or not a message still names it, and the
 //!   ExternalPart does not say so. room-policy-04's `asset_policy` is not
@@ -144,7 +143,6 @@ pub mod follower;
 pub mod http;
 pub mod httpsig;
 pub mod hub;
-pub mod jmap;
 pub mod limits;
 pub mod local;
 pub mod metrics;
@@ -153,4 +151,5 @@ pub mod peer_clock;
 pub mod provider_auth;
 pub mod retention;
 pub mod store;
+pub mod stream;
 pub mod tls;

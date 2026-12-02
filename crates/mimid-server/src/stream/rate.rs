@@ -1,4 +1,5 @@
-//! Per-account rate limits on the methods of draft-atwood-jmap-chat-mimi-00
+//! Per-account rate limits on the stream's operations, as
+//! draft-atwood-jmap-chat-mimi-00 put them for its methods
 //! (jmap-chat-spec 43ee02c, §capability: "A server that limits how often
 //! an account calls the methods of this document answers a call over its
 //! limit with the method-level error `rateLimited` ... MAY include
@@ -11,8 +12,7 @@
 //! ones. Each account has a token bucket of [`RateLimit::burst`] tokens,
 //! refilled one per [`RateLimit::refill_ms`]; a call that finds it empty
 //! is `rateLimited`, with `retryAfter` the whole seconds until a token is
-//! back (at least 1). Both bindings call the limit through the method's
-//! core function, so they share one bucket per account.
+//! back (at least 1).
 //!
 //! # Limitations
 //!
@@ -23,13 +23,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use jmap_server::JmapError;
-use serde_json::json;
-
 use crate::hub::Clock;
-
-/// The method-level error (jmap-chat-spec bde5330).
-pub const RATE_LIMITED: &str = "rateLimited";
+use crate::stream::OpError;
 
 /// The default `KeyMaterial/fetch` limit: a burst of 30, then one a
 /// second. INVENTED, NOT FROM SPEC: the draft leaves the limit to the
@@ -110,8 +105,8 @@ impl RateLimiter {
         Err(wait_ms.div_ceil(1000).max(1))
     }
 
-    /// [`RateLimiter::take`] as the method-level error.
-    pub(crate) fn check(&self, method: &'static str, account_id: &str) -> Result<(), JmapError> {
+    /// [`RateLimiter::take`] as the operation error.
+    pub(crate) fn check(&self, method: &'static str, account_id: &str) -> Result<(), OpError> {
         self.take(account_id).map_err(|retry_after| {
             tracing::info!(
                 name: "rate_limited",
@@ -119,18 +114,9 @@ impl RateLimiter {
                 retry_after,
                 "a call over the account's rate limit"
             );
-            rate_limited(retry_after)
+            OpError::rate_limited(retry_after)
         })
     }
-}
-
-/// `rateLimited` with `retryAfter` seconds.
-pub(crate) fn rate_limited(retry_after: u64) -> JmapError {
-    let mut error = JmapError::custom(RATE_LIMITED);
-    error
-        .extra
-        .insert("retryAfter".to_owned(), json!(retry_after));
-    error
 }
 
 #[cfg(test)]
@@ -172,9 +158,10 @@ mod tests {
         assert_eq!(limiter.take("A"), Ok(()));
         assert_eq!(limiter.take("A"), Err(2));
         let error = limiter.check("KeyMaterial/fetch", "A").unwrap_err();
+        assert_eq!(error, OpError::rate_limited(2));
         assert_eq!(
-            serde_json::to_value(&error).unwrap(),
-            json!({"type": "rateLimited", "retryAfter": 2})
+            (error.code, error.retry_after),
+            (mimid_live::code::RATE_LIMITED, Some(2))
         );
     }
 }

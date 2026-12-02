@@ -31,8 +31,8 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -94,14 +94,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(&base, store, Arc::clone(&hub), Arc::clone(&follower), {
-        let mut options = JmapOptions::default();
-        options.live_stream = true;
-        options
-    })
+    let stream_routes = stream::router(
+        &base,
+        store,
+        Arc::clone(&hub),
+        Arc::clone(&follower),
+        StreamOptions::default(),
+    )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -118,7 +120,6 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
 async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -140,7 +141,7 @@ async fn until_message(
     changes: &common::Changes,
     wanted: impl Fn(&ReceivedMessage) -> bool,
 ) -> ReceivedMessage {
-    let mut watch = changes.watch_server();
+    let mut watch = changes.watch_agent(agent);
     loop {
         let events = agent.poll().await.unwrap();
         let progressed = !events.is_empty();
@@ -607,7 +608,7 @@ async fn one_to_one_rooms_are_made_once_and_recognised() {
     // alice got the Welcome of bob's first Commit; joined, her agent sees
     // a fixed-membership room of two with max_users 2.
     let mut invite = None;
-    let mut watch = changes.watch_server();
+    let mut watch = changes.watch_agent(&alice);
     while invite.is_none() {
         let progressed = !alice.poll().await.unwrap().is_empty();
         invite = alice.invites().first().map(|i| i.number);
@@ -816,7 +817,7 @@ async fn open_direct_adopts_a_one_to_one_room_deleted_here() {
     assert!(hosted, "the first room for the pair is hosted");
     // alice joins, so the hub's fixed room has both participants and a
     // second room for the pair is refused (room-policy-04 §5).
-    let mut watch = changes.watch_server();
+    let mut watch = changes.watch_agent(&alice);
     let number = loop {
         let progressed = !alice.poll().await.unwrap().is_empty();
         if let Some(number) = alice.invites().first().map(|i| i.number) {
@@ -1305,7 +1306,6 @@ async fn the_store_holds_the_state_lock_until_dropped() {
     let reopen = || {
         Agent::open(AgentConfig {
             server_url: server.base.clone(),
-            binding: mimid_agent_core::Binding::Jmap,
             token: server.tokens[ALICE].clone(),
             user_uri: ALICE.to_owned(),
             state_dir: dir.path().join("alice"),
@@ -1341,7 +1341,7 @@ async fn a_hidden_direct_room_comes_back_with_its_next_message() {
     ));
     let (direct, _) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
     let mut invite = None;
-    let mut watch = changes.watch_server();
+    let mut watch = changes.watch_agent(&alice);
     while invite.is_none() {
         let progressed = !alice.poll().await.unwrap().is_empty();
         invite = alice.invites().first().map(|i| i.number);

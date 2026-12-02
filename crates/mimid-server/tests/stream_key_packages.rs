@@ -1,44 +1,42 @@
-//! `KeyPackage/get` and `KeyPackage/set` (draft-atwood-jmap-chat-mimi-00
-//! §KeyPackages; bead mimid-1wgh.12.3), through the JMAP API with
-//! KeyPackages made by mls-rs.
+//! `PublishKeyPackage`, `ListKeyPackages` and `DestroyKeyPackage`, and
+//! the Client operations (draft-atwood-jmap-chat-mimi-00 §KeyPackages,
+//! §Clients; beads mimid-1wgh.12.3, mimid-e64f.22), over the live stream
+//! with KeyPackages made by mls-rs.
+
+#![allow(
+    clippy::result_large_err,
+    reason = "a refused request is the live stream's ErrorMessage, read at once"
+)]
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/key_packages.rs"]
 mod key_packages;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
-use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use common::{FixedClock, domain, open_hub};
+use live::{Listener, Live, Op};
+use mimid_live::{AckResult, ClientEntry, ErrorMessage, KeyPackageEntry, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::store::BearerToken;
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, now_ms, reference, request};
 
 const ALICE: &str = "mimi://a.example/u/alice";
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    app: Router,
+    base: String,
     key_packages: Arc<KeyPackages>,
     token: BearerToken,
-    account: String,
 }
 
 async fn fixture(max_key_packages: u64) -> Fixture {
@@ -56,10 +54,11 @@ async fn fixture_with(max_key_packages: u64, max_clients: Option<u64>) -> Fixtur
     );
     let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(now_ms())))
         .with_key_packages(Arc::clone(&key_packages));
-    let mut options = JmapOptions::default();
+    let mut options = StreamOptions::default();
     options.max_key_packages = max_key_packages;
-    let app = jmap::router(
-        &BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap(),
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store,
         Arc::new(hub),
         Arc::new(follower),
@@ -68,275 +67,190 @@ async fn fixture_with(max_key_packages: u64, max_clients: Option<u64>) -> Fixtur
     .unwrap();
     Fixture {
         _dir: dir,
-        app,
+        base: listener.serve(app),
         key_packages,
         token,
-        account,
     }
 }
 
 impl Fixture {
-    /// One method call; returns (response name, arguments).
-    async fn call(&self, method: &str, mut args: Value) -> (String, Value) {
-        args["accountId"] = json!(self.account);
-        let request = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/jmap/api")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", self.token.expose_secret()),
-                    )
-                    .body(Body::from(request.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        let call = &body["methodResponses"][0];
-        (call[0].as_str().unwrap().to_owned(), call[1].clone())
-    }
-
-    async fn set(&self, args: Value) -> Value {
-        let (name, response) = self.call("KeyPackage/set", args).await;
-        assert_eq!(name, "KeyPackage/set", "{response}");
-        response
-    }
-
-    async fn create(&self, key_package: &[u8], extra: Value) -> Value {
-        let mut create = json!({"keyPackage": URL_SAFE_NO_PAD.encode(key_package)});
-        if let Value::Object(extra) = extra {
-            create.as_object_mut().unwrap().extend(extra);
-        }
-        self.set(json!({"create": {"k": create}})).await
-    }
-
-    async fn get(&self) -> Value {
-        let (name, response) = self.call("KeyPackage/get", json!({})).await;
-        assert_eq!(name, "KeyPackage/get", "{response}");
-        response
+    async fn live(&self) -> Live {
+        Live::open(&self.base, &self.token.expose_secret()).await
     }
 }
 
-fn refusal(response: &Value) -> (String, Value) {
-    let error = &response["notCreated"]["k"];
-    (
-        error["type"].as_str().unwrap_or_default().to_owned(),
-        error["properties"].clone(),
-    )
+/// `PublishKeyPackage` of `bytes`, claiming `last_resort` if given: the
+/// stored ref and whether it is last resort, or the `Error`.
+async fn publish(
+    live: &mut Live,
+    bytes: &[u8],
+    last_resort: Option<bool>,
+) -> Result<(Vec<u8>, bool), ErrorMessage> {
+    match live
+        .call(Op::PublishKeyPackage {
+            key_package: bytes.to_vec(),
+            last_resort,
+        })
+        .await?
+    {
+        AckResult::PublishKeyPackage {
+            key_package_ref,
+            last_resort,
+        } => Ok((key_package_ref, last_resort)),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn list(live: &mut Live) -> (String, Vec<KeyPackageEntry>) {
+    match live.ok(Op::ListKeyPackages).await {
+        AckResult::ListKeyPackages {
+            state,
+            key_packages,
+        } => (state, key_packages),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn clients(live: &mut Live) -> (String, Vec<ClientEntry>) {
+    match live.ok(Op::ListClients).await {
+        AckResult::ListClients { state, clients } => (state, clients),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The code and properties of a refusal.
+fn refusal(answer: Result<(Vec<u8>, bool), ErrorMessage>) -> (String, Option<Vec<String>>) {
+    let error = answer.unwrap_err();
+    (error.code, error.properties)
+}
+
+fn named(property: &str) -> Option<Vec<String>> {
+    Some(vec![property.to_owned()])
 }
 
 #[tokio::test]
-async fn a_created_key_package_is_read_back_as_uploaded() {
+async fn a_published_key_package_is_listed_as_uploaded() {
     let f = fixture(10).await;
+    let mut live = f.live().await;
     let device = client(ALICE, DAY, &[]);
     let bytes = key_package(&device, false);
-    let before = f.get().await;
-    assert_eq!(before["list"], json!([]));
+    let (before, empty) = list(&mut live).await;
+    assert!(empty.is_empty());
 
-    let created = f.create(&bytes, json!({})).await;
-    let id = URL_SAFE_NO_PAD.encode(reference(&bytes));
-    assert_eq!(
-        created["created"]["k"],
-        json!({"id": id, "keyPackageRef": id, "lastResort": false})
-    );
-    assert_eq!(created["oldState"], before["state"]);
-    assert_ne!(created["newState"], created["oldState"]);
+    let published = publish(&mut live, &bytes, None).await.unwrap();
+    assert_eq!(published, (reference(&bytes), false));
 
-    let after = f.get().await;
-    assert_eq!(after["state"], created["newState"]);
-    assert_eq!(
-        after["list"],
-        json!([{
-            "id": id,
-            "keyPackage": URL_SAFE_NO_PAD.encode(&bytes),
-            "keyPackageRef": id,
-            "lastResort": false,
-        }])
-    );
-    let (_, only) = f
-        .call(
-            "KeyPackage/get",
-            json!({"ids": [id, "nope"], "properties": ["lastResort"]}),
-        )
-        .await;
-    assert_eq!(only["list"], json!([{"id": id, "lastResort": false}]));
-    assert_eq!(only["notFound"], json!(["nope"]));
+    let (after, listed) = list(&mut live).await;
+    assert_ne!(after, before, "the state moved");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key_package_ref, reference(&bytes));
+    assert_eq!(listed[0].key_package, bytes);
+    assert!(!listed[0].last_resort);
 }
 
 #[tokio::test]
-async fn creates_that_break_the_rules_are_refused() {
+async fn publications_that_break_the_rules_are_refused() {
     let f = fixture(10).await;
+    let mut live = f.live().await;
     let device = client(ALICE, DAY, &[]);
     let bytes = key_package(&device, false);
 
     // lastResort must match the KeyPackage.
-    let wrong = f.create(&bytes, json!({"lastResort": true})).await;
     assert_eq!(
-        refusal(&wrong),
-        ("invalidProperties".into(), json!(["lastResort"]))
+        refusal(publish(&mut live, &bytes, Some(true)).await),
+        ("invalidProperties".into(), named("lastResort"))
     );
-    // Another user's credential, padded or standard base64, server-set and
-    // unknown properties.
+    // Another user's credential, and octets that are no KeyPackage.
     let bob = key_package(&client("mimi://a.example/u/bob", DAY, &[]), false);
-    let not_mine = f.create(&bob, json!({})).await;
-    assert_eq!(
-        refusal(&not_mine),
-        ("invalidProperties".into(), json!(["keyPackage"]))
-    );
-    for text in [
-        STANDARD.encode(&bytes),
-        format!("{}=", URL_SAFE_NO_PAD.encode(&bytes)),
-    ] {
-        let response = f.set(json!({"create": {"k": {"keyPackage": text}}})).await;
+    for other in [bob, b"junk".to_vec()] {
         assert_eq!(
-            refusal(&response),
-            ("invalidProperties".into(), json!(["keyPackage"]))
+            refusal(publish(&mut live, &other, None).await),
+            ("invalidProperties".into(), named("keyPackage"))
         );
     }
-    let server_set = f.create(&bytes, json!({"keyPackageRef": "x"})).await;
-    assert_eq!(
-        refusal(&server_set),
-        ("invalidProperties".into(), json!(["keyPackageRef"]))
-    );
 
     // A duplicate.
-    assert!(f.create(&bytes, json!({})).await["created"]["k"].is_object());
-    let again = f.create(&bytes, json!({})).await;
+    publish(&mut live, &bytes, None).await.unwrap();
     assert_eq!(
-        refusal(&again),
-        ("invalidProperties".into(), json!(["keyPackage"]))
+        refusal(publish(&mut live, &bytes, None).await),
+        ("invalidProperties".into(), named("keyPackage"))
     );
 }
 
 #[tokio::test]
 async fn the_quota_counts_after_a_last_resort_replacement() {
     let f = fixture(3).await;
+    let mut live = f.live().await;
+    assert_eq!(
+        live.hello.max_key_packages, 3,
+        "maxKeyPackages as configured"
+    );
     let device = client(ALICE, DAY, &[]);
     for _ in 0..2 {
-        assert!(
-            f.create(&key_package(&device, false), json!({})).await["created"]["k"].is_object()
-        );
+        publish(&mut live, &key_package(&device, false), None)
+            .await
+            .unwrap();
     }
     let first = key_package(&device, true);
-    let created = f.create(&first, json!({"lastResort": true})).await;
-    assert_eq!(created["created"]["k"]["lastResort"], true);
+    assert!(publish(&mut live, &first, Some(true)).await.unwrap().1);
 
     // A second last-resort KeyPackage replaces the first: still three.
     let second = key_package(&device, true);
-    assert!(f.create(&second, json!({})).await["created"]["k"].is_object());
-    let list = f.get().await["list"].as_array().unwrap().clone();
-    assert_eq!(list.len(), 3);
+    publish(&mut live, &second, None).await.unwrap();
+    let (_, listed) = list(&mut live).await;
+    assert_eq!(listed.len(), 3);
     assert!(
-        list.iter()
-            .all(|kp| kp["id"] != URL_SAFE_NO_PAD.encode(reference(&first)))
+        listed
+            .iter()
+            .all(|kp| kp.key_package_ref != reference(&first))
     );
 
-    let over = f.create(&key_package(&device, false), json!({})).await;
-    assert_eq!(refusal(&over).0, "overQuota");
+    let over = publish(&mut live, &key_package(&device, false), None).await;
+    assert_eq!(refusal(over).0, "overQuota");
 }
 
 #[tokio::test]
-async fn updates_are_forbidden_and_destroy_removes() {
+async fn destroy_removes_and_an_unknown_ref_is_not_found() {
     let f = fixture(10).await;
+    let mut live = f.live().await;
     let bytes = key_package(&client(ALICE, DAY, &[]), false);
-    f.create(&bytes, json!({})).await;
-    let id = URL_SAFE_NO_PAD.encode(reference(&bytes));
-    let response = f
-        .set(json!({"update": {id.clone(): {"lastResort": true}}, "destroy": [id, "nope"]}))
-        .await;
-    assert_eq!(response["notUpdated"][&id]["type"], "forbidden");
-    assert_eq!(response["destroyed"], json!([id]));
-    assert_eq!(response["notDestroyed"]["nope"]["type"], "notFound");
-    assert_eq!(f.get().await["list"], json!([]));
-
-    let (name, error) = f
-        .call(
-            "KeyPackage/set",
-            json!({"ifInState": "stale", "destroy": []}),
-        )
-        .await;
+    publish(&mut live, &bytes, None).await.unwrap();
     assert_eq!(
-        (name.as_str(), &error["type"]),
-        ("error", &json!("stateMismatch"))
+        live.ok(Op::DestroyKeyPackage {
+            key_package_ref: reference(&bytes),
+        })
+        .await,
+        AckResult::Done
     );
+    assert!(list(&mut live).await.1.is_empty());
+    let error = live
+        .refused(Op::DestroyKeyPackage {
+            key_package_ref: reference(&bytes),
+        })
+        .await;
+    assert_eq!(error.code, code::NOT_FOUND);
 }
 
-impl Fixture {
-    /// Opens alice's EventSource for `query`; returns a task that reads the
-    /// whole stream (closeafter=state ends it).
-    async fn event_source(&self, query: &str) -> tokio::task::JoinHandle<String> {
-        let response = self
-            .app
-            .clone()
-            .oneshot(
-                Request::get(format!("/jmap/eventsource?{query}"))
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", self.token.expose_secret()),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let task = tokio::spawn(async move {
-            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            String::from_utf8(body.to_vec()).unwrap()
-        });
-        // Nothing to wait for: the handler subscribes to the change
-        // bus and reads the first states on the request path
-        // (jmap::eventsource), before the response this just took, so
-        // every later change reaches the stream.
-        task
-    }
-}
-
-/// The StateChange data of the first `state` event in `text`.
-fn state_change(text: &str) -> Value {
-    let data = text
-        .lines()
-        .skip_while(|line| *line != "event: state")
-        .nth(1)
-        .and_then(|line| line.strip_prefix("data: "))
-        .unwrap_or_else(|| panic!("no state event in {text:?}"));
-    serde_json::from_str(data).unwrap()
-}
-
-async fn finished(task: tokio::task::JoinHandle<String>) -> String {
-    // The stream ending is the event, so awaiting the body is the
-    // assertion: a `closeafter=state` stream that does not end hangs
-    // here, where a deadline would have blamed the machine.
-    task.await.unwrap()
-}
-
-/// Bead mimid-1wgh.12.40: a KeyPackage create pushes the new KeyPackage
+/// Bead mimid-1wgh.12.40: a KeyPackage publication moves the KeyPackage
 /// state, and so does a keyMaterial request that hands one out, so the
-/// client can replenish.
+/// client can replenish: each is a `Changed` naming `KeyPackage` on a
+/// subscribed connection.
 #[tokio::test]
 async fn key_package_changes_are_pushed() {
     let f = fixture(10).await;
     let device = client(ALICE, DAY, &[]);
+    let mut watcher = f.live().await;
+    watcher.subscribe(None).await;
+    let mut live = f.live().await;
 
-    let stream = f
-        .event_source("types=KeyPackage&closeafter=state&ping=0")
-        .await;
-    let created = f.create(&key_package(&device, false), json!({})).await;
-    assert_eq!(
-        state_change(&finished(stream).await),
-        json!({"@type": "StateChange", "changed": {f.account.clone(): {"KeyPackage": created["newState"]}}})
-    );
+    let (before, _) = list(&mut live).await;
+    publish(&mut live, &key_package(&device, false), None)
+        .await
+        .unwrap();
+    watcher.changed("KeyPackage").await;
+    let (published, _) = list(&mut live).await;
+    assert_ne!(published, before);
 
-    let stream = f
-        .event_source("types=KeyPackage&closeafter=state&ping=0")
-        .await;
     let ask = Ask {
         requesting_user: "mimi://c.example/u/carol",
         credential_identity: "mimi://c.example/u/carol",
@@ -352,73 +266,10 @@ async fn key_package_changes_are_pushed() {
         )
         .await
         .unwrap();
-    let after = f.get().await;
-    assert_eq!(
-        after["list"],
-        json!([]),
-        "the one-time KeyPackage was handed out"
-    );
-    assert_eq!(
-        state_change(&finished(stream).await)["changed"][&f.account]["KeyPackage"],
-        after["state"]
-    );
-
-    // findings log F9: KeyPackage/changes names the handed-out KeyPackage
-    // in `destroyed`, and leaves out one created and handed out since.
-    let id = created["created"]["k"]["id"].clone();
-    let (name, changes) = f
-        .call(
-            "KeyPackage/changes",
-            json!({"sinceState": created["newState"]}),
-        )
-        .await;
-    assert_eq!(name, "KeyPackage/changes", "{changes}");
-    assert_eq!(changes["destroyed"], json!([id]), "{changes}");
-    assert_eq!(changes["created"], json!([]));
-    assert_eq!(changes["updated"], json!([]));
-    assert_eq!(changes["newState"], after["state"]);
-    assert_eq!(changes["hasMoreChanges"], false);
-    let (_, whole) = f
-        .call(
-            "KeyPackage/changes",
-            json!({"sinceState": created["oldState"]}),
-        )
-        .await;
-    assert_eq!(
-        (&whole["created"], &whole["destroyed"]),
-        (&json!([]), &json!([])),
-        "{whole}"
-    );
-    // Two more: maxChanges 1 gives an intermediate state.
-    let second = f.create(&key_package(&device, false), json!({})).await;
-    f.create(&key_package(&device, false), json!({})).await;
-    let (_, first) = f
-        .call(
-            "KeyPackage/changes",
-            json!({"sinceState": after["state"], "maxChanges": 1}),
-        )
-        .await;
-    assert_eq!(first["created"], json!([second["created"]["k"]["id"]]));
-    assert_eq!(first["hasMoreChanges"], true);
-    let (_, rest) = f
-        .call(
-            "KeyPackage/changes",
-            json!({"sinceState": first["newState"]}),
-        )
-        .await;
-    assert_eq!(rest["created"].as_array().unwrap().len(), 1, "{rest}");
-    assert_eq!(rest["hasMoreChanges"], false);
-    assert_eq!(rest["newState"], f.get().await["state"]);
-    for bad in ["99999", "x", ""] {
-        let (name, error) = f
-            .call("KeyPackage/changes", json!({"sinceState": bad}))
-            .await;
-        assert_eq!(
-            (name.as_str(), &error["type"]),
-            ("error", &json!("cannotCalculateChanges")),
-            "{bad}"
-        );
-    }
+    watcher.changed("KeyPackage").await;
+    let (after, listed) = list(&mut live).await;
+    assert!(listed.is_empty(), "the one-time KeyPackage was handed out");
+    assert_ne!(after, published);
 }
 
 /// Unpadded lowercase RFC 4648 §6 base32, written here as the oracle of
@@ -455,15 +306,17 @@ fn signature_key(key_package: &[u8]) -> Vec<u8> {
 
 /// §Clients (jmap-chat-spec bde5330; bead mimid-e64f.22): each signature
 /// key a KeyPackage binds is one Client record; past maxClients a new
-/// key is overQuota; Client/set creates and updates nothing, and its
-/// destroy unbinds the key with its KeyPackages and frees the place.
+/// key is overQuota; `DestroyClient` unbinds the key with its
+/// KeyPackages and frees the place, and moves the Client state.
 /// Oracles: the draft's text; ids and keys computed here from mls-rs's
-/// KeyPackages (the id is base32 of SHA-256 of the key; signatureKey is
-/// the TLS SignaturePublicKey, a one-octet length 32 then the key).
+/// KeyPackages (the id is base32 of SHA-256 of the key; the signature
+/// key is the TLS SignaturePublicKey, a one-octet length 32 then the
+/// key).
 #[tokio::test]
 async fn clients_are_bound_listed_limited_and_destroyed() {
     use sha2::Digest;
     let f = fixture_with(10, Some(2)).await;
+    let mut live = f.live().await;
     let devices = [
         client(ALICE, DAY, &[]),
         client(ALICE, DAY, &[]),
@@ -475,175 +328,127 @@ async fn clients_are_bound_listed_limited_and_destroyed() {
         .iter()
         .map(|key| base32(&sha2::Sha256::digest(key)))
         .collect();
-    let encoded = |key: &[u8]| URL_SAFE_NO_PAD.encode([&[0x20][..], key].concat());
+    let encoded = |key: &[u8]| [&[0x20][..], key].concat();
+    let entries = |list: &[ClientEntry]| -> Vec<(String, Vec<u8>)> {
+        list.iter()
+            .map(|c| (c.client_id.clone(), c.signature_key.clone()))
+            .collect()
+    };
 
-    let (_, empty) = f.call("Client/get", json!({})).await;
-    assert_eq!(empty["list"], json!([]));
-    assert!(f.create(&packages[0], json!({})).await["created"]["k"].is_object());
-    let (_, one) = f.call("Client/get", json!({})).await;
-    assert_eq!(
-        one["list"],
-        json!([{"id": ids[0], "signatureKey": encoded(&keys[0])}])
-    );
+    assert!(clients(&mut live).await.1.is_empty());
+    publish(&mut live, &packages[0], None).await.unwrap();
+    let (one_state, one) = clients(&mut live).await;
+    assert_eq!(entries(&one), [(ids[0].clone(), encoded(&keys[0]))]);
     // A second KeyPackage of the same key binds nothing new.
-    assert!(
-        f.create(&key_package(&devices[0], false), json!({})).await["created"]["k"].is_object()
-    );
-    assert!(f.create(&packages[1], json!({})).await["created"]["k"].is_object());
+    publish(&mut live, &key_package(&devices[0], false), None)
+        .await
+        .unwrap();
+    assert_eq!(clients(&mut live).await.0, one_state);
+    publish(&mut live, &packages[1], None).await.unwrap();
     // maxClients is 2: a third key is overQuota.
-    let over = f.create(&packages[2], json!({})).await;
-    assert_eq!(refusal(&over).0, "overQuota", "{over}");
-    let (_, changes) = f
-        .call("Client/changes", json!({"sinceState": one["state"]}))
-        .await;
-    assert_eq!(changes["created"], json!([ids[1]]), "{changes}");
-    assert_eq!(changes["destroyed"], json!([]));
+    let over = publish(&mut live, &packages[2], None).await;
+    assert_eq!(refusal(over).0, "overQuota");
+    let (two_state, two) = clients(&mut live).await;
+    assert_ne!(two_state, one_state);
+    assert_eq!(two.len(), 2);
 
-    // Only destroy.
-    let (_, set) = f
-        .call(
-            "Client/set",
-            json!({
-                "create": {"c": {"signatureKey": encoded(&keys[2])}},
-                "update": {ids[0].clone(): {}},
-                "destroy": [ids[1], "nope"],
-            }),
-        )
-        .await;
-    assert_eq!(set["notCreated"]["c"]["type"], "forbidden", "{set}");
-    assert_eq!(set["notUpdated"][&ids[0]]["type"], "forbidden");
-    assert_eq!(set["destroyed"], json!([ids[1]]));
-    assert_eq!(set["notDestroyed"]["nope"]["type"], "notFound");
-    let (_, after) = f
-        .call("Client/changes", json!({"sinceState": changes["newState"]}))
-        .await;
-    assert_eq!(after["destroyed"], json!([ids[1]]), "{after}");
-    // Its KeyPackage went with it; the first key's two stay.
-    assert_eq!(f.get().await["list"].as_array().unwrap().len(), 2);
-    // The place is free: the third key binds now.
-    assert!(f.create(&packages[2], json!({})).await["created"]["k"].is_object());
-    let (_, got) = f
-        .call(
-            "Client/get",
-            json!({"ids": [ids[2], ids[1]], "properties": ["id"]}),
-        )
-        .await;
-    let (list, not_found) = (got["list"].clone(), got["notFound"].clone());
-    assert_eq!(list, json!([{"id": ids[2]}]));
-    assert_eq!(not_found, json!([ids[1]]));
-    let (name, error) = f
-        .call("Client/changes", json!({"sinceState": "99999"}))
-        .await;
     assert_eq!(
-        (name.as_str(), &error["type"]),
-        ("error", &json!("cannotCalculateChanges"))
+        live.ok(Op::DestroyClient {
+            client_id: ids[1].clone(),
+        })
+        .await,
+        AckResult::Done
     );
+    let error = live
+        .refused(Op::DestroyClient {
+            client_id: "nope".to_owned(),
+        })
+        .await;
+    assert_eq!(error.code, code::NOT_FOUND);
+    let (after_state, after) = clients(&mut live).await;
+    assert_ne!(after_state, two_state);
+    assert_eq!(entries(&after), [(ids[0].clone(), encoded(&keys[0]))]);
+    // Its KeyPackage went with it; the first key's two stay.
+    assert_eq!(list(&mut live).await.1.len(), 2);
+    // The place is free: the third key binds now.
+    publish(&mut live, &packages[2], None).await.unwrap();
+    let (_, now) = clients(&mut live).await;
+    let now: Vec<String> = now.into_iter().map(|c| c.client_id).collect();
+    assert!(now.contains(&ids[2]) && !now.contains(&ids[1]), "{now:?}");
 }
 
-/// The mimi capability states maxClients, and leaves it out when the
-/// server sets no limit (bead mimid-e64f.22).
+/// `ProviderHello` states maxClients, and leaves it out when the server
+/// sets no limit (bead mimid-e64f.22).
 #[tokio::test]
-async fn the_session_states_max_clients() {
-    for (max, expected) in [(Some(2), json!(2)), (None, Value::Null)] {
+async fn the_hello_states_max_clients() {
+    for (max, expected) in [(Some(2), Some(2)), (None, None)] {
         let f = fixture_with(10, max).await;
-        let response = f
-            .app
-            .clone()
-            .oneshot(
-                Request::get("/.well-known/jmap")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", f.token.expose_secret()),
-                    )
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let session: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        assert_eq!(
-            session["accounts"][&f.account]["accountCapabilities"]["urn:ietf:params:jmap:chat:mimi"]
-                ["maxClients"],
-            expected
-        );
+        assert_eq!(f.live().await.hello.max_clients, expected);
     }
 }
 
-/// Clean-room finding C4: the mimi capability states
-/// maxKeyPackageLifetime, a KeyPackage whose lifetime is longer is refused
-/// with a description naming that limit, and one within it is stored.
+/// Clean-room finding C4: `ProviderHello` states maxKeyPackageLifetime, a
+/// KeyPackage whose lifetime is longer is refused with a description
+/// naming that limit, and one within it is stored.
 #[tokio::test]
 async fn the_lifetime_limit_is_stated_and_named_in_refusals() {
     let f = fixture(10).await;
-    let response = f
-        .app
-        .clone()
-        .oneshot(
-            Request::get("/.well-known/jmap")
-                .header(
-                    header::AUTHORIZATION,
-                    format!("Bearer {}", f.token.expose_secret()),
-                )
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let session: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
-    let limit = session["accounts"][&f.account]["accountCapabilities"]
-        ["urn:ietf:params:jmap:chat:mimi"]["maxKeyPackageLifetime"]
-        .as_u64()
+    let mut live = f.live().await;
+    let limit = live
+        .hello
+        .max_key_package_lifetime
         .expect("maxKeyPackageLifetime is stated");
     assert_eq!(limit, 365 * DAY + 3600);
 
     let too_long = key_package(&client(ALICE, limit + DAY, &[]), false);
-    let refused = f.create(&too_long, json!({})).await;
+    let error = publish(&mut live, &too_long, None).await.unwrap_err();
     assert_eq!(
-        refusal(&refused),
-        ("invalidProperties".into(), json!(["keyPackage"]))
+        (error.code.as_str(), error.properties.clone()),
+        ("invalidProperties", named("keyPackage"))
     );
-    let description = refused["notCreated"]["k"]["description"].as_str().unwrap();
+    let description = error.detail.unwrap();
     assert!(
         description.contains("maxKeyPackageLifetime") && description.contains(&limit.to_string()),
         "{description}"
     );
 
     let within = key_package(&client(ALICE, limit - DAY, &[]), false);
-    assert!(
-        f.create(&within, json!({})).await["created"]["k"].is_object(),
-        "a lifetime within the limit is accepted"
-    );
+    publish(&mut live, &within, None)
+        .await
+        .expect("a lifetime within the limit is accepted");
 }
 
-/// Clean-room finding C5: every SetError of KeyPackage/set and Client/set
-/// says in `description` which check failed.
+/// Clean-room finding C5: every refusal of the KeyPackage and Client
+/// operations says in its detail which check failed.
 #[tokio::test]
-async fn set_errors_say_which_check_failed() {
+async fn refusals_say_which_check_failed() {
     let f = fixture_with(1, Some(10)).await;
+    let mut live = f.live().await;
     let device = client(ALICE, DAY, &[]);
-    assert!(f.create(&key_package(&device, false), json!({})).await["created"]["k"].is_object());
-    let over = f.create(&key_package(&device, false), json!({})).await;
-    let wrong = f
-        .set(json!({"create": {"k": {"keyPackage": 1}}, "update": {"x": {}}, "destroy": ["nope"]}))
+    publish(&mut live, &key_package(&device, false), None)
+        .await
+        .unwrap();
+    let over = publish(&mut live, &key_package(&device, false), None)
+        .await
+        .unwrap_err();
+    let junk = publish(&mut live, b"junk", None).await.unwrap_err();
+    let no_key_package = live
+        .refused(Op::DestroyKeyPackage {
+            key_package_ref: vec![0; 3],
+        })
         .await;
-    let (_, clients) = f
-        .call(
-            "Client/set",
-            json!({"create": {"c": {}}, "destroy": ["nope"]}),
-        )
+    let no_client = live
+        .refused(Op::DestroyClient {
+            client_id: "nope".to_owned(),
+        })
         .await;
     for (error, needle) in [
-        (&over["notCreated"]["k"], "maxKeyPackages (1)"),
-        (&wrong["notCreated"]["k"], "keyPackage"),
-        (&wrong["notUpdated"]["x"], "cannot be updated"),
-        (&wrong["notDestroyed"]["nope"], "no KeyPackage"),
-        (&clients["notCreated"]["c"], "only be destroyed"),
-        (&clients["notDestroyed"]["nope"], "no Client record"),
+        (&over, "maxKeyPackages (1)"),
+        (&junk, "KeyPackage"),
+        (&no_key_package, "no KeyPackage"),
+        (&no_client, "no Client record"),
     ] {
-        let description = error["description"].as_str().unwrap_or_default();
-        assert!(description.contains(needle), "{error}");
+        let description = error.detail.as_deref().unwrap_or_default();
+        assert!(description.contains(needle), "{error:?}");
     }
 }

@@ -1,82 +1,62 @@
-//! The provider's JMAP Chat endpoint (mimid-1wgh.11; plan of
-//! mimid-1wgh.12).
+//! The provider's endpoint for its users' agents: the live stream
+//! (docs/design/binary-live-stream.md; decision mimid-1wgh.177), CBOR
+//! messages of crate `mimid_live` over one WebSocket, and the asset
+//! server.
 //!
-//! [`router`] serves it on the protocol listener (decision
+//! [`router`] serves, on the protocol listener (decision
 //! mimid-1wgh.12.28):
 //!
-//! - `GET /.well-known/jmap`: the Session ([`session`]; RFC 8620 §2.2);
-//! - `POST /jmap/api`: the API ([`api`]; RFC 8620 §3);
-//! - `GET /jmap/eventsource`: EventSource push (RFC 8620 §7.3);
-//! - `POST /jmap/upload/{accountId}/` and
-//!   `GET /jmap/download/{accountId}/{blobId}/{name}`: blobs (RFC 8620 §6;
-//!   [`blobs`]);
-//! - `GET /assets/{blobId}`: the asset server, unauthenticated, at the
-//!   `assetUrl` template ([`blobs`]);
-//! - `GET /jmap/asset/{accountId}?room=&url=`: a user's fetch of an
-//!   attachment from any provider, at the `assetDownloadUrl` template
-//!   ([`blobs`]);
-//! - `GET /mimid/live`, only with [`JmapOptions::live_stream`]: the live
-//!   stream, mimid's second binding of the same operations over CBOR on
-//!   a WebSocket (module `live`; docs/design/binary-live-stream.md).
+//! - `GET /mimid/live`: the live stream (`connection`);
+//! - `GET /assets/{blobId}`: the asset server, unauthenticated, where an
+//!   uploaded attachment is fetched from by anyone holding its URL, other
+//!   providers' hubs included ([`blobs`]).
 //!
-//! The upload route's body limit is [`blobs::MAX_BLOB_LEN`];
-//! every other JMAP route has a body limit of [`api::MAX_SIZE_REQUEST`]
-//! (decision mimid-1wgh.12.36). [`auth`] authenticates bearer tokens and is
-//! the endpoint's only authorization point (AGENTS.md, security
-//! invariants); the live stream's hello goes through the same check.
-//! [`bus`] carries the changes that move JMAP state.
+//! [`auth`] checks the token of each `ClientHello` and is the stream's
+//! only authorization point (AGENTS.md, security invariants). The
+//! operations' bodies are in `ops`, one file per operation family;
+//! [`projection`] turns the follower log into the positions and
+//! Messages a subscription delivers, and [`bus`] carries the changes that
+//! move them.
 //!
 //! # Limitations
 //!
 //! - A blob is deleted a fixed lifetime after upload, whether or not a
 //!   message still names it: the server cannot read messages
 //!   ([`blobs::BlobSweeper`]; decision mimid-1wgh.67).
-//! - Push is EventSource only: there is no PushSubscription (decision
-//!   mimid-1wgh.12.30).
-//! - Besides `Core/echo`, the read projection ([`projection`]),
-//!   `Chat/set` of `privateMetadata` only ([`metadata`]; decision
-//!   mimid-1wgh.63), the refusing `Message/set`, `KeyPackage/get`,
-//!   `KeyPackage/set`, `KeyMaterial/fetch`, `Room/create`, `Room/update`,
-//!   `Room/send`, `Room/unbind`, `GroupInfo/fetch` and the blobext-03
-//!   `Blob/get`, `Blob/set`, `Blob/lookup` and `Blob/convert` (decision
-//!   mimid-1wgh.69) are implemented; every other method answers
-//!   `unknownMethod` until its bead lands.
+//! - The operations' refusals keep the names and the shapes the
+//!   draft-atwood-jmap-chat-mimi-00 methods gave them (an operation
+//!   error's code is a method-level error type, a record operation's
+//!   refusal a SetError's `type`, `properties` and `description`;
+//!   decision mimid-1wgh.79), since the stream's codes were defined as
+//!   those.
 
-pub mod api;
 pub mod auth;
 pub mod blobs;
 pub mod bus;
-mod eventsource;
-pub mod language;
-mod live;
-pub mod metadata;
-mod methods;
+mod connection;
+mod ops;
 pub mod projection;
 pub mod rate;
-pub mod session;
+mod states;
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRef};
-use axum::routing::{get, post};
-use jmap_server::Dispatcher;
+use axum::routing::get;
 use mimid_live::Keepalive;
 
 use crate::config::BaseUrl;
 use crate::follower::Follower;
 use crate::hub::{Clock, Hub, HubError, SystemClock};
 use crate::store::{BlobQuota, Store};
-use api::{InFlight, Methods};
-use auth::{Account, Authenticator};
+use auth::Authenticator;
 use bus::ChangeBus;
-use methods::Services;
-use session::{DEFAULT_MAX_KEY_PACKAGES, SessionTemplate};
 
-/// `error` and each of its sources, joined by `": "`: the `description`
-/// or `errorDescription` of a refusal, saying which check failed
-/// (draft-atwood-jmap-chat-mimi-00 §capability; clean-room finding C5).
-/// Only for errors that carry no secret and no store detail.
+/// `error` and each of its sources, joined by `": "`: the `detail` of a
+/// refusal, saying which check failed (draft-atwood-jmap-chat-mimi-00
+/// §capability; clean-room finding C5). Only for errors that carry no
+/// secret and no store detail.
 pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -99,79 +79,189 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 ///
 /// The envelopes, in protocol-07 octets beyond the object:
 ///
-/// - `SubmitMessageRequest` (Room/send): 1 (`protocol`) + up to 4
-///   (length of `sendingUri`) + the user URI.
-/// - `UpdateRequest` (Room/update): 0; the argument is the whole request.
+/// - `SubmitMessageRequest` (`Send`): 1 (`protocol`) + up to 4 (length
+///   of `sendingUri`) + the user URI.
+/// - `UpdateRequest` (`Update`): 0; the argument is the whole request.
 /// - `FanoutMessage`: 8 (`timestamp`) + 1 (an empty `external_proposals`)
 ///   for a Commit; 8 for a Proposal and its `more_proposals`, all from
 ///   the request; 8 + 1 + 99 (`Frank`: 32 + 2 + 1 + a 64-octet Ed25519
 ///   signature, the hub's only scheme) = 108 for an application message.
 ///
-/// The largest, a Room/send's, is 5 octets plus the user URI, so 64 KiB
+/// The largest, a `Send`'s, is 5 octets plus the user URI, so 64 KiB
 /// covers any user URI shorter than 65 531 octets.
 pub const MLS_OBJECT_ENVELOPE_ALLOWANCE: usize = 64 * 1024;
 
 /// `maxMlsObjectSize` (findings log F10): the largest MLS or MIMI
-/// structure, in octets before base64url, that any argument of the mimi
-/// methods may carry, on JMAP and on the live stream alike (decision
+/// structure, in octets, that any operation may carry (decision
 /// mimid-1wgh.78, as updated for F10). The protocol routes' body cap
 /// ([`crate::http::MAX_BODY_LEN`], 4 MiB) less
 /// [`MLS_OBJECT_ENVELOPE_ALLOWANCE`] (64 KiB), 4 128 768 octets, so that
 /// an object at the limit passes the relay and its fanout passes
-/// `/notify` (bead mimid-e64f.18). INVENTED, NOT FROM SPEC: the draft
-/// names the property, not its value.
+/// `/notify` (bead mimid-e64f.18). INVENTED, NOT FROM SPEC.
 pub const MAX_MLS_OBJECT_SIZE: usize = crate::http::MAX_BODY_LEN - MLS_OBJECT_ENVELOPE_ALLOWANCE;
 
-/// The most MLS or MIMI structures one method call carries: `Room/create`'s
-/// `groupInfo` and `ratchetTree`. The request limits of both bindings
-/// ([`api::MAX_SIZE_REQUEST`], [`mimid_live::MAX_REQUEST_BYTES`]) fit that
-/// many objects of [`MAX_MLS_OBJECT_SIZE`], so the per-object limit is the
-/// one a client meets.
+/// The most MLS or MIMI structures one operation carries: `CreateRoom`'s
+/// `groupInfo` and `ratchetTree`. The stream's request limit
+/// ([`mimid_live::MAX_REQUEST_BYTES`]) fits that many objects of
+/// [`MAX_MLS_OBJECT_SIZE`], so the per-object limit is the one a client
+/// meets.
 pub const MAX_MLS_OBJECTS_PER_CALL: usize = 2;
 
 const _: () =
     assert!(mimid_live::MAX_REQUEST_BYTES >= MAX_MLS_OBJECTS_PER_CALL * MAX_MLS_OBJECT_SIZE);
 
-/// Settings of the JMAP endpoint.
+/// The path of the asset server after the base URL: where an upload is
+/// served ([`blobs`]), `{blobId}` its id. The path is mimid's own.
+pub const ASSET_URL_TEMPLATE: &str = "/assets/{blobId}";
+
+/// The MLS cipher suites accepted in KeyPackages and new rooms: suite 1
+/// only (decision mimid-1wgh.23).
+pub const CIPHER_SUITES: [u16; 1] = [1];
+
+/// `maxKeyPackageLifetime` (draft-atwood-jmap-chat-mimi-00 §capability;
+/// clean-room finding C4): the longest leaf node lifetime, in seconds,
+/// that `PublishKeyPackage` accepts, which is
+/// [`mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS`] (365 days and one
+/// hour; decision mimid-1wgh.7.25).
+pub const MAX_KEY_PACKAGE_LIFETIME: u64 = mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS;
+
+/// The default `maxKeyPackages`, used when the config file sets none.
+/// INVENTED VALUE, NOT FROM SPEC: draft-atwood-jmap-chat-mimi-00 L166
+/// leaves the number to the server. Mark chose 97, the largest prime below
+/// 100 (mimid-1wgh.11.2).
+pub const DEFAULT_MAX_KEY_PACKAGES: u64 = 97;
+
+/// How many uploads one account may have in flight at once. RFC 8620
+/// §2's suggested minimum for `maxConcurrentUpload`, which the limit was
+/// when uploads were also JMAP's.
+pub const MAX_CONCURRENT_UPLOAD: usize = 4;
+
+/// A refused operation: its code (a `mimid_live::code`, the name of the
+/// draft-atwood-jmap-chat-mimi-00 method-level error it was defined as;
+/// decision mimid-1wgh.79), a description saying which check failed
+/// (clean-room finding C5), and for `rateLimited` the seconds to wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpError {
+    pub(crate) code: &'static str,
+    pub(crate) description: Option<String>,
+    pub(crate) retry_after: Option<u64>,
+}
+
+impl OpError {
+    fn new(code: &'static str, description: Option<String>) -> Self {
+        Self {
+            code,
+            description,
+            retry_after: None,
+        }
+    }
+
+    /// `invalidArguments`, saying why.
+    pub(crate) fn invalid_arguments(why: impl Into<String>) -> Self {
+        Self::new(mimid_live::code::INVALID_ARGUMENTS, Some(why.into()))
+    }
+
+    /// `serverFail`, with a description that carries no store detail.
+    pub(crate) fn server_fail(description: impl Into<String>) -> Self {
+        Self::new(mimid_live::code::SERVER_FAIL, Some(description.into()))
+    }
+
+    /// `serverUnavailable`, with a description.
+    pub(crate) fn server_unavailable(description: impl Into<String>) -> Self {
+        Self::new(
+            mimid_live::code::SERVER_UNAVAILABLE,
+            Some(description.into()),
+        )
+    }
+
+    /// `forbidden`.
+    pub(crate) fn forbidden() -> Self {
+        Self::new(mimid_live::code::FORBIDDEN, None)
+    }
+
+    /// `rateLimited`, to be tried again after `retry_after` seconds.
+    pub(crate) fn rate_limited(retry_after: u64) -> Self {
+        Self {
+            retry_after: Some(retry_after),
+            ..Self::new(mimid_live::code::RATE_LIMITED, None)
+        }
+    }
+}
+
+/// A refused record operation (`PublishKeyPackage`, the Consent
+/// operations, `SetChatAccepted`): its code and, where they say more,
+/// the properties it refused, the record it collides with and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refusal {
+    pub(crate) code: String,
+    pub(crate) properties: Option<Vec<String>>,
+    pub(crate) existing_id: Option<String>,
+    pub(crate) description: Option<String>,
+}
+
+impl Refusal {
+    /// A refusal of `code` with nothing more.
+    pub(crate) fn new(code: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            properties: None,
+            existing_id: None,
+            description: None,
+        }
+    }
+
+    /// This refusal, naming `properties`.
+    #[must_use]
+    pub(crate) fn with_properties(mut self, properties: &[&str]) -> Self {
+        self.properties = Some(properties.iter().map(|p| (*p).to_owned()).collect());
+        self
+    }
+
+    /// This refusal, saying `description`.
+    #[must_use]
+    pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+/// Settings of the stream endpoint.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct JmapOptions {
-    /// `maxKeyPackages` (draft-atwood-jmap-chat-mimi-00 L166).
+pub struct StreamOptions {
+    /// `maxKeyPackages` (draft-atwood-jmap-chat-mimi-00 L166), stated in
+    /// `ProviderHello`.
     pub max_key_packages: u64,
     /// Becomes `true` when the server starts shutting down: open
-    /// EventSource streams then end, so a graceful shutdown does not wait
-    /// on them forever. `None`: they end only when their clients leave.
+    /// connections then end, so a graceful shutdown does not wait on them
+    /// forever. `None`: they end only when their clients leave.
     pub stop: Option<tokio::sync::watch::Receiver<bool>>,
     /// The clock that stamps uploads with their time (and so their
-    /// expiry, [`blobs::BlobSweeper`]). The system clock by default.
+    /// expiry, [`blobs::BlobSweeper`]) and tokens with their last use.
+    /// The system clock by default.
     pub clock: Arc<dyn Clock>,
     /// The limits every upload is checked against;
     /// [`BlobQuota::default`] by default.
     pub blob_quota: BlobQuota,
-    /// How long, in seconds, a blob stays at `assetUrl` after its upload,
-    /// advertised as the mimi capability's `assetLifetime`
-    /// (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object,
-    /// jmap-chat-spec 120db2c). It states what a [`blobs::BlobSweeper`]
-    /// enforces, so whoever runs the sweeper sets it to the sweeper's
-    /// lifetime; the router does not sweep. `None` (the default):
-    /// `assetLifetime` is left out, as for a server that deletes nothing.
+    /// How long, in seconds, a blob stays at the asset server after its
+    /// upload, stated as `ProviderHello`'s `assetLifetime`. It states
+    /// what a [`blobs::BlobSweeper`] enforces, so whoever runs the
+    /// sweeper sets it to the sweeper's lifetime; the router does not
+    /// sweep. `None` (the default): left out, as for a server that
+    /// deletes nothing.
     pub asset_lifetime: Option<u64>,
     /// How long, in seconds, the server keeps a Message after storing it,
-    /// advertised as the mimi capability's `messageRetention` and in the
-    /// live stream's `ProviderHello` (draft-atwood-jmap-chat-mimi-00
-    /// §Account-Level Capability Object; decision mimid-1wgh.82). It
-    /// states what a [`crate::retention::MessageSweeper`] enforces, so
-    /// whoever runs the sweeper sets it to the sweeper's retention; the
-    /// router does not sweep. `None` (the default): `messageRetention` is
-    /// left out, as for a server that keeps Messages forever.
+    /// stated as `ProviderHello`'s `messageRetention` (decision
+    /// mimid-1wgh.82). It states what a
+    /// [`crate::retention::MessageSweeper`] enforces, so whoever runs the
+    /// sweeper sets it to the sweeper's retention; the router does not
+    /// sweep. `None` (the default): left out, as for a server that keeps
+    /// Messages forever.
     pub message_retention: Option<u64>,
-    /// The per-account limit on `KeyMaterial/fetch`, on both bindings
-    /// ([`rate`]; bead mimid-e64f.21), or `None` for none.
+    /// The per-account limit on `FetchKeyMaterial` ([`rate`]; bead
+    /// mimid-e64f.21), or `None` for none.
     /// [`rate::DEFAULT_KEY_MATERIAL_LIMIT`] by default.
     pub key_material_limit: Option<rate::RateLimit>,
-    /// Whether to serve the live stream at [`mimid_live::PATH`]
-    /// (module `live`; decision mimid-1wgh.80). `false` by default.
-    pub live_stream: bool,
     /// The keepalive pair the provider offers in its `ProviderHello`:
     /// the shortest probe interval it answers and the longest idle it
     /// tolerates (draft-atwood-mimi-keepalive-00 §4.1; decision
@@ -183,22 +273,21 @@ pub struct JmapOptions {
     pub live_keepalive: Keepalive,
 }
 
-impl std::fmt::Debug for JmapOptions {
+impl std::fmt::Debug for StreamOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JmapOptions")
+        f.debug_struct("StreamOptions")
             .field("max_key_packages", &self.max_key_packages)
             .field("stop", &self.stop)
             .field("blob_quota", &self.blob_quota)
             .field("asset_lifetime", &self.asset_lifetime)
             .field("message_retention", &self.message_retention)
             .field("key_material_limit", &self.key_material_limit)
-            .field("live_stream", &self.live_stream)
             .field("live_keepalive", &self.live_keepalive)
             .finish_non_exhaustive()
     }
 }
 
-impl Default for JmapOptions {
+impl Default for StreamOptions {
     fn default() -> Self {
         Self {
             max_key_packages: DEFAULT_MAX_KEY_PACKAGES,
@@ -208,21 +297,72 @@ impl Default for JmapOptions {
             asset_lifetime: None,
             message_retention: None,
             key_material_limit: Some(rate::DEFAULT_KEY_MATERIAL_LIMIT),
-            live_stream: false,
             live_keepalive: Keepalive::default(),
         }
     }
 }
 
-/// The state the JMAP routes share.
+/// Counts each account's requests in flight of one kind.
+#[derive(Debug, Clone)]
+pub(crate) struct InFlight {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    limit: usize,
+}
+
+impl InFlight {
+    /// A counter admitting at most `limit` requests per account.
+    pub(crate) fn with_limit(limit: usize) -> Self {
+        Self {
+            counts: Arc::default(),
+            limit,
+        }
+    }
+
+    /// Admits one more request for `account_id`, or `None` if it already
+    /// has the limit in flight. The request stays counted until the guard
+    /// is dropped.
+    pub(crate) fn admit(&self, account_id: &str) -> Option<InFlightGuard> {
+        let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = counts.entry(account_id.to_owned()).or_default();
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(InFlightGuard {
+            in_flight: self.clone(),
+            account_id: account_id.to_owned(),
+        })
+    }
+}
+
+/// One admitted request; see [`InFlight::admit`].
+pub(crate) struct InFlightGuard {
+    in_flight: InFlight,
+    account_id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .in_flight
+            .counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.account_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.account_id);
+            }
+        }
+    }
+}
+
+/// The state the stream routes share.
 #[derive(Clone)]
-struct JmapState(Arc<Inner>);
+struct StreamState(Arc<Inner>);
 
 struct Inner {
     authenticator: Authenticator,
-    session: SessionTemplate,
-    dispatcher: Dispatcher<Account>,
-    in_flight: InFlight,
     projection: Arc<projection::Projection>,
     bus: ChangeBus,
     key_packages: Option<Arc<crate::follower::key_packages::KeyPackages>>,
@@ -232,13 +372,13 @@ struct Inner {
     base_url: BaseUrl,
     /// The hub, for attachment fetches ([`blobs`]).
     hub: Arc<Hub>,
-    /// Uploads in flight per account ([`blobs::MAX_CONCURRENT_UPLOAD`]).
+    /// Uploads in flight per account ([`MAX_CONCURRENT_UPLOAD`]).
     uploads: InFlight,
     /// Stamps uploads.
     clock: Arc<dyn Clock>,
     /// Limits uploads.
     blob_quota: BlobQuota,
-    /// The follower, for the live stream's operations.
+    /// The follower, for the operations.
     follower: Arc<Follower>,
     /// `maxKeyPackages`.
     max_key_packages: u64,
@@ -248,20 +388,14 @@ struct Inner {
     asset_lifetime: Option<u64>,
     /// `messageRetention`.
     message_retention: Option<u64>,
-    /// The `KeyMaterial/fetch` limit both bindings share.
+    /// The `FetchKeyMaterial` limit.
     key_material_limiter: Option<rate::RateLimiter>,
-    /// The keepalive pair the live stream offers
-    /// ([`JmapOptions::live_keepalive`]).
+    /// The keepalive pair the stream offers
+    /// ([`StreamOptions::live_keepalive`]).
     live_keepalive: Keepalive,
 }
 
-impl FromRef<JmapState> for Authenticator {
-    fn from_ref(state: &JmapState) -> Self {
-        state.0.authenticator.clone()
-    }
-}
-
-/// Builds the JMAP router for a server reachable at `base_url`, to be
+/// Builds the stream router for a server reachable at `base_url`, to be
 /// merged into the protocol router. It authenticates against `store` for
 /// users of the hub's domain, and starts forwarding the follower's stored
 /// events to the change bus.
@@ -279,22 +413,9 @@ pub fn router(
     store: Store,
     hub: Arc<Hub>,
     follower: Arc<Follower>,
-    options: JmapOptions,
+    options: StreamOptions,
 ) -> Result<Router, HubError> {
     let hub_sender = hub.hub_sender()?;
-    let session = SessionTemplate::new(
-        base_url,
-        hub.domain(),
-        &hub_sender,
-        options.max_key_packages,
-        options.asset_lifetime,
-        options.message_retention,
-        follower
-            .key_packages()
-            .and_then(|key_packages| key_packages.max_clients()),
-        methods::blob::blob_capability(&options.blob_quota),
-        options.live_stream,
-    );
     let bus = ChangeBus::new();
     bus.forward(follower.subscribe());
     bus.forward_membership(follower.subscribe_membership());
@@ -310,27 +431,8 @@ pub fn router(
         .key_material_limit
         .filter(|limit| limit.burst > 0)
         .map(|limit| rate::RateLimiter::new(limit, Arc::clone(&options.clock)));
-    let mut methods = Methods::new();
-    methods::register_all(
-        &mut methods,
-        &Services {
-            store: store.clone(),
-            hub: Arc::clone(&hub),
-            follower: Arc::clone(&follower),
-            bus: bus.clone(),
-            projection: Arc::clone(&projection),
-            max_key_packages: options.max_key_packages,
-            clock: Arc::clone(&options.clock),
-            blob_quota: options.blob_quota,
-            asset_lifetime: options.asset_lifetime,
-            key_material_limiter: key_material_limiter.clone(),
-        },
-    );
-    let state = JmapState(Arc::new(Inner {
+    let state = StreamState(Arc::new(Inner {
         authenticator,
-        session,
-        dispatcher: methods.into_dispatcher(),
-        in_flight: InFlight::default(),
         projection,
         bus,
         key_packages,
@@ -338,7 +440,7 @@ pub fn router(
         stop: options.stop,
         base_url: base_url.clone(),
         hub: Arc::clone(&hub),
-        uploads: InFlight::with_limit(blobs::MAX_CONCURRENT_UPLOAD),
+        uploads: InFlight::with_limit(MAX_CONCURRENT_UPLOAD),
         clock: options.clock,
         blob_quota: options.blob_quota,
         follower,
@@ -349,25 +451,8 @@ pub fn router(
         key_material_limiter,
         live_keepalive: options.live_keepalive,
     }));
-    let mut router = Router::new();
-    if options.live_stream {
-        router = router.route(mimid_live::PATH, get(live::get_live));
-    }
-    Ok(router
-        .route("/.well-known/jmap", get(session::get_session))
-        .route("/jmap/api", post(api::post_api))
-        .route("/jmap/eventsource", get(eventsource::get_eventsource))
-        // The route's own limit replaces the router's for uploads.
-        .route(
-            "/jmap/upload/{accountId}/",
-            post(blobs::upload).layer(DefaultBodyLimit::max(blobs::MAX_BLOB_LEN)),
-        )
-        .route(
-            "/jmap/download/{accountId}/{blobId}/{name}",
-            get(blobs::download),
-        )
-        .route("/jmap/asset/{accountId}", get(blobs::fetch_asset))
+    Ok(Router::new()
+        .route(mimid_live::PATH, get(connection::get_live))
         .route("/assets/{blobId}", get(blobs::asset))
-        .layer(DefaultBodyLimit::max(api::MAX_SIZE_REQUEST))
         .with_state(state))
 }

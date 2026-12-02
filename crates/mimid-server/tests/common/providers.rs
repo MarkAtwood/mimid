@@ -24,9 +24,9 @@ use mimid_server::follower::{Follower, SUBSCRIBE_CAPACITY};
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
 use tokio::sync::broadcast;
@@ -211,14 +211,14 @@ impl Provider {
         follower
             .set_relay(Relay::new(Arc::clone(&hub), peer_client()))
             .unwrap();
-        // JMAP shares the protocol listener, as in main.rs (decision
-        // mimid-1wgh.12.28).
-        let jmap = jmap::router(
+        // The live stream shares the protocol listener, as in main.rs
+        // (decision mimid-1wgh.12.28).
+        let stream = stream::router(
             &self.base,
             store.clone(),
             Arc::clone(&hub),
             Arc::clone(&follower),
-            JmapOptions::default(),
+            StreamOptions::default(),
         )
         .unwrap();
         self.front.0.lock().unwrap().router = Some(
@@ -227,7 +227,7 @@ impl Provider {
                 Arc::clone(&hub),
                 Arc::clone(&follower),
             )
-            .merge(jmap),
+            .merge(stream),
         );
         self.stack = Some(Stack {
             store,

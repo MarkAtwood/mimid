@@ -1,16 +1,19 @@
-//! `Consent/get`, `/changes`, `/query` and `/set`
-//! (draft-atwood-jmap-chat-mimi-00 §Consent; bead mimid-1wgh.12.43),
-//! through the JMAP API, between two local users and toward a provider
-//! this server cannot reach: a request reaches the target's record, the
-//! target's decision reaches the requester's record and decides
-//! `KeyMaterial/fetch`, and bad creates and updates get the draft's
-//! SetErrors.
+//! The live stream's Consent operations, `ListConsent`, `CreateConsent`,
+//! `UpdateConsent` and `DestroyConsent` (draft-atwood-jmap-chat-mimi-00
+//! §Consent; bead mimid-1wgh.12.43), between two local users and toward a
+//! provider this server cannot reach: a request reaches the target's
+//! record, the target's decision reaches the requester's record and
+//! decides `FetchKeyMaterial`, and bad creates and updates get the
+//! draft's refusals.
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/key_packages.rs"]
 mod key_packages;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
@@ -20,48 +23,35 @@ use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::body::{Body, to_bytes};
 use axum::extract::{OriginalUri, State};
-use axum::http::{Request, StatusCode, header};
+use axum::http::StatusCode;
 use axum::routing::{any, get};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{ROOM_ID, domain};
 use mimi_mls::tls_codec::Deserialize;
-use mimi_protocol::{ConsentEntry, ConsentOperation};
+use mimi_protocol::{ConsentEntry, ConsentOperation, KeyMaterialResponse, KeyMaterialUserCode};
+use mimid_live::{AckResult, ConsentEntry as Record, ErrorMessage};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::{LocalUser, Relay};
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::{BearerToken, Store};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use mimid_server::stream::{self, StreamOptions};
 
 use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, request};
+use live::{Listener, Live, Op};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 /// A user of a provider this server cannot reach.
 const CAROL: &str = "mimi://c.example/u/carol";
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
-
-struct User {
-    token: BearerToken,
-    account: String,
-}
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    app: Router,
-    alice: User,
-    bob: User,
+    base: String,
+    alice: BearerToken,
+    bob: BearerToken,
 }
 
 async fn fixture() -> Fixture {
@@ -106,11 +96,10 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
             .await
             .unwrap()
     );
-    let mut users = Vec::new();
+    let mut tokens = Vec::new();
     for user in [ALICE, BOB] {
         let account = store.create_account(&domain(), user, 1).await.unwrap();
-        let token = store.issue_token(&account, 2).await.unwrap();
-        users.push(User { token, account });
+        tokens.push(store.issue_token(&account, 2).await.unwrap());
     }
     // One client of bob's with three one-time KeyPackages: each allowed
     // fetch takes one.
@@ -124,75 +113,90 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
             .await
             .unwrap();
     }
-    let app = jmap::router(
-        &BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap(),
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store,
         hub,
         follower,
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
-    let bob = users.pop().unwrap();
-    let alice = users.pop().unwrap();
+    let base = listener.serve(app);
+    let bob = tokens.pop().unwrap();
+    let alice = tokens.pop().unwrap();
     Fixture {
         _dir: dir,
-        app,
+        base,
         alice,
         bob,
     }
 }
 
+/// A `CreateConsent` of the any-room scope from `requester` to `target`.
+fn create(requester: &str, target: &str) -> Op {
+    Op::CreateConsent {
+        requester_uri: requester.to_owned(),
+        target_uri: target.to_owned(),
+        room: None,
+        requested: None,
+        decision: None,
+    }
+}
+
+/// A `CreateConsent` of `requester`'s scope toward `target`, deciding.
+fn decide(requester: &str, target: &str, room: Option<&str>, decision: &str) -> Op {
+    Op::CreateConsent {
+        requester_uri: requester.to_owned(),
+        target_uri: target.to_owned(),
+        room: room.map(str::to_owned),
+        requested: None,
+        decision: Some(decision.to_owned()),
+    }
+}
+
 impl Fixture {
-    /// Calls `method` as `user` with `args` plus the user's accountId;
-    /// returns the response's name and arguments.
-    async fn call(&self, user: &User, method: &str, mut args: Value) -> (String, Value) {
-        args["accountId"] = json!(user.account);
-        let body = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/jmap/api")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", user.token.expose_secret()),
-                    )
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        let call = &body["methodResponses"][0];
-        (call[0].as_str().unwrap().to_owned(), call[1].clone())
+    async fn open(&self, token: &BearerToken) -> Live {
+        Live::open(&self.base, &token.expose_secret()).await
     }
 
-    async fn ok(&self, user: &User, method: &str, args: Value) -> Value {
-        let (name, response) = self.call(user, method, args).await;
-        assert_eq!(name, method, "{response}");
-        response
+    /// The created record.
+    async fn created(&self, token: &BearerToken, op: Op) -> Record {
+        match self.open(token).await.ok(op).await {
+            AckResult::CreateConsent { record } => record,
+            other => panic!("{other:?}"),
+        }
     }
 
-    async fn records(&self, user: &User) -> Vec<Value> {
-        self.ok(user, "Consent/get", json!({"ids": null})).await["list"]
-            .as_array()
-            .unwrap()
-            .clone()
+    /// The refusal of `op`.
+    async fn refused(&self, token: &BearerToken, op: Op) -> ErrorMessage {
+        self.open(token).await.refused(op).await
     }
 
-    async fn state(&self, user: &User) -> String {
-        self.ok(user, "Consent/get", json!({"ids": []})).await["state"]
-            .as_str()
-            .unwrap()
-            .to_owned()
+    async fn records(&self, token: &BearerToken) -> Vec<Record> {
+        match self.open(token).await.ok(Op::ListConsent).await {
+            AckResult::ListConsent { records, .. } => records,
+            other => panic!("{other:?}"),
+        }
     }
 
-    /// alice's KeyMaterial/fetch for bob in ROOM_ID: the userStatus.
-    async fn fetch_bob(&self) -> Value {
+    async fn update(
+        &self,
+        token: &BearerToken,
+        id: &str,
+        requested: Option<bool>,
+        decision: Option<&str>,
+    ) {
+        let op = Op::UpdateConsent {
+            consent_id: id.to_owned(),
+            requested,
+            decision: decision.map(|d| Some(d.to_owned())),
+        };
+        assert_eq!(self.open(token).await.ok(op).await, AckResult::Done);
+    }
+
+    /// alice's `FetchKeyMaterial` for bob in ROOM_ID: the userStatus.
+    async fn fetch_bob(&self) -> KeyMaterialUserCode {
         let ask = Ask {
             requesting_user: ALICE,
             credential_identity: ALICE,
@@ -200,254 +204,187 @@ impl Fixture {
             room_id: ROOM_ID,
             required_capabilities: NO_REQUIREMENTS,
         };
-        let response = self
-            .ok(
-                &self.alice,
-                "KeyMaterial/fetch",
-                json!({"roomId": ROOM_ID, "request": URL_SAFE_NO_PAD.encode(request(&ask))}),
-            )
-            .await;
-        response["userStatus"].clone()
+        let op = Op::FetchKeyMaterial {
+            room: ROOM_ID.to_owned(),
+            request: request(&ask),
+        };
+        match self.open(&self.alice).await.ok(op).await {
+            AckResult::FetchKeyMaterial { response } => {
+                KeyMaterialResponse::tls_deserialize_exact(response.as_slice())
+                    .unwrap()
+                    .user_status
+            }
+            other => panic!("{other:?}"),
+        }
     }
+}
+
+/// The properties a refusal names.
+fn properties(error: &ErrorMessage) -> Vec<&str> {
+    error
+        .properties
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .collect()
 }
 
 #[tokio::test]
 async fn a_request_and_a_decision_reach_the_other_local_user() {
     let f = fixture().await;
-    let bob_state = f.state(&f.bob).await;
+    // bob follows his states: the request moves his Consent state.
+    let mut bob_live = f.open(&f.bob).await;
+    bob_live.subscribe(None).await;
 
     // alice asks bob.
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {"r": {"requesterUri": ALICE, "targetUri": BOB}}}),
-        )
-        .await;
-    let created = &set["created"]["r"];
-    assert_eq!(created["requested"], true, "{set}");
-    assert_eq!(created["decision"], Value::Null);
-    assert_eq!(created["roomId"], Value::Null);
-    let alice_id = created["id"].as_str().unwrap().to_owned();
+    let created = f.created(&f.alice, create(ALICE, BOB)).await;
+    assert!(created.requested, "{created:?}");
+    assert_eq!(created.decision, None);
+    assert_eq!(created.room, None);
+    let alice_id = created.consent_id;
 
-    // bob sees the request, as a change since his earlier state.
-    let changes = f
-        .ok(&f.bob, "Consent/changes", json!({"sinceState": bob_state}))
-        .await;
-    let bob_id = changes["created"][0].as_str().unwrap().to_owned();
+    // bob sees the request, as a change of his Consent state.
+    bob_live.changed("Consent").await;
     let bob_records = f.records(&f.bob).await;
     assert_eq!(bob_records.len(), 1);
-    assert_eq!(bob_records[0]["id"], bob_id);
-    assert_eq!(bob_records[0]["requesterUri"], ALICE);
-    assert_eq!(bob_records[0]["targetUri"], BOB);
-    assert_eq!(bob_records[0]["requested"], true);
-    let incoming = f
-        .ok(
-            &f.bob,
-            "Consent/query",
-            json!({"filter": {"asTarget": true, "requested": true}}),
-        )
-        .await;
-    assert_eq!(incoming["ids"], json!([bob_id]));
+    assert_eq!(bob_records[0].requester_uri, ALICE);
+    assert_eq!(bob_records[0].target_uri, BOB);
+    assert!(bob_records[0].requested);
+    let bob_id = bob_records[0].consent_id.clone();
 
     // No decision yet: the server's own policy allows the fetch.
-    assert_eq!(f.fetch_bob().await, "success");
+    assert_eq!(f.fetch_bob().await, KeyMaterialUserCode::Success);
 
     // bob refuses: alice's record shows it, and the fetch is refused.
-    let set = f
-        .ok(
-            &f.bob,
-            "Consent/set",
-            json!({"update": {bob_id.clone(): {"decision": "revoke"}}}),
-        )
-        .await;
-    assert_eq!(set["updated"][&bob_id]["requested"], false, "{set}");
+    f.update(&f.bob, &bob_id, None, Some("revoke")).await;
+    let bob_record = &f.records(&f.bob).await[0];
+    assert!(!bob_record.requested, "{bob_record:?}");
     let alice_record = &f.records(&f.alice).await[0];
-    assert_eq!(alice_record["id"], alice_id);
-    assert_eq!(alice_record["decision"], "revoke");
-    assert_eq!(alice_record["requested"], false);
-    assert_eq!(f.fetch_bob().await, "noConsent");
+    assert_eq!(alice_record.consent_id, alice_id);
+    assert_eq!(alice_record.decision.as_deref(), Some("revoke"));
+    assert!(!alice_record.requested);
+    assert_eq!(f.fetch_bob().await, KeyMaterialUserCode::NoConsent);
 
     // A grant for this room comes before the refusal for any room.
-    let set = f
-        .ok(
-            &f.bob,
-            "Consent/set",
-            json!({"create": {"g": {"requesterUri": ALICE, "targetUri": BOB,
-                                    "roomId": ROOM_ID, "decision": "grant"}}}),
-        )
-        .await;
-    assert_eq!(set["created"]["g"]["decision"], "grant", "{set}");
-    assert_eq!(f.fetch_bob().await, "success");
     let granted = f
-        .ok(
-            &f.bob,
-            "Consent/query",
-            json!({"filter": {"decision": "grant"}}),
-        )
+        .created(&f.bob, decide(ALICE, BOB, Some(ROOM_ID), "grant"))
         .await;
-    assert_eq!(granted["ids"].as_array().unwrap().len(), 1);
+    assert_eq!(granted.decision.as_deref(), Some("grant"), "{granted:?}");
+    assert_eq!(f.fetch_bob().await, KeyMaterialUserCode::Success);
+    let grants = f
+        .records(&f.bob)
+        .await
+        .into_iter()
+        .filter(|r| r.decision.as_deref() == Some("grant"))
+        .count();
+    assert_eq!(grants, 1);
 
     // A refusal for this room alone is noConsentForThisRoom.
-    let room_id = set["created"]["g"]["id"].as_str().unwrap().to_owned();
-    f.ok(
-        &f.bob,
-        "Consent/set",
-        json!({"update": {room_id: {"decision": "revoke"}}}),
-    )
-    .await;
-    assert_eq!(f.fetch_bob().await, "noConsentForThisRoom");
+    f.update(&f.bob, &granted.consent_id, None, Some("revoke"))
+        .await;
+    assert_eq!(
+        f.fetch_bob().await,
+        KeyMaterialUserCode::NoConsentForThisRoom
+    );
 }
 
 #[tokio::test]
 async fn withdrawing_a_request_clears_it_for_the_target() {
     let f = fixture().await;
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {"r": {"requesterUri": ALICE, "targetUri": BOB}}}),
-        )
-        .await;
-    let id = set["created"]["r"]["id"].as_str().unwrap().to_owned();
+    let id = f.created(&f.alice, create(ALICE, BOB)).await.consent_id;
     assert_eq!(f.records(&f.bob).await.len(), 1);
 
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"update": {id.clone(): {"requested": false}}}),
-        )
-        .await;
-    assert_eq!(set["updated"][&id]["requested"], false, "{set}");
+    f.update(&f.alice, &id, Some(false), None).await;
+    assert!(!f.records(&f.alice).await[0].requested);
     // bob's record held only the request, so it is gone.
     assert!(f.records(&f.bob).await.is_empty());
 
     // Asking again, then destroying, cancels too.
-    f.ok(
-        &f.alice,
-        "Consent/set",
-        json!({"update": {id.clone(): {"requested": true}}}),
-    )
-    .await;
+    f.update(&f.alice, &id, Some(true), None).await;
     assert_eq!(f.records(&f.bob).await.len(), 1);
-    let set = f
-        .ok(&f.alice, "Consent/set", json!({"destroy": [id.clone()]}))
-        .await;
-    assert_eq!(set["destroyed"], json!([id]), "{set}");
+    let op = Op::DestroyConsent {
+        consent_id: id.clone(),
+    };
+    assert_eq!(f.open(&f.alice).await.ok(op).await, AckResult::Done);
     assert!(f.records(&f.alice).await.is_empty());
     assert!(f.records(&f.bob).await.is_empty());
 }
 
 #[tokio::test]
-async fn bad_creates_and_updates_get_the_drafts_set_errors() {
+async fn bad_creates_and_updates_get_the_drafts_refusals() {
     let f = fixture().await;
-    let not_created = |set: &Value, id: &str| set["notCreated"][id].clone();
+    let invalid = |error: &ErrorMessage, names: &[&str]| {
+        assert_eq!(error.code, "invalidProperties", "{error:?}");
+        assert_eq!(properties(error), names, "{error:?}");
+    };
 
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {
-                // Neither is alice.
-                "neither": {"requesterUri": BOB, "targetUri": CAROL},
-                // Both are alice.
-                "both": {"requesterUri": ALICE, "targetUri": ALICE},
-                // An unknown local user.
-                "unknown": {"requesterUri": ALICE, "targetUri": "mimi://a.example/u/nobody"},
-                // Not a user URI.
-                "room": {"requesterUri": ALICE, "targetUri": ROOM_ID},
-                // As requester, decision is not alice's to set.
-                "decides": {"requesterUri": ALICE, "targetUri": BOB, "decision": "grant"},
-                // As target, a create needs a decision.
-                "undecided": {"requesterUri": BOB, "targetUri": ALICE},
-                // A provider this server cannot reach.
-                "far": {"requesterUri": ALICE, "targetUri": CAROL},
-            }}),
-        )
-        .await;
-    assert_eq!(
-        not_created(&set, "neither"),
-        json!({"type": "invalidProperties", "properties": ["requesterUri", "targetUri"]})
+    // Neither is alice.
+    invalid(
+        &f.refused(&f.alice, create(BOB, CAROL)).await,
+        &["requesterUri", "targetUri"],
     );
-    assert_eq!(
-        not_created(&set, "both")["properties"],
-        json!(["requesterUri", "targetUri"])
+    // Both are alice.
+    invalid(
+        &f.refused(&f.alice, create(ALICE, ALICE)).await,
+        &["requesterUri", "targetUri"],
     );
-    assert_eq!(
-        not_created(&set, "unknown"),
-        json!({"type": "invalidProperties", "properties": ["targetUri"]})
+    // An unknown local user.
+    invalid(
+        &f.refused(&f.alice, create(ALICE, "mimi://a.example/u/nobody"))
+            .await,
+        &["targetUri"],
     );
-    assert_eq!(
-        not_created(&set, "room")["properties"],
-        json!(["targetUri"])
+    // Not a user URI.
+    invalid(
+        &f.refused(&f.alice, create(ALICE, ROOM_ID)).await,
+        &["targetUri"],
     );
-    assert_eq!(
-        not_created(&set, "decides")["properties"],
-        json!(["decision"])
+    // As requester, decision is not alice's to set.
+    invalid(
+        &f.refused(&f.alice, decide(ALICE, BOB, None, "grant")).await,
+        &["decision"],
     );
-    assert_eq!(
-        not_created(&set, "undecided")["properties"],
-        json!(["decision"])
+    // As target, a create needs a decision.
+    invalid(
+        &f.refused(&f.alice, create(BOB, ALICE)).await,
+        &["decision"],
     );
-    assert_eq!(not_created(&set, "far")["type"], "consentNotSent", "{set}");
-    assert_eq!(set["created"], Value::Null, "{set}");
+    // A provider this server cannot reach.
+    let far = f.refused(&f.alice, create(ALICE, CAROL)).await;
+    assert_eq!(far.code, "consentNotSent", "{far:?}");
+    assert!(far.detail.is_some(), "{far:?}");
     assert!(f.records(&f.alice).await.is_empty());
 
     // A second create for one scope names the first.
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {"r": {"requesterUri": ALICE, "targetUri": BOB}}}),
-        )
-        .await;
-    let id = set["created"]["r"]["id"].as_str().unwrap().to_owned();
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {"again": {"requesterUri": ALICE, "targetUri": BOB}}}),
-        )
-        .await;
-    assert_eq!(
-        not_created(&set, "again"),
-        json!({"type": "alreadyExists", "existingId": id})
-    );
+    let id = f.created(&f.alice, create(ALICE, BOB)).await.consent_id;
+    let again = f.refused(&f.alice, create(ALICE, BOB)).await;
+    assert_eq!(again.code, "alreadyExists", "{again:?}");
+    assert_eq!(again.existing_id.as_deref(), Some(id.as_str()));
 
     // As requester only `requested` changes; unknown ids are notFound.
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"update": {id.clone(): {"decision": "grant"}, "nope": {"requested": false}},
-                   "destroy": ["nope"]}),
-        )
+    let mut live = f.open(&f.alice).await;
+    let decides = live
+        .refused(Op::UpdateConsent {
+            consent_id: id.clone(),
+            requested: None,
+            decision: Some(Some("grant".to_owned())),
+        })
         .await;
-    assert_eq!(set["notUpdated"][&id]["properties"], json!(["decision"]));
-    assert_eq!(set["notUpdated"]["nope"]["type"], "notFound");
-    assert_eq!(set["notDestroyed"]["nope"]["type"], "notFound");
-
-    // ifInState is checked.
-    let (name, response) = f
-        .call(
-            &f.alice,
-            "Consent/set",
-            json!({"ifInState": "999", "destroy": [id]}),
-        )
+    invalid(&decides, &["decision"]);
+    let nope = live
+        .refused(Op::UpdateConsent {
+            consent_id: "nope".to_owned(),
+            requested: Some(false),
+            decision: None,
+        })
         .await;
-    assert_eq!(
-        (name.as_str(), &response["type"]),
-        ("error", &json!("stateMismatch"))
-    );
-    // A state from the future cannot be answered.
-    let (name, response) = f
-        .call(&f.alice, "Consent/changes", json!({"sinceState": "999"}))
+    assert_eq!(nope.code, "notFound", "{nope:?}");
+    let nope = live
+        .refused(Op::DestroyConsent {
+            consent_id: "nope".to_owned(),
+        })
         .await;
-    assert_eq!(
-        (name.as_str(), &response["type"]),
-        ("error", &json!("cannotCalculateChanges"))
-    );
+    assert_eq!(nope.code, "notFound", "{nope:?}");
 }
 
 /// What a peer saw: the path and the body of each consent request.
@@ -494,25 +431,22 @@ async fn entries_for_another_provider_go_to_its_consent_endpoints() {
     let f = fixture_with(peers).await;
 
     // alice asks carol: a requestConsent `request` to c.example.
-    let set = f
-        .ok(
+    let asked = f
+        .created(
             &f.alice,
-            "Consent/set",
-            json!({"create": {"r": {"requesterUri": ALICE, "targetUri": CAROL,
-                                    "roomId": ROOM_ID}}}),
+            Op::CreateConsent {
+                requester_uri: ALICE.to_owned(),
+                target_uri: CAROL.to_owned(),
+                room: Some(ROOM_ID.to_owned()),
+                requested: None,
+                decision: None,
+            },
         )
         .await;
-    assert_eq!(set["created"]["r"]["requested"], true, "{set}");
+    assert!(asked.requested, "{asked:?}");
     // bob grants carol in advance: an updateConsent `grant`.
-    let set = f
-        .ok(
-            &f.bob,
-            "Consent/set",
-            json!({"create": {"g": {"requesterUri": CAROL, "targetUri": BOB,
-                                    "decision": "grant"}}}),
-        )
-        .await;
-    assert_eq!(set["created"]["g"]["decision"], "grant", "{set}");
+    let granted = f.created(&f.bob, decide(CAROL, BOB, None, "grant")).await;
+    assert_eq!(granted.decision.as_deref(), Some("grant"), "{granted:?}");
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
@@ -535,16 +469,8 @@ async fn entries_for_another_provider_go_to_its_consent_endpoints() {
 async fn a_peer_that_does_not_know_the_user_is_invalid_properties() {
     let (peers, _seen) = peer(StatusCode::NOT_FOUND).await;
     let f = fixture_with(peers).await;
-    let set = f
-        .ok(
-            &f.alice,
-            "Consent/set",
-            json!({"create": {"r": {"requesterUri": ALICE, "targetUri": CAROL}}}),
-        )
-        .await;
-    assert_eq!(
-        set["notCreated"]["r"],
-        json!({"type": "invalidProperties", "properties": ["targetUri"]})
-    );
+    let refused = f.refused(&f.alice, create(ALICE, CAROL)).await;
+    assert_eq!(refused.code, "invalidProperties", "{refused:?}");
+    assert_eq!(properties(&refused), ["targetUri"]);
     assert!(f.records(&f.alice).await.is_empty());
 }

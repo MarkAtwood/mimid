@@ -1,8 +1,13 @@
-//! `Room/create`, `Room/update`, `Room/send` and `Room/unbind`
+//! `CreateRoom`, `Update`, `Send`, `Unbind` and `FetchGroupInfo`
 //! (draft-atwood-jmap-chat-mimi-00 §Rooms; beads mimid-1wgh.12.4,
-//! mimid-1wgh.12.6 to mimid-1wgh.12.8) through the JMAP API: alice
+//! mimid-1wgh.12.6 to mimid-1wgh.12.8) over the live stream: alice
 //! publishes a KeyPackage, builds a one-member group with mimi-mls, has
 //! this server host it, renames it, sends to it and unbinds it.
+
+#![allow(
+    clippy::result_large_err,
+    reason = "a refused request is the live stream's ErrorMessage, read at once"
+)]
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
@@ -10,52 +15,44 @@ mod common;
 #[path = "common/group_info.rs"]
 mod group_info;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
 use std::sync::Arc;
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{Request, StatusCode, header};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{
     APP_COMPONENTS, FRANK_AAD_ONLY, FixedClock, HUB_IDENTITY, ROOM_APP_COMPONENTS, SAFE_AAD,
     domain, franking_agent, no_components, open_hub,
 };
+use live::{Listener, Live, Op};
 use mimi_mls::member::{ExternalSender, Member};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
+use mimid_live::{AckResult, ChatEntry, ErrorMessage, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::{LocalUser, Relay};
 use mimid_server::hub::Hub;
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::BearerToken;
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://b.example/u/bob";
-const USING: [&str; 3] = [
-    "urn:ietf:params:jmap:core",
-    "urn:ietf:params:jmap:chat",
-    "urn:ietf:params:jmap:chat:mimi",
-];
 
 struct Fixture {
     _dir: tempfile::TempDir,
-    app: Router,
+    base: String,
     hub: Arc<Hub>,
     key_packages: Arc<KeyPackages>,
     token: BearerToken,
-    account: String,
 }
 
 async fn fixture() -> Fixture {
@@ -77,21 +74,22 @@ async fn fixture() -> Fixture {
         .unwrap();
     let account = store.create_account(&domain(), ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
-    let app = jmap::router(
-        &BaseUrl::try_from("https://mimi.a.example".to_owned()).unwrap(),
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store,
         Arc::clone(&hub),
         Arc::new(follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
+    let base = listener.serve(app);
     Fixture {
         _dir: dir,
-        app,
+        base,
         hub,
         key_packages,
         token,
-        account,
     }
 }
 
@@ -231,42 +229,55 @@ impl Fixture {
         alice
     }
 
-    async fn call(&self, method: &str, mut args: Value) -> (String, Value) {
-        args["accountId"] = json!(self.account);
-        let body = json!({"using": USING, "methodCalls": [[method, args, "c"]]});
-        let response = self
-            .app
-            .clone()
-            .oneshot(
-                Request::post("/jmap/api")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", self.token.expose_secret()),
-                    )
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
-                .unwrap();
-        let call = &body["methodResponses"][0];
-        (call[0].as_str().unwrap().to_owned(), call[1].clone())
+    async fn live(&self) -> Live {
+        Live::open(&self.base, &self.token.expose_secret()).await
     }
 
-    async fn create(&self, group_info: &[u8], tree: &[u8], room_id: &str) -> (String, Value) {
-        self.call(
-            "Room/create",
-            json!({
-                "roomId": room_id,
-                "groupInfo": URL_SAFE_NO_PAD.encode(group_info),
-                "ratchetTree": URL_SAFE_NO_PAD.encode(tree),
-            }),
-        )
+    async fn create(
+        &self,
+        live: &mut Live,
+        group_info: &[u8],
+        tree: &[u8],
+        room_id: &str,
+    ) -> Result<AckResult, ErrorMessage> {
+        live.call(Op::CreateRoom {
+            room: room_id.to_owned(),
+            group_info: group_info.to_vec(),
+            ratchet_tree: tree.to_vec(),
+        })
         .await
+    }
+
+    /// The hosted room's current name, as the hub holds it.
+    async fn room_name(&self, room_id: &str) -> String {
+        self.hub
+            .room_texts([room_id])
+            .await
+            .get(room_id)
+            .map(|texts| texts.name.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The account's Chats, with the Chat state.
+async fn chats(live: &mut Live) -> (String, Vec<ChatEntry>) {
+    match live.ok(Op::ListChats).await {
+        AckResult::ListChats { state, chats } => (state, chats),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The ids and FanoutMessages of every Message of the account, in the
+/// order they were stored, as a subscription from the start delivers
+/// them.
+async fn messages(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+    f.live().await.subscribe(None).await.0
+}
+
+fn assert_invalid(answer: Result<AckResult, ErrorMessage>, why: &str) -> ErrorMessage {
+    match answer {
+        Err(error) if error.code == code::INVALID_ARGUMENTS => error,
+        other => panic!("{why}: expected invalidArguments, got {other:?}"),
     }
 }
 
@@ -274,49 +285,53 @@ impl Fixture {
 async fn a_one_member_group_becomes_a_hosted_room_and_a_bound_chat() {
     let f = fixture().await;
     let alice = f.alice(true).await;
+    let mut live = f.live().await;
     let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
-    let (name, created) = f.create(&group_info, &tree, &room_id).await;
-    assert_eq!(name, "Room/create", "{created}");
-    assert_eq!(created["roomId"], room_id);
-    assert_eq!(created["accountId"], f.account);
+    let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+    let Ok(AckResult::CreateRoom { chat_id }) = created else {
+        panic!("{created:?}");
+    };
     assert_eq!(f.hub.public_state(&room_id).await.unwrap().epoch, 1);
 
-    let (_, chats) = f
-        .call("Chat/get", json!({"ids": [created["chatId"]]}))
-        .await;
-    let chat = &chats["list"][0];
-    assert_eq!(chat["roomId"], room_id);
-    assert_eq!(chat["name"], "Planning");
+    let (_, list) = chats(&mut live).await;
+    let chat = list.iter().find(|c| c.chat_id == chat_id).unwrap();
+    assert_eq!(chat.room, room_id);
+    assert!(chat.bound);
+    assert_eq!(f.room_name(&room_id).await, "Planning");
 
     // The same room again: in use.
-    let (name, again) = f.create(&group_info, &tree, &room_id).await;
-    assert_eq!(
-        (name.as_str(), &again["type"]),
-        ("error", &json!("invalidArguments"))
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the same room again",
     );
 }
 
 /// §Client/set (jmap-chat-spec bde5330; bead mimid-e64f.22): destroying
-/// the Client record of the key unbinds it, and Room/create then refuses
-/// a group whose leaf has that key. Oracle: the draft's text, and the
-/// record id computed here from the identity's key (base32 of SHA-256).
+/// the Client record of the key unbinds it, and `CreateRoom` then
+/// refuses a group whose leaf has that key. Oracle: the draft's text, and
+/// the record id computed here from the identity's key (base32 of
+/// SHA-256).
 #[tokio::test]
 async fn a_destroyed_client_cannot_create_a_room() {
     use sha2::Digest;
     let f = fixture().await;
     let alice = f.alice(true).await;
+    let mut live = f.live().await;
     let id = base32(&sha2::Sha256::digest(alice.signature_public_key()));
-    let (name, set) = f.call("Client/set", json!({"destroy": [id]})).await;
-    assert_eq!(name, "Client/set", "{set}");
-    assert_eq!(set["destroyed"], json!([id]), "{set}");
-    let (_, kps) = f.call("KeyPackage/get", json!({})).await;
-    assert_eq!(kps["list"], json!([]), "its KeyPackages went with it");
-    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
-    let (name, refused) = f.create(&group_info, &tree, &room_id).await;
     assert_eq!(
-        (name.as_str(), &refused["type"]),
-        ("error", &json!("invalidArguments")),
-        "{refused}"
+        live.ok(Op::DestroyClient { client_id: id }).await,
+        AckResult::Done
+    );
+    match live.ok(Op::ListKeyPackages).await {
+        AckResult::ListKeyPackages { key_packages, .. } => {
+            assert!(key_packages.is_empty(), "its KeyPackages went with it");
+        }
+        other => panic!("{other:?}"),
+    }
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "an unbound key",
     );
 }
 
@@ -328,6 +343,7 @@ async fn a_destroyed_client_cannot_create_a_room() {
 async fn a_room_without_metadata_is_created() {
     let f = fixture().await;
     let alice = f.alice(true).await;
+    let mut live = f.live().await;
     let (group_info, tree, room_id) = group(
         &f.hub,
         &alice,
@@ -336,13 +352,12 @@ async fn a_room_without_metadata_is_created() {
             ..Spec::default()
         },
     );
-    let (name, created) = f.create(&group_info, &tree, &room_id).await;
-    assert_eq!(name, "Room/create", "{created}");
-    assert_eq!(created["roomId"], room_id);
-    let (_, chats) = f
-        .call("Chat/get", json!({"ids": [created["chatId"]]}))
-        .await;
-    assert_eq!(chats["list"][0]["name"], "");
+    let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+    assert!(
+        matches!(created, Ok(AckResult::CreateRoom { .. })),
+        "{created:?}"
+    );
+    assert_eq!(f.room_name(&room_id).await, "");
 }
 
 #[tokio::test]
@@ -350,6 +365,7 @@ async fn groups_that_break_a_rule_are_refused() {
     let f = fixture().await;
     let bound = f.alice(true).await;
     let unbound = f.alice(false).await;
+    let mut live = f.live().await;
     let short_group_id = [7u8; 8];
     let two: &[&[u8]] = &[ALICE.as_bytes(), BOB.as_bytes()];
     let cases: Vec<(&str, &Identity, Spec<'_>)> = vec![
@@ -409,48 +425,25 @@ async fn groups_that_break_a_rule_are_refused() {
     ];
     for (why, alice, spec) in cases {
         let (group_info, tree, room_id) = group(&f.hub, alice, spec);
-        let (name, response) = f.create(&group_info, &tree, &room_id).await;
-        assert_eq!(
-            (name.as_str(), &response["type"]),
-            ("error", &json!("invalidArguments")),
-            "{why}: {response}"
-        );
+        let error = assert_invalid(f.create(&mut live, &group_info, &tree, &room_id).await, why);
         assert!(
-            response["description"]
-                .as_str()
+            error
+                .detail
+                .as_deref()
                 .unwrap_or_default()
                 .contains(expected_reason(why)),
-            "{why}: refused for another reason: {response}"
+            "{why}: refused for another reason: {error:?}"
         );
         assert!(
             f.hub.public_state(&room_id).await.is_err(),
             "{why}: not hosted"
         );
     }
-    let (name, response) = f
-        .call(
-            "Room/create",
-            json!({"roomId": "mimi://a.example/r/x", "groupInfo": "!!", "ratchetTree": ""}),
-        )
-        .await;
-    assert_eq!(
-        (name.as_str(), &response["type"]),
-        ("error", &json!("invalidArguments"))
-    );
-    // roomId is required.
-    let (group_info, tree, _) = group(&f.hub, &bound, Spec::default());
-    let (name, response) = f
-        .call(
-            "Room/create",
-            json!({
-                "groupInfo": URL_SAFE_NO_PAD.encode(&group_info),
-                "ratchetTree": URL_SAFE_NO_PAD.encode(&tree),
-            }),
-        )
-        .await;
-    assert_eq!(
-        (name.as_str(), &response["type"]),
-        ("error", &json!("invalidArguments"))
+    // Octets that are no GroupInfo.
+    assert_invalid(
+        f.create(&mut live, &[0xff, 0xff], &[], "mimi://a.example/r/x")
+            .await,
+        "junk",
     );
 }
 
@@ -495,32 +488,25 @@ fn rename_apply(
     }
 }
 
-/// The ids `Message/query` gives for the Chat `chat_id`.
-async fn message_ids(f: &Fixture, chat_id: &Value) -> Vec<Value> {
-    let (_, query) = f
-        .call("Message/query", json!({"filter": {"chatId": chat_id}}))
-        .await;
-    query["ids"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{query}"))
-        .clone()
-}
-
 /// Beads mimid-1wgh.12.6 to mimid-1wgh.12.8: once created, the room is
-/// renamed with Room/update and sent to with Room/send; each accepted
-/// handshake or message is stored as a Message of the Chat (the hub does
-/// not send the owner's own back). After Room/unbind the Chat is not bound:
-/// Room/send is refused, and Room/unbind still works.
+/// renamed with `Update` and sent to with `Send`; each accepted handshake
+/// or message is stored as a Message of the Chat (the hub does not send
+/// the owner's own back). After `Unbind` the Chat is not bound: `Send` is
+/// refused, and `Unbind` still works.
 #[tokio::test]
 async fn a_room_is_updated_sent_to_and_unbound() {
     let f = fixture().await;
     let alice = f.alice(true).await;
+    let mut live = f.live().await;
     let (group_info, tree, room_id, mut group) = group_member(&f.hub, &alice, Spec::default());
-    let (_, created) = f.create(&group_info, &tree, &room_id).await;
-    let chat_id = created["chatId"].clone();
-    assert_eq!(message_ids(&f, &chat_id).await.len(), 0);
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert_eq!(messages(&f).await.len(), 0);
 
-    // Room/update: alice renames the room.
+    // Update: alice renames the room.
     let renamed = {
         let uri = IdentifierUri::new(&room_id).unwrap();
         RoomMetaData {
@@ -553,34 +539,39 @@ async fn a_room_is_updated_sent_to_and_unbound() {
         &bundle.group_info,
         &group.ratchet_tree().unwrap(),
     );
-    let (name, updated) = f
-        .call(
-            "Room/update",
-            json!({"roomId": room_id, "request": URL_SAFE_NO_PAD.encode(&request)}),
-        )
-        .await;
-    assert_eq!(name, "Room/update", "{updated}");
-    assert_eq!(updated["responseCode"], "success", "{updated}");
-    assert_eq!(updated["errorDescription"], "");
-    assert!(updated["acceptedAt"].as_str().unwrap().ends_with('Z'));
-    let (_, chats) = f.call("Chat/get", json!({"ids": [chat_id]})).await;
-    assert_eq!(chats["list"][0]["name"], "Launch");
-    let ids = message_ids(&f, &chat_id).await;
-    assert_eq!(ids.len(), 1, "alice's own Commit is stored");
+    let update_op = || Op::Update {
+        room: room_id.clone(),
+        request: request.clone(),
+    };
+    let updated = live.ok(update_op()).await;
+    let AckResult::Update {
+        accepted_at,
+        error_description,
+        message_ids,
+    } = updated.clone()
+    else {
+        panic!("{updated:?}");
+    };
+    assert!(accepted_at > 0);
+    assert_eq!(
+        error_description, None,
+        "an empty errorDescription is left out"
+    );
+    assert_eq!(f.room_name(&room_id).await, "Launch");
+    let stored: Vec<String> = messages(&f).await.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(stored.len(), 1, "alice's own Commit is stored");
     // findings log F18: the answer names the stored copy.
-    assert_eq!(updated["messageIds"], json!(ids), "{updated}");
+    assert_eq!(message_ids, Some(stored.clone()));
     // findings log F11: the same request again gets the same answer, not
     // the hub's wrongEpoch for a Commit it has, and stores nothing more.
-    let (_, again) = f
-        .call(
-            "Room/update",
-            json!({"roomId": room_id, "request": URL_SAFE_NO_PAD.encode(&request)}),
-        )
-        .await;
-    assert_eq!(again, updated, "a lost answer is given again");
-    assert_eq!(message_ids(&f, &chat_id).await, ids);
+    assert_eq!(
+        live.ok(update_op()).await,
+        updated,
+        "a lost answer is given again"
+    );
+    assert_eq!(messages(&f).await.len(), 1);
 
-    // Room/send.
+    // Send.
     let data = b"hello room";
     let tag = mimi_protocol::franking_tag(&[9; 16], data);
     let message = group
@@ -590,188 +581,131 @@ async fn a_room_is_updated_sent_to_and_unbound() {
             &[(mimi_protocol::component_id::FRANK_AAD, tag.to_vec())],
         )
         .unwrap();
-    let (name, sent) = f
-        .call(
-            "Room/send",
-            json!({"roomId": room_id, "message": URL_SAFE_NO_PAD.encode(&message)}),
-        )
-        .await;
-    assert_eq!(name, "Room/send", "{sent}");
-    assert_eq!(sent["responseCode"], "accepted", "{sent}");
-    let ids = message_ids(&f, &chat_id).await;
-    assert_eq!(ids.len(), 2, "alice's own message is stored");
+    let send_op = || Op::Send {
+        room: room_id.clone(),
+        message: message.clone(),
+        silent: None,
+    };
+    let sent = live.ok(send_op()).await;
+    let AckResult::Send {
+        frank, message_ids, ..
+    } = sent.clone()
+    else {
+        panic!("{sent:?}");
+    };
+    let all = messages(&f).await;
+    assert_eq!(all.len(), 2, "alice's own message is stored");
     // findings log F18 and F3: the stored copy, and the hub's frank as the
     // stored FanoutMessage carries it.
-    assert_eq!(sent["messageIds"], json!([ids[1]]), "{sent}");
-    let (_, stored) = f
-        .call(
-            "Message/get",
-            json!({"ids": [ids[1]], "properties": ["body"]}),
-        )
-        .await;
-    let body = URL_SAFE_NO_PAD
-        .decode(stored["list"][0]["body"].as_str().unwrap())
-        .unwrap();
+    assert_eq!(message_ids, Some(vec![all[1].0.clone()]));
     let FanoutEvent::Application {
-        frank: Some(frank), ..
-    } = FanoutMessage::tls_deserialize_exact(&body[..])
+        frank: Some(stored_frank),
+        ..
+    } = FanoutMessage::tls_deserialize_exact(&all[1].1[..])
         .unwrap()
         .event
     else {
         panic!("the stored copy is not a franked application message");
     };
-    assert_eq!(
-        sent["frank"],
-        json!(URL_SAFE_NO_PAD.encode(frank.tls_serialize_detached().unwrap())),
-        "{sent}"
-    );
+    assert_eq!(frank, Some(stored_frank.tls_serialize_detached().unwrap()));
     // findings log F11: the same message again is answered as before,
     // acceptance time included, without reaching the hub again.
-    let (_, again) = f
-        .call(
-            "Room/send",
-            json!({"roomId": room_id, "message": URL_SAFE_NO_PAD.encode(&message)}),
-        )
-        .await;
-    assert_eq!(again, sent, "a lost answer is given again");
-    assert_eq!(message_ids(&f, &chat_id).await, ids);
-
-    // findings log F2 and F12: sorted by id, the Chat's Messages come in
-    // the order they were stored, which Message/get keeps; an id anchor
-    // with anchorOffset 1 gives what followed it.
-    let (_, all) = f
-        .call("Message/get", json!({"ids": null, "properties": ["id"]}))
-        .await;
-    let stored_order: Vec<Value> = all["list"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].clone())
-        .collect();
-    let (_, by_id) = f
-        .call(
-            "Message/query",
-            json!({"filter": {"chatId": chat_id}, "sort": [{"property": "id"}]}),
-        )
-        .await;
-    assert_eq!(by_id["ids"], json!(stored_order), "{by_id}");
-    let (_, after) = f
-        .call(
-            "Message/query",
-            json!({
-                "filter": {"chatId": chat_id},
-                "sort": [{"property": "id"}],
-                "anchor": stored_order[0],
-                "anchorOffset": 1,
-            }),
-        )
-        .await;
-    assert_eq!(after["ids"], json!(stored_order[1..]), "{after}");
-    let (name, missing) = f
-        .call(
-            "Message/query",
-            json!({
-                "filter": {"chatId": chat_id},
-                "sort": [{"property": "id"}],
-                "anchor": "01AAAAAAAAAAAAAAAAAAAAAAAA",
-            }),
-        )
-        .await;
     assert_eq!(
-        (name.as_str(), &missing["type"]),
-        ("error", &json!("anchorNotFound"))
+        live.ok(send_op()).await,
+        sent,
+        "a lost answer is given again"
     );
+    assert_eq!(messages(&f).await.len(), 2);
 
-    // Bad arguments.
-    for (method, args) in [
-        ("Room/update", json!({"roomId": room_id, "request": "AAAA"})),
-        ("Room/send", json!({"roomId": room_id, "message": "AAAA"})),
+    // Bad requests.
+    for (why, op) in [
         (
-            "Room/update",
-            json!({"roomId": "mimi://a.example/r/none", "request": "AAAA"}),
+            "an Update that does not decode",
+            Op::Update {
+                room: room_id.clone(),
+                request: vec![0; 3],
+            },
+        ),
+        (
+            "a Send that does not decode",
+            Op::Send {
+                room: room_id.clone(),
+                message: vec![0; 3],
+                silent: None,
+            },
+        ),
+        (
+            "an Update of a room with no Chat",
+            Op::Update {
+                room: "mimi://a.example/r/none".to_owned(),
+                request: vec![0; 3],
+            },
         ),
     ] {
-        let (name, error) = f.call(method, args.clone()).await;
-        assert_eq!(
-            (name.as_str(), &error["type"]),
-            ("error", &json!("invalidArguments")),
-            "{method} {args}"
-        );
+        assert_invalid(live.call(op).await, why);
     }
 
-    // Room/unbind. findings log F4 and F15: `roomBound` goes from true
-    // to false, and the Chat state moves, with the Chat as updated.
-    let (_, before) = f.call("Chat/get", json!({"ids": [chat_id]})).await;
-    assert_eq!(before["list"][0]["roomBound"], true, "{before}");
-    let (name, unbound) = f.call("Room/unbind", json!({"roomId": room_id})).await;
+    // Unbind. findings log F4 and F15: the Chat goes from bound to not,
+    // and the Chat state moves.
+    let (before, list) = chats(&mut live).await;
+    assert!(list.iter().any(|c| c.chat_id == chat_id && c.bound));
+    let unbind = |room: &str| Op::Unbind {
+        room: room.to_owned(),
+    };
+    assert_eq!(live.ok(unbind(&room_id)).await, AckResult::Done);
+    let (after, list) = chats(&mut live).await;
+    assert!(list.iter().any(|c| c.chat_id == chat_id && !c.bound));
+    assert_ne!(after, before);
+    assert_invalid(live.call(send_op()).await, "a Send to an unbound Chat");
     assert_eq!(
-        (name.as_str(), &unbound),
-        ("Room/unbind", &json!({"accountId": f.account}))
+        live.ok(unbind(&room_id)).await,
+        AckResult::Done,
+        "unbinding an unbound Chat is fine"
     );
-    let (_, after) = f.call("Chat/get", json!({"ids": [chat_id]})).await;
-    assert_eq!(after["list"][0]["roomBound"], false, "{after}");
-    assert_ne!(after["state"], before["state"]);
-    let (_, changes) = f
-        .call("Chat/changes", json!({"sinceState": before["state"]}))
-        .await;
-    assert_eq!(changes["updated"], json!([chat_id]), "{changes}");
-    assert_eq!(changes["newState"], after["state"], "{changes}");
-    let (name, error) = f
-        .call(
-            "Room/send",
-            json!({"roomId": room_id, "message": URL_SAFE_NO_PAD.encode(&message)}),
-        )
-        .await;
-    assert_eq!(
-        (name.as_str(), &error["type"]),
-        ("error", &json!("invalidArguments"))
-    );
-    let (name, _) = f.call("Room/unbind", json!({"roomId": room_id})).await;
-    assert_eq!(name, "Room/unbind", "unbinding an unbound Chat is fine");
-    let (name, error) = f
-        .call("Room/unbind", json!({"roomId": "mimi://a.example/r/none"}))
-        .await;
-    assert_eq!(
-        (name.as_str(), &error["type"]),
-        ("error", &json!("invalidArguments"))
+    assert_invalid(
+        live.call(unbind("mimi://a.example/r/none")).await,
+        "an Unbind of a room with no Chat",
     );
 }
 
 /// Bead mimid-1wgh.12.8: alice's second client fetches the GroupInfo of
 /// her room for an external join; the hub's GroupInfoResponse comes back
-/// whole. A junk request, or a room without a bound Chat, is refused.
+/// whole. A junk request, or a room the hub does not host, is refused.
 #[tokio::test]
 async fn a_second_client_fetches_the_group_info() {
-    use mimi_mls::tls_codec::Deserialize;
     let f = fixture().await;
     let alice = f.alice(true).await;
+    let mut live = f.live().await;
     let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
-    f.create(&group_info, &tree, &room_id).await;
+    f.create(&mut live, &group_info, &tree, &room_id)
+        .await
+        .unwrap();
 
     let request = group_info::Requester::new(ALICE.as_bytes()).request(None);
-    let (name, fetched) = f
-        .call(
-            "GroupInfo/fetch",
-            json!({"roomId": room_id, "request": URL_SAFE_NO_PAD.encode(&request)}),
-        )
+    let fetched = live
+        .ok(Op::FetchGroupInfo {
+            room: room_id.clone(),
+            request: request.clone(),
+        })
         .await;
-    assert_eq!(name, "GroupInfo/fetch", "{fetched}");
-    assert_eq!(fetched["status"], "success", "{fetched}");
-    let response = URL_SAFE_NO_PAD
-        .decode(fetched["response"].as_str().unwrap())
-        .unwrap();
+    let AckResult::FetchGroupInfo { status, response } = fetched else {
+        panic!("{fetched:?}");
+    };
+    assert_eq!(status, "success");
     let decoded = mimi_protocol::GroupInfoResponse::tls_deserialize_exact(&response[..]).unwrap();
     assert_eq!(decoded.status(), mimi_protocol::GroupInfoCode::Success);
 
-    for args in [
-        json!({"roomId": room_id, "request": "AAAA"}),
-        json!({"roomId": "mimi://a.example/r/none", "request": URL_SAFE_NO_PAD.encode(&request)}),
+    for (room, request) in [
+        (room_id.clone(), vec![0; 3]),
+        ("mimi://a.example/r/none".to_owned(), request),
     ] {
-        let (name, error) = f.call("GroupInfo/fetch", args.clone()).await;
-        assert_eq!(
-            (name.as_str(), &error["type"]),
-            ("error", &json!("invalidArguments")),
-            "{args}"
+        assert_invalid(
+            live.call(Op::FetchGroupInfo {
+                room: room.clone(),
+                request,
+            })
+            .await,
+            &room,
         );
     }
 }

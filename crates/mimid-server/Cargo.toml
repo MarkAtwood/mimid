@@ -17,24 +17,8 @@ axum = { workspace = true, features = ["ws"] }
 # Splits the live stream's WebSocket into reader and writer; already in
 # the lockfile.
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
-# Unpadded base64url JMAP bearer tokens (mimid-1wgh.11.1); already in the lockfile.
+# Unpadded base64url bearer tokens (mimid-1wgh.11.1); already in the lockfile.
 base64 = "=0.22.1"
-# JMAP request parsing and method dispatch (RFC 8620), and the JMAP Chat
-# capability types; exact rev pin (decision mimid-1wgh.12.21).
-jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-# draft-atwood-jmap-updates-00 language tags and localizations (bead
-# mimid-nb5n); same rev.
-jmap-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-# draft-ietf-jmap-metadata-05 helpers for Chat.privateMetadata (decision
-# mimid-1wgh.63); same rev.
-jmap-metadata-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-jmap-metadata-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-jmap-chat-mimi-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-# draft-ietf-jmap-blobext-03 Blob/get, set, lookup and convert (bead
-# mimid-1wgh.14.7).
-jmap-blob-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
-jmap-blob-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "a28bf508" }
 # RFC 9421 Ed25519 request signatures (bead mimid-75nk.2); already in
 # the lockfile through OpenMLS.
 ed25519-dalek = "=2.2.0"
@@ -82,7 +66,6 @@ sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -92,7 +75,7 @@ tower-http = { version = "=0.6.11", features = ["trace"] }
 # Wipes the request-signing seed when dropped (bead mimid-75nk.1); already
 # in the lockfile.
 zeroize = "1.9.1"
-# ULID account, Chat and Message ids (base JMAP Chat; decision mimid-1wgh.12.31).
+# ULID account, Chat and Message ids (decision mimid-1wgh.12.31).
 ulid = "=3.0.0"
 
 [dev-dependencies]
@@ -100,7 +83,6 @@ ulid = "=3.0.0"
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "testing"] }
 # `logging::testing`, the JSON capture the unit tests assert on.
 mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
-unicode-normalization.workspace = true
 # Independent oracle, at the pin mimi-mls uses (decisions mimid-1wgh.4.13, .6.16).
 mls-rs = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }
 mls-rs-crypto-rustcrypto = { git = "https://github.com/awslabs/mls-rs", rev = "d9af9507223e4c915db9599f6038da1de5d68d4b" }

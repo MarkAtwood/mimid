@@ -1,7 +1,8 @@
-//! `GET /jmap/asset/{accountId}?room=&url=` (bead mimid-1wgh.14), the
-//! `assetDownloadUrl` template of draft-atwood-jmap-chat-mimi-00
-//! §Account-Level Capability Object: a user's fetch of an attachment from
-//! any provider.
+//! The live stream's `FetchAsset` (bead mimid-1wgh.14; the
+//! `assetDownloadUrl` of draft-atwood-jmap-chat-mimi-00 §Account-Level
+//! Capability Object): a user's fetch of an attachment from any provider.
+//! The attachments are uploaded with `Upload` and served at the
+//! unauthenticated `/assets/{blobId}`.
 //!
 //! - Two providers on loopback: the asset is uploaded at a.example, which
 //!   hosts the room; bob at b.example, a member of the room, fetches it
@@ -15,14 +16,18 @@
 //!   MUST refuse a `roomId` that no Chat of the account has").
 //!
 //! Oracles: the bytes fetched equal the bytes uploaded or served, octet
-//! for octet; refusals carry the status and problem type the hub's
-//! proxyDownload route uses (`crate::http`): 403 `asset-refused`, 404
-//! `no-such-room` / `no-such-asset`.
+//! for octet; refusals carry the code that the status of the hub's
+//! proxyDownload route (`crate::http`) maps to (`stream::blobs`: 403
+//! `forbidden`, 404 `notFound`, 502 `serverUnavailable`), with that
+//! route's problem type, or the check that failed, as `detail`.
 
 #![forbid(unsafe_code)]
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -34,18 +39,20 @@ use axum::routing::get;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use common::FixedClock;
+use mimid_live::{AckResult, ErrorMessage, code};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
-use mimid_server::http::{PROBLEM_TYPE_PREFIX, router};
+use mimid_server::http::router;
 use mimid_server::httpsig::SigningKey;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::provider_auth::{self, ProviderAuth, ProviderAuthConfig, RequestSigner};
 use mimid_server::store::{BearerToken, Store};
+use mimid_server::stream::{self, StreamOptions};
+
+use live::{Live, Op};
 use mimid_server::tls::{self, TlsConfig};
-use serde_json::Value;
 use tempfile::TempDir;
 
 const ROOM: &str = "mimi://a.example/r/one";
@@ -75,12 +82,11 @@ fn b_signer() -> Arc<RequestSigner> {
     ))
 }
 
-/// A provider on a loopback port: its store, base URL and one JMAP user.
+/// A provider on a loopback port: its store, base URL and one user.
 struct Provider {
     _dir: TempDir,
     store: Store,
     base: String,
-    account_id: String,
     token: BearerToken,
 }
 
@@ -93,8 +99,8 @@ async fn bind() -> (tokio::net::TcpListener, String) {
 
 /// Starts the provider `own` on `listener` at `base`, as `main.rs` wires
 /// it: the protocol routes (behind provider authentication with
-/// `auth`, if given) and the JMAP routes, with `peers` as its peer map,
-/// `signer` signing its peer requests, and `user` as a JMAP account. The
+/// `auth`, if given) and the live stream, with `peers` as its peer map,
+/// `signer` signing its peer requests, and `user` as an account. The
 /// hub fetches assets with `asset_client`, if given.
 async fn start(
     own: &str,
@@ -144,15 +150,15 @@ async fn start(
             provider_auth::check,
         ));
     }
-    let jmap = jmap::router(
+    let stream = stream::router(
         &base_url,
         store.clone(),
         hub,
         follower,
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
-    let app = protocol.merge(jmap);
+    let app = protocol.merge(stream);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let account_id = store.create_account(&own, user, 1).await.unwrap();
     let token = store.issue_token(&account_id, 2).await.unwrap();
@@ -160,88 +166,68 @@ async fn start(
         _dir: dir,
         store,
         base,
-        account_id,
         token,
     }
 }
 
-/// Percent-encodes everything but RFC 3986 unreserved characters.
-fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                char::from(b).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
-/// `user`'s GET of `url` through `provider`'s `/jmap/asset` for `room`:
-/// the status, the response headers and the body.
+/// The `FetchAsset` of `url` for `room` by the holder of `token` at
+/// `provider`.
+#[allow(clippy::result_large_err, reason = "a test reads each Error at once")]
 async fn fetch(
     provider: &Provider,
-    account_id: &str,
     token: &BearerToken,
     room: &str,
     url: &str,
-) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
-    let response = reqwest::Client::new()
-        .get(format!(
-            "{}/jmap/asset/{account_id}?room={}&url={}",
-            provider.base,
-            encode(room),
-            encode(url)
-        ))
-        .bearer_auth(token.expose_secret())
-        .send()
+) -> Result<Vec<u8>, ErrorMessage> {
+    let mut live = Live::open(&provider.base, &token.expose_secret()).await;
+    let op = Op::FetchAsset {
+        room: room.to_owned(),
+        url: url.to_owned(),
+    };
+    live.call(op).await.map(|result| match result {
+        AckResult::FetchAsset { data } => data,
+        other => panic!("{other:?}"),
+    })
+}
+
+/// Uploads `bytes` as `provider`'s user: the blob id and its URL, which
+/// is the asset server's.
+async fn upload(provider: &Provider, bytes: Vec<u8>) -> (String, String) {
+    let mut live = Live::open(&provider.base, &provider.token.expose_secret()).await;
+    let size = bytes.len() as u64;
+    match live
+        .ok(Op::Upload {
+            data: bytes,
+            media_type: Some("application/octet-stream".to_owned()),
+        })
         .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let headers = response.headers().clone();
-    (status, headers, response.bytes().await.unwrap().to_vec())
+    {
+        AckResult::Upload {
+            blob_id,
+            url,
+            size: stored,
+        } => {
+            assert_eq!(stored, size);
+            assert_eq!(url, format!("{}/assets/{blob_id}", provider.base));
+            (blob_id, url)
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
-/// Uploads `bytes` as `provider`'s user and returns the blob id.
-async fn upload(provider: &Provider, bytes: Vec<u8>) -> String {
-    let response = reqwest::Client::new()
-        .post(format!(
-            "{}/jmap/upload/{}/",
-            provider.base, provider.account_id
-        ))
-        .bearer_auth(provider.token.expose_secret())
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .body(bytes)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 201);
-    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    body["blobId"].as_str().unwrap().to_owned()
+/// Asserts a refusal of `code` whose detail is `detail`.
+fn assert_refused(fetched: Result<Vec<u8>, ErrorMessage>, want: &str, detail: &str) {
+    match fetched {
+        Err(error) => {
+            assert_eq!(error.code, want, "{error:?}");
+            assert_eq!(error.detail.as_deref(), Some(detail), "{error:?}");
+        }
+        Ok(data) => panic!("fetched {} octets", data.len()),
+    }
 }
 
-/// Asserts a refusal with the protocol routes' problem type `kind`.
-fn assert_refused(
-    (status, _, body): (u16, reqwest::header::HeaderMap, Vec<u8>),
-    want: u16,
-    kind: &str,
-) {
-    assert_eq!(status, want, "{}", String::from_utf8_lossy(&body));
-    let body: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(body["type"], format!("{PROBLEM_TYPE_PREFIX}{kind}"));
-    assert_eq!(body["status"], want);
-}
-
-fn assert_octets((status, headers, body): (u16, reqwest::header::HeaderMap, Vec<u8>), want: &[u8]) {
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(body, want);
-    assert_eq!(
-        headers.get(header::CONTENT_TYPE).unwrap(),
-        "application/octet-stream"
-    );
-    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+fn assert_octets(fetched: Result<Vec<u8>, ErrorMessage>, want: &[u8]) {
+    assert_eq!(fetched.unwrap(), want);
 }
 
 /// a.example (the hub, enforcing provider authentication with b's key)
@@ -291,32 +277,28 @@ async fn two_providers(signed: bool) -> (Provider, Provider) {
 #[tokio::test]
 async fn a_member_fetches_an_asset_through_the_peer_hub() {
     let (a, b) = two_providers(true).await;
-    let blob_id = upload(&a, ciphertext()).await;
-    let url = format!("{}/assets/{blob_id}", a.base);
-    assert_octets(
-        fetch(&b, &b.account_id, &b.token, ROOM, &url).await,
-        &ciphertext(),
-    );
+    let (_, url) = upload(&a, ciphertext()).await;
+    assert_octets(fetch(&b, &b.token, ROOM, &url).await, &ciphertext());
 
     // a.example's own asset URL naming no blob: its 404 passes through.
     let missing = format!("{}/assets/AAECAwQFBgcICQoLDA0ODw", a.base);
     assert_refused(
-        fetch(&b, &b.account_id, &b.token, ROOM, &missing).await,
-        404,
+        fetch(&b, &b.token, ROOM, &missing).await,
+        code::NOT_FOUND,
         "no-such-asset",
     );
     // Not a peer's asset host: the hub refuses, not an open proxy.
     assert_refused(
-        fetch(&b, &b.account_id, &b.token, ROOM, "https://c.example/x").await,
-        403,
+        fetch(&b, &b.token, ROOM, "https://c.example/x").await,
+        code::FORBIDDEN,
         "asset-refused",
     );
     // A room b.example does not follow, and a user who is not a member:
     // nothing is asked of the hub.
     assert_refused(
-        fetch(&b, &b.account_id, &b.token, OTHER_ROOM, &url).await,
-        404,
-        "no-such-room",
+        fetch(&b, &b.token, OTHER_ROOM, &url).await,
+        code::NOT_FOUND,
+        "not a member of a followed room",
     );
     let carol_id = b
         .store
@@ -325,24 +307,10 @@ async fn a_member_fetches_an_asset_through_the_peer_hub() {
         .unwrap();
     let carol_token = b.store.issue_token(&carol_id, 4).await.unwrap();
     assert_refused(
-        fetch(&b, &carol_id, &carol_token, ROOM, &url).await,
-        404,
-        "no-such-room",
+        fetch(&b, &carol_token, ROOM, &url).await,
+        code::NOT_FOUND,
+        "not a member of a followed room",
     );
-    // bob's token, carol's account.
-    let (status, _, _) = fetch(&b, &carol_id, &b.token, ROOM, &url).await;
-    assert_eq!(status, 404);
-    // No token.
-    let response = reqwest::get(format!(
-        "{}/jmap/asset/{}?room={}&url={}",
-        b.base,
-        b.account_id,
-        encode(ROOM),
-        encode(&url)
-    ))
-    .await
-    .unwrap();
-    assert_eq!(response.status().as_u16(), 401);
 }
 
 #[tokio::test]
@@ -350,10 +318,9 @@ async fn the_peer_hub_refuses_an_unsigned_proxy_download() {
     // b.example does not sign, and a.example enforces: the proxyDownload
     // never reaches a.example's hub.
     let (a, b) = two_providers(false).await;
-    let blob_id = upload(&a, ciphertext()).await;
-    let url = format!("{}/assets/{blob_id}", a.base);
-    let (status, _, body) = fetch(&b, &b.account_id, &b.token, ROOM, &url).await;
-    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let (_, url) = upload(&a, ciphertext()).await;
+    let refused = fetch(&b, &b.token, ROOM, &url).await.unwrap_err();
+    assert_eq!(refused.code, code::FORBIDDEN, "{refused:?}");
 }
 
 /// An HTTPS asset server for assets.b.example on loopback: `/a/1` is
@@ -403,11 +370,8 @@ async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
         .await
         .unwrap();
     let url = format!("https://assets.b.example:{}/a/1", addr.port());
-    // Served as octets, whatever type the asset server claimed.
-    assert_octets(
-        fetch(&a, &a.account_id, &a.token, ROOM, &url).await,
-        PEER_ASSET,
-    );
+    // The octets, whatever type the asset server claimed.
+    assert_octets(fetch(&a, &a.token, ROOM, &url).await, PEER_ASSET);
     // hub::assets::check_url's refusals.
     for url in [
         format!("http://assets.b.example:{}/a/1", addr.port()),
@@ -415,8 +379,8 @@ async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
         "https://c.example/a/1".to_owned(),
     ] {
         assert_refused(
-            fetch(&a, &a.account_id, &a.token, ROOM, &url).await,
-            403,
+            fetch(&a, &a.token, ROOM, &url).await,
+            code::FORBIDDEN,
             "asset-refused",
         );
     }
@@ -424,13 +388,12 @@ async fn the_hub_fetches_a_peer_hosted_asset_for_its_own_member() {
     assert_refused(
         fetch(
             &a,
-            &a.account_id,
             &a.token,
             ROOM,
             &format!("https://assets.b.example:{}/missing", addr.port()),
         )
         .await,
-        502,
+        code::SERVER_UNAVAILABLE,
         "asset-provider-failed",
     );
 }
@@ -451,28 +414,38 @@ async fn an_own_asset_url_is_served_from_the_store_only_for_the_users_room() {
         .add_follower_member(ROOM, &domain("a.example"), ALICE, 0, NOW)
         .await
         .unwrap();
-    let blob_id = upload(&a, ciphertext()).await;
-    let url = format!("{}/assets/{blob_id}", a.base);
-    assert_octets(
-        fetch(&a, &a.account_id, &a.token, ROOM, &url).await,
-        &ciphertext(),
+    let (_, url) = upload(&a, ciphertext()).await;
+    assert_octets(fetch(&a, &a.token, ROOM, &url).await, &ciphertext());
+    // The asset server serves it to anyone, as octets, unsniffed.
+    let served = reqwest::get(&url).await.unwrap();
+    assert_eq!(served.status().as_u16(), 200);
+    assert_eq!(
+        served.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(
+        served.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        served.bytes().await.unwrap().as_ref(),
+        ciphertext().as_slice()
     );
     // A room alice is not in, even for this server's own asset.
     assert_refused(
-        fetch(&a, &a.account_id, &a.token, OTHER_ROOM, &url).await,
-        404,
-        "no-such-room",
+        fetch(&a, &a.token, OTHER_ROOM, &url).await,
+        code::NOT_FOUND,
+        "not a member of a followed room",
     );
     assert_refused(
         fetch(
             &a,
-            &a.account_id,
             &a.token,
             ROOM,
             &format!("{}/assets/AAECAwQFBgcICQoLDA0ODw", a.base),
         )
         .await,
-        404,
-        "no-such-asset",
+        code::NOT_FOUND,
+        "no such asset",
     );
 }

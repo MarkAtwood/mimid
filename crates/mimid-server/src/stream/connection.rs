@@ -1,17 +1,14 @@
 //! The live stream: `GET /mimid/live`, a WebSocket carrying the messages
 //! of crate `mimid_live` (docs/design/binary-live-stream.md; epic
-//! mimid-e64f). It is mimid's second binding of the client-provider
-//! operations of draft-atwood-jmap-chat-mimi-00, served only with
-//! [`JmapOptions::live_stream`](super::JmapOptions::live_stream). It is
-//! not JMAP, but it lives beside the JMAP routes because it shares their
-//! state and calls the same core functions as the JMAP methods (note
-//! §5.10), so the two bindings differ in shape only.
+//! mimid-e64f), the only protocol between a provider and its users'
+//! agents (decision mimid-1wgh.177). Each request is decoded here and
+//! run by its operation's function in `super::ops`.
 //!
 //! A connection:
 //!
 //! 1. The client sends `ClientHello` within [`HELLO_TIMEOUT`]. Its token
-//!    is checked by [`Authenticator::authenticate_token`], the code of the
-//!    JMAP `Account` extractor (decision mimid-1wgh.73). The provider
+//!    is checked by [`Authenticator::authenticate_token`](super::auth::Authenticator::authenticate_token)
+//!    (decision mimid-1wgh.73). The provider
 //!    answers `ProviderHello`, or `Error` (`unsupportedVersion`,
 //!    `unauthorized`, `badKeepalive`) and closes.
 //! 2. Each hello states the keepalive pair its end answers as a
@@ -27,7 +24,7 @@
 //!    else; its `Ack` or `Error` goes out when it ends (decision
 //!    mimid-1wgh.74). At most [`MAX_OUTSTANDING`] run at once.
 //! 4. `Subscribe` is handled in the connection's own loop: `Deliver`s of
-//!    what `Message/changes` and `Message/get` give from `since`, then the
+//!    the Messages created since `since` ([`super::projection`]), then the
 //!    `Ack`; afterwards, on each change-bus event, the `Deliver`s of the
 //!    new Messages and a `Position` (decision mimid-1wgh.75), and a
 //!    `Changed` when the Chat, KeyPackage or Consent state moved.
@@ -47,7 +44,7 @@
 //! # Limitations
 //!
 //! - Every change on the bus, for any account, makes every subscribed
-//!   connection recompute its Message changes, as the EventSource does.
+//!   connection recompute its Message changes.
 //! - A frame up to a little over [`MAX_MESSAGE_BYTES`] is read whole
 //!   before its size is checked.
 //! - A request's task is not cancelled when the connection closes; its
@@ -62,7 +59,6 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use jmap_server::JmapError;
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_protocol::{GroupInfoCode, KeyMaterialResponse, SubmitResult, UpdateResult};
 use mimid_live::keepalive::{Outcome, Prober};
@@ -71,18 +67,17 @@ use mimid_live::{
     ErrorMessage, Keepalive, KeyPackageEntry, MAX_MESSAGE_BYTES, MAX_OUTSTANDING,
     MAX_REQUEST_BYTES, Op, Position, ProviderHello, ProviderMessage, VERSION, code,
 };
-use serde_json::{Map, Value, json};
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::mpsc;
 
-use super::JmapState;
 use super::auth::{Account, AuthRejection};
-use super::eventsource::{self, Params};
-use super::methods::{
+use super::ops::{
     chat_set, client, consent, group_info, key_material, key_package, room_create,
     room_report_abuse, room_send, room_unbind, room_update,
 };
-use super::session::{ASSET_URL_TEMPLATE, CIPHER_SUITES};
+use super::{
+    ASSET_URL_TEMPLATE, CIPHER_SUITES, MAX_KEY_PACKAGE_LIFETIME, OpError, Refusal, StreamState,
+};
 use crate::store::ConsentDecision;
 
 /// How long the client has to send its `ClientHello`. INVENTED, NOT FROM
@@ -97,14 +92,9 @@ const READ_SLACK: usize = 1024;
 /// Frames queued for a slow client before senders wait.
 const OUT_BUFFER: usize = 64;
 
-/// The `privateMetadata` namespace of the accepted record (decision
-/// mimid-1wgh.63), which `SetChatAccepted` and `ListChats` restate.
-/// INVENTED, NOT FROM SPEC; the agent writes the same one over JMAP.
-const ACCEPTED_NAMESPACE: &str = "mimid.reviewcommit.com";
-
 /// `GET /mimid/live`.
 pub(super) async fn get_live(
-    State(state): State<JmapState>,
+    State(state): State<StreamState>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     upgrade
@@ -157,7 +147,7 @@ impl Sender {
     }
 }
 
-async fn connection(state: JmapState, socket: WebSocket) {
+async fn connection(state: StreamState, socket: WebSocket) {
     let (mut sink, mut source) = socket.split();
     let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
     let writer = tokio::spawn(async move {
@@ -253,7 +243,7 @@ struct Opened {
 
 /// The hello exchange: what it settled, or `None` after the refusal was
 /// sent.
-async fn hello(state: &JmapState, sender: &Sender, source: &mut Source) -> Option<Opened> {
+async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Option<Opened> {
     // One deadline for the whole exchange, not one per read: a client
     // that sent nothing but Pings would otherwise hold the connection
     // open for as long as it liked.
@@ -310,7 +300,7 @@ async fn hello(state: &JmapState, sender: &Sender, source: &mut Source) -> Optio
         hub_sender: state.0.hub_sender.clone(),
         cipher_suites: CIPHER_SUITES.iter().map(|s| u64::from(*s)).collect(),
         max_key_packages: state.0.max_key_packages,
-        max_key_package_lifetime: Some(super::session::MAX_KEY_PACKAGE_LIFETIME),
+        max_key_package_lifetime: Some(MAX_KEY_PACKAGE_LIFETIME),
         max_message_bytes: MAX_MESSAGE_BYTES as u64,
         max_request_bytes: MAX_REQUEST_BYTES as u64,
         max_mls_object_size: Some(super::MAX_MLS_OBJECT_SIZE as u64),
@@ -358,7 +348,7 @@ fn rejection_code(rejection: AuthRejection) -> &'static str {
 }
 
 struct Connection {
-    state: JmapState,
+    state: StreamState,
     sender: Sender,
     account: Account,
     token: String,
@@ -651,12 +641,11 @@ impl Connection {
 
     /// The states the `Changed` notice watches.
     async fn notices(&self) -> Option<BTreeMap<&'static str, String>> {
-        match eventsource::states(
+        match super::states::notices(
             &self.state.0.projection,
             self.state.0.key_packages.as_deref(),
             &self.state.0.store,
             &self.account,
-            &Params::live_notices(),
         )
         .await
         {
@@ -766,35 +755,22 @@ fn deliver(row: crate::store::MessageRow) -> ProviderMessage {
     })
 }
 
-/// A method error as an `Error`: its type becomes the code (decision
-/// mimid-1wgh.79).
-fn method_error(error: &JmapError) -> ErrorMessage {
-    let code = serde_json::to_value(&error.error_type)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| code::SERVER_FAIL.to_owned());
+/// An operation error as an `Error` (decision mimid-1wgh.79).
+fn op_error(error: OpError) -> ErrorMessage {
     ErrorMessage {
-        detail: error.description.clone(),
+        detail: error.description,
         // rateLimited (jmap-chat-spec 43ee02c; bead mimid-e64f.21).
-        retry_after: error
-            .extra
-            .get("retryAfter")
-            .and_then(serde_json::Value::as_u64),
-        ..ErrorMessage::new(None, &code)
+        retry_after: error.retry_after,
+        ..ErrorMessage::new(None, error.code)
     }
 }
 
-/// A SetError (`{"type", "properties", "existingId", "description"}`) as
-/// an `Error`.
-fn set_error(error: &Value) -> ErrorMessage {
-    let mut answer = ErrorMessage::new(None, error["type"].as_str().unwrap_or(code::SERVER_FAIL));
-    answer.detail = error["description"].as_str().map(str::to_owned);
-    answer.properties = error["properties"].as_array().map(|p| {
-        p.iter()
-            .filter_map(|p| p.as_str().map(str::to_owned))
-            .collect()
-    });
-    answer.existing_id = error["existingId"].as_str().map(str::to_owned);
+/// A refused record operation as an `Error`.
+fn set_error(refusal: Refusal) -> ErrorMessage {
+    let mut answer = ErrorMessage::new(None, &refusal.code);
+    answer.detail = refusal.description;
+    answer.properties = refusal.properties;
+    answer.existing_id = refusal.existing_id;
     answer
 }
 
@@ -836,15 +812,14 @@ fn consent_entry(record: &crate::store::ConsentRecord) -> ConsentEntry {
     }
 }
 
-/// Runs one request through the core function its JMAP method calls.
+/// Runs one request through its operation's function.
 #[allow(
     clippy::result_large_err,
     reason = "one per refused request, encoded at once"
 )]
-async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, ErrorMessage> {
+async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult, ErrorMessage> {
     let inner = &state.0;
     let (store, follower) = (&inner.store, &*inner.follower);
-    let jmap = |e: JmapError| method_error(&e);
     Ok(match op {
         Op::Send {
             room,
@@ -860,7 +835,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
                 silent.unwrap_or(false),
             )
             .await
-            .map_err(jmap)?;
+            .map_err(op_error)?;
             match sent.result {
                 SubmitResult::Accepted {
                     accepted_timestamp,
@@ -886,7 +861,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
             let (response, message_ids) =
                 room_update::update_core(follower, store, account, &room, &request)
                     .await
-                    .map_err(jmap)?;
+                    .map_err(op_error)?;
             let description = response.error_description.as_str().to_owned();
             let refused = |code: &str| ErrorMessage {
                 error_description: Some(description.clone()).filter(|d| !d.is_empty()),
@@ -933,19 +908,19 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
                 &ratchet_tree,
             )
             .await
-            .map_err(jmap)?,
+            .map_err(op_error)?,
         },
         Op::Unbind { room } => {
             room_unbind::unbind_core(follower, store, account, &room)
                 .await
-                .map_err(jmap)?;
+                .map_err(op_error)?;
             AckResult::Done
         }
         Op::ReportAbuse { room, report } => {
             use room_report_abuse::Refusal;
             match room_report_abuse::report_core(follower, store, account, &room, &report)
                 .await
-                .map_err(jmap)?
+                .map_err(op_error)?
             {
                 None => AckResult::Done,
                 Some(Refusal::NotAllowed) => {
@@ -965,7 +940,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
         Op::FetchGroupInfo { room, request } => {
             let (status, response) = group_info::fetch_core(follower, account, &room, &request)
                 .await
-                .map_err(jmap)?;
+                .map_err(op_error)?;
             AckResult::FetchGroupInfo {
                 status: match status {
                     GroupInfoCode::Success => "success",
@@ -986,9 +961,8 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
                 &request,
             )
             .await
-            .map_err(jmap)?;
-            // As the JMAP method: a response that does not decode is the
-            // server's failure.
+            .map_err(op_error)?;
+            // A response that does not decode is the server's failure.
             KeyMaterialResponse::tls_deserialize_exact(&response[..])
                 .map_err(|e| server_fail(&e))?;
             AckResult::FetchKeyMaterial { response }
@@ -1006,19 +980,19 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
                 inner.max_key_packages,
             )
             .await
-            .map_err(jmap)?
+            .map_err(op_error)?
             {
                 Ok(entry) => AckResult::PublishKeyPackage {
                     key_package_ref: entry.reference,
                     last_resort: entry.last_resort,
                 },
-                Err(error) => return Err(set_error(&error)),
+                Err(error) => return Err(set_error(error)),
             }
         }
         Op::ListKeyPackages => {
             let (state_text, entries) = key_package::list(key_packages(state)?, store, account)
                 .await
-                .map_err(jmap)?;
+                .map_err(op_error)?;
             AckResult::ListKeyPackages {
                 state: state_text,
                 key_packages: entries
@@ -1035,7 +1009,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
         Op::DestroyKeyPackage { key_package_ref } => {
             if key_package::destroy_one(key_packages(state)?, account, &key_package_ref)
                 .await
-                .map_err(jmap)?
+                .map_err(op_error)?
             {
                 AckResult::Done
             } else {
@@ -1045,7 +1019,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
         Op::ListClients => {
             let (state_text, entries) = client::list(key_packages(state)?, store, account)
                 .await
-                .map_err(jmap)?;
+                .map_err(op_error)?;
             AckResult::ListClients {
                 state: state_text,
                 clients: entries
@@ -1061,7 +1035,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
         Op::DestroyClient { client_id } => {
             if client::destroy_one(key_packages(state)?, account, &client_id)
                 .await
-                .map_err(jmap)?
+                .map_err(op_error)?
             {
                 AckResult::Done
             } else {
@@ -1071,11 +1045,11 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
         Op::ListConsent => {
             let consents = consent::Cx::new(store, follower, account);
             AckResult::ListConsent {
-                state: consents.state().await.map_err(jmap)?,
+                state: consents.state().await.map_err(op_error)?,
                 records: consents
                     .records()
                     .await
-                    .map_err(jmap)?
+                    .map_err(op_error)?
                     .iter()
                     .map(consent_entry)
                     .collect(),
@@ -1089,34 +1063,17 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
             decision,
         } => {
             let consents = consent::Cx::new(store, follower, account);
-            let mut create = Map::new();
-            create.insert("requesterUri".into(), json!(requester_uri));
-            create.insert("targetUri".into(), json!(target_uri));
-            if let Some(room) = room {
-                create.insert("roomId".into(), json!(room));
-            }
-            if let Some(requested) = requested {
-                create.insert("requested".into(), json!(requested));
-            }
-            if let Some(decision) = decision {
-                create.insert("decision".into(), json!(decision));
-            }
-            let created = match consents
-                .create_one(&Value::Object(create))
-                .await
-                .map_err(jmap)?
-            {
-                Ok(created) => created,
-                Err(error) => return Err(set_error(&error)),
+            let create = consent::NewConsent {
+                requester_uri,
+                target_uri,
+                room,
+                requested,
+                decision,
             };
-            let id = created["id"].as_str().unwrap_or_default();
-            let record = consents
-                .records()
-                .await
-                .map_err(jmap)?
-                .into_iter()
-                .find(|r| r.id == id)
-                .ok_or_else(|| ErrorMessage::new(None, code::SERVER_FAIL))?;
+            let record = match consents.create_one(&create).await.map_err(op_error)? {
+                Ok(record) => record,
+                Err(error) => return Err(set_error(error)),
+            };
             AckResult::CreateConsent {
                 record: consent_entry(&record),
             }
@@ -1127,27 +1084,24 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
             decision,
         } => {
             let consents = consent::Cx::new(store, follower, account);
-            let mut patch = Map::new();
-            if let Some(requested) = requested {
-                patch.insert("requested".into(), json!(requested));
-            }
-            if let Some(decision) = decision {
-                patch.insert("decision".into(), json!(decision));
-            }
             match consents
-                .update_one(&consent_id, &Value::Object(patch))
+                .update_one(
+                    &consent_id,
+                    requested,
+                    decision.as_ref().map(Option::as_deref),
+                )
                 .await
-                .map_err(jmap)?
+                .map_err(op_error)?
             {
                 Ok(_) => AckResult::Done,
-                Err(error) => return Err(set_error(&error)),
+                Err(error) => return Err(set_error(error)),
             }
         }
         Op::DestroyConsent { consent_id } => {
             let consents = consent::Cx::new(store, follower, account);
-            match consents.destroy_one(&consent_id).await.map_err(jmap)? {
+            match consents.destroy_one(&consent_id).await.map_err(op_error)? {
                 Ok(()) => AckResult::Done,
-                Err(error) => return Err(set_error(&error)),
+                Err(error) => return Err(set_error(error)),
             }
         }
         Op::ListChats => {
@@ -1161,9 +1115,7 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
                 chats: chats
                     .into_iter()
                     .map(|chat| ChatEntry {
-                        accepted: chat.private.get(ACCEPTED_NAMESPACE).is_some_and(|record| {
-                            record.get("accepted") == Some(&Value::Bool(true))
-                        }),
+                        accepted: chat_set::is_accepted(&chat.private),
                         chat_id: chat.chat_id,
                         room: chat.room_id,
                         bound: chat.bound,
@@ -1173,30 +1125,12 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
             }
         }
         Op::SetChatAccepted { chat_id, accepted } => {
-            let mut patch = Map::new();
-            patch.insert(
-                format!("privateMetadata/{ACCEPTED_NAMESPACE}"),
-                if accepted {
-                    json!({"accepted": true})
-                } else {
-                    Value::Null
-                },
-            );
-            // The stream always speaks for the metadata extension.
-            let account = account.clone().with_metadata(true);
-            match chat_set::update_private_metadata(
-                &inner.projection,
-                store,
-                &inner.bus,
-                &account,
-                &chat_id,
-                &patch,
-            )
-            .await
-            .map_err(jmap)?
+            match chat_set::set_accepted(store, &inner.bus, account, &chat_id, accepted)
+                .await
+                .map_err(op_error)?
             {
                 Ok(()) => AckResult::Done,
-                Err(error) => return Err(set_error(&error)),
+                Err(error) => return Err(set_error(error)),
             }
         }
         Op::Upload { data, media_type } => {
@@ -1243,13 +1177,13 @@ async fn run(state: &JmapState, account: &Account, op: Op) -> Result<AckResult, 
 
 /// The KeyPackage store, which a server without one (no follower
 /// KeyPackages) lacks: then the KeyPackage requests are `serverFail`, as
-/// the JMAP methods are not registered.
+/// the KeyPackage operations need the store.
 #[allow(
     clippy::result_large_err,
     reason = "one per refused request, encoded at once"
 )]
 fn key_packages(
-    state: &JmapState,
+    state: &StreamState,
 ) -> Result<&crate::follower::key_packages::KeyPackages, ErrorMessage> {
     state
         .0

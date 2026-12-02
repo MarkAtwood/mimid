@@ -31,6 +31,10 @@ Build and copy to the mimid host
   mimid-chat runs there, not on this dev box.
 
 JMAP mode, against your own mimid server (bead mimid-1wgh.12.41)
+  The JMAP lane below no longer works against a current mimid server: the
+  server dropped its JMAP API for the live stream (decision mimid-1wgh.177),
+  and this tool was not ported. The wire and JSON lanes are unaffected.
+
   With --jmap-url and --jmap-token-file, mimid-chat talks to the user's own
   mimid server over JMAP (draft-atwood-jmap-chat-mimi-00) instead of the wire
   and JSON lanes: KeyPackage/set to publish, Room/create for /host,

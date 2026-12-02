@@ -1,43 +1,72 @@
-//! JMAP blobs and the asset server (bead mimid-1wgh.14, stage 1): upload
-//! and download (RFC 8620 §6.1, §6.2), the unauthenticated `/assets`
-//! route, and `/jmap/asset` for this server's own asset URLs.
+//! Uploads and the asset server (bead mimid-1wgh.14, stage 1): `Upload`
+//! on the live stream, the unauthenticated `/assets` route, the limits an
+//! upload meets, and blob expiry (bead mimid-1wgh.14.2; decision
+//! mimid-1wgh.67): the sweep deletes every blob a lifetime after its
+//! upload, and the account's quota frees up.
 //!
-//! Oracles: the downloaded and served bytes equal the uploaded ones
-//! octet for octet; the upload response's fields are those RFC 8620 §6.1
-//! names, with `size` the body's length; status codes and problem bodies
-//! are those RFC 8620 §6 and RFC 7807 call for, as the module
-//! documentation of `mimid_server::jmap::blobs` maps them.
+//! Oracles: the served bytes equal the uploaded ones octet for octet; the
+//! `Ack`'s `size` is the data's length and its `url` the asset URL
+//! template filled in; the `404` problem body is written out from RFC
+//! 7807 §4.2; the expiry rule is read off an injected clock (a blob
+//! uploaded at `t` is gone after a sweep at `t + lifetime` and kept by
+//! one at `t + lifetime - 1 ms`); the account quota the fixture sets.
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
-use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, Request, StatusCode, header};
-use common::{FixedClock, domain, open_hub};
+use common::{FixedClock, capture_logs, domain, open_hub};
+use live::{Listener, Live, Op};
+use mimid_live::{AckResult, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
-use mimid_server::jmap::blobs::MAX_BLOB_LEN;
-use mimid_server::jmap::{self, JmapOptions};
-use mimid_server::store::{BearerToken, Store};
+use mimid_server::hub::Clock;
+use mimid_server::store::{BearerToken, BlobId, BlobQuota, ExpiredBlobs, MAX_BLOB_LEN, Store};
+use mimid_server::stream::blobs::BlobSweeper;
+use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
-const BASE_URL: &str = "https://mimi.a.example";
+
+/// The expiry fixture's per-account blob count quota.
+const MAX_BLOBS: u64 = 3;
+
+/// One hour, the shortest lifetime the config allows.
+const LIFETIME_MS: u64 = 3_600_000;
 
 /// Every octet value, then some: an opaque "ciphertext".
 fn ciphertext() -> Vec<u8> {
     (0..=255u8).chain(0..=255u8).rev().collect()
 }
 
+/// A clock the test sets by hand.
+#[derive(Debug)]
+struct ManualClock(AtomicU64);
+
+impl ManualClock {
+    fn set(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 struct Fixture {
     _dir: tempfile::TempDir,
     store: Store,
-    app: Router,
+    base: String,
+    clock: Arc<ManualClock>,
     alice_id: String,
     alice_token: BearerToken,
     bob_id: String,
@@ -45,10 +74,12 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_with(JmapOptions::default()).await
+    fixture_with(StreamOptions::default()).await
 }
 
-async fn fixture_with(options: JmapOptions) -> Fixture {
+/// a.example's stream with `options`, its clock replaced by a manual one
+/// starting at 10 000 ms.
+async fn fixture_with(mut options: StreamOptions) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let alice_id = store.create_account(&domain(), ALICE, 1).await.unwrap();
@@ -56,18 +87,23 @@ async fn fixture_with(options: JmapOptions) -> Fixture {
     let bob_id = store.create_account(&domain(), BOB, 3).await.unwrap();
     let bob_token = store.issue_token(&bob_id, 4).await.unwrap();
     let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(5)));
-    let app = jmap::router(
-        &BaseUrl::try_from(BASE_URL.to_owned()).unwrap(),
+    let clock = Arc::new(ManualClock(AtomicU64::new(10_000)));
+    options.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
         store.clone(),
         Arc::new(hub),
         Arc::new(follower),
         options,
     )
     .unwrap();
+    let base = listener.serve(app);
     Fixture {
         _dir: dir,
         store,
-        app,
+        base,
+        clock,
         alice_id,
         alice_token,
         bob_id,
@@ -75,76 +111,50 @@ async fn fixture_with(options: JmapOptions) -> Fixture {
     }
 }
 
-fn bearer(token: &BearerToken) -> String {
-    format!("Bearer {}", token.expose_secret())
+impl Fixture {
+    async fn alice(&self) -> Live {
+        Live::open(&self.base, &self.alice_token.expose_secret()).await
+    }
+
+    /// The expiry fixture's sweeper, on the fixture's clock.
+    fn sweeper(&self) -> BlobSweeper {
+        BlobSweeper::new(
+            self.store.clone(),
+            Arc::clone(&self.clock) as Arc<dyn Clock>,
+            Duration::from_millis(LIFETIME_MS),
+        )
+    }
+
+    /// The status, headers and body of `/assets/{blob_id}`,
+    /// unauthenticated.
+    async fn asset(&self, blob_id: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
+        let response = reqwest::get(format!("{}/assets/{blob_id}", self.base))
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        (status, headers, response.bytes().await.unwrap().to_vec())
+    }
 }
 
-async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    (status, headers, body.to_vec())
-}
-
-/// Uploads `body` as `content_type` to `account_id`'s upload URL with
-/// `token`.
+/// Uploads `data` of `media_type` on `live`: the blob id, the URL and the
+/// size the `Ack` gives, or the `Error`'s code.
 async fn upload(
-    app: &Router,
-    token: &BearerToken,
-    account_id: &str,
-    content_type: Option<&str>,
-    body: Vec<u8>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut request = Request::post(format!("/jmap/upload/{account_id}/"))
-        .header(header::AUTHORIZATION, bearer(token));
-    if let Some(content_type) = content_type {
-        request = request.header(header::CONTENT_TYPE, content_type);
+    live: &mut Live,
+    data: Vec<u8>,
+    media_type: Option<&str>,
+) -> Result<(String, String, u64), String> {
+    match live
+        .call(Op::Upload {
+            data,
+            media_type: media_type.map(str::to_owned),
+        })
+        .await
+    {
+        Ok(AckResult::Upload { blob_id, url, size }) => Ok((blob_id, url, size)),
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => Err(error.code),
     }
-    send(app, request.body(Body::from(body)).unwrap()).await
-}
-
-async fn get(
-    app: &Router,
-    uri: &str,
-    token: Option<&BearerToken>,
-) -> (StatusCode, HeaderMap, Vec<u8>) {
-    let mut request = Request::get(uri);
-    if let Some(token) = token {
-        request = request.header(header::AUTHORIZATION, bearer(token));
-    }
-    send(app, request.body(Body::empty()).unwrap()).await
-}
-
-fn json_of(body: &[u8]) -> Value {
-    serde_json::from_slice(body).unwrap()
-}
-
-/// Uploads [`ciphertext`] as alice and returns its blob id.
-async fn alice_uploads(f: &Fixture) -> String {
-    let (status, _, body) = upload(
-        &f.app,
-        &f.alice_token,
-        &f.alice_id,
-        Some("application/octet-stream"),
-        ciphertext(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    json_of(&body)["blobId"].as_str().unwrap().to_owned()
-}
-
-fn assert_problem(
-    (status, headers, body): (StatusCode, HeaderMap, Vec<u8>),
-    want: StatusCode,
-    want_body: &Value,
-) {
-    assert_eq!(status, want, "{want_body}");
-    assert_eq!(
-        headers.get(header::CONTENT_TYPE).unwrap(),
-        "application/problem+json"
-    );
-    assert_eq!(&json_of(&body), want_body);
 }
 
 fn not_found() -> Value {
@@ -152,23 +162,12 @@ fn not_found() -> Value {
 }
 
 #[tokio::test]
-async fn an_upload_downloads_back_byte_for_byte() {
+async fn an_upload_is_served_back_byte_for_byte() {
     let f = fixture().await;
-    let (status, headers, body) = upload(
-        &f.app,
-        &f.alice_token,
-        &f.alice_id,
-        Some("image/png"),
-        ciphertext(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(
-        headers.get(header::CONTENT_TYPE).unwrap(),
-        "application/json"
-    );
-    let response = json_of(&body);
-    let blob_id = response["blobId"].as_str().unwrap().to_owned();
+    let mut alice = f.alice().await;
+    let (blob_id, url, size) = upload(&mut alice, ciphertext(), Some("image/png"))
+        .await
+        .unwrap();
     // 16 random octets, unpadded base64url.
     assert_eq!(blob_id.len(), 22);
     assert!(
@@ -176,141 +175,55 @@ async fn an_upload_downloads_back_byte_for_byte() {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     );
-    assert_eq!(
-        response,
-        json!({
-            "accountId": f.alice_id,
-            "blobId": blob_id,
-            "type": "image/png",
-            "size": 512
-        })
-    );
+    assert_eq!(size, 512);
+    assert_eq!(url, format!("{}/assets/{blob_id}", f.base));
+    let (status, _, body) = f.asset(&blob_id).await;
+    assert_eq!((status, body), (200, ciphertext()));
 
-    let (status, headers, body) = get(
-        &f.app,
-        &format!(
-            "/jmap/download/{}/{blob_id}/cat%20pic.png?accept=image/png",
-            f.alice_id
-        ),
-        Some(&f.alice_token),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, ciphertext());
-    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
-    // RFC 8620 §6.2: the name, as the filename.
+    // The uploader's blob, with the type it was uploaded as; an upload
+    // without a type is application/octet-stream. Another account reads
+    // no blob of alice's by account.
+    let id = BlobId::parse(&blob_id).unwrap();
+    let stored = f.store.blob(&f.alice_id, &id).await.unwrap().unwrap();
+    assert_eq!(stored.media_type, "image/png");
+    assert_eq!(f.store.blob(&f.bob_id, &id).await.unwrap(), None);
+    let (empty, _, size) = upload(&mut alice, Vec::new(), None).await.unwrap();
+    assert_eq!(size, 0);
+    let empty = BlobId::parse(&empty).unwrap();
     assert_eq!(
-        headers.get(header::CONTENT_DISPOSITION).unwrap(),
-        "attachment; filename*=UTF-8''cat%20pic.png"
+        f.store
+            .blob(&f.alice_id, &empty)
+            .await
+            .unwrap()
+            .unwrap()
+            .media_type,
+        "application/octet-stream"
     );
-    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
-    assert_eq!(
-        headers.get(header::CACHE_CONTROL).unwrap(),
-        "private, immutable, max-age=31536000"
-    );
-
-    // Without `accept`, the uploaded type; an upload without a type is
-    // application/octet-stream.
-    let (_, headers, _) = get(
-        &f.app,
-        &format!("/jmap/download/{}/{blob_id}/x", f.alice_id),
-        Some(&f.alice_token),
-    )
-    .await;
-    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/png");
-    let (_, _, body) = upload(&f.app, &f.alice_token, &f.alice_id, None, b"".to_vec()).await;
-    assert_eq!(json_of(&body)["type"], "application/octet-stream");
-    assert_eq!(json_of(&body)["size"], 0);
+    // Bob's upload is his own.
+    let mut bob = Live::open(&f.base, &f.bob_token.expose_secret()).await;
+    let (bobs, _, _) = upload(&mut bob, b"x".to_vec(), None).await.unwrap();
+    let bobs = BlobId::parse(&bobs).unwrap();
+    assert!(f.store.blob(&f.bob_id, &bobs).await.unwrap().is_some());
+    assert_eq!(f.store.blob(&f.alice_id, &bobs).await.unwrap(), None);
     f.store.close().await;
 }
 
+/// An upload is not held to the stream's request limit but to the frame
+/// limit, which leaves room for a blob of [`MAX_BLOB_LEN`]; the store
+/// refuses one octet more as `tooLarge`.
 #[tokio::test]
-async fn another_account_cannot_download_or_upload_as_alice() {
+async fn an_upload_at_the_cap_is_stored_and_one_past_it_is_too_large() {
+    const { assert!(MAX_BLOB_LEN > mimid_live::MAX_REQUEST_BYTES) };
+    const { assert!(MAX_BLOB_LEN + 1 < mimid_live::MAX_MESSAGE_BYTES) };
     let f = fixture().await;
-    let blob_id = alice_uploads(&f).await;
-    // Bob, through his own account: the blob is not his (RFC 8620 §6.1).
-    assert_problem(
-        get(
-            &f.app,
-            &format!("/jmap/download/{}/{blob_id}/x", f.bob_id),
-            Some(&f.bob_token),
-        )
-        .await,
-        StatusCode::NOT_FOUND,
-        &not_found(),
-    );
-    // Bob, naming alice's account.
-    assert_problem(
-        get(
-            &f.app,
-            &format!("/jmap/download/{}/{blob_id}/x", f.alice_id),
-            Some(&f.bob_token),
-        )
-        .await,
-        StatusCode::NOT_FOUND,
-        &not_found(),
-    );
-    assert_problem(
-        upload(&f.app, &f.bob_token, &f.alice_id, None, b"x".to_vec()).await,
-        StatusCode::NOT_FOUND,
-        &not_found(),
-    );
-    // No token at all.
-    let (status, _, _) = get(
-        &f.app,
-        &format!("/jmap/download/{}/{blob_id}/x", f.alice_id),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let request = Request::post(format!("/jmap/upload/{}/", f.alice_id))
-        .body(Body::from("x"))
+    let mut alice = f.alice().await;
+    let (_, _, size) = upload(&mut alice, vec![7; MAX_BLOB_LEN], None)
+        .await
         .unwrap();
-    assert_eq!(send(&f.app, request).await.0, StatusCode::UNAUTHORIZED);
-    // Unknown and malformed ids.
-    for id in ["AAECAwQFBgcICQoLDA0ODw", "nope", "AAECAwQFBgcICQoLDA0ODx"] {
-        assert_problem(
-            get(
-                &f.app,
-                &format!("/jmap/download/{}/{id}/x", f.alice_id),
-                Some(&f.alice_token),
-            )
-            .await,
-            StatusCode::NOT_FOUND,
-            &not_found(),
-        );
-    }
-    f.store.close().await;
-}
-
-#[tokio::test]
-async fn an_upload_at_the_cap_is_stored_and_one_past_it_is_413() {
-    let f = fixture().await;
-    let (status, _, body) = upload(
-        &f.app,
-        &f.alice_token,
-        &f.alice_id,
-        None,
-        vec![7; MAX_BLOB_LEN],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(json_of(&body)["size"], 16 * 1024 * 1024);
-    assert_problem(
-        upload(
-            &f.app,
-            &f.alice_token,
-            &f.alice_id,
-            None,
-            vec![7; MAX_BLOB_LEN + 1],
-        )
-        .await,
-        StatusCode::PAYLOAD_TOO_LARGE,
-        &json!({
-            "type": "urn:ietf:params:jmap:error:limit",
-            "status": 413,
-            "limit": "maxSizeUpload"
-        }),
+    assert_eq!(size, 16 * 1024 * 1024);
+    assert_eq!(
+        upload(&mut alice, vec![7; MAX_BLOB_LEN + 1], None).await,
+        Err(code::TOO_LARGE.to_owned())
     );
     f.store.close().await;
 }
@@ -318,12 +231,13 @@ async fn an_upload_at_the_cap_is_stored_and_one_past_it_is_413() {
 #[tokio::test]
 async fn assets_serve_without_auth_and_404_an_unknown_id() {
     let f = fixture().await;
-    let blob_id = alice_uploads(&f).await;
-    let (status, headers, body) = get(&f.app, &format!("/assets/{blob_id}"), None).await;
-    assert_eq!(status, StatusCode::OK);
+    let mut alice = f.alice().await;
+    let (blob_id, _, _) = upload(&mut alice, ciphertext(), None).await.unwrap();
+    let (status, headers, body) = f.asset(&blob_id).await;
+    assert_eq!(status, 200);
     assert_eq!(body, ciphertext());
     assert_eq!(
-        headers.get(header::CONTENT_TYPE).unwrap(),
+        headers.get("content-type").unwrap(),
         "application/octet-stream"
     );
     assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
@@ -338,56 +252,122 @@ async fn assets_serve_without_auth_and_404_an_unknown_id() {
         "short",
         "AAECAwQFBgcICQoLDA0ODw==",
     ] {
-        assert_problem(
-            get(&f.app, &format!("/assets/{id}"), None).await,
-            StatusCode::NOT_FOUND,
-            &not_found(),
+        let (status, headers, body) = f.asset(id).await;
+        assert_eq!(status, 404, "{id}");
+        assert_eq!(
+            headers.get("content-type").unwrap(),
+            "application/problem+json"
         );
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), not_found());
     }
     f.store.close().await;
 }
 
+/// `ProviderHello` says the server stores and fetches attachments, and
+/// states `assetLifetime` only when one is configured
+/// (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object,
+/// jmap-chat-spec 120db2c: "Absent if the server states no limit").
 #[tokio::test]
-async fn the_session_advertises_the_asset_urls_and_upload_limits() {
+async fn the_hello_states_the_asset_lifetime_when_configured() {
     let f = fixture().await;
-    let (status, _, body) = get(&f.app, "/.well-known/jmap", Some(&f.alice_token)).await;
-    assert_eq!(status, StatusCode::OK);
-    let session = json_of(&body);
-    // draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object.
-    let mimi =
-        &session["accounts"][&f.alice_id]["accountCapabilities"]["urn:ietf:params:jmap:chat:mimi"];
-    assert_eq!(mimi["assetUrl"], "https://mimi.a.example/assets/{blobId}");
-    assert_eq!(
-        mimi["assetDownloadUrl"],
-        format!(
-            "https://mimi.a.example/jmap/asset/{}?room={{roomId}}&url={{url}}",
-            f.alice_id
-        )
-    );
-    assert_eq!(
-        session["capabilities"]["urn:ietf:params:jmap:core"]["maxSizeUpload"],
-        16 * 1024 * 1024
-    );
-    // No lifetime configured: no assetLifetime (the draft: "Absent if the
-    // server states no limit").
-    assert!(mimi.get("assetLifetime").is_none(), "{mimi}");
+    let alice = f.alice().await;
+    assert!(alice.hello.stores_assets && alice.hello.fetches_assets);
+    assert_eq!(alice.hello.asset_lifetime, None);
+    let mut options = StreamOptions::default();
+    options.asset_lifetime = Some(7_200);
+    let f = fixture_with(options).await;
+    assert_eq!(f.alice().await.hello.asset_lifetime, Some(7_200));
+}
+
+#[tokio::test]
+async fn an_expired_blob_is_gone_and_an_unexpired_one_kept() {
+    let f = fixture().await;
+    let sweeper = f.sweeper();
+    let mut alice = f.alice().await;
+    f.clock.set(10_000);
+    let (old, _, _) = upload(&mut alice, b"old".to_vec(), None).await.unwrap();
+    f.clock.set(20_000);
+    let (new, _, _) = upload(&mut alice, b"new".to_vec(), None).await.unwrap();
+    let blob = |id: &str| {
+        let store = f.store.clone();
+        let (account, id) = (f.alice_id.clone(), BlobId::parse(id).unwrap());
+        async move { store.blob(&account, &id).await.unwrap().map(|b| b.bytes) }
+    };
+
+    // One millisecond short of the old blob's lifetime: nothing goes.
+    f.clock.set(10_000 + LIFETIME_MS - 1);
+    assert_eq!(sweeper.sweep().await.unwrap(), ExpiredBlobs::default());
+    assert_eq!(f.asset(&old).await.2, b"old");
+
+    // At its lifetime: the old blob goes, the newer one stays.
+    f.clock.set(10_000 + LIFETIME_MS);
+    let expired = sweeper.sweep().await.unwrap();
+    assert_eq!((expired.count, expired.octets), (1, 3));
+    assert_eq!(f.asset(&old).await.0, 404);
+    assert_eq!(blob(&old).await, None);
+    assert_eq!(f.asset(&new).await.2, b"new");
+    assert_eq!(blob(&new).await, Some(b"new".to_vec()));
+
+    // Later still, the newer one too.
+    f.clock.set(20_000 + LIFETIME_MS);
+    assert_eq!(sweeper.sweep().await.unwrap().count, 1);
+    assert_eq!(f.asset(&new).await.0, 404);
+    assert_eq!(blob(&new).await, None);
     f.store.close().await;
 }
 
 #[tokio::test]
-async fn the_session_advertises_the_configured_asset_lifetime() {
-    // draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object
-    // (jmap-chat-spec 120db2c): `assetLifetime`, an UnsignedInt, beside
-    // `assetUrl`.
-    let mut options = JmapOptions::default();
-    options.asset_lifetime = Some(7_200);
+async fn expiry_frees_a_full_account() {
+    let mut options = StreamOptions::default();
+    options.blob_quota = BlobQuota::new(MAX_BLOB_LEN, 1000, MAX_BLOBS);
     let f = fixture_with(options).await;
-    let (status, _, body) = get(&f.app, "/.well-known/jmap", Some(&f.alice_token)).await;
-    assert_eq!(status, StatusCode::OK);
-    let session = json_of(&body);
-    let mimi =
-        &session["accounts"][&f.alice_id]["accountCapabilities"]["urn:ietf:params:jmap:chat:mimi"];
-    assert_eq!(mimi["assetLifetime"], json!(7_200));
-    assert_eq!(mimi["assetUrl"], "https://mimi.a.example/assets/{blobId}");
+    let sweeper = f.sweeper();
+    let mut alice = f.alice().await;
+    f.clock.set(10_000);
+    for _ in 0..MAX_BLOBS {
+        upload(&mut alice, Vec::new(), None).await.unwrap();
+    }
+    assert_eq!(
+        upload(&mut alice, Vec::new(), None).await,
+        Err("overQuota".to_owned())
+    );
+
+    f.clock.set(10_000 + LIFETIME_MS);
+    assert_eq!(sweeper.sweep().await.unwrap().count, MAX_BLOBS);
+    let (id, _, _) = upload(&mut alice, b"x".to_vec(), None).await.unwrap();
+    assert_eq!(f.asset(&id).await.2, b"x");
+    f.store.close().await;
+}
+
+#[tokio::test]
+async fn a_sweep_logs_counts_not_blobs() {
+    let logs = capture_logs();
+    let f = fixture().await;
+    let sweeper = f.sweeper();
+    let mut alice = f.alice().await;
+    f.clock.set(10_000);
+    let mut ids = Vec::new();
+    for body in [b"a".to_vec(), b"bc".to_vec()] {
+        ids.push(upload(&mut alice, body, None).await.unwrap().0);
+    }
+    f.clock.set(10_000 + LIFETIME_MS);
+    assert_eq!(sweeper.sweep().await.unwrap().count, 2);
+    let text = logs.contents();
+    let sweep_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("blob_sweep") || line.contains("expired blobs"))
+        .collect();
+    assert!(
+        sweep_lines
+            .iter()
+            .any(|line| line.contains("count=2") && line.contains("octets=3")),
+        "{text}"
+    );
+    // One event for the sweep: none names a blob.
+    for line in &sweep_lines {
+        for id in &ids {
+            assert!(!line.contains(id.as_str()), "{line}");
+        }
+    }
     f.store.close().await;
 }

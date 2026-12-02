@@ -5,22 +5,19 @@
 //! (§6.2), an explicit close of the stream (§6.4), and declining an
 //! invite (§8.11).
 //!
-//! Oracles: the provider's own configuration (stream off), which user each
-//! token was issued to, and the agent's state and errors as documented.
+//! Oracles: a provider without the stream route, which user each token
+//! was issued to, and the agent's state and errors as documented.
 
 mod common;
 
 use common::{ALICE, BOB, Server, poll_until, server_with};
 use mimid_agent_core::{
-    Agent, AgentConfig, AgentError, Binding, DATABASE_FILE, DidWebvhConfig, Event, HostOptions,
-    LOCK_FILE,
+    Agent, AgentConfig, AgentError, DATABASE_FILE, DidWebvhConfig, Event, HostOptions, LOCK_FILE,
 };
-use mimid_server::jmap::JmapOptions;
+use mimid_server::stream::StreamOptions;
 
-async fn stream_server(dir: &std::path::Path, live_stream: bool) -> Server {
-    let mut options = JmapOptions::default();
-    options.live_stream = live_stream;
-    server_with(dir, &[ALICE, BOB], options).await
+async fn stream_server(dir: &std::path::Path) -> Server {
+    server_with(dir, &[ALICE, BOB], StreamOptions::default()).await
 }
 
 fn config(
@@ -28,11 +25,9 @@ fn config(
     user: &'static str,
     token_of: &'static str,
     state_dir: std::path::PathBuf,
-    binding: Binding,
 ) -> AgentConfig {
     AgentConfig {
         server_url: server.base.clone(),
-        binding,
         token: server.tokens[token_of].clone(),
         user_uri: user.to_owned(),
         state_dir,
@@ -41,66 +36,59 @@ fn config(
     }
 }
 
-/// §7.1: a provider without `live_stream = true` answers the upgrade with
-/// `404`, which is `StreamOff` naming the stream's URL, and nothing is
-/// written to the state directory.
+/// §7.1: a provider that does not serve the stream (here a listener with
+/// no routes, as a server that is not mimid, or one from before the
+/// stream was its only protocol) answers the upgrade with `404`, which is
+/// `StreamOff` naming the stream's URL, and nothing is written to the
+/// state directory.
 #[tokio::test]
 async fn a_provider_without_the_stream_is_stream_off() {
     let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path(), false).await;
+    let server = stream_server(dir.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bare = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await.unwrap() });
     let state = dir.path().join("alice");
-    match Agent::open(config(
-        &server,
-        ALICE,
-        ALICE,
-        state.clone(),
-        Binding::Stream,
-    ))
-    .await
-    {
+    let mut without = config(&server, ALICE, ALICE, state.clone());
+    without.server_url = bare.clone();
+    match Agent::open(without).await {
         Err(AgentError::StreamOff { url }) => {
             assert_eq!(
                 url,
-                format!(
-                    "{}{}",
-                    server.base.replacen("http", "ws", 1),
-                    mimid_live::PATH
-                )
+                format!("{}{}", bare.replacen("http", "ws", 1), mimid_live::PATH)
             );
         }
         other => panic!("{:?}", other.map(|_| ())),
     }
     assert!(!state.join(DATABASE_FILE).exists(), "no state was made");
-    // JMAP still works against it.
-    Agent::open(config(&server, ALICE, ALICE, state, Binding::Jmap))
+    // A server with the stream takes the same state directory.
+    Agent::open(config(&server, ALICE, ALICE, state))
         .await
         .unwrap();
 }
 
-/// §7.2: bob's token configured for alice is refused on both bindings,
-/// by the hello's and the Session's `userUri`, before any state is made.
+/// §7.2: bob's token configured for alice is refused, by the hello's
+/// `userUri`, before any state is made.
 #[tokio::test]
-async fn another_users_token_is_refused_on_either_binding() {
+async fn another_users_token_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path(), true).await;
-    for binding in [Binding::Jmap, Binding::Stream] {
-        let state = dir.path().join(format!("{binding:?}"));
-        match Agent::open(config(&server, ALICE, BOB, state.clone(), binding)).await {
-            Err(AgentError::WrongUser {
-                configured,
-                provider,
-            }) => {
-                assert_eq!((configured.as_str(), provider.as_str()), (ALICE, BOB));
-            }
-            other => panic!("{binding:?}: {:?}", other.map(|_| ())),
+    let server = stream_server(dir.path()).await;
+    let state = dir.path().join("alice");
+    match Agent::open(config(&server, ALICE, BOB, state.clone())).await {
+        Err(AgentError::WrongUser {
+            configured,
+            provider,
+        }) => {
+            assert_eq!((configured.as_str(), provider.as_str()), (ALICE, BOB));
         }
-        assert!(!state.join(DATABASE_FILE).exists(), "{binding:?}");
-        // The percent-encoding of an unreserved character does not make
-        // another user (RFC 3986 §6.2.2.2).
-        let mut spelled = config(&server, ALICE, ALICE, state, binding);
-        spelled.user_uri = ALICE.replace("alice", "%61lice");
-        Agent::open(spelled).await.unwrap();
+        other => panic!("{:?}", other.map(|_| ())),
     }
+    assert!(!state.join(DATABASE_FILE).exists());
+    // The percent-encoding of an unreserved character does not make
+    // another user (RFC 3986 §6.2.2.2).
+    let mut spelled = config(&server, ALICE, ALICE, state);
+    spelled.user_uri = ALICE.replace("alice", "%61lice");
+    Agent::open(spelled).await.unwrap();
 }
 
 /// §6.2: a second agent on one state directory is refused while the first
@@ -109,36 +97,28 @@ async fn another_users_token_is_refused_on_either_binding() {
 #[tokio::test]
 async fn one_agent_per_state_directory() {
     let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path(), true).await;
+    let server = stream_server(dir.path()).await;
     let state = dir.path().join("alice");
-    let first = Agent::open(config(&server, ALICE, ALICE, state.clone(), Binding::Jmap))
+    let first = Agent::open(config(&server, ALICE, ALICE, state.clone()))
         .await
         .unwrap();
     let lock = first.state_lock();
     assert!(lock.intact());
-    for binding in [Binding::Jmap, Binding::Stream] {
-        match Agent::open(config(&server, ALICE, ALICE, state.clone(), binding)).await {
-            Err(AgentError::Locked { path }) => assert_eq!(path, state.join(LOCK_FILE)),
-            other => panic!("{binding:?}: {:?}", other.map(|_| ())),
-        }
+    match Agent::open(config(&server, ALICE, ALICE, state.clone())).await {
+        Err(AgentError::Locked { path }) => assert_eq!(path, state.join(LOCK_FILE)),
+        other => panic!("{:?}", other.map(|_| ())),
     }
     drop(first);
     // A clone of the lock keeps it: an embedder's own connection to the
     // database holds one until it is closed.
     assert!(matches!(
-        Agent::open(config(&server, ALICE, ALICE, state.clone(), Binding::Jmap)).await,
+        Agent::open(config(&server, ALICE, ALICE, state.clone())).await,
         Err(AgentError::Locked { .. })
     ));
     drop(lock);
-    let again = Agent::open(config(
-        &server,
-        ALICE,
-        ALICE,
-        state.clone(),
-        Binding::Stream,
-    ))
-    .await
-    .unwrap();
+    let again = Agent::open(config(&server, ALICE, ALICE, state.clone()))
+        .await
+        .unwrap();
     assert!(state.join(LOCK_FILE).exists());
     drop(again);
 }
@@ -148,16 +128,10 @@ async fn one_agent_per_state_directory() {
 #[tokio::test]
 async fn a_closed_stream_stays_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path(), true).await;
-    let mut alice = Agent::open(config(
-        &server,
-        ALICE,
-        ALICE,
-        dir.path().join("alice"),
-        Binding::Stream,
-    ))
-    .await
-    .unwrap();
+    let server = stream_server(dir.path()).await;
+    let mut alice = Agent::open(config(&server, ALICE, ALICE, dir.path().join("alice")))
+        .await
+        .unwrap();
     alice.publish_key_packages(1).await.unwrap();
     alice.poll().await.unwrap();
     // The tasks ending is the event, so awaiting `close` is the
@@ -180,14 +154,13 @@ async fn a_closed_stream_stays_closed() {
 #[tokio::test]
 async fn a_declined_invite_is_gone_for_good() {
     let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path(), true).await;
+    let server = stream_server(dir.path()).await;
     let open = |user: &'static str| {
         Agent::open(config(
             &server,
             user,
             user,
             dir.path().join(user.rsplit('/').next().unwrap()),
-            Binding::Stream,
         ))
     };
     let mut alice = open(ALICE).await.unwrap();

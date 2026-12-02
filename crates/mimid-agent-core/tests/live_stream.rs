@@ -1,226 +1,56 @@
-//! The two bindings side by side (docs/design/binary-live-stream.md §7;
-//! bead mimid-e64f.5): the two-agent scenario of two_agents.rs runs over
-//! JMAP, over the live stream, and with one agent on each, against one
-//! server that serves both, and what the agents report must be the same.
-//! Then what only the stream has to get right: no gap and no duplicate
-//! across reconnects, a membership change while subscribed, a wrong
-//! token.
+//! What the agent's live stream to its server has to get right
+//! (docs/design/binary-live-stream.md; bead mimid-e64f.5): no gap and no
+//! duplicate across reconnects, a membership change while subscribed, a
+//! wrong token, a lost position, and several devices of one user, each
+//! with its own token, on the stream at once. The two-agent scenario
+//! itself is two_agents.rs.
 //!
 //! Oracles:
 //!
-//! - The JMAP run: the scenario's own assertions are those of
-//!   two_agents.rs, and its record is what the stream run must equal.
-//! - MLS agreement after each Commit (RFC 9420 §8.7).
-//! - For the membership change, JMAP's own `Message/changes` from the
-//!   positions the stream gave (note §5.5).
+//! - MLS agreement after each Commit (RFC 9420 §8.7), and the plaintexts
+//!   sent.
+//! - For the membership change, a second subscription from the position
+//!   the first started at: resuming from a position gives what came after
+//!   it, in log order (note §6.5).
+//! - For the devices, which token was revoked.
 
 mod common;
 
-use common::{ALICE, BOB, Server, assert_agreement, poll_until, server_with};
+use common::{ALICE, BOB, Server, assert_agreement, catch_up, poll_until, server_with};
 use futures_util::{SinkExt, StreamExt};
-use mimid_agent_core::{
-    Agent, AgentConfig, AgentError, Binding, DidWebvhConfig, Event, HostOptions,
-};
+use mimid_agent_core::{Agent, AgentConfig, AgentError, DidWebvhConfig, Event, HostOptions};
 use mimid_live::{AckResult, ClientHello, ClientMessage, Op, OpKind, ProviderMessage, Request};
-use mimid_server::jmap::JmapOptions;
-use serde_json::{Value, json};
+use mimid_server::stream::StreamOptions;
 use tokio_tungstenite::tungstenite::Message;
 
 async fn stream_server(dir: &std::path::Path) -> Server {
-    let mut options = JmapOptions::default();
-    options.live_stream = true;
-    server_with(dir, &[ALICE, BOB], options).await
+    server_with(dir, &[ALICE, BOB], StreamOptions::default()).await
 }
 
-async fn device(
+/// `user`'s device with its state in `dir/<name>`, opened with `token`.
+async fn device_with_token(
     server: &Server,
     user: &'static str,
     dir: &std::path::Path,
-    binding: Binding,
-) -> Agent {
+    name: &str,
+    token: String,
+) -> Result<Agent, AgentError> {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding,
-        token: server.tokens[user].clone(),
+        token,
         user_uri: user.to_owned(),
-        state_dir: dir.join(user.rsplit('/').next().unwrap()),
+        state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
     })
     .await
-    .unwrap()
 }
 
-/// What the scenario saw, without ids, room URIs or times.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Record(Vec<String>);
-
-impl Record {
-    fn note(&mut self, line: impl Into<String>) {
-        self.0.push(line.into());
-    }
-}
-
-/// The scenario of two_agents.rs::two_agents_chat_through_their_server,
-/// with alice on `a` and bob on `b`, recording what each reports.
-async fn scenario(a: Binding, b: Binding) -> Record {
-    let dir = tempfile::tempdir().unwrap();
-    let server = stream_server(dir.path()).await;
-    let mut record = Record::default();
-    let mut alice = device(&server, ALICE, dir.path(), a).await;
-    let mut bob = device(&server, BOB, dir.path(), b).await;
-    alice.publish_key_packages(2).await.unwrap();
-    bob.publish_key_packages(2).await.unwrap();
-    record.note(format!(
-        "bob outstanding {}",
-        bob.key_packages_outstanding()
-    ));
-
-    let room = alice
-        .host_room(&HostOptions::named("planning"))
-        .await
-        .unwrap();
-    record.note(format!("hosted {:?}", alice.participants(&room).unwrap()));
-
-    bob.deny(ALICE).await.unwrap();
-    let refused = alice.invite(&room, BOB).await;
-    record.note(format!("invite while refused: {}", short(&refused)));
-    bob.allow(ALICE).await.unwrap();
-    let mut consents: Vec<String> = bob
-        .consents()
+async fn device(server: &Server, user: &'static str, dir: &std::path::Path) -> Agent {
+    let name = user.rsplit('/').next().unwrap();
+    device_with_token(server, user, dir, name, server.tokens[user].clone())
         .await
         .unwrap()
-        .into_iter()
-        .map(|r| {
-            format!(
-                "{} -> {} {:?} {}",
-                r.requester, r.target, r.decision, r.requested
-            )
-        })
-        .collect();
-    consents.sort();
-    record.note(format!("bob's consents {consents:?}"));
-    alice.invite(&room, BOB).await.unwrap();
-    record.note(format!(
-        "after invite {:?}",
-        alice.participants(&room).unwrap()
-    ));
-
-    let number = poll_until(&mut bob, &server, |e| match e {
-        Event::InviteArrived { number } => Some(*number),
-        _ => None,
-    })
-    .await;
-    record.note(format!("inviter {}", bob.inviter(number).unwrap()));
-    assert_eq!(bob.join(number).unwrap(), room);
-    // findings log F9: KeyPackage/changes on JMAP, ListKeyPackages on the
-    // stream, the same count.
-    bob.refresh_key_packages().await.unwrap();
-    record.note(format!(
-        "bob joined: {:?}, name {:?}, outstanding {}",
-        bob.participants(&room).unwrap(),
-        bob.room_name(&room).unwrap(),
-        bob.key_packages_outstanding()
-    ));
-    assert_agreement(&room, &alice, &bob);
-    record.note(format!("epoch {}", alice.epoch(&room).unwrap()));
-
-    for alice_sends in [true, false] {
-        let (from, to, text) = if alice_sends {
-            (&mut alice, &mut bob, "hello bob")
-        } else {
-            (&mut bob, &mut alice, "hi alice")
-        };
-        let sent = from.send_text(&room, text).await.unwrap();
-        let got = poll_until(to, &server, |e| match e {
-            Event::Message(m) => Some(m.clone()),
-            _ => None,
-        })
-        .await;
-        assert_eq!(
-            (got.message_id, got.accepted_at),
-            (sent.message_id, sent.accepted_at)
-        );
-        record.note(format!(
-            "{} got {:?} from {}, franked {}",
-            to.user(),
-            got.text,
-            got.sender,
-            got.frank.is_some()
-        ));
-    }
-    // Neither sees its own message come back.
-    record.note(format!(
-        "alice's own: {}",
-        alice
-            .poll()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|e| matches!(e, Event::Message(_)))
-            .count()
-    ));
-
-    // bob restarts, and a message received but not acknowledged comes
-    // again.
-    drop(bob);
-    let mut bob = device(&server, BOB, dir.path(), b).await;
-    record.note(format!(
-        "bob's rooms after restart {:?}",
-        bob.rooms().iter().map(|r| r.status).collect::<Vec<_>>()
-    ));
-    let sent = alice
-        .send_text(&room, "do not lose me")
-        .await
-        .unwrap()
-        .message_id;
-    let mut changed = server.changed();
-    loop {
-        let (events, receipt) = bob.receive().await.unwrap();
-        if events
-            .iter()
-            .any(|e| matches!(e, Event::Message(m) if m.message_id == sent))
-        {
-            drop(receipt);
-            break;
-        }
-        let progressed = !events.is_empty();
-        bob.acknowledge(receipt).unwrap();
-        if progressed {
-            continue;
-        }
-        let stream = bob.stream_wake();
-        common::look_again(
-            "the message bob must not lose",
-            &mut changed,
-            stream.as_ref(),
-        )
-        .await;
-    }
-    drop(bob);
-    let mut bob = device(&server, BOB, dir.path(), b).await;
-    let (events, receipt) = bob.receive().await.unwrap();
-    record.note(format!("again: {:?}", texts(&events)));
-    bob.acknowledge(receipt).unwrap();
-
-    alice.leave(&room).await.unwrap();
-    let after = poll_until(&mut bob, &server, |e| match e {
-        Event::MembersChanged { participants, .. } => Some(participants.clone()),
-        _ => None,
-    })
-    .await;
-    record.note(format!("after alice left {after:?}"));
-    poll_until(&mut alice, &server, |e| match e {
-        Event::Left { room: left } if *left == room => Some(()),
-        _ => None,
-    })
-    .await;
-    record.note(format!("alice {:?}", alice.rooms()[0].status));
-    record.note(format!(
-        "send after leaving: {}",
-        short(&alice.send_text(&room, "gone").await.map(drop))
-    ));
-    record
 }
 
 fn texts(events: &[Event]) -> Vec<Option<String>> {
@@ -233,58 +63,111 @@ fn texts(events: &[Event]) -> Vec<Option<String>> {
         .collect()
 }
 
-/// An outcome without the room URI.
-fn short<T>(result: &Result<T, AgentError>) -> String {
-    match result {
-        Ok(_) => "ok".to_owned(),
-        Err(AgentError::NoKeyMaterial { code, .. }) => format!("no key material {code:?}"),
-        Err(AgentError::NoSuchRoom(_)) => "no such room".to_owned(),
-        Err(error) => format!("{error}"),
-    }
-}
-
+/// A wrong token: the stream refuses it at the hello.
 #[tokio::test]
-async fn the_two_agent_scenario_agrees_over_both_bindings() {
-    let jmap = scenario(Binding::Jmap, Binding::Jmap).await;
-    let stream = scenario(Binding::Stream, Binding::Stream).await;
-    assert_eq!(stream, jmap);
-    let mixed = scenario(Binding::Jmap, Binding::Stream).await;
-    assert_eq!(mixed, jmap);
-    // The record is the scenario's, not empty.
-    assert!(jmap.0.len() > 15, "{jmap:?}");
-    assert!(
-        jmap.0
-            .contains(&"after alice left [\"mimi://a.example/u/bob\"]".to_owned())
-    );
-    assert_eq!(
-        jmap.0.last().map(String::as_str),
-        Some("send after leaving: no such room")
-    );
-}
-
-/// A wrong token: the stream refuses it at the hello, as JMAP at the
-/// Session.
-#[tokio::test]
-async fn a_wrong_token_is_refused_on_either_binding() {
+async fn a_wrong_token_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let server = stream_server(dir.path()).await;
-    for binding in [Binding::Jmap, Binding::Stream] {
-        let opened = Agent::open(AgentConfig {
-            server_url: server.base.clone(),
-            binding,
-            token: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
-            user_uri: ALICE.to_owned(),
-            state_dir: dir.path().join(format!("{binding:?}")),
-            full_tree_hubs: Vec::new(),
-            did_webvh: DidWebvhConfig::default(),
-        })
-        .await;
-        match (binding, opened) {
-            (Binding::Jmap, Err(AgentError::Status { status: 401, .. })) => {}
-            (Binding::Stream, Err(AgentError::Method { kind, .. })) if kind == "unauthorized" => {}
-            (binding, other) => panic!("{binding:?}: {:?}", other.map(|_| ())),
+    let opened = device_with_token(
+        &server,
+        ALICE,
+        dir.path(),
+        "alice",
+        "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8".to_owned(),
+    )
+    .await;
+    match opened {
+        Err(AgentError::Method { kind, .. }) if kind == "unauthorized" => {}
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    assert!(
+        !dir.path()
+            .join("alice")
+            .join(mimid_agent_core::DATABASE_FILE)
+            .exists()
+    );
+}
+
+/// Polls `agent` until a message with `text` arrives.
+async fn wait_for_text(agent: &mut Agent, server: &Server, text: &str) {
+    poll_until(agent, server, |e| match e {
+        Event::Message(m) if m.text.as_deref() == Some(text) => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// Mark, 2026-12-01: one user runs several agents at once (laptop,
+/// desktop, work desktop), each its own MLS client with its own token.
+/// alice's two devices, each with a token of its own, are on the stream
+/// at once; both receive bob's message in their shared room. Revoking
+/// the second device's token closes that device's connection and refuses
+/// it from then on, and the first device, whose token stands, goes on
+/// receiving.
+#[tokio::test]
+async fn devices_of_one_user_with_their_own_tokens_are_on_the_stream_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = stream_server(dir.path()).await;
+    let account = server.store.account_of_user(ALICE).await.unwrap().unwrap();
+    let second = server
+        .store
+        .issue_named_token(&account, Some("laptop"), 3)
+        .await
+        .unwrap();
+    let mut a1 = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
+    a1.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    a1.invite(&room, BOB).await.unwrap();
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    bob.join(number).unwrap();
+    // Records the room as accepted, so a2 joins it.
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device_with_token(
+        &server,
+        ALICE,
+        dir.path(),
+        "a2",
+        second.token.expose_secret(),
+    )
+    .await
+    .unwrap();
+    a2.poll().await.unwrap();
+    let joined = a2.join_own_rooms().await.unwrap();
+    assert_eq!(joined.joined, std::slice::from_ref(&room), "{joined:?}");
+    catch_up(&mut a1, &a2, &server, &room).await;
+    catch_up(&mut bob, &a2, &server, &room).await;
+    assert_agreement(&room, &a1, &a2);
+
+    bob.send_text(&room, "to both").await.unwrap();
+    wait_for_text(&mut a1, &server, "to both").await;
+    wait_for_text(&mut a2, &server, "to both").await;
+
+    // The second device's token is revoked: its connection closes, and
+    // its hello is refused from then on.
+    server.store.revoke_token_id(&second.id, 4).await.unwrap();
+    let mut changed = server.changed();
+    loop {
+        match a2.poll().await {
+            Err(AgentError::Method { kind, .. }) if kind == "unauthorized" => break,
+            // The connection the revocation closed, before the next one
+            // is refused at its hello.
+            Err(AgentError::Stream { .. }) => continue,
+            Err(other) => panic!("{other}"),
+            Ok(_) => {
+                let stream = a2.stream_wake();
+                common::look_again("a2's connection to close", &mut changed, Some(&stream)).await;
+            }
         }
     }
+    // The first device's token stands.
+    bob.send_text(&room, "to the first").await.unwrap();
+    wait_for_text(&mut a1, &server, "to the first").await;
 }
 
 /// Messages sent while the stream agent is closed arrive once when it
@@ -294,8 +177,8 @@ async fn a_wrong_token_is_refused_on_either_binding() {
 async fn no_gap_and_no_duplicate_across_reconnects() {
     let dir = tempfile::tempdir().unwrap();
     let server = stream_server(dir.path()).await;
-    let mut alice = device(&server, ALICE, dir.path(), Binding::Jmap).await;
-    let mut bob = device(&server, BOB, dir.path(), Binding::Stream).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     bob.publish_key_packages(1).await.unwrap();
     let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
     alice.invite(&room, BOB).await.unwrap();
@@ -311,7 +194,7 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
     for text in ["one", "two", "three"] {
         alice.send_text(&room, text).await.unwrap();
     }
-    let mut bob = device(&server, BOB, dir.path(), Binding::Stream).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     let mut got = Vec::new();
     let mut changed = server.changed();
     while got.len() < 3 {
@@ -325,7 +208,7 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
             continue;
         }
         let stream = bob.stream_wake();
-        common::look_again("all three messages", &mut changed, stream.as_ref()).await;
+        common::look_again("all three messages", &mut changed, Some(&stream)).await;
     }
     assert_eq!(
         got,
@@ -350,10 +233,10 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
             continue;
         }
         let stream = bob.stream_wake();
-        common::look_again("the fourth message", &mut changed, stream.as_ref()).await;
+        common::look_again("the fourth message", &mut changed, Some(&stream)).await;
     }
     drop(bob);
-    let mut bob = device(&server, BOB, dir.path(), Binding::Stream).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     assert_eq!(texts(&bob.poll().await.unwrap()), [Some("four".to_owned())]);
     alice.send_text(&room, "five").await.unwrap();
     let mut later = Vec::new();
@@ -369,12 +252,7 @@ async fn no_gap_and_no_duplicate_across_reconnects() {
             continue;
         }
         let stream = bob.stream_wake();
-        common::look_again(
-            "the message after the restart",
-            &mut changed,
-            stream.as_ref(),
-        )
-        .await;
+        common::look_again("the message after the restart", &mut changed, Some(&stream)).await;
     }
     assert_eq!(later, [Some("five".to_owned())]);
 }
@@ -395,64 +273,67 @@ async fn next(socket: &mut Socket, kind: Option<OpKind>) -> ProviderMessage {
     }
 }
 
-/// JMAP `Message/changes` from `since` for `token`'s account: the ids
-/// created and the new state.
-async fn jmap_changes(server: &Server, token: &str, since: &str) -> (Vec<String>, String) {
-    let http = reqwest::Client::new();
-    let session: Value = http
-        .get(format!("{}/.well-known/jmap", server.base))
-        .bearer_auth(token)
-        .send()
+/// A second subscription from `since` for `token`'s account: the ids of
+/// the Messages it delivers before its `Ack`, and the state the `Ack`
+/// gives.
+async fn resumed(server: &Server, token: &str, since: &str) -> (Vec<String>, String) {
+    let url = format!(
+        "{}{}",
+        server.base.replacen("http", "ws", 1),
+        mimid_live::PATH
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let hello = ClientMessage::Hello(ClientHello {
+        versions: vec![mimid_live::VERSION],
+        token: token.to_owned(),
+        keepalive: None,
+        extra: Vec::new(),
+    });
+    socket
+        .send(Message::Binary(hello.encode().into()))
         .await
-        .unwrap()
-        .text()
-        .await
-        .map(|text| serde_json::from_str(&text).unwrap())
         .unwrap();
-    let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat:mimi"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let answer: Value = http
-        .post(format!("{}/jmap/api", server.base))
-        .bearer_auth(token)
-        .header("Content-Type", "application/json")
-        .body(
-            json!({
-                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"],
-                "methodCalls": [["Message/changes", {"accountId": account, "sinceState": since}, "c"]],
-            })
-            .to_string(),
-        )
-        .send()
+    assert!(matches!(
+        next(&mut socket, None).await,
+        ProviderMessage::Hello(_)
+    ));
+    let subscribe = ClientMessage::Request(Request {
+        v: mimid_live::VERSION,
+        id: 1,
+        op: Op::Subscribe {
+            since: Some(since.to_owned()),
+            after: None,
+        },
+        extra: Vec::new(),
+    });
+    socket
+        .send(Message::Binary(subscribe.encode().into()))
         .await
-        .unwrap()
-        .text()
-        .await
-        .map(|text| serde_json::from_str(&text).unwrap())
         .unwrap();
-    let changes = &answer["methodResponses"][0][1];
-    (
-        changes["created"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|id| id.as_str().unwrap().to_owned())
-            .collect(),
-        changes["newState"].as_str().unwrap().to_owned(),
-    )
+    let mut created = Vec::new();
+    loop {
+        match next(&mut socket, Some(OpKind::Subscribe)).await {
+            ProviderMessage::Deliver(d) => created.push(d.message_id),
+            ProviderMessage::Ack(ack) => match ack.result {
+                AckResult::Subscribe { state } => return (created, state),
+                other => panic!("{other:?}"),
+            },
+            ProviderMessage::Changed(_) | ProviderMessage::Position(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// Bob subscribes before he is in any room. Alice invites him: the
 /// Welcome, which makes a membership and so Messages visible, arrives
-/// over the open subscription, and each position the stream gives is a
-/// state JMAP's Message/changes accepts and agrees with (findings F1).
+/// over the open subscription, and each position the stream gives is one
+/// a new subscription resumes from and agrees with (findings F1).
 #[tokio::test]
 async fn a_membership_change_while_subscribed() {
     let dir = tempfile::tempdir().unwrap();
     let server = stream_server(dir.path()).await;
-    let mut alice = device(&server, ALICE, dir.path(), Binding::Jmap).await;
-    let mut bob = device(&server, BOB, dir.path(), Binding::Jmap).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
     bob.publish_key_packages(1).await.unwrap();
     drop(bob);
 
@@ -517,33 +398,32 @@ async fn a_membership_change_while_subscribed() {
         }
     }
     let position = position.unwrap();
-    // JMAP, from where the stream started, lists exactly what it
-    // delivered, in the same order, and has nothing past the stream's
-    // last position.
+    // A new subscription from where the first started gives exactly what
+    // it delivered, in the same order, and one from its last position has
+    // nothing past it.
     let token = &server.tokens[BOB];
-    let (created, state) = jmap_changes(&server, token, &start).await;
+    let (created, state) = resumed(&server, token, &start).await;
     assert_eq!(created, delivered);
     assert_eq!(state, position);
     assert_eq!(
-        jmap_changes(&server, token, &position).await,
+        resumed(&server, token, &position).await,
         (Vec::new(), position.clone())
     );
 }
 
-/// Findings log F12, on both bindings: an agent whose saved Message state
-/// the provider cannot follow (here written ahead of the account's, as a
-/// database restored from elsewhere would be) gets `cannotCalculateChanges`
-/// on JMAP and `cannotResume` on the stream, and then reads only the
+/// Findings log F12: an agent whose saved Message state the provider
+/// cannot follow (here written ahead of the account's, as a database
+/// restored from elsewhere would be) gets `cannotResume`, and then reads only the
 /// Messages after the last one it handled in each Chat: what it handled
 /// does not come again, the new message comes once, and MLS reports no
 /// Problem (`poll_until` fails on one).
 #[tokio::test]
 async fn a_lost_message_state_resumes_after_the_last_handled_message() {
-    for binding in [Binding::Jmap, Binding::Stream] {
+    {
         let dir = tempfile::tempdir().unwrap();
         let server = stream_server(dir.path()).await;
-        let mut alice = device(&server, ALICE, dir.path(), Binding::Jmap).await;
-        let mut bob = device(&server, BOB, dir.path(), binding).await;
+        let mut alice = device(&server, ALICE, dir.path()).await;
+        let mut bob = device(&server, BOB, dir.path()).await;
         bob.publish_key_packages(1).await.unwrap();
         let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
         alice.invite(&room, BOB).await.unwrap();
@@ -574,14 +454,14 @@ async fn a_lost_message_state_resumes_after_the_last_handled_message() {
         assert_eq!(changed, 1);
         drop(database);
         alice.send_text(&room, "after").await.unwrap();
-        let mut bob = device(&server, BOB, dir.path(), binding).await;
+        let mut bob = device(&server, BOB, dir.path()).await;
         let mut got = Vec::new();
         let mut woken = server.changed();
         while got.is_empty() {
             let events = bob.poll().await.unwrap();
             for event in &events {
                 if let Event::Problem { description, .. } = event {
-                    panic!("{binding:?}: {description}");
+                    panic!("{description}");
                 }
             }
             let progressed = !events.is_empty();
@@ -593,13 +473,8 @@ async fn a_lost_message_state_resumes_after_the_last_handled_message() {
                 continue;
             }
             let stream = bob.stream_wake();
-            common::look_again(
-                &format!("{binding:?}: the message after the gap"),
-                &mut woken,
-                stream.as_ref(),
-            )
-            .await;
+            common::look_again("the message after the gap", &mut woken, Some(&stream)).await;
         }
-        assert_eq!(got, [Some("after".to_owned())], "{binding:?}");
+        assert_eq!(got, [Some("after".to_owned())]);
     }
 }

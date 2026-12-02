@@ -2,7 +2,6 @@
 //!
 //! ```toml
 //! server_url = "https://mimi.a.example"   # the user's mimid server
-//! binding = "jmap"                        # optional: "stream" for mimid's live stream
 //! user_uri = "mimi://a.example/u/alice"
 //! token_file = "/home/alice/.config/mimid-agent/server-token"
 //! state_dir = "/home/alice/.local/state/mimid-agent"
@@ -83,15 +82,16 @@
 //! `mimid_agent_jmap::MAX_UNREFERENCED_BLOB_BYTES` and
 //! `MAX_UNREFERENCED_BLOBS`.
 //!
-//! The agent follows its server's EventSource (RFC 8620 §7.3, the
-//! Session's `eventSourceUrl`) and syncs as soon as a StateChange names a
-//! type its sync reads (`Message`, `Chat`, `Consent`), and when a stream
-//! opens. `sync_interval_ms` is only the fallback: the agent also syncs
-//! after that many milliseconds without a sync, which is how messages
-//! arrive while the stream is down (refused, or the server restarting).
-//! A stream that cannot be opened or ends is tried again after 1 s,
-//! doubling to at most 60 s. The default, [`DEFAULT_SYNC_INTERVAL_MS`],
-//! is 30 s; at least [`MIN_SYNC_INTERVAL_MS`] is accepted.
+//! The agent reaches its server over the live stream at
+//! `<server_url>/mimid/live` (docs/design/binary-live-stream.md; decision
+//! mimid-1wgh.177), the only protocol between them, and syncs as soon as
+//! the stream delivers something. `sync_interval_ms` is only the
+//! fallback: the agent also syncs after that many milliseconds without a
+//! sync, which is how messages arrive after the stream was down (refused,
+//! or the server restarting); each sync opens the stream again if it
+//! closed. The default, [`DEFAULT_SYNC_INTERVAL_MS`], is 30 s; at least
+//! [`MIN_SYNC_INTERVAL_MS`] is accepted. There is no `binding` key any
+//! more: a file that still has one is refused as having an unknown key.
 //!
 //! `token_file` holds the user's bearer token at `server_url`, as issued by
 //! the server (`mimid admin ... token`); surrounding whitespace is ignored.
@@ -179,7 +179,7 @@ use serde::Deserialize;
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 /// The default [`Config::sync_interval_ms`]: the fallback poll, for
-/// while the server's EventSource is down. INVENTED, NOT FROM SPEC.
+/// after the server's live stream was down. INVENTED, NOT FROM SPEC.
 pub const DEFAULT_SYNC_INTERVAL_MS: u64 = 30_000;
 
 /// The shortest [`Config::sync_interval_ms`] accepted, so a typo cannot
@@ -212,26 +212,6 @@ pub const DEFAULT_IRC_SERVER_NAME: &str = "mimid.invalid";
 /// limit on a server's name.
 pub const MAX_IRC_SERVER_NAME_LEN: usize = 63;
 
-/// [`Config::binding`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BindingSetting {
-    /// JMAP, draft-atwood-jmap-chat-mimi-00.
-    #[default]
-    Jmap,
-    /// mimid's live stream. INVENTED, NOT FROM SPEC.
-    Stream,
-}
-
-impl From<BindingSetting> for mimid_agent_core::Binding {
-    fn from(setting: BindingSetting) -> Self {
-        match setting {
-            BindingSetting::Jmap => Self::Jmap,
-            BindingSetting::Stream => Self::Stream,
-        }
-    }
-}
-
 /// A parsed configuration file.
 ///
 /// Built by [`Config::parse`] or [`Config::load`] and changed through
@@ -241,15 +221,9 @@ impl From<BindingSetting> for mimid_agent_core::Binding {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    /// The base URL of the user's mimid server; its Session is at
-    /// `<server_url>/.well-known/jmap`.
+    /// The base URL of the user's mimid server; its live stream is at
+    /// `<server_url>/mimid/live`.
     pub server_url: String,
-    /// How the agent talks to the server: `jmap` (the default) or `stream`,
-    /// mimid's live stream at `<server_url>/mimid/live`, which the server
-    /// must have switched on (docs/design/binary-live-stream.md; decision
-    /// mimid-1wgh.80).
-    #[serde(default)]
-    pub binding: BindingSetting,
     /// The user's URI, `mimi://<domain>/u/<id>`.
     pub user_uri: String,
     /// The file holding the user's bearer token at `server_url`.
@@ -262,7 +236,7 @@ pub struct Config {
     #[serde(default)]
     pub listen: Option<SocketAddr>,
     /// Milliseconds after which the agent syncs with the server if nothing
-    /// woke it sooner (the server's EventSource, a front end's write): the
+    /// woke it sooner (the server's live stream, a front end's write): the
     /// fallback poll.
     #[serde(default = "default_sync_interval_ms")]
     pub sync_interval_ms: u64,
@@ -600,7 +574,6 @@ impl Config {
     pub(crate) fn changes_against(&self, running: &Self) -> Changes {
         let Self {
             server_url,
-            binding,
             user_uri,
             token_file,
             state_dir,
@@ -628,7 +601,6 @@ impl Config {
         }
         for (key, unchanged) in [
             ("server_url", server_url == &running.server_url),
-            ("binding", binding == &running.binding),
             ("user_uri", user_uri == &running.user_uri),
             ("token_file", token_file == &running.token_file),
             ("state_dir", state_dir == &running.state_dir),
@@ -940,6 +912,27 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(config.full_tree_hubs, ["mimi.hub.example"]);
+    }
+
+    /// The agent reaches its server over the live stream only (decision
+    /// mimid-1wgh.177): a file that still chooses a binding is refused, so
+    /// an operator who wrote `binding = "jmap"` learns it no longer
+    /// exists, rather than having it ignored.
+    #[test]
+    fn the_removed_binding_key_is_refused() {
+        for value in ["jmap", "stream"] {
+            let text = format!(
+                "{}\nbinding = \"{value}\"",
+                config_with_listen("127.0.0.1:0")
+            );
+            let error = Config::parse(&text).unwrap_err();
+            assert!(matches!(error, ConfigError::Parse(_)), "{error:?}");
+            let source = std::error::Error::source(&error).map(ToString::to_string);
+            assert!(
+                source.as_deref().is_some_and(|s| s.contains("binding")),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
@@ -1387,8 +1380,8 @@ mod tests {
             ["sync_interval_ms"]
         );
         assert_eq!(
-            added("key_packages = 7\nbinding = \"stream\"").needs_restart,
-            ["binding", "key_packages"]
+            added("key_packages = 7\nsync_interval_ms = 1000").needs_restart,
+            ["sync_interval_ms", "key_packages"]
         );
     }
 

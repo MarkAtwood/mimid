@@ -1,5 +1,5 @@
 //! [`Agent`]: one user's MIMI client, reached through the user's mimid
-//! server's JMAP API.
+//! server's live stream.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,13 +40,12 @@ use mimi_room_policy::{
 
 use crate::AgentError;
 use crate::call_signal::CallSignal;
-use crate::client::{Accepted, ConsentRecord, Fetched, MAX_SENT};
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
 use crate::frank::{self, VerifiedFrank};
 use crate::journal::{self, Journaled, Receipt};
 use crate::media::MediaSecret;
 use crate::outbox;
-use crate::provider::{Binding, Provider};
+use crate::provider::{Accepted, ConsentRecord, Fetched, MAX_SENT, Provider};
 use crate::state::{Held, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
 use mimi_protocol::components::apply_commit_op;
@@ -104,8 +103,8 @@ const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
 /// What [`Agent::open`] needs.
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    /// The mimid server's base URL; the Session is at
-    /// `<server_url>/.well-known/jmap`.
+    /// The mimid server's base URL; the live stream is at
+    /// `<server_url>/mimid/live`.
     pub server_url: String,
     /// The user's bearer token at that server.
     pub token: String,
@@ -127,10 +126,6 @@ pub struct AgentConfig {
     /// optional log file from the user's controller that switches this
     /// device to a `did_webvh` credential (bead mimid-1wgh.4.81.18).
     pub did_webvh: DidWebvhConfig,
-    /// The binding to the server: JMAP (the default) or mimid's live
-    /// stream, which the server must have switched on
-    /// (docs/design/binary-live-stream.md; decision mimid-1wgh.80).
-    pub binding: Binding,
 }
 
 /// How [`Agent::host_room`] makes a room.
@@ -734,14 +729,14 @@ pub struct ForgottenDevice {
     pub failed: Vec<(String, String)>,
 }
 
-/// One user's MIMI client: its MLS groups and the JMAP connection to its
+/// One user's MIMI client: its MLS groups and the live stream to its
 /// server. See the crate documentation.
 pub struct Agent {
     me: String,
     identity: Identity,
     state: State,
     dir: StateDir,
-    /// The provider client, on the configured binding.
+    /// The provider client.
     provider: Provider,
     members: BTreeMap<String, Member>,
     /// [`AgentConfig::full_tree_hubs`], lowercase.
@@ -791,7 +786,8 @@ pub enum FailPoint {
     /// commits.
     BeforeJournal,
     /// In [`Agent::acknowledge_in`], before the journal entries are
-    /// removed in the caller's transaction.
+    /// removed in the caller's transaction; a receipt that names none
+    /// passes.
     Acknowledge,
     /// After an outgoing message, Commit, proposals or external Commit is
     /// in the outbox, before it is sent: as a crash before the provider
@@ -821,7 +817,7 @@ impl std::fmt::Debug for Agent {
 
 impl Agent {
     /// Takes the state directory's lock ([`crate::StateLock`]), connects
-    /// to the server (its JMAP Session, or the live stream's hello),
+    /// to the server (the live stream's hello),
     /// checks that the server's account is `user_uri`'s, then opens the
     /// state (minting an identity on first use). Nothing is written to
     /// the directory before the server's account is checked.
@@ -834,9 +830,8 @@ impl Agent {
     /// another user's, holds a database of another schema version or the
     /// files of the older layout, [`AgentError::Database`] if its database
     /// fails, [`AgentError::StreamOff`] if the server does not serve the
-    /// live stream that `binding` asks for, [`AgentError::WrongUser`] if
-    /// the token is another user's, and the errors of reading the Session
-    /// or the hello.
+    /// live stream, [`AgentError::WrongUser`] if the token is another
+    /// user's, and the errors of the hello.
     pub async fn open(config: AgentConfig) -> Result<Self, AgentError> {
         if user_uri_domain(&config.user_uri).is_none() {
             return Err(AgentError::Invalid(format!(
@@ -845,7 +840,7 @@ impl Agent {
             )));
         }
         let dir = StateDir::open(&config.state_dir)?;
-        let provider = Provider::open(config.binding, &config.server_url, &config.token).await?;
+        let provider = Provider::open(&config.server_url, &config.token).await?;
         // docs/design/purple-mimi.md §7.2: another user's token would run
         // that user's rooms under this state.
         if normalized_uri(provider.user_uri()) != normalized_uri(&config.user_uri) {
@@ -960,8 +955,7 @@ impl Agent {
     /// Ends the connection to the server: on the live stream, closes it
     /// and waits for its reader and writer tasks to end, so nothing more
     /// arrives for this agent (docs/design/purple-mimi.md §6.4). Every
-    /// later call that needs the stream fails. On JMAP nothing stays open
-    /// between requests, so this does nothing. The state is saved as it
+    /// later call that needs the stream fails. The state is saved as it
     /// is after each operation; dropping the agent after this releases
     /// the state directory.
     pub async fn close(&mut self) {
@@ -1516,10 +1510,8 @@ impl Agent {
     }
 
     /// Learns which of this device's KeyPackages the server still holds:
-    /// `KeyPackage/changes` from the KeyPackage state last seen, whose
-    /// `destroyed` names the ones handed out (findings log F9), or, with
-    /// no state yet, after `cannotCalculateChanges`, or on the live
-    /// stream, every KeyPackage of the account. Returns how many are left
+    /// every KeyPackage of the account (`ListKeyPackages`), so the ones
+    /// handed out are gone from it (findings log F9). Returns how many are left
     /// ([`Agent::key_packages_outstanding`]).
     ///
     /// # Errors
@@ -1527,21 +1519,9 @@ impl Agent {
     /// The errors of reaching the server, and [`AgentError::Database`] if
     /// the state cannot be written.
     pub async fn refresh_key_packages(&mut self) -> Result<u32, AgentError> {
-        let changes = match self.state.key_package_state.as_deref() {
-            Some(since) => self.provider.key_package_changes(since).await?,
-            None => None,
-        };
-        match changes {
-            Some((destroyed, state)) => {
-                self.state.key_packages.retain(|id| !destroyed.contains(id));
-                self.state.key_package_state = Some(state);
-            }
-            None => {
-                let (state, ids) = self.provider.key_package_ids().await?;
-                self.state.key_packages.retain(|id| ids.contains(id));
-                self.state.key_package_state = Some(state);
-            }
-        }
+        let (state, ids) = self.provider.key_package_ids().await?;
+        self.state.key_packages.retain(|id| ids.contains(id));
+        self.state.key_package_state = Some(state);
         self.save()?;
         Ok(self.key_packages_outstanding())
     }
@@ -2220,7 +2200,7 @@ impl Agent {
     /// [`AgentError::State`] if the state cannot be saved.
     async fn record_acceptance(
         &mut self,
-        chats: &[crate::client::OwnChat],
+        chats: &[crate::provider::OwnChat],
     ) -> Result<(), AgentError> {
         if !self.provider.chat_metadata() {
             return Ok(());
@@ -3042,9 +3022,9 @@ impl Agent {
         room: &'a str,
         part: &'a ExternalPart,
     ) -> impl Future<Output = Result<Vec<u8>, AgentError>> + Send + 'a {
-        // Only the JMAP client is held across the await, so the future is
+        // Only the provider client is held across the await, so the future is
         // Send (see Agent::consents).
-        let jmap = &self.provider;
+        let provider = &self.provider;
         async move {
             let now = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -3052,7 +3032,7 @@ impl Agent {
             if part.expires != 0 && u64::from(part.expires) < now {
                 return Err(AgentError::Invalid("the attachment has expired".to_owned()));
             }
-            let stored = jmap.fetch_asset(room, &part.url).await?;
+            let stored = provider.fetch_asset(room, &part.url).await?;
             Ok(crate::asset::open(part, &stored)?)
         }
     }
@@ -3600,13 +3580,6 @@ impl Agent {
         })
     }
 
-    /// Which binding this agent reaches its provider over (bead
-    /// mimid-i0id.10).
-    #[must_use]
-    pub fn binding(&self) -> Binding {
-        self.provider.binding()
-    }
-
     /// Lets `requester` fetch this user's KeyPackages for any room
     /// (Consent/set `grant`; the server tells the requester's provider).
     ///
@@ -3651,29 +3624,17 @@ impl Agent {
         self.provider.update_consent(&id, Some(false), None).await
     }
 
-    /// The server's push channel (RFC 8620 §7.3 EventSource), to learn
-    /// when to call [`Agent::receive`] instead of waiting for a poll; `None`
-    /// if the Session has no `eventSourceUrl`. The source holds no agent
-    /// state, so it can be followed while the agent is in use.
-    ///
-    /// # Errors
-    ///
-    /// [`AgentError::Http`] if its HTTP client cannot be built.
-    pub fn push_source(&self) -> Result<Option<crate::push::PushSource>, AgentError> {
-        self.provider.push_source()
-    }
-
     /// The live stream's wake-up: notified when the stream has received
-    /// something for [`Agent::receive`], or lost its connection; `None`
-    /// on JMAP, whose push is [`Agent::push_source`]. A caller wakes its
-    /// sync with it; it never receives by itself.
-    pub fn stream_wake(&self) -> Option<std::sync::Arc<tokio::sync::Notify>> {
+    /// something for [`Agent::receive`], or lost its connection. A caller
+    /// wakes its sync with it; it never receives by itself. It holds no
+    /// agent state, so it can be waited on while the agent is in use.
+    pub fn stream_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {
         self.provider.wake()
     }
 
     /// The account's Consent records.
     ///
-    /// The future borrows only the JMAP client, not the whole agent, so it
+    /// The future borrows only the provider client, not the whole agent, so it
     /// is `Send`: an `Agent` is not `Sync` (its SQLite connection), and a
     /// future holding `&Agent` across an await is not `Send`.
     ///
@@ -3683,8 +3644,8 @@ impl Agent {
     pub fn consents(
         &self,
     ) -> impl Future<Output = Result<Vec<ConsentRecord>, AgentError>> + Send + '_ {
-        let jmap = &self.provider;
-        async move { jmap.consents().await }
+        let provider = &self.provider;
+        async move { provider.consents().await }
     }
 
     /// Reports `messages`, received in `room`, as abusive to the room's hub
@@ -3705,7 +3666,7 @@ impl Agent {
     /// decides whether this user may report (room-policy-04 §8.3
     /// `canReportAbuse`).
     ///
-    /// The future borrows only the JMAP client, as [`Agent::consents`]
+    /// The future borrows only the provider client, as [`Agent::consents`]
     /// does, so it is `Send`.
     ///
     /// # Errors
@@ -3726,10 +3687,10 @@ impl Agent {
     ) -> impl Future<Output = Result<ReportOutcome, AgentError>> + Send + 'a {
         let report = self.abuse_report(room, messages, reason, note);
         let room = room.to_owned();
-        let jmap = &self.provider;
+        let provider = &self.provider;
         async move {
             let report = report?;
-            jmap.report_abuse(&room, &report).await
+            provider.report_abuse(&room, &report).await
         }
     }
 
@@ -4038,8 +3999,11 @@ impl Agent {
                 transaction.path()
             )));
         }
+        // Only a receipt that names journal entries: a round that
+        // delivered nothing, as when a sync runs before the live stream
+        // has brought the message a test sent, has nothing to lose.
         #[cfg(feature = "fail-points")]
-        if self.fail_point == Some(FailPoint::Acknowledge) {
+        if self.fail_point == Some(FailPoint::Acknowledge) && receipt.through > 0 {
             self.fail_point = None;
             return Err(AgentError::Invalid(
                 "fail point: acknowledging in the caller's transaction".to_owned(),
@@ -4286,14 +4250,14 @@ impl Agent {
     }
 
     /// The id of the any-room Consent record from `requester` to `target`.
-    /// It takes the JMAP client, not `&self`, so the futures of its callers
+    /// It takes the provider client, not `&self`, so the futures of its callers
     /// stay `Send` (see [`Agent::consents`]).
     async fn consent_id(
-        jmap: &Provider,
+        provider: &Provider,
         requester: &str,
         target: &str,
     ) -> Result<Option<String>, AgentError> {
-        Ok(jmap
+        Ok(provider
             .consents()
             .await?
             .into_iter()
@@ -5890,8 +5854,7 @@ fn room_of_group(
 /// could not be reached or said it is unavailable.
 fn may_pass(error: &AgentError) -> bool {
     match error {
-        AgentError::Http { .. } | AgentError::Stream { .. } => true,
-        AgentError::Status { status, .. } => *status >= 500,
+        AgentError::Stream { .. } => true,
         AgentError::Method { kind, .. } => kind == "serverUnavailable",
         _ => false,
     }

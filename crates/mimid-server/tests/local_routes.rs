@@ -616,8 +616,8 @@ async fn every_table_is_listed_and_key_material_needs_a_file() {
         "room",
         "room_event",
         "room_fanout",
-        "jmap_account",
-        "jmap_token",
+        "account",
+        "token",
         "consent_record",
         "key_package",
         "provider_signing_key",
@@ -631,7 +631,7 @@ async fn every_table_is_listed_and_key_material_needs_a_file() {
     assert_eq!(named("hub_secret")["keyMaterial"], true);
     assert_eq!(named("provider_signing_key")["keyMaterial"], true);
     assert_eq!(
-        named("jmap_token")["keyMaterial"],
+        named("token")["keyMaterial"],
         true,
         "the SHA-256 of a token is the verifier a request is checked against"
     );

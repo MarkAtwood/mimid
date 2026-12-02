@@ -337,55 +337,20 @@ async fn the_hub_refuses_a_new_device_without_can_add_own_client() {
     assert_eq!(a1.epoch(&room).unwrap(), epoch);
 }
 
-/// The rooms whose Chat records alice's acceptance, as the server
-/// returns them to a plain JMAP Chat/get (draft-ietf-jmap-metadata-05
-/// §3.1): the oracle for what the devices wrote.
+/// The rooms whose Chat records alice's acceptance, as the server's
+/// database holds them (each Chat's stored `privateMetadata`; decision
+/// mimid-1wgh.63): the oracle for what the devices wrote.
 async fn accepted_rooms(server: &common::Server, user: &str) -> Vec<String> {
-    let http = reqwest::Client::new();
-    let session: serde_json::Value = serde_json::from_slice(
-        &http
-            .get(format!("{}/.well-known/jmap", server.base))
-            .bearer_auth(&server.tokens[user])
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let account = session["primaryAccounts"]["urn:ietf:params:jmap:chat"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let body = serde_json::json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat",
-                  "urn:ietf:params:jmap:chat:mimi", "urn:ietf:params:jmap:metadata"],
-        "methodCalls": [["Chat/get", {"accountId": account, "ids": null}, "c"]],
-    });
-    let answer: serde_json::Value = serde_json::from_slice(
-        &http
-            .post(format!("{}/jmap/api", server.base))
-            .bearer_auth(&server.tokens[user])
-            .header("content-type", "application/json")
-            .body(body.to_string())
-            .send()
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    let mut rooms: Vec<String> = answer["methodResponses"][0][1]["list"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let (_, chats) = server.store.projection_chats(user).await.unwrap();
+    let mut rooms: Vec<String> = chats
+        .into_iter()
         .filter(|chat| {
-            chat["privateMetadata"]["mimid.reviewcommit.com"]
-                == serde_json::json!({"accepted": true})
+            chat.private_metadata.as_deref().is_some_and(|text| {
+                let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                value["mimid.reviewcommit.com"] == serde_json::json!({"accepted": true})
+            })
         })
-        .map(|chat| chat["roomId"].as_str().unwrap().to_owned())
+        .map(|chat| chat.room_id)
         .collect();
     rooms.sort();
     rooms

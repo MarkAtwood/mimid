@@ -2,8 +2,7 @@
 //! jmap-chat-spec bde5330; bead mimid-e64f.23): alice's second device
 //! joins her room by external Commit, which binds its key to her account
 //! (a Client record); her first device lists both, forgets the second as
-//! lost, and so removes its leaf from the room they share, on JMAP and on
-//! the live stream.
+//! lost, and so removes its leaf from the room they share.
 //!
 //! Oracles: the draft's text ("A client that destroys the record of
 //! another of the owner's clients ... removes that client's leaves, with
@@ -14,21 +13,12 @@
 mod common;
 
 use common::{ALICE, BOB, Server, assert_agreement, catch_up, poll_until, server_with};
-use mimid_agent_core::{
-    Agent, AgentConfig, AgentError, Binding, DidWebvhConfig, Event, HostOptions,
-};
-use mimid_server::jmap::JmapOptions;
+use mimid_agent_core::{Agent, AgentConfig, AgentError, DidWebvhConfig, Event, HostOptions};
+use mimid_server::stream::StreamOptions;
 
-async fn device(
-    server: &Server,
-    user: &'static str,
-    dir: &std::path::Path,
-    name: &str,
-    binding: Binding,
-) -> Agent {
+async fn device(server: &Server, user: &'static str, dir: &std::path::Path, name: &str) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -39,13 +29,12 @@ async fn device(
     .unwrap()
 }
 
-async fn a_lost_device_is_forgotten(binding: Binding) {
+#[tokio::test]
+async fn a_lost_device_is_forgotten() {
     let dir = tempfile::tempdir().unwrap();
-    let mut options = JmapOptions::default();
-    options.live_stream = true;
-    let server = server_with(dir.path(), &[ALICE, BOB], options).await;
-    let mut a1 = device(&server, ALICE, dir.path(), "a1", binding).await;
-    let mut bob = device(&server, BOB, dir.path(), "bob", Binding::Jmap).await;
+    let server = server_with(dir.path(), &[ALICE, BOB], StreamOptions::default()).await;
+    let mut a1 = device(&server, ALICE, dir.path(), "a1").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
     a1.publish_key_packages(1).await.unwrap();
     bob.publish_key_packages(1).await.unwrap();
     let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
@@ -60,7 +49,7 @@ async fn a_lost_device_is_forgotten(binding: Binding) {
     a1.join_own_rooms().await.unwrap();
 
     // a2 joins by external Commit: the server binds its key.
-    let mut a2 = device(&server, ALICE, dir.path(), "a2", Binding::Jmap).await;
+    let mut a2 = device(&server, ALICE, dir.path(), "a2").await;
     a2.poll().await.unwrap();
     let joined = a2.join_own_rooms().await.unwrap();
     assert_eq!(joined.joined, std::slice::from_ref(&room), "{joined:?}");
@@ -96,14 +85,4 @@ async fn a_lost_device_is_forgotten(binding: Binding) {
     let leaves = bob.clients(&room).unwrap();
     assert_eq!(leaves.len(), 2, "{leaves:?}");
     assert!(bob.participants(&room).unwrap().contains(&ALICE.to_owned()));
-}
-
-#[tokio::test]
-async fn a_lost_device_is_forgotten_over_jmap() {
-    a_lost_device_is_forgotten(Binding::Jmap).await;
-}
-
-#[tokio::test]
-async fn a_lost_device_is_forgotten_over_the_stream() {
-    a_lost_device_is_forgotten(Binding::Stream).await;
 }

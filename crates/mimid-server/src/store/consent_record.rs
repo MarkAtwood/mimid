@@ -10,8 +10,8 @@
 
 use sqlx::{Sqlite, Transaction};
 
+use super::accounts::random_ulid;
 use super::consent::{ConsentDecision, ConsentKey};
-use super::jmap::random_ulid;
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
 /// One Consent record.

@@ -1,4 +1,4 @@
-//! The change bus: one stream of the provider changes that move JMAP state
+//! The change bus: one stream of the provider changes that move an account's state
 //! (plan of mimid-1wgh.12 §3).
 //!
 //! It carries the follower's stored events, forwarded from
@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 /// [`SUBSCRIBE_CAPACITY`](crate::follower::SUBSCRIBE_CAPACITY).
 pub const CHANGE_BUS_CAPACITY: usize = 1_024;
 
-/// A change that may move some account's JMAP state.
+/// A change that may move some account's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Change {

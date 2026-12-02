@@ -2,10 +2,11 @@
 //! and their strict CBOR codec (docs/design/binary-live-stream.md; epic
 //! mimid-e64f).
 //!
-//! The stream is a second binding of the client-provider operations of
-//! draft-atwood-jmap-chat-mimi-00, written to find gaps in that draft
-//! (decision mimid-1wgh.72). Each frame is one CBOR map (RFC 8949) as the
-//! note's CDDL defines. Every name and value here is INVENTED, NOT FROM
+//! The stream is the only protocol between a mimid agent and its
+//! provider (decision mimid-1wgh.177). Its operations began as a binding
+//! of draft-atwood-jmap-chat-mimi-00's provider capability (decision
+//! mimid-1wgh.72) and keep that draft's names where it had them. Each
+//! frame is one CBOR map (RFC 8949) as the note's CDDL defines. Every name and value here is INVENTED, NOT FROM
 //! SPEC (decisions mimid-1wgh.77, mimid-1wgh.78, mimid-1wgh.79).
 //!
 //! - [`ClientMessage::decode`] and [`ProviderMessage::decode`] read one
@@ -111,14 +112,6 @@ pub const MAX_IDLE: Duration = Duration::from_secs(120);
 /// The endpoint path, relative to the provider's base URL (decision
 /// mimid-1wgh.77). INVENTED, NOT FROM SPEC.
 pub const PATH: &str = "/mimid/live";
-
-/// The JMAP Session capability under which a server with the stream on
-/// also advertises it, so that a JMAP client can find it (Mark 2026-11-21
-/// on decision mimid-1wgh.77). Its value in the Session's `capabilities` is
-/// `{"url": <the stream's ws or wss URL>}`; it defines no methods. The
-/// stream does not depend on it. INVENTED, NOT FROM SPEC: an RFC 4151
-/// `tag:` URI under the authority of mimid's problem types.
-pub const SESSION_CAPABILITY: &str = "tag:reviewcommit.com,2026:mimid:live";
 
 /// The `Error` codes (decision mimid-1wgh.79). The stream's own codes, and
 /// those named as in RFC 8620 or draft-atwood-jmap-chat-mimi-00.
