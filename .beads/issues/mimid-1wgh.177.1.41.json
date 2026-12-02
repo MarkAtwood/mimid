@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.41",
   "title": "Agent keepalive counts heard frames per period, so it closes a silent provider up to maxIdle + 2.4P after the last frame (server: + 1.2P); record the time last heard instead",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T09:32:09.185134994Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:32:09.185134994Z",
+  "updated_at": "2026-12-02T09:38:34.995153962Z",
+  "started_at": "2026-12-02T09:32:21.731530362Z",
+  "closed_at": "2026-12-02T09:38:34.995153962Z",
+  "close_reason": "1b4c1d6d, merged: last-heard instant; agent gives up within maxIdle + 1.2P like the server; seeded test fails on the old timing.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.41",
