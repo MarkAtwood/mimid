@@ -26,6 +26,14 @@
 //! - Each `Deliver`, `Position` and `Changed` notifies [`Stream::wake`],
 //!   so a caller can sync at once; so does each reconnection delay as it
 //!   runs out (above).
+//! - Notices (binary-live-stream.md §7): one bit per kind of record
+//!   ([`Notice`]), set by each `Changed` that names the kind, by the `Ack`
+//!   of every `Subscribe` (whatever moved before it was not announced on
+//!   this connection), and when the stream is opened. A caller clears a
+//!   bit before it lists the kind and sets it again if the list fails
+//!   ([`Stream::take_changed`], [`Stream::mark_changed`]; bead
+//!   mimid-1wgh.177.1.40, invariant I4), so a change is never lost
+//!   between the two.
 //! - A `404` at the upgrade is [`AgentError::StreamOff`]: the provider
 //!   does not serve the stream, and trying again does not help.
 //! - [`Stream::close`] closes the connection and waits for its reader and
@@ -53,7 +61,7 @@
 //!   are not sent again.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -121,6 +129,77 @@ struct Feed {
 
 type Answer = Result<AckResult, ErrorMessage>;
 
+/// A kind of record whose changes the provider announces with `Changed`
+/// (docs/design/binary-live-stream.md §7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Notice {
+    /// `Chat` (§8.2).
+    Chat,
+    /// `KeyPackage` (§9.2).
+    KeyPackage,
+    /// `Client` (§10.1).
+    Client,
+    /// `Consent` (§11.2).
+    Consent,
+}
+
+impl Notice {
+    /// Every kind.
+    const ALL: [Self; 4] = [Self::Chat, Self::KeyPackage, Self::Client, Self::Consent];
+
+    /// The kind `Changed` names `name`, or `None` for a name this agent
+    /// does not know, which it ignores (§7).
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "Chat" => Some(Self::Chat),
+            "KeyPackage" => Some(Self::KeyPackage),
+            "Client" => Some(Self::Client),
+            "Consent" => Some(Self::Consent),
+            _ => None,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Chat => 1,
+            Self::KeyPackage => 2,
+            Self::Client => 4,
+            Self::Consent => 8,
+        }
+    }
+}
+
+/// The kinds whose records may have changed since the caller last
+/// listed them: one bit per [`Notice`], all set at first. Shared by the
+/// stream and each of its connections.
+#[derive(Debug)]
+struct Notices(AtomicU8);
+
+impl Notices {
+    fn all() -> Self {
+        Self(AtomicU8::new(
+            Notice::ALL
+                .iter()
+                .fold(0, |bits, notice| bits | notice.bit()),
+        ))
+    }
+
+    fn mark(&self, notice: Notice) {
+        self.0.fetch_or(notice.bit(), Ordering::SeqCst);
+    }
+
+    fn mark_all(&self) {
+        for notice in Notice::ALL {
+            self.mark(notice);
+        }
+    }
+
+    fn take(&self, notice: Notice) -> bool {
+        self.0.fetch_and(!notice.bit(), Ordering::SeqCst) & notice.bit() != 0
+    }
+}
+
 /// The state one connection's reader shares.
 struct Shared {
     /// When a frame of any kind last arrived, `None` before the first,
@@ -132,6 +211,9 @@ struct Shared {
     pending: Mutex<HashMap<u64, (OpKind, oneshot::Sender<Answer>)>>,
     feed: Mutex<Feed>,
     alive: AtomicBool,
+    /// The stream's notices, which `Changed` and the `Subscribe` `Ack`
+    /// set.
+    notices: Arc<Notices>,
 }
 
 /// One open connection.
@@ -189,13 +271,14 @@ impl Connection {
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
+        notices: &Arc<Notices>,
     ) -> Result<(Self, ProviderHello), AgentError> {
         // A seed the system's randomness refuses costs the
         // desynchronization and nothing else.
         let seed = mimi_mls::label::random_array::<8>()
             .map(u64::from_le_bytes)
             .unwrap_or_default();
-        Self::open_seeded(url, token, wake, lost, seed).await
+        Self::open_seeded(url, token, wake, lost, notices, seed).await
     }
 
     /// [`Connection::open`], jittering the keepalive probes from `seed`.
@@ -204,6 +287,7 @@ impl Connection {
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
+        notices: &Arc<Notices>,
         seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
@@ -272,6 +356,7 @@ impl Connection {
             pending: Mutex::default(),
             feed: Mutex::default(),
             alive: AtomicBool::new(true),
+            notices: Arc::clone(notices),
         });
         let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
         let writer_shared = Arc::clone(&shared);
@@ -474,6 +559,9 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
                 lock(&shared.feed)
                     .items
                     .push_back(Item::Position(state.clone()));
+                // Changes from before the subscription were announced on
+                // no connection of this one's (§7).
+                shared.notices.mark_all();
                 wake.notify_one();
             }
             let _ = answer.send(Ok(ack.result));
@@ -507,7 +595,10 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
             wake.notify_one();
             true
         }
-        ProviderMessage::Changed(_) => {
+        ProviderMessage::Changed(changed) => {
+            for notice in changed.types.iter().filter_map(|name| Notice::named(name)) {
+                shared.notices.mark(notice);
+            }
             wake.notify_one();
             true
         }
@@ -536,6 +627,8 @@ struct Link {
     lost: Arc<Notify>,
     /// Set by [`Stream::close`]: no connection is opened again.
     closed: AtomicBool,
+    /// The notices every connection sets ([`Stream::take_changed`]).
+    notices: Arc<Notices>,
     /// Test only: the requests counted and held ([`Stream::hold_next`]).
     #[cfg(feature = "fail-points")]
     points: FailPoints,
@@ -710,7 +803,8 @@ impl Stream {
         };
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
-        let (connection, hello) = Connection::open(&url, token, &wake, &lost).await?;
+        let notices = Arc::new(Notices::all());
+        let (connection, hello) = Connection::open(&url, token, &wake, &lost, &notices).await?;
         let link = Arc::new(Link {
             url,
             token: token.to_owned(),
@@ -718,6 +812,7 @@ impl Stream {
             wake,
             lost,
             closed: AtomicBool::new(false),
+            notices,
             #[cfg(feature = "fail-points")]
             points: FailPoints::default(),
         });
@@ -758,8 +853,14 @@ impl Stream {
             return Err(Self::closed_error());
         }
         if !current.alive() {
-            let (connection, _) =
-                Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
+            let (connection, _) = Connection::open(
+                &link.url,
+                &link.token,
+                &link.wake,
+                &link.lost,
+                &link.notices,
+            )
+            .await?;
             *current = Arc::new(connection);
             // The new connection is not subscribed: the sync subscribes it
             // (module documentation).
@@ -775,8 +876,14 @@ impl Stream {
         if link.closed.load(Ordering::SeqCst) {
             return Err(Self::closed_error());
         }
-        let (connection, _) =
-            Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
+        let (connection, _) = Connection::open(
+            &link.url,
+            &link.token,
+            &link.wake,
+            &link.lost,
+            &link.notices,
+        )
+        .await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -835,6 +942,19 @@ impl Stream {
             reached: Some(reached_rx),
             release: Some(release_tx),
         }
+    }
+
+    /// Whether records of `notice`'s kind may have changed since the last
+    /// call, clearing the notice. A caller clears it before it lists the
+    /// kind and, if the list fails, sets it again with
+    /// [`Stream::mark_changed`] (invariant I4).
+    pub fn take_changed(&self, notice: Notice) -> bool {
+        self.link.notices.take(notice)
+    }
+
+    /// Sets the notice of `notice`'s kind, as for a list that failed.
+    pub fn mark_changed(&self, notice: Notice) {
+        self.link.notices.mark(notice);
     }
 
     /// `op`, whose `Error` is an error.
@@ -1098,6 +1218,114 @@ mod tests {
         stream.close().await;
     }
 
+    /// `Changed` naming `types`.
+    fn changed(types: &[&str]) -> ProviderMessage {
+        ProviderMessage::Changed(mimid_live::Changed {
+            v: VERSION,
+            types: types.iter().map(|t| (*t).to_owned()).collect(),
+            extra: Vec::new(),
+        })
+    }
+
+    /// Which notices are set, clearing them.
+    fn take_all(stream: &Stream) -> Vec<Notice> {
+        Notice::ALL
+            .into_iter()
+            .filter(|notice| stream.take_changed(*notice))
+            .collect()
+    }
+
+    /// Sends `message` and waits until the reader has handled it: it
+    /// wakes the sync.
+    async fn deliver(stream: &Stream, socket: &mut Socket, message: ProviderMessage) {
+        let wake = stream.wake();
+        let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+        send(socket, message).await;
+        tokio::time::timeout(Duration::from_secs(5), wake.notified())
+            .await
+            .expect("the reader did not handle it");
+    }
+
+    /// Bead mimid-1wgh.177.1.40.3: every notice is set when the stream
+    /// opens; `Changed` sets the notices of the kinds it names and only
+    /// those, ignoring a name the agent does not know without ending the
+    /// connection (binary-live-stream.md §7).
+    #[tokio::test]
+    async fn changed_sets_the_notices_it_names() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        let mut socket = accepted.recv().await.unwrap();
+        assert_eq!(take_all(&stream), Notice::ALL);
+        assert_eq!(take_all(&stream), []);
+        deliver(&stream, &mut socket, changed(&["Chat", "Consent"])).await;
+        assert_eq!(take_all(&stream), [Notice::Chat, Notice::Consent]);
+        deliver(&stream, &mut socket, changed(&["Message", "Client"])).await;
+        assert_eq!(take_all(&stream), [Notice::Client]);
+        deliver(&stream, &mut socket, changed(&["KeyPackage", "chat"])).await;
+        assert_eq!(take_all(&stream), [Notice::KeyPackage]);
+        assert!(stream.link.connection.lock().await.alive());
+        stream.close().await;
+    }
+
+    /// Bead mimid-1wgh.177.1.40.3: the `Ack` of a `Subscribe` sets every
+    /// notice, since what changed before it was announced on no
+    /// subscribed connection; another request's `Ack` sets none.
+    #[tokio::test]
+    async fn every_subscribe_ack_sets_every_notice() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let mut socket = accepted.recv().await.unwrap();
+        take_all(&stream);
+        let calling = Arc::clone(&stream);
+        let call = tokio::spawn(async move { calling.ok("Chat/get", Op::ListChats).await });
+        let request = next_request(&mut socket).await;
+        let result = AckResult::ListChats {
+            state: "c".to_owned(),
+            chats: Vec::new(),
+        };
+        send(&mut socket, ack(request.id, result)).await;
+        call.await.unwrap().unwrap();
+        assert_eq!(take_all(&stream), []);
+        // The second subscription, from a state other than the one the
+        // first left, is on a new connection.
+        for round in 0..2 {
+            let calling = Arc::clone(&stream);
+            let call = tokio::spawn(async move {
+                calling
+                    .messages_since(None, &BTreeMap::new(), true)
+                    .await
+                    .map(drop)
+            });
+            if round > 0 {
+                socket = accepted.recv().await.unwrap();
+            }
+            let request = next_request(&mut socket).await;
+            assert!(matches!(request.op, Op::Subscribe { .. }), "{request:?}");
+            let result = AckResult::Subscribe {
+                state: "p".to_owned(),
+            };
+            send(&mut socket, ack(request.id, result)).await;
+            call.await.unwrap().unwrap();
+            assert_eq!(take_all(&stream), Notice::ALL);
+        }
+        stream.close().await;
+    }
+
+    /// Invariant I4's two halves: a taken notice stays clear until
+    /// something sets it, and a caller whose list failed sets it again.
+    #[tokio::test]
+    async fn a_notice_taken_stays_clear_until_marked() {
+        let (base, _accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        assert!(stream.take_changed(Notice::KeyPackage));
+        assert!(!stream.take_changed(Notice::KeyPackage));
+        stream.mark_changed(Notice::KeyPackage);
+        assert!(stream.take_changed(Notice::KeyPackage));
+        assert!(!stream.take_changed(Notice::KeyPackage));
+        assert!(stream.take_changed(Notice::Chat), "other kinds untouched");
+        stream.close().await;
+    }
+
     /// Bead mimid-1wgh.177.1.40.2: a call that finds the connection lost
     /// and opens another wakes the sync at once, so the new connection is
     /// subscribed even when the call came through the provider handle
@@ -1223,7 +1451,8 @@ mod tests {
         });
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
-        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, SEED)
+        let notices = Arc::new(Notices::all());
+        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, &notices, SEED)
             .await
             .unwrap();
         let connection = Arc::new(connection);

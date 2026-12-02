@@ -496,6 +496,26 @@ impl ProviderHandle {
         self.stream().barrier().await
     }
 
+    /// Whether the provider announced a change to records of `notice`'s
+    /// kind since the notice was last taken, clearing it. Every notice is
+    /// set when the stream opens and again at each subscription; after
+    /// that, by each `Changed` that names the kind
+    /// (docs/design/binary-live-stream.md §7). Take it before listing the
+    /// kind, and if the list fails, set it again with
+    /// [`ProviderHandle::mark_changed`] (bead mimid-1wgh.177.1.40,
+    /// invariant I4): a change announced while the list is on its way
+    /// sets it again, so the next look lists once more.
+    #[must_use]
+    pub fn take_changed(&self, notice: crate::Notice) -> bool {
+        self.stream().take_changed(notice)
+    }
+
+    /// Sets the notice of `notice`'s kind, as for a list that failed
+    /// ([`ProviderHandle::take_changed`]).
+    pub fn mark_changed(&self, notice: crate::Notice) {
+        self.stream().mark_changed(notice);
+    }
+
     /// Test only (feature `fail-points`): how many requests of `kind` the
     /// agent's stream has sent, by the agent and through every handle.
     #[cfg(feature = "fail-points")]

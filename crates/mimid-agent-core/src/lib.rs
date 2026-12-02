@@ -216,4 +216,4 @@ pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync}
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]
 pub use stream::HeldRequest;
-pub use stream::{RETRY_MAX, RETRY_MIN};
+pub use stream::{Notice, RETRY_MAX, RETRY_MIN};
