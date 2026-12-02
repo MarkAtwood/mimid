@@ -27,7 +27,7 @@
 //!    the Messages created since `since` ([`super::projection`]), then the
 //!    `Ack`; afterwards, on each change-bus event, the `Deliver`s of the
 //!    new Messages and a `Position` (decision mimid-1wgh.75), and a
-//!    `Changed` when the Chat, KeyPackage or Consent state moved.
+//!    `Changed` when the Chat, KeyPackage, Client or Consent state moved.
 //!    `Barrier` is handled there too: the same pass, then its `Ack`
 //!    (decision mimid-1wgh.183). Neither counts toward
 //!    [`MAX_OUTSTANDING`].
@@ -1123,7 +1123,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
             }
         }
         Op::ListConsent => {
-            let consents = consent::Cx::new(store, follower, account);
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
             AckResult::ListConsent {
                 state: consents.state().await.map_err(op_error)?,
                 records: consents
@@ -1142,7 +1142,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
             requested,
             decision,
         } => {
-            let consents = consent::Cx::new(store, follower, account);
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
             let create = consent::NewConsent {
                 requester_uri,
                 target_uri,
@@ -1163,7 +1163,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
             requested,
             decision,
         } => {
-            let consents = consent::Cx::new(store, follower, account);
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
             match consents
                 .update_one(
                     &consent_id,
@@ -1178,7 +1178,7 @@ async fn run(state: &StreamState, account: &Account, op: Op) -> Result<AckResult
             }
         }
         Op::DestroyConsent { consent_id } => {
-            let consents = consent::Cx::new(store, follower, account);
+            let consents = consent::Cx::new(store, follower, &inner.bus, account);
             match consents.destroy_one(&consent_id).await.map_err(op_error)? {
                 Ok(()) => AckResult::Done,
                 Err(error) => return Err(set_error(error)),

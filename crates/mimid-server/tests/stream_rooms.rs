@@ -712,3 +712,102 @@ async fn a_second_client_fetches_the_group_info() {
         );
     }
 }
+
+/// docs/design/binary-live-stream.md §7, the Chat bullet (bead
+/// mimid-1wgh.177.1.40.4): a Chat created, the name of a room the
+/// provider hosts changed, the Chat's accepted record set, and the Chat
+/// unbound each reach a subscribed connection of the account as a
+/// `Changed` naming Chat, with nothing asked on that connection. The
+/// agent lists its Chats only on such a notice, so a change that sends
+/// none is never seen.
+///
+/// Each step has a watcher of its own, subscribed after the step before
+/// has finished, so a late notice of one step cannot stand in for a
+/// missing notice of the next. Waits have no deadline: a provider that
+/// sends no notice hangs the test.
+#[tokio::test]
+async fn every_chat_change_section_7_names_is_pushed() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let watch = || async {
+        let mut watcher = f.live().await;
+        watcher.subscribe(None).await;
+        watcher
+    };
+
+    // A Chat created.
+    let mut watcher = watch().await;
+    let (group_info, tree, room_id, mut group) = group_member(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    watcher.changed("Chat").await;
+
+    // The hosted room's name.
+    let mut watcher = watch().await;
+    let renamed = {
+        let uri = IdentifierUri::new(&room_id).unwrap();
+        RoomMetaData {
+            room_uri: uri.clone(),
+            room_name: Utf8String::new("Renamed".to_owned()).unwrap(),
+            room_descriptions: vec![],
+            room_avatar: uri,
+            room_subject: Utf8String::new(String::new()).unwrap(),
+            room_mood: Utf8String::new(String::new()).unwrap(),
+        }
+        .tls_serialize_detached()
+        .unwrap()
+    };
+    let bundle = group
+        .commit(
+            &alice,
+            &[],
+            &[],
+            &[mimi_mls::member::AppDataUpdate::Update {
+                component_id: ROOM_METADATA,
+                update: renamed,
+            }],
+            rename_apply,
+        )
+        .unwrap();
+    group.merge_pending_commit(&alice).unwrap();
+    let request = update::commit_request(
+        &bundle.commit,
+        None,
+        &bundle.group_info,
+        &group.ratchet_tree().unwrap(),
+    );
+    live.ok(Op::Update {
+        room: room_id.clone(),
+        request,
+    })
+    .await;
+    assert_eq!(f.room_name(&room_id).await, "Renamed");
+    watcher.changed("Chat").await;
+
+    // The accepted record.
+    let mut watcher = watch().await;
+    assert_eq!(
+        live.ok(Op::SetChatAccepted {
+            chat_id,
+            accepted: true,
+        })
+        .await,
+        AckResult::Done
+    );
+    watcher.changed("Chat").await;
+
+    // The Chat unbound.
+    let mut watcher = watch().await;
+    assert_eq!(
+        live.ok(Op::Unbind {
+            room: room_id.clone(),
+        })
+        .await,
+        AckResult::Done
+    );
+    watcher.changed("Chat").await;
+}

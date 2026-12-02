@@ -7,7 +7,10 @@
 //! [`Follower::subscribe_membership`](crate::follower::Follower::subscribe_membership)
 //! (decision mimid-1wgh.12.34), and the KeyPackage changes of
 //! [`KeyPackages::subscribe_changes`](crate::follower::key_packages::KeyPackages::subscribe_changes)
-//! (bead mimid-1wgh.12.40).
+//! (bead mimid-1wgh.12.40). The stream's own operations publish the
+//! changes no follower announces: a Chat created or its accepted record
+//! written, and a Consent record of the account written by its own
+//! request (bead mimid-1wgh.177.1.40.4).
 //!
 //! # Limitations
 //!
@@ -15,6 +18,9 @@
 //!   changes behind loses changes and must recompute every state string.
 //!   A follower announcement lost before it reached the bus is published
 //!   as [`Change::Lagged`].
+//! - A write that reaches the database by another way, such as the admin
+//!   CLI's `danger sql`, publishes nothing: a subscribed connection learns
+//!   of it at the next change that wakes it.
 
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::task::JoinHandle;

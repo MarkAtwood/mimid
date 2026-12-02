@@ -48,6 +48,9 @@ impl Clock for MovingClock {
 struct Fixture {
     _dir: tempfile::TempDir,
     live: Mutex<Live>,
+    /// The stream's base URL and alice's token, for more connections.
+    base: String,
+    token: String,
     key_packages: Arc<KeyPackages>,
     clock: Arc<MovingClock>,
 }
@@ -79,10 +82,13 @@ async fn fixture() -> Fixture {
     )
     .unwrap();
     let base = listener.serve(app);
-    let live = Mutex::new(Live::open(&base, &token.expose_secret()).await);
+    let token = token.expose_secret().to_owned();
+    let live = Mutex::new(Live::open(&base, &token).await);
     Fixture {
         _dir: dir,
         live,
+        base,
+        token,
         key_packages,
         clock,
     }
@@ -241,4 +247,22 @@ async fn an_upload_is_activity() {
     f.advance(DAY);
     assert_eq!(f.sweep().await, 1);
     assert!(f.client_ids().await.is_empty());
+}
+
+/// docs/design/binary-live-stream.md §7, the Client bullet (bead
+/// mimid-1wgh.177.1.40.4): a key the provider unbinds by itself for
+/// being idle (§10) reaches a subscribed connection of the account as a
+/// `Changed` naming Client, and its expired KeyPackage going with it as
+/// one naming KeyPackage, with nothing asked on that connection. The
+/// watcher subscribes after the upload; the wait has no deadline, so a
+/// provider that sends no notice hangs the test.
+#[tokio::test]
+async fn an_idle_unbinding_is_pushed() {
+    let f = fixture().await;
+    f.new_client(DAY).await;
+    f.advance(3 * DAY + DAY / 2);
+    let mut watcher = Live::open(&f.base, &f.token).await;
+    watcher.subscribe(None).await;
+    assert_eq!(f.sweep().await, 1);
+    watcher.changed_all(&["Client", "KeyPackage"]).await;
 }

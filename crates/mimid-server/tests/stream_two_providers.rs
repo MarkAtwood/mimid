@@ -552,6 +552,13 @@ async fn two_providers_over_the_stream_only() {
     alice_client.assert_empty().await;
 
     // 3. Epoch 2: FetchKeyMaterial at a, which asks b; then the Add.
+    // binary-live-stream.md §7 (bead mimid-1wgh.177.1.40.4): the
+    // KeyPackage b hands out to a's request reaches bob's subscribed
+    // connection as a Changed naming KeyPackage, and the Chat his Welcome
+    // makes as one naming Chat. Each has a watcher subscribed before it
+    // and after the step before.
+    let mut bob_watch = bob_client.live().await;
+    bob_watch.subscribe(None).await;
     let request = key_packages::request(&Ask {
         requesting_user: text(ALICE),
         credential_identity: text(ALICE),
@@ -579,6 +586,9 @@ async fn two_providers_over_the_stream_only() {
     };
     let key_package = key_package.tls_serialize_detached().unwrap();
     assert_eq!(key_package, bob_key_package, "served verbatim, a -> b");
+    bob_watch.changed("KeyPackage").await;
+    let mut bob_watch = bob_client.live().await;
+    bob_watch.subscribe(None).await;
     let bundle = alice_group
         .commit(
             &alice,
@@ -613,6 +623,7 @@ async fn two_providers_over_the_stream_only() {
     else {
         panic!("bob's first Message is not his Welcome: {message:?}");
     };
+    bob_watch.changed("Chat").await;
     let mut bob_group = Member::join_welcome(
         &bob,
         welcome.as_bytes(),
@@ -736,6 +747,10 @@ async fn two_providers_over_the_stream_only() {
     }
 
     // 5. Epoch 3: bob's second client joins by external Commit through b.
+    // §7: the key the accepted Commit binds reaches bob's subscribed
+    // connection as a Changed naming Client.
+    let mut bob_watch = bob_client.live().await;
+    bob_watch.subscribe(None).await;
     let requester = Requester::new(BOB);
     let (status, response) = bob_client
         .group_info(&room_id, requester.request(None))
@@ -771,6 +786,7 @@ async fn two_providers_over_the_stream_only() {
     // first processes it, and the second, which sent it, already merged it.
     let stored = bob_client.next().await;
     assert_eq!(commit_bytes(&stored), join.commit_bundle.commit);
+    bob_watch.changed("Client").await;
     commit(&bob, &mut bob_group, &stored, no_components);
     assert_agreement(
         &hub,

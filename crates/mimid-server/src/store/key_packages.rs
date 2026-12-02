@@ -395,6 +395,25 @@ impl Store {
                     .bind(claimed_at)
                     .execute(&mut *tx)
                     .await?;
+                    if candidate.last_resort {
+                        // A last-resort KeyPackage stays stored, so no
+                        // trigger logs its hand-out, which must still move
+                        // the owner's KeyPackage state so the client
+                        // publishes more (binary-live-stream.md §7, §9.4;
+                        // bead mimid-1wgh.177.1.40.4). Logged as removed
+                        // and stored again: an update.
+                        for destroyed in [1, 0] {
+                            sqlx::query(
+                                "INSERT INTO key_package_change (user_uri, ref, destroyed) \
+                                 SELECT user_uri, ?, ? FROM client WHERE client_id = ?",
+                            )
+                            .bind(candidate.reference)
+                            .bind(destroyed)
+                            .bind(candidate.client_id)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
                     pick = Some(index);
                     break;
                 }
