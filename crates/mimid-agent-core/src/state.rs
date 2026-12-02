@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
 use crate::journal::Journaled;
+use crate::provider::MAX_SENT;
 
 /// The database in the state directory.
 /// It was `agent.sqlite` until Mark's decision of 2026-11-21
@@ -155,6 +156,20 @@ pub(crate) enum Handled {
     Id(String),
 }
 
+/// One Message in [`State::own_ids`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum OwnId {
+    /// The Message `id` stored for what this device sent to `room`: of
+    /// the Chat bound to that room.
+    InRoom { room: String, id: String },
+    /// A bare id, as a state saved before bead mimid-1wgh.177.1.43 holds
+    /// it: this device's in whichever Chat has a Message of that id.
+    /// mimid's provider gives ids unique across the provider, so for it
+    /// this matched one Message, and still does.
+    Id(String),
+}
+
 /// The `agent_state` row. Holds no private key: those are in OpenMLS's
 /// tables only.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,11 +236,15 @@ pub(crate) struct State {
     /// before each one leaves.
     #[serde(default)]
     pub sent: Vec<u64>,
-    /// The ids of the Messages the provider stored for what this device
-    /// sent (`messageIds`, findings log F18), newest last: skipped when
-    /// receiving, before the digests are looked at.
+    /// The Messages the provider stored for what this device sent
+    /// (`messageIds`, findings log F18), each with the room it was sent
+    /// to, newest last: skipped when receiving, before the digests are
+    /// looked at. A `messageId` is unique within its Chat only, so an id
+    /// is this device's in the Chat bound to its room only
+    /// (docs/design/binary-live-stream.md §6.1 rule 7, §6.7; bead
+    /// mimid-1wgh.177.1.43). Read through [`State::is_own_id`].
     #[serde(default)]
-    pub own_ids: Vec<String>,
+    pub own_ids: Vec<OwnId>,
     /// Per Chat id, the id of the last Message handled in it: a Message
     /// whose id does not sort after it is handled already (ids sort in
     /// the order they were stored, findings log F2), and after
@@ -323,6 +342,28 @@ impl State {
             chat: chat.to_owned(),
             id: id.to_owned(),
         });
+    }
+
+    /// Whether the Message `id`, of a Chat bound to `room` (none when
+    /// the Chat is bound to no room this device knows), is in
+    /// [`State::own_ids`].
+    pub fn is_own_id(&self, room: Option<&str>, id: &str) -> bool {
+        self.own_ids.iter().any(|own| match own {
+            OwnId::InRoom { room: r, id: i } => Some(r.as_str()) == room && i == id,
+            OwnId::Id(i) => i == id,
+        })
+    }
+
+    /// Records `ids`, the Messages the provider stored for what this
+    /// device sent to `room`, in [`State::own_ids`], keeping the newest
+    /// [`MAX_SENT`].
+    pub fn remember_own_ids(&mut self, room: &str, ids: &[String]) {
+        self.own_ids.extend(ids.iter().map(|id| OwnId::InRoom {
+            room: room.to_owned(),
+            id: id.clone(),
+        }));
+        let excess = self.own_ids.len().saturating_sub(MAX_SENT);
+        self.own_ids.drain(..excess);
     }
 
     /// Adds an invite under the next number, and returns that number.
@@ -1250,6 +1291,68 @@ mod tests {
         let loaded: State = serde_json::from_value(record).unwrap();
         assert!(loaded.was_handled("C1", "M0") && loaded.was_handled("C9", "M0"));
         assert!(loaded.was_handled("C1", "M1") && !loaded.was_handled("C9", "M1"));
+    }
+
+    /// Bead mimid-1wgh.177.1.43 (follow-up to clean-room finding S8): a
+    /// `messageId` is unique within its Chat only, and §6.7 of
+    /// docs/design/binary-live-stream.md pairs an `Ack`'s `messageIds`
+    /// with the Chat bound to the request's room. A Message of another
+    /// Chat with the id of one this device sent is not its own.
+    #[test]
+    fn an_own_message_id_is_own_in_its_room_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        state.remember_own_ids("R1", &["M1".to_owned()]);
+        assert!(state.is_own_id(Some("R1"), "M1"));
+        assert!(!state.is_own_id(Some("R2"), "M1"), "another Chat's M1");
+        assert!(
+            !state.is_own_id(None, "M1"),
+            "a Chat bound to no known room"
+        );
+        assert!(!state.is_own_id(Some("R1"), "M2"));
+    }
+
+    /// Bead mimid-1wgh.177.1.43: the newest [`MAX_SENT`] ids are kept.
+    #[test]
+    fn own_message_ids_keep_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        let ids: Vec<String> = (0..=MAX_SENT).map(|i| format!("M{i}")).collect();
+        state.remember_own_ids("R1", &ids);
+        assert_eq!(state.own_ids.len(), MAX_SENT);
+        assert!(!state.is_own_id(Some("R1"), "M0"), "the oldest is dropped");
+        assert!(state.is_own_id(Some("R1"), &format!("M{MAX_SENT}")));
+    }
+
+    /// Bead mimid-1wgh.177.1.43: a state saved when `own_ids` held bare
+    /// ids still loads, and each such id counts as own in any Chat, which
+    /// is what it meant then; what is saved now carries the room.
+    #[test]
+    fn a_state_with_own_ids_of_no_room_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        state.remember_own_ids("R1", &["M1".to_owned()]);
+        let mut record: serde_json::Value =
+            serde_json::from_str(&record_of(&state).unwrap()).unwrap();
+        assert_eq!(
+            record["own_ids"],
+            serde_json::json!([{"room": "R1", "id": "M1"}]),
+            "saved with its room"
+        );
+        record["own_ids"] = serde_json::json!(["M0", {"room": "R1", "id": "M1"}]);
+        let loaded: State = serde_json::from_value(record).unwrap();
+        assert!(loaded.is_own_id(Some("R1"), "M0") && loaded.is_own_id(Some("R9"), "M0"));
+        assert!(loaded.is_own_id(None, "M0"));
+        assert!(loaded.is_own_id(Some("R1"), "M1") && !loaded.is_own_id(Some("R9"), "M1"));
     }
 
     #[test]

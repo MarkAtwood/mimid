@@ -45,7 +45,7 @@ use crate::frank::{self, VerifiedFrank};
 use crate::journal::{self, Journaled, Receipt};
 use crate::media::MediaSecret;
 use crate::outbox;
-use crate::provider::{Accepted, ConsentRecord, Fetched, MAX_SENT, Provider};
+use crate::provider::{Accepted, ConsentRecord, Fetched, Provider};
 use crate::state::{Held, Room, RoomStatus, State, StateDir};
 use crate::uri::{normalized_uri, user_uri_domain};
 use mimi_protocol::components::apply_commit_op;
@@ -4054,14 +4054,18 @@ impl Agent {
     ) -> Result<Option<(String, u32, usize)>, AgentError> {
         let mut events = Vec::new();
         // This device's own message or handshake: by the id the provider
-        // named when it accepted it (findings log F18), else by digest.
-        let own = self.state.own_ids.iter().any(|own| own == id) || self.provider.is_own(body);
+        // named when it accepted it (findings log F18), in the Chat bound
+        // to the room it was sent to (binary-live-stream.md §6.7), else by
+        // digest.
+        let chat_room = self.chat_rooms.get(chat).cloned().flatten();
+        let own = self.state.is_own_id(chat_room.as_deref(), id) || self.provider.is_own(body);
         if !own {
             match FanoutMessage::decode_all(body) {
                 Ok(fanouts) if !fanouts.is_empty() => {
                     for (i, fanout) in fanouts.into_iter().enumerate().skip(from) {
-                        let chat_room = self.chat_rooms.get(chat).cloned().flatten();
-                        if let Some((room, leaf)) = self.incoming(fanout, chat_room, &mut events) {
+                        if let Some((room, leaf)) =
+                            self.incoming(fanout, chat_room.clone(), &mut events)
+                        {
                             self.deliver(events);
                             self.state.in_progress = Some((id.to_owned(), i + 1));
                             self.save()?;
@@ -4654,7 +4658,7 @@ impl Agent {
                 description: format!("a message this device sent cannot be read back: {why}"),
             }]),
         }
-        self.remember_ids(&accepted.message_ids);
+        self.remember_ids(room, &accepted.message_ids);
         self.drop_outbox(entry)
     }
 
@@ -4709,7 +4713,7 @@ impl Agent {
             });
         }
         self.deliver(events);
-        self.remember_ids(ids);
+        self.remember_ids(room, ids);
         self.drop_outbox(entry)
     }
 
@@ -4766,7 +4770,7 @@ impl Agent {
                 )));
             }
         }
-        self.remember_ids(ids);
+        self.remember_ids(room, ids);
         self.drop_outbox(entry.id)
     }
 
@@ -4835,12 +4839,11 @@ impl Agent {
     }
 
     /// Keeps `ids`, the Messages the provider stored for something this
-    /// device sent (findings log F18), so that receiving skips them; the
-    /// newest [`MAX_SENT`] are kept.
-    fn remember_ids(&mut self, ids: &[String]) {
-        self.state.own_ids.extend(ids.iter().cloned());
-        let excess = self.state.own_ids.len().saturating_sub(MAX_SENT);
-        self.state.own_ids.drain(..excess);
+    /// device sent to `room` (findings log F18), so that receiving skips
+    /// them in the Chat bound to `room`; the newest
+    /// [`MAX_SENT`](crate::provider::MAX_SENT) are kept.
+    fn remember_ids(&mut self, room: &str, ids: &[String]) {
+        self.state.remember_own_ids(room, ids);
     }
 
     /// Fails once at `point` if [`Agent::fail_next`] asked for it.
