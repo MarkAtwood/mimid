@@ -1,31 +1,52 @@
-//! How long a user's send waits for the agent behind a sync (bead
-//! mimid-1wgh.177.1.14): a measurement, not a check, so it is
-//! `#[ignore]`d and prints its numbers. Run it with
+//! How long a user's send waits for the agent behind the work that holds
+//! it (beads mimid-1wgh.177.1.14, mimid-1wgh.177.1.40.1): a measurement,
+//! not a check, so it is `#[ignore]`d and prints its numbers. Run it with
 //!
 //! ```text
-//! cargo test -p mimid-agent-store --test lock_latency -- --ignored --nocapture
+//! cargo test -p mimid-agent-store --all-features --test lock_latency -- --ignored --nocapture
 //! ```
 //!
-//! bob is a store over his agent, with its database; alice a plain agent
-//! in a room with him. alice sends `pending` messages, bob's sync starts,
-//! and once the sync holds bob's agent a send of bob's is timed. bob's
-//! agent reaches the server through a proxy that holds each chunk the
-//! server sends for `delay`, a provider that far away, so the share of a
-//! sync that waits on the network shows against the share that is
+//! bob is a store over his agent, with its database and a blob store;
+//! alice a plain agent in a room with him. bob's agent reaches the server
+//! through a proxy that models a link: each chunk the server sends is
+//! held for the link's latency, and with a bandwidth set, chunks in either
+//! direction leave no faster than that many bytes a second. So the share
+//! of the work that waits on the network shows against the share that is
 //! decryption and SQLite.
+//!
+//! For each link, each case starts some work of bob's that takes his
+//! agent, waits until it holds the agent, and times a send of bob's
+//! behind it, [`SAMPLES`] times; the table gives min, median and max of
+//! the work's own duration and of the send's. The cases:
+//!
+//! - a send with nothing in its way;
+//! - behind an idle sync: nothing new arrived;
+//! - behind a KeyPackage top-up ([`runner::top_up_key_packages`]) with
+//!   [`MISSING_KEY_PACKAGES`] missing from its target;
+//! - behind a sync that receives [`PENDING`] text messages;
+//! - behind a sync that receives one message with an attachment of
+//!   [`ATTACHMENT_LEN`] octets;
+//! - behind a sync that retries one attachment of [`ATTACHMENT_LEN`]
+//!   octets: an entry put straight into the store's pending list, due at
+//!   once, for a blob put straight into the server's store, which is what
+//!   a failed first fetch would have left.
 
 #![forbid(unsafe_code)]
 
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use mimid_agent_core::{Agent, AgentConfig, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, HostOptions, OutgoingAttachment};
 use mimid_agent_store::action::SendOptions;
-use mimid_agent_store::{InvitePolicy, Store};
+use mimid_agent_store::blobs::BlobStore;
+use mimid_agent_store::record::Key;
+use mimid_agent_store::retry::PendingAttachment;
+use mimid_agent_store::{InvitePolicy, Store, runner};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -35,16 +56,64 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
+use mimid_server::store::BlobQuota;
 use mimid_server::stream::{self, StreamOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
 
+/// Samples per case.
+const SAMPLES: usize = 5;
+
+/// The attachment received or retried: 4 MiB.
+const ATTACHMENT_LEN: usize = 4 * 1024 * 1024;
+
+/// Text messages waiting for the sync of that case.
+const PENDING: usize = 20;
+
+/// KeyPackages the top-up is short of its target.
+const MISSING_KEY_PACKAGES: u32 = 4;
+
+/// The most tries at catching the work while it holds the agent.
+const CATCH_TRIES: usize = 50;
+
+/// What the proxy between bob's agent and the server models.
+#[derive(Clone, Copy)]
+struct Link {
+    /// Added to everything the server sends.
+    latency: Duration,
+    /// Octets a second in each direction; `None` for no limit.
+    bandwidth: Option<u64>,
+}
+
+impl Link {
+    fn describe(self) -> String {
+        let bandwidth = self.bandwidth.map_or_else(
+            || "unlimited".to_owned(),
+            |b| {
+                #[allow(clippy::cast_precision_loss)]
+                let mbit = b as f64 * 8.0 / 1e6;
+                format!("{b} B/s ({mbit} Mbit/s) each way")
+            },
+        );
+        format!(
+            "latency {} ms (server to agent), bandwidth {bandwidth}",
+            self.latency.as_millis()
+        )
+    }
+
+    fn is_direct(self) -> bool {
+        self.latency.is_zero() && self.bandwidth.is_none()
+    }
+}
+
 struct Server {
     base: String,
     addr: std::net::SocketAddr,
     tokens: BTreeMap<&'static str, String>,
+    accounts: BTreeMap<&'static str, String>,
+    store: mimid_server::store::Store,
     changes: common::Changes,
 }
 
@@ -90,14 +159,16 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         .set_relay(Relay::new(Arc::clone(&hub), peers()))
         .unwrap();
     let mut tokens = BTreeMap::new();
+    let mut accounts = BTreeMap::new();
     for user in users {
         let account = store.create_account(&domain, user, 1).await.unwrap();
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
+        accounts.insert(*user, account);
     }
     let stream_routes = stream::router(
         &base,
-        store,
+        store.clone(),
         Arc::clone(&hub),
         Arc::clone(&follower),
         StreamOptions::default(),
@@ -110,15 +181,65 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         base: base_text,
         addr,
         tokens,
+        accounts,
+        store,
         changes,
     }
 }
 
-/// A TCP proxy to `target` that passes what the client sends at once and
-/// what the server sends `delay` after it arrived, in order: `delay` of
-/// latency on every answer, with no limit on how many are in flight.
-/// Its base URL.
-async fn slow_proxy(target: std::net::SocketAddr, delay: Duration) -> String {
+/// Copies `from` to `to` as a link would: a chunk read at `t` starts out
+/// once the chunks before it have gone, takes `len / bandwidth` to go,
+/// and arrives `latency` after that, in order. Reads are not slowed, so
+/// the sender never waits on the link: a queue that grows without bound,
+/// which a measurement of the receiver's side does not mind.
+fn shaped_pipe(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    latency: Duration,
+    bandwidth: Option<u64>,
+) {
+    let (send, mut receive) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        // Small enough that a short answer queued behind a long one waits
+        // little more than the long one's own transfer.
+        let mut buffer = vec![0u8; 16 * 1024];
+        let mut link_free = tokio::time::Instant::now();
+        loop {
+            match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    let now = tokio::time::Instant::now();
+                    let gone = match bandwidth {
+                        None => now,
+                        Some(rate) => {
+                            #[allow(clippy::cast_precision_loss)]
+                            let transfer = Duration::from_secs_f64(n as f64 / rate as f64);
+                            link_free = link_free.max(now) + transfer;
+                            link_free
+                        }
+                    };
+                    if send.send((gone + latency, buffer[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((due, bytes)) = receive.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+        let _ = to.shutdown().await;
+    });
+}
+
+/// A TCP proxy to `target` that models `link`: the latency on what the
+/// server sends, the bandwidth both ways. Its base URL.
+async fn slow_proxy(target: std::net::SocketAddr, link: Link) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -129,37 +250,10 @@ async fn slow_proxy(target: std::net::SocketAddr, delay: Duration) -> String {
             let Ok(server) = tokio::net::TcpStream::connect(target).await else {
                 return;
             };
-            let (mut client_read, mut client_write) = client.into_split();
-            let (mut server_read, mut server_write) = server.into_split();
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut client_read, &mut server_write).await;
-                let _ = server_write.shutdown().await;
-            });
-            let (send, mut receive) =
-                tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
-            tokio::spawn(async move {
-                let mut buffer = vec![0u8; 64 * 1024];
-                loop {
-                    match server_read.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(n) => {
-                            let due = tokio::time::Instant::now() + delay;
-                            if send.send((due, buffer[..n].to_vec())).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-            tokio::spawn(async move {
-                while let Some((due, bytes)) = receive.recv().await {
-                    tokio::time::sleep_until(due).await;
-                    if client_write.write_all(&bytes).await.is_err() {
-                        return;
-                    }
-                }
-                let _ = client_write.shutdown().await;
-            });
+            let (client_read, client_write) = client.into_split();
+            let (server_read, server_write) = server.into_split();
+            shaped_pipe(client_read, server_write, Duration::ZERO, link.bandwidth);
+            shaped_pipe(server_read, client_write, link.latency, link.bandwidth);
         }
     });
     format!("http://{addr}")
@@ -193,112 +287,365 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// One scenario: `pending` messages from alice, bob's agent `delay` from
-/// its server.
-async fn scenario(delay: Duration, pending: usize) {
-    let dir = tempfile::tempdir().unwrap();
-    let server = server(dir.path(), &[ALICE, BOB]).await;
-    let bob_url = if delay.is_zero() {
-        server.base.clone()
-    } else {
-        slow_proxy(server.addr, delay).await
-    };
-    let mut alice = agent(&server.base, &server.tokens[ALICE], ALICE, dir.path()).await;
-    let bob = Store::new(
-        agent(&bob_url, &server.tokens[BOB], BOB, dir.path()).await,
-        InvitePolicy::Any,
-    );
-    bob.open_database().unwrap();
-    bob.agent()
-        .lock()
-        .await
-        .publish_key_packages(4)
-        .await
-        .unwrap();
-    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
-    alice.invite(&room, BOB).await.unwrap();
-    until_store(&bob, &server.changes, |s| {
-        s.state().room_of_uri(&room).is_some()
-    })
-    .await;
-    let key = bob.state().room_of_uri(&room).cloned().unwrap();
-    // Settle: a sync that brings nothing.
-    bob.sync().await.unwrap();
+/// `len` octets that differ from those of another `seed`.
+fn content(len: usize, seed: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    bytes[..8].copy_from_slice(&(seed as u64).to_be_bytes());
+    bytes
+}
 
-    // A send with nothing in its way.
-    let start = Instant::now();
-    bob.send_message(bob.new_key(), &key, "alone", &[], &SendOptions::new())
-        .await
-        .unwrap();
-    let alone = start.elapsed();
-
-    // The network parts of a sync, one at a time, under the agent.
-    let start = Instant::now();
-    bob.agent().lock().await.join_own_rooms().await.unwrap();
-    let own_rooms = start.elapsed();
-    let start = Instant::now();
-    mimid_agent_store::runner::top_up_key_packages(&mut *bob.agent().lock().await, 4).await;
-    let top_up = start.elapsed();
-    let start = Instant::now();
-    bob.sync().await.unwrap();
-    let idle_sync = start.elapsed();
-
-    for i in 0..pending {
-        alice.send_text(&room, &format!("m{i}")).await.unwrap();
+/// min / median / max in milliseconds, or a dash for no samples.
+fn spread(samples: &mut [Duration]) -> String {
+    if samples.is_empty() {
+        return format!("{:>26}", "-");
     }
-    // Every one of them delivered to bob's stream before the sync, so
-    // the sync handles them all: bob's agent is on the same server, and
-    // the stream's Deliver of the last comes after the earlier ones.
-    tokio::time::sleep(Duration::from_millis(200) + delay * 2).await;
+    samples.sort();
+    format!(
+        "{:>8.1} {:>8.1} {:>8.1}",
+        ms(samples[0]),
+        ms(samples[samples.len() / 2]),
+        ms(samples[samples.len() - 1])
+    )
+}
 
-    let sync_bob = Arc::new(bob);
-    let syncing = {
-        let bob = Arc::clone(&sync_bob);
-        tokio::spawn(async move {
-            let start = Instant::now();
-            let report = bob.sync().await.unwrap();
-            (start.elapsed(), report.messages)
-        })
-    };
-    // Once the sync holds the agent.
-    while sync_bob.agent().try_lock().is_ok() {
-        tokio::task::yield_now().await;
-    }
-    let start = Instant::now();
-    sync_bob
-        .send_message(
-            sync_bob.new_key(),
-            &key,
-            "behind a sync",
-            &[],
-            &SendOptions::new(),
+/// One row of the table.
+#[derive(Default)]
+struct Row {
+    work: Vec<Duration>,
+    send: Vec<Duration>,
+    /// Samples given up because the work never held the agent while
+    /// looked at.
+    missed: usize,
+}
+
+/// Everything a case needs.
+struct Bench {
+    bob: Arc<Store>,
+    alice: Agent,
+    room: String,
+    key: Key,
+    link: Link,
+    server: Server,
+}
+
+impl Bench {
+    async fn new(dir: &Path, link: Link) -> Self {
+        let server = server(dir, &[ALICE, BOB]).await;
+        let bob_url = if link.is_direct() {
+            server.base.clone()
+        } else {
+            slow_proxy(server.addr, link).await
+        };
+        let mut alice = agent(&server.base, &server.tokens[ALICE], ALICE, dir).await;
+        let blobs = BlobStore::open(dir.join("bob-blobs")).unwrap();
+        let bob = Store::new(
+            agent(&bob_url, &server.tokens[BOB], BOB, dir).await,
+            InvitePolicy::Any,
         )
-        .await
-        .unwrap();
-    let behind = start.elapsed();
-    let (sync_took, handled) = syncing.await.unwrap();
+        .with_blobs(blobs);
+        bob.open_database().unwrap();
+        bob.agent()
+            .lock()
+            .await
+            .publish_key_packages(4)
+            .await
+            .unwrap();
+        let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+        alice.invite(&room, BOB).await.unwrap();
+        until_store(&bob, &server.changes, |s| {
+            s.state().room_of_uri(&room).is_some()
+        })
+        .await;
+        let key = bob.state().room_of_uri(&room).cloned().unwrap();
+        bob.sync().await.unwrap();
+        Self {
+            bob: Arc::new(bob),
+            alice,
+            room,
+            key,
+            link,
+            server,
+        }
+    }
+
+    /// A sync that brings nothing new, so the next case starts clean.
+    async fn settle(&self) {
+        self.bob.sync().await.unwrap();
+        self.bob.sync().await.unwrap();
+    }
+
+    /// Until what alice just sent reached bob's stream: bob's agent is on
+    /// the same server, and the stream's Deliver comes after the hub
+    /// accepted it.
+    async fn let_deliver(&self) {
+        tokio::time::sleep(Duration::from_millis(200) + self.link.latency * 2).await;
+    }
+
+    async fn send(&self, text: &str) -> Duration {
+        let start = Instant::now();
+        self.bob
+            .send_message(
+                self.bob.new_key(),
+                &self.key,
+                text,
+                &[],
+                &SendOptions::new(),
+            )
+            .await
+            .unwrap();
+        start.elapsed()
+    }
+
+    /// Starts `work`, and once it holds bob's agent times a send; the
+    /// work's duration and the send's, or `None` if the work ended before
+    /// it was seen holding the agent.
+    async fn behind<F>(&self, work: F) -> Option<(Duration, Duration)>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let task = tokio::spawn(async move {
+            let start = Instant::now();
+            work.await;
+            start.elapsed()
+        });
+        loop {
+            if self.bob.agent().try_lock().is_err() {
+                break;
+            }
+            if task.is_finished() {
+                task.await.unwrap();
+                return None;
+            }
+            tokio::task::yield_now().await;
+        }
+        let send = self.send("behind").await;
+        let work = task.await.unwrap();
+        Some((work, send))
+    }
+
+    /// [`Bench::behind`] until it catches the work, preparing each try
+    /// with `prepare` and building the work with `work`.
+    async fn sample<P, W, F>(&mut self, row: &mut Row, mut prepare: P, work: W)
+    where
+        P: AsyncFnMut(&mut Self),
+        W: Fn(&Self) -> F,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        for _ in 0..CATCH_TRIES {
+            self.settle().await;
+            prepare(self).await;
+            if let Some((took, send)) = self.behind(work(self)).await {
+                row.work.push(took);
+                row.send.push(send);
+                return;
+            }
+            row.missed += 1;
+        }
+    }
+
+    fn sync_work(
+        &self,
+        check: fn(&mimid_agent_store::SyncReport),
+    ) -> impl Future<Output = ()> + Send + 'static + use<> {
+        let bob = Arc::clone(&self.bob);
+        async move {
+            let report = bob.sync().await.unwrap();
+            check(&report);
+        }
+    }
+
+    /// Puts a blob of [`ATTACHMENT_LEN`] octets, sealed, into alice's
+    /// account at the server, and an entry for it into bob's pending
+    /// list, due now, against a message of bob's that has an attachment.
+    async fn pending_attachment(&mut self, seed: usize) {
+        let sealed = mimid_agent_core::asset::seal(&content(ATTACHMENT_LEN, seed)).unwrap();
+        let blob_id = self
+            .server
+            .store
+            .insert_blob(
+                &self.server.accounts[ALICE],
+                "application/octet-stream",
+                &sealed.stored,
+                mimid_agent_store::sync::now_ms(),
+                BlobQuota::default(),
+            )
+            .await
+            .unwrap();
+        let url = format!("{}/assets/{}", self.server.base, blob_id.as_str());
+        let part = sealed.part(
+            url,
+            "application/octet-stream".to_owned(),
+            "retried.bin".to_owned(),
+            String::new(),
+            0,
+        );
+        let mut state = self.bob.state();
+        let message = state
+            .messages
+            .iter()
+            .find(|(_, m)| !m.attachments.is_empty())
+            .map(|(k, _)| k.clone())
+            .expect("a message with an attachment, from the case before");
+        let mut entry = PendingAttachment::new(message, self.room.clone(), 1, &part);
+        entry.next_try = 0;
+        state.pending_attachments.push(entry);
+    }
+}
+
+/// Every case on `link`, printed as a table.
+async fn measure(link: Link) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bench = Bench::new(dir.path(), link).await;
+    let mut rows: Vec<(String, Row)> = Vec::new();
+
+    let mut row = Row::default();
+    for _ in 0..SAMPLES {
+        bench.settle().await;
+        row.send.push(bench.send("alone").await);
+    }
+    rows.push(("send alone".to_owned(), row));
+
+    let mut row = Row::default();
+    for _ in 0..SAMPLES {
+        bench
+            .sample(
+                &mut row,
+                async |_| {},
+                |b| {
+                    b.sync_work(|r| {
+                        assert_eq!(r.messages, 0, "an idle sync received {}", r.messages);
+                    })
+                },
+            )
+            .await;
+    }
+    rows.push(("behind an idle sync".to_owned(), row));
+
+    let mut row = Row::default();
+    for _ in 0..SAMPLES {
+        bench
+            .sample(
+                &mut row,
+                async |_| {},
+                |b| {
+                    let bob = Arc::clone(&b.bob);
+                    async move {
+                        let mut agent = bob.agent().lock().await;
+                        let target = agent.key_packages_outstanding() + MISSING_KEY_PACKAGES;
+                        runner::top_up_key_packages(&mut agent, target).await;
+                        assert_eq!(agent.key_packages_outstanding(), target);
+                    }
+                },
+            )
+            .await;
+    }
+    rows.push((
+        format!("behind a top-up, {MISSING_KEY_PACKAGES} KeyPackages missing"),
+        row,
+    ));
+
+    let mut row = Row::default();
+    for _ in 0..SAMPLES {
+        bench
+            .sample(
+                &mut row,
+                async |b| {
+                    for i in 0..PENDING {
+                        b.alice.send_text(&b.room, &format!("m{i}")).await.unwrap();
+                    }
+                    b.let_deliver().await;
+                },
+                |b| {
+                    b.sync_work(|r| {
+                        assert_eq!(r.messages, PENDING, "problems: {:?}", r.problems);
+                    })
+                },
+            )
+            .await;
+    }
+    rows.push((format!("behind a sync of {PENDING} messages"), row));
+
+    let mib = ATTACHMENT_LEN / (1024 * 1024);
+    let mut row = Row::default();
+    for i in 0..SAMPLES {
+        bench
+            .sample(
+                &mut row,
+                async |b| {
+                    let file = OutgoingAttachment {
+                        content: content(ATTACHMENT_LEN, i),
+                        content_type: "application/octet-stream".to_owned(),
+                        filename: "f.bin".to_owned(),
+                    };
+                    b.alice.send_message(&b.room, "", &[file]).await.unwrap();
+                    b.let_deliver().await;
+                },
+                |b| {
+                    b.sync_work(|r| {
+                        assert_eq!(r.messages, 1);
+                        assert!(r.problems.is_empty(), "problems: {:?}", r.problems);
+                    })
+                },
+            )
+            .await;
+    }
+    rows.push((
+        format!("behind a sync receiving a {mib} MiB attachment"),
+        row,
+    ));
+
+    let mut row = Row::default();
+    for i in 0..SAMPLES {
+        bench
+            .sample(
+                &mut row,
+                async |b| b.pending_attachment(SAMPLES + i).await,
+                |b| {
+                    b.sync_work(|r| {
+                        assert_eq!(r.attachments_retried, 1, "problems: {:?}", r.problems);
+                    })
+                },
+            )
+            .await;
+    }
+    assert_eq!(bench.bob.pending_attachments(), 0);
+    rows.push((format!("behind a retry of a {mib} MiB attachment"), row));
+
+    println!();
+    println!("link: {}; {SAMPLES} samples", link.describe());
     println!(
-        "delay {:>3} ms, pending {:>3}: send alone {:>7.1} ms | join_own_rooms {:>6.1} ms | \
-         top-up {:>6.1} ms | idle sync {:>6.1} ms | sync of {:>3} messages {:>7.1} ms | \
-         send behind it {:>7.1} ms",
-        delay.as_millis(),
-        pending,
-        ms(alone),
-        ms(own_rooms),
-        ms(top_up),
-        ms(idle_sync),
-        handled,
-        ms(sync_took),
-        ms(behind),
+        "{:<46} | {:^26} | {:^26} | missed",
+        "case", "work ms min/med/max", "send ms min/med/max"
     );
+    println!("{}", "-".repeat(46 + 3 + 26 + 3 + 26 + 9));
+    for (name, mut row) in rows {
+        println!(
+            "{name:<46} | {} | {} | {}",
+            spread(&mut row.work),
+            spread(&mut row.send),
+            row.missed
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement; run with --ignored --nocapture"]
-async fn send_latency_behind_a_sync() {
-    for delay in [Duration::ZERO, Duration::from_millis(50)] {
-        for pending in [0, 20, 100] {
-            scenario(delay, pending).await;
-        }
+async fn send_latency_behind_the_agent_lock() {
+    for link in [
+        Link {
+            latency: Duration::ZERO,
+            bandwidth: None,
+        },
+        Link {
+            latency: Duration::from_millis(50),
+            bandwidth: None,
+        },
+        // 20 Mbit/s.
+        Link {
+            latency: Duration::from_millis(50),
+            bandwidth: Some(2_500_000),
+        },
+    ] {
+        measure(link).await;
     }
 }
