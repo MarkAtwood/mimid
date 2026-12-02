@@ -473,10 +473,21 @@ async fn a_message_past_its_time_is_not_stored_or_restored() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let pair = pair(&server, dir.path()).await;
 
-    // The clock is the event here: the message is due 1.2 seconds from
-    // now, and the point is that its time has passed when bob syncs.
-    // One sleep to past that time, not a loop around it.
-    let due = now_ms() + 1_200;
+    // The clock is the event here: the point is that the message's time
+    // has passed when bob syncs. One sleep to past that time, not a loop
+    // around it; bob does not sync before it, so however long the wait,
+    // "late" cannot be stored in time.
+    //
+    // alice must still send it before its time, so the time is set from
+    // how long a send of hers took: four of those, at least two seconds,
+    // rounded up to the whole second that is sent. A fixed 1.2 s, which
+    // the store cuts down to the second, left as little as 0.2 s, which a
+    // loaded machine overran and the send was refused as in the past
+    // (bead mimid-1wgh.177.1.36).
+    let started = now_ms();
+    send(&pair, "first", MessageExpiry::default()).await;
+    let took = now_ms().saturating_sub(started);
+    let due = (now_ms() + (4 * took).max(2_000)).div_ceil(1000) * 1000;
     send(&pair, "late", at(due)).await;
     tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 1)).await;
     sync_until_skipped(&pair.bob, &pair.changes, "expiry had passed").await;
