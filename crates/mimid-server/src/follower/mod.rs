@@ -706,8 +706,8 @@ pub enum FollowerError {
     /// A consent entry breaks protocol-07 §5.7 (decision mimid-1wgh.7.37).
     #[error("consent entry refused")]
     ConsentRefused(#[source] consent::ConsentViolation),
-    /// The local user a consent entry names has no client here (decision
-    /// mimid-1wgh.7.36).
+    /// The local user a consent entry names has neither an account nor a
+    /// client here (decision mimid-1wgh.7.36; bead mimid-1wgh.177.1.28).
     #[error("unknown local user")]
     UnknownUser,
     /// The identifierQuery path names another provider (decision

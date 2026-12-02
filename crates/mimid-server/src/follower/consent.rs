@@ -8,8 +8,9 @@
 //! updateConsent `grant` or `revoke` per scope is kept (migration 0007). It
 //! also updates the local user's Consent record (migration 0008), which is
 //! what the user sees over JMAP. An entry whose local URI is not a user URI
-//! (protocol-07 §2.1; decision mimid-1wgh.6.76) or names a user who has no
-//! client is refused as unknown (decision mimid-1wgh.7.36); an operation the
+//! (protocol-07 §2.1; decision mimid-1wgh.6.76) or names a user who has
+//! neither an account nor a client is refused as unknown (decision
+//! mimid-1wgh.7.36; bead mimid-1wgh.177.1.28); an operation the
 //! endpoint does not take is refused as unprocessable (protocol-07 §5.7;
 //! decision mimid-1wgh.7.42), and a domain §5.7 does not allow as invalid
 //! (decision mimid-1wgh.7.37).
@@ -178,8 +179,8 @@ impl Follower {
     /// [`FollowerError::InvalidRequest`] if `body` is not exactly one
     /// ConsentEntry, [`FollowerError::ConsentRefused`] for an operation
     /// or domain §5.7 does not allow, [`FollowerError::UnknownUser`] if the
-    /// target has no client here, and [`FollowerError::Store`] if the
-    /// database fails.
+    /// target has neither an account nor a client here, and
+    /// [`FollowerError::Store`] if the database fails.
     pub async fn request_consent(
         &self,
         target_domain: &str,
@@ -277,10 +278,8 @@ impl Follower {
             return refuse(ConsentViolation::RemoteUriNotFromSender);
         }
         crate::hub::note_non_user_uri("consent remote user", remote.as_bytes());
-        // Decision mimid-1wgh.7.36: known means having a client, as for
-        // keyMaterial (decision mimid-1wgh.7.9), under a user URI
-        // (protocol-07 §2.1; decision mimid-1wgh.6.76).
-        if user_uri_domain(local).is_none() || self.store.clients_of_user(local).await?.is_empty() {
+        // Decision mimid-1wgh.7.36, widened by bead mimid-1wgh.177.1.28.
+        if !self.known_user(local).await? {
             return Err(FollowerError::UnknownUser);
         }
 
@@ -324,6 +323,19 @@ impl Follower {
             "consent entry stored"
         );
         Ok(())
+    }
+
+    /// Whether `user` (RFC 3986 normal form) is a user of this provider
+    /// for consent: a user URI (protocol-07 §2.1; decision mimid-1wgh.6.76)
+    /// with an account or a client (decision mimid-1wgh.7.36, which said a
+    /// client). protocol-07 §5.7 answers 404 only for an unknown user, and
+    /// consent is asked before the user is added, so it must not wait for
+    /// the user's first KeyPackage, which is what makes a client (bead
+    /// mimid-1wgh.177.1.28).
+    async fn known_user(&self, user: &str) -> Result<bool, StoreError> {
+        Ok(user_uri_domain(user).is_some()
+            && (self.store.account_of_user(user).await?.is_some()
+                || !self.store.clients_of_user(user).await?.is_empty()))
     }
 
     /// Updates `owner`'s Consent record for an entry with `operation` and
@@ -371,10 +383,7 @@ impl Follower {
             return Err(ConsentSendError::UnknownUser);
         };
         if domain == self.domain {
-            let known = user_uri_domain(other).is_some()
-                && (self.store.account_of_user(other).await?.is_some()
-                    || !self.store.clients_of_user(other).await?.is_empty());
-            if !known {
+            if !self.known_user(other).await? {
                 return Err(ConsentSendError::UnknownUser);
             }
             self.record_received(other, operation, key).await?;
