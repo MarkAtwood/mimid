@@ -21,13 +21,16 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::Outcome;
 use mimid_agent_core::{Agent, AgentConfig, HostOptions, Notice};
-use mimid_agent_store::{InvitePolicy, Store};
+use mimid_agent_store::runner::{AfterSync, Runner, RunnerHooks, RunnerOptions};
+use mimid_agent_store::{InvitePolicy, Store, SyncError, SyncReport};
 use mimid_live::OpKind;
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -335,4 +338,157 @@ async fn a_reconnect_lists_the_chats_again() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("no sync after the reconnect listed the Chats");
+}
+
+/// Long enough for anything the in-process server answers; a send that
+/// takes longer is waiting for something else.
+const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// The runner turns whose top-ups are counted: those after the hook of
+/// turn [`QUIET_FROM`], up to the hook of turn [`QUIET_FROM`] +
+/// [`IDLE`].
+const QUIET_FROM: usize = 3;
+
+/// An [`AfterSync`] hook that, at each turn, waits for the provider's
+/// `Changed` of everything before it (a `Barrier`) and notes how many
+/// `ListKeyPackages` were sent so far: the top-ups of the turns before.
+struct CountKeyPackageLists {
+    counts: Arc<Mutex<Vec<u64>>>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl AfterSync for CountKeyPackageLists {
+    fn after_sync<'a>(
+        &'a mut self,
+        store: &'a Store,
+        _outcome: Result<&'a SyncReport, &'a SyncError>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            store.provider().barrier().await.unwrap();
+            let mut counts = self.counts.lock().unwrap();
+            counts.push(sent(store, OpKind::ListKeyPackages));
+            if counts.len() > QUIET_FROM + IDLE
+                && let Some(done) = self.done.take()
+            {
+                let _ = done.send(());
+            }
+        })
+    }
+}
+
+/// Bead mimid-1wgh.177.1.40.6 (regression): the runner's KeyPackage
+/// top-up lists the account's KeyPackages only when the provider's
+/// notice says they changed or the last count was short, so turns with
+/// nothing new send no `ListKeyPackages`. Before, every turn sent one,
+/// under the agent's lock.
+#[tokio::test]
+async fn idle_runner_turns_list_no_key_packages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = Arc::new(store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Any,
+    ));
+    let counts = Arc::new(Mutex::new(Vec::new()));
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let hooks = RunnerHooks::new().after(Box::new(CountKeyPackageLists {
+        counts: Arc::clone(&counts),
+        done: Some(done),
+    }));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &bob,
+        RunnerOptions::new(Duration::from_millis(10), 2),
+        &stopping,
+        hooks,
+    );
+    tokio::time::timeout(Duration::from_secs(60), finished)
+        .await
+        .expect("the runner's turns")
+        .unwrap();
+    stop.send(true).unwrap();
+    runner.join().await;
+    let counts = counts.lock().unwrap().clone();
+    assert!(counts[0] < counts[QUIET_FROM], "the first top-ups listed");
+    assert_eq!(
+        counts[QUIET_FROM],
+        counts[QUIET_FROM + IDLE],
+        "idle turns listed the KeyPackages: {counts:?}"
+    );
+    assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
+}
+
+/// Bead mimid-1wgh.177.1.40.6 (regression): a user's send does not wait
+/// for a KeyPackage the runner's top-up is publishing, because the
+/// top-up publishes without the agent's lock. Before, it held the lock
+/// across every publish.
+#[tokio::test]
+async fn a_send_completes_while_a_key_package_publish_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = Arc::new(store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Any,
+    ));
+    let room = bob.new_key();
+    bob.create_room(room.clone(), "r", &[]).await.unwrap();
+    sync(&bob).await;
+    let target = bob.agent().lock().await.key_packages_outstanding() + 2;
+    let mut held = bob.provider().hold_next(OpKind::PublishKeyPackage);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &bob,
+        RunnerOptions::new(Duration::from_secs(3600), target),
+        &stopping,
+        RunnerHooks::new(),
+    );
+    tokio::time::timeout(ANSWERS_WITHIN, held.reached())
+        .await
+        .expect("the top-up to publish");
+    tokio::time::timeout(ANSWERS_WITHIN, bob.send(bob.new_key(), &room, "now", &[]))
+        .await
+        .expect("the send waited for the held publish")
+        .unwrap();
+    held.release();
+    stop.send(true).unwrap();
+    runner.join().await;
+}
+
+/// A KeyPackage of bob's handed out to alice's invite: the provider's
+/// `Changed` naming `KeyPackage` makes bob's next top-up list, learn it
+/// is gone, and publish one in its place (findings log F17); a top-up
+/// before it, with nothing changed, lists nothing.
+#[tokio::test]
+async fn a_key_package_handed_out_is_topped_up_after_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = store_over(
+        device(&server, BOB, dir.path(), "bob").await,
+        InvitePolicy::Never,
+    );
+    sync(&bob).await;
+    for _ in 0..2 {
+        bob.top_up_key_packages(2).await;
+        bob.provider().barrier().await.unwrap();
+    }
+    let lists = sent(&bob, OpKind::ListKeyPackages);
+    let publishes = sent(&bob, OpKind::PublishKeyPackage);
+    bob.top_up_key_packages(2).await;
+    assert_eq!(
+        sent(&bob, OpKind::ListKeyPackages),
+        lists,
+        "nothing changed"
+    );
+    assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
+
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    alice.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::named("r")).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+
+    bob.provider().barrier().await.unwrap();
+    bob.top_up_key_packages(2).await;
+    assert_eq!(sent(&bob, OpKind::ListKeyPackages), lists + 1);
+    assert_eq!(sent(&bob, OpKind::PublishKeyPackage), publishes + 1);
+    assert_eq!(bob.agent().lock().await.key_packages_outstanding(), 2);
 }

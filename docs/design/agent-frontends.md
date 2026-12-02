@@ -3154,7 +3154,11 @@ section described before (below, under History) is gone from both ends.
   takes its kind's notice first and sets it again if it fails. The sync
   lists the account's Chats only when the `Chat` notice is set, through
   the provider handle and before it takes the agent, and joins the
-  user's rooms on other devices from the last list in each round. No
+  user's rooms on other devices from the last list in each round. The
+  runner's KeyPackage top-up (`Store::top_up_key_packages`) lists the
+  KeyPackages only when the `KeyPackage` notice is set or its last
+  top-up ended short, and publishes each one through the handle, taking
+  the agent only to apply the list, mint one and record it. No
   timer lists again (Mark, 2026-12-02): the server sends every `Changed`
   binary-live-stream.md §7 asks for (bead mimid-1wgh.177.1.40.4).
 - **Reconnection** (bead mimid-1wgh.177.1.13). A connection that fails

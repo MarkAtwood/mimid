@@ -118,6 +118,9 @@ pub struct Store {
     stream_wake: Arc<Notify>,
     /// The agent's requests that need no agent ([`Store::provider`]).
     provider: mimid_agent_core::ProviderHandle,
+    /// Whether the last KeyPackage top-up ended short of its target
+    /// ([`Store::top_up_key_packages`]), so the next one lists again.
+    pub(crate) key_packages_short: std::sync::atomic::AtomicBool,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
     /// The blobs of messages deleted at their expiry, with when, which go
@@ -160,6 +163,7 @@ impl Store {
             state_lock,
             stream_wake,
             provider,
+            key_packages_short: std::sync::atomic::AtomicBool::new(false),
             database,
             sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
