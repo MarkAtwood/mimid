@@ -441,6 +441,9 @@ async fn a_burn_on_read_line_across_providers() {
             .values()
             .any(|m| m.body == "read once")
     };
+    // Alice's own copy reaches her store by her sync, which may come after
+    // Bob's read; wait for it so the check below tests that it is kept.
+    common::until_store("alice's own copy", &alice.store, |_| holds(&alice.store)).await;
     common::until_store("bob's copy to be deleted once read", &bob.store, |_| {
         !holds(&bob.store)
     })
