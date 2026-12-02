@@ -1,13 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.39",
   "title": "Chat state still includes g (deletion count), so a retention sweep or operator deletion sends Changed [Chat]; §7 does not list deletions",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T09:15:09.811658042Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:15:09.811658042Z",
+  "updated_at": "2026-12-02T09:15:31.653097682Z",
+  "started_at": "2026-12-02T09:15:31.653097682Z",
+  "lease_expires_at": "2026-12-02T09:20:31.653097682Z",
+  "heartbeat_at": "2026-12-02T09:15:31.653097682Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.39",

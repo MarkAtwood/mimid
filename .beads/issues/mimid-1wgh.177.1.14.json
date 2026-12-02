@@ -1,17 +1,17 @@
 {
   "id": "mimid-1wgh.177.1.14",
   "title": "A send may wait about 100 ms for the agent lock behind a sync (seen while porting tests, not investigated)",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-02T02:07:34.453008374Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-02T09:04:02.287660506Z",
+  "updated_at": "2026-12-02T09:15:59.933593939Z",
   "started_at": "2026-12-02T09:04:02.287660506Z",
-  "lease_expires_at": "2026-12-02T09:09:02.287660506Z",
-  "heartbeat_at": "2026-12-02T09:04:02.287660506Z",
+  "closed_at": "2026-12-02T09:15:59.933593939Z",
+  "close_reason": "02bc2510, merged (ignored measurement test lock_latency.rs). Sync holds the agent lock across Chat/get every sync, top-up round trips, and attachment downloads (up to 16 MiB). 50 ms link: send behind sync 180-213 ms vs 112-124 alone. No code change: design question filed.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.177.1.14",

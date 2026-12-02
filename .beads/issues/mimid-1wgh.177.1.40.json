@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.177.1.40",
+  "title": "Design: how much network I/O may Store::sync and the runner do under the agent lock? Options: A detached provider handle, B fetch Chats/KeyPackage ids only on Changed, C download attachments outside the lock, D keep and document (agent-frontends.md §2). Measurements in .14's close reason; B+C remove nearly all network waits",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T09:16:00.034018738Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T09:16:00.034018738Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.40",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T09:16:00.087158243Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
