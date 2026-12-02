@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.177.1.15",
+  "title": "Per-account caps shared by one user's devices: 4 uploads in flight and the key-material bucket (30, then 1/s) are per account, so devices can wait on each other. Keep, or make per connection?",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T02:07:34.589702895Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T06:55:55.097648392Z",
+  "closed_at": "2026-12-02T06:55:55.097648392Z",
+  "close_reason": "Decision mimid-1wgh.179: per account, unchanged; documented in the spec.",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.15",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T02:07:34.641240012Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

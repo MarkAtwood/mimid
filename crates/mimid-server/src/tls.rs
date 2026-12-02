@@ -346,9 +346,12 @@ pub async fn serve(
                 },
             );
             let io = hyper_util::rt::TokioIo::new(stream);
+            // With upgrades: the live stream at /mimid/live is a WebSocket,
+            // and plain serve_connection closes it after the 101
+            // (mtls_binaries.rs).
             if let Err(error) =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(io, service)
+                    .serve_connection_with_upgrades(io, service)
                     .await
             {
                 tracing::debug!(peer = %peer, error = %error, "connection ended with an error");

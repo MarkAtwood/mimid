@@ -1,0 +1,711 @@
+//! `CreateRoom`, `Update`, `Send`, `Unbind` and `FetchGroupInfo`
+//! (draft-atwood-jmap-chat-mimi-00 §Rooms; beads mimid-1wgh.12.4,
+//! mimid-1wgh.12.6 to mimid-1wgh.12.8) over the live stream: alice
+//! publishes a KeyPackage, builds a one-member group with mimi-mls, has
+//! this server host it, renames it, sends to it and unbinds it.
+
+#![allow(
+    clippy::result_large_err,
+    reason = "a refused request is the live stream's ErrorMessage, read at once"
+)]
+
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+mod common;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/group_info.rs"]
+mod group_info;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/live.rs"]
+mod live;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/update.rs"]
+mod update;
+
+use std::sync::Arc;
+
+use common::{
+    APP_COMPONENTS, FRANK_AAD_ONLY, FixedClock, HUB_IDENTITY, ROOM_APP_COMPONENTS, SAFE_AAD,
+    domain, franking_agent, no_components, open_hub,
+};
+use live::{Listener, Live, Op};
+use mimi_mls::member::{ExternalSender, Member};
+use mimi_mls::tls_codec::{Deserialize, Serialize};
+use mimi_mls::{Identity, KeyPackageKind};
+use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
+use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
+use mimid_live::{AckResult, ChatEntry, ErrorMessage, code};
+use mimid_server::config::BaseUrl;
+use mimid_server::follower::Follower;
+use mimid_server::follower::key_packages::KeyPackages;
+use mimid_server::follower::relay::{LocalUser, Relay};
+use mimid_server::hub::Hub;
+use mimid_server::peer::PeerClient;
+use mimid_server::store::BearerToken;
+use mimid_server::stream::{self, StreamOptions};
+
+const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://b.example/u/bob";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    base: String,
+    hub: Arc<Hub>,
+    key_packages: Arc<KeyPackages>,
+    token: BearerToken,
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
+    let hub = Arc::new(hub);
+    let key_packages = Arc::new(KeyPackages::new(
+        store.clone(),
+        domain(),
+        Arc::new(FixedClock(key_packages_now())),
+    ));
+    let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(5)))
+        .with_key_packages(Arc::clone(&key_packages));
+    follower
+        .set_relay(Relay::new(
+            Arc::clone(&hub),
+            PeerClient::new(&domain(), std::collections::BTreeMap::new()).unwrap(),
+        ))
+        .unwrap();
+    let account = store.create_account(&domain(), ALICE, 1).await.unwrap();
+    let token = store.issue_token(&account, 2).await.unwrap();
+    let listener = Listener::bind().await;
+    let app = stream::router(
+        &BaseUrl::try_from(listener.base.clone()).unwrap(),
+        store,
+        Arc::clone(&hub),
+        Arc::new(follower),
+        StreamOptions::default(),
+    )
+    .unwrap();
+    let base = listener.serve(app);
+    Fixture {
+        _dir: dir,
+        base,
+        hub,
+        key_packages,
+        token,
+    }
+}
+
+fn key_packages_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+/// Unpadded lowercase RFC 4648 §6 base32.
+fn base32(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let (mut out, mut buffer, mut bits) = (String::new(), 0u32, 0);
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(char::from(ALPHABET[((buffer >> bits) & 31) as usize]));
+        }
+    }
+    if bits > 0 {
+        out.push(char::from(ALPHABET[((buffer << (5 - bits)) & 31) as usize]));
+    }
+    out
+}
+
+fn room_metadata(room_id: &str) -> Vec<u8> {
+    let uri = IdentifierUri::new(room_id).unwrap();
+    RoomMetaData {
+        room_uri: uri.clone(),
+        room_name: Utf8String::new("Planning".to_owned()).unwrap(),
+        room_descriptions: vec![],
+        room_avatar: uri,
+        room_subject: Utf8String::new(String::new()).unwrap(),
+        room_mood: Utf8String::new(String::new()).unwrap(),
+    }
+    .tls_serialize_detached()
+    .unwrap()
+}
+
+/// What a group may get wrong, for the refusal cases.
+#[derive(Clone, Copy, Default)]
+struct Spec<'a> {
+    room_id: Option<&'a str>,
+    /// The room metadata's room_uri, if not the room ID; `Some("")` leaves
+    /// the metadata out (and room_metadata out of app_components).
+    metadata_room_uri: Option<&'a str>,
+    group_id: Option<&'a [u8]>,
+    participants: Option<&'a [&'a [u8]]>,
+    /// No roles_list and no base_room_policy: an open room.
+    open: bool,
+}
+
+/// alice's one-member group for `spec`, as (groupInfo, ratchetTree), and
+/// the room ID it names. `alice` has published a KeyPackage when `bound`.
+fn group(hub: &Hub, alice: &Identity, spec: Spec<'_>) -> (Vec<u8>, Vec<u8>, String) {
+    let (group_info, tree, room_id, _) = group_member(hub, alice, spec);
+    (group_info, tree, room_id)
+}
+
+/// As [`group`], with alice's group, to go on using it.
+fn group_member(hub: &Hub, alice: &Identity, spec: Spec<'_>) -> (Vec<u8>, Vec<u8>, String, Member) {
+    let room_id = spec.room_id.map_or_else(
+        || format!("mimi://a.example/r/{}", base32(&rand16())),
+        str::to_owned,
+    );
+    let key = *hub.signature_public_key();
+    let senders = [ExternalSender {
+        signature_key: key.to_vec(),
+        identity: HUB_IDENTITY.to_vec(),
+    }];
+    let without_metadata = spec.metadata_room_uri == Some("");
+    let mut components = vec![
+        (
+            APP_COMPONENTS,
+            if without_metadata {
+                app_components_without_room_metadata()
+            } else {
+                ROOM_APP_COMPONENTS.to_vec()
+            },
+        ),
+        (SAFE_AAD, FRANK_AAD_ONLY.to_vec()),
+        (FRANKING_AGENT, franking_agent(&key, HUB_IDENTITY)),
+        // alice as a member (role 2); room_metadata updates need no
+        // capability at the hub (decision mimid-1wgh.6.2), so she may
+        // rename the room.
+        (
+            PARTICIPANT_LIST,
+            update::members_list(spec.participants.unwrap_or(&[ALICE.as_bytes()]))
+                .tls_serialize_detached()
+                .unwrap(),
+        ),
+    ];
+    if !without_metadata {
+        components.push((
+            ROOM_METADATA,
+            room_metadata(spec.metadata_room_uri.unwrap_or(&room_id)),
+        ));
+    }
+    // The hub requires a base_room_policy by default (bead mimid-jf20).
+    if !spec.open {
+        components.push((ROLES_LIST, update::roles_list()));
+        components.push((BASE_ROOM_POLICY, common::base_room_policy()));
+    }
+    let group_id = spec
+        .group_id
+        .map_or_else(|| rand16().to_vec(), <[u8]>::to_vec);
+    let mut group = Member::create(alice, &group_id, &senders, &components).unwrap();
+    let bundle = group.commit(alice, &[], &[], &[], no_components).unwrap();
+    group.merge_pending_commit(alice).unwrap();
+    let tree = group.ratchet_tree().unwrap();
+    (bundle.group_info, tree, room_id, group)
+}
+
+fn rand16() -> [u8; 16] {
+    mimi_mls::label::random_array::<16>().unwrap()
+}
+
+impl Fixture {
+    async fn alice(&self, bound: bool) -> Identity {
+        let alice =
+            Identity::generate(ALICE.as_bytes(), mimi_mls::Store::open_in_memory().unwrap())
+                .unwrap();
+        if bound {
+            self.key_packages
+                .upload_key_package(
+                    &LocalUser::authenticated(&domain(), ALICE).unwrap(),
+                    &alice.key_package(KeyPackageKind::OneTime).unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        alice
+    }
+
+    async fn live(&self) -> Live {
+        Live::open(&self.base, &self.token.expose_secret()).await
+    }
+
+    async fn create(
+        &self,
+        live: &mut Live,
+        group_info: &[u8],
+        tree: &[u8],
+        room_id: &str,
+    ) -> Result<AckResult, ErrorMessage> {
+        live.call(Op::CreateRoom {
+            room: room_id.to_owned(),
+            group_info: group_info.to_vec(),
+            ratchet_tree: tree.to_vec(),
+        })
+        .await
+    }
+
+    /// The hosted room's current name, as the hub holds it.
+    async fn room_name(&self, room_id: &str) -> String {
+        self.hub
+            .room_texts([room_id])
+            .await
+            .get(room_id)
+            .map(|texts| texts.name.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// The account's Chats, with the Chat state.
+async fn chats(live: &mut Live) -> (String, Vec<ChatEntry>) {
+    match live.ok(Op::ListChats).await {
+        AckResult::ListChats { state, chats } => (state, chats),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The ids and FanoutMessages of every Message of the account, in the
+/// order they were stored, as a subscription from the start delivers
+/// them.
+async fn messages(f: &Fixture) -> Vec<(String, Vec<u8>)> {
+    f.live().await.subscribe(None).await.0
+}
+
+fn assert_invalid(answer: Result<AckResult, ErrorMessage>, why: &str) -> ErrorMessage {
+    match answer {
+        Err(error) if error.code == code::INVALID_ARGUMENTS => error,
+        other => panic!("{why}: expected invalidArguments, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_one_member_group_becomes_a_hosted_room_and_a_bound_chat() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+    let Ok(AckResult::CreateRoom { chat_id }) = created else {
+        panic!("{created:?}");
+    };
+    assert_eq!(f.hub.public_state(&room_id).await.unwrap().epoch, 1);
+
+    let (_, list) = chats(&mut live).await;
+    let chat = list.iter().find(|c| c.chat_id == chat_id).unwrap();
+    assert_eq!(chat.room, room_id);
+    assert!(chat.bound);
+    assert_eq!(f.room_name(&room_id).await, "Planning");
+
+    // The same room again: in use.
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "the same room again",
+    );
+}
+
+/// §Client/set (jmap-chat-spec bde5330; bead mimid-e64f.22): destroying
+/// the Client record of the key unbinds it, and `CreateRoom` then
+/// refuses a group whose leaf has that key. Oracle: the draft's text, and
+/// the record id computed here from the identity's key (base32 of
+/// SHA-256).
+#[tokio::test]
+async fn a_destroyed_client_cannot_create_a_room() {
+    use sha2::Digest;
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let id = base32(&sha2::Sha256::digest(alice.signature_public_key()));
+    assert_eq!(
+        live.ok(Op::DestroyClient { client_id: id }).await,
+        AckResult::Done
+    );
+    match live.ok(Op::ListKeyPackages).await {
+        AckResult::ListKeyPackages { key_packages, .. } => {
+            assert!(key_packages.is_empty(), "its KeyPackages went with it");
+        }
+        other => panic!("{other:?}"),
+    }
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    assert_invalid(
+        f.create(&mut live, &group_info, &tree, &room_id).await,
+        "an unbound key",
+    );
+}
+
+/// A room without room metadata, whose app_components does not list
+/// room_metadata either, is created: metadata is optional (bead
+/// mimid-1wgh.12.45), and such a room can add members whose clients do not
+/// support room_metadata (mls-extensions-11 §5).
+#[tokio::test]
+async fn a_room_without_metadata_is_created() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(
+        &f.hub,
+        &alice,
+        Spec {
+            metadata_room_uri: Some(""),
+            ..Spec::default()
+        },
+    );
+    let created = f.create(&mut live, &group_info, &tree, &room_id).await;
+    assert!(
+        matches!(created, Ok(AckResult::CreateRoom { .. })),
+        "{created:?}"
+    );
+    assert_eq!(f.room_name(&room_id).await, "");
+}
+
+#[tokio::test]
+async fn groups_that_break_a_rule_are_refused() {
+    let f = fixture().await;
+    let bound = f.alice(true).await;
+    let unbound = f.alice(false).await;
+    let mut live = f.live().await;
+    let short_group_id = [7u8; 8];
+    let two: &[&[u8]] = &[ALICE.as_bytes(), BOB.as_bytes()];
+    let cases: Vec<(&str, &Identity, Spec<'_>)> = vec![
+        (
+            "rule 2: the leaf's key is not bound to the account",
+            &unbound,
+            Spec::default(),
+        ),
+        (
+            "rule 4: two participants",
+            &bound,
+            Spec {
+                participants: Some(two),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 5: a room ID that is not base32 of 16 octets",
+            &bound,
+            Spec {
+                room_id: Some("mimi://a.example/r/planning"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 5: another provider's room ID",
+            &bound,
+            Spec {
+                room_id: Some("mimi://b.example/r/aaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 5: room metadata naming another room",
+            &bound,
+            Spec {
+                metadata_room_uri: Some("mimi://a.example/r/aaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 7: no base_room_policy, which the hub requires by default",
+            &bound,
+            Spec {
+                open: true,
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 6: an 8-octet group ID",
+            &bound,
+            Spec {
+                group_id: Some(&short_group_id),
+                ..Spec::default()
+            },
+        ),
+    ];
+    for (why, alice, spec) in cases {
+        let (group_info, tree, room_id) = group(&f.hub, alice, spec);
+        let error = assert_invalid(f.create(&mut live, &group_info, &tree, &room_id).await, why);
+        assert!(
+            error
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected_reason(why)),
+            "{why}: refused for another reason: {error:?}"
+        );
+        assert!(
+            f.hub.public_state(&room_id).await.is_err(),
+            "{why}: not hosted"
+        );
+    }
+    // Octets that are no GroupInfo.
+    assert_invalid(
+        f.create(&mut live, &[0xff, 0xff], &[], "mimi://a.example/r/x")
+            .await,
+        "junk",
+    );
+}
+
+/// The phrase of the refusal each case must get.
+/// [`ROOM_APP_COMPONENTS`] without room_metadata (0x0023): a room that
+/// does not require it (mls-extensions-11 §5).
+fn app_components_without_room_metadata() -> Vec<u8> {
+    let ids: Vec<u8> = ROOM_APP_COMPONENTS[1..]
+        .chunks(2)
+        .filter(|id| *id != [0x00, 0x23])
+        .flatten()
+        .copied()
+        .collect();
+    [vec![u8::try_from(ids.len()).unwrap()], ids].concat()
+}
+
+fn expected_reason(why: &str) -> &'static str {
+    match why {
+        "rule 5: room metadata naming another room" => "room_uri is not roomId",
+        "rule 2: the leaf's key is not bound to the account" => "not bound to this account",
+        "rule 4: two participants" => "not exactly userUri",
+        "rule 5: a room ID that is not base32 of 16 octets" => "base32 of 16 octets",
+        "rule 5: another provider's room ID" => "base32 of 16 octets",
+        "rule 6: an 8-octet group ID" => "not 16 octets",
+        "rule 7: no base_room_policy, which the hub requires by default" => {
+            "the hub refuses this group"
+        }
+        _ => unreachable!("{why}"),
+    }
+}
+
+fn rename_apply(
+    component_id: u16,
+    _current: Option<&[u8]>,
+    op: mimi_mls::member::ComponentOp<'_>,
+) -> Result<Option<Vec<u8>>, mimi_mls::ErrorSource> {
+    match (component_id, op) {
+        (ROOM_METADATA, mimi_mls::member::ComponentOp::Update(updates)) => {
+            Ok(updates.last().map(|update| update.to_vec()))
+        }
+        _ => Err("unexpected AppDataUpdate".into()),
+    }
+}
+
+/// Beads mimid-1wgh.12.6 to mimid-1wgh.12.8: once created, the room is
+/// renamed with `Update` and sent to with `Send`; each accepted handshake
+/// or message is stored as a Message of the Chat (the hub does not send
+/// the owner's own back). After `Unbind` the Chat is not bound: `Send` is
+/// refused, and `Unbind` still works.
+#[tokio::test]
+async fn a_room_is_updated_sent_to_and_unbound() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id, mut group) = group_member(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { chat_id }) =
+        f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    assert_eq!(messages(&f).await.len(), 0);
+
+    // Update: alice renames the room.
+    let renamed = {
+        let uri = IdentifierUri::new(&room_id).unwrap();
+        RoomMetaData {
+            room_uri: uri.clone(),
+            room_name: Utf8String::new("Launch".to_owned()).unwrap(),
+            room_descriptions: vec![],
+            room_avatar: uri,
+            room_subject: Utf8String::new(String::new()).unwrap(),
+            room_mood: Utf8String::new(String::new()).unwrap(),
+        }
+        .tls_serialize_detached()
+        .unwrap()
+    };
+    let bundle = group
+        .commit(
+            &alice,
+            &[],
+            &[],
+            &[mimi_mls::member::AppDataUpdate::Update {
+                component_id: ROOM_METADATA,
+                update: renamed,
+            }],
+            rename_apply,
+        )
+        .unwrap();
+    group.merge_pending_commit(&alice).unwrap();
+    let request = update::commit_request(
+        &bundle.commit,
+        None,
+        &bundle.group_info,
+        &group.ratchet_tree().unwrap(),
+    );
+    let update_op = || Op::Update {
+        room: room_id.clone(),
+        request: request.clone(),
+    };
+    let updated = live.ok(update_op()).await;
+    let AckResult::Update {
+        accepted_at,
+        error_description,
+        message_ids,
+    } = updated.clone()
+    else {
+        panic!("{updated:?}");
+    };
+    assert!(accepted_at > 0);
+    assert_eq!(
+        error_description, None,
+        "an empty errorDescription is left out"
+    );
+    assert_eq!(f.room_name(&room_id).await, "Launch");
+    let stored: Vec<String> = messages(&f).await.into_iter().map(|(id, _)| id).collect();
+    assert_eq!(stored.len(), 1, "alice's own Commit is stored");
+    // findings log F18: the answer names the stored copy.
+    assert_eq!(message_ids, Some(stored.clone()));
+    // findings log F11: the same request again gets the same answer, not
+    // the hub's wrongEpoch for a Commit it has, and stores nothing more.
+    assert_eq!(
+        live.ok(update_op()).await,
+        updated,
+        "a lost answer is given again"
+    );
+    assert_eq!(messages(&f).await.len(), 1);
+
+    // Send.
+    let data = b"hello room";
+    let tag = mimi_protocol::franking_tag(&[9; 16], data);
+    let message = group
+        .send(
+            &alice,
+            data,
+            &[(mimi_protocol::component_id::FRANK_AAD, tag.to_vec())],
+        )
+        .unwrap();
+    let send_op = || Op::Send {
+        room: room_id.clone(),
+        message: message.clone(),
+        silent: None,
+    };
+    let sent = live.ok(send_op()).await;
+    let AckResult::Send {
+        frank, message_ids, ..
+    } = sent.clone()
+    else {
+        panic!("{sent:?}");
+    };
+    let all = messages(&f).await;
+    assert_eq!(all.len(), 2, "alice's own message is stored");
+    // findings log F18 and F3: the stored copy, and the hub's frank as the
+    // stored FanoutMessage carries it.
+    assert_eq!(message_ids, Some(vec![all[1].0.clone()]));
+    let FanoutEvent::Application {
+        frank: Some(stored_frank),
+        ..
+    } = FanoutMessage::tls_deserialize_exact(&all[1].1[..])
+        .unwrap()
+        .event
+    else {
+        panic!("the stored copy is not a franked application message");
+    };
+    assert_eq!(frank, Some(stored_frank.tls_serialize_detached().unwrap()));
+    // findings log F11: the same message again is answered as before,
+    // acceptance time included, without reaching the hub again.
+    assert_eq!(
+        live.ok(send_op()).await,
+        sent,
+        "a lost answer is given again"
+    );
+    assert_eq!(messages(&f).await.len(), 2);
+
+    // Bad requests.
+    for (why, op) in [
+        (
+            "an Update that does not decode",
+            Op::Update {
+                room: room_id.clone(),
+                request: vec![0; 3],
+            },
+        ),
+        (
+            "a Send that does not decode",
+            Op::Send {
+                room: room_id.clone(),
+                message: vec![0; 3],
+                silent: None,
+            },
+        ),
+        (
+            "an Update of a room with no Chat",
+            Op::Update {
+                room: "mimi://a.example/r/none".to_owned(),
+                request: vec![0; 3],
+            },
+        ),
+    ] {
+        assert_invalid(live.call(op).await, why);
+    }
+
+    // Unbind. findings log F4 and F15: the Chat goes from bound to not,
+    // and the Chat state moves.
+    let (before, list) = chats(&mut live).await;
+    assert!(list.iter().any(|c| c.chat_id == chat_id && c.bound));
+    let unbind = |room: &str| Op::Unbind {
+        room: room.to_owned(),
+    };
+    assert_eq!(live.ok(unbind(&room_id)).await, AckResult::Done);
+    let (after, list) = chats(&mut live).await;
+    assert!(list.iter().any(|c| c.chat_id == chat_id && !c.bound));
+    assert_ne!(after, before);
+    assert_invalid(live.call(send_op()).await, "a Send to an unbound Chat");
+    assert_eq!(
+        live.ok(unbind(&room_id)).await,
+        AckResult::Done,
+        "unbinding an unbound Chat is fine"
+    );
+    assert_invalid(
+        live.call(unbind("mimi://a.example/r/none")).await,
+        "an Unbind of a room with no Chat",
+    );
+}
+
+/// Bead mimid-1wgh.12.8: alice's second client fetches the GroupInfo of
+/// her room for an external join; the hub's GroupInfoResponse comes back
+/// whole. A junk request, or a room the hub does not host, is refused.
+#[tokio::test]
+async fn a_second_client_fetches_the_group_info() {
+    let f = fixture().await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id) = group(&f.hub, &alice, Spec::default());
+    f.create(&mut live, &group_info, &tree, &room_id)
+        .await
+        .unwrap();
+
+    let request = group_info::Requester::new(ALICE.as_bytes()).request(None);
+    let fetched = live
+        .ok(Op::FetchGroupInfo {
+            room: room_id.clone(),
+            request: request.clone(),
+        })
+        .await;
+    let AckResult::FetchGroupInfo { status, response } = fetched else {
+        panic!("{fetched:?}");
+    };
+    assert_eq!(status, "success");
+    let decoded = mimi_protocol::GroupInfoResponse::tls_deserialize_exact(&response[..]).unwrap();
+    assert_eq!(decoded.status(), mimi_protocol::GroupInfoCode::Success);
+
+    for (room, request) in [
+        (room_id.clone(), vec![0; 3]),
+        ("mimi://a.example/r/none".to_owned(), request),
+    ] {
+        assert_invalid(
+            live.call(Op::FetchGroupInfo {
+                room: room.clone(),
+                request,
+            })
+            .await,
+            &room,
+        );
+    }
+}

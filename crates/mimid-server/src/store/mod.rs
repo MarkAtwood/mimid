@@ -15,17 +15,18 @@
 //!   length.
 
 mod accepted;
+mod accounts;
 mod blobs;
 mod clients;
 mod consent;
 mod consent_record;
 pub mod dump;
 mod follower_log;
-mod jmap;
 mod key_packages;
 mod keys;
 mod log;
 mod outbox;
+mod projection;
 mod retention;
 mod rooms;
 pub mod views;
@@ -44,6 +45,10 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use crate::config::Domain;
 
 pub use accepted::{ACCEPTED_RETENTION_MS, AcceptedKind};
+pub use accounts::{
+    AccountStoreError, BearerToken, IssuedToken, LAST_USED_GRANULARITY_MS, MAX_TOKEN_NAME_CHARS,
+    MalformedToken, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
+};
 pub use blobs::{
     Blob, BlobError, BlobId, BlobInfo, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS, ExpiredBlobs,
     MAX_ACCOUNT_BLOB_BYTES, MAX_ACCOUNT_BLOBS, MAX_BLOB_LEN, MAX_MEDIA_TYPE_LEN,
@@ -55,11 +60,6 @@ pub use consent_record::{ConsentChanges, ConsentPatch, ConsentRecord};
 pub use follower_log::{
     AppendedFanout, FanoutKind, FollowerEvent, FollowerPosition, NewFanout, RoomAccess,
 };
-pub use jmap::{
-    BearerToken, ChatRow, HubRow, IssuedToken, JmapStoreError, LAST_USED_GRANULARITY_MS,
-    MAX_TOKEN_NAME_CHARS, MalformedToken, MessageChanges, MessageRow, MetadataUpdate,
-    ProjectionCursor, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
-};
 pub use key_packages::{
     ClaimCandidate, InsertOptions, KeyPackageChanges, KeyPackageClaim, KeyPackageInsert,
     NewKeyPackage, StoredKeyPackage,
@@ -67,6 +67,7 @@ pub use key_packages::{
 pub use keys::{StoredHpkeKey, StoredHubSecret};
 pub use log::{EpochSnapshot, EventKind, NewEvent, OutboxEntry};
 pub use outbox::OutboxRow;
+pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
 pub use retention::ExpiredEvents;
 pub use rooms::RoomSnapshot;
 
@@ -314,7 +315,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25
+                24, 25, 26
             ]
         );
 
@@ -597,5 +598,120 @@ mod tests {
                 "{mode:#o}: {err:?}"
             );
         }
+    }
+
+    /// Migration 0026 renames `jmap_account` and `jmap_token` on a
+    /// database holding rows from before it: the rows, the token's link to
+    /// its account and a blob's link to its uploader survive, the foreign
+    /// keys name the new tables, the indexes move, and a token issued
+    /// before still authenticates. Oracle: the rows as inserted.
+    #[tokio::test]
+    async fn migration_26_renames_accounts_and_tokens_keeping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path).unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!().run_to(25, &pool).await.unwrap();
+        let token = BearerToken::parse("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA").unwrap();
+        for statement in [
+            "INSERT INTO jmap_account (account_id, user_uri, created_at, display_name) VALUES \
+             ('01ARYZ6S41TSV4RRFFQ69G5FAV', 'mimi://a.example/u/alice', 1000, 'Alice')",
+            "INSERT INTO blob (blob_id, account_id, media_type, bytes, created_at) VALUES \
+             ('AAAAAAAAAAAAAAAAAAAAAA', '01ARYZ6S41TSV4RRFFQ69G5FAV', 'a/b', x'01', 2000)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO jmap_token (token_hash, account_id, created_at, token_id, name) \
+             VALUES (?1, '01ARYZ6S41TSV4RRFFQ69G5FAV', 3000, '0123456789abcdef0123456789abcdef', 'phone')",
+        )
+        .bind(token.hash().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        let tables: Vec<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE '%account%' \
+             OR type = 'table' AND name LIKE '%token%' ORDER BY name",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(tables, [("account".to_owned(),), ("token".to_owned(),)]);
+        let accounts: Vec<(String, String, i64, Option<String>, String)> = sqlx::query_as(
+            "SELECT account_id, user_uri, created_at, display_name, attributes FROM account",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(
+            accounts,
+            [(
+                "01ARYZ6S41TSV4RRFFQ69G5FAV".to_owned(),
+                "mimi://a.example/u/alice".to_owned(),
+                1000,
+                Some("Alice".to_owned()),
+                "{}".to_owned()
+            )]
+        );
+        // The foreign keys name the renamed table.
+        for table in ["token", "blob"] {
+            let targets: Vec<(String,)> =
+                sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_list(?1)")
+                    .bind(table)
+                    .fetch_all(&store.reader)
+                    .await
+                    .unwrap();
+            assert_eq!(targets, [("account".to_owned(),)], "{table}");
+        }
+        let check: Vec<(String,)> =
+            sqlx::query_as("SELECT \"table\" FROM pragma_foreign_key_check")
+                .fetch_all(&store.reader)
+                .await
+                .unwrap();
+        assert!(check.is_empty(), "{check:?}");
+        let indexes: Vec<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'token' \
+             AND sql IS NOT NULL ORDER BY name",
+        )
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                ("token_by_account".to_owned(),),
+                ("token_by_id".to_owned(),)
+            ]
+        );
+        // The token from before authenticates its account, and the
+        // account's blob is still its own.
+        let owner = store.account_for_token(&token).await.unwrap().unwrap();
+        assert_eq!(
+            (
+                owner.account_id.as_str(),
+                owner.user_uri.as_str(),
+                owner.token_id.as_str()
+            ),
+            (
+                "01ARYZ6S41TSV4RRFFQ69G5FAV",
+                "mimi://a.example/u/alice",
+                "0123456789abcdef0123456789abcdef"
+            )
+        );
+        let blobs: Vec<(String,)> = sqlx::query_as("SELECT account_id FROM blob")
+            .fetch_all(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(blobs, [("01ARYZ6S41TSV4RRFFQ69G5FAV".to_owned(),)]);
+        store.close().await;
     }
 }

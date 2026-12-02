@@ -1,0 +1,31 @@
+{
+  "id": "mimid-1wgh.177.1.3",
+  "title": "Run the split deployment: mimid-server and mimid-agent as separate processes, IRC client on the agent's loopback (plan step 7)",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T00:09:52.141550773Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T02:07:33.838478711Z",
+  "closed_at": "2026-12-02T02:07:33.838478711Z",
+  "close_reason": "2026-12-02, one host, four processes from the stream-only build: mimid server (plain HTTP, 127.0.0.1:18080) and three mimid-agent daemons (alice-laptop, alice-desktop, bob; [jmap] off, [irc] on loopback 16667-16669), Python IRC clients. alice JOIN created a room (server log: stream::ops::room_create); INVITE bob@a.example, bob's agent joined; bob's message reached both alice devices, alice-laptop's reached bob and alice-desktop. No WARN/ERROR in agent logs; no token in any log. Not tested across two hosts or through a TLS proxy.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.3",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T00:09:52.180985556Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.177.1.3",
+      "depends_on_id": "mimid-1wgh.177.1.2",
+      "type": "blocks",
+      "created_at": "2026-12-02T00:09:55.536470729Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.177.1.1",
+  "title": "Rewrite binary-live-stream.md as a self-contained, ID-readable specification (plan step 1)",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T00:09:51.890629709Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T00:24:01.912384747Z",
+  "started_at": "2026-12-02T00:10:01.260201932Z",
+  "closed_at": "2026-12-02T00:24:01.912384747Z",
+  "close_reason": "Done on branch worktree-agent-a8462da3dffa5a290, commit 10b5330c (not yet merged to main). Code is ground truth; 16 code/doc/part-2 disagreements resolved to the code, listed in the agent's report and in Appendix C.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.1",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T00:09:51.92495643Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -444,7 +444,8 @@ document's methods.
 All of mimid-server's limits on the draft's methods: a token
 bucket per account on `KeyMaterial/fetch` (the draft's SHOULD; burst 30,
 then one a second, INVENTED; `[key_material_rate]`, `burst = 0` for
-none), shared by both bindings and answered `rateLimited` with
+none), on the live stream (once shared with the JMAP binding, removed
+by decision mimid-1wgh.177) and answered `rateLimited` with
 `retryAfter`; and the stream's own limits, 16 outstanding requests and
 4 concurrent uploads per account, answered `rateLimited` without
 `retryAfter`. JMAP's `maxConcurrentRequests` and `maxConcurrentUpload`
@@ -565,7 +566,7 @@ Air's DS, but the API would change in every rpc that names a group.
 
 ## 6. A mimid gRPC binding
 
-A third layer over the core functions of binary-live-stream.md §5.10,
+A third layer over the core functions of binary-live-stream.md Appendix C.5,
 next to JMAP and the CBOR stream, with the same behaviour. Names are
 INVENTED, NOT FROM SPEC.
 

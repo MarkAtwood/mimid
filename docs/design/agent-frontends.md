@@ -1246,12 +1246,18 @@ From docs/irc-lessons.md "Must do":
   know gets 421; a verb it knows and cannot apply gets the numeric that
   says so, by class below.
 - **Flood control**: none on loopback.
-- **The `mimid` service nick** (INVENTED, NOT FROM SPEC, documented in the
-  crate): `allow <nick|uri|user@domain>`, `deny <nick|uri|user@domain>`,
-  `invites`, `join <number>`, `create <name>`, `leave #c`,
-  `remove #c <nick>` (the user leaves the participant list),
-  `report <msgid> [reason]`, `help`. These are what IRC has no command
-  for (question 5).
+- **The `mimid` service nick** (INVENTED, NOT FROM SPEC): what IRC has no
+  command for, among them `allow <nick|uri|user@domain>`,
+  `deny <nick|uri|user@domain>` (§7.5), `invites`, `report #c <msgid>...
+  [reason]` and `help`; the full list is the table in
+  crates/mimid-agent-irc/src/service.rs and `/msg mimid help`. The
+  `join <number>`, `create <name>` and `leave #c` that this bullet listed
+  before §7 were never built, since §7 gave each to an IRC verb: JOIN of
+  an unknown name hosts the room and PART leaves it (§7.1), and JOIN of
+  `#<channel>` or `&invite-<number>` accepts an invite (§7.5, §7.13).
+  `remove #c <nick>`, for taking someone off the participant list, was
+  never built either; KICK removes their clients and leaves them a
+  participant, and `MODE #c +b` bans them (The mapping, above).
 
 #### Which class each Modern verb is in
 
@@ -1357,7 +1363,7 @@ server_name = "mimid.invalid" # optional
 - Every address is checked for loopback, and unknown keys are refused, as
   now (config.rs:60-63, config.rs:87-129).
 - The sync loop (daemon.rs:273-301) calls `Store::sync`. A send from
-  either front end wakes it, and so does the provider's EventSource
+  either front end wakes it, and so does the provider's live stream
   (§8); the interval is only a fallback.
 
 The crate docs and AGENTS.md change with this: mimid-agent stops being
@@ -2612,7 +2618,7 @@ Added on 2026-11-20:
 
     **Applied:** `invites`.
 
-    **Needs a restart:** `server_url`, `binding`, `user_uri`,
+    **Needs a restart:** `server_url`, `user_uri`,
     `state_dir`, `full_tree_hubs` and `[did_webvh]`, all of which
     `Agent::open` read into the MLS identity and the open transport;
     `token_file`, which is the rotation an operator would want most and
@@ -3105,77 +3111,57 @@ Added on 2026-11-20:
       `an_unimplemented_property_is_refused_and_named` (each served type);
       mimid-agent-jmap `writable::tests`.
 
-## 8. The sync trigger: the provider's EventSource (bead mimid-ak29)
+## 8. The sync trigger: the provider's live stream (beads mimid-ak29, mimid-1wgh.177.1.2)
 
-Mark decided on 2026-11-20 that JMAP (draft-atwood-jmap-chat-mimi) is
-the standard client-provider protocol and the agent's default, so the
-agent's live delivery comes from JMAP push: the EventSource mimid-server
-serves (crates/mimid-server/src/jmap/eventsource.rs), which the daemon
-follows instead of polling.
+Decision mimid-1wgh.177 (Mark, 2026-12-01) made the live stream
+(docs/design/binary-live-stream.md) the only protocol between the agent
+and mimid-server, so the agent's live delivery comes from the stream
+itself: each `Deliver`, `Position` and `Changed` the server sends, and
+the loss of the connection, wake the sync loop. The EventSource this
+section described before (below, under History) is gone from both ends.
 
 - **What wakes the sync.** `Store::sync_wanted()` stays the one trigger.
-  A task of the daemon (crates/mimid-agent/src/push.rs) follows the
-  Session's `eventSourceUrl` and notifies it for each StateChange that
-  names `Message`, `Chat`, `Consent` or `KeyPackage` for the account
-  (`mimid_agent_core::push::SYNC_TYPES`: what `Agent::receive`,
-  `Agent::join_own_rooms`, `Agent::consents` and, after the sync,
-  `Agent::refresh_key_packages` read; `KeyPackage` added for findings log
-  F17, so a KeyPackage handed out leads to a top-up), and once each time
-  a stream opens. The stream says only when; `Store::sync` alone reads
-  what, so it is still the only caller of `Agent::receive` and
-  `Agent::acknowledge`.
-- **The client.** `mimid_agent_core::push`: `Agent::push_source()` hands
-  out a `PushSource` (template, account, token, its own reqwest client)
-  that holds no agent state, so the task never takes the agent lock.
-  `PushSource::open` asks for `types=Message,Chat,Consent,KeyPackage`,
-  `closeafter=no`, `ping=30` and sends `Last-Event-ID` when the last
-  stream set an ID. The client has no overall timeout but a 75 s read
-  timeout, two pings and slack, so a silent dead connection is dropped.
-  The parser follows the WHATWG event-stream rules (CRLF, LF and CR line
-  ends, comments, a leading BOM), caps an event at 64 KiB, skips events
-  other than `state` and `ping`, and refuses a `state` event that is not
-  a StateChange, which drops the stream. The bearer token travels only in
-  the `Authorization` header; `PushSource`'s `Debug` redacts it.
-- **crate-jmap.** jmap-base-client at the pinned revision has
-  `subscribe_events` and `subscribe_events_reconnecting`. They are not
-  used: they bring reqwest 0.12 into the agent beside mimid-agent-core's
-  0.13 (two HTTP and TLS stacks in the shipped binary, where the core
-  insists on one), and the reconnecting stream hides reconnections, which
-  the agent must see to sync after each one.
-- **Reconnection.** A stream that cannot be opened or ends is opened
-  again after a delay that doubles from 1 s to 60 s, with equal jitter,
-  and goes back to 1 s once a stream has delivered an event. mimid-server
-  sets no event IDs, so nothing is replayed; the sync at each opening
-  covers what changed while the stream was down. Logs: INFO
-  `agent_push_connected`, INFO `agent_push_closed`, WARN
-  `agent_push_failed` on the first failure after a stream was up or at
-  start (later ones at DEBUG), WARN `agent_push_unavailable` once if the
-  Session has no `eventSourceUrl`.
-- **Fallback.** `sync_interval_ms` stays and now means "sync after this
-  long without one". Its default went from 2000 to 30000 (INVENTED, NOT
-  FROM SPEC), documented in the config module. While the stream is down,
-  delivery waits up to that long. There is no switch to turn the push
-  off.
-- **Server change.** mimid-server's EventSource subscribed to its change
-  bus and read the baseline states in the spawned stream task, after the
-  answer had gone out. A change between the client's next read and that
-  subscription was never announced. The handler now subscribes and reads
-  the baseline before it answers, and answers 500 if it cannot read
-  them.
-- **Later.** The binary live stream (docs/design/binary-live-stream.md)
-  would add a second path that delivers the FanoutMessages themselves.
-  This change touches only the trigger, so that path can replace or sit
-  beside the push task.
-- Tests: mimid-agent-core `push` unit tests (line ends, chunk splits, the
-  BOM, `id`, the size cap, StateChange parsing, the URL); mimid-agent
-  `tests/push.rs` with the provider behind a layer that refuses or cuts
-  its EventSource: with an hour's poll interval a Welcome and messages
-  both ways still arrive; streams the server ends are opened again and
-  carry the next message; a message sent while the EventSource is
-  refused arrives (not before) once it opens again; with the EventSource
-  refused, a 100 ms poll carries messages and no stream opens.
-  `tests/no_token_in_logs.rs` now opens, loses, is refused and reopens
-  the stream, and neither token appears in the log.
+  `Agent::stream_wake()` is a `Notify` the stream's reader signals
+  (crates/mimid-agent-core/src/stream.rs), and the runner
+  (`mimid_agent_store::runner`, `RunnerOptions::with_stream_wake`) wakes
+  the sync with it. The stream says only when; `Store::sync` alone
+  reads what (`Agent::receive`, through a `Subscribe` from the saved
+  position and the `Deliver`s up to the next `Position`), so it is still
+  the only caller of `Agent::receive` and `Agent::acknowledge`. A
+  `Changed` naming `KeyPackage` wakes it too, so a KeyPackage handed out
+  leads to a top-up (findings log F17).
+- **Reconnection.** A connection that fails is opened again by the next
+  request that needs it, a sync included; nothing waits between
+  attempts but the sync loop's own interval. A revoked token closes the
+  connection, and the next hello is refused (`unauthorized`).
+- **Fallback.** `sync_interval_ms` means "sync after this long without
+  one" (default 30000, INVENTED, NOT FROM SPEC, documented in the config
+  module). A message that arrived while the stream was down comes with
+  the next sync's `Subscribe`, from the saved position.
+- **Several devices.** Each device of a user is its own agent with its
+  own token and its own connection; every connection of the account
+  that has subscribed gets the account's `Deliver`s, and revoking one
+  token closes only the connections it opened (mimid-agent-core
+  `tests/live_stream.rs`
+  `devices_of_one_user_with_their_own_tokens_are_on_the_stream_at_once`).
+- Tests: mimid-agent-core `tests/live_stream.rs` (no gap and no
+  duplicate across reconnects, a membership change while subscribed, a
+  lost position); mimid-agent `tests/push.rs` (the daemon's sync woken
+  by the stream, with an hour's poll interval).
+
+### History
+
+Mark decided on 2026-11-20 that JMAP (draft-atwood-jmap-chat-mimi) was
+the standard client-provider protocol and the agent's default, so the
+agent's live delivery came from JMAP push: the EventSource mimid-server
+served, which a task of the daemon (crates/mimid-agent/src/push.rs)
+followed, asking for `types=Message,Chat,Consent,KeyPackage` and waking
+the sync for each StateChange naming one, with a delay doubling from
+1 s to 60 s between reopenings. crate-jmap's `subscribe_events` was not
+used, because it brought a second reqwest into the agent. Decision
+mimid-1wgh.177 removed the JMAP binding between agent and server, and
+with it the EventSource, its client in mimid-agent-core (`push`) and the
+daemon's task.
 
 ## 9. A call is a room (bead mimid-1wgh.108)
 

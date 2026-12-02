@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.178",
+  "title": "Decision: FetchAsset for a Chat that is unbound is refused (MUST), as for no Chat; binary-live-stream.md §12",
+  "description": "Mark, 2026-12-02: 'go', taking the default offered: 'FetchAsset on an unbound Chat: must be refused, as the code already does'. Bead mimid-1wgh.177.1.8.\n\nREADINGS. Part 2 of draft-atwood-jmap-chat-mimi-00 (assetDownloadUrl) says the server MUST refuse a roomId that no Chat of the account has, and says nothing of an unbound Chat. The rewritten binary-live-stream.md §12 wrote MAY for unbound. mimid refuses it (current membership required).\n\nCHOSEN. MUST refuse for an unbound Chat too. An account that has left a room's group has no business fetching that room's assets through its provider; the hub's proxyDownload is for current participants. Spec text changes from MAY to MUST; code unchanged.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T06:55:54.221216194Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T06:55:54.514273282Z",
+  "closed_at": "2026-12-02T06:55:54.514273282Z",
+  "close_reason": "Decided by Mark 2026-12-02.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.178",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-02T06:55:54.26022875Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

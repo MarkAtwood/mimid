@@ -26,34 +26,16 @@ pub enum AgentError {
         /// The epoch whose secret is gone.
         epoch: u64,
     },
-    /// The server could not be reached, or the connection failed.
-    #[error("{what}: the server could not be reached")]
-    Http {
-        /// The request.
-        what: String,
-        /// What the HTTP client said.
-        #[source]
-        source: reqwest::Error,
-    },
-    /// The server answered with an HTTP error status.
-    #[error("{what}: the server answered HTTP {status}")]
-    Status {
-        /// The request.
-        what: String,
-        /// The status code.
-        status: u16,
-        /// The start of the response body.
-        body: String,
-    },
-    /// The server answered a JMAP method with a method error (RFC 8620
-    /// §3.6.2) or a SetError.
+    /// The server refused a request with an `Error` (decision
+    /// mimid-1wgh.79): its code, named as the draft-atwood-jmap-chat-mimi-00
+    /// method error or SetError it was defined as.
     #[error("{method}: {kind}{}", if .description.is_empty() { String::new() } else { format!(": {}", .description) })]
     Method {
-        /// The method.
+        /// The operation, by the name of the draft method it was.
         method: String,
-        /// The error `type`.
+        /// The `Error`'s code.
         kind: String,
-        /// The error `description`, or empty.
+        /// The `Error`'s `detail`, or empty.
         description: String,
     },
     /// The live stream to the server failed: it could not be opened, or
@@ -66,19 +48,17 @@ pub enum AgentError {
         detail: String,
     },
     /// The provider does not serve the live stream: the WebSocket upgrade
-    /// at `<server_url>/mimid/live` was answered `404`, as a mimid server
-    /// without `live_stream = true` answers it
-    /// (docs/design/binary-live-stream.md §5.2). Connecting again does
-    /// not help, and nothing falls back to JMAP.
+    /// at `<server_url>/mimid/live` was answered `404`, as a server that
+    /// is not mimid, or a mimid server from before the stream was its
+    /// only protocol, answers it. Connecting again does not help.
     #[error("the provider at {url} does not serve the live stream")]
     StreamOff {
         /// The stream's URL.
         url: String,
     },
     /// The provider's account belongs to another user than the one
-    /// configured: its hello (`userUri` of `ProviderHello`) or Session
-    /// (`userUri` of the mimi account capability) names `provider`, so the
-    /// token is another user's (docs/design/purple-mimi.md §7.2).
+    /// configured: its hello (`userUri` of `ProviderHello`) names
+    /// `provider`, so the token is another user's (docs/design/purple-mimi.md §7.2).
     #[error("the token is {provider}'s, not {configured}'s")]
     WrongUser {
         /// The configured user URI.
@@ -93,7 +73,8 @@ pub enum AgentError {
         /// The lock file.
         path: PathBuf,
     },
-    /// The server's answer is not what the draft says it is.
+    /// The server's answer is not what the stream's specification says
+    /// it is.
     #[error("{what}: the server's answer is malformed: {detail}")]
     Malformed {
         /// The request.

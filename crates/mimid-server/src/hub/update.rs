@@ -607,7 +607,7 @@ fn refuse_with(
     detail: &(dyn std::error::Error + 'static),
     restore: bool,
 ) -> Result<Outcome, HubError> {
-    let description = format!("{reason}: {}", crate::jmap::error_chain(detail));
+    let description = format!("{reason}: {}", crate::stream::error_chain(detail));
     refuse_because(room_id, reason, description, restore)
 }
 

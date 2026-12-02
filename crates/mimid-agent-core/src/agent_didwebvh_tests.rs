@@ -33,9 +33,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 
 use super::{Agent, AgentConfig, Event, HostOptions};
 use crate::DidWebvhConfig;
@@ -90,15 +90,15 @@ async fn server(dir: &Path, users: &[&'static str]) -> (String, BTreeMap<&'stati
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
-    let app = router(directory(&base), hub, follower).merge(jmap);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     (base_text, tokens)
 }
@@ -111,7 +111,6 @@ async fn agent(
 ) -> Agent {
     Agent::open(AgentConfig {
         server_url: base.clone(),
-        binding: crate::Binding::Jmap,
         token: tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),

@@ -1,4 +1,4 @@
-//! The messages of version 2 (docs/design/binary-live-stream.md §5.11,
+//! The messages of version 2 (docs/design/binary-live-stream.md §14,
 //! whose CDDL each type mirrors; decision mimid-1wgh.77).
 
 use std::collections::BTreeMap;
@@ -656,8 +656,8 @@ pub enum ProviderMessage {
     Changed(Changed),
 }
 
-/// `ProviderHello`: what the mimi capability of the JMAP Session says
-/// (draft-atwood-jmap-chat-mimi-00 §capability), and the limits.
+/// `ProviderHello`: what draft-atwood-jmap-chat-mimi-00's mimi capability
+/// said (§capability), and the limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderHello {
     /// The negotiated version.
@@ -936,7 +936,7 @@ impl ErrorMessage {
 pub struct Deliver {
     /// `v`.
     pub v: u64,
-    /// The JMAP Message id.
+    /// The Message id, a ULID.
     pub message_id: String,
     /// The Chat it is in.
     pub chat_id: String,

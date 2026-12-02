@@ -110,6 +110,8 @@ pub struct Store {
     published: broadcast::Sender<u64>,
     /// Wakes whatever runs [`Store::sync`] ([`Store::sync_wanted`]).
     wake: Arc<Notify>,
+    /// The agent's live stream wake-up ([`Store::stream_wake`]).
+    stream_wake: Arc<Notify>,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
     /// The blobs of messages deleted at their expiry, with when, which go
@@ -146,8 +148,10 @@ impl Store {
         let user = agent.user().to_owned();
         let database = agent.database_path().to_owned();
         let state_lock = agent.state_lock();
+        let stream_wake = agent.stream_wake();
         Self {
             state_lock,
+            stream_wake,
             database,
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
@@ -438,6 +442,16 @@ impl Store {
     #[must_use]
     pub fn sync_wanted(&self) -> &Arc<Notify> {
         &self.wake
+    }
+
+    /// The agent's live stream wake-up (`Agent::stream_wake`): notified
+    /// when the stream has received something for [`Store::sync`], or
+    /// lost its connection. Taken when the store was made, so a caller
+    /// gets it without the agent's lock; what a runner's
+    /// `RunnerOptions::with_stream_wake` is given.
+    #[must_use]
+    pub fn stream_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.stream_wake)
     }
 
     /// Wakes whatever waits on [`Store::sync_wanted`].

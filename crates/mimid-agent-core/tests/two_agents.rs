@@ -1,5 +1,5 @@
 //! Two Agents, alice and bob, on one mimid server (a.example) served on
-//! loopback with its JMAP API, as `mimid` serves it: publish, host, bob
+//! loopback with its live stream, as `mimid` serves it: publish, host, bob
 //! allows alice, invite, bob joins, both send and receive, bob restarts,
 //! bob gets an unacknowledged message again after a restart, alice leaves (bead mimid-1wgh.13.8).
 //!
@@ -31,9 +31,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
@@ -42,8 +42,8 @@ const BOB: &str = "mimi://a.example/u/bob";
 struct Server {
     base: String,
     tokens: BTreeMap<&'static str, String>,
-    /// The UpdateRequest of every Room/update call the server received,
-    /// in order.
+    /// The UpdateRequest of every `Update` request the server received,
+    /// in order, recorded on the way ([`record_updates`]).
     updates: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// The hub, to read what it holds.
     hub: Arc<Hub>,
@@ -84,41 +84,64 @@ fn merge_announcements(follower: &Follower) -> tokio::sync::broadcast::Sender<()
     sender
 }
 
-/// Records the UpdateRequest of each Room/update call into `updates`
-/// (draft-atwood-jmap-chat-mimi-00 §Room/update: `request` is its
-/// base64url).
-async fn record_updates(
-    axum::extract::State(updates): axum::extract::State<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    use base64::Engine;
-    if request.uri().path() != "/jmap/api" {
-        return next.run(request).await;
-    }
-    let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        for call in value["methodCalls"].as_array().into_iter().flatten() {
-            if call[0] == "Room/update" {
-                let request = call[1]["request"].as_str().unwrap();
-                updates.lock().unwrap().push(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD
-                        .decode(request)
-                        .unwrap(),
-                );
-            }
+/// A WebSocket relay in front of the server's live stream at `upstream`
+/// that records the UpdateRequest of each `Update` request into
+/// `updates`, and passes every frame on unchanged: the base URL agents
+/// reach the server through.
+async fn record_updates(upstream: String, updates: Arc<std::sync::Mutex<Vec<Vec<u8>>>>) -> String {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let (upstream, updates) = (upstream.clone(), Arc::clone(&updates));
+            tokio::spawn(async move {
+                let Ok(client) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                let url = format!("{}{}", upstream.replacen("http", "ws", 1), mimid_live::PATH);
+                let Ok((server, _)) = tokio_tungstenite::connect_async(url).await else {
+                    return;
+                };
+                let (mut to_client, mut from_client) = client.split();
+                let (mut to_server, mut from_server) = server.split();
+                let up = async {
+                    while let Some(Ok(message)) = from_client.next().await {
+                        if let Message::Binary(bytes) = &message
+                            && let Ok(mimid_live::ClientMessage::Request(request)) =
+                                mimid_live::ClientMessage::decode(bytes)
+                            && let mimid_live::Op::Update { request, .. } = request.op
+                        {
+                            updates.lock().unwrap().push(request);
+                        }
+                        if to_server.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                let down = async {
+                    while let Some(Ok(message)) = from_server.next().await {
+                        if to_client.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = up => {}
+                    () = down => {}
+                }
+            });
         }
-    }
-    next.run(axum::extract::Request::from_parts(
-        parts,
-        axum::body::Body::from(bytes),
-    ))
-    .await
+    });
+    base
 }
 
 /// Starts a.example's stack as `main.rs` wires it (hub, follower, fanout
-/// with local delivery, key packages, the protocol and JMAP routers) on
+/// with local delivery, key packages, the protocol and live stream routers) on
 /// `127.0.0.1:0`, with accounts for `users`.
 async fn server(dir: &Path, users: &[&'static str]) -> Server {
     let domain = Domain::try_from("a.example".to_owned()).unwrap();
@@ -165,25 +188,20 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store,
         Arc::clone(&hub),
         Arc::clone(&follower),
-        JmapOptions::default(),
+        StreamOptions::default(),
     )
     .unwrap();
     let updates = Arc::default();
     let changed = merge_announcements(&follower);
-    let app = router(directory(&base), Arc::clone(&hub), follower)
-        .merge(jmap)
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::clone(&updates),
-            record_updates,
-        ));
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
-        base: base_text,
+        base: record_updates(base_text, Arc::clone(&updates)).await,
         tokens,
         updates,
         hub,
@@ -194,7 +212,6 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
 async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
@@ -252,11 +269,18 @@ async fn poll_until<T>(
             );
         }
         waits += 1;
-        match changed.recv().await {
-            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                panic!("{}: the server stopped before the event", agent.user())
-            }
+        // The server's change, or the agent's own stream: a Deliver that
+        // arrives after the poll read wakes only the stream, and its
+        // `Notify` keeps the permit, so one from before this wait counts.
+        let stream = agent.stream_wake();
+        tokio::select! {
+            received = changed.recv() => match received {
+                Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    panic!("{}: the server stopped before the event", agent.user())
+                }
+            },
+            () = stream.notified() => {}
         }
     }
 }
@@ -452,7 +476,11 @@ async fn two_agents_chat_through_their_server() {
             continue;
         }
         eprintln!("waiting for the message bob must not lose");
-        let _ = changed.recv().await;
+        let stream = bob.stream_wake();
+        tokio::select! {
+            _ = changed.recv() => {}
+            () = stream.notified() => {}
+        }
     }
     drop(bob);
     let mut bob = agent(&server, BOB, dir.path()).await;
@@ -591,7 +619,6 @@ async fn bad_input_is_refused_before_any_request() {
     assert!(matches!(
         Agent::open(AgentConfig {
             server_url: server.base.clone(),
-            binding: mimid_agent_core::Binding::Jmap,
             token: server.tokens[ALICE].clone(),
             user_uri: "mimi://a.example/alice".to_owned(),
             state_dir: dir.path().join("x"),
@@ -601,11 +628,10 @@ async fn bad_input_is_refused_before_any_request() {
         .await,
         Err(AgentError::Invalid(_))
     ));
-    // A wrong token is the server's 401.
+    // A wrong token is refused at the stream's hello.
     assert!(matches!(
         Agent::open(AgentConfig {
             server_url: server.base.clone(),
-            binding: mimid_agent_core::Binding::Jmap,
             token: "wrong".to_owned(),
             user_uri: ALICE.to_owned(),
             state_dir: dir.path().join("y"),
@@ -613,7 +639,7 @@ async fn bad_input_is_refused_before_any_request() {
             did_webvh: Default::default(),
         })
         .await,
-        Err(AgentError::Status { status: 401, .. })
+        Err(AgentError::Method { kind, .. }) if kind == "unauthorized"
     ));
     let mut alice = agent(&server, ALICE, dir.path()).await;
     assert!(matches!(
@@ -670,7 +696,6 @@ async fn full_tree_hubs_get_the_next_epochs_tree_with_each_commit() {
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[ALICE].clone(),
         user_uri: ALICE.to_owned(),
         state_dir: dir.path().join("alice"),

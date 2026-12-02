@@ -76,6 +76,7 @@ impl Changes {
         Watch {
             server: self.0.subscribe(),
             local: Some(store.subscribe()),
+            stream: Some(store.stream_wake()),
             woken: 0,
         }
     }
@@ -92,7 +93,20 @@ impl Changes {
         Watch {
             server: self.0.subscribe(),
             local: None,
+            stream: None,
             woken: 0,
+        }
+    }
+
+    /// [`Changes::watch_server`] that also wakes on `agent`'s live
+    /// stream: a `Deliver` that arrives after a look found nothing wakes
+    /// only the stream, and the server says nothing more (bead
+    /// mimid-oeue).
+    #[must_use]
+    pub fn watch_agent(&self, agent: &mimid_agent_core::Agent) -> Watch {
+        Watch {
+            stream: Some(agent.stream_wake()),
+            ..self.watch_server()
         }
     }
 }
@@ -101,6 +115,8 @@ impl Changes {
 pub struct Watch {
     server: broadcast::Receiver<()>,
     local: Option<broadcast::Receiver<u64>>,
+    /// The agent's live stream wake-up, when the watch has one.
+    stream: Option<std::sync::Arc<tokio::sync::Notify>>,
     woken: u64,
 }
 
@@ -145,11 +161,25 @@ impl Watch {
             );
         }
         self.woken += 1;
-        match self.server.recv().await {
-            Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-            Err(broadcast::error::RecvError::Closed) => {
-                panic!("the server stopped before {what}")
+        // Or the agent's own stream: the server announces as it stores,
+        // and a look made at once can come before the `Deliver` reaches
+        // the agent, which then wakes only the stream. Its `Notify` keeps
+        // a permit, so one from before this wait counts.
+        let stream = self.stream.clone();
+        let pushed = async {
+            match stream {
+                Some(wake) => wake.notified().await,
+                None => std::future::pending().await,
             }
+        };
+        tokio::select! {
+            received = self.server.recv() => match received {
+                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => {
+                    panic!("the server stopped before {what}")
+                }
+            },
+            () = pushed => {}
         }
     }
 }

@@ -20,9 +20,9 @@ use mimid_server::follower::relay::Relay;
 use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
-use mimid_server::jmap::{self, JmapOptions};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::Store;
+use mimid_server::stream::{self, StreamOptions};
 use tokio::sync::broadcast;
 
 pub const ALICE: &str = "mimi://a.example/u/alice";
@@ -105,11 +105,11 @@ fn merge_announcements(follower: &Follower) -> broadcast::Sender<()> {
 /// local delivery, key packages, the protocol and JMAP routers) on
 /// `127.0.0.1:0`, with an account for each of `users`.
 pub async fn server(dir: &Path, users: &[&'static str]) -> Server {
-    server_with(dir, users, JmapOptions::default()).await
+    server_with(dir, users, StreamOptions::default()).await
 }
 
 /// [`server`] with the JMAP endpoint's `options`.
-pub async fn server_with(dir: &Path, users: &[&'static str], options: JmapOptions) -> Server {
+pub async fn server_with(dir: &Path, users: &[&'static str], options: StreamOptions) -> Server {
     server_limited(dir, users, options, None).await
 }
 
@@ -119,7 +119,7 @@ pub async fn server_with(dir: &Path, users: &[&'static str], options: JmapOption
 pub async fn server_limited(
     dir: &Path,
     users: &[&'static str],
-    options: JmapOptions,
+    options: StreamOptions,
     body_limit: Option<usize>,
 ) -> Server {
     let domain = Domain::try_from("a.example".to_owned()).unwrap();
@@ -168,7 +168,7 @@ pub async fn server_limited(
         let token = store.issue_token(&account, 2).await.unwrap();
         tokens.insert(*user, token.expose_secret());
     }
-    let jmap = jmap::router(
+    let stream_routes = stream::router(
         &base,
         store.clone(),
         Arc::clone(&hub),
@@ -176,7 +176,8 @@ pub async fn server_limited(
         options,
     )
     .unwrap();
-    let app = router(directory(&base), Arc::clone(&hub), Arc::clone(&follower)).merge(jmap);
+    let app =
+        router(directory(&base), Arc::clone(&hub), Arc::clone(&follower)).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let changed = merge_announcements(&follower);
     Server {
@@ -205,7 +206,6 @@ pub async fn device_with(
 ) -> Agent {
     Agent::open(AgentConfig {
         server_url: server.base.clone(),
-        binding: mimid_agent_core::Binding::Jmap,
         token: server.tokens[user].clone(),
         user_uri: user.to_owned(),
         state_dir: dir.join(name),
@@ -308,7 +308,7 @@ pub async fn poll_until<T>(
         look_again(
             &format!("an event for {}", agent.user()),
             &mut changed,
-            stream.as_ref(),
+            Some(&stream),
         )
         .await;
     }

@@ -206,8 +206,7 @@ fn agent_error(error: AgentError) -> JmapError {
     match error {
         AgentError::Invalid(why) => invalid(why),
         AgentError::NoSuchRoom(_) => invalid("the Chat's room is not known to the agent"),
-        AgentError::Http { .. } => JmapError::server_unavailable(),
-        AgentError::Status { status, .. } if status >= 500 => JmapError::server_unavailable(),
+        AgentError::Stream { .. } => JmapError::server_unavailable(),
         AgentError::Method { ref kind, .. } if kind == "serverUnavailable" => {
             JmapError::server_unavailable()
         }

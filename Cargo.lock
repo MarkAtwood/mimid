@@ -1889,18 +1889,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jmap-blob-server"
-version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
-dependencies = [
- "base64 0.22.1",
- "jmap-blob-types",
- "jmap-server",
- "jmap-types",
- "serde_json",
-]
-
-[[package]]
 name = "jmap-blob-types"
 version = "0.6.2"
 source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
@@ -1927,16 +1915,6 @@ dependencies = [
  "serde",
  "serde_json",
  "ulid 1.2.1",
-]
-
-[[package]]
-name = "jmap-chat-mimi-types"
-version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
-dependencies = [
- "jmap-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -2720,7 +2698,6 @@ dependencies = [
  "mimid-live",
  "mimid-server",
  "mimid-telemetry",
- "reqwest 0.13.5",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2756,6 +2733,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "getrandom 0.3.4",
  "jmap-chat-server",
  "jmap-chat-types",
@@ -2770,6 +2748,7 @@ dependencies = [
  "mimi-room-policy",
  "mimid-agent-core",
  "mimid-agent-store",
+ "mimid-live",
  "mimid-server",
  "mimid-telemetry",
  "mls-rs",
@@ -2786,6 +2765,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
 ]
@@ -2839,14 +2819,6 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "jmap-blob-server",
- "jmap-blob-types",
- "jmap-chat-mimi-types",
- "jmap-chat-types",
- "jmap-metadata-server",
- "jmap-metadata-types",
- "jmap-server",
- "jmap-types",
  "mimi-content",
  "mimi-mls",
  "mimi-protocol",
@@ -2873,7 +2845,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-tungstenite",
  "toml",
  "tower",
@@ -2881,7 +2852,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ulid 3.0.0",
- "unicode-normalization",
  "x509-cert",
  "zeroize",
 ]

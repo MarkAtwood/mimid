@@ -44,7 +44,6 @@ use crate::command::Who;
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
 use crate::names::SERVICE_NICK;
-use mimid_agent_store::Binding;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
 
 /// How long a link from `link` is good for: long enough to switch to a
@@ -336,13 +335,10 @@ impl Session {
                 // Read everything first: service_says takes &mut self.
                 let user = self.shared.store.user().to_owned();
                 let state = self.shared.store.database_path().display().to_string();
-                let binding = match self.shared.store.binding().await {
-                    Binding::Jmap => "JMAP",
-                    Binding::Stream => "mimid's live stream",
-                    _ => "one this version does not name",
-                };
                 self.service_says(&format!("you are {user}"));
-                self.service_says(&format!("  binding: {binding}"));
+                // The one protocol to the server (decision mimid-1wgh.177);
+                // the line stays for those who read it.
+                self.service_says("  binding: mimid's live stream");
                 self.service_says(&format!("  state: {state}"));
                 self.service_says(&format!("  this front end: {VERSION}"));
             }

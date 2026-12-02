@@ -1,0 +1,21 @@
+{
+  "id": "mimid-1wgh.177.1.16",
+  "title": "agent-frontends.md §4 lists a mimid service command 'create \u003cname\u003e' that the IRC front end answers 'unknown command'; JOIN #name creates the room. Fix the note or the service",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T02:07:34.734178663Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T02:07:34.734178663Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.16",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T02:07:34.78095116Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

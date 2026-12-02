@@ -1,8 +1,8 @@
-//! The live stream binding to the user's mimid server
-//! (docs/design/binary-live-stream.md; epic mimid-e64f): the same
-//! operations as [`crate::client::Jmap`], as CBOR messages over one
-//! WebSocket at `<server_url>/mimid/live` (crate `mimid_live`). JMAP is
-//! the default; [`crate::Binding::Stream`] picks this one.
+//! The live stream to the user's mimid server
+//! (docs/design/binary-live-stream.md; epic mimid-e64f): the agent's
+//! requests and what the server delivers, as CBOR messages over one
+//! WebSocket at `<server_url>/mimid/live` (crate `mimid_live`), the only
+//! protocol between agent and server (decision mimid-1wgh.177).
 //!
 //! - One connection at a time, opened at [`Stream::open`] and again on
 //!   the next call after it failed. Requests share it; each waits for
@@ -11,14 +11,13 @@
 //!   saved Message state (decision mimid-1wgh.75). The `Deliver`s that
 //!   arrive are kept until the next `Position` (or the `Subscribe` `Ack`);
 //!   each call returns those up to the last position and that position,
-//!   so the agent's bookkeeping is the same as on JMAP. A call from a
+//!   so the agent saves a position only with what came before it. A call from a
 //!   state other than where the kept ones start, as after a crash before
 //!   the state was saved, subscribes again on a new connection.
 //! - Each `Deliver`, `Position` and `Changed`, and the loss of the
 //!   connection, notifies [`Stream::wake`], so a caller can sync at once.
 //! - A `404` at the upgrade is [`AgentError::StreamOff`]: the provider
-//!   does not serve the stream (note §5.2), and trying again does not
-//!   help.
+//!   does not serve the stream, and trying again does not help.
 //! - [`Stream::close`] closes the connection and waits for its reader and
 //!   writer tasks to end (docs/design/purple-mimi.md §6.4); later calls
 //!   fail instead of connecting again.
@@ -36,7 +35,7 @@
 //! - A provider that states no keepalive pair is not probed, so a carrier
 //!   it has stopped reading is noticed only when a request times out.
 //! - Requests outstanding when the connection fails get an error; they
-//!   are not sent again, as on JMAP.
+//!   are not sent again.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,9 +54,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::AgentError;
-use crate::client::Fetched;
+use crate::provider::Fetched;
 
-/// How long one request, or the hello, may take: as one JMAP request.
+/// How long one request, or the hello, may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Frames queued for the writer.
@@ -140,9 +139,8 @@ fn stream_error(what: &str, detail: impl Into<String>) -> AgentError {
     }
 }
 
-/// An `Error` answer as the error JMAP gives for the same refusal: the
-/// method named as on JMAP, the code as the JMAP error type (decision
-/// mimid-1wgh.79).
+/// An `Error` answer as [`AgentError::Method`]: the operation named as
+/// the draft method it was, the code as given (decision mimid-1wgh.79).
 pub(crate) fn method_error(method: &str, error: &ErrorMessage) -> AgentError {
     AgentError::Method {
         method: method.to_owned(),
@@ -168,8 +166,7 @@ impl Connection {
         .await
         .map_err(|_| stream_error(WHAT, "timed out"))?
         .map_err(|e| match e {
-            // Note §5.2: without `live_stream = true` the route does not
-            // exist.
+            // A server without the stream has no such route.
             tokio_tungstenite::tungstenite::Error::Http(response)
                 if response.status()
                     == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
@@ -448,7 +445,7 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
     }
 }
 
-/// The live stream binding of one account.
+/// The live stream of one account.
 pub(crate) struct Stream {
     url: String,
     token: String,
@@ -529,10 +526,9 @@ impl Stream {
         Ok(Arc::clone(&current))
     }
 
-    /// `op`, answered: the `Ack`'s result, or the `Error` as the JMAP
-    /// error of `method`. A `rateLimited` answer is waited out and the
-    /// request sent again, as on JMAP
-    /// ([`crate::client::rate_limited_wait`]; bead mimid-e64f.21).
+    /// `op`, answered: the `Ack`'s result, or the `Error`. A
+    /// `rateLimited` answer is waited out and the request sent again
+    /// ([`crate::provider::rate_limited_wait`]; bead mimid-e64f.21).
     pub async fn call(
         &self,
         method: &str,
@@ -543,7 +539,7 @@ impl Stream {
             let answer = self.connection().await?.call(method, op.clone()).await?;
             let wait = match &answer {
                 Err(error) if error.code == mimid_live::code::RATE_LIMITED => {
-                    crate::client::rate_limited_wait(attempt, error.retry_after)
+                    crate::provider::rate_limited_wait(attempt, error.retry_after)
                 }
                 _ => None,
             };
@@ -570,7 +566,7 @@ impl Stream {
 
     /// The Messages stored since `since` (every Message when `None`, or
     /// when the server cannot resume), as (id, body), and the new Message
-    /// state, as [`crate::client::Jmap::messages_since`] gives them.
+    /// state.
     pub async fn messages_since(
         &self,
         since: Option<&str>,

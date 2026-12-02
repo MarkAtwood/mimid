@@ -45,7 +45,7 @@ There is no SIGHUP. With `[irc]` on, an IRC client reloads the configuration fil
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `binding`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path and not a `[did_webvh]` log file, each of which the agent re-reads on its own schedule. So a setting it does not name did not change.
 
@@ -100,13 +100,12 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `server_url` | string | required | The base URL of the user's mimid server, starting with `http://` or `https://`. The agent reads the JMAP Session at `<server_url>/.well-known/jmap`. |
-| `binding` | `"jmap"` or `"stream"` | `"jmap"` | How the agent talks to the server. `stream` uses mimid's live stream at `<server_url>/mimid/live`, which the server must have on (`live_stream = true`). A stream quiet for 30 seconds is sent a WebSocket Ping, and one that answers nothing by the next probe is dropped and opened again, so a carrier a NAT has reaped costs a reconnect rather than a lost push (decision mimid-1wgh.133). The server probes the same way. There is no setting for the interval. |
+| `server_url` | string | required | The base URL of the user's mimid server, starting with `http://` or `https://`. The agent reaches the server over its live stream at `<server_url>/mimid/live` (`ws://` or `wss://`), the only protocol between them. A stream quiet for 30 seconds is sent a WebSocket Ping, and one that answers nothing by the next probe is dropped and opened again, so a carrier a NAT has reaped costs a reconnect rather than a lost delivery (decision mimid-1wgh.133). The server probes the same way. There is no setting for the interval. |
 | `user_uri` | string | required | The user's URI, `mimi://<domain>/u/<id>`. |
 | `token_file` | path | required | The file holding the user's bearer token at `server_url`, as `mimid admin ... token` issued it, without the JSON around it. |
 | `state_dir` | path | required | The agent's state directory. See [Files](#files). |
 | `listen` | socket address, loopback | none; required while JMAP is on | Where the HTTP endpoint listens: JMAP Chat and the did:webvh log endpoint. It must be a loopback address (`127.0.0.1:<port>` or `[::1]:<port>`); any other is refused. With `[jmap] enabled = false` it may be left out, and then there is no HTTP listener. |
-| `sync_interval_ms` | integer, milliseconds, at least 50 | `30000` | The fallback poll. The agent follows the server's EventSource (or the live stream) and syncs as soon as it reports a change, and also syncs after this long without a sync. This is how messages arrive while the stream is down. |
+| `sync_interval_ms` | integer, milliseconds, at least 50 | `30000` | The fallback poll. The agent syncs as soon as the server's live stream delivers something, and also syncs after this long without a sync. This is how messages arrive after the stream was down. |
 | `key_packages` | integer, 0 to 64 | `10` | How many one-time KeyPackages the agent keeps published. The count is an estimate: the agent learns that one was used only when it joins. |
 | `invites` | `"from-allowed"`, `"any"` or `"never"` | `"from-allowed"` | Which room invites the agent joins: those from users this user has allowed, all of them, or none. A call's own room is joined whatever this says, when its parent is a room this user is in: see below. |
 | `allowed_origins` | list of strings | `[]` | Web origins allowed to call the HTTP endpoint from a browser (CORS), such as `http://localhost:5173`: lowercase `http` or `https`, a host, an optional port, no path. Compared exactly with the request's `Origin`. `*` and `null` are refused. With none, the endpoint sends no CORS headers. |
@@ -114,7 +113,7 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 | `blob_quota_bytes` | integer, octets | `268435456` (256 MiB) | The most octets of uploads that no stored message refers to yet. An upload past the quota first deletes the oldest such uploads older than an hour, or is refused. |
 | `blob_quota_count` | integer | `256` | The most such uploads. Same rule. |
 
-There is no separate push setting. The agent always follows the server's EventSource, or the live stream with `binding = "stream"`. An EventSource stream that cannot be opened, or ends, is tried again after 1 second, the delay doubling up to 60 seconds; meanwhile `sync_interval_ms` keeps polling.
+There is no separate push setting: the live stream delivers as it goes. A stream that ends is opened again by the next sync; meanwhile `sync_interval_ms` keeps polling. There is no `binding` key any more (decision mimid-1wgh.177): a file that still has one is refused at start as having an unknown key, so remove it.
 
 ### `[jmap]`
 

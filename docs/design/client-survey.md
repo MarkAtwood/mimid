@@ -115,7 +115,7 @@ have a TLS listener (`listen_tls`). There are two ways a phone can use it.
   and Nextcloud Talk allow cleartext to localhost (their
   `network_security_config.xml`). Goguma has an `irc+insecure://`
   scheme (`page/connect.dart:85`). Embedded mode needs no push: the
-  agent itself is woken by the provider's EventSource or live stream
+  agent itself is woken by the provider's live stream
   and posts a local notification, or the app keeps its own connection.
 - **Bouncer.** The agent runs on the user's own always-on host and the
   app connects over the network, the way Goguma connects to soju. This

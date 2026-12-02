@@ -6,7 +6,6 @@
 //! base_url = "https://mimi.a.example"
 //! database = "/var/lib/mimid/mimid.sqlite"
 //! max_key_packages = 97   # optional
-//! live_stream = false      # optional; serve the live stream at /mimid/live
 //! reuse_last_resort_key_packages = false  # optional; true serves a last-resort KeyPackage again
 //! blob_lifetime_secs = 2592000  # optional; uploads are deleted this long after upload (at least 3600)
 //! catch_up_probe_secs = 900       # optional; ask each room's hub for fanout missed
@@ -18,8 +17,8 @@
 //! [peers]
 //! "b.example" = "http://127.0.0.1:9080"
 //!
-//! # Optional: how often an account may call KeyMaterial/fetch, on JMAP and
-//! # the live stream (crate::jmap::rate): a burst, then one call each
+//! # Optional: how often an account may ask for key material on the live
+//! # stream (crate::stream::rate): a burst, then one request each
 //! # refill_ms. burst = 0 sets no limit. These are the defaults.
 //! [key_material_rate]
 //! burst = 30
@@ -100,7 +99,7 @@ use std::path::{Path, PathBuf};
 use axum::http::Uri;
 use serde::Deserialize;
 
-use crate::jmap::session::DEFAULT_MAX_KEY_PACKAGES;
+use crate::stream::DEFAULT_MAX_KEY_PACKAGES;
 
 /// The longest domain name accepted (RFC 1035 §2.3.4, without the root dot).
 pub const MAX_DOMAIN_LEN: usize = 253;
@@ -126,15 +125,11 @@ pub struct Config {
     #[serde(default)]
     pub peers: BTreeMap<Domain, BaseUrl>,
     /// The most KeyPackage records the server stores per account, advertised
-    /// as `maxKeyPackages` (draft-atwood-jmap-chat-mimi-00 L166). Defaults to
+    /// as `maxKeyPackages` in the live stream's `ProviderHello`
+    /// (draft-atwood-jmap-chat-mimi-00 L166). Defaults to
     /// [`DEFAULT_MAX_KEY_PACKAGES`].
     #[serde(default = "default_max_key_packages")]
     pub max_key_packages: u64,
-    /// Serve the live stream at `/mimid/live`, mimid's second binding of
-    /// draft-atwood-jmap-chat-mimi-00 (docs/design/binary-live-stream.md;
-    /// decision mimid-1wgh.80). Off by default: JMAP is the binding.
-    #[serde(default)]
-    pub live_stream: bool,
     /// Serve a last-resort KeyPackage in more than one keyMaterial
     /// response. Off by default: it is served once, as protocol-07 §5.2
     /// asks and as Mark promised the editors (bead mimid-gunw). On, it is
@@ -215,7 +210,7 @@ pub struct Config {
     pub did_webvh: mimi_mls::mls_didwebvh::CodePoints,
     /// How long an uploaded blob is kept, in seconds, before the sweep
     /// deletes it (decision mimid-1wgh.67;
-    /// [`crate::jmap::blobs::BlobSweeper`]). Defaults to
+    /// [`crate::stream::blobs::BlobSweeper`]). Defaults to
     /// [`crate::store::DEFAULT_BLOB_LIFETIME_SECS`]; under
     /// [`crate::store::MIN_BLOB_LIFETIME_SECS`] is refused.
     #[serde(default = "default_blob_lifetime_secs")]
@@ -225,8 +220,8 @@ pub struct Config {
     /// [`crate::retention`]). Defaults to 7 days
     /// ([`crate::retention::DEFAULT_MESSAGE_RETENTION_SECS`]); under
     /// [`crate::retention::MIN_MESSAGE_RETENTION_SECS`] is refused. The
-    /// JMAP Session and the live stream advertise it as
-    /// `messageRetention`, and leave that out when it is unlimited.
+    /// live stream's `ProviderHello` states it as `messageRetention`, and
+    /// leaves that out when it is unlimited.
     #[serde(default)]
     pub message_retention_secs: crate::retention::MessageRetention,
     /// How often this provider asks each followed room's hub whether
@@ -253,8 +248,8 @@ pub struct Config {
     #[serde(default)]
     pub client_idle_unbind_secs: crate::client_idle::ClientIdle,
     /// How often an account may call `KeyMaterial/fetch` (bead
-    /// mimid-e64f.21; [`crate::jmap::rate`]). Defaults to
-    /// [`crate::jmap::rate::DEFAULT_KEY_MATERIAL_LIMIT`]; a `burst` of 0
+    /// mimid-e64f.21; [`crate::stream::rate`]). Defaults to
+    /// [`crate::stream::rate::DEFAULT_KEY_MATERIAL_LIMIT`]; a `burst` of 0
     /// sets no limit.
     #[serde(default = "default_key_material_rate")]
     pub key_material_rate: KeyMaterialRate,
@@ -271,10 +266,10 @@ pub struct KeyMaterialRate {
 }
 
 impl KeyMaterialRate {
-    /// The limit for [`crate::jmap::JmapOptions::key_material_limit`].
+    /// The limit for [`crate::stream::StreamOptions::key_material_limit`].
     #[must_use]
-    pub fn limit(self) -> Option<crate::jmap::rate::RateLimit> {
-        (self.burst > 0).then_some(crate::jmap::rate::RateLimit {
+    pub fn limit(self) -> Option<crate::stream::rate::RateLimit> {
+        (self.burst > 0).then_some(crate::stream::rate::RateLimit {
             burst: self.burst,
             refill_ms: self.refill_ms,
         })
@@ -282,7 +277,7 @@ impl KeyMaterialRate {
 }
 
 fn default_key_material_rate() -> KeyMaterialRate {
-    let limit = crate::jmap::rate::DEFAULT_KEY_MATERIAL_LIMIT;
+    let limit = crate::stream::rate::DEFAULT_KEY_MATERIAL_LIMIT;
     KeyMaterialRate {
         burst: limit.burst,
         refill_ms: limit.refill_ms,
@@ -623,7 +618,6 @@ mod tests {
                 (domain("c.example"), base("https://mimi.c.example:8443")),
             ]),
             max_key_packages: 97,
-            live_stream: false,
             reuse_last_resort_key_packages: false,
             local_listen: None,
             local_token: None,
@@ -874,14 +868,14 @@ mod tests {
         let default = Config::parse(VALID).unwrap().key_material_rate;
         assert_eq!(
             default.limit(),
-            Some(crate::jmap::rate::DEFAULT_KEY_MATERIAL_LIMIT)
+            Some(crate::stream::rate::DEFAULT_KEY_MATERIAL_LIMIT)
         );
         let set = with("burst = 5\nrefill_ms = 200")
             .unwrap()
             .key_material_rate;
         assert_eq!(
             set.limit(),
-            Some(crate::jmap::rate::RateLimit {
+            Some(crate::stream::rate::RateLimit {
                 burst: 5,
                 refill_ms: 200
             })
@@ -969,6 +963,23 @@ mod tests {
     fn rejects_unknown_top_level_field() {
         let err = parse_with("[peers]", "tls = true\n[peers]").unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
+    }
+
+    /// The live stream is always served (decision mimid-1wgh.177): a
+    /// configuration that still switches it is refused, naming the key,
+    /// rather than read as if the switch did something.
+    #[test]
+    fn rejects_the_removed_live_stream_switch() {
+        for value in ["true", "false"] {
+            let err =
+                parse_with("[peers]", &format!("live_stream = {value}\n[peers]")).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)), "{err:?}");
+            let source = std::error::Error::source(&err).map(ToString::to_string);
+            assert!(
+                source.as_deref().is_some_and(|s| s.contains("live_stream")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

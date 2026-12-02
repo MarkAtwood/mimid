@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimid_agent_core::push::PushSource;
 use mimid_agent_core::{Agent, AgentConfig, AgentError};
 use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
 use mimid_agent_jmap::{AgentChat, BlobStore, Options};
@@ -61,12 +60,8 @@ pub struct Daemon {
     credentials: Arc<Credentials>,
     stop: watch::Sender<bool>,
     sync_interval: Duration,
-    /// The server's EventSource, which wakes the sync loop; `None` if its
-    /// Session has none.
-    push: Option<PushSource>,
-    /// The live stream's wake-up, with `binding = "stream"`: it wakes the
-    /// sync loop as the EventSource does on JMAP.
-    stream_wake: Option<Arc<tokio::sync::Notify>>,
+    /// The live stream's wake-up: it wakes the sync loop.
+    stream_wake: Arc<tokio::sync::Notify>,
     key_packages: u32,
     user_uri: String,
     server_url: String,
@@ -194,7 +189,6 @@ impl Daemon {
         let token = LocalToken::load_or_create(&config.state_dir)?;
         let mut agent = Agent::open(AgentConfig {
             server_url: config.server_url.clone(),
-            binding: config.binding.into(),
             token: server_token,
             user_uri: config.user_uri.clone(),
             state_dir: config.state_dir.clone(),
@@ -220,7 +214,6 @@ impl Daemon {
             )),
             None => None,
         };
-        let push = agent.push_source()?;
         let stream_wake = agent.stream_wake();
         let listener = match config.listen {
             Some(addr) => {
@@ -484,7 +477,6 @@ impl Daemon {
             credentials,
             stop,
             sync_interval: config.sync_interval(),
-            push,
             stream_wake,
             key_packages: config.key_packages,
             user_uri: config.user_uri.clone(),
@@ -563,13 +555,13 @@ impl Daemon {
 
     /// Serves the front ends and runs the sync loop until `shutdown`
     /// resolves, then stops accepting connections, ends the open
-    /// EventSource streams and IRC connections (each IRC client gets
-    /// `ERROR`), lets requests in flight and a running sync finish, and
-    /// returns. With JMAP on, each save the store publishes tells the
-    /// EventSource streams to look. The sync loop runs at once, whenever
-    /// the server's EventSource names a type it reads (see the `push`
-    /// module), whenever a front end writes, and every `sync_interval_ms`
-    /// as a fallback.
+    /// EventSource streams of the local JMAP endpoint and the IRC
+    /// connections (each IRC client gets `ERROR`), lets requests in
+    /// flight and a running sync finish, and returns. With JMAP on, each
+    /// save the store publishes tells the local EventSource streams to
+    /// look. The sync loop runs at once, whenever the server's live
+    /// stream delivers something, whenever a front end writes, and every
+    /// `sync_interval_ms` as a fallback.
     ///
     /// When this returns, the state directory is free: the lock is
     /// released here rather than when the last clone of it drops, so a
@@ -605,7 +597,7 @@ impl Daemon {
         );
         let stop = self.stop;
         // The one place the stop signal is raised: it ends the sync loop,
-        // the HTTP server, every EventSource stream and every IRC
+        // the HTTP server, every local EventSource stream and every IRC
         // connection.
         let signal = tokio::spawn({
             let stop = stop.clone();
@@ -620,7 +612,7 @@ impl Daemon {
         let runner = Runner::start(
             &self.store,
             RunnerOptions::new(self.sync_interval, self.key_packages)
-                .with_stream_wake(self.stream_wake.clone().filter(|_| self.push.is_none())),
+                .with_stream_wake(Some(Arc::clone(&self.stream_wake))),
             &stop.subscribe(),
             self.log_watch.map_or_else(RunnerHooks::new, |watch| {
                 RunnerHooks::new().before(Box::new(watch) as Box<dyn BeforeSync>)
@@ -634,25 +626,8 @@ impl Daemon {
             Arc::clone(&self.credentials),
             stop.subscribe(),
         ));
-        // The server's EventSource wakes the sync loop; the interval is
-        // the fallback.
-        let push = match (self.push, self.stream_wake.is_some()) {
-            (Some(source), _) => Some(tokio::spawn(crate::push::follow(
-                Arc::clone(&self.store),
-                source,
-                stop.subscribe(),
-            ))),
-            // The live stream: the runner follows it.
-            (None, true) => None,
-            (None, false) => {
-                tracing::warn!(
-                    name: "agent_push_unavailable",
-                    "the server's Session has no eventSourceUrl; polling only"
-                );
-                None
-            }
-        };
-        // Only the EventSource streams, which are JMAP's, read the ticks.
+        // Only the local EventSource streams, which are JMAP's, read the
+        // ticks.
         let feed = self
             .http
             .as_ref()
@@ -764,7 +739,6 @@ impl Daemon {
         for (name, task) in [
             ("credential recheck", Some(recheck)),
             ("certificate reload", reload),
-            ("push", push),
             ("chatPush delivery", pushing),
             ("feed", feed),
             ("IRC front end", irc),

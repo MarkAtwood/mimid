@@ -1,0 +1,21 @@
+{
+  "id": "mimid-1wgh.177.1.9",
+  "title": "Stale ProviderHello fixture: maxRequestBytes is 4 MiB + 64 KiB, the constant is now 2 x 4 MiB + 64 KiB (noted in binary-live-stream.md A.1)",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-02T00:24:02.406721539Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-02T00:24:02.406721539Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.177.1.9",
+      "depends_on_id": "mimid-1wgh.177.1",
+      "type": "parent-child",
+      "created_at": "2026-12-02T00:24:02.446362982Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

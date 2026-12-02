@@ -1,9 +1,9 @@
-//! The `blob` table: JMAP blobs (RFC 8620 §6; bead mimid-1wgh.14, stage
-//! 1).
+//! The `blob` table: attachments users uploaded (bead mimid-1wgh.14,
+//! stage 1).
 //!
 //! A blob is opaque bytes one account uploaded, with the media type the
 //! upload named. Its id is 128 random bits, unpadded base64url
-//! ([`BlobId`]). Over JMAP only the uploader may read it
+//! ([`BlobId`]). Only the uploader may read it by account
 //! ([`Store::blob`]); the asset server serves any blob to anyone who
 //! knows its id ([`Store::asset`]), so the id is the capability.
 //!
@@ -17,7 +17,7 @@
 //! referenced blob from an unreferenced one (RFC 8620 §6), and instead
 //! deletes every blob a fixed lifetime after upload
 //! ([`Store::delete_blobs_created_before`], run by
-//! `crate::jmap::blobs::BlobSweeper`). The lifetime defaults to
+//! `crate::stream::blobs::BlobSweeper`). The lifetime defaults to
 //! [`DEFAULT_BLOB_LIFETIME_SECS`] and is never under
 //! [`MIN_BLOB_LIFETIME_SECS`].
 
@@ -177,8 +177,8 @@ pub enum BlobError {
     /// The media type is longer than [`MAX_MEDIA_TYPE_LEN`].
     #[error("media type too long")]
     MediaTypeTooLong,
-    /// No JMAP account has this id.
-    #[error("no such JMAP account")]
+    /// No account has this id.
+    #[error("no such account")]
     NoSuchAccount,
     /// A database operation failed.
     #[error(transparent)]
