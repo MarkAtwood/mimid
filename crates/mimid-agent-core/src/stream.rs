@@ -138,11 +138,17 @@ struct Connection {
     tasks: Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
 }
 
-/// Sleeps one quiet period, or forever for a prober that must not probe
+/// When the quiet period `prober` is waiting out ends, counted from now,
+/// or `None` for a prober that must not probe
 /// (draft-atwood-mimi-keepalive-00 §4.3).
-async fn quiet(wait: Option<Duration>) {
-    match wait {
-        Some(wait) => tokio::time::sleep(wait).await,
+fn quiet_until(prober: &Prober) -> Option<tokio::time::Instant> {
+    prober.wait().map(|wait| tokio::time::Instant::now() + wait)
+}
+
+/// Sleeps until `due`, or forever without one.
+async fn quiet(due: Option<tokio::time::Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
         None => std::future::pending().await,
     }
 }
@@ -266,12 +272,15 @@ impl Connection {
             // one that has answered neither of two probes
             // within the provider's idle tolerance is gone, whether the
             // agent's carrier was reaped by a middlebox or the provider
-            // died (decision mimid-1wgh.133). The sleep starts again
-            // whenever this writer sends something, so a busy stream is
-            // never probed.
+            // died (decision mimid-1wgh.133). The quiet period is kept
+            // across the turns of this loop: sending a frame does not start
+            // it again, since a carrier that is gone still takes frames
+            // into the kernel's buffers, and §4.4 counts the idle
+            // tolerance from when the provider was last heard (bead
+            // mimid-1wgh.177.1.35).
             let mut probed = writer_shared.heard.load(Ordering::SeqCst);
+            let mut due = quiet_until(&prober);
             loop {
-                let wait = prober.wait();
                 tokio::select! {
                     out = queue.recv() => {
                         let Some(Out::Frame(frame)) = out else {
@@ -281,14 +290,17 @@ impl Connection {
                             break;
                         }
                     }
-                    () = quiet(wait) => {
+                    () = quiet(due) => {
                         let heard = writer_shared.heard.load(Ordering::SeqCst);
                         if heard != probed {
                             probed = heard;
                             prober.heard();
+                            due = quiet_until(&prober);
                             continue;
                         }
-                        match prober.quiet() {
+                        let outcome = prober.quiet();
+                        due = quiet_until(&prober);
+                        match outcome {
                             Outcome::Dead => {
                                 tracing::debug!(
                                     "the live stream answered no Ping; closing it"
@@ -804,5 +816,107 @@ mod tests {
                 assert!(got >= delay / 2 && got <= delay, "{got:?}");
             }
         }
+    }
+
+    /// Bead mimid-1wgh.177.1.35: the agent gives up on a provider that
+    /// falls silent even while it keeps sending to it. What the agent
+    /// sends says nothing about the provider: a carrier that is gone
+    /// still lets frames into the kernel's buffers. Oracle:
+    /// docs/design/binary-live-stream.md §13.3 and
+    /// draft-atwood-mimi-keepalive-00 §4.4, which count the idle
+    /// tolerance from when the far end was last heard.
+    ///
+    /// The provider states two seconds and ten, whose shortest interval
+    /// is 2.67 seconds, and reads nothing after the `ClientHello`, so it
+    /// answers no Ping. The agent sends a request every half second. The
+    /// writer notices a frame heard at the end of the quiet period it
+    /// arrived in, so the bound is `maxIdleSeconds` plus two of the
+    /// longest intervals, 1.2 P each; the sleep is that bound and slack
+    /// for a loaded machine.
+    #[tokio::test]
+    async fn a_provider_that_only_receives_is_given_up_when_it_falls_silent() {
+        const EVERY: Duration = Duration::from_millis(500);
+        const SLACK: Duration = Duration::from_secs(3);
+
+        let pair = Keepalive::new(2, 10).expect("15 x 2 < 4 x 10");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            mimid_live::PATH
+        );
+        let (done, until) = oneshot::channel::<()>();
+        let provider = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let Some(Ok(Message::Binary(_))) = socket.next().await else {
+                panic!("no ClientHello")
+            };
+            let hello = ProviderMessage::Hello(ProviderHello {
+                version: VERSION,
+                user_uri: "mimi://a.example/u/alice".to_owned(),
+                room_id_prefix: "mimi://a.example/r/".to_owned(),
+                hub_sender: Vec::new(),
+                cipher_suites: vec![1],
+                credential_types: None,
+                max_key_packages: 10,
+                max_key_package_lifetime: None,
+                max_clients: None,
+                max_message_bytes: MAX_MESSAGE_BYTES as u64,
+                max_request_bytes: mimid_live::MAX_REQUEST_BYTES as u64,
+                max_mls_object_size: None,
+                stores_assets: false,
+                asset_lifetime: None,
+                message_retention: None,
+                fetches_assets: false,
+                accepted_rooms: false,
+                keepalive: Some(pair),
+                extra: Vec::new(),
+            });
+            socket
+                .send(Message::Binary(hello.encode().into()))
+                .await
+                .unwrap();
+            // Held open and never read from again.
+            let _ = until.await;
+            drop(socket);
+        });
+        let wake = Arc::new(Notify::new());
+        let lost = Arc::new(Notify::new());
+        let (connection, _) = Connection::open(&url, "token", &wake, &lost).await.unwrap();
+        let connection = Arc::new(connection);
+        let sending = Arc::clone(&connection);
+        let sender = tokio::spawn(async move {
+            let mut every = tokio::time::interval(EVERY);
+            for id in 1..u64::MAX {
+                every.tick().await;
+                let frame = ClientMessage::Request(Request {
+                    v: VERSION,
+                    id,
+                    op: Op::ListChats,
+                    extra: Vec::new(),
+                })
+                .encode();
+                if sending.out.send(Out::Frame(frame)).await.is_err() {
+                    return id;
+                }
+            }
+            u64::MAX
+        });
+        tokio::time::sleep(pair.max_idle() + pair.period() * 12 / 5 + SLACK).await;
+        let alive = connection.alive();
+        let sent = if sender.is_finished() {
+            sender.await.unwrap()
+        } else {
+            sender.abort();
+            0
+        };
+        let _ = done.send(());
+        provider.await.unwrap();
+        connection.close().await;
+        assert!(!alive, "the agent kept a silent provider's connection open");
+        // The agent was sending until the end, so the test tested
+        // something.
+        assert!(sent > 2, "{sent} requests sent");
     }
 }
