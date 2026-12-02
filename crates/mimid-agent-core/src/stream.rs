@@ -118,11 +118,12 @@ type Answer = Result<AckResult, ErrorMessage>;
 
 /// The state one connection's reader shares.
 struct Shared {
-    /// How many frames of any kind have arrived, so the writer can tell
-    /// whether anything came back since its last Ping (decision
-    /// mimid-1wgh.133). A count and not a clock: the question is only
-    /// whether the far end spoke, not when.
-    heard: AtomicU64,
+    /// When a frame of any kind last arrived, `None` before the first,
+    /// so the writer can tell whether anything came back since its last
+    /// Ping (decision mimid-1wgh.133) and count its quiet period from
+    /// that moment, as §4.4 of draft-atwood-mimi-keepalive-00 counts
+    /// the idle tolerance (bead mimid-1wgh.177.1.41).
+    last_heard: Mutex<Option<tokio::time::Instant>>,
     pending: Mutex<HashMap<u64, (OpKind, oneshot::Sender<Answer>)>>,
     feed: Mutex<Feed>,
     alive: AtomicBool,
@@ -138,11 +139,11 @@ struct Connection {
     tasks: Mutex<Option<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)>>,
 }
 
-/// When the quiet period `prober` is waiting out ends, counted from now,
-/// or `None` for a prober that must not probe
+/// When the quiet period `prober` is waiting out ends, counted from
+/// `from`, or `None` for a prober that must not probe
 /// (draft-atwood-mimi-keepalive-00 §4.3).
-fn quiet_until(prober: &Prober) -> Option<tokio::time::Instant> {
-    prober.wait().map(|wait| tokio::time::Instant::now() + wait)
+fn quiet_until(prober: &Prober, from: tokio::time::Instant) -> Option<tokio::time::Instant> {
+    prober.wait().map(|wait| from + wait)
 }
 
 /// Sleeps until `due`, or forever without one.
@@ -183,6 +184,22 @@ impl Connection {
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
+    ) -> Result<(Self, ProviderHello), AgentError> {
+        // A seed the system's randomness refuses costs the
+        // desynchronization and nothing else.
+        let seed = mimi_mls::label::random_array::<8>()
+            .map(u64::from_le_bytes)
+            .unwrap_or_default();
+        Self::open_seeded(url, token, wake, lost, seed).await
+    }
+
+    /// [`Connection::open`], jittering the keepalive probes from `seed`.
+    async fn open_seeded(
+        url: &str,
+        token: &str,
+        wake: &Arc<Notify>,
+        lost: &Arc<Notify>,
+        seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
         let mut config = WebSocketConfig::default();
@@ -246,7 +263,7 @@ impl Connection {
             Err(e) => return Err(stream_error(WHAT, e.error.to_string())),
         };
         let shared = Arc::new(Shared {
-            heard: AtomicU64::new(0),
+            last_heard: Mutex::new(None),
             pending: Mutex::default(),
             feed: Mutex::default(),
             alive: AtomicBool::new(true),
@@ -258,18 +275,13 @@ impl Connection {
         // draft-atwood-mimi-keepalive-00 §4.3 and its §4.4 failure rule,
         // jittered from a seed of this carrier's own. A provider that
         // stated no pair is not probed at all, there being no interval it
-        // undertook to answer (decision mimid-1wgh.137). A seed the
-        // system's randomness refuses costs the desynchronization and
-        // nothing else.
-        let seed = mimi_mls::label::random_array::<8>()
-            .map(u64::from_le_bytes)
-            .unwrap_or_default();
+        // undertook to answer (decision mimid-1wgh.137).
         let mut prober = Prober::new(hello.keepalive, seed);
         let writer = tokio::spawn(async move {
-            // The count of frames heard when this writer last looked, so
-            // it can tell whether anything arrived meanwhile. A stream
-            // with nothing to say is probed on the provider's interval;
-            // one that has answered neither of two probes
+            // When the provider was last heard as of this writer's last
+            // look, so it can tell whether anything arrived meanwhile. A
+            // stream with nothing to say is probed on the provider's
+            // interval; one that has answered neither of two probes
             // within the provider's idle tolerance is gone, whether the
             // agent's carrier was reaped by a middlebox or the provider
             // died (decision mimid-1wgh.133). The quiet period is kept
@@ -277,9 +289,16 @@ impl Connection {
             // it again, since a carrier that is gone still takes frames
             // into the kernel's buffers, and §4.4 counts the idle
             // tolerance from when the provider was last heard (bead
-            // mimid-1wgh.177.1.35).
-            let mut probed = writer_shared.heard.load(Ordering::SeqCst);
-            let mut due = quiet_until(&prober);
+            // mimid-1wgh.177.1.35). A frame heard moves the end of the
+            // period to its own arrival plus a fresh interval, and each
+            // quiet period runs on from the end of the one before, so the
+            // provider is given up at most maxIdleSeconds plus one
+            // interval after it was last heard, as the server gives up on
+            // the agent (bead mimid-1wgh.177.1.41). The writer learns of a
+            // frame only when a period ends; that costs nothing, since a
+            // frame only ever moves the end later.
+            let mut probed = *lock(&writer_shared.last_heard);
+            let mut due = quiet_until(&prober, tokio::time::Instant::now());
             loop {
                 tokio::select! {
                     out = queue.recv() => {
@@ -291,15 +310,17 @@ impl Connection {
                         }
                     }
                     () = quiet(due) => {
-                        let heard = writer_shared.heard.load(Ordering::SeqCst);
-                        if heard != probed {
+                        let heard = *lock(&writer_shared.last_heard);
+                        if let Some(at) = heard
+                            && heard != probed
+                        {
                             probed = heard;
                             prober.heard();
-                            due = quiet_until(&prober);
+                            due = quiet_until(&prober, at);
                             continue;
                         }
                         let outcome = prober.quiet();
-                        due = quiet_until(&prober);
+                        due = due.and_then(|ended| quiet_until(&prober, ended));
                         match outcome {
                             Outcome::Dead => {
                                 tracing::debug!(
@@ -332,7 +353,7 @@ impl Connection {
             while let Some(frame) = source.next().await {
                 // Anything at all, a Pong included, says the provider is
                 // still there: that is what the writer's probe asks.
-                reader_shared.heard.fetch_add(1, Ordering::SeqCst);
+                *lock(&reader_shared.last_heard) = Some(tokio::time::Instant::now());
                 let Ok(Message::Binary(bytes)) = frame else {
                     match frame {
                         Ok(Message::Ping(_) | Message::Pong(_)) => continue,
@@ -365,7 +386,7 @@ impl Connection {
 
     /// Whether the provider sent anything after its `ProviderHello`.
     fn heard(&self) -> bool {
-        self.shared.heard.load(Ordering::SeqCst) > 0
+        lock(&self.shared.last_heard).is_some()
     }
 
     /// Sends a close frame, gives the writer [`CLOSE_GRACE`] to send it,
@@ -826,17 +847,27 @@ mod tests {
     /// draft-atwood-mimi-keepalive-00 §4.4, which count the idle
     /// tolerance from when the far end was last heard.
     ///
+    /// Bead mimid-1wgh.177.1.41: and it gives up exactly as long after
+    /// the provider was last heard as the server would, counting from
+    /// the frame and not from the end of the quiet period the frame
+    /// arrived in. Oracle: the same rule, with the intervals drawn by a
+    /// [`Prober`] of the same seed, which cannot exceed
+    /// `maxIdleSeconds` plus one longest interval, 1.2 P (§13.4).
+    ///
     /// The provider states two seconds and ten, whose shortest interval
-    /// is 2.67 seconds, and reads nothing after the `ClientHello`, so it
-    /// answers no Ping. The agent sends a request every half second. The
-    /// writer notices a frame heard at the end of the quiet period it
-    /// arrived in, so the bound is `maxIdleSeconds` plus two of the
-    /// longest intervals, 1.2 P each; the sleep is that bound and slack
-    /// for a loaded machine.
+    /// is 2.67 seconds. It sends one WebSocket Ping a tenth of a second
+    /// after its `ProviderHello`, early in the agent's first quiet
+    /// period, and then reads and sends nothing, so it answers no Ping.
+    /// The agent sends a request every half second. The agent must
+    /// still be connected just before the moment the rule gives and
+    /// closed a little after it; a writer that counts from the end of
+    /// the first period closes at least 2.5 seconds later than that.
     #[tokio::test]
     async fn a_provider_that_only_receives_is_given_up_when_it_falls_silent() {
         const EVERY: Duration = Duration::from_millis(500);
-        const SLACK: Duration = Duration::from_secs(3);
+        const SPEAKS_AFTER: Duration = Duration::from_millis(100);
+        const SLACK: Duration = Duration::from_millis(1500);
+        const SEED: u64 = 1;
 
         let pair = Keepalive::new(2, 10).expect("15 x 2 < 4 x 10");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -845,6 +876,27 @@ mod tests {
             listener.local_addr().unwrap(),
             mimid_live::PATH
         );
+        // The oracle: the first quiet period, and how long after a frame
+        // heard the rule gives up on a carrier that hears nothing more.
+        let mut oracle = Prober::new(Some(pair), SEED);
+        let first = oracle.wait().unwrap();
+        oracle.heard();
+        let mut silent = Duration::ZERO;
+        loop {
+            silent += oracle.wait().unwrap();
+            if oracle.quiet() == Outcome::Dead {
+                break;
+            }
+        }
+        assert!(
+            silent <= pair.max_idle() + pair.period() * 6 / 5,
+            "{silent:?}"
+        );
+        assert!(
+            first > SPEAKS_AFTER + SLACK + Duration::from_secs(1),
+            "{first:?}"
+        );
+        let (spoke, last_heard) = oneshot::channel::<tokio::time::Instant>();
         let (done, until) = oneshot::channel::<()>();
         let provider = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -877,13 +929,18 @@ mod tests {
                 .send(Message::Binary(hello.encode().into()))
                 .await
                 .unwrap();
-            // Held open and never read from again.
+            tokio::time::sleep(SPEAKS_AFTER).await;
+            socket.send(Message::Ping(Vec::new().into())).await.unwrap();
+            let _ = spoke.send(tokio::time::Instant::now());
+            // Held open and never read from or written to again.
             let _ = until.await;
             drop(socket);
         });
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
-        let (connection, _) = Connection::open(&url, "token", &wake, &lost).await.unwrap();
+        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, SEED)
+            .await
+            .unwrap();
         let connection = Arc::new(connection);
         let sending = Arc::clone(&connection);
         let sender = tokio::spawn(async move {
@@ -903,7 +960,10 @@ mod tests {
             }
             u64::MAX
         });
-        tokio::time::sleep(pair.max_idle() + pair.period() * 12 / 5 + SLACK).await;
+        let last_heard = last_heard.await.unwrap();
+        tokio::time::sleep_until(last_heard + silent - Duration::from_secs(1)).await;
+        let alive_before = connection.alive();
+        tokio::time::sleep_until(last_heard + silent + SLACK).await;
         let alive = connection.alive();
         let sent = if sender.is_finished() {
             sender.await.unwrap()
@@ -914,6 +974,7 @@ mod tests {
         let _ = done.send(());
         provider.await.unwrap();
         connection.close().await;
+        assert!(alive_before, "the agent gave up on the provider early");
         assert!(!alive, "the agent kept a silent provider's connection open");
         // The agent was sending until the end, so the test tested
         // something.
