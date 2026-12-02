@@ -41,8 +41,10 @@
 //!   ([`frank`], protocol-07 §5.4.1.3), as [`Event`]s for the caller (the future inward
 //!   JMAP layer, bead mimid-1wgh.13.9) to turn into its own objects;
 //! - [`Agent::stream_wake`]: notified when the stream has received
-//!   something, which tells the caller when to poll; it reads nothing
-//!   itself.
+//!   something, which tells the caller when to poll, and, while its
+//!   connection is down, after each reconnection delay ([`RETRY_MIN`]
+//!   doubling to [`RETRY_MAX`]), so that the next poll opens it again;
+//!   it reads nothing itself.
 //!
 //! The crate has no UI, no HTTP server and no runtime of its own: its
 //! async fns run on the caller's runtime, so a desktop daemon or a mobile
@@ -208,3 +210,4 @@ pub use mimi_protocol::{AbuseType, AbusiveMessage, UnverifiedAbusiveMessage};
 pub use provider::{ACCEPTED_NAMESPACE, ConsentRecord};
 pub use state::RoomStatus;
 pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync};
+pub use stream::{RETRY_MAX, RETRY_MIN};

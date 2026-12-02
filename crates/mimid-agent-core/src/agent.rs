@@ -3625,7 +3625,10 @@ impl Agent {
     }
 
     /// The live stream's wake-up: notified when the stream has received
-    /// something for [`Agent::receive`], or lost its connection. A caller
+    /// something for [`Agent::receive`], and, while its connection is
+    /// down, each time the reconnection delay runs out (doubling from
+    /// [`crate::RETRY_MIN`] to [`crate::RETRY_MAX`]), so that the
+    /// caller's next receive opens it again. A caller
     /// wakes its sync with it; it never receives by itself. It holds no
     /// agent state, so it can be waited on while the agent is in use.
     pub fn stream_wake(&self) -> std::sync::Arc<tokio::sync::Notify> {

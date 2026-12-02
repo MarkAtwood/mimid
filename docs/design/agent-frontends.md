@@ -3116,8 +3116,9 @@ Added on 2026-11-20:
 Decision mimid-1wgh.177 (Mark, 2026-12-01) made the live stream
 (docs/design/binary-live-stream.md) the only protocol between the agent
 and mimid-server, so the agent's live delivery comes from the stream
-itself: each `Deliver`, `Position` and `Changed` the server sends, and
-the loss of the connection, wake the sync loop. The EventSource this
+itself: each `Deliver`, `Position` and `Changed` the server sends wakes
+the sync loop, and while the connection is down so does each
+reconnection delay as it runs out (Reconnection, below). The EventSource this
 section described before (below, under History) is gone from both ends.
 
 - **What wakes the sync.** `Store::sync_wanted()` stays the one trigger.
@@ -3130,10 +3131,24 @@ section described before (below, under History) is gone from both ends.
   the only caller of `Agent::receive` and `Agent::acknowledge`. A
   `Changed` naming `KeyPackage` wakes it too, so a KeyPackage handed out
   leads to a top-up (findings log F17).
-- **Reconnection.** A connection that fails is opened again by the next
-  request that needs it, a sync included; nothing waits between
-  attempts but the sync loop's own interval. A revoked token closes the
-  connection, and the next hello is refused (`unauthorized`).
+- **Reconnection** (bead mimid-1wgh.177.1.13). A connection that fails
+  is opened again by the next request that needs it, a sync included.
+  So that this happens promptly and not only at the fallback poll, a
+  task of the stream (`keep` in crates/mimid-agent-core/src/stream.rs)
+  notifies `Agent::stream_wake()` once a delay has run out after the
+  loss, and again after each further delay while no connection is
+  open: 1 s doubling to 60 s (`RETRY_MIN`, `RETRY_MAX`, INVENTED, NOT
+  FROM SPEC, the values of the EventSource follower below), each drawn
+  from half to all of its value (equal jitter). The sync it wakes does
+  the opening, so the sync's own failure reporting (`agent_sync_failed`,
+  an embedder's `AfterSync` hook) sees every attempt. The delay goes
+  back to 1 s when a connection is lost that the server sent anything
+  on after its `ProviderHello`; one refused at the upgrade or at the
+  hello, or closed at once, does not reset it. A revoked token closes
+  the connection, and each later hello is refused (`unauthorized`), so
+  the attempts settle at one a minute. The loss itself wakes nothing, so
+  nothing reconnects ahead of the delay but a request the agent makes
+  anyway (a sync after a front end's write, the fallback poll).
 - **Fallback.** `sync_interval_ms` means "sync after this long without
   one" (default 30000, INVENTED, NOT FROM SPEC, documented in the config
   module). A message that arrived while the stream was down comes with

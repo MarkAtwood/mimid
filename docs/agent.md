@@ -100,7 +100,7 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `server_url` | string | required | The base URL of the user's mimid server, starting with `http://` or `https://`. The agent reaches the server over its live stream at `<server_url>/mimid/live` (`ws://` or `wss://`), the only protocol between them. A stream quiet for 30 seconds is sent a WebSocket Ping, and one that answers nothing by the next probe is dropped and opened again, so a carrier a NAT has reaped costs a reconnect rather than a lost delivery (decision mimid-1wgh.133). The server probes the same way. There is no setting for the interval. |
+| `server_url` | string | required | The base URL of the user's mimid server, starting with `http://` or `https://`. The agent reaches the server over its live stream at `<server_url>/mimid/live` (`ws://` or `wss://`), the only protocol between them. A stream quiet for 30 seconds is sent a WebSocket Ping, and one that answers nothing by the next probe is dropped and opened again (after the delay described below the table), so a carrier a NAT has reaped costs a reconnect rather than a lost delivery (decision mimid-1wgh.133). The server probes the same way. There is no setting for the interval. |
 | `user_uri` | string | required | The user's URI, `mimi://<domain>/u/<id>`. |
 | `token_file` | path | required | The file holding the user's bearer token at `server_url`, as `mimid admin ... token` issued it, without the JSON around it. |
 | `state_dir` | path | required | The agent's state directory. See [Files](#files). |
@@ -113,7 +113,7 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 | `blob_quota_bytes` | integer, octets | `268435456` (256 MiB) | The most octets of uploads that no stored message refers to yet. An upload past the quota first deletes the oldest such uploads older than an hour, or is refused. |
 | `blob_quota_count` | integer | `256` | The most such uploads. Same rule. |
 
-There is no separate push setting: the live stream delivers as it goes. A stream that ends is opened again by the next sync; meanwhile `sync_interval_ms` keeps polling. There is no `binding` key any more (decision mimid-1wgh.177): a file that still has one is refused at start as having an unknown key, so remove it.
+There is no separate push setting: the live stream delivers as it goes. A stream that ends, or that the server refuses, is opened again by a sync the agent runs 1 second after the loss, then after 2, 4 and so on up to 60 seconds while it stays down (each delay drawn between half and all of that, so the agents of a restarted server do not all come back at once); the delay goes back to 1 second once a connection the server spoke on is lost. A connection refused at its hello (a revoked token: `unauthorized`) or closed before the server said anything more does not reset the delay, so such a stream settles at one try a minute. Any other sync, a fallback poll or one a client's write starts, also opens the stream, and `sync_interval_ms` keeps polling meanwhile. None of these delays is a setting. There is no `binding` key any more (decision mimid-1wgh.177): a file that still has one is refused at start as having an unknown key, so remove it.
 
 ### `[jmap]`
 

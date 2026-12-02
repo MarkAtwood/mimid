@@ -7,6 +7,15 @@
 //! - One connection at a time, opened at [`Stream::open`] and again on
 //!   the next call after it failed. Requests share it; each waits for
 //!   its `Ack` or `Error` (decision mimid-1wgh.74).
+//! - Reconnection: once a connection is lost, a task of the stream
+//!   notifies [`Stream::wake`] after a delay that doubles from
+//!   [`RETRY_MIN`] to [`RETRY_MAX`], with equal jitter, for as long as no
+//!   connection is open, so the caller's sync opens it again; a call in
+//!   between still opens one at once. The delay goes back to
+//!   [`RETRY_MIN`] when a connection that the provider spoke on after its
+//!   `ProviderHello` is lost, so one the provider refuses at the upgrade
+//!   or at the hello (`unauthorized`), or closes at once, is tried again
+//!   no faster than once every [`RETRY_MAX`].
 //! - Receiving: [`Stream::messages_since`] subscribes from the agent's
 //!   saved Message state (decision mimid-1wgh.75). The `Deliver`s that
 //!   arrive are kept until the next `Position` (or the `Subscribe` `Ack`);
@@ -14,8 +23,9 @@
 //!   so the agent saves a position only with what came before it. A call from a
 //!   state other than where the kept ones start, as after a crash before
 //!   the state was saved, subscribes again on a new connection.
-//! - Each `Deliver`, `Position` and `Changed`, and the loss of the
-//!   connection, notifies [`Stream::wake`], so a caller can sync at once.
+//! - Each `Deliver`, `Position` and `Changed` notifies [`Stream::wake`],
+//!   so a caller can sync at once; so does each reconnection delay as it
+//!   runs out (above).
 //! - A `404` at the upgrade is [`AgentError::StreamOff`]: the provider
 //!   does not serve the stream, and trying again does not help.
 //! - [`Stream::close`] closes the connection and waits for its reader and
@@ -65,6 +75,15 @@ const OUT_BUFFER: usize = 64;
 /// How long [`Stream::close`] lets the writer send its close frame before
 /// the tasks are stopped. INVENTED, NOT FROM SPEC.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// The first delay before a lost connection is opened again. INVENTED,
+/// NOT FROM SPEC (the value the agent's EventSource follower used before
+/// decision mimid-1wgh.177; bead mimid-1wgh.177.1.13).
+pub const RETRY_MIN: Duration = Duration::from_secs(1);
+
+/// The longest delay before a lost connection is opened again. INVENTED,
+/// NOT FROM SPEC (as [`RETRY_MIN`]).
+pub const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// What the writer task sends.
 enum Out {
@@ -150,10 +169,14 @@ pub(crate) fn method_error(method: &str, error: &ErrorMessage) -> AgentError {
 }
 
 impl Connection {
+    /// Connects and says hello. The reader notifies `wake` for what the
+    /// agent receives; the reader and the writer each notify `lost` when
+    /// they end.
     async fn open(
         url: &str,
         token: &str,
         wake: &Arc<Notify>,
+        lost: &Arc<Notify>,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
         let mut config = WebSocketConfig::default();
@@ -224,6 +247,7 @@ impl Connection {
         });
         let (out, mut queue) = mpsc::channel::<Out>(OUT_BUFFER);
         let writer_shared = Arc::clone(&shared);
+        let writer_lost = Arc::clone(lost);
         // The pacing of the pair the provider stated: the intervals of
         // draft-atwood-mimi-keepalive-00 §4.3 and its §4.4 failure rule,
         // jittered from a seed of this carrier's own. A provider that
@@ -283,11 +307,15 @@ impl Connection {
                 }
             }
             writer_shared.alive.store(false, Ordering::SeqCst);
+            // At once: a provider that is gone may never answer the close
+            // frame, and the reader would wait for it.
+            writer_lost.notify_one();
             // Sends the close frame.
             let _ = sink.close().await;
         });
         let reader_shared = Arc::clone(&shared);
         let wake = Arc::clone(wake);
+        let reader_lost = Arc::clone(lost);
         let reader = tokio::spawn(async move {
             while let Some(frame) = source.next().await {
                 // Anything at all, a Pong included, says the provider is
@@ -306,7 +334,7 @@ impl Connection {
             reader_shared.alive.store(false, Ordering::SeqCst);
             // Fail what is outstanding.
             lock(&reader_shared.pending).clear();
-            wake.notify_one();
+            reader_lost.notify_one();
         });
         Ok((
             Self {
@@ -321,6 +349,11 @@ impl Connection {
 
     fn alive(&self) -> bool {
         self.shared.alive.load(Ordering::SeqCst)
+    }
+
+    /// Whether the provider sent anything after its `ProviderHello`.
+    fn heard(&self) -> bool {
+        self.shared.heard.load(Ordering::SeqCst) > 0
     }
 
     /// Sends a close frame, gives the writer [`CLOSE_GRACE`] to send it,
@@ -447,14 +480,109 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
 
 /// The live stream of one account.
 pub(crate) struct Stream {
-    url: String,
-    token: String,
     /// What the server said in its hello.
     pub hello: ProviderHello,
+    link: Arc<Link>,
+    /// The task that paces reconnection ([`keep`]), aborted when the
+    /// stream is closed or dropped.
+    keeper: tokio::task::AbortHandle,
+}
+
+/// What [`Stream`] shares with its reconnection task.
+struct Link {
+    url: String,
+    token: String,
     connection: tokio::sync::Mutex<Arc<Connection>>,
     wake: Arc<Notify>,
+    /// Notified when a connection's reader or writer ends.
+    lost: Arc<Notify>,
     /// Set by [`Stream::close`]: no connection is opened again.
     closed: AtomicBool,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.keeper.abort();
+    }
+}
+
+impl Link {
+    /// The current connection once it has failed.
+    async fn lost(&self) -> Arc<Connection> {
+        loop {
+            // Taken before the look, so a loss between the two still
+            // wakes this; `notify_one` keeps a permit besides.
+            let lost = self.lost.notified();
+            {
+                let current = self.connection.lock().await;
+                if !current.alive() {
+                    return Arc::clone(&current);
+                }
+            }
+            lost.await;
+        }
+    }
+}
+
+/// Paces reconnection (module documentation): for as long as no
+/// connection is open, notifies `link.wake` after a delay that doubles
+/// from [`RETRY_MIN`] to [`RETRY_MAX`], so the caller's sync opens one.
+/// The delay restarts from [`RETRY_MIN`] when a connection the provider
+/// spoke on after its hello is lost. Runs until aborted.
+async fn keep(link: Arc<Link>) {
+    let mut delay = RETRY_MIN;
+    // The connection whose loss the current delay is for.
+    let mut down: Option<Arc<Connection>> = None;
+    let mut due = tokio::time::Instant::now();
+    loop {
+        let current = link.lost().await;
+        if !down
+            .as_ref()
+            .is_some_and(|down| Arc::ptr_eq(down, &current))
+        {
+            // A connection that was open has gone. One the provider
+            // never spoke on after its hello does not reset the delay,
+            // so a provider that closes each connection at once is not
+            // reconnected to faster than the delay allows.
+            if current.heard() {
+                delay = RETRY_MIN;
+            }
+            let wait = jitter(delay);
+            due = tokio::time::Instant::now() + wait;
+            tracing::info!(
+                name: "agent_stream_lost",
+                retry_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "the live stream's connection was lost; opening it again after a delay"
+            );
+            down = Some(current);
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(due) => {
+                if link.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                // The sync this wakes opens the connection, or learns it
+                // cannot; while it stays down, again after the next delay.
+                link.wake.notify_one();
+                delay = (delay * 2).min(RETRY_MAX);
+                due = tokio::time::Instant::now() + jitter(delay);
+            }
+            // A connection opened in the meantime has gone too: look
+            // again at which.
+            () = link.lost.notified() => {}
+        }
+    }
+}
+
+/// A delay drawn uniformly from `[delay / 2, delay]` (equal jitter), so
+/// that the agents of a restarted server do not all come back at once.
+/// Without randomness, the whole delay.
+fn jitter(delay: Duration) -> Duration {
+    let Ok(bytes) = mimi_mls::label::random_array::<4>() else {
+        return delay;
+    };
+    let half = delay / 2;
+    half + half.mul_f64(f64::from(u32::from_le_bytes(bytes)) / f64::from(u32::MAX))
 }
 
 impl Stream {
@@ -471,14 +599,21 @@ impl Stream {
             }
         };
         let wake = Arc::new(Notify::new());
-        let (connection, hello) = Connection::open(&url, token, &wake).await?;
-        Ok(Self {
+        let lost = Arc::new(Notify::new());
+        let (connection, hello) = Connection::open(&url, token, &wake, &lost).await?;
+        let link = Arc::new(Link {
             url,
             token: token.to_owned(),
-            hello,
             connection: tokio::sync::Mutex::new(Arc::new(connection)),
             wake,
+            lost,
             closed: AtomicBool::new(false),
+        });
+        let keeper = tokio::spawn(keep(Arc::clone(&link))).abort_handle();
+        Ok(Self {
+            hello,
+            link,
+            keeper,
         })
     }
 
@@ -486,8 +621,9 @@ impl Stream {
     /// have ended; every later call fails with [`AgentError::Stream`]
     /// instead of connecting again. A request in flight fails.
     pub async fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        let current = self.connection.lock().await;
+        self.link.closed.store(true, Ordering::SeqCst);
+        self.keeper.abort();
+        let current = self.link.connection.lock().await;
         current.close().await;
     }
 
@@ -496,20 +632,22 @@ impl Stream {
         stream_error("live stream", "the stream was closed")
     }
 
-    /// Notified on each `Deliver`, `Position` and `Changed`, and when the
-    /// connection is lost.
+    /// Notified on each `Deliver`, `Position` and `Changed`, and, while
+    /// the connection is down, each time the reconnection delay runs out.
     pub fn wake(&self) -> Arc<Notify> {
-        Arc::clone(&self.wake)
+        Arc::clone(&self.link.wake)
     }
 
     /// The current connection, opened again if it failed.
     async fn connection(&self) -> Result<Arc<Connection>, AgentError> {
-        let mut current = self.connection.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
+        let link = &self.link;
+        let mut current = link.connection.lock().await;
+        if link.closed.load(Ordering::SeqCst) {
             return Err(Self::closed_error());
         }
         if !current.alive() {
-            let (connection, _) = Connection::open(&self.url, &self.token, &self.wake).await?;
+            let (connection, _) =
+                Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
             *current = Arc::new(connection);
         }
         Ok(Arc::clone(&current))
@@ -517,11 +655,13 @@ impl Stream {
 
     /// A new connection, replacing the current one.
     async fn reconnect(&self) -> Result<Arc<Connection>, AgentError> {
-        let mut current = self.connection.lock().await;
-        if self.closed.load(Ordering::SeqCst) {
+        let link = &self.link;
+        let mut current = link.connection.lock().await;
+        if link.closed.load(Ordering::SeqCst) {
             return Err(Self::closed_error());
         }
-        let (connection, _) = Connection::open(&self.url, &self.token, &self.wake).await?;
+        let (connection, _) =
+            Connection::open(&link.url, &link.token, &link.wake, &link.lost).await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -650,4 +790,19 @@ async fn subscribe(
         lock(&connection.shared.feed).subscribed = false;
     }
     Ok(answer.map(drop))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jitter_stays_between_half_and_whole() {
+        for delay in [RETRY_MIN, RETRY_MAX] {
+            for _ in 0..1000 {
+                let got = jitter(delay);
+                assert!(got >= delay / 2 && got <= delay, "{got:?}");
+            }
+        }
+    }
 }
