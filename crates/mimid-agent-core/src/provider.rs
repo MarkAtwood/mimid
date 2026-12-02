@@ -58,9 +58,10 @@ pub(crate) const MAX_SENT: usize = 1024;
 pub const MAX_ASSET_LEN: usize = 16 * 1024 * 1024;
 
 /// How often a request answered `rateLimited` is made again before the
-/// error is the caller's (draft-atwood-jmap-chat-mimi-00 §capability: "A
-/// client that receives `rateLimited` waits before it calls again, at
-/// least `retryAfter` seconds when it is present"; bead mimid-e64f.21).
+/// error is the caller's (docs/design/binary-live-stream.md §5.6: "A
+/// client that receives `rateLimited` waits before it sends the request
+/// again: at least `retryAfter` seconds when present"; bead
+/// mimid-e64f.21).
 /// INVENTED, NOT FROM SPEC, as the two bounds below.
 pub(crate) const RATE_LIMITED_RETRIES: u32 = 3;
 
@@ -671,7 +672,9 @@ impl ProviderHandle {
     }
 
     /// Test only (feature `fail-points`): makes the next request of
-    /// `kind`, the agent's or a handle's, fail without being sent.
+    /// `kind`, the agent's or a handle's, fail without being sent, with
+    /// the [`AgentError::Stream`] a lost connection gives, which the
+    /// attachment retry policy counts as transient.
     #[cfg(feature = "fail-points")]
     #[doc(hidden)]
     pub fn fail_next_request(&self, kind: mimid_live::OpKind) {

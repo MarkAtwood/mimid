@@ -235,7 +235,10 @@
 //!   included: a PONG is written only once the agent is free, so it says
 //!   the user's next message could have been taken rather than that the
 //!   socket is open (decision mimid-1wgh.132). A client whose ping
-//!   timeout is shorter than a sync gives up during one. `ADMIN`,
+//!   timeout is shorter than a sync's hold of the agent gives up during
+//!   one. A sync lets go of the agent while it lists records and fetches
+//!   attachments (docs/design/agent-frontends.md §2), so what it holds
+//!   the agent for is decryption and the writes of its rounds. `ADMIN`,
 //!   `LUSERS` and `LINKS` are the exception: they touch neither the
 //!   agent nor the store, so they answer during a sync.
 //! - A connection that falls behind the change feed's log

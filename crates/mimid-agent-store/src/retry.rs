@@ -6,7 +6,8 @@
 //! again, and its text should not wait for a file. The ExternalPart (its
 //! URL, key, nonce and hash: everything needed to fetch and open it) is
 //! kept as a [`PendingAttachment`], in the plaintext store beside the
-//! messages, and each sync retries the ones that are due. A fetch that
+//! messages, and each sync retries the ones that are due, after its
+//! rounds and without the agent's lock ([`crate::sync`]). A fetch that
 //! succeeds adds the attachment to its message. One that fails for good
 //! (refused, not found, expired, or content that does not open) is given
 //! up, as is one still failing after [`MAX_ATTEMPTS`].

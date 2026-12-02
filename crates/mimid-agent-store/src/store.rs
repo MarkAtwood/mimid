@@ -467,8 +467,10 @@ impl Store {
     }
 
     /// The agent's live stream wake-up (`Agent::stream_wake`): notified
-    /// when the stream has received something for [`Store::sync`], or
-    /// lost its connection. Taken when the store was made, so a caller
+    /// when the stream has received something for [`Store::sync`], when
+    /// a reconnection delay runs out while its connection is down, and
+    /// when a request opened a new connection that the sync must
+    /// subscribe. Taken when the store was made, so a caller
     /// gets it without the agent's lock; what a runner's
     /// `RunnerOptions::with_stream_wake` is given.
     #[must_use]
