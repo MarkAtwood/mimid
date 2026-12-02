@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -97,6 +97,8 @@ async fn server(dir: &Path) -> (String, String) {
 struct Client {
     chat: Arc<AgentChat>,
     dispatcher: Dispatcher<Id>,
+    /// The blob store's directory, which the test made.
+    blobs: PathBuf,
 }
 
 impl Client {
@@ -113,13 +115,18 @@ impl Client {
         .await
         .unwrap();
         let options = Options::default().with_blob_quota(BlobQuota::new(1 << 20, 1));
+        let blobs = dir.join("alice-blobs");
         let chat = AgentChat::new(agent, Id::from("alice"), options)
-            .with_blobs(dir.join("alice-blobs"))
+            .with_blobs(&blobs)
             .unwrap();
         let chat = Arc::new(chat);
         let mut dispatcher = Dispatcher::new();
         AgentChat::register(&chat, &mut dispatcher);
-        Self { chat, dispatcher }
+        Self {
+            chat,
+            dispatcher,
+            blobs,
+        }
     }
 
     /// One method call's response arguments.
@@ -176,7 +183,7 @@ impl Client {
 
     /// Sets blob `blob`'s upload time back by `by`.
     fn age(&self, blob: &BlobInfo, by: Duration) {
-        let path = self.chat.blobs().unwrap().dir().join(blob.id.as_ref());
+        let path = self.blobs.join(blob.id.as_ref());
         let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(SystemTime::now() - by).unwrap();
     }
