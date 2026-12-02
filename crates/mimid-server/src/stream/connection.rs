@@ -69,6 +69,7 @@ use mimid_live::{
 };
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::auth::{Account, AuthRejection};
 use super::ops::{
@@ -338,11 +339,17 @@ async fn hello(state: &StreamState, sender: &Sender, source: &mut Source) -> Opt
     })
 }
 
-/// Sleeps one quiet period, or forever for a prober that must not probe
+/// When the quiet period `prober` is waiting out ends, counted from now,
+/// or `None` for a prober that must not probe
 /// (draft-atwood-mimi-keepalive-00 §4.3).
-async fn quiet(wait: Option<Duration>) {
-    match wait {
-        Some(wait) => tokio::time::sleep(wait).await,
+fn quiet_until(prober: &Prober) -> Option<Instant> {
+    prober.wait().map(|wait| Instant::now() + wait)
+}
+
+/// Sleeps until `due`, or forever without one.
+async fn quiet(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
         None => std::future::pending().await,
     }
 }
@@ -388,6 +395,13 @@ impl Connection {
             .map(u64::from_le_bytes)
             .unwrap_or_default();
         let mut prober = Prober::new(Some(self.keepalive), seed);
+        // Kept across the turns of the loop, and moved only by what the
+        // client sends and by the period running out: a turn that only
+        // sends says nothing about the client, whose carrier may be gone
+        // with frames still going into the kernel's buffers (§4.4
+        // counts the idle tolerance from when the far end was last
+        // heard; bead mimid-1wgh.177.1.35).
+        let mut due = quiet_until(&prober);
         loop {
             let stopping = async {
                 match stop.as_mut() {
@@ -414,11 +428,13 @@ impl Connection {
                 // stated is dead: a reaped carrier and a crashed agent
                 // look the same from here, and both end the same way
                 // (decision mimid-1wgh.133,
-                // draft-atwood-mimi-keepalive-00 §4.4). The sleep starts
-                // again on every turn of this loop, so a connection that
-                // is doing work is never probed.
-                () = quiet(prober.wait()) => {
+                // draft-atwood-mimi-keepalive-00 §4.4). Only a frame
+                // from the client starts the period again, so a client
+                // that is sent Messages and answers nothing is closed on
+                // the same schedule as one that is sent nothing.
+                () = quiet(due) => {
                     let outcome = prober.quiet();
+                    due = quiet_until(&prober);
                     if outcome == Outcome::Dead {
                         tracing::debug!(
                             account_id = self.account.account_id(),
@@ -436,6 +452,7 @@ impl Connection {
                 frame = next_frame(source, &self.sender) => {
                     let Some(frame) = frame else { return };
                     prober.heard();
+                    due = quiet_until(&prober);
                     if let Frame::Binary(frame) = frame
                         && !self.frame(&frame, &mut subscription).await
                     {

@@ -1902,7 +1902,12 @@ mimid-f9x4.1).
 A prober picks a base period P with 4 × P ≥ 5 × `minIntervalSeconds`
 and 3 × P < `maxIdleSeconds`, and draws each interval at random between
 0.8 and 1.2 of P, so that probers do not synchronize. The interval
-restarts whenever anything is sent or received.
+restarts whenever anything is received from the far end, and never
+because something was sent: a carrier that is gone, or a far end that
+has stopped reading, still takes frames into the kernel's buffers, so
+an end that restarted the interval on sending would never probe a far
+end it keeps busy, and never close the connection to it (Section 13.3;
+bead mimid-1wgh.177.1.35).
 
 mimid picks the largest legal P, in whole milliseconds: the largest P
 with 3 × P below `maxIdleSeconds`. The largest rather than the

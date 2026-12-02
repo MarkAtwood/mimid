@@ -25,8 +25,9 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
-use mimid_server::store::{BearerToken, Store};
+use mimid_server::store::{BearerToken, FanoutKind, NewFanout, Store};
 use mimid_server::stream::{self, StreamOptions};
+use sha2::{Digest, Sha256};
 use tokio_tungstenite::tungstenite::Message;
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -39,6 +40,7 @@ struct Server {
     base: String,
     store: Store,
     token: BearerToken,
+    follower: Arc<Follower>,
 }
 
 /// a.example's stack as main.rs wires it, and Alice's account.
@@ -108,13 +110,14 @@ async fn server_pinged(keepalive: Keepalive) -> Server {
         options,
     )
     .unwrap();
-    let app = router(directory(&base), hub, follower).merge(stream);
+    let app = router(directory(&base), hub, Arc::clone(&follower)).merge(stream);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         dir,
         base: base_text,
         store,
         token,
+        follower,
     }
 }
 
@@ -866,6 +869,130 @@ async fn a_connection_that_answers_no_ping_is_closed() {
             Some(Ok(other)) => panic!("unexpected frame: {other:?}"),
         }
     }
+}
+
+/// Bead mimid-1wgh.177.1.35: a connection the provider keeps sending to
+/// is closed all the same once its client falls silent. What the
+/// provider sends says nothing about the far end: a carrier that is gone,
+/// or a client that stopped reading, still lets frames into the kernel's
+/// buffers. Oracle: docs/design/binary-live-stream.md §13.3 and
+/// draft-atwood-mimi-keepalive-00 §4.4, which measure the idle tolerance
+/// from when the far end was last heard, and the arithmetic of §13.4: the
+/// prober closes at the end of the first quiet period by which two probes
+/// are unanswered and `maxIdleSeconds` has passed, so before
+/// `maxIdleSeconds` plus the longest interval, 1.2 P.
+///
+/// The client states two seconds and ten, whose shortest interval is
+/// 2.67 seconds, and says nothing after its `Subscribe`: not polling the
+/// socket is what keeps it from answering a Ping with a Pong. Meanwhile a
+/// Message is stored in its room every half second, well inside that
+/// interval even where a debug build's write takes half a second itself,
+/// so each one reaches the provider's loop before a quiet period can run
+/// out. The pair of [`probe_pair`] would not do: its shortest interval,
+/// 1.07 seconds, is about two such writes.
+///
+/// The sleep is the input, the bound plus slack for a loaded machine.
+/// After it the client reads what was buffered; a provider that has
+/// closed has at most a few dozen frames waiting, and one that has not
+/// keeps sending, so the read is given two seconds to reach the close.
+#[tokio::test]
+async fn a_client_that_only_receives_is_closed_when_it_falls_silent() {
+    const ROOM: &str = "mimi://c.example/r/den";
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+    const SLACK: std::time::Duration = std::time::Duration::from_secs(3);
+
+    let pair = Keepalive::new(2, 10).expect("15 x 2 < 4 x 10");
+    assert!(
+        EVERY * 4 < pair.period() * 4 / 5,
+        "a Message well inside every interval"
+    );
+    let server = server().await;
+    let hub = Domain::try_from("c.example".to_owned()).unwrap();
+    let since = server.store.follower_next_seq().await.unwrap();
+    assert!(
+        server
+            .store
+            .add_follower_member(ROOM, &hub, ALICE, since, 1)
+            .await
+            .unwrap()
+    );
+    let mut socket = server.connect().await;
+    send(
+        &mut socket,
+        &hello_stating(&server.token.expose_secret(), pair),
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut socket, None).await,
+        Some(ProviderMessage::Hello(_))
+    ));
+    send(
+        &mut socket,
+        &request(
+            1,
+            Op::Subscribe {
+                since: None,
+                after: None,
+            },
+        ),
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut socket, Some(OpKind::Subscribe)).await,
+        Some(ProviderMessage::Ack(_))
+    ));
+
+    let store = server.store.clone();
+    let announce = server.follower.appended_sender();
+    let writer = tokio::spawn(async move {
+        let mut every = tokio::time::interval(EVERY);
+        for n in 0..u64::MAX {
+            every.tick().await;
+            let bytes = format!("message {n}").into_bytes();
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
+            let mut sender_msg_id = [0; 16];
+            sender_msg_id[..8].copy_from_slice(&n.to_be_bytes());
+            let appended = store
+                .append_fanout(
+                    ROOM,
+                    &hub,
+                    1,
+                    &[NewFanout {
+                        bytes: &bytes,
+                        hash,
+                        message_hash: Sha256::digest([b"inner ", &bytes[..]].concat()).into(),
+                        sender_msg_id,
+                        hub_timestamp: 1,
+                        kind: FanoutKind::Application,
+                        group_id: None,
+                        welcome_refs: Vec::new(),
+                    }],
+                )
+                .await
+                .unwrap();
+            for seq in appended.new_seqs {
+                let _ = announce.send((ROOM.to_owned(), seq));
+            }
+        }
+    });
+
+    tokio::time::sleep(pair.max_idle() + pair.period() * 6 / 5 + SLACK).await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut delivered = 0;
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Binary(_))) => delivered += 1,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                None | Some(Ok(Message::Close(_))) | Some(Err(_)) => return delivered,
+                Some(Ok(other)) => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await;
+    writer.abort();
+    let delivered = closed.expect("the provider kept a silent client's connection open");
+    // The provider was sending all along, so the test tested something.
+    assert!(delivered > 1, "{delivered} frames");
 }
 
 /// A `ClientHello` whose pair leaves a prober no base period it may
