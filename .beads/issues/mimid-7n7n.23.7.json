@@ -1,0 +1,38 @@
+{
+  "id": "mimid-7n7n.23.7",
+  "title": "Self room 7: queue and apply blocks, names, read positions",
+  "description": "Self-room phase 1, plan step 7 (bead mimid-7n7n.23 design field; docs/design/self-room.md). Scope, files, tests and parallel-safety are in the plan. ",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:33:34.26955741Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:33:34.26955741Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23.7",
+      "depends_on_id": "mimid-7n7n.23",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:33:34.32892506Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.23.7",
+      "depends_on_id": "mimid-7n7n.23.4",
+      "type": "blocks",
+      "created_at": "2026-12-03T19:33:36.378103271Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.23.7",
+      "depends_on_id": "mimid-7n7n.23.6",
+      "type": "blocks",
+      "created_at": "2026-12-03T19:33:36.618089053Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
