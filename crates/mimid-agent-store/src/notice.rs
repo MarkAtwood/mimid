@@ -27,35 +27,51 @@
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
 //! event.
 //!
+//! # Where a notice goes
+//!
+//! A notice about one room (the removal notice, the lost-messages
+//! notice) goes into that room. Every other kind is about the account,
+//! this agent or a person ([`NoticeKind::is_account_level`]; bead
+//! mimid-7n7n.28, step 1; decision mimid-1wgh.202, Mark's B): it is
+//! stored once, however many rooms its event came from, keyed without a
+//! room, in the room [`notice_room`] picks, the user's most recently
+//! active (`Store::store_account_notice`). IRC shows it as one server
+//! NOTICE to the user, outside every channel; JMAP as a Message in that
+//! room's Chat. The room is a stopgap: step 2 of the bead gives these
+//! notices a Chat of their own.
+//!
 //! # Limitations
 //!
 //! - The texts are English only.
+//! - An account-level notice stored before bead mimid-7n7n.28 was keyed
+//!   by its room, so the same event delivered again after an upgrade
+//!   stores one more, keyed without one.
+//! - [`notice_room`] reads every message's time, once per notice.
+
+use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
+use crate::change::Change;
 use crate::convert::MessageRef;
+use crate::record::{Delivery, Key, Message, NoticeKind, RoomStatus, Sender};
+use crate::state::State;
+use crate::store::Store;
+use crate::sync::now_ms;
 
 /// The reference octets (the random part of `senderMsgId`) of the identity
 /// notice for one mismatch: the first 10 octets of SHA-256 over a label and
-/// the room, user, pinned SCID and presented SCID (`basic` for a
-/// BasicCredential leaf), each ended by a NUL. INVENTED, NOT FROM SPEC.
+/// the user, pinned SCID and presented SCID (`basic` for a BasicCredential
+/// leaf), each ended by a NUL. No room: the mismatch reported in several
+/// rooms is one notice (bead mimid-7n7n.28). INVENTED, NOT FROM SPEC.
 #[must_use]
-pub fn notice_ref(room: &str, user: &str, pinned: &str, presented: Option<&str>) -> MessageRef {
-    let mut hash = Sha256::new();
-    for part in [
+pub fn notice_ref(user: &str, pinned: &str, presented: Option<&str>) -> MessageRef {
+    hashed_ref(&[
         "mimid identity-changed notice",
-        room,
         user,
         pinned,
         presented.unwrap_or("basic"),
-    ] {
-        hash.update(part.as_bytes());
-        hash.update([0]);
-    }
-    let digest = hash.finalize();
-    let mut out = [0u8; 10];
-    out.copy_from_slice(&digest[..10]);
-    out
+    ])
 }
 
 /// The [`MessageRef`] of the removal notice for a client of `user` removed
@@ -115,32 +131,19 @@ pub fn lost_notice(from: Option<u64>, to: u64) -> String {
 }
 
 /// The [`MessageRef`] of the certificate notice for `user`'s end-entity
-/// certificate `certificate` (its SHA-256, hex) in `room`, for `problem`:
-/// the first 10 octets of SHA-256 over the parts, each ended by a NUL. A
-/// problem reported again at the next check makes no second notice; a
-/// new one (the same certificate, now expired) does.
+/// certificate `certificate` (its SHA-256, hex), for `problem`: the first
+/// 10 octets of SHA-256 over the parts, each ended by a NUL. A problem
+/// reported again at the next check, or in another room, makes no second
+/// notice (bead mimid-7n7n.28); a new one (the same certificate, now
+/// expired) does.
 #[must_use]
-pub fn certificate_notice_ref(
-    room: &str,
-    user: &str,
-    certificate: &str,
-    problem: &str,
-) -> MessageRef {
-    let mut hash = Sha256::new();
-    for part in [
+pub fn certificate_notice_ref(user: &str, certificate: &str, problem: &str) -> MessageRef {
+    hashed_ref(&[
         "mimid certificate-unverified notice",
-        room,
         user,
         certificate,
         problem,
-    ] {
-        hash.update(part.as_bytes());
-        hash.update([0]);
-    }
-    let digest = hash.finalize();
-    let mut out = [0u8; 10];
-    out.copy_from_slice(&digest[..10]);
-    out
+    ])
 }
 
 /// The text of a certificate notice for `name`, the user the certificate
@@ -167,28 +170,21 @@ pub fn certificate_notice(
     };
     format!(
         "Security notice from your mimid agent, not from {name}: the X.509 certificate a \
-         device of {name} presents in this chat {what}. The device stays in the chat. Verify \
+         device of {name} presents {what}. The device stays in the chat. Verify \
          it with {name} by other means before you trust messages from that device. The \
          certificate's SHA-256 is {certificate}.{device}"
     )
 }
 
 /// The [`MessageRef`] of the new-device notice for device `client` (its
-/// [`crate::record::Client`] key) of `user` in `room`: the first 10
-/// octets of SHA-256 over a label and the parts, each ended by a NUL. A
-/// device is announced once per room, however often its leaves are read
-/// again. INVENTED, NOT FROM SPEC (decision mimid-1wgh.209).
+/// [`crate::record::Client`] key) of `user`: the first 10 octets of
+/// SHA-256 over a label and the parts, each ended by a NUL. A device is
+/// announced once, however many rooms it is in and however often its
+/// leaves are read again (bead mimid-7n7n.28). INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.209).
 #[must_use]
-pub fn new_device_notice_ref(room: &str, user: &str, client: &str) -> MessageRef {
-    let mut hash = Sha256::new();
-    for part in ["mimid new-device notice", room, user, client] {
-        hash.update(part.as_bytes());
-        hash.update([0]);
-    }
-    let digest = hash.finalize();
-    let mut out = [0u8; 10];
-    out.copy_from_slice(&digest[..10]);
-    out
+pub fn new_device_notice_ref(user: &str, client: &str) -> MessageRef {
+    hashed_ref(&["mimid new-device notice", user, client])
 }
 
 /// The text of a new-device notice (docs/design/identity-trust.md §5.4;
@@ -276,7 +272,7 @@ fn hashed_ref(parts: &[&str]) -> MessageRef {
 }
 
 /// The [`MessageRef`] of the notice that the user accepted contact
-/// `user`'s identity in `room` at `at` (milliseconds), moving the pin from
+/// `user`'s identity at `at` (milliseconds), moving the pin from
 /// `previous` to `accepted` (`basic` for none, the downgrade): the first
 /// 10 octets of SHA-256 over a label and the parts, each ended by a NUL.
 /// The time is in it so that accepting the same change again later, after
@@ -284,7 +280,6 @@ fn hashed_ref(parts: &[&str]) -> MessageRef {
 /// (decision mimid-1wgh.210).
 #[must_use]
 pub fn identity_accepted_notice_ref(
-    room: &str,
     user: &str,
     previous: Option<&str>,
     accepted: Option<&str>,
@@ -292,7 +287,6 @@ pub fn identity_accepted_notice_ref(
 ) -> MessageRef {
     hashed_ref(&[
         "mimid identity-accepted notice",
-        room,
         user,
         previous.unwrap_or(""),
         accepted.unwrap_or("basic"),
@@ -322,13 +316,12 @@ pub fn identity_accepted_notice(name: &str, accepted: Option<&str>) -> String {
 
 /// The [`MessageRef`] of the notice that the user verified (`verified`)
 /// or unverified person `user`, or their device `client` (a
-/// [`crate::record::Client`] key; empty for the person), in `room` at
-/// `at` (milliseconds): the first 10 octets of SHA-256 over a label and
-/// the parts, each ended by a NUL. INVENTED, NOT FROM SPEC (decision
+/// [`crate::record::Client`] key; empty for the person), at `at`
+/// (milliseconds): the first 10 octets of SHA-256 over a label and the
+/// parts, each ended by a NUL. INVENTED, NOT FROM SPEC (decision
 /// mimid-1wgh.207).
 #[must_use]
 pub fn verification_notice_ref(
-    room: &str,
     user: &str,
     client: Option<&str>,
     verified: bool,
@@ -336,7 +329,6 @@ pub fn verification_notice_ref(
 ) -> MessageRef {
     hashed_ref(&[
         "mimid verification-changed notice",
-        room,
         user,
         client.unwrap_or(""),
         if verified { "verified" } else { "unverified" },
@@ -379,40 +371,180 @@ pub fn no_user_identity(name: &str) -> String {
     )
 }
 
+/// The room an account-level notice goes into
+/// ([`NoticeKind::is_account_level`]; bead mimid-7n7n.28, step 1;
+/// decision mimid-1wgh.202): the user's most recently active room. Of
+/// the active rooms, a chat before a call's room, then the one whose
+/// latest message from a user (the agent's notices do not count) the hub
+/// accepted last, then the newest record; `None` when the user is in no
+/// room. INVENTED, NOT FROM SPEC.
+#[must_use]
+pub fn notice_room(state: &State) -> Option<Key> {
+    let mut latest: BTreeMap<&str, u64> = BTreeMap::new();
+    for message in state.messages.values() {
+        if message.sender == Sender::Agent {
+            continue;
+        }
+        let at = latest.entry(message.room.as_str()).or_default();
+        *at = (*at).max(message.accepted_at);
+    }
+    state
+        .rooms
+        .values()
+        .filter(|room| room.status == RoomStatus::Active)
+        .max_by_key(|room| {
+            (
+                !room.call,
+                latest.get(room.key.as_str()).copied().unwrap_or(0),
+                room.key.as_str(),
+            )
+        })
+        .map(|room| room.key.clone())
+}
+
+/// Whether an agent's notice keyed `reference` is in any room, or was
+/// deleted from one since the last acknowledgement.
+fn notice_stored(state: &State, reference: &MessageRef) -> bool {
+    state.rooms.keys().any(|room| {
+        state.message_of_ref(room, reference).is_some() || state.is_deleted(room, reference)
+    })
+}
+
+/// The record of a notice of the agent's ([`Sender::Agent`]): `body` of
+/// `kind`, in `room`, made at `at`, its `senderMsgId` a ULID of `at`
+/// whose last 10 octets are `reference`.
+pub(crate) fn agent_notice(
+    key: Key,
+    room: Key,
+    seq: u64,
+    at: u64,
+    reference: &MessageRef,
+    body: String,
+    kind: NoticeKind,
+) -> Message {
+    let mut random = [0u8; 16];
+    random[6..].copy_from_slice(reference);
+    Message {
+        key,
+        room,
+        seq,
+        sender: Sender::Agent,
+        mimi_id: None,
+        aliases: Vec::new(),
+        accepted_at: at,
+        received_at: at,
+        sender_msg_id: ulid::Ulid::from_parts(at, u128::from_be_bytes(random)).to_string(),
+        body,
+        body_type: crate::content::BodyType::Plain,
+        in_reply_to: None,
+        in_reply_to_id: None,
+        topic_id: None,
+        attachments: Vec::new(),
+        extensions: Vec::new(),
+        reactions: Vec::new(),
+        calls: Vec::new(),
+        edit_history: Vec::new(),
+        edited_at: None,
+        deleted: None,
+        kept_frank: None,
+        sender_client: None,
+        sender_trust: None,
+        notice: Some(kind),
+        expiry: Default::default(),
+        read_at: None,
+        delivery: Delivery::Delivered,
+        ext: BTreeMap::new(),
+    }
+}
+
+impl Store {
+    /// Stores an account-level notice of `kind` about `user` (empty for
+    /// none), its text `body` of the user's display name (or URI; "a
+    /// member" for an empty `user`), keyed by `reference`, a key without
+    /// a room, in the room [`notice_room`] picks, unless a notice of that
+    /// key is in any room already, or was deleted from one: an event
+    /// delivered again, or reported for several rooms, stores one (module
+    /// documentation). `near`, the agent and the URI of the room the
+    /// event came from, makes that room's record first if there is none,
+    /// as a room-level notice would. Returns whether a notice was stored.
+    pub(crate) fn store_account_notice(
+        &self,
+        near: Option<(&mimid_agent_core::Agent, &str)>,
+        user: &str,
+        reference: MessageRef,
+        kind: NoticeKind,
+        changes: &mut Vec<Change>,
+        body: impl FnOnce(&str) -> String,
+    ) -> bool {
+        debug_assert!(kind.is_account_level(), "{kind:?}");
+        if let Some((agent, uri)) = near {
+            let _ = self.room_for(agent, uri, changes);
+        }
+        let mut state = self.state();
+        if notice_stored(&state, &reference) {
+            return false;
+        }
+        let Some(room) = notice_room(&state) else {
+            return false;
+        };
+        let name = if user.is_empty() {
+            "a member".to_owned()
+        } else {
+            let person = self.person_for(&mut state, user, changes);
+            state
+                .people
+                .get(&person)
+                .and_then(|p| p.display_name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| user.to_owned())
+        };
+        let at = now_ms();
+        let key = self.mint();
+        let seq = state.take_seq();
+        state.insert_message(agent_notice(
+            key.clone(),
+            room,
+            seq,
+            at,
+            &reference,
+            body(&name),
+            kind,
+        ));
+        changes.push(Change::MessageAdded(key));
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Oracle: Python, hashlib.sha256(b"mimid identity-accepted notice\0
-    // mimi://a.example/r/one\0mimi://a.example/u/alice\0
-    // QmPrevious\0basic\01700000000000\0").digest()[:10].hex(), and the
-    // same with "mimid verification-changed notice", the room, the user,
-    // "c1", "verified" and 1700000000000.
-    const ACCEPTED_KEY: &str = "0143985c4c0a97ec9dc0";
-    const VERIFIED_KEY: &str = "de8bc7a676c8a36f28e3";
+    // mimi://a.example/u/alice\0QmPrevious\0basic\01700000000000\0")
+    // .digest()[:10].hex(), and the same with "mimid
+    // verification-changed notice", the user, "c1", "verified" and
+    // 1700000000000.
+    const ACCEPTED_KEY: &str = "cd7a3f19903a282becc0";
+    const VERIFIED_KEY: &str = "6c7c22929b4e0bdc1f1a";
 
     #[test]
     fn accepted_and_verification_notices_are_keyed_by_the_decision() {
-        let room = "mimi://a.example/r/one";
         let alice = "mimi://a.example/u/alice";
         let at = 1_700_000_000_000;
-        let key = identity_accepted_notice_ref(room, alice, Some("QmPrevious"), None, at);
+        let key = identity_accepted_notice_ref(alice, Some("QmPrevious"), None, at);
         assert_eq!(hex::encode(key), ACCEPTED_KEY);
         assert_ne!(
             key,
-            identity_accepted_notice_ref(room, alice, Some("QmPrevious"), None, at + 1)
+            identity_accepted_notice_ref(alice, Some("QmPrevious"), None, at + 1)
         );
         assert_ne!(
             key,
-            identity_accepted_notice_ref(room, alice, Some("QmPrevious"), Some("basic2"), at)
+            identity_accepted_notice_ref(alice, Some("QmPrevious"), Some("basic2"), at)
         );
-        let key = verification_notice_ref(room, alice, Some("c1"), true, at);
+        let key = verification_notice_ref(alice, Some("c1"), true, at);
         assert_eq!(hex::encode(key), VERIFIED_KEY);
-        assert_ne!(
-            key,
-            verification_notice_ref(room, alice, Some("c1"), false, at)
-        );
-        assert_ne!(key, verification_notice_ref(room, alice, None, true, at));
+        assert_ne!(key, verification_notice_ref(alice, Some("c1"), false, at));
+        assert_ne!(key, verification_notice_ref(alice, None, true, at));
     }
 
     #[test]
@@ -467,23 +599,19 @@ mod tests {
     }
 
     // Oracle: Python, hashlib.sha256(b"mimid certificate-unverified notice\0
-    // mimi://a.example/r/one\0mimi://a.example/u/carol\000ff\0certificate 0
-    // of the path has expired\0").digest()[:10].hex().
+    // mimi://a.example/u/carol\000ff\0certificate 0 of the path has
+    // expired\0").digest()[:10].hex().
     #[test]
-    fn certificate_notices_are_keyed_by_room_user_certificate_and_problem() {
-        let room = "mimi://a.example/r/one";
+    fn certificate_notices_are_keyed_by_user_certificate_and_problem() {
         let carol = "mimi://a.example/u/carol";
         let expired = "certificate 0 of the path has expired";
-        let key = certificate_notice_ref(room, carol, "00ff", expired);
-        assert_eq!(hex::encode(key), "2b7e7e61b13e97d6c68b");
+        let key = certificate_notice_ref(carol, "00ff", expired);
+        assert_eq!(hex::encode(key), "fbe881eb36206b66d7a8");
         // The same problem again is the same notice; a new problem for the
         // same certificate, or another certificate, is another.
-        assert_eq!(key, certificate_notice_ref(room, carol, "00ff", expired));
-        assert_ne!(
-            key,
-            certificate_notice_ref(room, carol, "00ff", "untrusted")
-        );
-        assert_ne!(key, certificate_notice_ref(room, carol, "00fe", expired));
+        assert_eq!(key, certificate_notice_ref(carol, "00ff", expired));
+        assert_ne!(key, certificate_notice_ref(carol, "00ff", "untrusted"));
+        assert_ne!(key, certificate_notice_ref(carol, "00fe", expired));
         let digits = "012345678901234567890123456789";
         let text = certificate_notice(carol, true, expired, "00ff", Some(digits));
         assert!(text.contains("has expired"), "{text}");
@@ -505,24 +633,25 @@ mod tests {
     }
 
     // Oracle: Python, hashlib.sha256(b"mimid new-device notice\0
-    // mimi://a.example/r/one\0mimi://a.example/u/alice\0
-    // abcdefghijklmnopqrstuvwxyz\0").digest()[:10].hex().
+    // mimi://a.example/u/alice\0abcdefghijklmnopqrstuvwxyz\0")
+    // .digest()[:10].hex(); and b"mimid identity-changed notice\0
+    // mimi://a.example/u/alice\0QmPinned\0basic\0" for the identity
+    // notice.
     #[test]
-    fn new_device_notices_are_keyed_by_room_user_and_client() {
-        let room = "mimi://a.example/r/one";
+    fn new_device_and_identity_notices_are_keyed_without_a_room() {
         let alice = "mimi://a.example/u/alice";
         let client = "abcdefghijklmnopqrstuvwxyz";
-        let key = new_device_notice_ref(room, alice, client);
-        assert_eq!(hex::encode(key), "b146bf083471ea1b9ada");
+        let key = new_device_notice_ref(alice, client);
+        assert_eq!(hex::encode(key), "d458cdb1926293ee395e");
         assert_ne!(
             key,
-            new_device_notice_ref("mimi://a.example/r/two", alice, client)
+            new_device_notice_ref(alice, "abcdefghijklmnopqrstuvwxy2")
         );
-        assert_ne!(
-            key,
-            new_device_notice_ref(room, alice, "abcdefghijklmnopqrstuvwxy2")
+        assert_ne!(key, notice_ref(alice, client, None));
+        assert_eq!(
+            hex::encode(notice_ref(alice, "QmPinned", None)),
+            "e326ae3610c932275687"
         );
-        assert_ne!(key, notice_ref(room, alice, client, None));
     }
 
     #[test]
@@ -558,15 +687,7 @@ mod tests {
             key,
             removal_notice_ref("mimi://a.example/r/one", "mimi://b.example/u/erin", 6)
         );
-        assert_ne!(
-            key,
-            notice_ref(
-                "mimi://a.example/r/one",
-                "mimi://b.example/u/erin",
-                "5",
-                None
-            )
-        );
+        assert_ne!(key, notice_ref("mimi://b.example/u/erin", "5", None));
         let text = removal_notice("Erin");
         assert!(text.contains("a device of Erin was removed"), "{text}");
         assert!(text.contains("AppDataUpdate"), "{text}");

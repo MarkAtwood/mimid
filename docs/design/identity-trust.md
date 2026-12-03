@@ -461,6 +461,17 @@ Verification notices go to the person's direct room if there is one,
 else nowhere: the Client and Person records carry the state, and a
 notice in every shared room for a decision the user just made is noise.
 
+Superseded by bead mimid-7n7n.28, step 1 (decision mimid-1wgh.202,
+Mark's B): every notice about a person (IdentityChanged,
+CertificateUnverified, NewDevice, IdentityAccepted,
+VerificationChanged), like the provider's reachability, is
+account-level (`NoticeKind::is_account_level`). It is stored once,
+keyed without a room, in the user's most recently active room
+(`notice::notice_room`), and IRC shows it as one server NOTICE to the
+user's nick, not in a channel. The per-room placement this section and
+§5.4 describe is how it was built first. Step 2 of that bead moves
+these notices into a local-only system Chat.
+
 Built (bead mimid-7n7n.10.6, `mimid_agent_store::action::identity`),
 with these differences from the list above:
 

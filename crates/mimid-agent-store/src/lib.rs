@@ -32,8 +32,9 @@
 //! can serve one store, each seeing what the others did. The loops that
 //! run around a serving store (sync, expiry, KeyPackage top-up) are
 //! [`runner`]'s, shared by the daemon and embedders; the sync loop tells
-//! the user through a notice in each room when the provider cannot be
-//! reached and when it is back ([`reachability`]).
+//! the user through one notice when the provider cannot be reached and
+//! when it is back ([`reachability`]). Where each kind of notice goes is
+//! [`notice`]'s.
 //!
 //! # Limitations
 //!

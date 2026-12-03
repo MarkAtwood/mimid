@@ -890,13 +890,14 @@ impl Store {
                 pinned,
                 presented,
             } => {
-                let reference = notice_ref(&room, &user, &pinned, presented.as_deref());
+                let reference = notice_ref(&user, &pinned, presented.as_deref());
                 let kind = NoticeKind::IdentityChanged {
                     user: user.clone(),
                     pinned: pinned.clone(),
                     presented: presented.clone(),
                 };
-                self.store_notice(agent, &room, &user, reference, kind, changes, |name| {
+                let near = Some((&*agent, room.as_str()));
+                self.store_account_notice(near, &user, reference, kind, changes, |name| {
                     identity_notice(name, &pinned, presented.as_deref())
                 });
                 self.refresh_dids(agent, Some((&user, presented.as_deref())), changes);
@@ -908,7 +909,7 @@ impl Store {
                 expired,
                 problem,
             } => {
-                let reference = certificate_notice_ref(&room, &user, &certificate, &problem);
+                let reference = certificate_notice_ref(&user, &certificate, &problem);
                 let kind = NoticeKind::CertificateUnverified {
                     user: user.clone(),
                     certificate: certificate.clone(),
@@ -925,7 +926,8 @@ impl Store {
                         _ => false,
                     })
                 });
-                self.store_notice(agent, &room, &user, reference, kind, changes, |name| {
+                let near = Some((&*agent, room.as_str()));
+                self.store_account_notice(near, &user, reference, kind, changes, |name| {
                     let fingerprint = device.and_then(|client| {
                         device_fingerprint(&client.signature_key, &client.user).ok()
                     });
@@ -1359,7 +1361,8 @@ impl Store {
     /// rooms' leaves as `room_leaves` read them, so no credential is
     /// decoded again), and stores the new-device notice for each key not
     /// seen before (docs/design/identity-trust.md §5.4; decision
-    /// mimid-1wgh.209), in each room where it is a leaf:
+    /// mimid-1wgh.209), once however many rooms it is a leaf in
+    /// ([`crate::notice`] "Where a notice goes"):
     ///
     /// - for a contact who had a Client record before this pass, if the
     ///   key's binding is `basic`, `x509` or `x509Unverified`. A
@@ -1506,7 +1509,7 @@ impl Store {
             }
         }
         for notice in due {
-            let reference = new_device_notice_ref(&notice.room, &notice.user, &notice.client);
+            let reference = new_device_notice_ref(&notice.user, &notice.client);
             let kind = NoticeKind::NewDevice {
                 user: notice.user.clone(),
                 client: notice.client,
@@ -1516,9 +1519,8 @@ impl Store {
             // record of the user.
             let named = if notice.own { "" } else { notice.user.as_str() };
             let (fingerprint, own) = (notice.fingerprint, notice.own);
-            self.store_notice(
-                agent,
-                &notice.room,
+            self.store_account_notice(
+                Some((agent, &notice.room)),
                 named,
                 reference,
                 kind,

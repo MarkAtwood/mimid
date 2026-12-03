@@ -2,10 +2,13 @@
 //! mimid-7n7n.20; decision mimid-1wgh.202; INVENTED, NOT FROM SPEC). The
 //! sync loop ([`crate::runner`]) hands each sync's outcome to a
 //! [`Reachability`], which says when the user is to be told, and
-//! [`Store::tell_reachability`] stores the notice that tells them: one agent notice in each of the user's active rooms,
-//! which every front end already shows (IRC as a NOTICE from the server,
-//! JMAP as a Message whose `senderId` is the account), so neither front
-//! end needs code of its own for it.
+//! [`Store::tell_reachability`] stores the notice that tells them: one
+//! account-level agent notice ([`crate::notice`] "Where a notice goes";
+//! bead mimid-7n7n.28, step 1), which IRC shows as one server NOTICE to
+//! the user and JMAP as a Message whose `senderId` is the account, in
+//! the user's most recently active Chat. Not in the user's self room:
+//! reachability is a fact about this device, and must not reach the
+//! user's other devices (decision mimid-1wgh.202).
 //!
 //! - A sync that fails because the live stream could not be opened or
 //!   was lost ([`AgentError::Stream`], [`AgentError::StreamOff`]) means
@@ -31,22 +34,19 @@
 //!   connection lost and opened again between two syncs is not seen, and
 //!   one lost is seen at the next sync, which the stream's reconnection
 //!   delay wakes.
-//! - The notice goes to each active room, so a user in several rooms
-//!   reads it in each, and one in none is not told. JMAP Chat has no
-//!   account-level place for it, and a notice outside a room would be one
-//!   only IRC could show.
+//! - The notice is stored in one of the user's rooms, so one in none is
+//!   not told, and over JMAP it reads as part of that room. JMAP Chat has
+//!   no account-level place for it yet (bead mimid-7n7n.28, step 2).
 //! - The state is in memory: a restart starts again from reachable.
 //! - The texts are English only.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use mimid_agent_core::AgentError;
 use sha2::{Digest, Sha256};
 
-use crate::change::Change;
 use crate::convert::MessageRef;
-use crate::record::{Delivery, Message, NoticeKind, RoomStatus, Sender};
+use crate::record::NoticeKind;
 use crate::store::Store;
 use crate::sync::{SyncError, SyncReport, now_ms};
 
@@ -113,16 +113,15 @@ impl Reachability {
     }
 }
 
-/// The reference octets of the reachability notice in `room` made at
-/// `at` (milliseconds): the first 10 octets of SHA-256 over a label, the
-/// room, `reachable` or `unreachable`, and the time, each ended by a NUL.
+/// The reference octets of the reachability notice made at `at`
+/// (milliseconds): the first 10 octets of SHA-256 over a label,
+/// `reachable` or `unreachable`, and the time, each ended by a NUL.
 /// INVENTED, NOT FROM SPEC.
 #[must_use]
-pub fn reachability_notice_ref(room: &str, reachable: bool, at: u64) -> MessageRef {
+pub fn reachability_notice_ref(reachable: bool, at: u64) -> MessageRef {
     let mut hash = Sha256::new();
     for part in [
         "mimid provider-reachability notice",
-        room,
         if reachable {
             "reachable"
         } else {
@@ -152,11 +151,11 @@ pub fn reachability_notice(reachable: bool) -> &'static str {
 }
 
 impl Store {
-    /// Stores a notice that the provider is reachable (`reachable`) or
-    /// cannot be reached in each of the user's active rooms, as the
-    /// agent's ([`Sender::Agent`]), publishes them and saves (module
-    /// documentation). A failed save is logged; the records stay, and
-    /// the next save writes them.
+    /// Stores the notice that the provider is reachable (`reachable`) or
+    /// cannot be reached, as the agent's, in the user's most recently
+    /// active room ([`crate::notice::notice_room`]), publishes it and
+    /// saves (module documentation). A failed save is logged; the record
+    /// stays, and the next save writes it.
     pub async fn tell_reachability(&self, reachable: bool) {
         let at = now_ms();
         let kind = if reachable {
@@ -165,62 +164,18 @@ impl Store {
             NoticeKind::ProviderUnreachable
         };
         let mut changes = Vec::new();
-        {
-            let mut state = self.state();
-            let rooms: Vec<(String, String)> = state
-                .rooms
-                .values()
-                .filter(|room| room.status == RoomStatus::Active)
-                .map(|room| (room.key.clone(), room.uri.clone()))
-                .collect();
-            for (room, uri) in rooms {
-                let reference = reachability_notice_ref(&uri, reachable, at);
-                if state.message_of_ref(&room, &reference).is_some() {
-                    continue;
-                }
-                let mut random = [0u8; 16];
-                random[6..].copy_from_slice(&reference);
-                let key = self.mint();
-                let seq = state.take_seq();
-                state.insert_message(Message {
-                    key: key.clone(),
-                    room,
-                    seq,
-                    sender: Sender::Agent,
-                    mimi_id: None,
-                    aliases: Vec::new(),
-                    accepted_at: at,
-                    received_at: at,
-                    sender_msg_id: ulid::Ulid::from_parts(at, u128::from_be_bytes(random))
-                        .to_string(),
-                    body: reachability_notice(reachable).to_owned(),
-                    body_type: crate::content::BodyType::Plain,
-                    in_reply_to: None,
-                    in_reply_to_id: None,
-                    topic_id: None,
-                    attachments: Vec::new(),
-                    extensions: Vec::new(),
-                    reactions: Vec::new(),
-                    calls: Vec::new(),
-                    edit_history: Vec::new(),
-                    edited_at: None,
-                    deleted: None,
-                    kept_frank: None,
-                    sender_client: None,
-                    sender_trust: None,
-                    notice: Some(kind.clone()),
-                    expiry: Default::default(),
-                    read_at: None,
-                    delivery: Delivery::Delivered,
-                    ext: BTreeMap::new(),
-                });
-                changes.push(Change::MessageAdded(key));
-            }
-        }
+        let told = self.store_account_notice(
+            None,
+            "",
+            reachability_notice_ref(reachable, at),
+            kind,
+            &mut changes,
+            |_| reachability_notice(reachable).to_owned(),
+        );
         tracing::info!(
             name: "agent_provider_reachability",
             reachable,
-            rooms = changes.len(),
+            told,
             "the user is told whether the provider can be reached"
         );
         if changes.is_empty() {
@@ -231,7 +186,7 @@ impl Store {
             tracing::warn!(
                 name: "agent_reachability_save_failed",
                 error = &error as &dyn std::error::Error,
-                "the reachability notices were not saved; the next save writes them"
+                "the reachability notice was not saved; the next save writes it"
             );
         }
     }
@@ -285,19 +240,15 @@ mod tests {
     }
 
     // Oracle: Python, hashlib.sha256(b"mimid provider-reachability
-    // notice\0mimi://a.example/r/one\0unreachable\01700000100123\0")
-    // .digest()[:10].hex().
+    // notice\0unreachable\01700000100123\0").digest()[:10].hex().
     #[test]
-    fn notices_are_keyed_by_room_state_and_time() {
-        let key = reachability_notice_ref("mimi://a.example/r/one", false, 1_700_000_100_123);
+    fn notices_are_keyed_by_state_and_time() {
+        let key = reachability_notice_ref(false, 1_700_000_100_123);
         assert_eq!(hex(&key), ORACLE);
-        assert_ne!(
-            reachability_notice_ref("mimi://a.example/r/one", true, 1_700_000_100_123),
-            key
-        );
+        assert_ne!(reachability_notice_ref(true, 1_700_000_100_123), key);
     }
 
-    const ORACLE: &str = "6e75846f3a1604d7f373";
+    const ORACLE: &str = "e0e77d55f77edfa3626f";
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
