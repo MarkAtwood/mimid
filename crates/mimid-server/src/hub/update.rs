@@ -904,7 +904,8 @@ fn stage_commit(
     let mut destinations = domains_before;
     destinations.extend(member_domains(&room.observer));
     destinations.insert(from.as_str().to_owned());
-    let accepted_at = hub.clock.now_ms();
+    // Bug mimid-7n7n.35: never before the room's last event.
+    let accepted_at = room.stamp(hub.clock.now_ms());
     let commit_body = FanoutMessage {
         timestamp: accepted_at,
         event: FanoutEvent::Commit {
@@ -1120,7 +1121,8 @@ fn stage_proposals(
         references.push(reference);
     }
 
-    let accepted_at = hub.clock.now_ms();
+    // Bug mimid-7n7n.35: never before the room's last event.
+    let accepted_at = room.stamp(hub.clock.now_ms());
     // protocol-07 §5.5: the proposals are forwarded as received.
     let body = FanoutMessage {
         timestamp: accepted_at,

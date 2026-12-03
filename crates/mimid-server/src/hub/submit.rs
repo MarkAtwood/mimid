@@ -75,7 +75,7 @@ pub(super) async fn submit_message(
     from: &Domain,
     request: &[u8],
 ) -> Result<Vec<u8>, HubError> {
-    let rooms = hub.rooms.lock().await;
+    let mut rooms = hub.rooms.lock().await;
     // A `&Room` must not live across an await: the Observer's MLS store is
     // not `Sync`. The room is looked up again after each await.
     if !rooms.contains_key(room_id) {
@@ -119,7 +119,7 @@ pub(super) async fn submit_message(
         });
     }
 
-    let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+    let room = rooms.get_mut(room_id).ok_or(HubError::NoSuchRoom)?;
     let accepted = match check(hub, room, room_id, from, &decoded)? {
         Checked::Refused(response) => return Ok(response),
         Checked::Accepted(accepted) => accepted,
@@ -180,7 +180,7 @@ struct Accepted {
 /// the message and builds its FanoutMessage.
 fn check(
     hub: &Hub,
-    room: &Room,
+    room: &mut Room,
     room_id: &str,
     from: &Domain,
     request: &SubmitMessageRequest,
@@ -239,7 +239,9 @@ fn check(
     // without a valid frank_aad item is refused. In a room without
     // franking, messages are accepted unfranked: franking is a SHOULD
     // (decision mimid-1wgh.52).
-    let accepted_at = hub.clock.now_ms();
+    // Bug mimid-7n7n.35: never before the room's last event.
+    let accepted_at = room.stamp(hub.clock.now_ms());
+    let observer = &room.observer;
     let frank = if room::is_franked(observer)? {
         let franking_tag = match frank_aad(request) {
             Ok(tag) => tag,

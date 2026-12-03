@@ -126,6 +126,44 @@ struct Room {
     pending: Vec<ProposalRef>,
     /// The AppDataUpdate operations among `pending` (bead mimid-1wgh.6.73).
     app_data: PendingAppData,
+    /// The latest `accepted_at` stamped in this room, 0 before its first
+    /// event: the floor of the next one ([`Room::stamp`]). Loaded from
+    /// [`Store::last_accepted_at`] whenever the room is rebuilt.
+    last_accepted_at: u64,
+}
+
+impl Room {
+    /// The `accepted_at` of an event accepted in this room now, when the
+    /// clock reads `now_ms`, which becomes the room's floor. Every path
+    /// that accepts an event (submitMessage, a Commit, a proposal bundle)
+    /// takes its timestamp here and nowhere else.
+    ///
+    /// Never before the room's last one, and never held at it while the
+    /// clock reads behind it, so a clock that steps back leaves the room's
+    /// events one millisecond apart, in hub order, until it passes the
+    /// last stamp again (bug mimid-7n7n.35; mimi-content-10 §3.4;
+    /// decision mimid-1wgh.244).
+    fn stamp(&mut self, now_ms: u64) -> u64 {
+        let accepted_at = next_accepted_at(self.last_accepted_at, now_ms);
+        self.last_accepted_at = accepted_at;
+        accepted_at
+    }
+}
+
+/// The `accepted_at` of a room's next event after one stamped at `last`,
+/// when the clock reads `now_ms`: the clock if it has not gone back, else
+/// `last + 1` (decision mimid-1wgh.244, which Mark has yet to settle).
+///
+/// Two events share a stamp only when the clock reads the same
+/// millisecond for both, the ties within a millisecond that receivers
+/// already break (docs/design/self-room.md §5.1). Always `last + 1`
+/// instead would make every stamp in a room unique.
+fn next_accepted_at(last: u64, now_ms: u64) -> u64 {
+    if now_ms >= last {
+        now_ms
+    } else {
+        last.saturating_add(1)
+    }
 }
 
 /// The AppDataUpdate operations among an epoch's pending proposals, per
@@ -806,6 +844,7 @@ impl Hub {
                 observer,
                 pending: Vec::new(),
                 app_data: PendingAppData::default(),
+                last_accepted_at: 0,
             },
         );
         Ok(())
@@ -1183,7 +1222,13 @@ async fn rebuild_rooms(
         let pending = store
             .pending_proposals(&snapshot.room_id, snapshot.epoch)
             .await?;
-        let room = rebuild(&snapshot, &pending, requirements.did_webvh)?;
+        let last_accepted_at = last_accepted_at(store, &snapshot.room_id).await?;
+        let room = rebuild(
+            &snapshot,
+            &pending,
+            last_accepted_at,
+            requirements.did_webvh,
+        )?;
         // Bead mimid-jf20: a room stored before a policy was required
         // keeps being served as it is.
         if requirements.room_policy
@@ -1207,6 +1252,7 @@ async fn rebuild_rooms(
 fn rebuild(
     snapshot: &RoomSnapshot,
     pending: &[Vec<u8>],
+    last_accepted_at: u64,
     did_webvh: CodePoints,
 ) -> Result<Room, HubError> {
     let rebuild_error = |source| HubError::Rebuild {
@@ -1254,7 +1300,17 @@ fn rebuild(
         observer,
         pending: references,
         app_data,
+        last_accepted_at,
     })
+}
+
+/// The stored floor of the room `room_id`'s next `accepted_at`
+/// ([`Store::last_accepted_at`]).
+async fn last_accepted_at(store: &Store, room_id: &str) -> Result<u64, HubError> {
+    Ok(store
+        .last_accepted_at(room_id)
+        .await?
+        .ok_or(StoreError::Corrupt("hosted room is not stored"))?)
 }
 
 /// Replaces the room `room_id` in `rooms` with one rebuilt from its stored
@@ -1273,7 +1329,13 @@ async fn restore_room(
         .await?
         .ok_or(StoreError::Corrupt("hosted room is not stored"))?;
     let pending = hub.store.pending_proposals(room_id, snapshot.epoch).await?;
-    let room = rebuild(&snapshot, &pending, hub.requirements.did_webvh)?;
+    let last_accepted_at = last_accepted_at(&hub.store, room_id).await?;
+    let room = rebuild(
+        &snapshot,
+        &pending,
+        last_accepted_at,
+        hub.requirements.did_webvh,
+    )?;
     tracing::debug!(
         room_id,
         epoch = snapshot.epoch,

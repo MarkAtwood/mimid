@@ -367,8 +367,11 @@ already drop any message. §8.2 covers what a dishonest provider can do.
 
 That `accepted_at` never goes back within a room is a property of the
 hub, not of the merge: the merge compares versions as given. The hub
-does not yet keep it across a wall-clock step; bug mimid-7n7n.35
-tracks the fix (§11 item 2).
+keeps it across a wall-clock step (bug mimid-7n7n.35): while its clock
+reads behind a room's last stamp, each event in that room is stamped
+one millisecond after the last, so the stamps keep hub order; the
+room's last stamp is stored with the room and survives a restart and
+retention (§11 item 2; decision mimid-1wgh.244).
 
 ### 5.2 Registers
 
@@ -781,11 +784,14 @@ never reach logs; these are personal data of the same kind).
    the hub hosting such a room and accepting the external join. A device
    added by Welcome would still need 0xF023 in its KeyPackage, which is
    why §4.2 joins by external Commit only.
-2. **The hub's clock.** `accepted_at` can go backwards: the hub stamps
-   each event with `SystemTime::now()` and does not clamp it to the
-   room's previous event (bead mimid-7n7n.35). Until that is fixed, two
-   operations a clock step apart may order wrongly, and MessageId
-   tie-breaks do not help there.
+2. **The hub's clock.** Settled (bug mimid-7n7n.35): `accepted_at`
+   does not go backwards within a room. The hub stamps an event with its
+   clock when the clock has not gone back, else one millisecond after
+   the room's last stamp, kept in `room.last_accepted_at`. Two events
+   share a stamp only when the clock reads the same millisecond for
+   both, which the MessageId tie-break covers. Whether stamps should
+   instead be unique per room is decision mimid-1wgh.244, open for
+   Mark.
 3. **Read sharing by default.** Settled: off by default (decision
    mimid-1wgh.226; §7.2).
 4. **"Receiving client" in content-10 §4.1.** Settled: read on any of
