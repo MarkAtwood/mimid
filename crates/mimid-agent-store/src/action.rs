@@ -91,6 +91,10 @@ use crate::state::RemovedRoom;
 use crate::store::Store;
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
 
+pub mod identity;
+
+pub use identity::{Code, Comparison};
+
 /// What a send of a message came to: accepted by the hub, or queued in
 /// the agent's outbox with its outcome unknown (bead mimid-7n7n.19).
 struct Sending {
@@ -271,6 +275,32 @@ pub enum ActionError {
     /// [`crate::content::MAX_CALL_DESCRIPTION_CHARS`].
     #[error("not a call to send: {0}")]
     InvalidCall(&'static str),
+    /// A comparison code or a verification of a person with no did:webvh
+    /// identity: there is nothing per-user to verify, only devices
+    /// (docs/design/identity-trust.md §5.2). The text says so in words a
+    /// front end can show ([`crate::notice::no_user_identity`]).
+    #[error("{0}")]
+    NoUserIdentity(String),
+    /// A verification of the user's own identity, which is not a
+    /// contact's to verify.
+    #[error("the user's own identity is not a contact's to verify")]
+    OwnIdentity,
+    /// A verification of a person's SCID `compared` that is no longer the
+    /// one their comparison code is over (`current`): the user compared
+    /// other digits than those to confirm.
+    #[error("the identity compared ({compared}) is no longer the one presented ({current})")]
+    ComparedOther {
+        /// The SCID the user compared the code of.
+        compared: String,
+        /// The SCID a code would be computed over now.
+        current: String,
+    },
+    /// The store holds no device of this key.
+    #[error("no device {0}")]
+    NoSuchClient(Key),
+    /// A verification of a device whose key has no fingerprint to compare.
+    #[error("device {0} has no fingerprint to compare")]
+    NoFingerprint(Key),
 }
 
 impl ActionError {
@@ -1494,6 +1524,8 @@ impl Store {
             edited_at: None,
             deleted: None,
             kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
             notice: None,
             expiry,
             read_at: None,
@@ -1590,6 +1622,8 @@ impl Store {
             edited_at: None,
             deleted: None,
             kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
             notice: None,
             expiry,
             read_at: None,
@@ -2075,6 +2109,8 @@ impl Store {
             clients: None,
             first_seen: now_ms(),
             blocked: false,
+            verified_scid: None,
+            verified_at: None,
             ext: BTreeMap::new(),
         };
         self.state().insert_person(person.clone());
@@ -2116,10 +2152,26 @@ impl Store {
         true
     }
 
-    /// Forgets person `key`; the user gets a new record when next seen.
+    /// Forgets person `key` and their devices' records, their
+    /// verifications with them; the user gets a new record when next
+    /// seen, and their devices are then first seen again.
     pub fn forget_person(&self, key: &str) -> Option<Person> {
-        let person = self.state().remove_person(key)?;
-        self.record([Change::PersonForgotten(key.to_owned())]);
+        let (person, clients) = {
+            let mut state = self.state();
+            let user =
+                mimid_agent_core::uri::normalized_uri(&state.people.get(key)?.user).into_owned();
+            let clients: Vec<Key> = state
+                .clients
+                .values()
+                .filter(|c| c.user == user)
+                .map(|c| c.key.clone())
+                .collect();
+            (state.remove_person(key)?, clients)
+        };
+        self.record(
+            std::iter::once(Change::PersonForgotten(key.to_owned()))
+                .chain(clients.into_iter().map(Change::ClientForgotten)),
+        );
         Some(person)
     }
 

@@ -727,6 +727,8 @@ mod tests {
             edited_at: None,
             deleted: None,
             kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
             notice: None,
             expiry: MessageExpiry::default(),
             read_at: None,

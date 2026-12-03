@@ -399,9 +399,10 @@ for that user. The user's own devices are Client records too:
 `refresh_clients` skips the user (sync.rs:1214-1220), and a provider can
 mint a leaf for its own user as easily as for anyone (mimid-7n7n.8 §2b).
 
-Built (bead mimid-7n7n.10.5) without `verifiedAt`, which step 5 adds
-with the verify actions; a Client is deleted with its person by
-`State::remove_person`.
+Built (bead mimid-7n7n.10.5) without `verifiedAt`, which bead
+mimid-7n7n.10.6 added with the verify actions; a Client is deleted with
+its person by `State::remove_person`, and `forget_person` publishes a
+`ClientForgotten` for each.
 
 **Person** (record.rs:696-754) gains `verifiedScid` and `verifiedAt`.
 
@@ -443,6 +444,23 @@ changes and calling `want_sync` where the agent moved, as `allow` does
 Verification notices go to the person's direct room if there is one,
 else nowhere: the Client and Person records carry the state, and a
 notice in every shared room for a decision the user just made is noise.
+
+Built (bead mimid-7n7n.10.6, `mimid_agent_store::action::identity`),
+with these differences from the list above:
+
+- every person is named by user URI, a device by its Client key;
+- `comparison_code(user)` answers a `Comparison`: the contact's SCID
+  the digits are over, whether it is a presented one (`changed`), and
+  the `Code`: both halves, the contact's half with
+  `notice::one_sided_label`, or the user's own half when asked of the
+  user. A contact without did:webvh is `ActionError::NoUserIdentity`,
+  whose text is `notice::no_user_identity`;
+- `verify_person(user, scid)` takes the SCID of the code the user
+  compared, and refuses (`ActionError::ComparedOther`) when the code
+  would now be over another, so the user cannot confirm digits they did
+  not see;
+- the `IdentityAccepted` notice also goes into the direct room, and
+  names the previous pin; its text for a downgrade is the warning.
 
 ### 5.3 What a message stores
 
@@ -648,8 +666,10 @@ where there is an encoding, a PROVENANCE file.
    section, no mention of JMAP if it goes to the WG) is Mark's call.
 2. **One-sided codes.** Showing the contact's 30-digit half when the
    user has no did:webvh is weaker than a two-sided code: it verifies
-   their SCID, not that they see yours. It may be better to show nothing
-   and say why.
+   their SCID, not that they see yours. Settled (decision
+   mimid-1wgh.207, Mark's Q2 A): shown, labelled "Verifies Bob only. Bob
+   can't verify you until you set up did:webvh." Built by bead
+   mimid-7n7n.10.6.
 3. **New-device notice for did:webvh.** Settled (decision
    mimid-1wgh.209, Mark's Q3 C): suppressed for a contact's device the
    pinned log authorizes; the owner is always told of a new device of
@@ -664,9 +684,10 @@ where there is an encoding, a PROVENANCE file.
 5. **The IRC tag's name.** Vendor tags are `<domain>/<name>`; mimid has no
    domain of its own to vendor under. Until one is chosen, the text prefix
    alone.
-6. **Snapshot vs live trust on messages.** §5.3 picks snapshot. A client
-   that wants "this device is verified now" reads the Client record by
-   `senderClient`.
+6. **Snapshot vs live trust on messages.** Settled (decision
+   mimid-1wgh.208, Mark's Q4 A): snapshot, built by bead
+   mimid-7n7n.10.6. A client that wants "this device is verified now"
+   reads the Client record by `senderClient`.
 7. **Downgrade accept.** `accept <user> basic` could be refused outright
    instead, leaving forget-person as the only way out. Settled: allowed
    with a warning (decision mimid-1wgh.210), built as

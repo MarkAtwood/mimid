@@ -644,6 +644,8 @@ mod tests {
                 message: "00".into(),
                 unverified: true,
             }),
+            sender_client: None,
+            sender_trust: None,
             notice: None,
             expiry: Default::default(),
             read_at: None,
@@ -904,6 +906,8 @@ mod tests {
             did_changed_at: None,
             clients: None,
             blocked: false,
+            verified_scid: None,
+            verified_at: None,
             first_seen: 0,
             ext: Ext::new(),
         });

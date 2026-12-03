@@ -32,6 +32,9 @@ pub enum Change {
     /// moving alone is not published: it moves at every refresh that
     /// finds the device, and says nothing a front end shows.
     ClientChanged(Key),
+    /// A device's record was removed with its person
+    /// ([`crate::Store::forget_person`]), its verification with it.
+    ClientForgotten(Key),
     /// A room was joined, hosted or found.
     RoomAdded(Key),
     /// A room's participants or roles changed, or may have: the front end

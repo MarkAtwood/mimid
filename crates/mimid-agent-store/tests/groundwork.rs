@@ -1671,6 +1671,8 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
             clients: None,
             first_seen: 0,
             blocked: false,
+            verified_scid: None,
+            verified_at: None,
             ext: BTreeMap::new(),
         });
     assert_eq!(clients_of(&bob, CAROL), None, "no sync has counted yet");

@@ -60,6 +60,8 @@ fn message(key: &str, room: &str, seq: u64, sender: Sender, n: u8) -> Message {
         edited_at: None,
         deleted: None,
         kept_frank: None,
+        sender_client: None,
+        sender_trust: None,
         notice: None,
         expiry: Default::default(),
         read_at: None,
@@ -116,6 +118,8 @@ fn state() -> State {
         did_changed_at: Some(1_700_000_000_123),
         clients: Some(2),
         blocked: false,
+        verified_scid: None,
+        verified_at: None,
         first_seen: 1_700_000_000_000,
         ext: BTreeMap::new(),
     });
@@ -132,6 +136,7 @@ fn state() -> State {
             .unwrap(),
             first_seen: 1_700_000_000_000,
             last_seen: 1_700_000_000_100,
+            verified_at: None,
             ext: BTreeMap::from([("irc".to_owned(), json!({"n": 1}))]),
         },
     );

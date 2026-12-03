@@ -864,6 +864,8 @@ impl Store {
             clients: None,
             first_seen: now_ms(),
             blocked: false,
+            verified_scid: None,
+            verified_at: None,
             ext: BTreeMap::new(),
         });
         changes.push(Change::PersonAdded(key.clone()));
@@ -1125,7 +1127,7 @@ impl Store {
     /// same mismatch reported again at a later Commit, stores nothing
     /// more.
     #[allow(clippy::too_many_arguments)]
-    fn store_notice(
+    pub(crate) fn store_notice(
         &self,
         agent: &Agent,
         uri: &str,
@@ -1182,6 +1184,8 @@ impl Store {
             edited_at: None,
             deleted: None,
             kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
             notice: Some(kind),
             expiry: Default::default(),
             read_at: None,
@@ -1490,6 +1494,7 @@ impl Store {
                         binding: s.binding,
                         first_seen: now,
                         last_seen: now,
+                        verified_at: None,
                         ext: BTreeMap::new(),
                     },
                 );
@@ -1714,6 +1719,19 @@ impl Store {
         if received.sender != self.user {
             self.person_for(&mut state, &received.sender, changes);
         }
+        // The sending device and what was known of it now, never
+        // rewritten (docs/design/identity-trust.md §5.3; decision
+        // mimid-1wgh.208). This device's own message carries neither.
+        let (sender_client, sender_trust) = if sent_here {
+            (None, None)
+        } else {
+            crate::action::identity::snapshot(
+                &state,
+                &received.sender,
+                &received.sender_key,
+                received.sender_binding.as_ref(),
+            )
+        };
         let in_reply_to = content.in_reply_to.as_ref().map(|id| {
             let target = message_ref(id);
             match state.message_of_ref(&room, &target) {
@@ -1755,6 +1773,8 @@ impl Store {
             edited_at: None,
             deleted: None,
             kept_frank,
+            sender_client,
+            sender_trust,
             notice: None,
             expiry,
             read_at: None,

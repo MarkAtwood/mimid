@@ -603,6 +603,121 @@ pub enum NoticeKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
     },
+    /// The user accepted a contact's changed did:webvh identity
+    /// ([`crate::Store::accept_identity`]; docs/design/identity-trust.md
+    /// §4.3; decision mimid-1wgh.210). INVENTED, NOT FROM SPEC.
+    #[serde(rename_all = "camelCase")]
+    IdentityAccepted {
+        /// The contact's user URI, normalized.
+        user: String,
+        /// The SCID they were pinned to before, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+        /// The SCID they are pinned to now; `None` for the downgrade,
+        /// which removed the pin, and whose text warns of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scid: Option<String>,
+    },
+    /// The user verified or unverified a person, or one device
+    /// (docs/design/identity-trust.md §5.1, §5.2; decision
+    /// mimid-1wgh.207). INVENTED, NOT FROM SPEC.
+    #[serde(rename_all = "camelCase")]
+    VerificationChanged {
+        /// The person's user URI, normalized.
+        user: String,
+        /// The device's [`Client`] key; `None` for the person's
+        /// did:webvh identity ([`Person::verified_scid`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<Key>,
+        /// Verified (`true`) or unverified.
+        verified: bool,
+    },
+}
+
+/// What the store knew of the device that sent a received message when
+/// it arrived: the one value a front end renders
+/// (docs/design/identity-trust.md §2.3; decision mimid-1wgh.207).
+/// INVENTED, NOT FROM SPEC, names and order both. [`SenderTrust::of`]
+/// computes it; the first rule that applies wins, in the order of the
+/// variants.
+///
+/// Front ends mark only [`SenderTrust::Changed`],
+/// [`SenderTrust::CertificateUnverified`] and [`SenderTrust::Unverified`]
+/// ([`SenderTrust::is_marked`]): those contradict a pin, the anchors, or
+/// the user's own verification of the person. A BasicCredential device
+/// is not marked, or the mark would be on everything and mean nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SenderTrust {
+    /// The leaf breaks the person's pinned SCID: another SCID, or
+    /// another credential (binding `didWebvhChanged`).
+    Changed,
+    /// An `x509` leaf whose chain did not validate (binding
+    /// `x509Unverified`).
+    CertificateUnverified,
+    /// The user verified this device, or verified the person's SCID
+    /// ([`Person::verified_scid`]) and the leaf presents it.
+    Verified,
+    /// The user verified this person, by SCID or by one of their devices,
+    /// and nothing they verified covers this device: the device that
+    /// turns up after the user compared fingerprints with the real ones.
+    Unverified,
+    /// A did:webvh leaf of the pinned SCID; nothing compared.
+    Pinned,
+    /// An `x509` leaf whose chain validated; nothing compared.
+    Certified,
+    /// A BasicCredential leaf; the provider's word only.
+    Provider,
+}
+
+impl SenderTrust {
+    /// The sender trust of a device bound by `binding`, given whether the
+    /// user verified the device itself (`device_verified`, its
+    /// [`Client::verified_at`]), the SCID the user verified for its
+    /// person (`verified_scid`, [`Person::verified_scid`]), and whether
+    /// the user verified any device of that person
+    /// (`person_has_verified_device`): docs/design/identity-trust.md
+    /// §2.3, the first row that applies.
+    #[must_use]
+    pub fn of(
+        binding: &mimid_agent_core::SenderBinding,
+        device_verified: bool,
+        verified_scid: Option<&str>,
+        person_has_verified_device: bool,
+    ) -> Self {
+        use mimid_agent_core::SenderBinding as B;
+        match binding {
+            B::DidWebvhChanged { .. } => return Self::Changed,
+            B::X509Unverified { .. } => return Self::CertificateUnverified,
+            _ => {}
+        }
+        let scid_verified = matches!(
+            binding,
+            B::DidWebvh { scid, .. } if Some(scid.as_str()) == verified_scid
+        );
+        if device_verified || scid_verified {
+            return Self::Verified;
+        }
+        if verified_scid.is_some() || person_has_verified_device {
+            return Self::Unverified;
+        }
+        match binding {
+            B::DidWebvh { .. } => Self::Pinned,
+            B::X509 { .. } => Self::Certified,
+            _ => Self::Provider,
+        }
+    }
+
+    /// Whether a front end marks a message of this trust, because it
+    /// contradicts something (docs/design/identity-trust.md §2.3).
+    #[must_use]
+    pub fn is_marked(self) -> bool {
+        matches!(
+            self,
+            Self::Changed | Self::CertificateUnverified | Self::Unverified
+        )
+    }
 }
 
 /// A message in a room: received, sent by the user, or a notice.
@@ -692,6 +807,23 @@ pub struct Message {
     /// What a report of it needs, for a received message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_frank: Option<KeptFrank>,
+    /// The device that sent it, a [`Client`] key
+    /// ([`mimid_agent_core::fingerprint::client_id`] of the sending
+    /// leaf's key), for a received message; `None` for one this device
+    /// sent, a notice, and one journaled before the key was kept
+    /// (docs/design/identity-trust.md §5.1). That record holds the
+    /// device's trust now, which a front end should prefer for display
+    /// (decision mimid-1wgh.208).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_client: Option<Key>,
+    /// What the store knew of that device when the message arrived
+    /// ([`SenderTrust::of`]): a snapshot, never rewritten, so a message
+    /// from a changed device stays marked after the user accepts or
+    /// verifies (docs/design/identity-trust.md §5.3; decision
+    /// mimid-1wgh.208). `None` where [`Message::sender_client`] is, and
+    /// for a message journaled before its sender's binding was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_trust: Option<SenderTrust>,
     /// What a notice says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<NoticeKind>,
@@ -893,6 +1025,17 @@ pub struct Person {
     /// count in [`Person::clients`], and they are told nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// The did:webvh SCID whose comparison code the user compared with
+    /// this person and confirmed ([`crate::Store::verify_person`];
+    /// docs/design/identity-trust.md §2.2). It covers every device that
+    /// SCID's log authorizes, now and later. Cleared when the user
+    /// accepts another SCID for them, since what was compared is no
+    /// longer the pin. Local to this device. INVENTED, NOT FROM SPEC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_scid: Option<String>,
+    /// When [`Person::verified_scid`] was set, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<u64>,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
@@ -934,6 +1077,13 @@ pub struct Client {
     /// When a refresh last found it a leaf of a room this device is in,
     /// in milliseconds.
     pub last_seen: u64,
+    /// When the user verified it by comparing its fingerprint
+    /// ([`crate::Store::verify_client`]; docs/design/identity-trust.md
+    /// §2.2), or `None`. For a BasicCredential or `x509` contact this is
+    /// the only verification there is. A key seen for another user is a
+    /// new record, unverified. Local to this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<u64>,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
@@ -1068,6 +1218,88 @@ pub struct Invite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/design/identity-trust.md §2.3, the table row by row, each
+    /// row first where it applies and beaten by the rows above it. The
+    /// oracle is the table: the first rule that applies wins.
+    #[test]
+    fn sender_trust_follows_the_precedence_table_row_by_row() {
+        use mimid_agent_core::SenderBinding as B;
+        const PIN: &str = "QmPinned";
+        let pinned = B::DidWebvh {
+            scid: PIN.to_owned(),
+            did: None,
+        };
+        let changed = B::DidWebvhChanged {
+            scid: Some("QmOther".to_owned()),
+            pinned: PIN.to_owned(),
+        };
+        let downgraded = B::DidWebvhChanged {
+            scid: None,
+            pinned: PIN.to_owned(),
+        };
+        let x509 = B::X509 {
+            certificate: "00ff".to_owned(),
+        };
+        let unvalidated = B::X509Unverified {
+            certificate: "00ff".to_owned(),
+            expired: true,
+            problem: "expired".to_owned(),
+        };
+        let of = SenderTrust::of;
+        use SenderTrust::*;
+
+        // changed: always, whatever the user verified.
+        assert_eq!(of(&changed, false, None, false), Changed);
+        assert_eq!(of(&downgraded, true, Some(PIN), true), Changed);
+        assert_eq!(of(&changed, true, Some("QmOther"), true), Changed);
+        // certificateUnverified: always, a verified device included.
+        assert_eq!(of(&unvalidated, false, None, false), CertificateUnverified);
+        assert_eq!(of(&unvalidated, true, None, true), CertificateUnverified);
+        // verified: the device itself, any binding left...
+        assert_eq!(of(&B::Basic, true, None, true), Verified);
+        assert_eq!(of(&x509, true, None, true), Verified);
+        assert_eq!(of(&pinned, true, Some("QmElse"), true), Verified);
+        // ...or the person's SCID, which the leaf presents.
+        assert_eq!(of(&pinned, false, Some(PIN), false), Verified);
+        // unverified: the person is verified, this device is not covered.
+        assert_eq!(of(&B::Basic, false, Some(PIN), false), Unverified);
+        assert_eq!(of(&B::Basic, false, None, true), Unverified);
+        assert_eq!(of(&x509, false, None, true), Unverified);
+        assert_eq!(of(&pinned, false, Some("QmElse"), false), Unverified);
+        assert_eq!(of(&pinned, false, None, true), Unverified);
+        // pinned, certified, provider: nothing compared.
+        assert_eq!(of(&pinned, false, None, false), Pinned);
+        assert_eq!(of(&x509, false, None, false), Certified);
+        assert_eq!(of(&B::Basic, false, None, false), Provider);
+
+        let marked: Vec<SenderTrust> = [
+            Changed,
+            CertificateUnverified,
+            Verified,
+            Unverified,
+            Pinned,
+            Certified,
+            Provider,
+        ]
+        .into_iter()
+        .filter(|t| t.is_marked())
+        .collect();
+        assert_eq!(marked, [Changed, CertificateUnverified, Unverified]);
+    }
+
+    /// The names a front end and the database see.
+    #[test]
+    fn sender_trust_serializes_in_camel_case() {
+        assert_eq!(
+            serde_json::to_value(SenderTrust::CertificateUnverified).unwrap(),
+            "certificateUnverified"
+        );
+        assert_eq!(
+            serde_json::from_value::<SenderTrust>("provider".into()).unwrap(),
+            SenderTrust::Provider
+        );
+    }
 
     const MODERATOR: &str = "mimi://a.example/u/moderator";
     const READER: &str = "mimi://a.example/u/reader";
