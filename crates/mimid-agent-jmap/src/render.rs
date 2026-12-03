@@ -196,9 +196,13 @@ impl Render<'_> {
     /// (draft-atwood-jmap-chat-mimi-00 §Chat.roomId), so leaving one out
     /// loses nothing: the store keeps the room, and the call is reached
     /// through the VTC surface.
+    ///
+    /// A call is a room carrying the call marker ([`record::Room::call`];
+    /// decision mimid-1wgh.205), not any parent-dependent room: a
+    /// sub-room without it is an ordinary Chat (bead mimid-7n7n.12).
     #[must_use]
     pub(crate) fn is_call_room(room: &record::Room) -> bool {
-        room.parent.is_some()
+        room.call
     }
 
     /// A call's own room AS the `VTCCall` for it: the call is the room,
@@ -211,9 +215,9 @@ impl Render<'_> {
     /// to get the same id by the same rule, so a read and a create
     /// cannot disagree and a restart loses nothing.
     ///
-    /// `None` for a room with no parent, or one whose parent room this
-    /// agent is not in: there would be no chat for a client to show the
-    /// call against. Also `None` for a room the user is leaving or has
+    /// `None` for a room that is not a call ([`Render::is_call_room`]),
+    /// one with no parent, or one whose parent room this agent is not
+    /// in: there would be no chat for a client to show the call against. Also `None` for a room the user is leaving or has
     /// left, which is how a call ends here.
     ///
     /// # Limitations
@@ -233,7 +237,7 @@ impl Render<'_> {
     ///   moderation capabilities), not a recorded "who pressed call".
     ///   With no admin it is the first participant.
     pub(crate) fn new_call(&self, room: &record::Room) -> Option<Value> {
-        if room.status != RoomStatus::Active {
+        if room.status != RoomStatus::Active || !Self::is_call_room(room) {
             return None;
         }
         let parent = room.parent.as_deref()?;
@@ -670,6 +674,7 @@ mod tests {
             message_expiry_seconds: None,
             direct: false,
             parent: None,
+            call: false,
             ext: Default::default(),
         });
         let message = |key: &str, seq, sender: &str, id: &str, body: &str| MessageRecord {
@@ -810,6 +815,45 @@ mod tests {
     /// new object: members from the participants (the user out of a room
     /// left), a locally deleted message emptied, a ban with its terms, and
     /// the dates given.
+    /// Oracle: room-policy-04 §5 makes a call one kind of
+    /// parent-dependent room, and Mark's decision on bead mimid-7n7n.12
+    /// makes only the call marker (decision mimid-1wgh.205) a call. A
+    /// sub-room without it is a Chat and no VTCCall; before the fix it
+    /// was left out of Chat and shown as a call.
+    #[test]
+    fn a_sub_room_that_is_not_a_call_is_a_chat() {
+        let mut state = records();
+        let parent = state.rooms["R1"].uri.clone();
+        let mut sub = state.rooms["R1"].clone();
+        sub.key = "R2".into();
+        sub.uri = "mimi://a.example/r/side".into();
+        sub.name = Some("side".into());
+        sub.parent = Some(parent.clone());
+        state.insert_room(sub);
+        let mut call = state.rooms["R2"].clone();
+        call.key = "R3".into();
+        call.uri = "mimi://a.example/r/call".into();
+        call.name = None;
+        call.call = true;
+        state.insert_room(call);
+        let account = Id::from("bob");
+        let render = Render {
+            state: &state,
+            account: &account,
+            user: BOB,
+        };
+        assert!(!Render::is_call_room(&state.rooms["R2"]));
+        assert_eq!(render.new_call(&state.rooms["R2"]), None);
+        let at = UTCDate::from("2026-11-21T00:00:00.000Z");
+        let chat = serde_json::to_value(render.new_chat(&state.rooms["R2"], at)).unwrap();
+        assert_eq!(chat["name"], json!("side"));
+        assert_eq!(chat["roomId"], json!("mimi://a.example/r/side"));
+        // The marked one is the call, under the same parent.
+        assert!(Render::is_call_room(&state.rooms["R3"]));
+        let vtc = render.new_call(&state.rooms["R3"]).expect("a VTCCall");
+        assert_eq!(vtc["chatId"], json!("R1"), "{vtc}");
+    }
+
     #[test]
     fn records_without_ext_are_made_as_new_objects() {
         let mut state = records();

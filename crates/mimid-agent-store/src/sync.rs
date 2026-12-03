@@ -535,11 +535,19 @@ impl Store {
         for invite in invites {
             // One staging gives the inviter, the room's URI and name,
             // which a front end shows the invite under (bead
-            // mimid-br6m), and its parent when it has one, which says
-            // the invite is to a call (bead mimid-1wgh.130).
+            // mimid-br6m), its parent when it has one (bead
+            // mimid-1wgh.130), and whether it carries the call marker
+            // (decision mimid-1wgh.205).
             let details = agent.invite_details(invite.number);
             // A call's own room is joined whatever the policy says
             // (decision on bead mimid-1wgh.114.16, Mark 2026-11-25).
+            //
+            // A CALL's: a room carrying the call marker (decision
+            // mimid-1wgh.205), not any parent-dependent room. A sub-room
+            // that is not a call -- a channel under a space, a private
+            // thread, a second conversation with one peer -- is an
+            // ordinary room whose invite the policy decides (Mark
+            // 2026-12-02 on bead mimid-7n7n.12).
             // room-policy-04 §5 confines a parent-dependent room's
             // participants to the parent's and the hub enforces that at
             // creation, so joining admits nobody the parent chat has
@@ -563,9 +571,10 @@ impl Store {
             // chat its call would be measured against a state without
             // it and wait a sync longer. The agent knows its groups as
             // soon as a join returns.
-            let under_a_room_we_are_in = details
+            let a_call_under_a_room_we_are_in = details
                 .as_ref()
                 .ok()
+                .filter(|d| d.call)
                 .and_then(|d| d.parent.as_deref())
                 .is_some_and(|parent| {
                     agent
@@ -573,7 +582,7 @@ impl Store {
                         .iter()
                         .any(|room| room.uri == parent && room.status == RoomStatus::Active)
                 });
-            let accept = under_a_room_we_are_in
+            let accept = a_call_under_a_room_we_are_in
                 || match policy {
                     InvitePolicy::Any => true,
                     InvitePolicy::Never => false,
@@ -802,6 +811,9 @@ impl Store {
         let direct = agent.is_direct(uri).unwrap_or(false);
         // §5 parent_dependant: a call room names the chat it is under.
         let parent = agent.parent_room(uri).unwrap_or_default();
+        // The call marker (decision mimid-1wgh.205), not the parent, is
+        // what makes it a call (bead mimid-7n7n.12).
+        let call = agent.is_call_room(uri).unwrap_or(false);
         state.insert_room(Room {
             key: key.clone(),
             uri: uri.to_owned(),
@@ -815,6 +827,7 @@ impl Store {
             message_expiry_seconds: None,
             direct,
             parent,
+            call,
             ext: BTreeMap::new(),
         });
         changes.push(Change::RoomAdded(key.clone()));

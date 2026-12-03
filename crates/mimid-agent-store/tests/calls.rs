@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mimid_agent_core::SignalKind;
-use mimid_agent_core::{Agent, AgentConfig};
+use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::action::{ActionError, CallOptions};
 use mimid_agent_store::{Change, InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
@@ -215,6 +215,10 @@ async fn a_call_started_from_a_chat_keys_itself_among_its_people() {
         bob.state().rooms[&bob_call].parent.as_deref(),
         Some(chat_uri.as_str())
     );
+    // The marker, not the parent, says it is a call (bead mimid-7n7n.12).
+    assert!(call.call, "the caller's record is a call: {call:?}");
+    assert!(bob.state().rooms[&bob_call].call);
+    assert!(!bob.state().rooms[&bob_chat].call);
     assert_eq!(bob.state().rooms[&bob_chat].parent, None);
 
     // The keying: the same secret on both sides, and not the chat's.
@@ -450,6 +454,102 @@ async fn a_call_invite_is_joined_whatever_the_policy_says() {
         "and no invite is shown for it: the announcement in the parent \
          chat is what the user sees"
     );
+}
+
+/// A parent-dependent room that is not a call is an ordinary room: its
+/// invite waits under the invite policy like any other, and once
+/// accepted its record names the parent but is not a call (bead
+/// mimid-7n7n.12; Mark 2026-12-02).
+///
+/// Oracle: room-policy-04 §5 makes a call one example of a
+/// parent-dependent room, not the definition, and Mark's decision on bead
+/// mimid-7n7n.12 makes the call marker (decision mimid-1wgh.205) the only
+/// thing that lets an invite past the policy. Before the fix any invite
+/// whose parent bob was in was joined at once.
+#[tokio::test]
+async fn a_sub_room_that_is_not_a_call_waits_under_the_invite_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let changes = server.changes.clone();
+    let alice = Store::new(agent(&server, ALICE, dir.path()).await, InvitePolicy::Any);
+    alice.open_database().unwrap();
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Never);
+    bob.open_database().unwrap();
+    for store in [&alice, &bob] {
+        store
+            .agent()
+            .lock()
+            .await
+            .publish_key_packages(4)
+            .await
+            .unwrap();
+    }
+    let chat = alice
+        .create_room(alice.new_key(), "planning", &[BOB.to_owned()])
+        .await
+        .unwrap();
+    alice.save().await.unwrap();
+    until_store(&bob, &changes, |s| {
+        s.state()
+            .invites
+            .iter()
+            .any(|i| i.room.as_deref() == Some(chat.uri.as_str()))
+    })
+    .await;
+    let number = bob
+        .state()
+        .invites
+        .iter()
+        .find(|i| i.room.as_deref() == Some(chat.uri.as_str()))
+        .unwrap()
+        .number;
+    bob.accept_invite(number).await.unwrap();
+    bob.save().await.unwrap();
+
+    // A sub-room of the chat, as another implementation might make for
+    // a channel under a space: parent-dependent, no call marker.
+    let sub = {
+        let mut agent = alice.agent().lock().await;
+        let sub = agent
+            .host_room(&HostOptions::child_of(chat.uri.clone(), "side"))
+            .await
+            .unwrap();
+        agent.invite(&sub, BOB).await.unwrap();
+        sub
+    };
+    alice.save().await.unwrap();
+    until_store(&bob, &changes, |s| {
+        let state = s.state();
+        state.room_of_uri(&sub).is_some()
+            || state
+                .invites
+                .iter()
+                .any(|i| i.room.as_deref() == Some(sub.as_str()))
+    })
+    .await;
+    let number = {
+        let state = bob.state();
+        assert!(
+            state.room_of_uri(&sub).is_none(),
+            "a sub-room that is not a call is not joined past invites = never"
+        );
+        let invite = state
+            .invites
+            .iter()
+            .find(|i| i.room.as_deref() == Some(sub.as_str()))
+            .expect("it waits as an invite");
+        assert_eq!(invite.parent.as_deref(), Some(chat.uri.as_str()));
+        invite.number
+    };
+
+    // Accepted, it is an ordinary room under its parent, not a call.
+    bob.accept_invite(number).await.unwrap();
+    bob.save().await.unwrap();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&sub).is_some()).await;
+    let state = bob.state();
+    let key = state.room_of_uri(&sub).expect("joined once accepted");
+    assert_eq!(state.rooms[key].parent.as_deref(), Some(chat.uri.as_str()));
+    assert!(!state.rooms[key].call, "{:?}", state.rooms[key]);
 }
 
 /// A call under a one-to-one chat holds exactly two people, which is

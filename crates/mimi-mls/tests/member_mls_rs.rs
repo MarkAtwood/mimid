@@ -1352,7 +1352,7 @@ fn join_welcome_refuses_a_group_requiring_a_component_our_leaf_lacks() {
     // mls-extensions-11 §5: a client MUST NOT
     // join a group whose GroupContext requires a component it does not
     // support. mimid's leaf lists safe_aad [0x0020] and app_components
-    // [0x0004, 0x0020..0x0029] (plus GREASE); this identity declares no
+    // [0x0004, 0x0020..0x0029, 0xf022] (plus GREASE); this identity declares no
     // extras. Decisions mimid-krmn.6, mimid-krmn.12.
     let cases: [(&str, &[u8], MemberError); 2] = [
         (

@@ -227,7 +227,20 @@ async fn a_call_room_needs_a_parent_the_hub_hosts() {
         "{refused:?}"
     );
 
-    // Nothing was hosted for it: the chat is still the only room.
+    // A call marker with no parent is refused too: a call belongs to a
+    // chat (decision mimid-1wgh.205).
+    let refused = alice
+        .host_room(&HostOptions {
+            call: true,
+            ..HostOptions::named("")
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("needs a parent")),
+        "{refused:?}"
+    );
+
+    // Nothing was hosted for either: the chat is still the only room.
     assert_eq!(alice.rooms().len(), 1);
     assert_eq!(alice.rooms()[0].uri, chat);
 }
@@ -334,7 +347,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
     let mut bob = device(&server, BOB, dir.path(), "bob").await;
     bob.publish_key_packages(4).await.unwrap();
 
-    // The chat. Its invite names no parent: it is not a call.
+    // The chat. Its invite names no parent and is not a call.
     let chat = alice
         .host_room(&HostOptions::named("planning"))
         .await
@@ -351,13 +364,30 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         details.parent, None,
         "an ordinary room's invite names no parent"
     );
+    assert!(!details.call);
     assert_eq!(bob.join(invite).unwrap(), chat);
 
-    // The call under it. Its invite names the chat, before bob joins it.
-    let call = alice
-        .host_room(&HostOptions::child_of(&chat, ""))
+    // A sub-room under it that is not a call: it names the chat as its
+    // parent, and carries no call marker (bead mimid-7n7n.12; decision
+    // mimid-1wgh.205), so having a parent does not make it a call.
+    let sub = alice
+        .host_room(&HostOptions::child_of(&chat, "side"))
         .await
         .unwrap();
+    alice.invite(&sub, BOB).await.unwrap();
+    let invite = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    let details = bob.invite_details(invite).unwrap();
+    assert_eq!(details.parent.as_deref(), Some(chat.as_str()));
+    assert!(!details.call, "a sub-room's invite is not a call's");
+    assert_eq!(bob.join(invite).unwrap(), sub);
+    assert!(!bob.is_call_room(&sub).unwrap());
+
+    // The call under it. Its invite names the chat, before bob joins it.
+    let call = alice.host_room(&HostOptions::call_in(&chat)).await.unwrap();
     alice.invite(&call, BOB).await.unwrap();
     let invite = poll_until(&mut bob, &server, |e| match e {
         Event::InviteArrived { number } => Some(*number),
@@ -371,6 +401,7 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         Some(chat.as_str()),
         "a call room's invite names the chat it is under"
     );
+    assert!(details.call, "and carries the call marker");
 
     // And reading the invite did not spend it: the Welcome is staged,
     // not joined (Agent::invite_details), so the join still works and
@@ -381,4 +412,5 @@ async fn an_invite_to_a_call_room_names_the_chat_it_is_under() {
         Some(chat.as_str()),
         "what the invite said is what the joined room says"
     );
+    assert!(bob.is_call_room(&call).unwrap());
 }

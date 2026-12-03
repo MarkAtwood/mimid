@@ -14,7 +14,7 @@
 //! | Action | Method | Agent |
 //! |---|---|---|
 //! | Host a room and invite | [`Store::create_room`] | `host_room`, `invite` |
-//! | Start a call | [`Store::start_call`] | `host_room` (`HostOptions::child_of`), `invite` |
+//! | Start a call | [`Store::start_call`] | `host_room` (`HostOptions::call_in`), `invite` |
 //! | A call's media key | [`Store::media_secret`] | `media_secret` |
 //! | Call signalling | [`Store::send_call_signal`] | `send_call_signal` |
 //! | One-to-one rooms | [`Store::open_direct`], [`Store::direct_room`] | `host_room` (`HostOptions::direct`), `invite` |
@@ -519,6 +519,7 @@ impl Store {
         let roles = RoomRoles::of(agent, &uri);
         let direct = agent.is_direct(&uri).unwrap_or(false);
         let parent = agent.parent_room(&uri).unwrap_or_default();
+        let call = agent.is_call_room(&uri).unwrap_or(false);
         let room = Room {
             key,
             name: agent.room_name(&uri).ok().flatten(),
@@ -532,6 +533,7 @@ impl Store {
             message_expiry_seconds: None,
             direct,
             parent,
+            call,
             ext: BTreeMap::new(),
         };
         self.state().insert_room(room.clone());
@@ -543,7 +545,8 @@ impl Store {
     /// Starts a call among the people in room `parent`
     /// (draft-atwood-mimi-calls §4.1; decision mimid-1wgh.113): hosts a
     /// room-policy-04 §5 parent-dependent room under `key` with `parent`
-    /// as its parent, and invites the others. The call's media key comes
+    /// as its parent, marked as a call (`HostOptions::call_in`; decision
+    /// mimid-1wgh.205), and invites the others. The call's media key comes
     /// from that room's own MLS group ([`Store::media_secret`]), so the
     /// people in the call are the people in the room.
     ///
@@ -630,7 +633,7 @@ impl Store {
             .host(
                 &mut agent,
                 key,
-                &HostOptions::child_of(parent_room.uri.clone(), String::new()),
+                &HostOptions::call_in(parent_room.uri.clone()),
                 &invite,
             )
             .await?;

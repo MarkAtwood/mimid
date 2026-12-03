@@ -722,9 +722,9 @@ impl Names {
     /// keeps only when its query was closed ([`hidden_at`]).
     ///
     /// A **call's own room** gets no channel either (bead
-    /// mimid-1wgh.114.6). It is a parent-dependent room
-    /// ([`Room::parent`]) that `Store::start_call` invited this user to,
-    /// and a stock IRC client cannot join the call it carries: it has no
+    /// mimid-1wgh.114.6). It is a room carrying the call marker
+    /// ([`Room::call`]; decision mimid-1wgh.205) that `Store::start_call`
+    /// invited this user to, and a stock IRC client cannot join the call it carries: it has no
     /// media stack to give a media secret to and no way to exchange SDP.
     /// Given a channel it became a trap — an unnamed channel appearing
     /// for every call, whose signalling messages are not content and
@@ -979,12 +979,14 @@ pub fn set_hidden_at(room: &mut Room, at: u64) {
         .insert(EXT_KEY.to_owned(), json!({ "hiddenAt": at }));
 }
 
-/// Whether `room` is a call's own room: a parent-dependent room
-/// (room-policy-04 §5 `parent_room`), which is what `Store::start_call`
-/// hosts under the chat the call was started from. The same test
-/// `mimid_agent_jmap`'s `Render::is_call_room` makes.
+/// Whether `room` is a call's own room: one carrying the call marker
+/// ([`Room::call`]; decision mimid-1wgh.205), as `Store::start_call`
+/// hosts under the chat the call was started from. Any other
+/// parent-dependent room (room-policy-04 §5) is a channel (bead
+/// mimid-7n7n.12). The same test `mimid_agent_jmap`'s
+/// `Render::is_call_room` makes.
 fn is_call_room(room: &Room) -> bool {
-    room.parent.is_some()
+    room.call
 }
 
 /// The text kept under `field` in `ext["irc"]`.
@@ -1526,13 +1528,15 @@ mod tests {
         names.note_room_as(&mut parent, None);
         assert_eq!(names.channel("R1"), Some("#lobby"));
 
-        // The call's room: active, not direct, and parent-dependent.
+        // The call's room: active, not direct, parent-dependent, and
+        // carrying the call marker (decision mimid-1wgh.205).
         let mut call: Room = serde_json::from_value(json!({
             "key": "R2",
             "uri": "mimi://a.example/r/call",
             "name": Value::Null,
             "status": "active",
             "parent": chat,
+            "call": true,
         }))
         .unwrap();
         names.note_room_as(&mut call, None);
@@ -1546,15 +1550,41 @@ mod tests {
         assert_eq!(names.channel("R1"), Some("#lobby"));
 
         // A name held for it is given up, as a direct room's is: a room
-        // that becomes parent-dependent must not keep a channel it was
-        // given before.
+        // that becomes a call must not keep a channel it was given
+        // before.
         let mut was_a_channel = room("R3", "mimi://a.example/r/three", Some("three"));
         names.note_room_as(&mut was_a_channel, None);
         assert_eq!(names.channel("R3"), Some("#three"));
         was_a_channel.parent = Some(chat.to_owned());
+        was_a_channel.call = true;
         names.note_room_as(&mut was_a_channel, None);
         assert_eq!(names.channel("R3"), None);
         assert!(!was_a_channel.ext.contains_key(EXT_KEY));
+    }
+
+    /// Oracle: room-policy-04 §5 makes a call one kind of
+    /// parent-dependent room, and Mark's decision on bead mimid-7n7n.12
+    /// makes only the call marker (decision mimid-1wgh.205) a call. A
+    /// sub-room without it (a channel under a space, a private thread)
+    /// is an ordinary room and gets a channel; before the fix it had none.
+    #[test]
+    fn a_sub_room_that_is_not_a_call_is_a_channel() {
+        let mut names = Names::new(ME);
+        let chat = "mimi://a.example/r/chat";
+        let mut parent = room("R1", chat, Some("lobby"));
+        names.note_room_as(&mut parent, None);
+        let mut sub: Room = serde_json::from_value(json!({
+            "key": "R2",
+            "uri": "mimi://a.example/r/side",
+            "name": "side",
+            "status": "active",
+            "parent": chat,
+        }))
+        .unwrap();
+        names.note_room_as(&mut sub, None);
+        assert_eq!(names.channel("R2"), Some("#side"));
+        assert_eq!(sub.ext[EXT_KEY], json!({"channel": "#side"}));
+        assert_eq!(names.room_of("#side"), Some(&"R2".to_owned()));
     }
 
     #[test]

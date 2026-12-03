@@ -67,11 +67,22 @@ const MIMI_COMPONENTS: [ComponentId; 9] = [
     0x0021, 0x0022, 0x0023, 0x0024, 0x0025, 0x0026, 0x0027, 0x0028, 0x0029,
 ];
 
-/// mimid's built-in components, listed in every leaf: 0x0004, 0x0020 and
-/// [`MIMI_COMPONENTS`] (decision mimid-krmn.12, superseding mimid-krmn.8).
+/// mimid's own GroupContext component, listed in every leaf:
+/// `call_room` (0xF022), the marker on a call's own room. INVENTED, NOT
+/// FROM SPEC (decision mimid-1wgh.205), in the private-use range of
+/// mls-extensions-11 §7.5. A call room requires it (§5), so every mimid
+/// leaf must list it for its user to be added to one. Copied from
+/// `mimi_protocol::component_id::CALL_ROOM` for the reason
+/// [`MIMI_COMPONENTS`] is.
+const CALL_ROOM: ComponentId = 0xf022;
+
+/// mimid's built-in components, listed in every leaf: 0x0004, 0x0020,
+/// [`MIMI_COMPONENTS`] (decision mimid-krmn.12, superseding mimid-krmn.8)
+/// and [`CALL_ROOM`].
 fn built_in_components() -> Vec<ComponentId> {
     let mut built_in = vec![LAST_RESORT_KEY_PACKAGE, FRANK_AAD];
     built_in.extend(MIMI_COMPONENTS);
+    built_in.push(CALL_ROOM);
     built_in
 }
 
