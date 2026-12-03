@@ -365,6 +365,11 @@ The provider orders the operations and could choose which of two
 concurrent changes wins. It cannot forge or alter one, and it can
 already drop any message. §8.2 covers what a dishonest provider can do.
 
+That `accepted_at` never goes back within a room is a property of the
+hub, not of the merge: the merge compares versions as given. The hub
+does not yet keep it across a wall-clock step; bug mimid-7n7n.35
+tracks the fix (§11 item 2).
+
 ### 5.2 Registers
 
 | Key | Value | Rule |
@@ -412,14 +417,44 @@ Tombstones are kept. Their number is bounded by the number of users the
 user ever blocked or named, plus one read register per room, and each is
 small. `MAX_SELF_STATE_ENTRIES` (INVENTED, 100 000; decision
 mimid-1wgh.233) caps the total; past it, the oldest tombstones go
-first.
+first. If every entry is live (blocks, contacts with names, read
+registers, unknown entries), a new key is refused and the state kept;
+changes to kept keys still apply (decision mimid-1wgh.242).
+
+An evicted tombstone would let an older `true` for its key, from
+another device's snapshot or a replayed op, apply again. So the device
+keeps an eviction watermark: the highest version among the tombstones
+it has evicted (decision mimid-1wgh.239). An incoming op or snapshot
+entry for a block or contact key that has no entry, at or below the
+watermark, is ignored. Read registers and unknown entries are never
+evicted, so the watermark does not apply to them (decision
+mimid-1wgh.242). The watermark is kept in the store's database beside
+the registers, in the one-row `self_state_watermark` table
+(crates/mimid-agent-store/src/db.rs), and can travel in a snapshot
+(§6.2; decision mimid-1wgh.241). Taking a received snapshot's watermark
+is step 8's: taking it while the same snapshot's other chunks are still
+arriving would drop live entries at or below it, so the merge does not
+take it yet.
 
 A device rejoining after a gap longer than `messageRetention` (§4.5)
 may still hold entries whose tombstones were dropped elsewhere. It
 discards its own entries older than `TOMBSTONE_HORIZON` (INVENTED,
 `messageRetention` plus 7 days; decision mimid-1wgh.233) instead of
 sending them, and takes the next snapshot. Without that rule, a forgotten contact could come back
-from an old laptop.
+from an old laptop. The discard also clears the watermark. The device
+then takes the discarded live entries back from that snapshot, and a
+watermark kept from before would make it ignore exactly those (decision
+mimid-1wgh.242). Where the provider announces no `messageRetention`, it
+keeps every message, no gap forces a rejoin, and nothing is discarded
+(§11 item 7).
+
+The merge and its table are crates/mimid-agent-store/src/self_state/merge.rs.
+Each register keeps the maximum of a total order, so that one version
+carrying two values, which only a faulty device sends, still converges:
+for block and contact, the version, then the value; for a read
+register, the read message's position, then the earliest read time,
+then the version. Of several ops for one key in one Ops message, the
+last is the one merged (decision mimid-1wgh.242).
 
 ### 5.5 Unknown entries
 
@@ -427,7 +462,8 @@ A snapshot entry or operation of a kind this version does not know is
 kept, versioned like the rest, and sent again in this device's
 snapshots, unchanged (AGENTS.md: unknown fields round-trip unchanged).
 An older device therefore does not erase a newer device's phase-2
-state.
+state. Its key is its exact bytes, and it keeps the newest version that
+carried them (decision mimid-1wgh.242).
 
 ## 6. Encoding
 

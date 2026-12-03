@@ -27,6 +27,19 @@
 //! date when only tables were added ([`SCHEMA_VERSION`]); one of any other
 //! version is refused, not converted.
 //!
+//! The self-state registers ([`crate::self_state::merge`]) are kept apart
+//! from the records, because a [`State`] does not hold them: the
+//! `self_state` table has one row per register, by its op kind and key
+//! (the normalized user or room URI, or an unknown op's bytes), with its
+//! version in `accepted_at` and `message_id` and the entry itself in
+//! `entry`, encoded as a one-entry self-state Snapshot (§6.2) so that
+//! loading decodes it as strictly as a received one. `self_state_watermark`
+//! holds the eviction watermark in its one row, or no row (decision
+//! mimid-1wgh.239). [`write_self_state`] writes the registers that changed
+//! in the caller's transaction. Times and kinds are `u64` and SQLite
+//! integers are `i64`: the columns hold the same 64 bits, so one past
+//! `i64::MAX` reads as negative by hand; the entry is authoritative.
+//!
 //! # Limitations
 //!
 //! - Each save serializes every record to find what changed: no disk work
@@ -56,6 +69,8 @@ use serde::de::DeserializeOwned;
 
 use crate::record::{Ban, Client, Key, Message, Person, ReadPosition, Room, Tombstone};
 use crate::retry::PendingAttachment;
+use crate::self_state::codec::{SelfState, Snapshot, Version, VersionedEntry};
+use crate::self_state::merge::{Key as SelfStateKey, SelfStateTable};
 use crate::state::State;
 
 /// Why the store could not be read or written.
@@ -94,9 +109,12 @@ pub enum FileError {
     Acknowledge(#[source] mimid_agent_core::AgentError),
 }
 
-/// The schema this version reads and writes. A database of version 12
-/// is brought to it by adding the empty `clients` table; one of any
-/// other version is refused (§7.10: no conversions). Version 13 adds the `clients` table
+/// The schema this version reads and writes. A database of version 13
+/// is brought to it by adding the empty self-state tables, one of version
+/// 12 by adding those and the empty `clients` table; one of any other
+/// version is refused (§7.10: no conversions). Version 14 adds the
+/// `self_state` and `self_state_watermark` tables of
+/// [`crate::self_state::merge`] (bead mimid-7n7n.23.4). Version 13 adds the `clients` table
 /// of [`crate::record::Client`] records, and the
 /// [`crate::record::NoticeKind::NewDevice`] notice (bead
 /// mimid-7n7n.10.5). Version 12 adds the
@@ -119,17 +137,30 @@ pub enum FileError {
 /// version in its `schema_version` table; version 2 (bead mimid-1vul.11),
 /// in `chat.sqlite` under `user_version`, names every participant, sender,
 /// banned user and banner by URI; version 1 also allowed an unknown one.
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
-/// What brings a database of version 12 to [`SCHEMA_VERSION`]: the
-/// `clients` table, empty. Every record of version 12 reads as it is in
-/// version 13, which only adds a record type and a notice kind, so
-/// nothing is rewritten; the first sync then records every device it
-/// finds as first seen, with no new-device notice
-/// (docs/design/identity-trust.md §5.4).
+/// What brings a database of version 12 to version 13: the `clients`
+/// table, empty. Every record of version 12 reads as it is in version 13,
+/// which only adds a record type and a notice kind, so nothing is
+/// rewritten; the first sync then records every device it finds as first
+/// seen, with no new-device notice (docs/design/identity-trust.md §5.4).
+/// [`MIGRATE_FROM_13`] then takes it on.
 const MIGRATE_FROM_12: &str = "
 CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
 UPDATE schema_version SET version = 13 WHERE part = 'store';
+";
+
+/// What brings a database of version 13 to [`SCHEMA_VERSION`]: the
+/// self-state tables, empty. Nothing else changed, so nothing is
+/// rewritten.
+const MIGRATE_FROM_13: &str = "
+CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
+                         accepted_at INTEGER NOT NULL, message_id BLOB NOT NULL,
+                         entry BLOB NOT NULL, PRIMARY KEY (kind, key));
+CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0),
+                                   accepted_at INTEGER NOT NULL,
+                                   message_id BLOB NOT NULL);
+UPDATE schema_version SET version = 14 WHERE part = 'store';
 ";
 
 /// The store's row in `schema_version`.
@@ -158,6 +189,12 @@ CREATE TABLE read_positions (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
                              record TEXT NOT NULL);
 CREATE TABLE pending_attachments (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
 CREATE TABLE tombstones (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
+                         accepted_at INTEGER NOT NULL, message_id BLOB NOT NULL,
+                         entry BLOB NOT NULL, PRIMARY KEY (kind, key));
+CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0),
+                                   accepted_at INTEGER NOT NULL,
+                                   message_id BLOB NOT NULL);
 ";
 
 /// The tables, each with the columns beside `key` and `record`.
@@ -386,12 +423,17 @@ impl Database {
             Some(SCHEMA_VERSION) => drop(tx),
             Some(12) => {
                 tx.execute_batch(MIGRATE_FROM_12).map_err(database)?;
+                tx.execute_batch(MIGRATE_FROM_13).map_err(database)?;
+                tx.commit().map_err(database)?;
+            }
+            Some(13) => {
+                tx.execute_batch(MIGRATE_FROM_13).map_err(database)?;
                 tx.commit().map_err(database)?;
             }
             Some(other) => {
                 return Err(malformed(format!(
                     "schema version {other}; this agent reads only version \
-                     {SCHEMA_VERSION}, and converts only one of version 12"
+                     {SCHEMA_VERSION}, and converts only one of version 12 or 13"
                 )));
             }
         }
@@ -594,6 +636,163 @@ impl Database {
             .optional()
             .map(|found| found.is_some())
             .map_err(self.error())
+    }
+}
+
+impl Database {
+    /// The self-state registers and watermark as last written.
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails, and
+    /// [`FileError::Malformed`] if a row does not decode, is not under its
+    /// own key and version, or the rows break a limit of the table.
+    pub fn load_self_state(&self) -> Result<SelfStateTable, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT kind, key, accepted_at, message_id, entry FROM self_state")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .map_err(self.error())?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let (kind, key, accepted_at, message_id, entry) = row.map_err(self.error())?;
+            let entry = stored_entry(&entry)?;
+            let stored_key = SelfStateKey::of(&entry.entry);
+            if stored_key.kind().cast_signed() != kind || stored_key.as_bytes() != key {
+                return Err(malformed("a self_state row is not under its own key"));
+            }
+            if entry.accepted_at.cast_signed() != accepted_at
+                || entry.message_id.0.as_slice() != message_id
+            {
+                return Err(malformed("a self_state row is not under its own version"));
+            }
+            entries.push(entry);
+        }
+        let watermark = self
+            .connection
+            .query_row(
+                "SELECT accepted_at, message_id FROM self_state_watermark WHERE id = 0",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(self.error())?
+            .map(|(accepted_at, message_id)| {
+                let message_id = <[u8; 32]>::try_from(message_id)
+                    .map_err(|_| malformed("the self-state watermark's message ID"))?;
+                Ok::<_, FileError>(Version {
+                    accepted_at: accepted_at.cast_unsigned(),
+                    message_id: mimi_content::MessageId(message_id),
+                })
+            })
+            .transpose()?;
+        SelfStateTable::from_stored(entries, watermark).map_err(|e| malformed(e.to_string()))
+    }
+
+    /// Writes what changed in `table` in a transaction of its own and
+    /// marks it written; returns how many rows it wrote or deleted.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`write_self_state`]; nothing is then written, and
+    /// `table` still holds its changes.
+    pub fn save_self_state(&mut self, table: &mut SelfStateTable) -> Result<usize, FileError> {
+        let path = self.path.clone();
+        let database = |source| FileError::Database {
+            path: path.clone(),
+            source,
+        };
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database)?;
+        let written = write_self_state(&tx, table)?;
+        tx.commit().map_err(database)?;
+        table.written();
+        Ok(written)
+    }
+}
+
+/// Writes the registers and watermark that changed in `table` in `tx`,
+/// the caller's transaction (a sync's, with [`Database::save_with`]), and
+/// returns how many rows it wrote or deleted. The caller calls
+/// [`SelfStateTable::written`] once `tx` has committed.
+///
+/// # Errors
+///
+/// [`FileError::Malformed`] if SQLite fails or an entry cannot be
+/// encoded; the transaction should then be dropped.
+pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<usize, FileError> {
+    let sql = |e: rusqlite::Error| malformed(format!("writing self-state: {e}"));
+    let (changed, watermark_changed) = table.changes();
+    let mut written = 0;
+    for key in changed {
+        let kind = key.kind().cast_signed();
+        match table.get(key) {
+            Some(entry) => {
+                let encoded = SelfState::Snapshot(Snapshot {
+                    entries: vec![entry.clone()],
+                    watermark: None,
+                })
+                .encode()
+                .map_err(|e| malformed(format!("a self-state entry: {e}")))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO self_state (kind, key, accepted_at, message_id, entry) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        kind,
+                        key.as_bytes(),
+                        entry.accepted_at.cast_signed(),
+                        entry.message_id.0.as_slice(),
+                        encoded
+                    ],
+                )
+                .map_err(sql)?;
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM self_state WHERE kind = ?1 AND key = ?2",
+                    params![kind, key.as_bytes()],
+                )
+                .map_err(sql)?;
+            }
+        }
+        written += 1;
+    }
+    if watermark_changed {
+        match table.watermark() {
+            Some(w) => tx.execute(
+                "INSERT OR REPLACE INTO self_state_watermark (id, accepted_at, message_id) \
+                 VALUES (0, ?1, ?2)",
+                params![w.accepted_at.cast_signed(), w.message_id.0.as_slice()],
+            ),
+            None => tx.execute("DELETE FROM self_state_watermark", []),
+        }
+        .map_err(sql)?;
+        written += 1;
+    }
+    Ok(written)
+}
+
+/// The one entry of a `self_state` row's `entry`.
+fn stored_entry(encoded: &[u8]) -> Result<VersionedEntry, FileError> {
+    match SelfState::decode(encoded) {
+        Ok(SelfState::Snapshot(Snapshot {
+            mut entries,
+            watermark: None,
+        })) if entries.len() == 1 => Ok(entries.remove(0)),
+        Ok(_) => Err(malformed("a self_state row holds other than one entry")),
+        Err(e) => Err(malformed(format!("a self_state row: {e}"))),
     }
 }
 
