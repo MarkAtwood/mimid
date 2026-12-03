@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.224",
+  "title": "IRC service nick renamed mimid -\u003e *mimid, clean break",
+  "description": "INVENTED, NOT FROM SPEC. Mark 2026-12-03: the IRC service nick becomes '*mimid' (the ZNC '*status' convention: '*' is not a valid nick character under RFC 2812 §2.3.1, so no person's nick can equal it and the name itself says it is the agent). Clean break (Mark's B over A, an alias): '/msg mimid' gets ERR_NOSUCHNICK, and 'mimid' is no longer reserved and becomes an ordinary nick a person may get. Unchanged: the raw verb MIMID, the JMAP system Chat contact's name. Costs accepted: notices already stored say '/msg mimid' and now point nowhere; a bare '*' in an ignore mask is a wildcard. Revises decision mimid-1wgh.217's CHATHISTORY target (now *mimid).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T18:45:51.414173016Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T18:46:00.20307256Z",
+  "closed_at": "2026-12-03T18:46:00.20307256Z",
+  "close_reason": "Mark 2026-12-03 chose B (clean break).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.224",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T18:45:51.466897259Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
