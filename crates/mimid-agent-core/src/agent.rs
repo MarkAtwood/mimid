@@ -708,6 +708,9 @@ pub struct OwnRoomsJoined {
     /// room. A room not accepted is looked at again at the next call; the
     /// others not until the agent is opened again.
     pub skipped: Vec<(String, String)>,
+    /// The self room this call made ([`Agent::set_self_room_enabled`];
+    /// docs/design/self-room.md §4.1), if it made one.
+    pub self_room_created: Option<String>,
 }
 
 /// Why a room of [`Agent::join_own_rooms`] was not joined.
@@ -967,6 +970,9 @@ pub struct Agent {
     leaf_cache: LeafCache,
     /// [`Agent::binding_generation`]. In memory only.
     binding_generation: u64,
+    /// [`Agent::set_self_room_enabled`]: the daemon's `[self_room]
+    /// enabled`. In memory only; false until set.
+    self_room_enabled: bool,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1120,6 +1126,7 @@ impl Agent {
             x509_checked_at: 0,
             leaf_cache: LeafCache::default(),
             binding_generation: 0,
+            self_room_enabled: false,
         };
         agent.load_members();
         agent.save_hello()?;
@@ -2829,6 +2836,20 @@ impl Agent {
         let Some(chats) = self.chats.as_ref().map(ChatList::own) else {
             return Ok(outcome);
         };
+        self.join_chats(chats, &mut outcome).await?;
+        if self.self_room_enabled {
+            self.make_self_room(&mut outcome).await?;
+        }
+        Ok(outcome)
+    }
+
+    /// The pass of [`Agent::join_known_own_rooms`] over `chats`, the
+    /// account's Chats, with what it did in `outcome`.
+    async fn join_chats(
+        &mut self,
+        chats: Vec<crate::provider::OwnChat>,
+        outcome: &mut OwnRoomsJoined,
+    ) -> Result<(), AgentError> {
         self.record_acceptance(&chats).await?;
         // A room whose external Commit is waiting in the outbox for an
         // answer is finished by the next Agent::receive, never joined again.
@@ -2865,7 +2886,7 @@ impl Agent {
             }
         }
         if rooms.is_empty() {
-            return Ok(outcome);
+            return Ok(());
         }
         // The groups of this device's own pending invites: joining one of
         // them is the invite's business (Agent::join), not this.
@@ -2913,7 +2934,53 @@ impl Agent {
                 }
             }
         }
-        Ok(outcome)
+        Ok(())
+    }
+
+    /// Makes the user's self room (docs/design/self-room.md §4.1) after a
+    /// pass of [`Agent::join_known_own_rooms`] that left this device in
+    /// none: one in which no room failed and no external Commit waits for
+    /// its answer, so that a self room another device made, which this
+    /// device could not join this time, is not made twice. The provider
+    /// must keep the record of accepted rooms (decision mimid-1wgh.63),
+    /// which is how the user's other devices find the room (§4.2); it is
+    /// recorded for this room by the next pass, as for every room this
+    /// device makes (`record_acceptance`). A room that cannot be made is
+    /// logged and tried again at the next pass.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the outbox cannot be read.
+    async fn make_self_room(&mut self, outcome: &mut OwnRoomsJoined) -> Result<(), AgentError> {
+        if !outcome.failed.is_empty()
+            || !self.provider.chat_metadata()
+            || self.self_room().is_some()
+        {
+            return Ok(());
+        }
+        let waiting = outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.kind == outbox::Kind::ExternalCommit);
+        if waiting {
+            return Ok(());
+        }
+        match self.host_room(&HostOptions::self_room()).await {
+            Ok(room) => {
+                tracing::info!(
+                    name: "self_room_created",
+                    room_id = room.as_str(),
+                    "made this user's self room"
+                );
+                outcome.self_room_created = Some(room);
+            }
+            Err(error) => tracing::warn!(
+                name: "self_room_not_created",
+                error = &error as &dyn std::error::Error,
+                "could not make this user's self room; trying again at the next pass"
+            ),
+        }
+        Ok(())
     }
 
     /// Records in the account's Chats (decision mimid-1wgh.63 item 6) that
@@ -3121,6 +3188,21 @@ impl Agent {
             ))));
         }
         let group_info = [GROUP_INFO_HEADER.as_slice(), &group_info].concat();
+        // self-room.md §4.2: a self room requires its marker of every leaf
+        // (§3.4), and this device's KeyPackages do not list it, so the
+        // leaf of the external Commit lists it for this group alone.
+        let self_room = Member::group_info_app_components(&group_info)
+            .map_err(|e| never(AgentError::mls("the GroupInfo's app_components", e)))?
+            .contains(&MIMID_SELF_ROOM);
+        // Off means off (decision mimid-1wgh.245): a device with
+        // [self_room] enabled false takes no part in a self room another
+        // device made. A rejoin is of a room it is in already.
+        if self_room && !rejoin && !self.self_room_enabled {
+            return Err(skip(AgentError::Invalid(format!(
+                "{room} is this user's self room, and [self_room] enabled is false"
+            ))));
+        }
+        let leaf_components: &[u16] = if self_room { &[MIMID_SELF_ROOM] } else { &[] };
         // One transaction: the group OpenMLS makes and keeps, and the
         // outbox entry with the external Commit and the room it joins
         // (module outbox). On an error it is rolled back, so nothing of the
@@ -3135,10 +3217,13 @@ impl Agent {
                     forget_group(&agent.identity, old);
                     agent.media_secrets.remove(room);
                 }
-                let joined = Member::join_external(
+                let joined = Member::join_external_with_leaf_components(
                     &agent.identity,
                     &group_info,
                     tbe.ratchet_tree_option.ratchet_tree(),
+                    &[],
+                    leaf_components,
+                    apply_commit_op,
                 )
                 .map_err(|e| AgentError::mls("joining by external Commit", e))?;
                 let tree = agent
@@ -4283,6 +4368,47 @@ impl Agent {
     /// [`AgentError::NoSuchRoom`].
     pub fn is_self_room(&self, room: &str) -> Result<bool, AgentError> {
         Ok(self.self_room_check(room)?.is_ok())
+    }
+
+    /// Every room this device is active in that is its user's self room
+    /// ([`Agent::is_self_room`]), in octet order of their URIs. More than
+    /// one is two devices that each made one (docs/design/self-room.md
+    /// §4.3).
+    pub fn self_rooms(&self) -> Vec<String> {
+        // BTreeMap keys: already in octet order.
+        self.state
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.status == RoomStatus::Active)
+            .map(|(room, _)| room)
+            .filter(|room| self.is_self_room(room).unwrap_or(false))
+            .cloned()
+            .collect()
+    }
+
+    /// The user's self room on this device: of [`Agent::self_rooms`], the
+    /// one with the smallest URI compared as octets (self-room.md §4.3;
+    /// decision mimid-1wgh.232), or `None` if this device is in none.
+    // TODO(mimid-7n7n.23.8): the other self room is merged into this one
+    // and left (§4.3); until then it stays, hidden, beside it.
+    pub fn self_room(&self) -> Option<String> {
+        self.self_rooms().into_iter().next()
+    }
+
+    /// Whether this device makes and joins its user's self room
+    /// (docs/design/self-room.md §4.1, §4.2): the daemon's `[self_room]
+    /// enabled` (decision mimid-1wgh.237), false until set. Off, no self
+    /// room is made, and one another device made is not joined by
+    /// [`Agent::join_own_rooms`]; a self room this device is already in
+    /// stays, and is still recognized ([`Agent::is_self_room`]). Not
+    /// stored: set it right after [`Agent::open`].
+    pub fn set_self_room_enabled(&mut self, enabled: bool) {
+        self.self_room_enabled = enabled;
+    }
+
+    /// [`Agent::set_self_room_enabled`] as last set.
+    pub fn self_room_enabled(&self) -> bool {
+        self.self_room_enabled
     }
 
     /// The `base_room_policy` of an active room, `None` if it has none or

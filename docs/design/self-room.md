@@ -275,14 +275,27 @@ random room ID (condition 5 requires one), then `SetChatAccepted` true
 The store makes no Room record for the self room. No front end shows it:
 it is not a conversation.
 
+Built (bead mimid-7n7n.23.6) in `Agent::join_known_own_rooms`, with
+`[self_room] enabled`. The acceptance is recorded by the device's next
+pass, as for every room it makes, not right after `CreateRoom`; what
+counts as a clean pass, and the rest of the step's readings, are
+decision mimid-1wgh.246. With the option off, no room is made or
+joined, and a self room the device is already in stays hidden with its
+messages dropped (decision mimid-1wgh.245).
+
 ### 4.2 Finding it on a new device
 
-There is nothing new to build. A new device's `join_own_rooms` already
+Almost nothing new to build. A new device's `join_own_rooms` already
 joins every accepted Chat of the account by external Commit (decision
 mimid-1wgh.61; protocol-07 §3.6, §5.6). The self room is one of them.
 After the join, the device reads the GroupContext, applies §3.4, and
 from then on routes that room's messages to the self-state code instead
 of the record path.
+
+The one new piece: the external join lists `mimid_self_room` in its
+leaf when the GroupInfo's GroupContext requires it (§3.4), since the
+device's KeyPackages do not (decision mimid-1wgh.246 item 3). The
+routing is mimid-agent-store's `self_state::receive`.
 
 ### 4.3 Two self rooms
 

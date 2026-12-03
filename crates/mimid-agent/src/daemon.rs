@@ -221,6 +221,8 @@ impl Daemon {
             );
             agent.support_x509(trust);
         }
+        // docs/design/self-room.md; decisions mimid-1wgh.237, mimid-1wgh.245.
+        agent.set_self_room_enabled(config.self_room.enabled);
         // Started from the saved hello with the provider out of reach
         // (bead mimid-7n7n.18), there is nothing to top up against; the
         // sync loop tops up once it reaches the provider.

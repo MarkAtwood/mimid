@@ -1151,6 +1151,32 @@ fn stage_welcome(
 }
 
 impl Member {
+    /// The components the GroupContext of `group_info`, a TLS-encoded
+    /// `MLSMessage` carrying a GroupInfo as [`Member::join_external`]
+    /// takes it, lists in `app_components`: those every leaf of the group
+    /// must list (mls-extensions-11 §5). An absent list is empty.
+    ///
+    /// The GroupInfo's signature is not verified here; the join verifies
+    /// it. A caller reads this only to choose the `leaf_components` it
+    /// passes to [`Member::join_external_with_leaf_components`], which
+    /// refuses a leaf that misses a required component anyway.
+    ///
+    /// # Errors
+    ///
+    /// [`MemberError::Decode`] for malformed input,
+    /// [`MemberError::UnexpectedMessage`] if the message is not a
+    /// GroupInfo, and [`MemberError::InvalidComponentsList`] or
+    /// [`MemberError::ComponentNotListed`] if the GroupContext's lists are
+    /// malformed, as the join would refuse them.
+    pub fn group_info_app_components(group_info: &[u8]) -> Result<Vec<ComponentId>, MemberError> {
+        let message = MlsMessageIn::tls_deserialize_exact(group_info)
+            .map_err(|e| MemberError::Decode(e.into()))?;
+        let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
+            return Err(MemberError::UnexpectedMessage);
+        };
+        Ok(required_lists(group_info.group_context().extensions())?.app_components)
+    }
+
     /// Joins a group by external Commit (RFC 9420 §12.4.3.2), from a
     /// TLS-encoded `MLSMessage` carrying the group's current GroupInfo.
     ///

@@ -99,6 +99,9 @@ pub struct Store {
     /// [`Store::open_database`] keeps the records.
     database: PathBuf,
     state: Mutex<State>,
+    /// The self-state registers (crate::self_state), loaded with the
+    /// records and written by the save that writes them.
+    self_state: Mutex<crate::self_state::merge::SelfStateTable>,
     /// What each active room's leaves were read at
     /// (`crate::sync::leaves::ReadAt`: its epoch and epoch
     /// authenticator, the agent's binding generation and `did_webvh` code
@@ -189,6 +192,7 @@ impl Store {
             sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
+            self_state: Mutex::new(crate::self_state::merge::SelfStateTable::new()),
             user,
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
@@ -250,6 +254,7 @@ impl Store {
         if let Some(state) = database.load(&self.user)? {
             self.restore(state);
         }
+        *self.self_state() = database.load_self_state()?;
         *self.file.lock().unwrap_or_else(PoisonError::into_inner) = Some(database);
         Ok(())
     }
@@ -331,15 +336,24 @@ impl Store {
         if result.is_ok() {
             let state = self.has_database().then(|| self.state().clone());
             let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            // The self-state registers a delivery changed commit with its
+            // records and its acknowledgement, or none of them do and the
+            // delivery comes again, to merge again (self_state::receive).
+            let mut self_state = self.self_state();
             result = match (file.as_mut(), state, delivered) {
                 (Some(file), Some(state), Some((agent, receipt))) => file
                     .save_with(&state, |tx| {
+                        crate::db::write_self_state(tx, &self_state)?;
                         agent
                             .acknowledge_in(receipt, tx)
                             .map_err(FileError::Acknowledge)
                     })
-                    .map(|_| ()),
-                (Some(file), Some(state), None) => file.save(&state).map(|_| ()),
+                    .map(|_| self_state.written()),
+                (Some(file), Some(state), None) => file
+                    .save_with(&state, |tx| {
+                        crate::db::write_self_state(tx, &self_state).map(|_| ())
+                    })
+                    .map(|_| self_state.written()),
                 (_, _, Some((agent, receipt))) => {
                     agent.acknowledge(receipt).map_err(FileError::Acknowledge)
                 }
@@ -705,6 +719,15 @@ impl Store {
     #[must_use]
     pub fn blobs(&self) -> Option<&BlobStore> {
         self.blobs.get()
+    }
+
+    /// The self-state registers (crate::self_state::merge), as merged
+    /// so far: what the self room has brought this device
+    /// (docs/design/self-room.md §5).
+    pub fn self_state(&self) -> MutexGuard<'_, crate::self_state::merge::SelfStateTable> {
+        self.self_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The records, locked. Never hold the guard across an await.
