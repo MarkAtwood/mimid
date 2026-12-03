@@ -241,9 +241,7 @@
 //!   mimid-7n7n.31), and it is this device's: the user's other devices
 //!   each keep their own. What a client sets on its contact
 //!   (`displayName`, `blocked`) stays in the JMAP object and means
-//!   nothing to the store. crate-jmap's `ChatCapability` at the revision
-//!   mimid pins has no typed `systemChatId`; the daemon writes it into
-//!   the Session's JSON.
+//!   nothing to the store.
 //! - See [`moderate`] for the limits of bans and kicks; a ChatBan
 //!   mirrored from a room whose banner is not known names the accountId
 //!   as `bannedBy`.

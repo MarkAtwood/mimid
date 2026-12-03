@@ -386,14 +386,26 @@ impl Jmap {
 /// and may be destroyed and made again under a new id, so the Session
 /// moves with it: a client sees a new `sessionState` and fetches it
 /// again (RFC 8620 §2).
+///
+/// The capability goes through crate-jmap's `ChatCapability`, whose
+/// typed `system_chat_id` writes the field. [`session`] built the
+/// capability from that type, so it decodes again; if it did not, the
+/// Session goes out without the id rather than with a hand-written one.
 pub(crate) fn with_system_chat(session: &Value, account: &Id, id: &Id) -> (Value, String) {
     let mut session = session.clone();
     if let Some(object) = session.as_object_mut() {
         object.remove("state");
     }
     let account: &str = account.as_ref();
-    session["accounts"][account]["accountCapabilities"][CHAT_CAPABILITY]["systemChatId"] =
-        json!(id);
+    let slot = &mut session["accounts"][account]["accountCapabilities"][CHAT_CAPABILITY];
+    // ChatCapability is #[non_exhaustive]: decoded through serde
+    // (AGENTS.md), then its public field set.
+    if let Ok(mut chat) = serde_json::from_value::<jmap_chat_types::ChatCapability>(slot.clone()) {
+        chat.system_chat_id = Some(id.clone());
+        if let Ok(value) = serde_json::to_value(&chat) {
+            *slot = value;
+        }
+    }
     let digest = Sha256::digest(serde_json::to_vec(&session).unwrap_or_default());
     let state: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
     session["state"] = json!(state);
