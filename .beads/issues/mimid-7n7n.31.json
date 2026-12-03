@@ -1,0 +1,30 @@
+{
+  "id": "mimid-7n7n.31",
+  "title": "JMAP system Chat accepts the mimid service commands",
+  "description": "Mark 2026-12-03 (7n7n.28 step 2, choice 2B): a Message the owner creates in the system Chat (draft-atwood-jmap-chat-00 §The System Chat: the server MAY treat it as a request and MUST NOT forward it) is a command, the same set the IRC mimid service takes (crates/mimid-agent-irc/src/service.rs), answered by a notice in the system Chat. Share the command parser and handlers between IRC and JMAP rather than copying; a secret shown once (password add) must not stay in stored history. Needs mimid-7n7n.28 step 2.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T15:35:58.771633998Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T15:35:58.771633998Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.31",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T15:35:59.837742782Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.31",
+      "depends_on_id": "mimid-7n7n.28",
+      "type": "blocks",
+      "created_at": "2026-12-03T15:36:06.230993214Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
