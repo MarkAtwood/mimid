@@ -13,8 +13,8 @@
 //!   when the provider's notice says they changed or the last top-up
 //!   ended short, and publishes without the agent's lock. Between the
 //!   two hooks, when the provider has become unreachable or reachable
-//!   again by the sync's outcome, it tells the user with a notice in each
-//!   room ([`crate::reachability`], bead mimid-7n7n.20).
+//!   again by the sync's outcome, it tells the user with one notice
+//!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
@@ -35,7 +35,7 @@
 //!
 //! - Failures are logged and retried at the next turn, never returned.
 //!   One that means the provider cannot be reached is told to the user
-//!   once, as a notice in each room ([`crate::reachability`]); an
+//!   once, as one notice ([`crate::reachability`]); an
 //!   embedder that must act on a failure otherwise (close the account)
 //!   installs an [`AfterSync`] hook.
 //! - A hook runs inside the sync loop, which waits for it: one that

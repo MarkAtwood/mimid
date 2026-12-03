@@ -166,14 +166,19 @@
 //!   and a client may ignore, so it is set without the capability.
 //! - **Provider unreachable** (bead mimid-7n7n.20): when syncs start
 //!   failing because the provider cannot be reached, the store's sync
-//!   loop stores one plain-text notice in each active Chat, sent by the
-//!   accountId like the others, saying so and that messages sent will be
-//!   queued (they are `pending`); when it is back, one more saying that.
-//!   Nothing more while the state holds, and an unreachable notice no
-//!   more often than
+//!   loop stores one plain-text notice, sent by the accountId like the
+//!   others, saying so and that messages sent will be queued (they are
+//!   `pending`); when it is back, one more saying that. Nothing more
+//!   while the state holds, and an unreachable notice no more often than
 //!   `mimid_agent_store::reachability::REACHABILITY_NOTICE_INTERVAL`.
-//!   JMAP Chat has no account-level property for it. INVENTED, NOT FROM
-//!   SPEC: the notice and its text.
+//!   INVENTED, NOT FROM SPEC: the notice and its text.
+//! - **Account-level notices** (bead mimid-7n7n.28, step 1): that one,
+//!   and the notices about a person (a changed or accepted identity, a
+//!   new device, a certificate that does not validate, a verification),
+//!   are stored once, in the Chat of the user's most recently active room
+//!   (`mimid_agent_store::notice::notice_room`), not in every Chat they
+//!   concern. JMAP Chat has no account-level place for them yet; step 2
+//!   of the bead gives them a local-only Chat of their own.
 //! - **Identity trust** (docs/design/identity-trust.md §6.2; bead
 //!   mimid-7n7n.10.8): the store's notices of a contact's new device (or
 //!   one of the user's own), of an X.509 certificate that does not

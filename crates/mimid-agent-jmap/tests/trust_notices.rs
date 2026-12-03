@@ -294,8 +294,9 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
     bob.sync_until(async |bob| bob.chat.chat_of_room(&room).is_some())
         .await;
 
-    // A Chat with alice, where verification notices go; bob verifies her
-    // first device by its key.
+    // A Chat with alice, the newest room and with no message in either,
+    // so the most recently active, where the verification notice goes
+    // (bead mimid-7n7n.28); bob verifies her first device by its key.
     let store = bob.chat.store();
     let (direct, made) = store.open_direct(store.new_key(), ALICE).await.unwrap();
     assert!(made);
@@ -317,7 +318,16 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
         &[format!("/msg mimid identity {ALICE}")],
     );
 
-    // alice's second device joins the room.
+    // alice writes in the room, now the most recently active, where the
+    // new-device notice goes; then her second device joins it.
+    a1.send_text(&room, "hello").await.unwrap();
+    bob.sync_until(async |bob| {
+        bob.messages(&room)
+            .await
+            .iter()
+            .any(|m| m["body"] == "hello")
+    })
+    .await;
     a1.join_own_rooms().await.unwrap();
     let mut a2 = agent(&server, ALICE, dir.path(), "alice-2").await;
     join_own_room(&mut a2, &room, &server.changes).await;
@@ -396,4 +406,76 @@ async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc
     let warned = bob.notices(&two, &text).await;
     assert_eq!(warned.len(), 1, "{warned:#?}");
     assert_notice(&warned[0], &text, &[format!("/msg mimid identity {ALICE}")]);
+}
+
+/// Regression test for bead mimid-7n7n.28 (step 1): a new device of a
+/// contact who shares three rooms with bob, seen in all three at one
+/// sync, is one notice, in the Chat of the most recently active room:
+/// the oldest here, where alice last wrote, so a choice by the newest
+/// room would be seen.
+#[tokio::test]
+async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_latest_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = Bob::new(&server, dir.path()).await;
+    let mut a1 = agent(&server, ALICE, dir.path(), "alice-1").await;
+    a1.publish_key_packages(1).await.unwrap();
+    // One of bob's KeyPackages per invite.
+    bob.chat
+        .agent()
+        .lock()
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let mut rooms = Vec::new();
+    for name in ["one", "two", "three"] {
+        let room = a1.host_room(&HostOptions::named(name)).await.unwrap();
+        a1.invite(&room, BOB).await.unwrap();
+        rooms.push(room);
+    }
+    bob.sync_until(async |bob| rooms.iter().all(|r| bob.chat.chat_of_room(r).is_some()))
+        .await;
+    a1.send_text(&rooms[0], "the latest message").await.unwrap();
+    bob.sync_until(async |bob| {
+        bob.messages(&rooms[0])
+            .await
+            .iter()
+            .any(|m| m["body"] == "the latest message")
+    })
+    .await;
+
+    // alice's second device joins all three before bob syncs again.
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = agent(&server, ALICE, dir.path(), "alice-2").await;
+    for room in &rooms {
+        join_own_room(&mut a2, room, &server.changes).await;
+    }
+    bob.sync_until(async |bob| {
+        bob.chat
+            .store()
+            .state()
+            .clients
+            .get(&key_of(&a2))
+            .is_some_and(|c| c.fingerprint.is_some())
+    })
+    .await;
+    let store = bob.chat.store();
+    let fingerprint = store.state().clients[&key_of(&a2)]
+        .fingerprint
+        .clone()
+        .unwrap();
+    let text = new_device_notice(ALICE, Some(&fingerprint), false);
+    let mut per_room = Vec::new();
+    for room in &rooms {
+        per_room.push(bob.notices(room, &text).await.len());
+    }
+    assert_eq!(per_room, [1, 0, 0]);
+    let stored = store
+        .state()
+        .messages
+        .values()
+        .filter(|m| m.body == text)
+        .count();
+    assert_eq!(stored, 1);
 }

@@ -18,7 +18,7 @@
 //! | Retraction | NOTICE from the server: `<nick> retracted a message` |
 //! | Reaction (§7.27) | TAGMSG from the reacting user, `+draft/react` and `+draft/reply`; without message-tags an ACTION `reacted <reaction> to <nick>` |
 //! | Reaction taken back | TAGMSG with `+draft/unreact`; without message-tags an ACTION `took back <reaction> from <nick>` |
-//! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`) |
+//! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel; one about the account, the agent or a person (`NoticeKind::is_account_level`) to the user's own nick, the client's status window, whatever room the store keeps it in (bead mimid-7n7n.28) |
 //! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
 //!
@@ -122,6 +122,17 @@ pub(crate) fn account_tag(who: &Identity, on: bool) -> Vec<(String, String)> {
         Some(account) if on => vec![("account".to_owned(), account.to_owned())],
         _ => Vec::new(),
     }
+}
+
+/// Whether `record` is a notice of the agent's about the account, the
+/// agent or a person, not about its room
+/// ([`NoticeKind::is_account_level`]; bead mimid-7n7n.28).
+pub(crate) fn is_account_notice(record: &Message) -> bool {
+    record.sender == Sender::Agent
+        && record
+            .notice
+            .as_ref()
+            .is_some_and(NoticeKind::is_account_level)
 }
 
 /// IRCv3 server-time's `time`: `YYYY-MM-DDThh:mm:ss.sssZ`.
@@ -775,13 +786,20 @@ impl Session {
     }
 
     /// `record` with what showing it needs, if its room is shown as a
-    /// channel or is a private query.
+    /// channel or is a private query; an account-level notice of the
+    /// agent's ([`NoticeKind::is_account_level`]) always, addressed to
+    /// the user's own nick: one server NOTICE to the user, not a line of
+    /// the room the store keeps it in (bead mimid-7n7n.28, step 1).
     pub(crate) fn shown_record(&self, record: Message) -> Option<MessageShown> {
         let sender_uri = match &record.sender {
             Sender::User(uri) => Some(uri.as_str()),
             _ => None,
         };
-        let channel = self.target_of(&record.room, sender_uri)?;
+        let channel = if is_account_notice(&record) {
+            self.me().nick
+        } else {
+            self.target_of(&record.room, sender_uri)?
+        };
         let state = self.shared.store.state();
         let target = match &record.in_reply_to {
             Some(Reply::Message(target)) => state.messages.get(target),

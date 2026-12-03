@@ -660,6 +660,40 @@ pub enum RefusedChange {
     Unreaction,
 }
 
+impl NoticeKind {
+    /// Whether the notice is about the account, this agent or a person,
+    /// and not about one room (bead mimid-7n7n.28, step 1; decision
+    /// mimid-1wgh.202, Mark's B). Such a notice is stored once, in the
+    /// room [`crate::notice::notice_room`] picks, keyed without a room;
+    /// IRC shows it as one server NOTICE to the user, outside every
+    /// channel. INVENTED, NOT FROM SPEC.
+    ///
+    /// Room-level: a removal from this room
+    /// ([`NoticeKind::RemovedWithoutAppDataUpdate`]), this room's
+    /// lost messages ([`NoticeKind::MessagesLost`]) and a change to one of
+    /// its messages the room refused ([`NoticeKind::ChangeRefused`]).
+    /// Every other kind is
+    /// account-level: the provider's reachability is a fact about this
+    /// device; a changed or accepted identity, a new device, a
+    /// certificate that does not validate and a verification are facts
+    /// about a person, the same in every room they share.
+    #[must_use]
+    pub fn is_account_level(&self) -> bool {
+        match self {
+            Self::RemovedWithoutAppDataUpdate { .. }
+            | Self::MessagesLost { .. }
+            | Self::ChangeRefused { .. } => false,
+            Self::IdentityChanged { .. }
+            | Self::CertificateUnverified { .. }
+            | Self::ProviderUnreachable
+            | Self::ProviderReachable
+            | Self::NewDevice { .. }
+            | Self::IdentityAccepted { .. }
+            | Self::VerificationChanged { .. } => true,
+        }
+    }
+}
+
 /// What the store knew of the device that sent a received message when
 /// it arrived: the one value a front end renders
 /// (docs/design/identity-trust.md §2.3; decision mimid-1wgh.207).

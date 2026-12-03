@@ -29,7 +29,7 @@
 
 use mimid_agent_core::fingerprint::{ComparisonCode, Half, client_id, comparison_code, user_half};
 use mimid_agent_core::uri::normalized_uri;
-use mimid_agent_core::{Agent, AgentError, IdentityAccepted, SenderBinding};
+use mimid_agent_core::{AgentError, IdentityAccepted, SenderBinding};
 
 use super::ActionError;
 use crate::change::Change;
@@ -153,10 +153,10 @@ impl Store {
     /// as the notice does.
     ///
     /// Then: [`Person::verified_scid`] is cleared, since what the user
-    /// compared is no longer the pin; an [`NoticeKind::IdentityAccepted`]
-    /// notice goes into each room holding an identity-changed notice for
-    /// the old pin, and into the one-to-one room with them, its text
-    /// warning of a downgrade; and a sync is wanted, at which their
+    /// compared is no longer the pin; one account-level
+    /// [`NoticeKind::IdentityAccepted`] notice is stored
+    /// ([`crate::notice`] "Where a notice goes"), its text warning of a
+    /// downgrade; and a sync is wanted, at which their
     /// devices are bound again (`Agent::binding_generation`).
     ///
     /// # Errors
@@ -172,7 +172,7 @@ impl Store {
         let mut agent = self.agent.lock().await;
         let accepted = agent.accept_identity(user, scid)?;
         let mut changes = Vec::new();
-        self.after_accept(&agent, &accepted, &mut changes);
+        self.after_accept(&accepted, &mut changes);
         drop(agent);
         self.record(changes);
         self.want_sync();
@@ -186,8 +186,8 @@ impl Store {
     /// log authorizes. If `scid` is one they presented against their pin
     /// ([`Comparison::changed`]), it is accepted first: comparing the new
     /// code and confirming it is accepting it (decision mimid-1wgh.210).
-    /// A [`NoticeKind::VerificationChanged`] notice goes into the
-    /// one-to-one room with them, if there is one. Messages already
+    /// One account-level [`NoticeKind::VerificationChanged`] notice is
+    /// stored ([`crate::notice`] "Where a notice goes"). Messages already
     /// stored keep the trust they arrived with (decision mimid-1wgh.208).
     ///
     /// Returns whether anything changed: `false` when `scid` was already
@@ -221,7 +221,7 @@ impl Store {
         let mut changes = Vec::new();
         if presented.is_some() {
             let accepted = agent.accept_identity(user, Some(scid))?;
-            self.after_accept(&agent, &accepted, &mut changes);
+            self.after_accept(&accepted, &mut changes);
         }
         let at = now_ms();
         let changed = {
@@ -241,7 +241,7 @@ impl Store {
             }
         };
         if changed {
-            self.verification_notice(&agent, &contact, None, None, true, at, &mut changes);
+            self.verification_notice(&contact, None, None, true, at, &mut changes);
         }
         drop(agent);
         let moved = presented.is_some();
@@ -252,9 +252,9 @@ impl Store {
         Ok(changed)
     }
 
-    /// Clears [`Person::verified_scid`] of `user`, with a
-    /// [`NoticeKind::VerificationChanged`] notice in the one-to-one room
-    /// with them, if there is one. Returns whether it was set.
+    /// Clears [`Person::verified_scid`] of `user`, with an account-level
+    /// [`NoticeKind::VerificationChanged`] notice. Returns whether it was
+    /// set.
     pub async fn unverify_person(&self, user: &str) -> bool {
         let contact = normalized_uri(user).into_owned();
         let agent = self.agent.lock().await;
@@ -274,7 +274,7 @@ impl Store {
         };
         if changed {
             let at = now_ms();
-            self.verification_notice(&agent, &contact, None, None, false, at, &mut changes);
+            self.verification_notice(&contact, None, None, false, at, &mut changes);
         }
         drop(agent);
         self.record(changes);
@@ -285,9 +285,8 @@ impl Store {
     /// (a [`crate::record::Client`] key) with its owner and confirmed it
     /// (docs/design/identity-trust.md §2.2): sets its `verifiedAt`. For a
     /// BasicCredential or `x509` contact this is the only verification
-    /// there is. A [`NoticeKind::VerificationChanged`] notice goes into
-    /// the one-to-one room with its owner, if there is one. Returns
-    /// whether anything changed.
+    /// there is. An account-level [`NoticeKind::VerificationChanged`]
+    /// notice is stored. Returns whether anything changed.
     ///
     /// # Errors
     ///
@@ -335,7 +334,6 @@ impl Store {
         let mut changes = vec![Change::ClientChanged(client.to_owned())];
         if user != normalized_uri(&self.user) {
             self.verification_notice(
-                &agent,
                 &user,
                 Some(client),
                 Some(&group),
@@ -352,10 +350,10 @@ impl Store {
     /// What follows `Agent::accept_identity` in the records: the person's
     /// verified SCID cleared, and the [`NoticeKind::IdentityAccepted`]
     /// notices (see [`Store::accept_identity`]).
-    fn after_accept(&self, agent: &Agent, accepted: &IdentityAccepted, changes: &mut Vec<Change>) {
+    fn after_accept(&self, accepted: &IdentityAccepted, changes: &mut Vec<Change>) {
         let contact = normalized_uri(&accepted.user).into_owned();
         let at = now_ms();
-        let rooms: Vec<String> = {
+        {
             let mut state = self.state();
             if let Some(key) = person_key(&state, &contact)
                 && let Some(person) = state.people.get_mut(&key)
@@ -365,57 +363,32 @@ impl Store {
                 person.verified_at = None;
                 changes.push(Change::PersonChanged(key));
             }
-            let mut rooms: Vec<String> = state
-                .messages
-                .values()
-                .filter(|m| {
-                    matches!(&m.notice, Some(NoticeKind::IdentityChanged { user, pinned, .. })
-                        if normalized_uri(user) == contact
-                            && Some(pinned) == accepted.previous.as_ref())
-                })
-                .filter_map(|m| state.rooms.get(&m.room).map(|r| r.uri.clone()))
-                .chain(direct_room_uri(&state, &self.user, &contact))
-                .collect();
-            rooms.sort();
-            rooms.dedup();
-            rooms
-        };
-        for room in rooms {
-            let reference = identity_accepted_notice_ref(
-                &room,
-                &contact,
-                accepted.previous.as_deref(),
-                accepted.accepted.as_deref(),
-                at,
-            );
-            let kind = NoticeKind::IdentityAccepted {
-                user: contact.clone(),
-                previous: accepted.previous.clone(),
-                scid: accepted.accepted.clone(),
-            };
-            let scid = accepted.accepted.as_deref();
-            self.store_notice(
-                agent,
-                &room,
-                &accepted.user,
-                reference,
-                kind,
-                changes,
-                |name| identity_accepted_notice(name, scid),
-            );
         }
+        // One account-level notice (bead mimid-7n7n.28, step 1).
+        let reference = identity_accepted_notice_ref(
+            &contact,
+            accepted.previous.as_deref(),
+            accepted.accepted.as_deref(),
+            at,
+        );
+        let kind = NoticeKind::IdentityAccepted {
+            user: contact.clone(),
+            previous: accepted.previous.clone(),
+            scid: accepted.accepted.clone(),
+        };
+        let scid = accepted.accepted.as_deref();
+        self.store_account_notice(None, &accepted.user, reference, kind, changes, |name| {
+            identity_accepted_notice(name, scid)
+        });
     }
 
     /// Stores the [`NoticeKind::VerificationChanged`] notice for `user`
     /// (normalized), their device `client` with fingerprint group `group`
-    /// or their identity, in the one-to-one room with them, if any: the
-    /// Person and Client records carry the state, and a notice in every
-    /// shared room for a decision the user just made is noise
-    /// (docs/design/identity-trust.md §5.2).
-    #[allow(clippy::too_many_arguments)]
+    /// or their identity: one account-level notice, not one in every
+    /// shared room, which for a decision the user just made is noise
+    /// (docs/design/identity-trust.md §5.2; bead mimid-7n7n.28, step 1).
     fn verification_notice(
         &self,
-        agent: &Agent,
         user: &str,
         client: Option<&str>,
         group: Option<&str>,
@@ -423,16 +396,13 @@ impl Store {
         at: u64,
         changes: &mut Vec<Change>,
     ) {
-        let Some(room) = direct_room_uri(&self.state(), &self.user, user) else {
-            return;
-        };
-        let reference = verification_notice_ref(&room, user, client, verified, at);
+        let reference = verification_notice_ref(user, client, verified, at);
         let kind = NoticeKind::VerificationChanged {
             user: user.to_owned(),
             client: client.map(str::to_owned),
             verified,
         };
-        self.store_notice(agent, &room, user, reference, kind, changes, |name| {
+        self.store_account_notice(None, user, reference, kind, changes, |name| {
             verification_notice(name, group, verified)
         });
     }
@@ -469,17 +439,6 @@ fn person_key(state: &State, user: &str) -> Option<Key> {
 /// The person of `user` (normalized), if there is one.
 fn person_of<'a>(state: &'a State, user: &str) -> Option<&'a Person> {
     person_key(state, user).and_then(|key| state.people.get(&key))
-}
-
-/// The URI of the active one-to-one room of `me` with `peer`, both
-/// compared in RFC 3986 normal form.
-fn direct_room_uri(state: &State, me: &str, peer: &str) -> Option<String> {
-    state
-        .rooms
-        .values()
-        .filter(|r| r.status == crate::record::RoomStatus::Active)
-        .find(|r| r.direct_peer(me).is_some_and(|p| normalized_uri(p) == peer))
-        .map(|r| r.uri.clone())
 }
 
 /// The sending device of a received message from `sender`, whose leaf's

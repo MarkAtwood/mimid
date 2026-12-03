@@ -226,6 +226,14 @@ fn key_of(agent: &Agent) -> String {
 }
 
 /// `store`'s notices of `kind`'s variant: (room URI, the notice, its text).
+/// The URI of the room an account-level notice of `store`'s goes into
+/// now (`notice::notice_room`; bead mimid-7n7n.28).
+fn latest_room(store: &Store) -> String {
+    let state = store.state();
+    let key = mimid_agent_store::notice::notice_room(&state).expect("a room");
+    state.rooms[&key].uri.clone()
+}
+
 fn notices(store: &Store, which: fn(&NoticeKind) -> bool) -> Vec<(String, NoticeKind, String)> {
     let state = store.state();
     state
@@ -268,9 +276,10 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
     assert_eq!(first.sender_client, Some(key_of(&a1)));
     assert_eq!(first.sender_trust, Some(SenderTrust::Provider));
 
-    // A one-to-one room, where the verification notices go.
+    // A one-to-one room. A verification notice is account-level (bead
+    // mimid-7n7n.28): one, in the most recently active room.
     a1.publish_key_packages(1).await.unwrap();
-    let (direct, made) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    let (_direct, made) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
     assert!(made);
     until_store(&bob, &changes, |s| {
         s.state().clients.contains_key(&key_of(&a1))
@@ -293,7 +302,7 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
         matches!(k, NoticeKind::VerificationChanged { .. })
     });
     assert_eq!(verified.len(), 1, "{verified:#?}");
-    assert_eq!(verified[0].0, bob.state().rooms[&direct.key].uri);
+    assert_eq!(verified[0].0, latest_room(&bob));
     assert_eq!(
         verified[0].1,
         NoticeKind::VerificationChanged {
@@ -460,11 +469,10 @@ async fn an_accepted_downgrade_warns_and_the_next_sync_rebinds() {
             .is_some_and(|c| matches!(c.binding, SenderBinding::DidWebvhChanged { .. }))
     })
     .await;
+    // One identity notice, however many of alice's rooms report it (bead
+    // mimid-7n7n.28).
     let identity = notices(&bob, |k| matches!(k, NoticeKind::IdentityChanged { .. }));
-    assert!(
-        identity.iter().any(|(room, _, _)| *room == two),
-        "{identity:#?}"
-    );
+    assert_eq!(identity.len(), 1, "{identity:#?}");
 
     // The downgrade.
     let accepted = bob.accept_identity(ALICE, None).await.unwrap();
@@ -474,7 +482,7 @@ async fn an_accepted_downgrade_warns_and_the_next_sync_rebinds() {
     let warned = notices(&bob, |k| matches!(k, NoticeKind::IdentityAccepted { .. }));
     assert_eq!(warned.len(), 1, "{warned:#?}");
     let (room, kind, text) = &warned[0];
-    assert_eq!(room, &two, "the room holding the identity notice");
+    assert_eq!(room, &latest_room(&bob), "the most recently active room");
     assert_eq!(
         kind,
         &NoticeKind::IdentityAccepted {

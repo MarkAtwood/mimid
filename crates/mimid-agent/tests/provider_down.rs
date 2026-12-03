@@ -1012,3 +1012,122 @@ async fn a_queued_unban_the_hub_refuses_keeps_its_reason() {
     carol.stop().await;
     bob.stop().await;
 }
+
+/// Creates a group Chat named `name` of alice's with bob, over JMAP, and
+/// returns its id.
+async fn another_chat(a: &Client, name: &str) -> String {
+    let bob_contact = a
+        .get("ChatContact", None)
+        .await
+        .into_iter()
+        .find(|c| c["identity"] == json!(BOB))
+        .expect("bob's ChatContact")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.create(
+        "Chat",
+        json!({"kind": "group", "name": name, "memberIds": [bob_contact]}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Regression test for bead mimid-7n7n.28 (step 1; decision
+/// mimid-1wgh.202, Mark's B): with alice in three rooms, one episode of
+/// the provider being out of reach is one notice in her store, one
+/// server NOTICE on IRC addressed to her nick (the status window, not a
+/// channel), and one JMAP Message, in the most recently active Chat. The
+/// most recently active is the oldest Chat here, where the last message
+/// was sent, so a choice by the newest room would be seen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_provider_is_one_server_notice_and_one_message_in_the_latest_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair {
+        alice,
+        bob,
+        a,
+        chat_a,
+        ..
+    } = pair(&server, dir.path(), true).await;
+    let two = another_chat(&a, "two").await;
+    let three = another_chat(&a, "three").await;
+    let latest = "the latest message, in the first chat";
+    a.create(
+        "Message",
+        json!({"chatId": chat_a, "body": latest, "sentAt": SENT_AT}),
+    )
+    .await;
+    until_store("the latest message delivered", &alice.store, |s| {
+        records(s, latest)
+            .first()
+            .is_some_and(|m| m.delivery == Delivery::Delivered)
+    })
+    .await;
+    let (mut irc, burst) =
+        Irc::register(alice.irc.unwrap(), alice.token().trim(), "someone", &CAPS).await;
+    let nick = burst
+        .iter()
+        .find(|m| m.command == "001")
+        .expect("001")
+        .params[0]
+        .clone();
+    let chats = [chat_a.as_str(), two.as_str(), three.as_str()];
+
+    provider_down(&server).await;
+    until_store("the unreachable notice", &alice.store, |s| {
+        notices(s, UNREACHABLE) > 0
+    })
+    .await;
+    failed_syncs(&server, &alice, 2).await;
+    assert_eq!(notices(&alice.store, UNREACHABLE), 1);
+    irc.until("the unreachable notice", |m| {
+        m.command == "NOTICE" && m.text().contains(UNREACHABLE)
+    })
+    .await;
+    irc.sync().await;
+    let shown: Vec<&Msg> = irc
+        .seen
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.text().contains(UNREACHABLE))
+        .collect();
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
+    assert!(
+        !shown[0].source.contains('!'),
+        "from the server: {}",
+        shown[0].raw
+    );
+    let mut per_chat = Vec::new();
+    for chat in chats {
+        per_chat.push(messages_with_text(&a, chat, UNREACHABLE).await.len());
+    }
+    assert_eq!(per_chat, [1, 0, 0]);
+
+    server.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+    irc.until("the reachable notice", |m| {
+        m.command == "NOTICE" && m.text().contains(REACHABLE)
+    })
+    .await;
+    irc.sync().await;
+    assert_eq!(notices(&alice.store, REACHABLE), 1);
+    let shown: Vec<&Msg> = irc
+        .seen
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.text().contains(REACHABLE))
+        .collect();
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
+    let mut per_chat = Vec::new();
+    for chat in chats {
+        per_chat.push(messages_with_text(&a, chat, REACHABLE).await.len());
+    }
+    assert_eq!(per_chat, [1, 0, 0]);
+
+    alice.stop().await;
+    bob.stop().await;
+}

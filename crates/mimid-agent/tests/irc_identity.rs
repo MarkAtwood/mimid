@@ -283,3 +283,107 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     drop(irc);
     bob.stop().await;
 }
+
+/// Has `second`, a device of alice's whose first device recorded `room`
+/// as accepted, join it by external Commit.
+async fn join_own_room(second: &mut Agent, room: &str) {
+    for _ in 0..400 {
+        second.join_own_rooms().await.unwrap();
+        if second
+            .rooms()
+            .iter()
+            .any(|r| r.uri == room && r.status == mimid_agent_core::RoomStatus::Active)
+        {
+            return;
+        }
+        if second.poll().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    panic!("alice's second device never joined {room}");
+}
+
+/// Regression test for bead mimid-7n7n.28 (step 1): a new device of a
+/// contact who shares three rooms with bob is one server NOTICE on IRC,
+/// addressed to bob's nick (the status window, not a channel), and one
+/// notice in his store, in the most recently active room: the oldest
+/// here, where alice last wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_device_in_several_shared_rooms_is_one_server_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let bob = common::Running::start(&config(&server, dir)).await;
+
+    let mut a1 = device(&server, dir, "alice-1").await;
+    let mut rooms = Vec::new();
+    for name in ["one", "two", "three"] {
+        rooms.push(room_with_bob(&mut a1, name, &bob).await);
+    }
+    let (mut irc, burst) = Irc::register(
+        bob.irc.unwrap(),
+        &bob.token(),
+        "bob",
+        &["message-tags", "server-time"],
+    )
+    .await;
+    let nick = burst
+        .iter()
+        .find(|m| m.command == "001")
+        .expect("001")
+        .params[0]
+        .clone();
+    a1.send_text(&rooms[0], "the latest message").await.unwrap();
+    line_of(&mut irc, "the latest message").await;
+
+    a1.join_own_rooms().await.unwrap();
+    let mut a2 = device(&server, dir, "alice-2").await;
+    for room in &rooms {
+        join_own_room(&mut a2, room).await;
+    }
+    let print = device_fingerprint(a2.signature_public_key(), ALICE).unwrap();
+    let text = mimid_agent_store::notice::new_device_notice(ALICE, Some(print.digits()), false);
+    // The notice's first line: a long text is split to fit.
+    let is_notice =
+        |m: &Msg| m.command == "NOTICE" && m.text().contains("has a device not seen before");
+    if !irc.seen.iter().any(is_notice) {
+        irc.until("the new-device notice", is_notice).await;
+    }
+    // Every epoch of the three joins seen by bob's daemon, then the rest
+    // of what IRC was sent.
+    let epochs: Vec<u64> = {
+        let mut out = Vec::new();
+        for room in &rooms {
+            out.push(a2.epoch(room).unwrap());
+        }
+        out
+    };
+    for (room, epoch) in rooms.iter().zip(epochs) {
+        common::until_probe("bob at alice's epoch", &bob.store, || async {
+            (bob.store.agent().lock().await.epoch(room).unwrap() >= epoch).then_some(())
+        })
+        .await;
+    }
+    irc.sync().await;
+    let shown: Vec<&Msg> = irc.seen.iter().filter(|m| is_notice(m)).collect();
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
+    assert!(
+        !shown[0].source.contains('!'),
+        "from the server: {}",
+        shown[0].raw
+    );
+    let stored: Vec<String> = {
+        let state = bob.store.state();
+        state
+            .messages
+            .values()
+            .filter(|m| m.body == text)
+            .map(|m| state.rooms[&m.room].uri.clone())
+            .collect()
+    };
+    assert_eq!(stored, [rooms[0].clone()]);
+
+    drop(irc);
+    bob.stop().await;
+}

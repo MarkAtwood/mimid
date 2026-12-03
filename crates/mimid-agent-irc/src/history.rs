@@ -23,6 +23,10 @@
 //!   `msgid` and, with server-time, `time`. With `draft/event-playback`
 //!   each message's reactions follow it as TAGMSG lines.
 //! - Errors are `FAIL CHATHISTORY INVALID_PARAMS` or `INVALID_TARGET`.
+//! - A notice of the agent's about the account, the agent or a person is
+//!   left out: it is shown to the user's nick, not as a line of the room
+//!   the store keeps it in (`crate::render::is_account_notice`; bead
+//!   mimid-7n7n.28).
 //!
 //! # Limitations
 //!
@@ -32,6 +36,9 @@
 //! - Messages shown from history count as read, as live ones do
 //!   (§7.22).
 //! - Attachments are not shown (§7.4), here as live.
+//! - Account-level notices are shown only live, so one stored while no
+//!   client was connected is not shown on IRC at all (bead
+//!   mimid-7n7n.28, step 2, gives them a place of their own).
 
 use mimid_agent_store::Store;
 use mimid_agent_store::action::ActionError;
@@ -242,6 +249,9 @@ impl Session {
             .map(|id| ("batch".to_owned(), id.clone()))
             .collect();
         for record in messages {
+            if crate::render::is_account_notice(record) {
+                continue;
+            }
             let key = record.key.clone();
             let Some(m) = self.shown_record(record.clone()) else {
                 continue;
