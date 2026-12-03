@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.229",
+  "title": "Self room marker: private-use component 0xF023 MimidSelfRoom{version 1} and four recognition conditions",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §3.4; bead mimid-7n7n.23 (plan step 2, value a).\n\nSPEC BASIS. mls-extensions-11 §7.5: component ids 0x0000-0x7FFF are Specification Required, 0x8000-0xFFFF are for private use. §4.6: \"The creator of the group can set an app_data_dictionary extension in the GroupContext unilaterally\"; thereafter only AppDataUpdate changes it. §5: a component listed in the GroupContext's app_components is required, so every LeafNode in the group must list it, and \"a client MUST NOT join a group whose GroupContext requires a component that the client does not support\". §4.7: an AppDataUpdate naming a component unknown to the application is invalid.\n\nTHE QUESTION. How does a device tell its self room from any other room, in particular from a one-user note-to-self chat of the same shape?\n\nREADINGS.\n(1) Shape alone (one participant, max_users 1). Rejected: a note-to-self room has the same shape (§3.4).\n(2) A marker in hub-readable room metadata (a reserved room name). Rejected: user-visible, and another client could set it.\n(3) A component registered with IANA. Rejected: nothing outside mimid needs it, and the range needs a specification.\n(4) A private-use GroupContext component, set once by the creator, never updated. CHOSEN.\n\nCHOSEN. Component id 0xF023, MIMID_SELF_ROOM, struct { uint8 version; } MimidSelfRoom with version = 1, set by the creator in the GroupContext and listed in its app_components. Private-use range, as decision mimid-1wgh.112 did for media_keys; clear of 0xF013 (did_webvh_heads), 0xF020, 0xF021. Since it never changes, no AppDataUpdate names it and the hub (decision mimid-1wgh.6.53) never needs to know it. A device takes a room for its self room only if all four hold (§3.4):\n1. the GroupContext has MIMID_SELF_ROOM with a version it knows;\n2. the participant list is exactly one entry, its own user URI;\n3. max_users is 1 and no role holds canAddParticipant, canOpenJoin, canJoinIfPreauthorized, canUseJoinCode, canRemoveSelf or any role-change capability (§3.2);\n4. every leaf's credential names its own user (under did:webvh, with its own SCID: §8.1).\nThe four checks are one function (plan step 5).\n\nCOST. The hub learns the room is a mimid self room (§7.1); it already knows its shape. Every leaf in the group lists 0xF023 (§5). Whether only the self room's LeafNode lists it, and not every KeyPackage, depends on OpenMLS and is tested in plan step 1 (mimid-7n7n.23.1; self-room.md §11 item 1). If it cannot, every KeyPackage lists 0xF023 and Mark decides whether that leak is acceptable before step 4.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.014094925Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:34.960107998Z",
+  "closed_at": "2026-12-03T19:36:34.960107998Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.229",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.061640929Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.235",
+  "title": "Shared reads coalesce: READ_SYNC_DELAY 120 s after the last read",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §7.2; bead mimid-7n7n.23 (plan step 2, value g, first half). Applies only with [self_room] share_reads = true (decision mimid-1wgh.226).\n\nSPEC BASIS. None in the drafts. mimi-content-10 §4.1 and decision mimid-1wgh.225 make shared reads meaningful; the timing concern is mimid's own (§7.2).\n\nTHE QUESTION. Each read sent at once tells the provider which room was just read, by timing. How long do read operations wait?\n\nREADINGS.\n(1) Send each read at once. Rejected: a read a second after a message in a busy room names the room (option C of decision mimid-1wgh.226).\n(2) Send on a fixed schedule (every N minutes, empty or not). Rejected: a message every N minutes from every device, forever.\n(3) Coalesce: wait a fixed delay after the last read, then send one message covering every room read. CHOSEN.\n\nCHOSEN. READ_SYNC_DELAY = 120 s after the last read; then one message carrying a read op for each room read. Blocks and contact names are not delayed: they are rare and the user expects them to take effect.\n\nCOST. What is left: the provider learns the user read something in roughly the last two minutes (§7.2). A burn-on-read message read on one device lasts up to about two minutes longer on the others.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.848494763Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.906184921Z",
+  "closed_at": "2026-12-03T19:36:35.906184921Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.235",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.894913808Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

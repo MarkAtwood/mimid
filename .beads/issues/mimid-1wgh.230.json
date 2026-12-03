@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.230",
+  "title": "Self room policy: not fixed_membership, max_users 1, one role \"self\"",
+  "description": "INVENTED, NOT FROM SPEC (values; the fields are room-policy-04's). docs/design/self-room.md §3.1-§3.3; bead mimid-7n7n.23 (plan step 2, value b).\n\nSPEC BASIS. room-policy-04 §5 (BaseRoomPolicy): fixed-membership rooms are for a fixed participant set, \"the most common case ... is a 1:1 conversation\", and \"Only a single fixed-membership room can exist for any unique set of participants.\" \"When max_users has a value, the room MUST NOT have more non-banned entries in the participant list than that value.\" room-policy-04 §3 (roles_list), §8.1.1 (canAddOwnClient and the other adding capabilities), §8.1.2 (canRemoveOwnClient, canRemoveSelf), §8.3 (canSendMessage, canReceiveMessage). protocol-07 §3.1 shows a room created with its creator as sole participant.\n\nTHE QUESTION. A room for exactly one user whose membership must never grow: fixed-membership or not?\n\nREADINGS.\n(A) fixed_membership = true, a fixed-membership room of one. Its participant set is fixed by the spec's own mechanism. But §5 allows one fixed-membership room per participant set, so it would take the only slot the set {user} has, which belongs to a user-visible note-to-self chat that mimid may build and another client of the same account may already have made. mimid's hub checks the rule only when a Commit gives a room its participants (decision mimid-1wgh.89); a one-user room never has one, so mimid's hub would not notice the clash, but another hub might.\n(B) fixed_membership = false, with membership held fixed by max_users 1 and by no role holding any adding, self-removal or role-change capability. CHOSEN.\n\nCHOSEN (B), self-room.md §3.2, §3.3:\n- base_room_policy: fixed_membership false, parent_dependant false, multi_device true, max_clients absent, max_users 1, pseudonyms_allowed false, persistent_room true, discoverable false.\n- roles_list: role 1 \"banned\" with no capabilities (as every mimid room); role 2 \"self\" with canAddOwnClient, canRemoveOwnClient, canSendMessage, canReceiveMessage. The creator takes role 2. No role holds canAddParticipant, canOpenJoin, canJoinIfPreauthorized, canUseJoinCode, canRemoveSelf or any role-change capability.\n- No room_metadata, no franking_agent, no history policy component.\nBuilt as a new HostOptions case beside direct (plan step 5). The hub refusing a second user (max_users) gets an authorization test.\n\nFOLLOW-ON. A future note-to-self room must not be fixed-membership either (self-room.md §11 item 9). Whether §5's rule is meant for a set of one is a possible WG question, not recommended on its own (§12).\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.157071138Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.119844108Z",
+  "closed_at": "2026-12-03T19:36:35.119844108Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.230",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.203267162Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

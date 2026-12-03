@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.233",
+  "title": "Self-state retention: MAX_SELF_STATE_ENTRIES 100 000, TOMBSTONE_HORIZON messageRetention + 7 days",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §5.4; bead mimid-7n7n.23 (plan step 2, value e).\n\nSPEC BASIS. None in the drafts. AGENTS.md: every count limit is a named constant, failing closed. messageRetention is the live stream's (docs/design/binary-live-stream.md §4.2 ProviderHello and §6.6; decision mimid-1wgh.82): a provider MAY delete a stored message that many seconds after storing it, and a client whose gap exceeds it rejoins by external Commit.\n\nTHE QUESTION. Tombstones (false, absent) must be kept so an older true in a snapshot cannot undo them. How many are kept, and what does a device that was away too long do with its own stale entries?\n\nREADINGS.\n(1) Keep every tombstone forever, no cap. Rejected: unbounded.\n(2) Expire tombstones by age. Rejected: a device offline past the age resurrects what they covered.\n(3) Cap the total, evict oldest tombstones first; a device rejoining after a gap past messageRetention discards its own entries older than a horizon instead of sending them, and takes the next snapshot. CHOSEN.\n\nCHOSEN.\n- MAX_SELF_STATE_ENTRIES = 100 000; past it, the oldest tombstones go first.\n- TOMBSTONE_HORIZON = messageRetention + 7 days. On a rejoin after a gap (binary-live-stream.md §6.6), the device discards its entries whose version is older than that, so a forgotten contact cannot come back from an old laptop.\n\nWHY. The number of entries is bounded by users ever blocked or named plus one read register per room, each small; 100 000 is far above that. The 7 days cover a device that rejoins somewhat after the retention window.\n\nKNOWN LIMITS (recorded, not decided here). With messageRetention absent the provider keeps everything, no device rejoins by gap, and the horizon never applies (§11 item 7). Not covered by the note: once the cap evicts a tombstone, an older true for that key in another device's snapshot applies again.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.57375828Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.586501476Z",
+  "closed_at": "2026-12-03T19:36:35.586501476Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.233",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.621093405Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

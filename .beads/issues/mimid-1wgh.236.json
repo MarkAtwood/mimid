@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.236",
+  "title": "Self-state padding bucket SELF_STATE_PAD_BUCKET: what size?",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §7.2; bead mimid-7n7n.23 (plan step 2, value g, second half). OPEN for Mark: the note says to pad to a fixed bucket but gives no size.\n\nSPEC BASIS. RFC 9420 §6.3.1: PrivateMessageContent ends with padding[length_of_padding], all zero bytes, chosen by the sender; a receiver MUST reject non-zero padding. RFC 9420 §15.1: application messages MAY be padded against traffic analysis, and \"padding schemes SHOULD avoid increasing message size beyond any such limits that exist in a given deployment\" (here the live stream's maxMlsObjectSize).\n\nTHE QUESTION. Every self-state message (self room only) is padded up to a multiple of SELF_STATE_PAD_BUCKET octets, so a read of one room and a read of ten look alike. What size?\n\nESTIMATE. One Read op is about 100-110 octets of CBOR with a 50-octet room URI (URI, two uints, 32-octet MessageId). The padded plaintext also holds the mimi-content container (salt, behaviour fields, part headers, the media type string: about 100 octets) and the FramedContentAuthData (an Ed25519 signature, 64 octets plus framing). So:\n- one block, name or one-room read: about 250-300 octets;\n- ten-room read: about 1.2-1.3 KiB.\n\nREADINGS.\n(1) 1024 octets, as the plan proposes. Small messages cost little, but a ten-room read lands in the 2048 bucket, so plan step 9's test (one-room and ten-room reads the same size) fails, and the room count shows in steps of about nine rooms.\n(2) 2048 octets. A one-room and a ten-room read look alike; a single block costs about 1.7 KiB of padding. Rooms show in steps of about eighteen.\n(3) 4096 octets. Hides up to about thirty-five rooms per step; every op costs at least 4 KiB on the wire.\nWhatever the size, a message is never padded past maxMlsObjectSize (§15.1 SHOULD), and snapshot chunking accounts for the padding.\n\nRECOMMENDATION. (2) 2048, so the step-9 test holds as written.\n\nDECIDE IN ONE LINE: SELF_STATE_PAD_BUCKET = 1024, 2048 (recommended) or 4096 octets?\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.989144971Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:27.989144971Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.236",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:28.048028874Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

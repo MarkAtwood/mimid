@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.231",
+  "title": "Self-state payload: application/vnd.mimid.self-state+cbor in a mimi-content message, its CDDL and limits",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §6.1, §6.2; bead mimid-7n7n.23 (plan step 2, value c).\n\nSPEC BASIS. mimi-content-10 §7.2: clients may send a proprietary format \"for same-vendor clients\" inside the MIMI content container. §3.3: every mimi-content message has a 32-octet MessageId. §4.4: body parts. §6.1: deterministic CBOR (RFC 8949 §4.2.1); receivers MUST reject indefinite lengths and duplicate map keys. §8.2.2: disposition unspecified = 0. protocol-07 §4.2, §4.3.1 and mls-extensions-11 §4.7 for the rejected carrier.\n\nTHE QUESTION. How do self-state operations travel, under what media type, in what shape, with what limits?\n\nREADINGS (carrier).\n(1) AppDataUpdate in the GroupContext (mls-extensions-11 §4.7). Rejected (§6.1): in MIMI it is a PublicMessage the hub reads (protocol-07 §4.2), the hub must know the component, every change is a Commit, the whole state rides in every GroupInfo.\n(2) Raw application_data with no mimi-content wrapper. Rejected: no MessageId, which the merge's version needs (§5.1), and it would bypass send_content and the outbox.\n(3) An ordinary mimi-content-10 application message with a single proprietary part. CHOSEN.\n\nCHOSEN.\n- One body part: disposition unspecified (0), language empty, contentType application/vnd.mimid.self-state+cbor (proprietary, unregistered, per §7.2), expires null, inReplyTo null, no topic.\n- Payload: the CDDL of self-room.md §6.2 (SelfState = [1, Ops / Snapshot]; Ops = [0, [+ Op]]; Snapshot = [1, [+ VersionedEntry]]; Op = Block [0,...] / Contact [1,...] / Read [2,...] / UnknownOp [uint .gt 2, * any], kept and sent back unchanged).\n- Decoding: deterministic CBOR as content-10 §6.1, no trailing bytes, URIs parsed as URIs; a message that fails is dropped whole, logged by kind not content.\n- Limits, named constants enforced at parse time: MAX_SELF_STATE_MESSAGE_BYTES 256 KiB, MAX_OPS_PER_MESSAGE 1024, MAX_DISPLAY_NAME_BYTES 256 (MAX_SELF_STATE_ENTRIES is decision mimid-1wgh.233).\nA snapshot larger than maxMlsObjectSize goes as several messages, each merging on its own.\n\nWHY these limits: none is from a spec; they bound one message and one name generously above any real use (a name of 256 octets, a coalesced read message well under 1024 ops) and fail closed past it.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.290374324Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.272494339Z",
+  "closed_at": "2026-12-03T19:36:35.272494339Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.231",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.336433209Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

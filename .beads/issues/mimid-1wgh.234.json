@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.234",
+  "title": "Self room snapshots: random SNAPSHOT_JITTER up to 30 s, sent unless another arrived",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §4.5; bead mimid-7n7n.23 (plan step 2, value f).\n\nSPEC BASIS. RFC 9420 and protocol-07 §3.6: a device added by external Commit cannot read anything sent before its join epoch; decision mimid-1wgh.19 keeps that (no history on new devices). So the current state has to be sent to it.\n\nTHE QUESTION. When a new leaf of the user's appears in the self room, which device sends it the snapshot, and when?\n\nREADINGS.\n(1) Every device at once. Rejected: N copies of the full state per join.\n(2) One designated device (lowest leaf index, or the creator). Rejected: if it is offline the joiner gets nothing although others are online.\n(3) Every device waits a random delay and sends only if no snapshot sent after that join has arrived. CHOSEN.\n(4) Keep the snapshot in the GroupContext. Rejected: plaintext to the hub (§6.1).\n\nCHOSEN. SNAPSHOT_JITTER = 30 s: on seeing a new own leaf, a device waits a uniformly random delay up to 30 s, then sends a full snapshot unless one sent after that join has already arrived. Two snapshots do no harm: merging is idempotent (§5).\n\nWHY 30 s. Long enough to spread a few devices' timers so one usually wins; short enough that a new device has its blocks and names within half a minute.\n\nCOST. If no other device is online the new device starts empty until one comes online (§4.5, §11 item 8).\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.713501458Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.740345514Z",
+  "closed_at": "2026-12-03T19:36:35.740345514Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.234",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.757590945Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

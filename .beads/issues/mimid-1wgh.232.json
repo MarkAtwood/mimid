@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.232",
+  "title": "Self-state merge: version (accepted_at, MessageId), LWW registers with tombstones, smaller room URI wins",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §4.3, §5.1-§5.3; bead mimid-7n7n.23 (plan step 2, value d).\n\nSPEC BASIS. mimi-content-10 §3.4: the hub records the time it accepted each application message, in milliseconds, and \"The accepted timestamp MUST be available to each receiving MIMI client\"; \"the client can use it for fine grain sorting of messages into a consistent order\". §3.3: the 32-octet MessageId.\n\nTHE QUESTION. How do devices that receive the same operations in different orders, as ops or inside snapshots, agree on one state?\n\nREADINGS (clock).\n(1) Device wall clocks. Rejected: a laptop an hour off makes its old change win.\n(2) Hybrid logical clocks or vector clocks per device. Rejected: more state, and still needs a tie-break; the hub already gives a total order.\n(3) The hub's accepted timestamp, ties broken by MessageId. CHOSEN.\nREADINGS (registers). An OR-set or other CRDT per key, against last-writer-wins registers with explicit tombstones. LWW CHOSEN: each key holds one value.\nREADINGS (two self rooms). Keep the one created first (by accepted_at of its creation, which a late joiner may not see), or the one with the smaller room URI as octets (every device can compute it from what it sees). Smaller URI CHOSEN.\n\nCHOSEN.\n- version = (accepted_at, MessageId), compared lexicographically; no device clock in ordering.\n- block/\u003cuser URI\u003e: bool, LWW; unblock writes false, kept as a tombstone.\n- contact/\u003cuser URI\u003e: absent, or present with optional name; LWW; forget writes absent, kept as a tombstone.\n- read/\u003croom URI\u003e: (accepted_at, MessageId, read time) of the read message; maximum by (accepted_at, MessageId); the read time travels and is not compared; it never moves back.\n- User URIs compared normalized, as State::is_blocked does.\n- A received entry applies only if newer than the version recorded for its key; applying queues nothing (no echo).\n- Two self rooms: keep the octet-smaller room URI; each device in the other sends a full snapshot into the kept one, then SetChatAccepted false, Unbind, and deletes the other's group state. Both rooms are on the same hub, so their accepted_at values compare.\n\nCOST. An op made offline is dated when the hub accepts it, not when made (§5.1). The provider orders ops and so could choose which of two concurrent changes wins; it cannot forge one. The scheme assumes accepted_at does not go backwards across a server clock step; plan step 1 (mimid-7n7n.23.1) checks that and files a bead if it can (§11 item 2).\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:27.425316413Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:35.423459503Z",
+  "closed_at": "2026-12-03T19:36:35.423459503Z",
+  "close_reason": "From docs/design/self-room.md, approved in Mark's phase 1 plan approval 2026-12-03; not individually reviewed.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.232",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:27.470811482Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

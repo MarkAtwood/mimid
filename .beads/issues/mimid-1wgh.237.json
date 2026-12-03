@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.237",
+  "title": "[self_room] enabled: false during the build; final default after step 11?",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §9; bead mimid-7n7n.23 (plan steps 2 and 11, value h). The interim default is settled; the final default is OPEN for Mark at plan step 11 (mimid-7n7n.23.11).\n\nSPEC BASIS. None. Syncing a user's settings among the same user's own clients is between one vendor's clients, the kind of thing room-policy-04 §7.2 lists as \"Not relevant to MIMI (between client and its provider)\"; mimi-content-10 §7.2 allows the proprietary media type it travels in.\n\nSETTLED. [self_room] enabled exists, a daemon option, default false throughout the build (plan steps 1-10), so that nothing changes for anyone until it is switched on and every existing per-device test passes unchanged with it false (§9, §10).\n\nOPEN: its default once step 11 lands.\n(A) true. Blocks and contact names follow the user across devices with no setup, which is the reason for the feature (bead mimid-7n7n.23). Cost: every account gets a self room the provider can recognize by its 0xF023 marker (§7.1); a message per block or rename; under BasicCredential a ghost device the provider adds could rewrite the user's blocks and names, not only read them (§8.2, mitigated by the new-leaf notice); another vendor's client on the same account may show an empty conversation (§11 item 5). Read sharing stays off regardless (decision mimid-1wgh.226).\n(B) false. Opt-in; a user who never sets it keeps today's per-device behaviour, including the block that does not reach the phone (§1).\n\nDECIDE IN ONE LINE: after step 11, does [self_room] enabled default to true (A) or stay false (B)?\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:36:28.137925686Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:36:28.137925686Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.237",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:36:28.192124846Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
