@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.1",
+  "title": "Zephyr: rooms without membership",
+  "description": "Zephyr has no rooms and no membership: subscriptions to (class, instance, recipient) triples, anyone may post to any class, Kerberos identity. Question: does the store's room assume members everywhere (records, change feed, front ends)? Source: zephyr protocol docs and libpurple's zephyr prpl.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:00:54.225594202Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:00:54.225594202Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.1",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:00:56.318647728Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

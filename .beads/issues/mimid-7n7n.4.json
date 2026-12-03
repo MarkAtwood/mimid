@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.4",
+  "title": "SIMPLE (SIP): presence as assertion vs observation",
+  "description": "Presence-first, pager-mode messages, little history, few rooms. SIP presence is what a user asserts; mimid's ChatContact.reachable is what the server observes (jmap-chat-spec 97bf3ed). Question: can a front end map one onto the other without violating that rule? Source: RFC 3428, RFC 3856/3863 and libpurple's simple prpl.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:01:08.570277411Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:01:08.570277411Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.4",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:01:10.426185829Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

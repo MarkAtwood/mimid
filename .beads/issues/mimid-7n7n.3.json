@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.3",
+  "title": "SILC: key-based identity and channel keys",
+  "description": "End-to-end encrypted, identity is a public key, channel keys, key-verification UI. Closest old protocol to MLS. Question: how a front end presents key identity and key changes; our did:webvh IdentityChanged and x509 CertificateUnverified notices have no good rendering. Source: SILC protocol drafts and libpurple's silc prpl.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:01:04.090908495Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:01:04.090908495Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.3",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:01:05.600622404Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

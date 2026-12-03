@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.7",
+  "title": "Telegram: scale, broadcast rooms, two kinds of chat",
+  "description": "Channels of 100k+, broadcast-only rooms where most members cannot post, edits/replies/reactions, server-side history, and secret chats beside cloud chats between the same two people. Questions: scale assumptions in records and feed; rooms where posting is a privilege; two chats for one pair. Source: Telegram API docs and tdlib-purple.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:01:20.276210077Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:01:20.276210077Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.7",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:01:21.058441757Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "id": "mimid-7n7n",
+  "title": "Will they break us? Read other chat protocols' models and reason about mimid's store",
+  "description": "Mark 2026-12-02: read protocols whose model differs from IRC, XMPP and JMAP, and reason about whether mapping them onto mimid's store (mimid-agent-store's neutral records, change feed, front-end contract) would break an assumption. READ AND REASON ONLY; no implementation is decided. Each child produces a short written mapping (protocol concept -\u003e store concept), the assumptions it breaks, and a verdict: fits / fits with a named change / does not fit. Sources: the protocol's own spec or the libpurple prpl source, read locally (clone into a scratch dir, never build or run it). Write each result into the child's design field; findings that matter become their own beads. Order suggested by likely yield: Zephyr, Discord, SILC, SIMPLE, then the rest.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "epic",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:00:48.287281417Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:00:48.287281417Z"
+}

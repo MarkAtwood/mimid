@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.8",
+  "title": "Signal and WhatsApp: multi-device E2EE, phone numbers, safety numbers",
+  "description": "Multi-device at volume, phone-number identity, safety-number changes. DMA gatekeepers (epic mimid-7yn7). Questions: identity-change notices, device counting at volume. Source: Signal protocol docs, purple-signald, whatsmeow.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:01:22.395301531Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:01:22.395301531Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.8",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:01:23.579174935Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

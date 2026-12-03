@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.6",
+  "title": "Gadu-Gadu: numeric identity",
+  "description": "Users are numbers. Question: do phone-number-like identifiers survive every front end and the user-URI rules (cf. mimi.net E.164 routing decisions)? Source: libpurple's gg prpl / libgadu.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:01:15.255582099Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:01:15.255582099Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.6",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:01:17.301881158Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

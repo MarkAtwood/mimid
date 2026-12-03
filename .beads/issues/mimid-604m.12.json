@@ -1,0 +1,26 @@
+{
+  "id": "mimid-604m.12",
+  "title": "Latency windows slide: 1, 5 and 15 minutes over 5-second slots",
+  "description": "Mark 2026-12-02: the windows of mimid_telemetry::latency (bead mimid-604m.11) are whole minutes, so '1m' twenty seconds into a minute covers 20 s and the numbers jump each minute. Make them true sliding windows at the load average's intervals: 5-second slots, a ring of 180 (15 min), a window of N minutes the most recent 12*N slots including the current partial one, so it spans between N*60-5 and N*60 s. Bucket bounds, per-instrument mutex, drop guard, OTel histogram and STATS a format unchanged except the window wording; tests on an injected clock at slot granularity (61 s out of 1m, 59 s in); docs/agent.md wording.",
+  "status": "in_progress",
+  "priority": 3,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T02:32:59.465804554Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T02:33:04.606441491Z",
+  "started_at": "2026-12-03T02:33:04.606441491Z",
+  "lease_expires_at": "2026-12-03T02:38:04.606441491Z",
+  "heartbeat_at": "2026-12-03T02:33:04.606441491Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-604m.12",
+      "depends_on_id": "mimid-604m",
+      "type": "parent-child",
+      "created_at": "2026-12-03T02:33:00.699763613Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
