@@ -8,7 +8,9 @@
 //! the events `RUST_LOG` keeps and the metrics also go to an
 //! OpenTelemetry collector ([`mimid_telemetry`]). SIGHUP reloads the
 //! configuration, as REHASH does for a client. SIGINT and SIGTERM stop
-//! it gracefully.
+//! it gracefully. SIGUSR1 logs the daemon's state as one `state_dump`
+//! event, and SIGUSR2 switches the log to `debug` and back
+//! (`log_level_changed`; bead mimid-1wgh.196).
 //! `mimid-agent <config.toml> app-password list | add <name> | revoke
 //! <name> | rotate-token` manages the credentials, `dump ...` reads the
 //! database out, `dump live` asks the running daemon and `dump sync`
@@ -17,23 +19,33 @@
 //!
 //! # Limitations
 //!
-//! - Unix only: SIGHUP, SIGTERM, and the token file's mode.
+//! - Unix only: SIGHUP, SIGTERM, SIGUSR1, SIGUSR2, and the token file's
+//!   mode.
+//! - SIGUSR1 and SIGUSR2 are handled from the start of the daemon's
+//!   `main`; one that arrives before that, while the process is still
+//!   being loaded, takes the default action and ends it.
+//! - The SIGUSR1 dump leaves out the outbox's depth and which groups are
+//!   out of sync, which have no accessor (bead mimid-1wgh.138.6), and
+//!   what is an IRC connection's own (the channels it was shown, the
+//!   nicks kept).
 
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use anyhow::{Context, bail};
-use std::sync::Arc;
 
 use mimid_agent::{Config, Daemon};
 use mimid_agent_irc::Reload;
+use mimid_agent_store::Store;
 use mimid_telemetry::Telemetry;
-use mimid_telemetry::logging::{LogFormat, json_subscriber};
+use mimid_telemetry::logging::{LogFormat, LogLevel, log_layer};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::{EnvFilter, Layer as _};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -68,6 +80,11 @@ async fn main() -> anyhow::Result<()> {
             }
         };
     }
+    // First of all, before anything that can take time: until these are
+    // installed, SIGUSR1 and SIGUSR2 end the process (bead
+    // mimid-1wgh.196). A failure is logged once there is a log.
+    let started = Instant::now();
+    let diagnostic = DiagnosticSignals::install();
     let format = LogFormat::from_env()?;
     // The configuration comes before the subscriber, since it says where
     // telemetry goes; an error loading it is printed by the runtime, as
@@ -95,21 +112,20 @@ async fn main() -> anyhow::Result<()> {
     // The WebSocket layer writes frames, the live stream's bearer token
     // among them, at TRACE: capped whatever RUST_LOG says.
     let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
-    let filter = EnvFilter::new(&log_directives);
-    match format {
-        LogFormat::Json => json_subscriber(filter, std::io::stdout)
-            .with(telemetry.layers(&log_directives))
-            .init(),
-        // A registry rather than `fmt()`'s subscriber: every layer here
-        // has a filter of its own, which only a registry supports.
-        _ => tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_filter(filter))
-            .with(telemetry.layers(&log_directives))
-            .init(),
-    }
+    // A registry rather than `fmt()`'s subscriber: every layer here has
+    // a filter of its own, which only a registry supports. SIGUSR2
+    // changes the log layer's alone.
+    let (log, log_level) = log_layer(format, &log_directives, std::io::stdout);
+    tracing_subscriber::registry()
+        .with(log)
+        .with(telemetry.layers(&log_directives))
+        .init();
     // Before any startup work and before the first line, so a signal
     // from here on stops the daemon gracefully rather than killing it.
     let signals = shutdown_signal();
+    // Set once the daemon has started; a SIGUSR1 before then says so.
+    let serving: Arc<OnceLock<Arc<Store>>> = Arc::new(OnceLock::new());
+    tokio::spawn(diagnostic.run(log_level, Arc::clone(&serving), started));
     if let Some(telemetry_config) = &config.telemetry {
         tracing::info!(
             name: "agent_telemetry_configured",
@@ -124,6 +140,8 @@ async fn main() -> anyhow::Result<()> {
     let daemon = Daemon::start(&config)
         .await
         .context("starting mimid-agent")?;
+    // Only this sets it, once.
+    let _ = serving.set(Arc::clone(daemon.store()));
     // The configuration reload without an IRC client (bead
     // mimid-1wgh.140.10): a daemon with `[jmap]` only has no REHASH,
     // because that verb is the IRC front end's.
@@ -145,23 +163,6 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Installs the SIGINT and SIGTERM handlers now and returns a future that
-/// resolves on the first of them, including one that arrived before it was
-/// first polled.
-///
-/// The handlers go in before `Daemon::start`, not when `serve` first polls
-/// this future, because until a handler is installed SIGINT takes its
-/// default action and kills the process: the sync in flight, the open
-/// EventSource streams and the IRC connections get no shutdown at all.
-/// That window was reachable -- a SIGINT right after `mimid-agent
-/// listening` raced the task that polls this future, and killed the
-/// daemon on a loaded machine (bead mimid-8jsy for the same window in
-/// mimid-server). A signal during startup is kept and stops the daemon as
-/// soon as it serves.
-///
-/// If a handler cannot be installed, logs the failure and waits for the
-/// other signal only; if neither can be, never resolves, so the daemon
-/// keeps running rather than exiting at once.
 /// Installs the SIGHUP handler and reloads the configuration on every
 /// one, logging what each did (bead mimid-1wgh.140.10). Never returns:
 /// a daemon reloads as often as it is asked to.
@@ -208,6 +209,23 @@ fn hangup_reloads(reloader: Option<Arc<dyn Reload>>) -> impl Future<Output = ()>
     }
 }
 
+/// Installs the SIGINT and SIGTERM handlers now and returns a future that
+/// resolves on the first of them, including one that arrived before it was
+/// first polled.
+///
+/// The handlers go in before `Daemon::start`, not when `serve` first polls
+/// this future, because until a handler is installed SIGINT takes its
+/// default action and kills the process: the sync in flight, the open
+/// EventSource streams and the IRC connections get no shutdown at all.
+/// That window was reachable -- a SIGINT right after `mimid-agent
+/// listening` raced the task that polls this future, and killed the
+/// daemon on a loaded machine (bead mimid-8jsy for the same window in
+/// mimid-server). A signal during startup is kept and stops the daemon as
+/// soon as it serves.
+///
+/// If a handler cannot be installed, logs the failure and waits for the
+/// other signal only; if neither can be, never resolves, so the daemon
+/// keeps running rather than exiting at once.
 fn shutdown_signal() -> impl Future<Output = ()> {
     let install = |kind: SignalKind, name: &'static str| match signal(kind) {
         Ok(signal) => Some(signal),
@@ -237,5 +255,135 @@ fn shutdown_signal() -> impl Future<Output = ()> {
             () = wait(terminate) => "SIGTERM",
         };
         tracing::info!(name: "shutdown_requested", signal, "shutting down");
+    }
+}
+
+/// SIGUSR1 and SIGUSR2, installed at the start of `main` (bead
+/// mimid-1wgh.196): each one's default action ends the process, and a
+/// stray one must not. A signal that arrives before [`Self::run`] is
+/// polled is kept and handled then.
+struct DiagnosticSignals {
+    dump: Option<Signal>,
+    level: Option<Signal>,
+    /// The handlers that could not be installed, logged by
+    /// [`Self::run`], since there is no log yet when they are installed.
+    failures: Vec<(&'static str, std::io::Error)>,
+}
+
+impl DiagnosticSignals {
+    fn install() -> Self {
+        let mut failures = Vec::new();
+        let mut install = |kind: SignalKind, name: &'static str| match signal(kind) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                failures.push((name, error));
+                None
+            }
+        };
+        let dump = install(SignalKind::user_defined1(), "SIGUSR1");
+        let level = install(SignalKind::user_defined2(), "SIGUSR2");
+        Self {
+            dump,
+            level,
+            failures,
+        }
+    }
+
+    /// Logs the state on every SIGUSR1 ([`log_state`]) and switches the
+    /// log level on every SIGUSR2 ([`toggle_log_level`]). Never returns.
+    async fn run(self, level: LogLevel, serving: Arc<OnceLock<Arc<Store>>>, started: Instant) {
+        let Self {
+            mut dump,
+            level: mut toggle,
+            failures,
+        } = self;
+        for (signal, error) in failures {
+            tracing::error!(
+                name: "diagnostic_signal_unavailable",
+                error = &error as &dyn std::error::Error,
+                signal,
+                "cannot listen for the signal; a stray one ends the process"
+            );
+        }
+        loop {
+            tokio::select! {
+                () = next(&mut dump) => log_state(started, serving.get().map(Arc::as_ref)),
+                () = next(&mut toggle) => toggle_log_level(&level),
+            }
+        }
+    }
+}
+
+/// Resolves on `signal`'s next delivery; never, if there is no handler.
+async fn next(signal: &mut Option<Signal>) {
+    match signal {
+        Some(handler) => {
+            if handler.recv().await.is_none() {
+                // The runtime's signal driver is gone: nothing more comes.
+                *signal = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// SIGUSR1: the daemon's state as one INFO event, `state_dump` (bead
+/// mimid-1wgh.196). The record counts are `STATS a`'s
+/// ([`Store::record_counts`]), absent while the daemon is still starting
+/// (`serving` false), and each latency instrument is its 1, 5 and
+/// 15-minute count and p50, p95 and p99, as `STATS a` prints them. No
+/// secret and nothing a user wrote: counts and durations only.
+fn log_state(started: Instant, store: Option<&Store>) {
+    use mimid_agent_core::latency;
+
+    let counts = store.map(Store::record_counts);
+    tracing::info!(
+        name: "state_dump",
+        signal = "SIGUSR1",
+        uptime_secs = started.elapsed().as_secs(),
+        serving = counts.is_some(),
+        rooms_active = counts.map(|c| c.rooms_active),
+        rooms_leaving = counts.map(|c| c.rooms_leaving),
+        rooms_left = counts.map(|c| c.rooms_left),
+        messages = counts.map(|c| c.messages),
+        people = counts.map(|c| c.people),
+        invites_pending = counts.map(|c| c.invites_pending),
+        change_feed_at = counts.map(|c| c.change_feed_at),
+        mimid.agent.mls.encrypt = %latency::MLS_ENCRYPT.report(),
+        mimid.agent.mls.handle = %latency::MLS_HANDLE.report(),
+        mimid.agent.mls.create_group = %latency::MLS_CREATE_GROUP.report(),
+        mimid.agent.mls.commit = %latency::MLS_COMMIT.report(),
+        mimid.agent.mls.external_join = %latency::MLS_EXTERNAL_JOIN.report(),
+        mimid.agent.mls.welcome = %latency::MLS_WELCOME.report(),
+        mimid.agent.round_trip.submit = %latency::ROUND_TRIP_SUBMIT.report(),
+        mimid.agent.round_trip.update = %latency::ROUND_TRIP_UPDATE.report(),
+        mimid.agent.round_trip.fetch = %latency::ROUND_TRIP_FETCH.report(),
+        mimid.agent.round_trip.finish_outbox = %latency::ROUND_TRIP_FINISH_OUTBOX.report(),
+        mimid.agent.round_trip.send = %latency::ROUND_TRIP_SEND.report(),
+        mimid.agent.round_trip.receive = %latency::ROUND_TRIP_RECEIVE.report(),
+        "state dump"
+    );
+}
+
+/// SIGUSR2: the log's filter to `debug`, or back to `RUST_LOG`'s, with
+/// one INFO event, `log_level_changed`, saying which is now in effect.
+/// The OpenTelemetry export keeps its own filters.
+fn toggle_log_level(level: &LogLevel) {
+    let toggled = level.toggle(|change| {
+        tracing::info!(
+            name: "log_level_changed",
+            signal = "SIGUSR2",
+            level = if change.debug { "debug" } else { "configured" },
+            filter = change.directives,
+            "log level changed"
+        );
+    });
+    if let Err(error) = toggled {
+        tracing::error!(
+            name: "log_level_change_failed",
+            error = &error as &dyn std::error::Error,
+            "the log level was not changed"
+        );
     }
 }

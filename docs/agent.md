@@ -39,7 +39,17 @@ The agent times its operations in two halves that are never added together: its 
 
 SIGINT and SIGTERM both stop it. The stop ends the sync loop, the HTTP server, every EventSource stream and every IRC connection. Unix only.
 
-There is no SIGHUP. With `[irc]` on, an IRC client reloads the configuration file with `REHASH`:
+Three more signals are handled, from the start of the process: until then (while the binary is still being loaded) each would end it.
+
+| Signal | What the agent does |
+|---|---|
+| SIGHUP | Reads the configuration file again, as `REHASH` does (below), and logs what changed: `config_reloaded` (INFO) or `config_reload_refused` (WARN), naming settings and never their values. A daemon with `[jmap]` only has no other way to reload. |
+| SIGUSR1 | Logs its state as one INFO event, `state_dump`: `uptime_secs`; the record counts IRC's `STATS a` reports (`rooms_active`, `rooms_leaving`, `rooms_left`, `messages`, `people`, `invites_pending`, `change_feed_at`), absent with `serving` false while the agent is still starting; and one field per latency instrument, named as the instrument, holding its count and p50, p95 and p99 over 1, 5 and 15 minutes as `STATS a` prints them. Counts and durations only: no token, no user content. It does not include the outbox's depth or which groups are out of sync, which nothing can read yet, nor the channels and nicks of an IRC connection. |
+| SIGUSR2 | Switches the log to `debug`, and back to `RUST_LOG`'s filter on the next SIGUSR2, logging `log_level_changed` (INFO) with `level` (`debug` or `configured`) and `filter`, the filter now in effect. The WebSocket layer stays capped at `debug` either way, and the OpenTelemetry export keeps the filters it started with. A restart goes back to `RUST_LOG`. |
+
+`mimid` handles SIGUSR1 and SIGUSR2 the same way, with the same event names.
+
+With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`:
 
 ```
 /quote REHASH

@@ -860,3 +860,199 @@ async fn sigint_during_startup_stops_cleanly() {
         }
     }
 }
+
+/// How long one wait for a line of the SIGUSR1 and SIGUSR2 tests may
+/// take before the test fails rather than hangs: far beyond any start on
+/// a loaded machine (bead mimid-zr08 saw 81 seconds for a whole test).
+const SIGNAL_WAIT: Duration = Duration::from_secs(300);
+
+impl Server {
+    /// Sends `signal` by name (`-USR1`) without waiting for anything.
+    fn send(&self, signal: &str) {
+        let pid = self.child.id().expect("the child is running").to_string();
+        let sent = std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    }
+
+    /// The JSON lines of standard output so far.
+    fn json_lines(&self) -> Vec<serde_json::Value> {
+        self.stdout
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+            .collect()
+    }
+
+    /// Waits until standard output holds `count` events named `event`,
+    /// and returns the index of the last of them. Fails if the process
+    /// exits first, or after [`SIGNAL_WAIT`].
+    async fn wait_for_event(&mut self, event: &str, count: usize) -> usize {
+        let waited = tokio::time::timeout(SIGNAL_WAIT, async {
+            loop {
+                let arrived = self.stdout.arrived.notified();
+                let found: Vec<usize> = self
+                    .json_lines()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line["event"] == event)
+                    .map(|(index, _)| index)
+                    .collect();
+                if found.len() >= count {
+                    return found[count - 1];
+                }
+                tokio::select! {
+                    status = self.child.wait() => {
+                        panic!("mimid exited ({status:?}) waiting for {event}:\n{}", self.logs());
+                    }
+                    () = arrived => {}
+                }
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|_| panic!("no {count} x {event} in time:\n{}", self.logs()))
+    }
+
+    /// Asserts the process is still running.
+    fn assert_running(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "mimid exited:\n{}",
+            self.logs()
+        );
+    }
+}
+
+/// SIGUSR1 logs one `state_dump` event of counts and leaves the server
+/// running; SIGUSR2 turns DEBUG events on (`log_level_changed`, level
+/// `debug`) and the next one turns them off again (bead mimid-1wgh.196).
+///
+/// The DEBUG event is the local control listener's `local room list
+/// read`, asked for with a request. That the second SIGUSR2 turned it off
+/// is shown by asking again after a later dump, which the binary handles
+/// only once the filter is back, and finding no DEBUG line after that
+/// dump.
+///
+/// Oracles: the binary's own event names, the account made through the
+/// local control listener, and the `RUST_LOG` the test sets.
+#[tokio::test]
+async fn sigusr1_dumps_state_and_sigusr2_toggles_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut server, addrs) = Server::start(
+        dir.path(),
+        &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
+        one_provider(dir.path()),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let token = alice_token(&http, &addrs).await;
+    let rooms = format!("http://{}/local/v1/rooms", addrs.local);
+
+    server.send("-USR1");
+    let dump = server.wait_for_event("state_dump", 1).await;
+    let dump = server.json_lines()[dump].clone();
+    assert_eq!(dump["level"], "INFO");
+    let fields = &dump["fields"];
+    assert_eq!(fields["signal"], "SIGUSR1");
+    assert_eq!(fields["serving"], true);
+    assert!(fields["uptime_secs"].is_u64(), "{dump}");
+    assert_eq!(fields["peers"], 0);
+    assert_eq!(fields["peers_skewed"], 0);
+    assert_eq!(fields["local_accounts"], 1);
+    assert_eq!(fields["hub_rooms"], 0);
+    assert!(fields["hub_events"].is_u64(), "{dump}");
+    assert!(fields["follower_events"].is_u64(), "{dump}");
+    assert!(fields.get("query_error").is_none(), "{dump}");
+    server.assert_running();
+
+    server.send("-USR2");
+    let on = server.wait_for_event("log_level_changed", 1).await;
+    let on = server.json_lines()[on].clone();
+    assert_eq!(on["level"], "INFO");
+    assert_eq!(on["fields"]["level"], "debug");
+    assert_eq!(
+        on["fields"]["filter"],
+        "debug,tungstenite=debug,tokio_tungstenite=debug"
+    );
+    let response = http.get(&rooms).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    server.wait_for(r#""level":"DEBUG""#).await.unwrap();
+    server.wait_for("local room list read").await.unwrap();
+    server.assert_running();
+
+    server.send("-USR2");
+    let off = server.wait_for_event("log_level_changed", 2).await;
+    let off = server.json_lines()[off].clone();
+    assert_eq!(off["fields"]["level"], "configured");
+    assert_eq!(
+        off["fields"]["filter"],
+        "info,tungstenite=debug,tokio_tungstenite=debug"
+    );
+    // Handled after the toggle has returned, so after the filter is back.
+    server.send("-USR1");
+    let back = server.wait_for_event("state_dump", 2).await;
+    let response = http.get(&rooms).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // The request was answered before this signal was sent, and its
+    // DEBUG event is written before the answer.
+    server.send("-USR1");
+    server.wait_for_event("state_dump", 3).await;
+    let after: Vec<serde_json::Value> = server.json_lines().split_off(back);
+    assert!(
+        after.iter().all(|line| line["level"] != "DEBUG"),
+        "a DEBUG line after the second SIGUSR2:\n{}",
+        server.logs()
+    );
+    server.assert_running();
+
+    let status = server.interrupt().await;
+    assert!(status.success(), "{status:?}\n{}", server.logs());
+    let text = server.exited_stdout().await.join("\n");
+    assert!(!text.contains(&token), "a token reached the log");
+}
+
+/// A SIGUSR1 at the first line `mimid` writes, while it is still
+/// starting, does not end it: the handlers go in before the
+/// configuration is read. The dump of that signal comes once the
+/// process gets to it, and the server goes on to serve (bead
+/// mimid-1wgh.196).
+///
+/// `[telemetry]`, with every signal off, is there to put a line in the
+/// log before the database is opened.
+#[tokio::test]
+async fn sigusr1_during_startup_does_not_end_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |addrs: &Addrs| {
+        format!(
+            "{}\n[telemetry]\n\
+             endpoint = \"http://127.0.0.1:4318\"\n\
+             traces = false\nlogs = false\nmetrics = false\n",
+            one_provider(dir.path())(addrs)
+        )
+    };
+    let (mut server, addrs) = Server::start_until(
+        dir.path(),
+        &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
+        config,
+        "telemetry_configured",
+        false,
+    )
+    .await;
+    server.send("-USR1");
+    server.send("-USR2");
+    server.wait_for_event("server_listening", 1).await;
+    server.wait_for_event("state_dump", 1).await;
+    server.wait_for_event("log_level_changed", 1).await;
+    let directory = format!("{}/.well-known/mimi-protocol-directory", addrs.base());
+    assert_eq!(
+        reqwest::get(&directory).await.unwrap().status(),
+        StatusCode::OK
+    );
+    server.assert_running();
+    let status = server.interrupt().await;
+    assert!(status.success(), "{status:?}\n{}", server.logs());
+}

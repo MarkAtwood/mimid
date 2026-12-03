@@ -90,5 +90,5 @@ pub use mimid_agent_core::AbuseType;
 /// mimid-604m.11).
 pub use mimid_agent_core::latency;
 pub use state::{RemovedRoom, State, accepted_at_of, reference_of};
-pub use store::{Frontend, Store};
+pub use store::{Frontend, RecordCounts, Store};
 pub use sync::{InvitePolicy, SyncError, SyncReport};

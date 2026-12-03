@@ -2235,15 +2235,10 @@ impl Session {
     /// The agent's own state, one line per fact, for `STATS a`
     /// (bead mimid-ea57).
     ///
-    /// Read from the records alone, so the agent is never locked for it:
-    /// a sync holds that lock for as long as a sync takes, and a
-    /// diagnostic that blocks behind the thing it is diagnosing is worth
-    /// less than one that says only what it can see.
-    ///
-    /// What the records cannot say is said here too rather than guessed:
-    /// the outbox's depth and which groups are out of sync live in the
-    /// agent and have no accessor (bead mimid-ea57's follow-on), so this
-    /// counts rooms by status and stops there.
+    /// The records' counts are [`mimid_agent_store::Store::record_counts`],
+    /// which the daemon's SIGUSR1 dump logs as well (bead mimid-1wgh.196),
+    /// read without the agent's lock; that method says what it cannot
+    /// see. The channels shown and the nicks kept are this front end's.
     ///
     /// After the records, one line per latency instrument: a count and
     /// p50, p95 and p99 over the last 1, 5 and 15 minutes (bead
@@ -2252,25 +2247,18 @@ impl Session {
     fn agent_state(&mut self) -> Vec<String> {
         let shown = self.channels.len();
         let kept = self.shared.names().kept_nicks();
-        let state = self.shared.store.state();
-        let mut active = 0;
-        let mut leaving = 0;
-        let mut left = 0;
-        for room in state.rooms.values() {
-            match room.status {
-                mimid_agent_store::record::RoomStatus::Active => active += 1,
-                mimid_agent_store::record::RoomStatus::Leaving => leaving += 1,
-                _ => left += 1,
-            }
-        }
+        let counts = self.shared.store.record_counts();
         vec![
-            format!("rooms: {active} active, {leaving} leaving, {left} left"),
+            format!(
+                "rooms: {} active, {} leaving, {} left",
+                counts.rooms_active, counts.rooms_leaving, counts.rooms_left
+            ),
             format!("channels shown to this connection: {shown}"),
-            format!("messages held: {}", state.messages.len()),
-            format!("people known: {}", state.people.len()),
+            format!("messages held: {}", counts.messages),
+            format!("people known: {}", counts.people),
             format!("nicks kept: {kept} of {}", crate::names::MAX_KEPT_NICKS),
-            format!("invites pending: {}", state.invites.len()),
-            format!("change feed at: {}", self.shared.store.last_seq()),
+            format!("invites pending: {}", counts.invites_pending),
+            format!("change feed at: {}", counts.change_feed_at),
         ]
         .into_iter()
         .chain(mimid_agent_store::latency::report_lines())

@@ -41,6 +41,21 @@ Other details:
 - With `[tls]`, `mimid` stops accepting connections but does not wait for HTTPS connections already in flight.
 - Signals are handled on Unix only.
 
+## State dump and debug log
+
+Two more signals ask `mimid` about itself without stopping it. Both are handled from the start of the process; until then (while the binary is still being loaded) each would end it.
+
+| Signal | What `mimid` does |
+|---|---|
+| SIGUSR1 | Logs its state as one INFO event, `state_dump`: `uptime_secs`, `peers` (configured), `peers_skewed` (peers whose clock is out of range now), `local_accounts`, `hub_rooms` (rooms hosted here), `hub_events` and `follower_events` (events kept in the two logs). The database counts are absent, with `serving` false, until the database is open; a query that fails leaves its count out and puts its error in `query_error`. Counts only: no token, no user, no room. The number of open live streams and the depth of the fanout queue are not included: nothing can read them yet. |
+| SIGUSR2 | Switches the log to `debug`, and back to `RUST_LOG`'s filter on the next SIGUSR2, logging `log_level_changed` (INFO) with `level` (`debug` or `configured`) and `filter`, the filter now in effect. The WebSocket layer stays capped at `debug` either way, and the OpenTelemetry export keeps the filters it started with. A restart goes back to `RUST_LOG`. |
+
+`mimid-agent` handles both the same way, with the same event names.
+
+```sh
+kill -USR1 "$(pidof mimid)"
+```
+
 ## The configuration file
 
 The file is TOML. Parsing is strict:
