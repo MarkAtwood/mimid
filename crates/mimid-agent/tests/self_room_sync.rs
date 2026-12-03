@@ -1,0 +1,350 @@
+//! Blocks and contact names shared between two of alice's daemons through
+//! her self room (docs/design/self-room.md §2.1, §5.3, §10; bead
+//! mimid-7n7n.23.7), on one in-process mimid server with bob as a plain
+//! agent: a block made on device A reaches device B, which drops what bob
+//! sends from then on, and an unblock lets the next message through; a
+//! rename on A shows on B through JMAP and IRC; a contact added on A
+//! appears on B and a forget on A removes it there, and an older
+//! "present" applied afterwards does not bring it back; nothing B received
+//! is sent back.
+//!
+//! Oracles: what B's front ends show, read through them as a client
+//! would (JMAP `ChatContact/get`, IRC `METADATA GET`); which of bob's
+//! texts B stored, bounded by a later text of A's in the same room, which
+//! the journal delivers after it (binary-live-stream.md §6.3); for no
+//! echo, A's registers: anything B sent back would reach A, with a newer
+//! version, before B's own later change does, since B's queue is sent in
+//! order.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::irc::Irc;
+use common::{ALICE, BOB, Running, Server, config_toml, server, until_store};
+use mimid_agent::Config;
+use mimid_agent_core::{Agent, AgentConfig, Event};
+use mimid_agent_store::Store;
+use mimid_agent_store::self_state::codec::{Contact, Op, Version, VersionedEntry};
+use mimid_agent_store::self_state::merge::Key;
+
+const CAROL: &str = "mimi://a.example/u/carol";
+
+/// The IRCv3 capabilities `METADATA` needs (ircv3-metadata.md).
+const METADATA_CAPS: [&str; 5] = [
+    "message-tags",
+    "server-time",
+    "echo-message",
+    "batch",
+    "draft/metadata-2",
+];
+
+/// A device of alice's whose files are under `dir`, with IRC on, every
+/// invite joined and `[self_room] enabled`.
+fn device_config(server: &Server, dir: &Path) -> Config {
+    std::fs::create_dir_all(dir).unwrap();
+    Config::parse(&config_toml(
+        server,
+        ALICE,
+        dir,
+        "any",
+        "[irc]\nlisten = \"127.0.0.1:0\"\n[self_room]\nenabled = true\n",
+    ))
+    .unwrap()
+}
+
+/// bob's agent, its state under `dir/bob`.
+async fn bob_agent(server: &Server, dir: &Path) -> Agent {
+    Agent::open(AgentConfig {
+        server_url: server.base.clone(),
+        token: server.tokens[BOB].clone(),
+        user_uri: BOB.to_owned(),
+        state_dir: dir.join("bob"),
+        full_tree_hubs: Vec::new(),
+        did_webvh: Default::default(),
+    })
+    .await
+    .unwrap()
+}
+
+/// The rooms the server records as accepted by alice (decision
+/// mimid-1wgh.63): what another device of hers finds and joins.
+async fn accepted_rooms(server: &Server) -> Vec<String> {
+    let (_, chats) = server.store.projection_chats(ALICE).await.unwrap();
+    chats
+        .into_iter()
+        .filter(|chat| {
+            chat.private_metadata.as_deref().is_some_and(|text| {
+                let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                value["mimid.reviewcommit.com"] == serde_json::json!({"accepted": true})
+            })
+        })
+        .map(|chat| chat.room_id)
+        .collect()
+}
+
+/// Polls `check` every 50 ms until it holds: for what no change of a
+/// store's feed announces (a hidden room, a server record). Says what it
+/// waits for every 100 tries.
+async fn poll_until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    let mut tries = 0u32;
+    while !check().await {
+        if tries.is_multiple_of(100) {
+            eprintln!("waiting for {what}");
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// bob says `text` in `room`, once he has read the room up to now: a
+/// send in an epoch the room has left is refused, so he reads and tries
+/// again.
+async fn bob_says(bob: &mut Agent, room: &str, text: &str) {
+    for _ in 0..200 {
+        bob.poll().await.unwrap();
+        if bob.send_text(room, text).await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("bob could not say {text:?}");
+}
+
+/// alice says `text` in `room` from the device of `store`, as bob does.
+async fn alice_says(store: &Store, room: &str, text: &str) {
+    for _ in 0..200 {
+        let sent = store.agent().lock().await.send_text(room, text).await;
+        if sent.is_ok() {
+            return;
+        }
+        store.sync().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("alice could not say {text:?}");
+}
+
+fn stored(store: &Store, text: &str) -> bool {
+    store.state().messages.values().any(|m| m.body == text)
+}
+
+/// The person record of `user` in `store`: (key, display name, blocked).
+fn person(store: &Store, user: &str) -> Option<(String, Option<String>, bool)> {
+    store
+        .state()
+        .people
+        .values()
+        .find(|p| p.user == user)
+        .map(|p| (p.key.clone(), p.display_name.clone(), p.blocked))
+}
+
+/// The version `store`'s register under `key` holds.
+fn version(store: &Store, key: &Key) -> Option<Version> {
+    store.self_state().get(key).map(VersionedEntry::version)
+}
+
+/// bob's ChatContact as a JMAP client of the daemon of `store` reads it,
+/// once `ready` holds of it: the front end writes it in the save that
+/// publishes the record's change.
+async fn jmap_contact_when(
+    client: &common::Client,
+    store: &Store,
+    ready: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    common::until_probe("bob's ChatContact", store, || async {
+        client
+            .get("ChatContact", None)
+            .await
+            .into_iter()
+            .find(|c| c["identity"] == BOB && ready(c))
+    })
+    .await
+}
+
+/// bob's `display-name` as B's IRC front end answers `METADATA GET`.
+async fn irc_display_name(running: &Running) -> String {
+    let (mut irc, _) = Irc::register(
+        running.irc.unwrap(),
+        &running.token(),
+        "alice",
+        &METADATA_CAPS,
+    )
+    .await;
+    irc.sync().await;
+    irc.send(&format!("METADATA {BOB} GET display-name")).await;
+    let said = irc.sync().await;
+    let value = said
+        .iter()
+        .find(|m| m.command == "761")
+        .unwrap_or_else(|| panic!("a 761 for display-name: {said:#?}"));
+    assert_eq!(value.params[2], "display-name", "{}", value.raw);
+    value.params[4].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let mut bob = bob_agent(&server, dir).await;
+    bob.publish_key_packages(2).await.unwrap();
+
+    // Device A makes the self room, and records it accepted.
+    let a = Running::start(&device_config(&server, &dir.join("a"))).await;
+    let mut self_room = None;
+    poll_until("A's self room", async || {
+        self_room = a.store.agent().lock().await.self_room();
+        self_room.is_some()
+    })
+    .await;
+    let self_room = self_room.unwrap();
+    poll_until("A's self room recorded accepted", async || {
+        accepted_rooms(&server).await.contains(&self_room)
+    })
+    .await;
+
+    // A room of alice's with bob in it.
+    let talk = a
+        .store
+        .create_room(a.store.new_key(), "talk", &[BOB.to_owned()])
+        .await
+        .unwrap()
+        .uri;
+    a.store.save().await.unwrap();
+    poll_until("bob in the room", async || {
+        for event in bob.poll().await.unwrap() {
+            if let Event::InviteArrived { number } = event {
+                bob.join(number).unwrap();
+            }
+        }
+        bob.rooms().iter().any(|r| r.uri == talk)
+    })
+    .await;
+    poll_until("the room recorded accepted", async || {
+        accepted_rooms(&server).await.contains(&talk)
+    })
+    .await;
+
+    // Device B finds both rooms and joins them.
+    let b = Running::start(&device_config(&server, &dir.join("b"))).await;
+    poll_until("B in the self room and the room", async || {
+        b.store.agent().lock().await.self_room().as_ref() == Some(&self_room)
+            && b.store.self_room_live()
+            && b.store.state().room_of_uri(&talk).is_some()
+    })
+    .await;
+    bob_says(&mut bob, &talk, "before the block").await;
+    until_store("B to store bob's first text", &b.store, |s| {
+        stored(s, "before the block")
+    })
+    .await;
+
+    // A blocks bob; B drops what bob sends next.
+    let (bob_on_a, _, _) = person(&a.store, BOB).expect("A has bob's record");
+    assert!(a.store.block_person(&bob_on_a, true));
+    a.store.save().await.unwrap();
+    until_store("B to block bob", &b.store, |s| {
+        person(s, BOB).is_some_and(|(_, _, blocked)| blocked)
+    })
+    .await;
+    let client = b.client().await;
+    let contact = jmap_contact_when(&client, &b.store, |c| c["blocked"] == true).await;
+    assert_eq!(contact["blocked"], true, "{contact:#}");
+    bob_says(&mut bob, &talk, "while blocked").await;
+    alice_says(&a.store, &talk, "after bob's blocked text").await;
+    until_store("B to store A's text after it", &b.store, |s| {
+        stored(s, "after bob's blocked text")
+    })
+    .await;
+    assert!(!stored(&b.store, "while blocked"), "B dropped it");
+    assert!(
+        stored(&b.store, "before the block"),
+        "what came before stays"
+    );
+
+    // A unblocks; the next text reaches B.
+    assert!(a.store.block_person(&bob_on_a, false));
+    a.store.save().await.unwrap();
+    until_store("B to unblock bob", &b.store, |s| {
+        person(s, BOB).is_some_and(|(_, _, blocked)| !blocked)
+    })
+    .await;
+    bob_says(&mut bob, &talk, "after the unblock").await;
+    until_store("B to store bob's text after the unblock", &b.store, |s| {
+        stored(s, "after the unblock")
+    })
+    .await;
+
+    // A renames bob; B's JMAP and IRC front ends show the name.
+    assert!(a.store.rename_person(&bob_on_a, Some("Robert".to_owned())));
+    a.store.save().await.unwrap();
+    until_store("B to rename bob", &b.store, |s| {
+        person(s, BOB).is_some_and(|(_, name, _)| name.as_deref() == Some("Robert"))
+    })
+    .await;
+    let contact = jmap_contact_when(&client, &b.store, |c| c["displayName"] == "Robert").await;
+    assert_eq!(contact["displayName"], "Robert", "{contact:#}");
+    assert_eq!(contact["blocked"], false, "{contact:#}");
+    assert_eq!(irc_display_name(&b).await, "Robert");
+
+    // A adds carol, then forgets her; B follows both.
+    let carol_on_a = a.store.new_key();
+    a.store
+        .add_person(carol_on_a.clone(), CAROL, Some("Carol".to_owned()));
+    a.store.save().await.unwrap();
+    until_store("B to add carol", &b.store, |s| {
+        person(s, CAROL).is_some_and(|(_, name, _)| name.as_deref() == Some("Carol"))
+    })
+    .await;
+    a.store.forget_person(&carol_on_a).unwrap();
+    a.store.save().await.unwrap();
+    until_store("B to forget carol", &b.store, |s| {
+        person(s, CAROL).is_none()
+    })
+    .await;
+    let forgotten = Key::Contact(CAROL.to_owned());
+    let forget = version(&b.store, &forgotten).expect("the forget's version");
+    // A "present" older than the forget, as an old device's would be.
+    let older = b.store.apply_self_state(
+        Version {
+            accepted_at: forget.accepted_at - 1,
+            message_id: forget.message_id,
+        },
+        &[Op::Contact(Contact {
+            user: CAROL.to_owned(),
+            present: true,
+            name: Some("Carol".to_owned()),
+        })],
+    );
+    assert_eq!(older.stale, 1, "{older:?}");
+    assert_eq!(person(&b.store, CAROL), None, "not brought back");
+
+    // No echo: B queued nothing for what it received, so A's registers
+    // keep the versions of A's own ops after B's own later change has
+    // reached A.
+    assert!(b.store.state().self_state_queue.is_empty());
+    let blocked = Key::Block(BOB.to_owned());
+    let named = Key::Contact(BOB.to_owned());
+    poll_until("A to take the echo of its own forget", async || {
+        version(&a.store, &forgotten) == Some(forget)
+    })
+    .await;
+    let on_a = [&blocked, &named, &forgotten].map(|key| version(&a.store, key));
+    assert!(on_a.iter().all(Option::is_some), "{on_a:?}");
+    let (bob_on_b, _, _) = person(&b.store, BOB).unwrap();
+    assert!(b.store.rename_person(&bob_on_b, Some("Bob".to_owned())));
+    b.store.save().await.unwrap();
+    until_store("A to take B's rename", &a.store, |s| {
+        person(s, BOB).is_some_and(|(_, name, _)| name.as_deref() == Some("Bob"))
+    })
+    .await;
+    assert_eq!(version(&a.store, &blocked), on_a[0]);
+    assert_eq!(version(&a.store, &forgotten), on_a[2]);
+    assert!(version(&a.store, &named) > on_a[1], "B's rename is newer");
+
+    b.stop().await;
+    a.stop().await;
+}

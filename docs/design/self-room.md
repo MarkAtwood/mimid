@@ -77,7 +77,12 @@ Front ends reach these through existing Store methods: JMAP
 `set_read_position` (crates/mimid-agent-jmap/src/backend.rs:768-780);
 IRC's read marker calls `set_read_position`
 (crates/mimid-agent-irc/src/markread.rs:128). So neither front end needs
-to change: the Store methods are where an operation is queued.
+to change to send: the Store methods are where an operation is queued.
+Receiving needed one change: the JMAP front end wrote a ChatContact's
+`displayName` and `blocked` only when it made the contact, and now
+writes them from the record at every change, as it writes `did`
+(crates/mimid-agent-jmap/src/project.rs, `CONTACT_PROJECTED`; decision
+mimid-1wgh.248 item 10).
 
 Read positions name the message by its MIMI MessageId
 (mimi-content-10 §3.3; `Message::mimi_id`, record.rs:512-515) and its
@@ -433,6 +438,15 @@ store does today, and a burn-on-read message cannot be unread anyway.
   that is behind it forward and marks messages up to it read, at the
   carried read time. Messages not yet stored are read on arrival (§2.4).
 
+Built in step 7 (bead mimid-7n7n.23.7): the queue is
+crates/mimid-agent-store/src/self_state/queue.rs, the applying
+self_state/apply.rs, and the read on arrival is in sync.rs's
+`store_message`. Decision mimid-1wgh.248 records the readings this
+section leaves open: an op only for a change that changed something,
+the queue kept with the records and sent after each sync round's
+delivery, a forgotten person's block, and read ops neither sent nor
+merged until `share_reads` (step 9).
+
 ### 5.4 Tombstone retention
 
 Tombstones are kept. Their number is bounded by the number of users the
@@ -441,7 +455,9 @@ small. `MAX_SELF_STATE_ENTRIES` (INVENTED, 100 000; decision
 mimid-1wgh.233) caps the total; past it, the oldest tombstones go
 first. If every entry is live (blocks, contacts with names, read
 registers, unknown entries), a new key is refused and the state kept;
-changes to kept keys still apply (decision mimid-1wgh.242).
+changes to kept keys still apply (decision mimid-1wgh.242). The user is
+told by one account-level notice in the system Chat, kept once however
+many keys are refused (decision mimid-1wgh.247).
 
 An evicted tombstone would let an older `true` for its key, from
 another device's snapshot or a replayed op, apply again. So the device

@@ -153,6 +153,9 @@ pub struct Store {
     /// Whether edits and retractions go with Room/send `silent`
     /// ([`Store::set_silent_edits`]).
     silent_edits: std::sync::atomic::AtomicBool,
+    /// Whether user actions queue self-state ops
+    /// ([`Store::self_room_live`]).
+    pub(crate) self_room_live: std::sync::atomic::AtomicBool,
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
@@ -180,7 +183,9 @@ impl Store {
         let state_lock = agent.state_lock();
         let stream_wake = agent.stream_wake();
         let provider = agent.provider_handle();
+        let self_room_live = agent.self_room_enabled() && agent.self_room().is_some();
         Self {
+            self_room_live: std::sync::atomic::AtomicBool::new(self_room_live),
             state_lock,
             stream_wake,
             provider,

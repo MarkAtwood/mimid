@@ -606,6 +606,96 @@ async fn read_rules_delete_the_receivers_copy_only() {
     assert_eq!(pair.alice.next_expiry(), None);
 }
 
+/// Decision mimid-1wgh.225, docs/design/self-room.md §2.4 and §5.3: a
+/// read mark from another of bob's devices reads, at its read time, every
+/// message of the room at or below it, which burns a burn-on-read message
+/// held here; one that arrives later at or below the mark is read on
+/// arrival, and a burn-on-read one is never stored, so no front end is
+/// told of it. A message above the mark arrives unread. The mark is
+/// applied directly, as the self room would apply it once reads are shared
+/// (plan step 9, bead mimid-7n7n.23.9).
+///
+/// Oracle: the mark names the message by the `accepted_at` and MIMI
+/// MessageId of alice's own copy, as another device of bob's would have
+/// them from the hub, not by anything of bob's store.
+#[tokio::test]
+async fn a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it() {
+    use mimid_agent_store::self_state::codec::{Op, Read, Version};
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let pair = pair(&server, dir.path()).await;
+    let burn = MessageExpiry {
+        burn_on_read: true,
+        ..MessageExpiry::default()
+    };
+    let after = MessageExpiry {
+        expires_after_read_seconds: Some(3_600),
+        ..MessageExpiry::default()
+    };
+    // Held here before the mark.
+    send(&pair, "held burn", burn).await;
+    let held = sync_until_stored(&pair.bob, &pair.changes, "held burn").await;
+    // Sent before the mark, not yet here.
+    send(&pair, "late burn", burn).await;
+    let late_after_a = send(&pair, "late after", after).await;
+    let (accepted_at, message_id, room) = {
+        let state = pair.alice.state();
+        let marked = &state.messages[&late_after_a];
+        (
+            marked.accepted_at,
+            marked.mimi_id.expect("a message id").0,
+            state.rooms[&pair.room_a].uri.clone(),
+        )
+    };
+    let read_at = now_ms();
+    let seq = pair.bob.last_seq();
+    let merged = pair.bob.apply_self_state(
+        Version {
+            accepted_at: 1,
+            message_id: mimi_content::MessageId([9; 32]),
+        },
+        &[Op::Read(Read {
+            room,
+            accepted_at,
+            message_id: mimi_content::MessageId(message_id),
+            read_at,
+        })],
+    );
+    assert_eq!(merged.applied.len(), 1, "{merged:?}");
+    pair.bob.save().await.unwrap();
+    assert!(!pair.bob.state().messages.contains_key(&held), "burned");
+    assert_eq!(
+        published_since(&pair.bob, seq),
+        [Change::MessageExpired(held.clone())]
+    );
+
+    // Above the mark.
+    send(&pair, "above burn", burn).await;
+    let seq = pair.bob.last_seq();
+    let above = sync_until_stored(&pair.bob, &pair.changes, "above burn").await;
+    assert_eq!(pair.bob.state().messages[&above].read_at, None, "unread");
+    assert_eq!(key_of(&pair.bob, "late burn"), None, "never stored");
+    let late_after = key_of(&pair.bob, "late after").expect("stored");
+    assert_eq!(
+        pair.bob.state().messages[&late_after].read_at,
+        Some(read_at),
+        "read on arrival, at the mark's read time"
+    );
+    assert_eq!(pair.bob.next_expiry(), Some(read_at + 3_600_000));
+    // Front ends were told of the two stored, and of nothing else.
+    let added: Vec<Change> = published_since(&pair.bob, seq)
+        .into_iter()
+        .filter(|c| matches!(c, Change::MessageAdded(_) | Change::MessageExpired(_)))
+        .collect();
+    assert_eq!(
+        added,
+        [
+            Change::MessageAdded(late_after),
+            Change::MessageAdded(above)
+        ]
+    );
+}
+
 /// §7.22, decision mimid-1wgh.84: what alice's agent sends, decoded from
 /// the MLS application data bob's agent receives. A read rule alone is
 /// the standard relative `expires` (mimi-content-10 §4.1), `[true, 0]`

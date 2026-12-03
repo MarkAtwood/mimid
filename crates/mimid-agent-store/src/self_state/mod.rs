@@ -6,14 +6,18 @@
 //! is the rules of §5 that fold it into one device's registers, which the
 //! store keeps in its database ([`crate::db::write_self_state`]).
 //! [`receive`] takes the messages of the self room out of the record path
-//! and merges them (§4.2, §6.3).
+//! and merges them (§4.2, §6.3); [`apply`] applies what the merge took to
+//! the records, as the user's own action would, without sending it back
+//! (§5.3). [`queue`] takes this device's own changes to the self room
+//! (§5.3, §6.2).
 //!
 //! # Limitations
 //!
-//! - A merged entry changes only the table: applying it to the store's
-//!   records, and sending ops, are plan step 7 (bead mimid-7n7n.23.7);
-//!   snapshots and two self rooms are step 8.
+//! - Snapshots and two self rooms are plan step 8 (bead
+//!   mimid-7n7n.23.8); read sharing, step 9 (bead mimid-7n7n.23.9).
 
+pub mod apply;
 pub mod codec;
 pub mod merge;
+pub mod queue;
 pub mod receive;

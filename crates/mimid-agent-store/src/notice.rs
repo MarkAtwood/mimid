@@ -26,6 +26,10 @@
 //!   reaction or retraction that the agent queued was refused by the hub
 //!   when sent again, and is undone here ([`crate::queued`]; bead
 //!   mimid-7n7n.30).
+//! - The self-state-full notice: changes to blocks, contact names or read
+//!   positions from the user's other devices were not kept, because the
+//!   self-state table holds the most it may and none of it can be evicted
+//!   ([`crate::self_state::apply`]; decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -380,6 +384,27 @@ pub fn no_user_identity(name: &str) -> String {
     format!(
         "{name} has no did:webvh identity, so there is nothing per-user to verify. Verify each \
          of {name}'s devices by its fingerprint instead."
+    )
+}
+
+/// The [`MessageRef`] of the self-state-full notice: the first 10 octets
+/// of SHA-256 over its label, ended by a NUL. One key, so the notice is
+/// stored once while it is kept, however many merges refuse an entry;
+/// deleted, it comes again at the next refusal. INVENTED, NOT FROM SPEC
+/// (bead mimid-7n7n.23.7).
+#[must_use]
+pub fn self_state_full_notice_ref() -> MessageRef {
+    hashed_ref(&["mimid self-state-full notice"])
+}
+
+/// The text of the self-state-full notice.
+#[must_use]
+pub fn self_state_full_notice() -> String {
+    format!(
+        "Notice from your mimid agent: a change to your blocks, contact names or read \
+         positions made on another of your devices was not kept on this device, which \
+         already holds the most it can ({}). Changes to what it holds still apply.",
+        crate::self_state::merge::MAX_SELF_STATE_ENTRIES
     )
 }
 

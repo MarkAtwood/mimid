@@ -272,3 +272,53 @@ async fn a_forgotten_device_leaves_the_self_room() {
     assert_eq!(left[0].signature_key, a1.signature_public_key());
     assert!(a1.is_self_room(&room).unwrap(), "still the self room");
 }
+
+/// self-room.md §4.1, decision mimid-1wgh.246 item 1: a pass in which a
+/// room failed to join makes no self room, since the room that failed may
+/// be the self room another device made. Here the room is one alice
+/// accepted on a1 whose GroupInfo still carries a1's leave proposals,
+/// which bob, the one member who could commit them, has not read: the hub
+/// refuses an external Commit then, so a2's join of it fails, and fails
+/// again at the next pass (carried from step 6; bead mimid-7n7n.23.7).
+#[tokio::test]
+async fn a_failed_join_in_the_pass_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut a1 = device(&server, ALICE, dir.path(), "a1").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let room = a1.host_room(&HostOptions::named("busy")).await.unwrap();
+    a1.invite(&room, BOB).await.unwrap();
+    let number = common::poll_until(&mut bob, &server, |e| match e {
+        mimid_agent_core::Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob.join(number).unwrap(), room);
+    // a1, with the self room off, records the room accepted and makes
+    // no self room.
+    assert_eq!(a1.join_own_rooms().await.unwrap(), Default::default());
+    assert_eq!(
+        accepted_rooms(&server, ALICE).await,
+        std::slice::from_ref(&room)
+    );
+    // Proposals bob would commit if he read them.
+    a1.leave(&room).await.unwrap();
+
+    let mut a2 = second_device(&server, dir.path(), true).await;
+    for pass in 0..2 {
+        let outcome = a2.join_own_rooms().await.unwrap();
+        assert!(
+            outcome.failed.iter().any(|(r, _)| *r == room),
+            "pass {pass}: {outcome:?}"
+        );
+        assert_eq!(outcome.self_room_created, None, "pass {pass}");
+        assert!(a2.rooms().is_empty(), "pass {pass}");
+        assert_eq!(a2.self_room(), None, "pass {pass}");
+    }
+    assert_eq!(
+        accepted_rooms(&server, ALICE).await,
+        std::slice::from_ref(&room),
+        "no self room was made, so none is recorded"
+    );
+}

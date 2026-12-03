@@ -242,7 +242,11 @@ fn delivery_json(message: &record::Message) -> Map<String, Value> {
 }
 
 /// The ChatContact properties the store owns after the contact is made.
-const CONTACT_PROJECTED: [&str; 3] = ["did", "didChangedAt", "reachable"];
+/// `displayName` and `blocked` are the user's own, written by
+/// `ChatContact/set` into the record; the record is also changed by the
+/// user's other devices through the self room (docs/design/self-room.md
+/// §5.3; bead mimid-7n7n.23.7), so they are written back from it.
+const CONTACT_PROJECTED: [&str; 5] = ["did", "didChangedAt", "reachable", "displayName", "blocked"];
 
 /// The ReadPosition properties the store owns after it is made.
 const POSITION: [&str; 2] = ["lastReadMessageId", "lastReadAt"];
@@ -666,8 +670,8 @@ impl JmapExt {
     }
 
     /// A person record as its ChatContact: made when `added` and absent,
-    /// else its `did`, `didChangedAt` and `reachable` written where they
-    /// differ.
+    /// else its `did`, `didChangedAt`, `reachable`, `displayName` and
+    /// `blocked` written where they differ.
     async fn project_person(&self, store: &Store, key: &str, added: bool) -> Result<(), SyncError> {
         let Some(person) = store.state().people.get(key).cloned() else {
             return Ok(());
@@ -678,6 +682,8 @@ impl JmapExt {
             "did": person.did,
             "didChangedAt": person.did_changed_at.map(utc_date),
             "reachable": crate::render::reachable(&person),
+            "displayName": person.display_name,
+            "blocked": person.blocked,
         });
         match existing {
             None if added => {
