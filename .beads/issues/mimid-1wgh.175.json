@@ -10,8 +10,7 @@
   "created_by": "Mark Atwood",
   "updated_at": "2026-11-30T01:08:51.413228631Z",
   "labels": [
-    "wg",
-    "human"
+    "wg"
   ],
   "dependencies": [
     {
