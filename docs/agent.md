@@ -175,6 +175,17 @@ The client logs in with a credential (the token in `<state_dir>/agent-token`, or
 
 Failed logins are never locked out, but after 5 failures from one address in 10 minutes (20 from loopback; IPv6 counted per /64) each further failure is answered after a delay, 1 second doubling to 30, until a login from that address succeeds. At most 32 connections that have not logged in are open at once, 8 per address, and each must log in within 30 seconds.
 
+**Verifying contacts on IRC.** Your provider says which device belongs to whom; verifying checks that yourself, with the contact, in person or on a call you trust (docs/design/identity-trust.md). All of it is through the service nick:
+
+- `/msg mimid identity <nick>` shows what can be compared. If you both have did:webvh, a 60-digit comparison code in three rows; if only they do, their 30 digits, labelled *"Verifies bob only. bob can't verify you until you set up did:webvh."*; if they have none, that there is nothing per-user to verify. Then each of their devices: its 30-digit fingerprint, credential and trust. `identity` on yourself shows your own half, which is what a contact compares.
+- Once the code matches what they read from their own agent, type the line `identity` printed: `/msg mimid verify <nick> code <check>`. The check is five digits of that code, so a `verify` can only confirm a code you were shown: if their identity changed after you looked, the check no longer matches and nothing is verified. `verify <nick>` alone only tells you to compare first.
+- `/msg mimid verify <nick> <digits>` verifies one device: the first five or more digits of its fingerprint, as `devices <nick>` shows it. If several of their devices start the same, give more.
+- `/msg mimid unverify <nick>` and `/msg mimid unverify <nick> <digits>` take a verification back.
+- When a contact's did:webvh identity changes, a notice says so and names the line to accept it unverified: `/msg mimid accept <nick> <scid>`. Verifying the new code accepts it too. `/msg mimid accept <nick> basic` accepts a contact who now has no did:webvh at all: it warns first, because that is exactly what a provider impersonating them would look like, and acts only as `accept <nick> basic confirm`.
+- `/msg mimid devices` lists your own devices with their fingerprints, for a contact to compare.
+
+A message from a device that contradicts something starts with a mark: `[changed identity] ` (it breaks the identity pinned for its sender), `[certificate unverified] ` (its x509 chain does not validate) or `[unverified device] ` (you verified this person, and not this device). A client with `message-tags` also gets every received message's trust as the tag `reviewcommit.com/trust` (`changed`, `certificateUnverified`, `verified`, `unverified`, `pinned`, `certified` or `provider`). Both are what the message arrived with: verifying later does not change lines already shown, or history fetched again.
+
 ### `[tailnet]`
 
 Tailnet identity: a connection from a Tailscale node this agent recognises needs no password, because the connection itself is the login (docs/design/frontend-auth.md §4.6). **Off by default.** It applies to IRC only — the HTTP endpoint keeps its credential on purpose, see below.

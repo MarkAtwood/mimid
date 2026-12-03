@@ -21,9 +21,14 @@
 //! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) |
 //! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) |
 //! | `call <#channel> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) |
-//! | `devices` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; draft-atwood-jmap-chat-mimi-00 §Clients) |
+//! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; draft-atwood-jmap-chat-mimi-00 §Clients), each with its fingerprint; or a contact's, with fingerprint, credential and trust (`crate::identity`) |
 //! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) |
-//! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, or that they have none, which means their provider's word is all there is |
+//! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust (`crate::identity`) |
+//! | `verify <user> code <check>` | verifies the person, `<check>` being the digits `identity` printed in the line to type, so only a code the user was shown can be confirmed (`crate::identity`, "Verifying what was shown") |
+//! | `verify <user> <digits>` | verifies the device whose fingerprint starts with `<digits>`, at least five; an ambiguous prefix is refused |
+//! | `unverify <user> [<digits>]` | the reverse of either |
+//! | `accept <user> <scid>` | accepts the did:webvh identity the contact presents in place of the pinned one (`Store::accept_identity`) |
+//! | `accept <user> basic [confirm]` | warns; with `confirm`, accepts the contact without a did:webvh identity (decision mimid-1wgh.210) |
 //! | `rooms` | the user's rooms, by the channel name this client knows them under, with their state: in, leaving, or left |
 //! | `version` | this front end's version |
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) |
@@ -111,7 +116,8 @@ pub(crate) const HELP: &[&str] = &[
     "                read; your own copy stays; other software keeps it",
     "  call #channel <url> [<description>]  send a call to join; the URL",
     "                must be https:// or wss://",
-    "  devices       list your devices (the clients bound to your account)",
+    "  devices [<user>]  list your devices (the clients bound to your account)",
+    "                or a contact's, each with its fingerprint",
     "  forget-device <id>  forget a lost device: it is unbound and removed from your rooms",
     "  passwords     list your app passwords and the agent token",
     "  tailnet       whether tailnet identity is on, the nodes it has let in",
@@ -120,7 +126,16 @@ pub(crate) const HELP: &[&str] = &[
     "  password add <name>  make an app password for a device; shown once",
     "  password revoke <name>  revoke one; its connections close",
     "  identity <user>  show what is known of a user's identity: their",
-    "                did:webvh DID if they have one, and when it last changed",
+    "                did:webvh DID, the comparison code to read with them in",
+    "                person or on a call you trust, and their devices",
+    "  verify <user> code <check>  confirm the code matched: identity prints",
+    "                the exact line, so only a code you were shown is confirmed",
+    "  verify <user> <digits>  confirm a device: the first five or more",
+    "                digits of its fingerprint",
+    "  unverify <user> [<digits>]  take back a verification",
+    "  accept <user> <scid>  accept the new did:webvh identity a contact",
+    "                presents; accepting is not verifying",
+    "  accept <user> basic  accept a contact without did:webvh: warns first",
     "  rooms         list your rooms and their state, this client's channels",
     "                and the ones you have left included",
     "  version       this agent's version",
@@ -261,71 +276,29 @@ impl Session {
             ("allow" | "deny", None) => {
                 self.service_says(&format!("usage: {command} <nick, user URI or name@domain>"));
             }
-            // §7.15's forms, and the Person record's DID: nothing else in
-            // IRC shows who a user is cryptographically. `did_changed_at`
-            // is what an identity-change notice is about, so it is shown.
-            ("identity", Some(name)) => {
-                let Who::User(user) = self.who_or_address(name) else {
-                    self.service_says(&format!(
-                        "{name} is no nick here; give the user URI (mimi://<domain>/u/<name>) or <name>@<domain>"
-                    ));
-                    return;
-                };
-                // Yourself is the first thing anyone asks, and there is
-                // no Person record for the user themself: the store makes
-                // those for others it has seen.
-                if user == self.shared.store.user() {
-                    self.service_says(&format!("{user} is you"));
-                    self.service_says("  your own devices and keys: devices");
-                    return;
-                }
-                let person = self
-                    .shared
-                    .store
-                    .state()
-                    .people
-                    .values()
-                    .find(|p| p.user == user)
-                    .cloned();
-                match person {
-                    None => {
-                        self.service_says(&format!("{user}: nobody of that name is known here yet"))
-                    }
-                    Some(person) => {
-                        self.service_says(&format!("{}:", person.user));
-                        if let Some(name) = &person.display_name {
-                            self.service_says(&format!("  name you gave them: {name}"));
-                        }
-                        match &person.did {
-                            Some(did) => {
-                                self.service_says(&format!("  did:webvh: {did}"));
-                                match person.did_changed_at {
-                                    Some(at) => self.service_says(&format!(
-                                        "  that DID last changed at {}",
-                                        crate::render::server_time(at)
-                                    )),
-                                    None => self.service_says(
-                                        "  that DID has not changed since first seen",
-                                    ),
-                                }
-                            }
-                            // The default, and the weakness worth saying
-                            // out loud: a BasicCredential is the
-                            // provider's word for who this is.
-                            None => self.service_says(
-                                "  no did:webvh DID: their provider vouches for this name, \
-                                 nothing more",
-                            ),
-                        }
-                        self.service_says(&format!(
-                            "  first seen at {}",
-                            crate::render::server_time(person.first_seen)
-                        ));
-                    }
-                }
-            }
+            // §7.15's forms, the Person record's DID, and what can be
+            // verified of them (the `identity` module).
+            ("identity", Some(name)) => self.identity_command(name).await,
             ("identity", None) => {
                 self.service_says("usage: identity <nick, user URI or name@domain>");
+            }
+            ("verify" | "unverify" | "accept", Some(name)) => {
+                let rest: Vec<&str> = words.collect();
+                match command.as_str() {
+                    "verify" => self.verify_command(name, &rest).await,
+                    "unverify" => self.unverify_command(name, &rest).await,
+                    _ => self.accept_identity(name, &rest).await,
+                }
+            }
+            ("verify", None) => self.service_says(
+                "usage: verify <nick> code <check>, or verify <nick> <fingerprint digits>; \
+                 identity <nick> shows the line to type",
+            ),
+            ("unverify", None) => {
+                self.service_says("usage: unverify <nick> [<fingerprint digits>]")
+            }
+            ("accept", None) => {
+                self.service_says("usage: accept <nick> <scid>, or accept <nick> basic");
             }
             // A room the user has left, or is leaving, keeps its record
             // and its channel in the client, so the state is worth
@@ -513,23 +486,7 @@ impl Session {
                     ),
                 }
             }
-            ("devices", _) => {
-                let devices = self.store().devices().await;
-                match devices {
-                    Ok(devices) if devices.is_empty() => self.service_says("no devices"),
-                    Ok(devices) => {
-                        for device in devices {
-                            let this = if device.this_device {
-                                " (this device)"
-                            } else {
-                                ""
-                            };
-                            self.service_says(&format!("device {}{this}", device.id));
-                        }
-                    }
-                    Err(error) => self.service_says(&format!("devices failed: {error}")),
-                }
-            }
+            ("devices", name) => self.devices_command(name).await,
             ("forget-device", Some(id)) => {
                 let forgotten = self.store().forget_device(id).await;
                 match forgotten {
