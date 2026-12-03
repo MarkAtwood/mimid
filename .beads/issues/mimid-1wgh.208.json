@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.208",
+  "title": "Decision: message trust is a snapshot at arrival; live trust lives on the device record",
+  "description": "identity-trust.md §5.3. Message.senderTrust is stamped at arrival and never rewritten; Message.senderClient names the device whose record holds current trust. Not taken: rewriting messages when a device's trust changes (one verification could rewrite thousands of messages; IRC cannot rewrite shown lines). When JMAP text is drafted it says clients SHOULD prefer the device's current trust for display (Mark Q4: A).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:27:09.279957054Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:27:11.952341958Z",
+  "closed_at": "2026-12-03T06:27:11.952341958Z",
+  "close_reason": "Mark 2026-12-02, identity-trust plan approval (mimid-7n7n.10).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.208",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:27:10.874088413Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

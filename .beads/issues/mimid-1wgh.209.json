@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.209",
+  "title": "Decision: new-device notice rules",
+  "description": "identity-trust.md §5.4. A NewDevice notice when a person who already has a stored device shows a never-seen key with a basic or x509 binding. No notice to contacts for a did:webvh device the pinned log authorizes; but the OWNER is always told when a device is added to their own identity, did:webvh included -- 'a new device was added to your identity; if this wasn't you, your identity key may be compromised' (Mark Q3: C). First devices seen for a person: no notice. Notices go to the local-only mimid chat (decision mimid-1wgh.202), stopgap the most recently active room.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:27:15.765506678Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:27:19.884082417Z",
+  "closed_at": "2026-12-03T06:27:19.884082417Z",
+  "close_reason": "Mark 2026-12-02, identity-trust plan approval (mimid-7n7n.10).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.209",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:27:17.658048194Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

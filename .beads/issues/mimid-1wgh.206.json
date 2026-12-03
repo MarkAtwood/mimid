@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.206",
+  "title": "Decision: comparison code and device fingerprint construction (INVENTED, NOT FROM SPEC)",
+  "description": "docs/design/identity-trust.md §3. Signal's fingerprint arithmetic (libsignal fingerprint.rs: 5200 iterations of SHA-512 over version||key||identifier||key, 30 digits per side, halves sorted, 12 groups of 5). mimid inputs: version 0x6D01 for the per-user code over each side's did:webvh SCID as its 46 ASCII octets (base58btc text) and normalized user URI; version 0x6D02 for the device fingerprint over the TLS-encoded SignaturePublicKey and user URI, 30 digits. Readings not taken: decoded multihash bytes for the SCID; hex fingerprints (purple-mimi.md §8.12). Mark: the recipe goes into draft-atwood-mls-didwebvh-credential (step 9).",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:26:59.486274588Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:26:59.798077334Z",
+  "closed_at": "2026-12-03T06:26:59.798077334Z",
+  "close_reason": "Mark 2026-12-02, identity-trust plan approval (mimid-7n7n.10).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.206",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:26:59.571757037Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

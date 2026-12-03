@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.210",
+  "title": "Decision: accepting a changed identity, downgrade included",
+  "description": "identity-trust.md §4.3. Agent::accept_identity re-pins only to a SCID the agent actually saw presented (recorded at invite refusal). Verifying a changed contact also accepts the new SCID. 'accept \u003cuser\u003e basic' -- accepting a pinned did:webvh contact now presenting only BasicCredential -- is allowed as an explicit command with a warning that this is the provider-impersonation case the pin guards against (Mark Q5: A). Not taken: refusing it (forget-person only); requiring a device fingerprint.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:27:22.467463642Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:27:24.733121472Z",
+  "closed_at": "2026-12-03T06:27:24.733121472Z",
+  "close_reason": "Mark 2026-12-02, identity-trust plan approval (mimid-7n7n.10).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.210",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:27:23.306674152Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
