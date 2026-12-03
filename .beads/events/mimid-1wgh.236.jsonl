@@ -1,2 +1,4 @@
 {"id":"01a23d68-7e59-74ff-bb88-58a988758ccb","issue_id":"mimid-1wgh.236","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-03T19:36:27.993328545Z"}
 {"id":"01a23d68-7e5d-74db-9827-cc9f10c008eb","issue_id":"mimid-1wgh.236","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-03T19:36:27.997323269Z"}
+{"id":"01a23d72-4733-7e2e-977b-73cb3c5c83f4","issue_id":"mimid-1wgh.236","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark 2026-12-03: B, SELF_STATE_PAD_BUCKET = 2048 octets (a one-room and a ten-room read message land in one bucket; well under maxMlsObjectSize per RFC 9420 §15.1).","created_at":"2026-12-03T19:47:09.235931927Z"}
+{"id":"01a23d72-4808-7939-937c-57b384f6db2d","issue_id":"mimid-1wgh.236","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-03T19:47:09.448606384Z"}
