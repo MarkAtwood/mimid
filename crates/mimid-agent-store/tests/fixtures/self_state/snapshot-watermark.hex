@@ -1,0 +1,28 @@
+; [1, [1, [[1764806405000, h'0133...33', [1, "mimi://a.example/u/eve", false, null]]],
+;      [1764806301000, h'0122...22']]]
+; A snapshot with the optional eviction watermark (decisions
+; mimid-1wgh.239, mimid-1wgh.241).
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  83                                            ;   body: array(3)
+    01                                          ;     kind: unsigned(1), Snapshot
+    81                                          ;     entries: array(1)
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6a8ab88                     ;         accepted_at: 1764806405000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          33333333333333333333333333333333      ;           16 octets 33
+          333333333333333333333333333333        ;           15 octets 33
+        84                                      ;         entry: Contact, array(4)
+          01                                    ;           kind: unsigned(1)
+          76                                    ;           user: text(22)
+            6d696d693a2f2f612e6578616d706c652f752f657665
+                                                ;             "mimi://a.example/u/eve"
+          f4                                    ;           present: false
+          f6                                    ;           name: null
+    82                                          ;     watermark: Version, array(2)
+      1b 0000019ae6a71548                       ;       accepted_at: 1764806301000
+      58 20                                     ;       message_id: bytes(32)
+        01                                      ;         hash algorithm 1
+        22222222222222222222222222222222        ;         16 octets 22
+        222222222222222222222222222222          ;         15 octets 22

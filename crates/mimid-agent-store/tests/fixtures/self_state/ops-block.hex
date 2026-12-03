@@ -1,0 +1,13 @@
+; [1, [0, [[0, "mimi://a.example/u/bob", true]]]]
+; docs/design/self-room.md §6.2: an Ops message with one Block.
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    00                                          ;     kind: unsigned(0), Ops
+    81                                          ;     ops: array(1)
+      83                                        ;       Block: array(3)
+        00                                      ;         kind: unsigned(0)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;           "mimi://a.example/u/bob"
+        f5                                      ;         blocked: true

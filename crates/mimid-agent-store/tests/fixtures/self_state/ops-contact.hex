@@ -1,0 +1,22 @@
+; [1, [0, [[1, "mimi://a.example/u/bob", true, "Bob"],
+;          [1, "mimi://a.example/u/eve", false, null]]]]
+; A rename and a forget (the "absent" tombstone, §5.2).
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    00                                          ;     kind: unsigned(0), Ops
+    82                                          ;     ops: array(2)
+      84                                        ;       Contact: array(4)
+        01                                      ;         kind: unsigned(1)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;           "mimi://a.example/u/bob"
+        f5                                      ;         present: true
+        63 426f62                               ;         name: text(3) "Bob"
+      84                                        ;       Contact: array(4)
+        01                                      ;         kind: unsigned(1)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f657665
+                                                ;           "mimi://a.example/u/eve"
+        f4                                      ;         present: false
+        f6                                      ;         name: null

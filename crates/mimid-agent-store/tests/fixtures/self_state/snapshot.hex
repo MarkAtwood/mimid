@@ -1,0 +1,73 @@
+; [1, [1, [
+;   [1764806300000, h'0111...11', [0, "mimi://a.example/u/bob", true]],
+;   [1764806301000, h'0122...22',
+;    [1, "mimi://a.example/u/bob", true, "Al​ice‮"]],
+;   [1764806405000, h'0133...33',
+;    [2, "mimi://a.example/r/team", 1764806400123, h'01aa...aa', 1764806405000]],
+;   [1764806405000, h'0144...44', [9, "x"]]
+; ]]]
+; A snapshot with one entry of each kind (§4.5, §6.2). Each MessageId is
+; 01 then 31 copies of one octet. The name holds a zero-width space
+; (U+200B, e2 80 8b) and a right-to-left override (U+202E, e2 80 ae),
+; which the codec passes through. The last two entries share a
+; millisecond; the MessageId breaks the tie (§5.1). No watermark.
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    01                                          ;     kind: unsigned(1), Snapshot
+    84                                          ;     entries: array(4)
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6a71160                     ;         accepted_at: 1764806300000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          11111111111111111111111111111111      ;           16 octets 11
+          111111111111111111111111111111        ;           15 octets 11
+        83                                      ;         entry: Block, array(3)
+          00                                    ;           kind: unsigned(0)
+          76                                    ;           user: text(22)
+            6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;             "mimi://a.example/u/bob"
+          f5                                    ;           blocked: true
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6a71548                     ;         accepted_at: 1764806301000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          22222222222222222222222222222222      ;           16 octets 22
+          222222222222222222222222222222        ;           15 octets 22
+        84                                      ;         entry: Contact, array(4)
+          01                                    ;           kind: unsigned(1)
+          76                                    ;           user: text(22)
+            6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;             "mimi://a.example/u/bob"
+          f5                                    ;           present: true
+          6b                                    ;           name: text(11)
+            416c                                ;             "Al"
+            e2808b                              ;             U+200B ZERO WIDTH SPACE
+            696365                              ;             "ice"
+            e280ae                              ;             U+202E RIGHT-TO-LEFT OVERRIDE
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6a8ab88                     ;         accepted_at: 1764806405000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          33333333333333333333333333333333      ;           16 octets 33
+          333333333333333333333333333333        ;           15 octets 33
+        85                                      ;         entry: Read, array(5)
+          02                                    ;           kind: unsigned(2)
+          77                                    ;           room: text(23)
+            6d696d693a2f2f612e6578616d706c652f722f7465616d
+                                                ;             "mimi://a.example/r/team"
+          1b 0000019ae6a8987b                   ;           accepted_at: 1764806400123
+          58 20                                 ;           message_id: bytes(32)
+            01                                  ;             hash algorithm 1
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa    ;             16 octets aa
+            aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa      ;             15 octets aa
+          1b 0000019ae6a8ab88                   ;           read_at: 1764806405000
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6a8ab88                     ;         accepted_at: 1764806405000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          44444444444444444444444444444444      ;           16 octets 44
+          444444444444444444444444444444        ;           15 octets 44
+        82                                      ;         entry: UnknownOp, array(2)
+          09                                    ;           kind: unsigned(9)
+          61 78                                 ;           text(1) "x"

@@ -92,6 +92,7 @@ pub mod record;
 pub mod report;
 pub mod retry;
 pub mod runner;
+pub mod self_state;
 pub mod service;
 mod state;
 mod store;
