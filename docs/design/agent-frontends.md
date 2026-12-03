@@ -2844,10 +2844,14 @@ Added on 2026-11-20:
       is unreachable; and this pass has no second call site on an event,
       because no event reports the membership change for this device's
       own Commit on its first attempt, which is exactly the `kick` above.
-      `Change::PersonChanged` is published whenever the count moves. The
-      JMAP projection does not render the field, so today only IRC shows
-      it; bead mimid-1wgh.148 holds the JMAP side, and mimid-1wgh.149 the one gap the
-      epoch gate has (a room forgotten here moves no epoch).
+      `Change::PersonChanged` is published whenever the count moves. A
+      client is counted once, by its leaf's signature key, however many
+      shared groups it is in (bead mimid-1wgh.151). The JMAP projection
+      shows it as `ChatContact.reachable`, the count above zero, which
+      draft-atwood-jmap-chat-00 §ChatContact defines and forbids a
+      client to present as presence (bead mimid-1wgh.148); and
+      mimid-1wgh.149 holds the one gap the epoch gate has (a room
+      forgotten here moves no epoch).
     - **The list.** Per connection, on `Session`, keyed by the folded
       nick and never persisted, so a reconnect starts empty. Bounded by
       `monitor::MAX_MONITOR` = 100, which 005 advertises as the spec's

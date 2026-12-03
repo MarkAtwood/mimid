@@ -716,7 +716,15 @@ pub struct Person {
     /// kick leaves a participant in. It does not say they are away, and a
     /// non-zero count does not say anyone is reading. A user who shares
     /// no room is `Some(0)`. `None` means no sync has counted yet, and is
-    /// read as nothing known rather than as zero.
+    /// read as nothing known rather than as zero. A client is counted
+    /// once, by its leaf's signature key, however many shared groups it
+    /// is a leaf of (bead mimid-1wgh.151).
+    ///
+    /// Both front ends read it: the IRC front end as MONITOR's 730 and
+    /// 731, and the JMAP front end as `ChatContact.reachable`, `true` for
+    /// a count above zero and `false` otherwise, `None` included
+    /// (draft-atwood-jmap-chat-00 §ChatContact). Neither puts the count
+    /// itself on the wire.
     ///
     /// A projection of MLS state, as [`Person::did`] is, and no fresher
     /// than the last sync: between a Commit elsewhere and that sync the

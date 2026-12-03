@@ -180,7 +180,7 @@ const MESSAGE_CONTENT: [&str; 9] = [
 ];
 
 /// The ChatContact properties the store owns after the contact is made.
-const CONTACT_DID: [&str; 2] = ["did", "didChangedAt"];
+const CONTACT_PROJECTED: [&str; 3] = ["did", "didChangedAt", "reachable"];
 
 /// The ReadPosition properties the store owns after it is made.
 const POSITION: [&str; 2] = ["lastReadMessageId", "lastReadAt"];
@@ -510,16 +510,18 @@ impl JmapExt {
     }
 
     /// A person record as its ChatContact: made when `added` and absent,
-    /// else its `did` and `didChangedAt` written where they differ.
+    /// else its `did`, `didChangedAt` and `reachable` written where they
+    /// differ.
     async fn project_person(&self, store: &Store, key: &str, added: bool) -> Result<(), SyncError> {
         let Some(person) = store.state().people.get(key).cloned() else {
             return Ok(());
         };
         let id = Id::from(key);
         let existing = self.stored::<ChatContact>(&id).await?;
-        let did = json!({
+        let projected = json!({
             "did": person.did,
             "didChangedAt": person.did_changed_at.map(utc_date),
+            "reachable": crate::render::reachable(&person),
         });
         match existing {
             None if added => {
@@ -536,7 +538,7 @@ impl JmapExt {
             }
             None => {}
             Some(contact) => {
-                let patch = patch_of(&to_json(&contact)?, &did, &CONTACT_DID);
+                let patch = patch_of(&to_json(&contact)?, &projected, &CONTACT_PROJECTED);
                 if !patch.is_empty() {
                     self.inner
                         .update_object::<ChatContact>(

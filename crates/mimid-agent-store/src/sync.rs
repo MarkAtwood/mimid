@@ -103,7 +103,7 @@
 //!   keeping the agent until its message's record is in
 //!   (docs/design/agent-frontends.md §3 step 10, invariant I7).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mimi_content::{ExternalPart, MessageId};
 use mimid_agent_core::uri::normalized_uri;
@@ -1168,8 +1168,10 @@ impl Store {
 
     /// Sets each person's [`crate::record::Person::clients`] to how many
     /// of that user's clients are leaves of the MLS group of a room this
-    /// user shares with them: the reachability MONITOR reports
-    /// (docs/design/agent-frontends.md §7.39, decision mimid-1wgh.146).
+    /// user shares with them, each client counted once however many such
+    /// groups it is in: the reachability MONITOR reports and JMAP's
+    /// `ChatContact.reachable` shows (docs/design/agent-frontends.md
+    /// §7.39, decision mimid-1wgh.146).
     ///
     /// Two differences from `refresh_dids`, which walks the same rooms
     /// and the same leaves. A user absent from every room is set to `0`
@@ -1195,8 +1197,12 @@ impl Store {
     /// ([`mimid_agent_core::uri::normalized_uri`]). `refresh_dids`
     /// compares them raw, which bead mimid-1wgh.147 holds.
     pub(crate) fn refresh_clients(&self, agent: &Agent, changes: &mut Vec<Change>) {
-        // Normalized user URI -> leaves counted across every shared room.
-        let mut counted: BTreeMap<String, u32> = BTreeMap::new();
+        // Normalized user URI -> the signature keys of its leaves across
+        // every shared room: a device in five shared rooms is one client,
+        // not five (bead mimid-1wgh.151). The leaf index names a client
+        // only within its group; the signature key names it everywhere
+        // (draft-atwood-jmap-chat-mimi-00 §Clients).
+        let mut counted: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for room in agent.rooms() {
             if room.status == RoomStatus::Left || self.state().is_forgotten(&room.uri) {
                 continue;
@@ -1212,8 +1218,10 @@ impl Store {
                 if user == self.user {
                     continue;
                 }
-                let count = counted.entry(user).or_default();
-                *count = count.saturating_add(1);
+                counted
+                    .entry(user)
+                    .or_default()
+                    .insert(client.signature_key);
             }
         }
         let mut state = self.state();
@@ -1224,8 +1232,9 @@ impl Store {
             };
             let wanted = counted
                 .get(normalized_uri(&person.user).as_ref())
-                .copied()
-                .unwrap_or(0);
+                .map_or(0, |devices| {
+                    u32::try_from(devices.len()).unwrap_or(u32::MAX)
+                });
             if person.clients == Some(wanted) {
                 continue;
             }

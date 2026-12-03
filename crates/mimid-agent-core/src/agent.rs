@@ -1271,8 +1271,9 @@ impl Agent {
         }
     }
 
-    /// The leaves of an active room: each one's user and, for a `did_webvh`
-    /// leaf, its SCID (draft-atwood-mls-didwebvh-credential-01 §Negotiation:
+    /// The leaves of an active room: each one's user, its signature key
+    /// and, for a `did_webvh` leaf, its SCID
+    /// (draft-atwood-mls-didwebvh-credential-01 §Negotiation:
     /// "Applications SHOULD indicate to users which members are
     /// authenticated by a did_webvh credential").
     ///
@@ -5889,6 +5890,7 @@ fn unix_now() -> u64 {
 fn room_clients(member: &Member, identity: &Identity) -> Vec<RoomClient> {
     let scids: BTreeMap<u32, String> = member.did_webvh_members(identity).into_iter().collect();
     let dids: BTreeMap<u32, String> = member.did_webvh_member_dids(identity).into_iter().collect();
+    let mut keys: BTreeMap<u32, Vec<u8>> = member.member_signature_keys().into_iter().collect();
     member
         .members()
         .into_iter()
@@ -5897,6 +5899,7 @@ fn room_clients(member: &Member, identity: &Identity) -> Vec<RoomClient> {
             user: String::from_utf8_lossy(&user).into_owned(),
             scid: scids.get(&leaf).cloned(),
             did: dids.get(&leaf).cloned(),
+            signature_key: keys.remove(&leaf).unwrap_or_default(),
         })
         .collect()
 }
@@ -6475,6 +6478,7 @@ mod tests {
             user: user.to_owned(),
             scid: None,
             did: None,
+            signature_key: Vec::new(),
         };
         let before = [
             client(0, "mimi://a.example/u/alice"),

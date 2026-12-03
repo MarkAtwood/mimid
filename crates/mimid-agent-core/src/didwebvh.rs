@@ -94,6 +94,11 @@ pub struct RoomClient {
     /// document (`did:webvh:<SCID>:<domain>...`), which the draft says
     /// applications SHOULD display; `None` for a BasicCredential leaf.
     pub did: Option<String>,
+    /// The leaf's SignaturePublicKey octets, without the length prefix:
+    /// what names the client across rooms
+    /// (draft-atwood-jmap-chat-mimi-00 §Clients), where the leaf index
+    /// names it only within one.
+    pub signature_key: Vec<u8>,
 }
 
 /// What [`check_pin`] makes of a leaf presented for a contact.

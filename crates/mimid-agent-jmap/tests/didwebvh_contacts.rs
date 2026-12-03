@@ -2,7 +2,10 @@
 //! Chat (bead mimid-1wgh.4.81.27): bob's JMAP account shows alice's
 //! did:webvh DID on her ChatContact, none on carol's (BasicCredential), and
 //! when alice turns up with another SCID, one notice Message in the Chat of
-//! that room, however often the agent reports the change.
+//! that room, however often the agent reports the change. And the
+//! ChatContact's `reachable` (draft-atwood-jmap-chat-00 §ChatContact; bead
+//! mimid-1wgh.148): `true` for a contact with a device in a shared room,
+//! `false` for one with none, and never set by a client.
 //!
 //! Oracles:
 //!
@@ -331,4 +334,109 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     );
     bob.chat.sync().await.unwrap();
     assert_eq!(bob.messages(&second_chat).await.len(), 1, "one notice");
+}
+
+/// `ChatContact.reachable` (draft-atwood-jmap-chat-00 §ChatContact; bead
+/// mimid-1wgh.148): alice, with a device in a room bob shares with her,
+/// is `true`; dave, a contact bob made who shares no room with him, is
+/// `false`; and no `ChatContact/set` changes either.
+///
+/// Oracle: the group's leaves as bob's own agent has them
+/// (`Agent::clients`), not the store's count the property is rendered
+/// from.
+#[tokio::test]
+async fn reachable_is_a_device_in_a_shared_room_and_no_client_sets_it() {
+    const DAVE: &str = "mimi://a.example/u/dave";
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path(), "alice").await;
+    alice.publish_key_packages(1).await.unwrap();
+    let mut bob_agent = agent(&server, BOB, dir.path(), "bob").await;
+    bob_agent.publish_key_packages(1).await.unwrap();
+    let chat = Arc::new(AgentChat::new(
+        bob_agent,
+        Id::from("bob"),
+        Options::default().with_invites(InvitePolicy::Any),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    AgentChat::register(&chat, &mut dispatcher);
+    let bob = Bob {
+        chat,
+        dispatcher,
+        changes: server.changes.clone(),
+    };
+
+    let room = {
+        let mut agent = bob.chat.agent().lock().await;
+        let room = agent.host_room(&HostOptions::named("one")).await.unwrap();
+        agent.invite(&room, ALICE).await.unwrap();
+        room
+    };
+    let created = bob
+        .call(
+            "ChatContact/set",
+            json!({"create": {"d": {"identity": DAVE}}}),
+        )
+        .await;
+    let dave = created["created"]["d"]["id"].clone();
+    assert!(dave.is_string(), "{created}");
+    bob.chat.sync().await.unwrap();
+
+    let leaves = bob.chat.agent().lock().await.clients(&room).unwrap();
+    assert_eq!(leaves.iter().filter(|c| c.user == ALICE).count(), 1);
+    assert!(!leaves.iter().any(|c| c.user == DAVE));
+    let alice_contact = bob.contact(ALICE).await;
+    assert_eq!(alice_contact["reachable"], json!(true), "{alice_contact}");
+    let dave_contact = bob.contact(DAVE).await;
+    assert_eq!(dave_contact["reachable"], json!(false), "{dave_contact}");
+    let alice_id = alice_contact["id"].clone();
+
+    // An update carrying only `reachable` changes nothing and is refused.
+    let answer = bob
+        .call(
+            "ChatContact/set",
+            json!({"update": {
+                alice_id.as_str().unwrap(): {"reachable": false},
+                dave.as_str().unwrap(): {"reachable": true},
+            }}),
+        )
+        .await;
+    assert!(answer["updated"].is_null(), "{answer}");
+    for id in [&alice_id, &dave] {
+        assert!(
+            answer["notUpdated"][id.as_str().unwrap()]["type"].is_string(),
+            "{answer}"
+        );
+    }
+    // Beside a property a client may set, it is not written either.
+    let answer = bob
+        .call(
+            "ChatContact/set",
+            json!({"update": {
+                alice_id.as_str().unwrap(): {"reachable": false, "displayName": "A."},
+            }}),
+        )
+        .await;
+    assert!(answer["notUpdated"].is_null(), "{answer}");
+    // A create carrying it is refused, naming it.
+    let answer = bob
+        .call(
+            "ChatContact/set",
+            json!({"create": {"e": {"identity": "mimi://a.example/u/erin",
+                                     "reachable": true}}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notCreated"]["e"],
+        json!({"type": "invalidProperties", "properties": ["reachable"]}),
+        "{answer}"
+    );
+
+    // A sync after the writes changes nothing either.
+    bob.chat.sync().await.unwrap();
+    let alice_contact = bob.contact(ALICE).await;
+    assert_eq!(alice_contact["displayName"], json!("A."));
+    assert_eq!(alice_contact["reachable"], json!(true), "{alice_contact}");
+    assert_eq!(bob.contact(DAVE).await["reachable"], json!(false));
+    drop(alice);
 }

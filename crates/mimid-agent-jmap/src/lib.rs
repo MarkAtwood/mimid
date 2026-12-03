@@ -123,6 +123,15 @@
 //!   `mimid_agent_store::record::Sender::Agent`), and it is stored
 //!   once per room and change, however often the agent reports it.
 //!   INVENTED, NOT FROM SPEC: the notice and its text.
+//! - **Reachability** (draft-atwood-jmap-chat-00 §ChatContact; bead
+//!   mimid-1wgh.148): a ChatContact's `reachable` is `true` when at least
+//!   one of the user's clients is a leaf of the MLS group of a room this
+//!   user shares with them, and `false` otherwise, including before the
+//!   first sync has counted (`mimid_agent_store::record::Person::clients`,
+//!   the count IRC's `MONITOR` reports as 730 and 731). It is set again
+//!   whenever a room's epoch moves. The count itself is not shown.
+//!   crate-jmap's ChatContact has no field for it, so it travels in the
+//!   type's `extra`.
 //! - **Removed for lacking AppDataUpdate** (bead mimid-4lp4.4): when a
 //!   Commit that changes the `did_webvh` record removes a client whose
 //!   app lacks AppDataUpdate (`Event::RemovedWithoutAppDataUpdate`;
@@ -273,6 +282,19 @@
 //! - The identity notice is local to this account: it is not sent to the
 //!   room, and a client may show it as the user's own message. A notice is
 //!   kept until the client destroys it.
+//! - A client may show `ChatContact.reachable` as "online" and a user
+//!   read it as "here", as an IRC client does with 730. It is neither:
+//!   mimid cannot say whether anyone is at the other end, only whether
+//!   anything of theirs is in a shared group, and it is no fresher than
+//!   the last sync. The draft forbids a client to present it as
+//!   presence; nothing here can make one comply.
+//! - crate-jmap does not know `reachable` as server-set, so
+//!   `ChatContact/set` treats it as an unknown property rather than
+//!   with `invalidProperties`: `create` refuses it (it takes only
+//!   `identity`), an `update` carrying nothing else fails with
+//!   `invalidPatch`, and one carrying it beside `displayName` or
+//!   `blocked` drops it in silence. Either way the value is not
+//!   changed.
 //! - ChatContact `did` follows the rooms the agent is in; a user who
 //!   leaves every room keeps the last DID seen. Per-member did_webvh
 //!   status in a Chat (§Negotiation's SHOULD) waits for JMAP Chat
