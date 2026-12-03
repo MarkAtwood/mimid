@@ -1517,6 +1517,59 @@ async fn a_person_record_counts_the_clients_in_a_shared_group() {
     );
 }
 
+/// One device in two shared rooms is one client, not two (bead
+/// mimid-1wgh.151): `Person::clients` counts each device once, however
+/// many shared groups it is a leaf of. The one-room test above cannot
+/// tell that from a count of leaves across rooms.
+///
+/// Oracle: `Agent::clients` of each room, which is that group's leaves:
+/// alice has one leaf in each, and she has one device.
+#[tokio::test]
+async fn a_person_record_counts_a_device_once_across_shared_rooms() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(4)
+        .await
+        .unwrap();
+    let one = alice.host_room(&HostOptions::named("one")).await.unwrap();
+    alice.invite(&one, BOB).await.unwrap();
+    let two = alice.host_room(&HostOptions::named("two")).await.unwrap();
+    alice.invite(&two, BOB).await.unwrap();
+    let changes = server.changes.clone();
+
+    // Both rooms joined; the sync after that counts both groups.
+    until_store(&bob, &changes, |s| {
+        let state = s.state();
+        state.room_of_uri(&one).is_some() && state.room_of_uri(&two).is_some()
+    })
+    .await;
+    bob.sync().await.unwrap();
+
+    {
+        let agent = bob.agent().lock().await;
+        for room in [&one, &two] {
+            let leaves = agent
+                .clients(room)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.user == ALICE)
+                .count();
+            assert_eq!(leaves, 1, "alice's one leaf in {room}");
+        }
+    }
+    assert_eq!(
+        clients_of(&bob, ALICE),
+        Some(1),
+        "one device of alice's, a leaf of two shared groups"
+    );
+}
+
 /// A message from a blocked person is fetched, counted and not recorded
 /// (bead mimid-1wgh.155).
 ///

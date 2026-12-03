@@ -83,6 +83,17 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
+/// A ChatContact's `reachable` (draft-atwood-jmap-chat-00
+/// §ChatContact): a device of the person's is a leaf of the MLS group of
+/// a room the user shares with them ([`record::Person::clients`] above
+/// zero). A count no sync has taken yet is nothing known, which the
+/// draft makes `false`. Neither presence nor a count reaches the client:
+/// crate-jmap's ChatContact has no field for it, so it travels in the
+/// type's `extra`.
+pub(crate) fn reachable(person: &record::Person) -> bool {
+    person.clients.is_some_and(|n| n > 0)
+}
+
 fn date(ms: u64) -> UTCDate {
     UTCDate::from(utc_date(ms).as_str())
 }
@@ -395,6 +406,7 @@ impl Render<'_> {
             "didChangedAt".to_owned(),
             json!(person.did_changed_at.map(utc_date)),
         );
+        value.insert("reachable".to_owned(), json!(reachable(person)));
         Ok(object(normal::<ChatContact>(Value::Object(value))?))
     }
 
@@ -564,7 +576,7 @@ mod tests {
                 json!({"id": "P1", "identity": "mimi://a.example/u/alice",
                 "login": "mimi://a.example/u/alice", "firstSeenAt": "2026-11-20T01:45:00.000Z",
                 "lastSeenAt": "2026-11-20T01:46:00Z", "blocked": false,
-                "displayName": "Alice A."}),
+                "displayName": "Alice A.", "reachable": false}),
             ),
             (
                 "Chat",
