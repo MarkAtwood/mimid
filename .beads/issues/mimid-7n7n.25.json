@@ -3,31 +3,23 @@
   "title": "Cache comparison codes by their inputs",
   "description": "docs/design/identity-trust.md's comparison code is Signal's fingerprint arithmetic, 5,200 SHA-512 iterations per side, over fixed inputs (SCID, normalized user URI); the device fingerprint likewise over (signature key, user URI). Cache each side's 30-digit half keyed by exactly those inputs; it never needs invalidating, only bounding (named constant, LRU). Build with the identity-trust plan (mimid-7n7n.10). Mark 2026-12-02.",
   "notes": "Done in mimid-agent-core fingerprint::cache: process-wide LRU of halves keyed by (version, key as hashed, normalized user URI), CAPACITY 1024 (decision mimid-1wgh.219). user_half and device_fingerprint go through it, so store sync and actions, IRC and JMAP share it with no call-site change. Release timing: miss 1.64 ms, hit 0.82 us. Not closed: bd refuses while mimid-7n7n.10 is open.",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T03:27:21.567435275Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T17:31:23.212218675Z",
+  "updated_at": "2026-12-03T17:43:42.489286982Z",
   "started_at": "2026-12-03T16:55:31.924343648Z",
-  "lease_expires_at": "2026-12-03T17:00:31.924343648Z",
-  "heartbeat_at": "2026-12-03T16:55:31.924343648Z",
+  "closed_at": "2026-12-03T17:43:42.489286982Z",
+  "close_reason": "Built and merged (7b148ddf): fingerprint/cache.rs, CAPACITY 1024 (decision mimid-1wgh.219). The dependency on mimid-7n7n.10 meant 'build alongside', not 'blocked by'; removed with Mark's OK 2026-12-03.",
   "dependencies": [
     {
       "issue_id": "mimid-7n7n.25",
       "depends_on_id": "mimid-7n7n",
       "type": "parent-child",
       "created_at": "2026-12-03T03:27:21.724501346Z",
-      "created_by": "Mark Atwood",
-      "metadata": "{}"
-    },
-    {
-      "issue_id": "mimid-7n7n.25",
-      "depends_on_id": "mimid-7n7n.10",
-      "type": "blocks",
-      "created_at": "2026-12-03T03:27:22.228645676Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     }
