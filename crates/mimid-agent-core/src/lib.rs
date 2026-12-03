@@ -117,6 +117,11 @@
 //!   mimid-1wgh.4.81.23). Contacts are pinned by SCID per agent; a change
 //!   is reported as [`Event::IdentityChanged`] for a room the agent is in,
 //!   and refused when the agent itself adds the contact.
+//! - RFC 9420 §5.3 `x509`: see [`x509`]. Only with anchors
+//!   ([`Agent::support_x509`]); another member's certificate that does not
+//!   validate is reported as [`Event::CertificateUnverified`] for a room
+//!   the agent is in, and refused when the agent itself adds the user. No
+//!   revocation, and no `x509` credential of the agent's own.
 //! - Every proposal from another member is taken as that member's
 //!   protocol-07 §3.5 leave, and the remaining member of another user
 //!   with the lowest leaf index commits it. This crate sends no proposals
@@ -189,6 +194,7 @@ mod provider;
 mod state;
 mod stream;
 pub mod uri;
+pub mod x509;
 
 #[cfg(feature = "fail-points")]
 #[doc(hidden)]

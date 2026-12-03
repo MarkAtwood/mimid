@@ -95,6 +95,13 @@ pub(crate) enum Journaled {
         pinned: String,
         presented: Option<String>,
     },
+    CertificateUnverified {
+        room: String,
+        user: String,
+        certificate: String,
+        expired: bool,
+        problem: String,
+    },
     RemovedWithoutAppDataUpdate {
         room: String,
         user: String,
@@ -165,6 +172,19 @@ impl Journaled {
                 pinned,
                 presented,
             },
+            Event::CertificateUnverified {
+                room,
+                user,
+                certificate,
+                expired,
+                problem,
+            } => Self::CertificateUnverified {
+                room,
+                user,
+                certificate,
+                expired,
+                problem,
+            },
             Event::RemovedWithoutAppDataUpdate { room, user, epoch } => {
                 Self::RemovedWithoutAppDataUpdate { room, user, epoch }
             }
@@ -218,6 +238,19 @@ impl Journaled {
                 user,
                 pinned,
                 presented,
+            },
+            Self::CertificateUnverified {
+                room,
+                user,
+                certificate,
+                expired,
+                problem,
+            } => Event::CertificateUnverified {
+                room,
+                user,
+                certificate,
+                expired,
+                problem,
             },
             Self::RemovedWithoutAppDataUpdate { room, user, epoch } => {
                 Event::RemovedWithoutAppDataUpdate { room, user, epoch }
@@ -400,5 +433,26 @@ mod tests {
             );
             assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
         }
+    }
+
+    /// A `certificateUnverified` entry (module `crate::x509`), written by
+    /// hand in the journal's form, decodes to the event and encodes back to
+    /// the same bytes.
+    #[test]
+    fn certificate_unverified_entries_round_trip() {
+        let entry = r#"{"kind":"certificateUnverified","room":"mimi://a.example/r/one","user":"mimi://a.example/u/carol","certificate":"00ff","expired":true,"problem":"certificate 0 of the path has expired"}"#;
+        let journaled: Journaled = serde_json::from_str(entry).unwrap();
+        let event = journaled.event();
+        assert_eq!(
+            event,
+            Event::CertificateUnverified {
+                room: "mimi://a.example/r/one".to_owned(),
+                user: "mimi://a.example/u/carol".to_owned(),
+                certificate: "00ff".to_owned(),
+                expired: true,
+                problem: "certificate 0 of the path has expired".to_owned(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
     }
 }

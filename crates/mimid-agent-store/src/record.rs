@@ -459,6 +459,21 @@ pub enum NoticeKind {
         /// The SCID now presented, or `None` for a BasicCredential.
         presented: Option<String>,
     },
+    /// A member's X.509 certificate does not validate against the agent's
+    /// anchors; the member stays (`Event::CertificateUnverified`;
+    /// decisions mimid-1wgh.189, mimid-1wgh.190).
+    #[serde(rename_all = "camelCase")]
+    CertificateUnverified {
+        /// The user URI the certificate presents, unverified; empty if it
+        /// names none.
+        user: String,
+        /// The SHA-256 of the end-entity certificate, lowercase hex.
+        certificate: String,
+        /// Whether a certificate of the path expired.
+        expired: bool,
+        /// Why it does not validate, in English.
+        problem: String,
+    },
     /// A client of a member was removed for lacking AppDataUpdate
     /// (`Event::RemovedWithoutAppDataUpdate`).
     #[serde(rename_all = "camelCase")]

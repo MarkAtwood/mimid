@@ -45,7 +45,7 @@ There is no SIGHUP. With `[irc]` on, an IRC client reloads the configuration fil
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path and not a `[did_webvh]` log file, each of which the agent re-reads on its own schedule. So a setting it does not name did not change.
 
@@ -303,6 +303,25 @@ draft-atwood-mls-didwebvh-credential. The table is optional, and so is each key 
 `credential_type` and `heads_component` must match the server's `[did_webvh]` values and those of every other member of the user's rooms. The key `heads_extension_type` of earlier versions is refused as unknown.
 
 The HTTP endpoint also accepts a newer log at `POST /mimid/did-webvh/log`, with the same Host and token checks as JMAP.
+
+### `[x509]`
+
+The `x509` credential of RFC 9420 §5.3: members whose identity a CA vouches for. The table is optional, and so is each key in it. Without anchors the agent neither lists `x509` in its leaves nor checks anyone's certificate, so it cannot share a room with an `x509` member.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `anchors` | list of paths | none | PEM files of the CA certificates that other members' certificate chains must lead to. Each file holds one or more `CERTIFICATE` blocks. |
+| `intermediates` | list of paths | none | PEM files of intermediate CA certificates. A member may leave these out of its chain, as RFC 9420 §5.3 allows, and the agent fills the gap from here. Refused without `anchors`. |
+
+With anchors the agent:
+
+- lists `x509` in every leaf it builds, so the daemon must be started with the table before it publishes KeyPackages that should carry it;
+- refuses to invite a user whose `x509` KeyPackage does not validate now, or whose certificate does not name that user;
+- reports a member of one of its rooms whose certificate does not validate, because it has expired since it was seen or because it never led to these anchors, as a notice in that room. The member stays in the room (decisions mimid-1wgh.189 and mimid-1wgh.190). The check runs when the agent joins a room, after every change to the room, and at least hourly while the agent runs, so an expiry in a quiet room is noticed too. The agent logs `x509_certificate_unverified` each time.
+
+A certificate names its user in the one URI subjectAltName that is a MIMI user URI (`mimi://<domain>/u/<id>`). Other URI subjectAltNames, such as a client URI `mimi://<domain>/d/...` beside the user's (draft-mahy-mimi-identity-05 §6.1), are allowed and ignored; a certificate with no user URI, or two different ones, names no user (decision mimid-1wgh.187). Certificates are signed with RSA (at least 2048 bits) or ECDSA P-256 or P-384, and the member's own key is Ed25519. Revocation is not checked: a stolen device's certificate is good until it expires (decision mimid-1wgh.188). Use `did_webvh` where revocation matters.
+
+The files are read at start; the agent logs `agent_x509_anchors` with how many it read. A file that cannot be read or holds no certificate stops the start.
 
 ## Example
 
