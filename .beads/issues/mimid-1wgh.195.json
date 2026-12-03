@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.195",
+  "title": "Decision: a browser authenticates the agent's JMAP WebSocket with a short-lived single-use ticket in the URL",
+  "description": "For bug mimid-1wgh.186. RFC 8887 §4.1 leaves WebSocket authentication to the HTTP upgrade and gives no browser path; a browser's WebSocket API cannot set Authorization. Readings: (a) the credential as a second Sec-WebSocket-Protocol value -- simplest, but the long-lived secret travels in a handshake header proxies and logs see; (b) a short-lived single-use ticket minted over authenticated HTTP and passed in the /jmap/ws URL query; (c) cookies, rejected earlier for CORS (http.rs module doc). CHOSEN (b), Mark 2026-12-02. The upgrade also checks Origin against allowed_origins, since CORS does not apply to WebSockets. INVENTED, NOT FROM SPEC: the ticket endpoint and parameter; ticket lifetime and size are named constants; a ticket is bound to the credential that minted it, used once, and never logged. The Authorization-header path stays for non-browser clients. Update the security-invariant boundary table in AGENTS.md's spirit: still one check, Credentials, the ticket being derived from it.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:46:25.953669286Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:46:26.829784287Z",
+  "closed_at": "2026-12-03T01:46:26.829784287Z",
+  "close_reason": "Mark 2026-12-02: (b).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.195",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:46:26.191425192Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

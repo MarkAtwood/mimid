@@ -1,0 +1,33 @@
+{
+  "id": "mimid-1wgh.194",
+  "title": "crate-jmap does not know ChatContact.reachable as server-set",
+  "description": "draft-atwood-jmap-chat-00 §ChatContact gained reachable (Boolean, server-set) in jmap-chat-spec 97bf3ed. crate-jmap rev a28bf508 has no field for it and no entry in ChatContact's SetObject::SERVER_SET (crate-jmap-chat-types/src/backend.rs), so mimid-agent-jmap renders it through ChatContact.extra, and ChatContact/set (crate-jmap-chat-server/src/contact.rs update_one) treats it as an unknown property: an update carrying only reachable fails with invalidPatch, and one carrying it beside displayName or blocked drops it silently, where a server-set property gets invalidProperties (RFC 8620 §5.3). The value never changes, which mimid-agent-jmap tests/didwebvh_contacts.rs pins, but the error differs from the draft's convention. Fix is in crate-jmap: a typed reachable field and a SERVER_SET entry; then mimid's render.rs inserts it through the typed field. Writing to crate-jmap needs Mark's approval (AGENTS.md).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:34:10.677031697Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:34:10.677031697Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.194",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:34:10.784748132Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.194",
+      "depends_on_id": "mimid-1wgh.148",
+      "type": "discovered-from",
+      "created_at": "2026-12-03T01:34:10.877652404Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
