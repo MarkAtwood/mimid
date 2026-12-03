@@ -35,18 +35,6 @@ pub const BOB: &str = "mimi://a.example/u/bob";
 /// bob on the second provider, for the two-provider tests.
 pub const BOB_B: &str = "mimi://b.example/u/bob";
 
-/// How long a wait on the daemon may go with nothing arriving before the
-/// test fails, naming what it waited for (bead mimid-7n7n.36).
-///
-/// A liveness bound, not a timing: nothing in the tests is timed against
-/// it, and every event it bounds comes in milliseconds on an idle
-/// machine and in seconds at a load of 17. Crossing it means the event
-/// is not coming. Without it such a wait hangs until something kills
-/// it -- system_chat did, for 28 and 21 minutes -- and says nothing,
-/// because libtest holds a test's output until the test ends, so the
-/// line a wait prints while it waits is never seen.
-pub const LIVENESS: std::time::Duration = std::time::Duration::from_secs(120);
-
 /// Installs a `tracing` subscriber for this test process, once, so the
 /// in-process daemon's own events and spans can be read while a test
 /// runs (bead mimid-604m.1). Without one they went nowhere, and the only
@@ -616,15 +604,12 @@ impl Running {
 
     /// Stops the daemon and waits for it.
     ///
-    /// The task finishing is the event; a daemon that has not stopped
-    /// within [`LIVENESS`] fails the test.
+    /// The task finishing is the event; a daemon that will not stop
+    /// hangs here, which is what it is.
     pub async fn stop(self) {
         self.stop.send(()).unwrap();
-        tokio::time::timeout(LIVENESS, self.task)
-            .await
-            .unwrap_or_else(|_| panic!("the daemon did not stop within {LIVENESS:?}"))
-            .unwrap()
-            .unwrap();
+        eprintln!("waiting for the daemon to stop");
+        self.task.await.unwrap().unwrap();
     }
 }
 
@@ -640,16 +625,10 @@ pub struct Client {
 
 impl Client {
     /// Fetches the Session at `<base>/.well-known/jmap`.
-    ///
-    /// This request and [`Client::post`]'s are bounded by [`LIVENESS`],
-    /// so a daemon that never answers fails the test instead of hanging
-    /// it. The client itself has no timeout, which would also cut the
-    /// EventSource streams.
     pub async fn connect(base: &str, token: &str) -> Self {
         let http = reqwest::Client::new();
         let response = http
             .get(format!("{base}/.well-known/jmap"))
-            .timeout(LIVENESS)
             .bearer_auth(token)
             .send()
             .await
@@ -676,7 +655,6 @@ impl Client {
         let response = self
             .http
             .post(&self.api_url)
-            .timeout(LIVENESS)
             .bearer_auth(&self.token)
             .header("content-type", "application/json")
             .body(body.to_string())

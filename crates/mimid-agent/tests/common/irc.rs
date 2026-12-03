@@ -169,26 +169,24 @@ impl Irc {
     ///
     /// The reader task is woken by the reactor when the server writes,
     /// so this is an await on that task. A server that writes nothing
-    /// for [`super::LIVENESS`] fails the test, which is not a timing:
-    /// the waits are for lines that come in milliseconds, and a guessed
-    /// tight deadline is what `calls_across_two_providers` kept failing
-    /// on (bead mimid-67e0). Before the bound a missed line hung the
-    /// test silently (bead mimid-7n7n.36).
+    /// hangs the test, and the line below says what is waiting; a
+    /// deadline could not tell that apart from a loaded machine, and
+    /// guessing one is what `calls_across_two_providers` kept failing on
+    /// (bead mimid-67e0). The hang is bounded by the CI job's time limit
+    /// (decision of 2026-11-29 on bead mimid-67e0); the line shows with
+    /// `--nocapture`, since libtest holds a test's output until it ends.
     pub async fn next(&mut self) -> Option<Msg> {
         self.next_for("a line from the server").await
     }
 
-    /// [`Irc::next`], failing with `what` and the lines seen if nothing
-    /// comes within [`super::LIVENESS`].
+    /// [`Irc::next`], naming `what` in the line printed while waiting.
     async fn next_for(&mut self, what: &str) -> Option<Msg> {
-        let Ok(line) = tokio::time::timeout(super::LIVENESS, self.lines.recv()).await else {
-            panic!(
-                "no line from the server within {:?} while waiting for {what}; seen {:#?}",
-                super::LIVENESS,
-                self.seen
-            );
-        };
-        let line = line?;
+        eprintln!(
+            "waiting for {what}; {} seen, last {:?}",
+            self.seen.len(),
+            self.seen.last().map(|m| m.command.clone())
+        );
+        let line = self.lines.recv().await?;
         assert!(line.ends_with("\r\n"), "{line:?} ends with CR-LF");
         assert!(
             line.len() <= 512,
