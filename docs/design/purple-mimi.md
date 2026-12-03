@@ -363,7 +363,7 @@ against the XMPP front end once mimid-wmdj exists.
 
 **(e) The plugin speaks IRC to the agent.** A purple protocol of our own
 that is an IRC client tuned to mimid's IRC front end: it reads `msgid`,
-`+draft/reply` and `+draft/react` tags and drives `/msg mimid` commands
+`+draft/reply` and `+draft/react` tags and drives `/msg *mimid` commands
 from purple's invite and consent dialogs.
 
 ### 2.3 Effort
@@ -472,7 +472,7 @@ less in what the user sees than in cost, and (d) with Pidgin's IRC
 already gives most of it: rooms, invites, text, `(edited)` lines,
 reactions as ACTION lines, replies addressed `nick: `. What (a) adds
 over (d): attachments as file transfers, history on join, invites and
-consent through Pidgin's own dialogs instead of `/msg mimid`, direct
+consent through Pidgin's own dialogs instead of `/msg *mimid`, direct
 rooms as IMs, room names instead of channel names, and on libpurple 3
 real edits, replies and attachments.
 

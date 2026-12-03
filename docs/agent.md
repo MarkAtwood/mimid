@@ -87,7 +87,7 @@ mimid-agent <config.toml> app-password revoke <name>
 mimid-agent <config.toml> app-password rotate-token    # a new agent-token file
 ```
 
-From an IRC client, `/msg mimid passwords` lists them, `/msg mimid password add <name>` makes one and `/msg mimid password revoke <name>` revokes one. The new password arrives in a NOTICE, and IRC clients usually write every line to a log on disk: delete it there, or make passwords with the command line instead.
+From an IRC client, `/msg *mimid passwords` lists them, `/msg *mimid password add <name>` makes one and `/msg *mimid password revoke <name>` revokes one. The new password arrives in a NOTICE, and IRC clients usually write every line to a log on disk: delete it there, or make passwords with the command line instead.
 
 From a JMAP client, the agent's own capability `tag:reviewcommit.com,2026:mimid:app-passwords` has `AppPassword/get` (every credential: name, kind, when made, last used, and whether revoked — never a secret) and `AppPassword/set` (`create` with a `name`, whose answer carries the new secret once; `destroy` to revoke). No property is writable, and the agent token cannot be destroyed, only replaced with `rotate-token`.
 
@@ -177,12 +177,12 @@ Failed logins are never locked out, but after 5 failures from one address in 10 
 
 **Verifying contacts on IRC.** Your provider says which device belongs to whom; verifying checks that yourself, with the contact, in person or on a call you trust (docs/design/identity-trust.md). All of it is through the service nick:
 
-- `/msg mimid identity <nick>` shows what can be compared. If you both have did:webvh, a 60-digit comparison code in three rows; if only they do, their 30 digits, labelled *"Verifies bob only. bob can't verify you until you set up did:webvh."*; if they have none, that there is nothing per-user to verify. Then each of their devices: its 30-digit fingerprint, credential and trust. `identity` on yourself shows your own half, which is what a contact compares.
-- Once the code matches what they read from their own agent, type the line `identity` printed: `/msg mimid verify <nick> code <check>`. The check is five digits of that code, so a `verify` can only confirm a code you were shown: if their identity changed after you looked, the check no longer matches and nothing is verified. `verify <nick>` alone only tells you to compare first.
-- `/msg mimid verify <nick> <digits>` verifies one device: the first five or more digits of its fingerprint, as `devices <nick>` shows it. If several of their devices start the same, give more.
-- `/msg mimid unverify <nick>` and `/msg mimid unverify <nick> <digits>` take a verification back.
-- When a contact's did:webvh identity changes, a notice says so and names the line to accept it unverified: `/msg mimid accept <nick> <scid>`. Verifying the new code accepts it too. `/msg mimid accept <nick> basic` accepts a contact who now has no did:webvh at all: it warns first, because that is exactly what a provider impersonating them would look like, and acts only as `accept <nick> basic confirm`.
-- `/msg mimid devices` lists your own devices with their fingerprints, for a contact to compare.
+- `/msg *mimid identity <nick>` shows what can be compared. If you both have did:webvh, a 60-digit comparison code in three rows; if only they do, their 30 digits, labelled *"Verifies bob only. bob can't verify you until you set up did:webvh."*; if they have none, that there is nothing per-user to verify. Then each of their devices: its 30-digit fingerprint, credential and trust. `identity` on yourself shows your own half, which is what a contact compares.
+- Once the code matches what they read from their own agent, type the line `identity` printed: `/msg *mimid verify <nick> code <check>`. The check is five digits of that code, so a `verify` can only confirm a code you were shown: if their identity changed after you looked, the check no longer matches and nothing is verified. `verify <nick>` alone only tells you to compare first.
+- `/msg *mimid verify <nick> <digits>` verifies one device: the first five or more digits of its fingerprint, as `devices <nick>` shows it. If several of their devices start the same, give more.
+- `/msg *mimid unverify <nick>` and `/msg *mimid unverify <nick> <digits>` take a verification back.
+- When a contact's did:webvh identity changes, a notice says so and names the line to accept it unverified: `/msg *mimid accept <nick> <scid>`. Verifying the new code accepts it too. `/msg *mimid accept <nick> basic` accepts a contact who now has no did:webvh at all: it warns first, because that is exactly what a provider impersonating them would look like, and acts only as `accept <nick> basic confirm`.
+- `/msg *mimid devices` lists your own devices with their fingerprints, for a contact to compare.
 
 A message from a device that contradicts something starts with a mark: `[changed identity] ` (it breaks the identity pinned for its sender), `[certificate unverified] ` (its x509 chain does not validate) or `[unverified device] ` (you verified this person, and not this device). A client with `message-tags` also gets every received message's trust as the tag `reviewcommit.com/trust` (`changed`, `certificateUnverified`, `verified`, `unverified`, `pinned`, `certified` or `provider`). Both are what the message arrived with: verifying later does not change lines already shown, or history fetched again.
 
@@ -203,7 +203,7 @@ A node is let in when its user's login name is in `owners` **and** it is not tag
 
 Anything else falls back to the password rules, including tailscaled not answering: a failed lookup never lets a connection in. On IRC a matched client is not told `soju.im/account-required`, so Goguma labels its password field optional; any password it does send is accepted and decides nothing.
 
-`/msg mimid tailnet` says what matched for this connection, then lists every node with a connection open and the sessions from it, and the nodes denied. `/msg mimid tailnet deny <node>` refuses a node from now on and closes its sessions at once; the list is kept in `tailnet-denied` in the state directory, so it survives a restart, and the only way to undo a denial is to edit that file — an undeny typed from a client the denied node might be holding would be a way back in.
+`/msg *mimid tailnet` says what matched for this connection, then lists every node with a connection open and the sessions from it, and the nodes denied. `/msg *mimid tailnet deny <node>` refuses a node from now on and closes its sessions at once; the list is kept in `tailnet-denied` in the state directory, so it survives a restart, and the only way to undo a denial is to edit that file — an undeny typed from a client the denied node might be holding would be a way back in.
 
 The agent reads tailscaled's `status` at start and refuses to start if it cannot — serving the password rules while you believe otherwise would be worse. It also refuses if this node is tagged and `owners` is empty (a tagged node has no owner to default to), so set `owners` on a tagged host.
 

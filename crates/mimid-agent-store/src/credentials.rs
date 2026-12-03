@@ -270,7 +270,7 @@ pub fn normalize(presented: &[u8]) -> Option<String> {
     (letters.len() == APP_PASSWORD_LETTERS).then(|| shown_form(&letters))
 }
 
-/// One line about `info` for a listing (the CLI's, `/msg mimid
+/// One line about `info` for a listing (the CLI's, `/msg *mimid
 /// passwords`): name, kind, when made and by what, the last use, and
 /// whether revoked. Never a secret.
 #[must_use]

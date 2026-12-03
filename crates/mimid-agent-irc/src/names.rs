@@ -11,7 +11,13 @@
 //!   is reserved first, then the service nick [`SERVICE_NICK`]. On a
 //!   collision, or past [`NICKLEN`], the nick is cut and `-` and 4 base32
 //!   characters of SHA-256 of the URI are appended.
-//! - **Hostmask**: `<nick>!<local>@<domain>`.
+//! - **The service nick** is `*mimid` (decision mimid-1wgh.224). No nick
+//!   made here or read back from a record can hold a `*`, so no person
+//!   is ever given it; `mimid` is an ordinary nick. A target is checked
+//!   with [`is_target_nick`], which takes `*mimid` and no other name
+//!   with a `*`.
+//! - **Hostmask**: `<nick>!<local>@<domain>`; the service's is
+//!   `*mimid!mimid@<server>` ([`service_mask`]).
 //! - **Channels**: `#` and the room's `room_name` without the characters
 //!   outside `[A-Za-z0-9_.-]`, at most [`CHANNELLEN`]; a room with no
 //!   usable name gets the id part of its URI. A collision gets `-` and 4
@@ -42,6 +48,11 @@
 //!
 //! # Limitations
 //!
+//! - [`mask_matches`] reads the `*` of [`SERVICE_NICK`] as a wildcard
+//!   like any other, so a mask that is the service nick also matches
+//!   every nick ending in `mimid`. `WHO`, the one verb here that matches
+//!   a mask against nicks, takes the exact service nick before it reads
+//!   a mask, so only a mask such as `*mim*` lists both.
 //! - A user with no person record (the user themselves, someone invited
 //!   but not yet seen at a sync, an inviter) has a nick in memory only
 //!   until the record is made. If the daemon restarts first, a colliding
@@ -78,8 +89,33 @@ pub const NICKLEN: usize = 30;
 pub const CHANNELLEN: usize = 64;
 
 /// The nick of the service the user sends what IRC has no command for
-/// (`/msg mimid help`). INVENTED, NOT FROM SPEC.
-pub const SERVICE_NICK: &str = "mimid";
+/// (`/msg *mimid help`). INVENTED, NOT FROM SPEC; decision
+/// mimid-1wgh.224.
+///
+/// The `*` is ZNC's `*status` convention: RFC 2812 §2.3.1 allows no `*`
+/// in a nick, and [`is_nick`] allows none either, so no person's nick
+/// can ever equal it and the name says it is the agent's own. It is a
+/// valid target only through [`is_target_nick`]. [`fold`] leaves `*` as
+/// it is, so a comparison under the casemapping needs nothing more.
+pub const SERVICE_NICK: &str = "*mimid";
+
+/// The user part of the service's hostmask, `*mimid!mimid@<server>`
+/// ([`service_mask`]): without the `*`, as ZNC's `*status!znc@znc.in`
+/// keeps its own out of the user part. Decision mimid-1wgh.224.
+pub const SERVICE_USER: &str = "mimid";
+
+/// The service's hostmask, the source of every line it sends:
+/// `*mimid!mimid@<server>`.
+#[must_use]
+pub fn service_mask(server: &str) -> String {
+    format!("{SERVICE_NICK}!{SERVICE_USER}@{server}")
+}
+
+/// Whether `name` is [`SERVICE_NICK`] under the casemapping.
+#[must_use]
+pub fn is_service_nick(name: &str) -> bool {
+    fold(name) == fold(SERVICE_NICK)
+}
 
 /// The user mode that marks a client a bot, and the flag for it in a
 /// `WHO` reply (ircv3-bot-mode.md).
@@ -150,13 +186,15 @@ pub fn mask_matches(mask: &str, text: &str) -> bool {
     let mut star: Option<usize> = None;
     let mut eaten = 0;
     while t < text.len() {
-        if m < mask.len() && (mask[m] == '?' || mask[m] == text[t]) {
-            m += 1;
-            t += 1;
-        } else if m < mask.len() && mask[m] == '*' {
+        // The wildcard first: a `*` in the text, as in the service nick
+        // `*mimid`, would otherwise take a mask's `*` as a literal.
+        if m < mask.len() && mask[m] == '*' {
             star = Some(m);
             m += 1;
             eaten = t;
+        } else if m < mask.len() && (mask[m] == '?' || mask[m] == text[t]) {
+            m += 1;
+            t += 1;
         } else if let Some(at) = star {
             // Give the star one more character and try again.
             m = at + 1;
@@ -318,6 +356,15 @@ pub fn is_nick(nick: &str) -> bool {
         && nick.len() <= NICKLEN
         && nick.chars().all(nick_char)
         && !nick.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+}
+
+/// Whether `nick` may be named as a nick target: one [`is_nick`]
+/// accepts, or [`SERVICE_NICK`], which is the one name with a `*` that
+/// is (decision mimid-1wgh.224). Any other name with a `*` is refused,
+/// as [`is_nick`] refuses it.
+#[must_use]
+pub fn is_target_nick(nick: &str) -> bool {
+    is_nick(nick) || is_service_nick(nick)
 }
 
 /// Whether `name` is a channel name JOIN may create or this module could
@@ -485,7 +532,7 @@ impl Names {
     #[must_use]
     pub fn new(own_uri: &str) -> Self {
         let (mut nick, user, host) = base_identity(own_uri);
-        if nick.len() > NICKLEN || fold(&nick) == SERVICE_NICK {
+        if nick.len() > NICKLEN || is_service_nick(&nick) {
             nick = format!("{}{}", cut(&nick, NICKLEN - SUFFIX_LEN), suffix(own_uri, 0));
         }
         let mut names = Self {
@@ -506,7 +553,7 @@ impl Names {
         // The service nick is reserved here and not through take_nick:
         // it stands for no user, so WHOWAS of it is 406 and the service
         // is never shown as a MIMI user (decision mimid-1wgh.143).
-        names.users.insert(SERVICE_NICK.to_owned(), String::new());
+        names.users.insert(fold(SERVICE_NICK), String::new());
         names.take_nick(own_uri, nick);
         names
     }
@@ -1049,6 +1096,21 @@ mod tests {
         ));
     }
 
+    /// Regression test, decision mimid-1wgh.224: a `*` in the text, as
+    /// in the service nick `*mimid`, must not eat a `*` of the mask as a
+    /// literal. The matcher compared characters before it looked for a
+    /// wildcard, so `WHO *` stopped listing the service.
+    #[test]
+    fn a_star_in_the_text_is_still_matched_by_a_wildcard() {
+        assert!(mask_matches("*", "*mimid"));
+        assert!(mask_matches("*mim*", "*mimid"));
+        assert!(mask_matches("*d", "*mimid"));
+        assert!(mask_matches("?mimid", "*mimid"));
+        assert!(mask_matches("*mimid", "*mimid"));
+        assert!(mask_matches("*mimid", "mimid"), "a `*` is a wildcard");
+        assert!(!mask_matches("mimid", "*mimid"));
+    }
+
     /// A nick is kept for every user named and never dropped, so the
     /// mapping has a ceiling (bead mimid-1wgh.144). Past it a user
     /// already named keeps their nick and a new one is refused, rather
@@ -1269,7 +1331,9 @@ mod tests {
         let mut names = Names::new(ME);
         assert_eq!(names.user_of("ALICE-A"), Some(ME));
         assert_eq!(names.user_of("Alice-a"), Some(ME));
-        assert_eq!(names.user_of("MIMID"), Some(""));
+        assert_eq!(fold("*MiMiD"), "*mimid", "a `*` is left as it is");
+        assert_eq!(names.user_of("*MIMID"), Some(""));
+        assert_eq!(names.user_of("MIMID"), None);
         let bob = names.nick("mimi://a.example/u/Bob");
         assert_eq!(bob, "Bob-a");
         // Another case of the same nick is the same nick.
@@ -1325,8 +1389,8 @@ mod tests {
         // A user named like the service is not the service.
         let mut names = Names::new("mimi://mimid/u/x");
         assert_eq!(names.own().nick, "x-mimid");
-        assert_eq!(names.user_of("mimid"), Some(""));
-        assert_ne!(fold(&names.nick("mimi://q/u/mimid")), "mimid");
+        assert_eq!(names.user_of(SERVICE_NICK), Some(""));
+        assert!(!is_service_nick(&names.nick("mimi://q/u/mimid")));
     }
 
     #[test]
@@ -1674,5 +1738,71 @@ mod tests {
         }
         let own = Names::new("mimi:// :/u/alice");
         assert_eq!(own.own().host, "__");
+    }
+
+    /// Decision mimid-1wgh.224: the service is `*mimid`, which RFC 2812
+    /// §2.3.1 makes no nick, and `mimid` is no longer held for it.
+    #[test]
+    fn the_service_is_star_mimid_and_mimid_is_free() {
+        let names = Names::new(ME);
+        assert_eq!(names.user_of("*mimid"), Some(""));
+        assert_eq!(names.user_of("*MIMID"), Some(""), "folded like any nick");
+        assert_eq!(names.user_of("mimid"), None, "a clean break, no alias");
+    }
+
+    /// Decision mimid-1wgh.224: a remote person can hold `mimid` now,
+    /// and none can ever be given `*mimid`, whatever their URI or the
+    /// nick their record claims.
+    #[test]
+    fn a_remote_person_may_hold_mimid_and_never_star_mimid() {
+        let mut state = State::new(ME);
+        for (key, user, nick) in [
+            ("P1", "mimi://b.example/u/carol", "mimid"),
+            ("P2", "mimi://c.example/u/dave", "*mimid"),
+            ("P3", "mimi://d.example/u/erin", "*MIMID"),
+            ("P4", "mimi://e.example/u/frank", "foo*bar"),
+        ] {
+            let person: Person = serde_json::from_value(json!({
+                "key": key, "user": user, "firstSeen": 0,
+                "ext": {"irc": {"nick": nick}},
+            }))
+            .unwrap();
+            state.insert_person(person);
+        }
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.nick("mimi://b.example/u/carol"), "mimid");
+        assert_eq!(names.user_of("mimid"), Some("mimi://b.example/u/carol"));
+        assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c");
+        assert_eq!(names.nick("mimi://d.example/u/erin"), "erin-d");
+        assert_eq!(names.nick("mimi://e.example/u/frank"), "frank-e");
+        assert_eq!(names.user_of("*mimid"), Some(""), "still the service");
+        // A URI whose local part or domain is the service's name.
+        for uri in [
+            "mimi://star.example/u/*mimid",
+            "mimi://*mimid/u/x",
+            "mimi://mimid/u/*mimid",
+            "mimi://q/u/mimid",
+        ] {
+            let nick = names.nick(uri);
+            assert!(is_nick(&nick), "{uri}: {nick}");
+            assert!(!nick.contains('*'), "{uri}: {nick}");
+            assert_ne!(fold(&nick), fold(SERVICE_NICK), "{uri}");
+        }
+        assert_eq!(names.nick("mimi://star.example/u/*mimid"), "_mimid-star");
+    }
+
+    /// Decision mimid-1wgh.224: the service nick is the one target with
+    /// a `*` in it; every other is refused, and nothing generated has one.
+    #[test]
+    fn only_the_service_nick_has_a_star() {
+        assert!(is_target_nick("*mimid"));
+        assert!(is_target_nick("*MiMiD"));
+        assert!(is_target_nick("bob-a"));
+        for bad in ["foo*bar", "*", "**mimid", "*mimid2", "mimid*", "*bob-a"] {
+            assert!(!is_target_nick(bad), "{bad}");
+            assert!(!is_nick(bad), "{bad}");
+        }
+        assert!(!is_nick(SERVICE_NICK), "no person can be given it");
     }
 }

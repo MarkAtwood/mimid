@@ -201,8 +201,8 @@ async fn a_matching_node_registers_with_no_credential() {
         "a matched node is not told an account is required: {isupport}"
     );
 
-    // `/msg mimid tailnet` says which node and rule let it in.
-    irc.send("PRIVMSG mimid :tailnet").await;
+    // `/msg *mimid tailnet` says which node and rule let it in.
+    irc.send("PRIVMSG *mimid :tailnet").await;
     let notice = irc.until_command("NOTICE").await;
     assert!(
         notice.raw.contains("pixel-8.tailnet.ts.net") && notice.raw.contains("alice@github"),
@@ -256,7 +256,7 @@ async fn a_matching_node_may_send_any_credential() {
     with_password.send("NICK alice").await;
     with_password.send("USER alice 0 * :x").await;
     with_password.until_command("001").await;
-    with_password.send("PRIVMSG mimid :tailnet").await;
+    with_password.send("PRIVMSG *mimid :tailnet").await;
     let notice = with_password.until_command("NOTICE").await;
     assert!(
         notice.raw.contains("logged in with a credential"),
@@ -329,7 +329,7 @@ async fn an_unknown_node_falls_back_to_the_password() {
 
     // The token still works.
     let (mut good, _) = Irc::register(addr, &alice.token(), "alice", &[]).await;
-    good.send("PRIVMSG mimid :tailnet").await;
+    good.send("PRIVMSG *mimid :tailnet").await;
     let notice = good.until_command("NOTICE").await;
     assert!(notice.raw.contains("matches no node"), "{}", notice.raw);
     alice.stop().await;
@@ -360,7 +360,7 @@ async fn identity_without_tailscaled_refuses_to_start() {
     );
 }
 
-/// Oracle: §4.6 and bead mimid-e13m.18: `/msg mimid tailnet` lists every
+/// Oracle: §4.6 and bead mimid-e13m.18: `/msg *mimid tailnet` lists every
 /// node with its open sessions, not just the asking connection's, and
 /// `tailnet deny <node>` refuses a node from now on and closes what it
 /// has open. The denial outlives a restart, because the real revocation
@@ -386,7 +386,7 @@ async fn a_denied_node_loses_its_sessions_and_stays_denied() {
     second.until_command("001").await;
 
     // The listing names the node and counts both sessions.
-    first.send("PRIVMSG mimid :tailnet").await;
+    first.send("PRIVMSG *mimid :tailnet").await;
     let mut listing = String::new();
     for _ in 0..6 {
         listing.push_str(&first.until_command("NOTICE").await.raw);
@@ -401,7 +401,7 @@ async fn a_denied_node_loses_its_sessions_and_stays_denied() {
 
     // Denied: both sessions close, including the one that asked.
     first
-        .send("PRIVMSG mimid :tailnet deny pixel-8.tailnet.ts.net")
+        .send("PRIVMSG *mimid :tailnet deny pixel-8.tailnet.ts.net")
         .await;
     // Each close is the event, so awaiting it is the assertion.
     assert!(second.closes().await, "the other session closed");

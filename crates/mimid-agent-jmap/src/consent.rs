@@ -5,7 +5,7 @@
 //! own endpoint, which a user's client talks to (decision
 //! mimid-1wgh.38), had none, so the decision that lets an invite from
 //! someone new be joined was reachable only from IRC
-//! (`/msg mimid allow`). With `invites = from-allowed`, the default, a
+//! (`/msg *mimid allow`). With `invites = from-allowed`, the default, a
 //! user whose only client is a JMAP one could not act on such an invite
 //! at all.
 //!

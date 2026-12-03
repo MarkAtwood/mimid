@@ -1,9 +1,9 @@
-//! The `mimid` service commands (INVENTED, NOT FROM SPEC;
+//! The `*mimid` service commands (INVENTED, NOT FROM SPEC;
 //! docs/design/agent-frontends.md §4, §7.5): what the user asks of the
 //! agent itself rather than says in a room. Two front ends take them:
 //!
-//! - IRC, from text sent to the `mimid` service nick or with the `MIMID`
-//!   verb, answered in NOTICEs from `mimid!mimid@<server>`
+//! - IRC, from text sent to the `*mimid` service nick or with the `MIMID`
+//!   verb, answered in NOTICEs from `*mimid!mimid@<server>`
 //!   (mimid-agent-irc's `service` module);
 //! - JMAP Chat, from a Message the owner creates in the system Chat
 //!   ([`crate::record::SystemChat`]), answered by one notice in that Chat

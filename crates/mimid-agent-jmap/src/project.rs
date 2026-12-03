@@ -304,8 +304,8 @@ fn body_json(message: &record::Message) -> Value {
 
 /// What a JMAP client is told after the store's text of an identity
 /// notice (docs/design/identity-trust.md §6.2): the line that acts on it,
-/// to write in the system Chat, which runs the `mimid` service's commands
-/// (bead mimid-7n7n.31). IRC names its own `/msg mimid` lines instead
+/// to write in the system Chat, which runs the `*mimid` service's commands
+/// (bead mimid-7n7n.31). IRC names its own `/msg *mimid` lines instead
 /// (mimid-agent-irc `identity::notice_hint`; bead mimid-7n7n.33). The
 /// contact is named as the commands here take them, `name@domain` where
 /// that stands for the user URI, else the URI
@@ -993,7 +993,7 @@ mod tests {
     /// body is the store's text, unchanged, then one paragraph naming the
     /// line to write in the system Chat, which takes the service's
     /// commands (bead mimid-7n7n.31), with the contact as `name@domain`,
-    /// and no IRC `/msg mimid` line. The expectations are written out
+    /// and no IRC `/msg *mimid` line. The expectations are written out
     /// here from mimid-agent-store's service command table, not taken
     /// from the code under test.
     #[test]

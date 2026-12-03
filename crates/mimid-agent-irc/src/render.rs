@@ -18,7 +18,7 @@
 //! | Retraction | NOTICE from the server: `<nick> retracted a message` |
 //! | Reaction (§7.27) | TAGMSG from the reacting user, `+draft/react` and `+draft/reply`; without message-tags an ACTION `reacted <reaction> to <nick>` |
 //! | Reaction taken back | TAGMSG with `+draft/unreact`; without message-tags an ACTION `took back <reaction> from <nick>` |
-//! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel. One of the system Chat, about the account, the agent or a person (`NoticeKind::is_account_level`), is a NOTICE from the `mimid` service nick to the user's own nick (`crate::system`; bead mimid-7n7n.28) |
+//! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel. One of the system Chat, about the account, the agent or a person (`NoticeKind::is_account_level`), is a NOTICE from the `*mimid` service nick to the user's own nick (`crate::system`; bead mimid-7n7n.28) |
 //! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
 //!
@@ -1001,7 +1001,7 @@ impl Session {
     /// The NOTICE that says the sender of `m` retracted it: from the
     /// server, `+draft/reply` naming it, with `every` (a `batch` tag).
     pub(crate) fn retraction_line(&self, m: &MessageShown, every: &[(String, String)]) -> Out {
-        let nick = m.sender.as_ref().map_or("mimid", |s| s.nick.as_str());
+        let nick = m.sender.as_ref().map_or(SERVICE_NICK, |s| s.nick.as_str());
         let mut out = Out::new(
             &self.shared.server,
             "NOTICE",
@@ -1088,7 +1088,7 @@ impl Session {
         let target = m
             .sender
             .as_ref()
-            .map_or("mimid", |s| s.nick.as_str())
+            .map_or(SERVICE_NICK, |s| s.nick.as_str())
             .to_owned();
         let mut lines = Vec::new();
         for r in &m.record.reactions {

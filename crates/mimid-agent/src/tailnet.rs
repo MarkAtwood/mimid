@@ -57,7 +57,7 @@
 //!
 //! # Limitations
 //!
-//! - **A denial is this agent's own, not the tailnet's.** `/msg mimid
+//! - **A denial is this agent's own, not the tailnet's.** `/msg *mimid
 //!   tailnet deny <node>` refuses a node here and closes its sessions
 //!   (bead mimid-e13m.18), and the list survives a restart in
 //!   [`DENIED_FILE`], but the node keeps its place in the tailnet and can
@@ -249,7 +249,7 @@ struct StatusNode {
     tags: Vec<String>,
 }
 
-/// A node the agent let in: what §7.2 logs and `/msg mimid tailnet`
+/// A node the agent let in: what §7.2 logs and `/msg *mimid tailnet`
 /// shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -270,7 +270,7 @@ pub struct Tailnet {
     owners: Vec<String>,
     /// The agent's own node's id, which never matches.
     own_node: String,
-    /// The nodes the user denied with `/msg mimid tailnet deny`, read
+    /// The nodes the user denied with `/msg *mimid tailnet deny`, read
     /// from [`DENIED_FILE`] at start (§4.6).
     denied: std::sync::Mutex<Vec<String>>,
     /// Where [`DENIED_FILE`] lives.
@@ -558,7 +558,7 @@ fn write_denied(state_dir: &Path, nodes: &[String]) -> Result<(), TlsError> {
         source,
     };
     let mut text = String::from(
-        "# Tailnet nodes denied with `/msg mimid tailnet deny`. They are\n\
+        "# Tailnet nodes denied with `/msg *mimid tailnet deny`. They are\n\
          # refused even when the rules in [tailnet] would let them in. The\n\
          # real revocation is removing the node in the tailnet.\n",
     );

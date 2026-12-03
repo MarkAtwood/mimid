@@ -1057,7 +1057,7 @@ async fn another_chat(a: &Client, name: &str) -> String {
 /// Regression test for bead mimid-7n7n.28 (decision mimid-1wgh.202,
 /// Mark's B; step 2, Mark's 1A): with alice in three rooms, one episode
 /// of the provider being out of reach is one notice in her store, one
-/// NOTICE on IRC from the `mimid` service addressed to her nick, and one
+/// NOTICE on IRC from the `*mimid` service addressed to her nick, and one
 /// JMAP Message, in the system Chat the Session names and in none of the
 /// rooms' Chats.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1115,7 +1115,7 @@ async fn an_unreachable_provider_is_one_service_notice_and_one_message_in_the_sy
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
     assert!(
-        shown[0].source.starts_with("mimid!mimid@"),
+        shown[0].source.starts_with("*mimid!mimid@"),
         "from the service: {}",
         shown[0].raw
     );
@@ -1143,7 +1143,7 @@ async fn an_unreachable_provider_is_one_service_notice_and_one_message_in_the_sy
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
     assert!(
-        shown[0].source.starts_with("mimid!mimid@"),
+        shown[0].source.starts_with("*mimid!mimid@"),
         "{}",
         shown[0].raw
     );

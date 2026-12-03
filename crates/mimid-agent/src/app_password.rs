@@ -13,7 +13,7 @@
 //! an IRC client (§3.6 names all three places).
 //!
 //! An `AppPassword` object is one row of the credential table as the CLI
-//! and `/msg mimid passwords` show it, and never a secret or a verifier:
+//! and `/msg *mimid passwords` show it, and never a secret or a verifier:
 //!
 //! | Property | Type | From [`CredentialInfo`] |
 //! |---|---|---|

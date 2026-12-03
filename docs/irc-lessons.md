@@ -39,7 +39,7 @@ from Mark Atwood's two IRC servers in Go:
   sides (the label is the first DNS label). An invite needs no consent
   set up: the KeyPackage fetch is allowed unless the target refused
   (`deny`). bob's daemon joins by itself only with `invites = "any"` or
-  after `/msg mimid allow alice-a`; otherwise the invite waits as an
+  after `/msg *mimid allow alice-a`; otherwise the invite waits as an
   INVITE line. Not covered: provider authentication between the two (the
   test wiring has none, as in mimid-server's own two-provider tests), and
   a real client across providers (`acceptance_fixture --two-providers

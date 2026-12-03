@@ -256,7 +256,8 @@ async fn alice_on_a_hosts_and_bob_on_b_joins() {
     assert_eq!(contacts[0]["identity"], json!(BOB_B), "{contacts:#?}");
 
     // allow alice: her next invite is joined with no INVITE line.
-    bi.send(&format!("PRIVMSG mimid :allow {ALICE_NICK}")).await;
+    bi.send(&format!("PRIVMSG *mimid :allow {ALICE_NICK}"))
+        .await;
     let allowed = bi.until_command("NOTICE").await;
     assert!(
         allowed.text().starts_with(&format!("allowed {ALICE}")),
@@ -311,7 +312,7 @@ async fn alice_on_a_hosts_and_bob_on_b_joins() {
 
     // deny: bob's provider refuses alice his KeyPackages from now on, so
     // her invite to a new room fails at a.example with NoConsent.
-    bi.send(&format!("PRIVMSG mimid :deny {ALICE_NICK}")).await;
+    bi.send(&format!("PRIVMSG *mimid :deny {ALICE_NICK}")).await;
     let denied = bi.until_command("NOTICE").await;
     assert!(
         denied.text().starts_with(&format!("denied {ALICE}")),
@@ -429,7 +430,7 @@ async fn a_burn_on_read_line_across_providers() {
     ai.until_command("341").await;
     joined(&mut bi, BOB_MASK, "#x").await;
 
-    ai.send("PRIVMSG mimid :burn #x read once").await;
+    ai.send("PRIVMSG *mimid :burn #x read once").await;
     bi.until("the burn line", |m| {
         m.command == "PRIVMSG" && m.source == ALICE_MASK && m.text() == "read once"
     })

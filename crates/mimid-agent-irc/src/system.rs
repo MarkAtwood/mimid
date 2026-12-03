@@ -1,7 +1,7 @@
 //! The system Chat on IRC (bead mimid-7n7n.28, step 2; Mark,
 //! 2026-12-03, 1A): the store's account-level notices
 //! ([`mimid_agent_store::record::SystemChat`]) are NOTICEs from the
-//! `mimid` service nick, `mimid!mimid@<server>`, to the user's own nick,
+//! `*mimid` service nick, `*mimid!mimid@<server>`, to the user's own nick,
 //! the query window a client opens for the service.
 //!
 //! - Live: a notice stored while a connection is open is sent to it at
@@ -16,9 +16,9 @@
 //!   notice of the system Chat that one of its sessions was shown, live
 //!   or at connect; a login never seen is shown every notice the system
 //!   Chat holds. INVENTED, NOT FROM SPEC.
-//! - `CHATHISTORY` with target `mimid` reads the system Chat's history as
-//!   it would a query's ([`crate::history`]), and `TARGETS` lists `mimid`
-//!   while it holds a notice.
+//! - `CHATHISTORY` with target `*mimid` reads the system Chat's history
+//!   as it would a query's ([`crate::history`]), and `TARGETS` lists
+//!   `*mimid` while it holds a notice.
 //!
 //! # Limitations
 //!
@@ -34,16 +34,16 @@ use mimid_agent_store::record::Message;
 use serde_json::{Map, Value, json};
 
 use crate::conn::Session;
-use crate::names::SERVICE_NICK;
 
 /// Where the marks are kept: `ext[EXT_KEY][SHOWN]` of the store.
 const EXT_KEY: &str = "irc";
 const SHOWN: &str = "systemShown";
 
 impl Session {
-    /// The source of the service's lines: `mimid!mimid@<server>`.
+    /// The source of the service's lines: `*mimid!mimid@<server>`
+    /// (decision mimid-1wgh.224).
     pub(crate) fn service_mask(&self) -> String {
-        format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server)
+        crate::names::service_mask(&self.shared.server)
     }
 
     /// Whether `record` is a notice of the system Chat.

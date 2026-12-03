@@ -76,13 +76,13 @@
 //! - **Invites and consent** (§7.5, §7.13): a pending invite is an
 //!   `INVITE` to the channel name its room will have, which JOIN accepts
 //!   (or to `&invite-<number>` when its Welcome could not be read, which
-//!   JOIN also accepts); `/msg mimid allow <nick>` and `deny <nick>`
-//!   decide consent (`/msg mimid help`).
+//!   JOIN also accepts); `/msg *mimid allow <nick>` and `deny <nick>`
+//!   decide consent (`/msg *mimid help`).
 //! - **Disappearing messages** (§7.20 to §7.22): a message is read once
 //!   its lines are written to a connected client, which deletes a
 //!   burn-on-read message (and starts a delete-after-read one's clock)
-//!   in every front end; `/msg mimid burn #c <text>` sends one, and
-//!   `/msg mimid expire #c <duration|off>` sets the room's local policy.
+//!   in every front end; `/msg *mimid burn #c <text>` sends one, and
+//!   `/msg *mimid expire #c <duration|off>` sets the room's local policy.
 //!   A line already shown stays in the client: IRC cannot take it back.
 //! - Messages are `PRIVMSG` with `msgid` (the store's `senderMsgId`) and
 //!   `time`; an edit is a new line starting `(edited) `, a retraction a
@@ -94,10 +94,10 @@
 //!   (§7.33, `history`), served from the store.
 //! - **The system Chat** (bead mimid-7n7n.28, Mark's 1A; the `system`
 //!   module): the store's notices about the account, the agent or a
-//!   person are NOTICEs from the `mimid` service nick to the user's own
+//!   person are NOTICEs from the `*mimid` service nick to the user's own
 //!   nick, live and, at connect, those stored since the login's last
 //!   session (decision mimid-1wgh.217); `CHATHISTORY` with target
-//!   `mimid` returns them. A notice about one room is a server NOTICE to
+//!   `*mimid` returns them. A notice about one room is a server NOTICE to
 //!   its channel.
 //! - **Read markers** (§7.34, `markread`): `draft/read-marker`'s
 //!   `MARKREAD` is the store's read position of the room, the one JMAP
@@ -139,6 +139,14 @@
 //!
 //! # Limitations
 //!
+//! - The service nick became `*mimid` with no alias (decision
+//!   mimid-1wgh.224). A notice stored before then still says
+//!   `/msg mimid`, which is now an ordinary nick and 401 while no one
+//!   holds it; stored notices are not rewritten. A `*` is a wildcard in
+//!   a client's ignore mask, so ignoring `*mimid` there ignores every
+//!   nick ending in `mimid`, and a client that checks nicks against
+//!   RFC 2812 §2.3.1 before sending may refuse to open a query with it
+//!   (the raw `MIMID` verb reaches the same commands).
 //! - Both listeners take any address: the plain one
 //!   ([`IrcOptions::listen`], loopback by default) and the TLS one
 //!   ([`IrcOptions::listen_tls`]). On a plain listener off loopback the
@@ -200,7 +208,7 @@
 //!   that would claim it does not know the verb (decision
 //!   mimid-1wgh.141). None of Modern's KILL behaviour happens: no `KILL`
 //!   line to the target, no `QUIT` to their channels, no `ERROR`, no
-//!   close. The user's own other devices are dropped with the `mimid`
+//!   close. The user's own other devices are dropped with the `*mimid`
 //!   service's `forget-device`, which is a MIMI operation. A
 //!   `CONNECT` sent as a connection's first line is not answered at all:
 //!   it is taken for HTTP's `CONNECT` method and the connection closes
@@ -234,7 +242,7 @@
 //!   mimid-1wgh.140.8). Modern calls the verb one about "a nickname which
 //!   no longer exists"; mimid answers for nicks in use, since none ever
 //!   stops existing. `<count>` is accepted and not read: there is at most
-//!   one entry per nick. The `mimid` service nick is 406: it stands for
+//!   one entry per nick. The `*mimid` service nick is 406: it stands for
 //!   no user.
 //! - `REHASH` reads the configuration file and nothing else: not the
 //!   TLS certificate at its configured path, which Modern names as
@@ -362,7 +370,7 @@ pub trait PeerIdentity: std::fmt::Debug + Send + Sync {
     /// Refuses `node` from now on, and says whether it was not refused
     /// already. Its open sessions close, because [`PeerIdentity::changes`]
     /// ticks and [`PeerIdentity::identify`] then answers `None` for it
-    /// (§4.6, `/msg mimid tailnet deny`).
+    /// (§4.6, `/msg *mimid tailnet deny`).
     ///
     /// # Errors
     ///
@@ -370,7 +378,7 @@ pub trait PeerIdentity: std::fmt::Debug + Send + Sync {
     /// node is then not refused at all.
     fn deny(&self, node: &str) -> Result<bool, String>;
 
-    /// The nodes refused so far, for `/msg mimid tailnet`.
+    /// The nodes refused so far, for `/msg *mimid tailnet`.
     fn denied(&self) -> Vec<String>;
 
     /// Ticks whenever the refused nodes change, so a session of a node

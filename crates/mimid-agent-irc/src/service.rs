@@ -1,7 +1,7 @@
-//! The `mimid` service nick (INVENTED, NOT FROM SPEC;
+//! The `*mimid` service nick (INVENTED, NOT FROM SPEC;
 //! docs/design/agent-frontends.md §4, §7.5): what IRC has no command for.
-//! The user sends it text (`/msg mimid <command>`) and it answers with
-//! NOTICEs from `mimid!mimid@<server>`. The store's system Chat speaks
+//! The user sends it text (`/msg *mimid <command>`) and it answers with
+//! NOTICEs from `*mimid!mimid@<server>`. The store's system Chat speaks
 //! through it too: its notices are NOTICEs from the same source
 //! ([`crate::system`]; bead mimid-7n7n.28).
 //!
@@ -38,7 +38,6 @@ use crate::command::{TakeOut, TakeOutError, Who};
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
-use crate::names::SERVICE_NICK;
 use mimid_agent_store::Store;
 use mimid_agent_store::action::Outcome;
 use mimid_agent_store::credentials::Credentials;
@@ -153,7 +152,7 @@ impl Session {
     /// A NOTICE from the service to the user.
     pub(crate) fn service_says(&mut self, text: &str) {
         let me = self.me();
-        let source = format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server);
+        let source = self.service_mask();
         self.send(&Out::new(&source, "NOTICE", vec![me.nick, one_line(text)]));
     }
 
@@ -699,7 +698,7 @@ impl Session {
             address.port()
         );
         let me = self.me();
-        let source = format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server);
+        let source = self.service_mask();
         self.send(&Out::new(&source, "PRIVMSG", vec![me.nick, query]));
         self.service_says(&format!(
             "offered {name}, {size} bytes, for {:?}; the transfer is local to this host",

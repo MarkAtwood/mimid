@@ -62,7 +62,7 @@ pub(crate) struct Shared {
     /// Reading the daemon's configuration file again, once switched on
     /// (docs/design/agent-frontends.md §7.38): what `REHASH` asks for.
     pub(crate) reload: std::sync::OnceLock<Arc<dyn crate::Reload>>,
-    /// Every registered connection, so `/msg mimid tailnet` can list the
+    /// Every registered connection, so `/msg *mimid tailnet` can list the
     /// matched nodes with their open sessions (§4.6; bead
     /// mimid-e13m.18). A connection adds itself when registration ends
     /// and takes itself out when it closes.
@@ -84,7 +84,7 @@ pub(crate) struct Shared {
     commands: Mutex<BTreeMap<String, (u64, u64)>>,
 }
 
-/// One registered connection, as `/msg mimid tailnet` lists it.
+/// One registered connection, as `/msg *mimid tailnet` lists it.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionInfo {
     /// Where it came from.
@@ -838,7 +838,7 @@ pub(crate) async fn run<S>(
         (Some(identity), Some(_)) => Some(Instant::now() + identity.recheck()),
         _ => None,
     };
-    // `/msg mimid tailnet deny <node>` must not wait for that recheck,
+    // `/msg *mimid tailnet deny <node>` must not wait for that recheck,
     // so a change to the denied nodes brings the next one forward
     // (bead mimid-e13m.18).
     let mut denied = identity.as_ref().map(|identity| identity.changes());
