@@ -417,16 +417,16 @@ impl Store {
             // coming from the cache ([`leaves`]; bead mimid-7n7n.24).
             // The agent's binding generation too: an accepted pin or an
             // x509 check that came out otherwise changes leaves' bindings
-            // with no epoch moving (bead mimid-7n7n.10.5).
-            let epochs = (
-                agent
-                    .rooms()
-                    .into_iter()
-                    .filter(|room| room.status != RoomStatus::Left)
-                    .filter_map(|room| agent.epoch(&room.uri).ok().map(|e| (room.uri, e)))
-                    .collect::<BTreeMap<String, u64>>(),
-                agent.binding_generation(),
-            );
+            // with no epoch moving (bead mimid-7n7n.10.5). Each epoch is
+            // named by its authenticator as well, as the cache's are, so
+            // a group made again under one URI at the same epoch number
+            // moves it (bead mimid-7n7n.27).
+            let epochs = agent
+                .rooms()
+                .into_iter()
+                .filter(|room| room.status != RoomStatus::Left)
+                .filter_map(|room| leaves::ReadAt::now(&agent, &room.uri).map(|at| (room.uri, at)))
+                .collect::<BTreeMap<String, leaves::ReadAt>>();
             let moved = {
                 let mut last = self
                     .did_epochs
