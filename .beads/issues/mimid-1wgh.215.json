@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.215",
+  "title": "OpenMLS: a supported API to forget later epochs, replacing mimi-mls's edit of stored init_secret JSON",
+  "description": "mimid-1wgh.198 (merged) makes a leave cryptographically real at once with Member::forget_later_epochs in mimi-mls: it deletes the leaf's and direct path's HPKE private keys and overwrites the epoch init_secret by editing OpenMLS's stored JSON for a private type, failing closed if the shape differs. That depends on OpenMLS internals: an OpenMLS upgrade that changes the stored shape breaks leaving until fixed. Options: (a) a small API on the openmls patch branch (MlsGroup::forget_future_epochs or similar) and upstream it (writes to the openmls patch branch need Mark's OK each); (b) keep the JSON edit with a test that fails loudly on any OpenMLS bump (check one exists). Also worth an upstream OpenMLS issue: 'a leaving member should be able to make its leave cryptographically effective before the removing Commit'.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T10:30:11.346713275Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T10:30:11.346713275Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.215",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T10:30:11.402924677Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
