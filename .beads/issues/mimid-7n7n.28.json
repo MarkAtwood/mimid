@@ -2,13 +2,14 @@
   "id": "mimid-7n7n.28",
   "title": "Provider-reachability notice: one IRC server notice; JMAP local-only 'mimid' chat (stopgap: most recently active room)",
   "description": "Implements decision mimid-1wgh.202 over what mimid-7n7n.20 merged (ea3f0fb4: per-room notices). Step 1 (small, now): IRC gets one server NOTICE to the user instead of one per channel; JMAP gets the notice only in the most recently active room. Step 2 (design first, Mark approves): a local-only 'mimid' Chat in the JMAP view -- never an MLS room, never sent -- as the home for agent-to-user notices (reachability, new-device, certificate, identity changes); how it is represented (Chat kind, a synthetic ChatContact for the agent and whether that needs jmap-chat-spec/crate-jmap text, each write needing Mark's OK), persistence, and moving existing notice kinds there.",
+  "notes": "Spec text drafted (Mark's OK 2026-12-02): jmap-chat-spec 62df8e8 (local, not pushed), draft-atwood-jmap-chat-00 §'The System Chat' {#system-chat}, account-level systemChatId, and a Security Considerations subsection. Step 2 builds to that text. Open point: ChatContact.identity is defined as a user's identity; the system Chat's contact is the server, so the draft should say what identity it carries (e.g. the server's own URI) -- decide when building.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T06:18:11.639546514Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T06:18:11.639546514Z",
+  "updated_at": "2026-12-03T07:00:09.943350912Z",
   "dependencies": [
     {
       "issue_id": "mimid-7n7n.28",
