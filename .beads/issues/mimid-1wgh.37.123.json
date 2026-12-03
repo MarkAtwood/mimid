@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.123",
+  "title": "wg: relative expiration with several clients per user: each client, or the first to read?",
+  "description": "DRAFT, NOT SENT; each upstream send needs Mark's OK; no JMAP mention. Target: mimi list or a mimi-content issue. Draft text: 'mimi-content §4.1 says a relative expiration counts from when \"the receiving client reads the message\", and §5.8 that it \"is automatically deleted by the receiving clients\". With several clients per user, is that each client separately, or the first of the user's clients to read it? Implementations will differ, and a sender cannot tell which its peer follows. We read it as the first client of the user to read it, so a view-once message read on a phone is gone from the user's other devices too; a sentence saying which is intended would settle it.' Background: decision on relative expiry per user (Mark 2026-12-03), docs/design/self-room.md §2.4, §12.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T18:51:55.87876409Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T18:51:55.87876409Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.123",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-03T18:51:55.918974482Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

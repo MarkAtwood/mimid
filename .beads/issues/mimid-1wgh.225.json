@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.225",
+  "title": "Relative expiry with several clients per user: read on any of the user's devices starts the clock on all",
+  "description": "mimi-content-10 §4.1 (relative expires counts from when 'the receiving client reads the message') and §5.8 ('automatically deleted by the receiving clients'). Readings: (a) per client, literal: each device of the user's runs its own timer; (b) per user: the first of the user's devices to read it starts the clock for all of them. CHOSEN (b), Mark 2026-12-03 (self-room decision 3b): with read positions shared over the self room (docs/design/self-room.md §2.4; bead mimid-7n7n.23), a message read on one device is marked read on the others at that read time and expires on the same deadline; a message arriving at or below a shared read position is read on arrival, so a burn-on-read message is deleted before any front end shows it. Why: it is what a sender means by view-once and what users expect (Signal's linked devices behave so); (a) leaves an intact copy on the device the user is not holding. A device with read sharing off ([self_room] share_reads = false) keeps reading (a). WG question drafted as its own wg bead.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T18:51:55.454198975Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T18:51:55.6639156Z",
+  "closed_at": "2026-12-03T18:51:55.6639156Z",
+  "close_reason": "Mark 2026-12-03 chose (b), read on any device.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.225",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T18:51:55.496562106Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
