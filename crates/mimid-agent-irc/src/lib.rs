@@ -256,6 +256,7 @@ mod dcc;
 mod history;
 pub mod line;
 mod listen;
+mod locks;
 mod markread;
 mod monitor;
 pub mod names;

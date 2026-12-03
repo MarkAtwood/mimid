@@ -36,6 +36,10 @@ pub(crate) const VERSION: &str = concat!("mimid-agent-irc-", env!("CARGO_PKG_VER
 /// What every connection of one front end shares.
 pub(crate) struct Shared {
     pub(crate) store: Arc<Store>,
+    /// Lock order ([`crate::locks`]): the store's sync lock, its agent,
+    /// its state, then these names, then the leaf locks below (the part
+    /// reasons, the sessions, the command counts), each held by one
+    /// method that takes nothing else while it holds it.
     pub(crate) names: Arc<Mutex<Names>>,
     pub(crate) server: String,
     pub(crate) credentials: Arc<Credentials>,
@@ -246,7 +250,7 @@ impl Shared {
     }
 
     /// The names, locked. Taken after the store's state lock, never
-    /// before, and never held across an await.
+    /// before, and never held across an await ([`crate::locks`]).
     pub(crate) fn names(&self) -> MutexGuard<'_, Names> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }

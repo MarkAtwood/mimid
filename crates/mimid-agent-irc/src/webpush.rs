@@ -500,10 +500,10 @@ fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
                 (target, at)
             };
             let target = if target.is_empty() {
-                shared
-                    .names()
-                    .channel(&shared.store.state().read_positions.get(key)?.room)?
-                    .to_owned()
+                // The room read before the names are locked: the state
+                // comes first ([`crate::locks`]; bead mimid-1wgh.201).
+                let room = shared.store.state().read_positions.get(key)?.room.clone();
+                shared.names().channel(&room)?.to_owned()
             } else {
                 shared.names().nick(&target)
             };

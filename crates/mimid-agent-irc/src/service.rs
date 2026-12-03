@@ -46,6 +46,7 @@
 use crate::command::{TakeOut, TakeOutError, Who};
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
+use crate::locks::Locks;
 use crate::names::SERVICE_NICK;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
 
@@ -327,22 +328,7 @@ impl Session {
                 // The channel name this client knows the room by, not the
                 // room's own name: in an IRC client the user knows
                 // #lobby, and the room is named "lobby".
-                let rooms: Vec<(String, Option<String>, RoomStatus)> = {
-                    let names = self.shared.names();
-                    self.shared
-                        .store
-                        .state()
-                        .rooms
-                        .values()
-                        .map(|room| {
-                            (
-                                room.uri.clone(),
-                                names.channel(&room.key).map(str::to_owned),
-                                room.status,
-                            )
-                        })
-                        .collect()
-                };
+                let rooms = rooms_listed(&*self.shared);
                 if rooms.is_empty() {
                     self.service_says("no rooms; JOIN #name hosts one");
                 }
@@ -1123,6 +1109,25 @@ impl Session {
             }
         }
     }
+}
+
+/// Each room's URI, the channel this front end shows it as, if any, and
+/// its status, for `rooms`. The state is locked before the names
+/// ([`crate::locks`]; bead mimid-1wgh.201).
+pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, RoomStatus)> {
+    let state = locks.state();
+    let names = locks.names();
+    state
+        .rooms
+        .values()
+        .map(|room| {
+            (
+                room.uri.clone(),
+                names.channel(&room.key).map(str::to_owned),
+                room.status,
+            )
+        })
+        .collect()
 }
 
 /// `text` after its first `n` words, the space after them left out.
