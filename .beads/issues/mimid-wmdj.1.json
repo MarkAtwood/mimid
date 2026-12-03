@@ -1,0 +1,25 @@
+{
+  "id": "mimid-wmdj.1",
+  "title": "Front-end protocol: CBOR over a Unix socket between the agent and an out-of-process front end; IRC moves out",
+  "description": "Build decision mimid-1wgh.173 per docs/design/agent-frontend-protocol.md §5 steps 1-4: (1) protocol crate, strict CBOR, pure, named limits; (2) the agent's server side on a 0600 Unix socket under the state directory, taken after the state lock; (3) a Store-shaped client for front ends; (4) IRC moves out with its own name database (29 ext[\"irc\"] call sites), behind a config switch, in-process path stays default. Answer the note's §6 Uncertainties while building (stale socket path, blob roots, JMAP bridge, two front ends naming at once, front end while the agent is down) and edit §6 in the same commits. Needed by XMPP (§5 step 5). Plan goes in this bead's design field for Mark's approval before sub-issues.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:12:33.058495007Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:12:33.058495007Z",
+  "labels": [
+    "agent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-wmdj.1",
+      "depends_on_id": "mimid-wmdj",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:12:33.123462161Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
