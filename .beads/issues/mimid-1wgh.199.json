@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.199",
   "title": "Decision: IRC shows a second one-to-one room with the same user as a channel; the query is Store::direct_room's",
   "description": "How the IRC front end shows two one-to-one rooms with the same user (bead mimid-7n7n.22). Not a spec ambiguity: IRC has one query per nick and room-policy-04 §5 (\"Only a single fixed-membership room can exist for any unique set of participants\") is enforced per hub, so two opens on two providers make two rooms (decision mimid-1wgh.89 reading 5; wg mimid-1wgh.37.74). INVENTED, NOT FROM SPEC.\n\nReadings considered:\n(a) the query keeps the most recently active room: the target of a nick moves under the user, and a reply typed before a new line arrives goes to the other room;\n(b) the query keeps the room hosted by the user's own provider: a later room on that provider would take the query over from the room the user had been writing in, and a pair on two third-party hubs has no answer;\n(c) the query keeps the room Store::direct_room answers (active, oldest by key; keys are ULIDs minted when this store first records the room, so the first one recorded), and every other one-to-one room with that user is a channel. Chosen.\n\nWhy (c): PRIVMSG \u003cnick\u003e already writes into Store::direct_room, so lines from the nick and lines to it are the same room by construction; a new room never takes the query from an old one; the rule is a function of the records, so it is the same at the next start. The second room's channel is named after the peer's nick (#bob-b), with the usual collision suffix, or the name its invite held when it was joined by JOIN of that name, and kept in ext[\"irc\"][\"channel\"] like any channel name. On the JOIN of that channel a server NOTICE to the channel names both hubs and says the query is the other one. PART of it tries to leave, which room-policy-04 §5 refuses, as for any one-to-one room.\n\nLimitation: if the first room stops being active while the daemon runs, the second stays a channel until the next start, when it becomes the query.\n\nCode: mimid-agent-store State::direct_room (Store::direct_room delegates); mimid-agent-irc names.rs second_direct, Names::note_room; render.rs room_shown, answer_accepted_query; webpush.rs. Doc: agent-frontends.md §7.32. Tests: mimid-agent tests/irc_v2.rs two_one_to_one_rooms_with_one_peer_have_two_targets; mimid-agent-irc names.rs a_second_room_with_one_user_is_a_channel_kept_across_restarts.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T05:10:16.947748373Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T05:10:16.947748373Z",
+  "updated_at": "2026-12-03T05:29:24.207404284Z",
+  "closed_at": "2026-12-03T05:29:24.207404284Z",
+  "close_reason": "Decided: the query is Store::direct_room's room (first recorded); any other one-to-one room with the same user is a channel named after the nick, kept in ext[\"irc\"]. Code and tests in the mimid-7n7n.22 commit.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.199",
