@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.190",
+  "title": "Decision: another member's X.509 chain that does not validate is accepted and flagged, as did:webvh is",
+  "description": "Readings: refuse the Commit (one bad certificate partitions the room); accept and flag. CHOSEN accept and flag, Mark 2026-12-02 (plan on mimid-7yn7.4.1), following did:webvh's shape (Event::IdentityChanged for a room the agent is in; refused when the agent itself adds the contact, decision mimid-1wgh.4.81). The SPKI-equals-signature_key check of RFC 9420 §5.3 is a MUST and is NOT softened: a mismatch is an invalid leaf. Never delete group state.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:15:40.715974027Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:15:41.492318899Z",
+  "closed_at": "2026-12-03T01:15:41.492318899Z",
+  "close_reason": "Decided by Mark 2026-12-02 (plan on mimid-7yn7.4.1, option B with the recommendations).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.190",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:15:40.774534091Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

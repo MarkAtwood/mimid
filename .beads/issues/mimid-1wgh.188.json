@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.188",
+  "title": "Decision: no revocation check for X.509 MLS credentials, as a stated Limitation",
+  "description": "mimi-mls does no I/O, so revocation would need the caller to supply CRLs or the agent to check. CHOSEN, Mark 2026-12-02 (plan on mimid-7yn7.4.1): none for now. # Limitations says a stolen device's certificate stays valid until it expires; did:webvh, whose log is its own revocation mechanism, is the credential to use where revocation matters. Readings not taken: caller-supplied CRL set; agent-side revocation.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:15:40.396270917Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:15:41.122920606Z",
+  "closed_at": "2026-12-03T01:15:41.122920606Z",
+  "close_reason": "Decided by Mark 2026-12-02 (plan on mimid-7yn7.4.1, option B with the recommendations).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.188",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:15:40.453577141Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

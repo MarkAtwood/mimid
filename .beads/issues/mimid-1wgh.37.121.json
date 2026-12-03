@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.121",
+  "title": "wg: say which X.509 name carries the MIMI user URI in an MLS x509 credential",
+  "description": "Two implementations cannot interoperate on RFC 9420 §5.3 x509 credentials without agreeing which certificate name holds the mimi:// user URI; neither RFC 9420 nor protocol-07 says. mimid uses a uniformResourceIdentifier SAN (decision mimid-1wgh.187). Draft a short issue for the WG; do not send without Mark's OK; no JMAP.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:15:41.6102905Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:15:41.6102905Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.121",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:15:41.677097385Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

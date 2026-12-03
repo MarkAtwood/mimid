@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.189",
+  "title": "Decision: an X.509 credential that expires inside a live group is kept and flagged, not refused",
+  "description": "MLS leaves outlive certificates. Readings: refuse the member's messages (partitions the room on a clock); ignore expiry (date decorative); keep and flag. CHOSEN keep and flag, Mark 2026-12-02 (plan on mimid-7yn7.4.1): validity is checked when a credential is first seen (join, add, credential Update); later expiry raises an event to the user, same shape as did:webvh's Event::IdentityChanged, and the member stays. Expiry is not I/O and is checked in mimi-mls against a caller-supplied time.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:15:40.554004789Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:15:41.316620448Z",
+  "closed_at": "2026-12-03T01:15:41.316620448Z",
+  "close_reason": "Decided by Mark 2026-12-02 (plan on mimid-7yn7.4.1, option B with the recommendations).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.189",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:15:40.609931782Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
