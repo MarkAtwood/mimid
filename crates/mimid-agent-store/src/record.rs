@@ -644,7 +644,9 @@ pub struct Message {
     /// §5.5), which an edit of this message sends again (§9.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_reply_to_id: Option<Octets<32>>,
-    /// The MIMI `topicId` ([`crate::convert::topic_id`]).
+    /// The MIMI `topicId`: as received ([`crate::convert::topic_id`]),
+    /// or as sent ([`crate::action::SendOptions::topic`]), which an edit
+    /// of this message sends again (§9.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_id: Option<String>,
     /// Its attachments in the blob store.

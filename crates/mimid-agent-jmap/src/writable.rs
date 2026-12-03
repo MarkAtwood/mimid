@@ -185,8 +185,11 @@ pub(crate) const CHAT: Writable = Writable {
 /// properties and refuses every other
 /// (`AgentChat::may_update_message`).
 ///
-/// `topicId` is rendered from a received message's record but refused
-/// from a client, which has no way to make a MIMI topic here.
+/// `topicId` is sent as the MIMI `topicId`, exactly as the client gives
+/// it or none (draft-atwood-jmap-chat-mimi-00 §Topics; decision
+/// mimid-1wgh.212: a reply inherits no topic here). crate-jmap has
+/// already refused an empty one or one over 255 bytes. `subject` is
+/// refused: MIMI has no topic name.
 /// `mentions` and `broadcastMentions` are not sent over MIMI by this
 /// front end, and `metadata` is shared with the room's other members,
 /// who would never receive it.
@@ -224,13 +227,13 @@ pub(crate) const MESSAGE: Writable = Writable {
         "deletedAt",
         "deletedForAll",
         "actions",
+        "topicId",
     ],
     kept: &["privateMetadata", "readDisposition"],
     refused: &[
         "mentions",
         "broadcastMentions",
         "threadRootId",
-        "topicId",
         "subject",
         "metadata",
     ],

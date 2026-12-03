@@ -104,7 +104,8 @@
 //!   the message ID (§Message Identifiers), so sender and receivers agree;
 //!   `sentAt` is the hub's acceptance time; `senderId` follows §Senders.
 //!   `inReplyTo` resolves to `replyTo` within the Chat; `topicId` follows
-//!   §Topics. Own Messages are `deliveryState` `"delivered"` with
+//!   §Topics both ways, a created Message's sent exactly as given and a
+//!   reply inheriting none (decision mimid-1wgh.212). Own Messages are `deliveryState` `"delivered"` with
 //!   `deliveredAt` once the hub accepts them; received ones are
 //!   `"delivered"`. One the provider could not be reached for is created
 //!   `"pending"` and becomes `"delivered"` when the agent's outbox sends
@@ -236,8 +237,8 @@
 //!   `invalidProperties` and a longer body `tooLarge`, from crate-jmap's
 //!   checks against those limits.
 //! - `Message/set` create with `mentions`, `broadcastMentions`,
-//!   `threadRootId`, `topicId` or `subject` is `forbidden`, naming the
-//!   property, and so is `replyTo` beside a call to join. A `replyTo` to a
+//!   `threadRootId` or `subject` is `forbidden`, naming the property, and
+//!   so are `replyTo` and `topicId` beside a call to join. A `replyTo` to a
 //!   notice, which has no MIMI message ID, is `invalidProperties`.
 //! - `burnOnRead` and `expiresAfterReadSeconds` reach only mimid
 //!   receivers (an INVENTED extension, decision mimid-1wgh.84); other
@@ -278,7 +279,7 @@
 //!   refused with `invalidProperties` rather than stored and given back
 //!   (the crate's `writable` module; bead mimid-1wgh.156): a Chat's `description` and
 //!   `avatarBlobId`, and a Message's `mentions`, `broadcastMentions`,
-//!   `topicId`, `subject` and `metadata`. A property kept for
+//!   `subject` and `metadata`. A property kept for
 //!   the client is stored and nothing more: a Chat's `pinnedMessageIds`,
 //!   `receiveTypingIndicators`, `receiptSharing`, `metadata` and
 //!   `privateMetadata`, and a Message's `privateMetadata` and
