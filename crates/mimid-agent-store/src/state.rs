@@ -77,6 +77,10 @@ pub struct State {
     /// sync sees whether the room still holds their users banned
     /// ([`crate::queued`]; bead mimid-7n7n.30).
     pub lifted_bans: Vec<Ban>,
+    /// The self-state messages this device's user actions queued for the
+    /// self room, oldest first, until the agent's outbox takes them
+    /// ([`crate::self_state::queue`]; bead mimid-7n7n.23.7).
+    pub self_state_queue: Vec<crate::self_state::queue::QueuedSelfState>,
     /// The indexes over the records.
     indexes: Indexes,
 }

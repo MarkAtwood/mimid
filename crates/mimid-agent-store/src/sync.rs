@@ -70,10 +70,15 @@
 //!   [`Sender::Agent`], once per key ([`crate::notice`]).
 //! - **Bans** ([`bans`]): every participant a room holds in its "banned"
 //!   role has one ban record, and an expired ban is lifted.
-//! - **The self room** (docs/design/self-room.md §4): the user's self
-//!   room has no record, and its messages go to
+//! - **The self room** (docs/design/self-room.md §4, §5.3): the user's
+//!   self room has no record, and its messages go to
 //!   [`crate::self_state::receive`] instead of the records, so no front
-//!   end shows it.
+//!   end shows it; what they change of blocks, contacts and read
+//!   positions is applied to the records ([`crate::self_state::apply`]).
+//!   Each round, after the delivery, sends the self-state ops the user's
+//!   actions queued ([`crate::self_state::queue`]). A message at or below
+//!   its room's shared read mark is read on arrival, and a burn-on-read
+//!   one is not stored (§2.4; decision mimid-1wgh.225).
 //! - **Rooms deleted here** ([`Store::forget_room`]; docs/design/agent-frontends.md
 //!   §7.9): while a room's tombstone is kept, no record is made for it
 //!   and its events are dropped, messages and notices included. The
@@ -392,6 +397,9 @@ impl Store {
                     .problems
                     .push(format!("joining this user's rooms: {e}")),
             }
+            // A self room made or joined in this pass lets user actions
+            // queue their ops from now on.
+            self.note_self_room(&agent);
             self.fill_roles(&agent);
             self.reconcile_rooms(&agent, &mut changes);
             let mut committers = bans::Committers::default();
@@ -455,6 +463,11 @@ impl Store {
                 self.refresh_dids(&agent, None, &mut changes);
                 self.refresh_clients(&agent, &mut changes);
             }
+            // This device's own changes to shared state, into the self
+            // room's outbox once the agent has read this delivery, so they
+            // go in the room's epoch as this device now has it; what left
+            // the queue is saved below (crate::self_state::queue).
+            self.send_self_state(&mut agent, &mut report).await;
             // Shown, then saved and acknowledged in one transaction.
             self.record(std::mem::take(&mut changes));
             self.save_acknowledging(Some((&mut agent, receipt)))
@@ -1715,6 +1728,23 @@ impl Store {
             ));
             return;
         }
+        // Read on another of the user's devices before it arrived here: at
+        // or below the room's shared read mark, it is read on arrival
+        // (docs/design/self-room.md §2.4; decision mimid-1wgh.225). A
+        // burn-on-read message is not stored, so no front end shows it; a
+        // delivery of it again is under the same mark.
+        let read_on_arrival = (!sent_here
+            && received.sender != self.user
+            && expiry.counts_from_read())
+        .then(|| self.read_mark_covers(&received.room, received.accepted_at, &received.message_id))
+        .flatten();
+        if read_on_arrival.is_some() && expiry.burn_on_read {
+            report.skipped.push(format!(
+                "{}: a burn-on-read message read on another device",
+                received.room
+            ));
+            return;
+        }
         // Session parts are calls to join, never fetched (mimi-content-10
         // §5.10; docs/design/agent-frontends.md §7.24); attachment_parts()
         // leaves them out. The parts attachments_wanted read before this
@@ -1807,7 +1837,7 @@ impl Store {
             sender_trust,
             notice: None,
             expiry,
-            read_at: None,
+            read_at: read_on_arrival,
             delivery: Delivery::Delivered,
             ext: BTreeMap::new(),
         });

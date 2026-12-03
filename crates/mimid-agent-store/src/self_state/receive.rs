@@ -10,15 +10,19 @@
 //! transaction that acknowledges the delivery. Otherwise it is dropped
 //! (decision mimid-1wgh.245).
 //!
+//! What the merge took is then applied to the records
+//! ([`super::apply`]), without queueing anything, so nothing received is
+//! sent back. While read positions are not shared
+//! ([`super::queue::READS_SHARED`], decision mimid-1wgh.226), read ops and
+//! snapshot read entries are left out before the merge: neither merged nor
+//! applied.
+//!
 //! A self-state body in any other room is not looked at here: it goes the
 //! record path as a message whose body the device cannot render, and
 //! changes no register (§6.3).
 //!
 //! # Limitations
 //!
-//! - A merged entry changes only the table. Applying it to the records
-//!   (a block, a contact name, a read position) and the changes front
-//!   ends see is plan step 7 (bead mimid-7n7n.23.7).
 //! - Ops are taken from every self room the device is in, not only the
 //!   one `Agent::self_room` picks: the merge is per entry and does not
 //!   depend on order (§4.3, §5; decision mimid-1wgh.246). Folding the
@@ -31,15 +35,15 @@ use mimi_content::Part;
 use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{Agent, ReceivedMessage};
 
-use super::codec::{SELF_STATE_MEDIA_TYPE, SelfState, Version};
+use super::codec::{Op, SELF_STATE_MEDIA_TYPE, SelfState, Snapshot, Version};
 use crate::Store;
 
 impl Store {
     /// Takes `message` if it came in one of the user's self rooms, and
     /// returns whether it did: then the caller makes no record of it. A
     /// self-state body from the user is merged into the self-state table
-    /// when the agent has `[self_room] enabled`; anything else is
-    /// dropped.
+    /// and applied to the records when the agent has `[self_room]
+    /// enabled`; anything else is dropped.
     pub(crate) fn take_self_room_message(&self, agent: &Agent, message: &ReceivedMessage) -> bool {
         if !agent.is_self_room(&message.room).unwrap_or(false) {
             return false;
@@ -72,17 +76,29 @@ impl Store {
                 return true;
             }
         };
-        let mut table = self.self_state();
+        let shared = |op: &Op| super::queue::READS_SHARED || !matches!(op, Op::Read(_));
         let merged = match &decoded {
-            SelfState::Ops(ops) => table.apply_ops(
-                Version {
-                    accepted_at: message.accepted_at,
-                    message_id: message.message_id,
-                },
-                ops,
-            ),
-            SelfState::Snapshot(snapshot) => table.apply_snapshot(snapshot),
+            SelfState::Ops(ops) => {
+                let ops: Vec<Op> = ops.iter().filter(|op| shared(op)).cloned().collect();
+                self.self_state().apply_ops(
+                    Version {
+                        accepted_at: message.accepted_at,
+                        message_id: message.message_id,
+                    },
+                    &ops,
+                )
+            }
+            SelfState::Snapshot(snapshot) => self.self_state().apply_snapshot(&Snapshot {
+                entries: snapshot
+                    .entries
+                    .iter()
+                    .filter(|entry| shared(&entry.entry))
+                    .cloned()
+                    .collect(),
+                watermark: snapshot.watermark,
+            }),
         };
+        self.apply_merged(&merged);
         tracing::debug!(
             name: "self_state_merged",
             applied = merged.applied.len(),

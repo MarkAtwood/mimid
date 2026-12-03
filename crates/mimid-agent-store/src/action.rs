@@ -89,6 +89,7 @@ use crate::record::{
     Attachment, Ban, Call, Deletion, Delivery, Key, Message, MessageExpiry, Octets, Person,
     Reaction, ReadPosition, Reply, Room, RoomStatus as Status, Sender, is_moderation,
 };
+use crate::self_state::codec::{Block, Contact, Op};
 use crate::state::RemovedRoom;
 use crate::store::Store;
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
@@ -2131,8 +2132,28 @@ impl Store {
     }
 
     /// Records a person for `user` under `key`, with `display_name`, the
-    /// user's local name for them, as first seen now.
+    /// user's local name for them, as first seen now. With a self room
+    /// (docs/design/self-room.md §5.3), the contact and its name go to the
+    /// user's other devices ([`crate::self_state::queue`]).
     pub fn add_person(&self, key: Key, user: &str, display_name: Option<String>) -> Person {
+        let person = self.add_person_here(key, user, display_name, false);
+        self.queue_self_state(Op::Contact(Contact {
+            user: person.user.clone(),
+            present: true,
+            name: person.display_name.clone(),
+        }));
+        person
+    }
+
+    /// [`Store::add_person`] on this device only, blocked or not: what a
+    /// self-state op received applies ([`crate::self_state::apply`]).
+    pub(crate) fn add_person_here(
+        &self,
+        key: Key,
+        user: &str,
+        display_name: Option<String>,
+        blocked: bool,
+    ) -> Person {
         let person = Person {
             key,
             user: user.to_owned(),
@@ -2141,7 +2162,7 @@ impl Store {
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),
-            blocked: false,
+            blocked,
             verified_scid: None,
             verified_at: None,
             ext: BTreeMap::new(),
@@ -2151,17 +2172,39 @@ impl Store {
         person
     }
 
-    /// Sets the user's local name for person `key`; false if there is no
-    /// such person.
+    /// Sets the user's name for person `key`; false if there is no such
+    /// person. With a self room, a name that changed goes to the user's
+    /// other devices (docs/design/self-room.md §5.3).
     pub fn rename_person(&self, key: &str, display_name: Option<String>) -> bool {
-        let mut state = self.state();
-        let Some(person) = state.people.get_mut(key) else {
+        let Some((user, changed)) = self.rename_person_here(key, display_name.clone()) else {
             return false;
         };
+        if changed {
+            self.queue_self_state(Op::Contact(Contact {
+                user,
+                present: true,
+                name: display_name,
+            }));
+        }
+        true
+    }
+
+    /// [`Store::rename_person`] on this device only: the person's user
+    /// URI and whether the name changed, or `None` if there is no such
+    /// person.
+    pub(crate) fn rename_person_here(
+        &self,
+        key: &str,
+        display_name: Option<String>,
+    ) -> Option<(String, bool)> {
+        let mut state = self.state();
+        let person = state.people.get_mut(key)?;
+        let changed = person.display_name != display_name;
         person.display_name = display_name;
+        let user = person.user.clone();
         drop(state);
         self.record([Change::PersonChanged(key.to_owned())]);
-        true
+        Some((user, changed))
     }
 
     /// Blocks or unblocks person `key`; false if there is no such
@@ -2170,25 +2213,51 @@ impl Store {
     ///
     /// Forward-looking only: what already arrived stays, and unblocking
     /// brings nothing back, the dropped messages never having been
-    /// written. The person is told nothing and nothing is sent.
+    /// written. The person is told nothing. With a self room, a change
+    /// goes to the user's other devices, which drop what that person
+    /// sends from when it reaches them (docs/design/self-room.md §5.3).
     pub fn block_person(&self, key: &str, blocked: bool) -> bool {
-        let mut state = self.state();
-        let Some(person) = state.people.get_mut(key) else {
+        let Some((user, changed)) = self.block_person_here(key, blocked) else {
             return false;
         };
+        if changed {
+            self.queue_self_state(Op::Block(Block { user, blocked }));
+        }
+        true
+    }
+
+    /// [`Store::block_person`] on this device only: the person's user URI
+    /// and whether it changed, or `None` if there is no such person.
+    pub(crate) fn block_person_here(&self, key: &str, blocked: bool) -> Option<(String, bool)> {
+        let mut state = self.state();
+        let person = state.people.get_mut(key)?;
+        let user = person.user.clone();
         if person.blocked == blocked {
-            return true;
+            return Some((user, false));
         }
         person.blocked = blocked;
         drop(state);
         self.record([Change::PersonChanged(key.to_owned())]);
-        true
+        Some((user, true))
     }
 
     /// Forgets person `key` and their devices' records, their
     /// verifications with them; the user gets a new record when next
-    /// seen, and their devices are then first seen again.
+    /// seen, and their devices are then first seen again. With a self
+    /// room, the user's other devices forget the contact too
+    /// (docs/design/self-room.md §5.2: the "absent" tombstone).
     pub fn forget_person(&self, key: &str) -> Option<Person> {
+        let person = self.forget_person_here(key)?;
+        self.queue_self_state(Op::Contact(Contact {
+            user: person.user.clone(),
+            present: false,
+            name: None,
+        }));
+        Some(person)
+    }
+
+    /// [`Store::forget_person`] on this device only.
+    pub(crate) fn forget_person_here(&self, key: &str) -> Option<Person> {
         let (person, clients) = {
             let mut state = self.state();
             let user =
@@ -2213,6 +2282,11 @@ impl Store {
     /// Every message of the room up to the one read, in history order, is
     /// read ([`Store::mark_read`]; docs/design/agent-frontends.md §7.22),
     /// which may delete some.
+    ///
+    /// The read op for the user's other devices is built
+    /// ([`crate::self_state::queue::read_op`]) but not sent: read sharing
+    /// is off until `[self_room] share_reads` exists (decision
+    /// mimid-1wgh.226; plan step 9, bead mimid-7n7n.23.9).
     pub fn set_read_position(
         &self,
         key: Key,
@@ -2252,11 +2326,15 @@ impl Store {
                     .collect()
             })
             .unwrap_or_default();
+        let when = position.at.unwrap_or_else(now_ms);
+        let shared = crate::self_state::queue::read_op(&state, &position, when);
         drop(state);
         self.record([Change::ReadPositionMoved(position.key.clone())]);
-        let when = position.at.unwrap_or_else(now_ms);
         for key in read {
             self.mark_read(&key, when);
+        }
+        if let Some(read) = shared {
+            self.queue_read(read);
         }
         position
     }

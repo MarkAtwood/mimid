@@ -647,6 +647,11 @@ pub enum NoticeKind {
     /// Chat ([`crate::service`]; bead mimid-7n7n.31; decision
     /// mimid-1wgh.222). INVENTED, NOT FROM SPEC.
     CommandAnswer,
+    /// Self-state entries from the user's other devices were refused
+    /// because the self-state table is full and none of it can be evicted
+    /// ([`crate::self_state::apply`]; decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
+    /// INVENTED, NOT FROM SPEC.
+    SelfStateFull,
 }
 
 /// What a change named by [`NoticeKind::ChangeRefused`] was.
@@ -693,7 +698,8 @@ impl NoticeKind {
             | Self::NewDevice { .. }
             | Self::IdentityAccepted { .. }
             | Self::VerificationChanged { .. }
-            | Self::CommandAnswer => true,
+            | Self::CommandAnswer
+            | Self::SelfStateFull => true,
         }
     }
 }
@@ -1039,7 +1045,11 @@ pub struct Person {
     pub key: Key,
     /// The user URI.
     pub user: String,
-    /// The user's name for them, set locally.
+    /// The user's name for them. Set on any of the user's devices: with
+    /// `[self_room] enabled`, a name set here goes to the user's other
+    /// devices through the self room, and one set there comes here
+    /// (docs/design/self-room.md §2.1, §5; [`crate::self_state`]).
+    /// Without it, the name stays on the device that set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     /// Their did:webvh DID, from their leaves.
@@ -1080,13 +1090,19 @@ pub struct Person {
     /// record here, in any room (`crate::sync`'s `store_message`; bead
     /// mimid-1wgh.155).
     ///
-    /// Local and one-sided. Nothing of it reaches the wire, because MIMI
+    /// One-sided, and the user's own: no peer learns of it, because MIMI
     /// has nothing to carry it: the word does not appear in
     /// protocol-07, content-10, room-policy-04 or arch-03, whose
     /// `consent` is the gate on receiving from a provider at all and
     /// whose `ban` is a room's own policy. So a blocked person is still
     /// a participant of every room they share, their clients still
-    /// count in [`Person::clients`], and they are told nothing.
+    /// count in [`Person::clients`], and they are told nothing. With
+    /// `[self_room] enabled`, a block set here goes, end-to-end encrypted,
+    /// to the user's other devices through the self room, and one set
+    /// there comes here (docs/design/self-room.md §2.1, §5;
+    /// [`crate::self_state`]); each device drops that person's messages
+    /// from when the block reaches it. Without it, the block stays on the
+    /// device that set it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     /// The did:webvh SCID whose comparison code the user compared with
