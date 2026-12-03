@@ -86,6 +86,9 @@ pub use expiry::ExpiryError;
 pub use feed::TooOld;
 pub use history::{Direction, Page, Point};
 pub use mimid_agent_core::AbuseType;
+/// The agent's latency instruments, which `STATS a` reports (bead
+/// mimid-604m.11).
+pub use mimid_agent_core::latency;
 pub use state::{RemovedRoom, State, accepted_at_of, reference_of};
 pub use store::{Frontend, Store};
 pub use sync::{InvitePolicy, SyncError, SyncReport};

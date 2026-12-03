@@ -2244,6 +2244,11 @@ impl Session {
     /// the outbox's depth and which groups are out of sync live in the
     /// agent and have no accessor (bead mimid-ea57's follow-on), so this
     /// counts rooms by status and stops there.
+    ///
+    /// After the records, one line per latency instrument: a count and
+    /// p50, p95 and p99 over the last 1, 5 and 15 minutes (bead
+    /// mimid-604m.11). Those are kept in the process, not under the
+    /// agent's lock, so they too are read without it.
     fn agent_state(&mut self) -> Vec<String> {
         let shown = self.channels.len();
         let kept = self.shared.names().kept_nicks();
@@ -2267,6 +2272,9 @@ impl Session {
             format!("invites pending: {}", state.invites.len()),
             format!("change feed at: {}", self.shared.store.last_seq()),
         ]
+        .into_iter()
+        .chain(mimid_agent_store::latency::report_lines())
+        .collect()
     }
 
     /// Every WHOWAS entry for `nick`: the user who has it, and every

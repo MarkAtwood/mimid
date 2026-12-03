@@ -78,6 +78,11 @@ async fn main() -> anyhow::Result<()> {
     // agent it is.
     let telemetry = Telemetry::new(config.telemetry.as_ref(), &config.user_uri)
         .context("starting telemetry")?;
+    // The latency histograms (bead mimid-604m.11), after the global meter
+    // provider `Telemetry::new` set, or they would be no-ops.
+    if config.telemetry.as_ref().is_some_and(|t| t.metrics) {
+        mimid_agent_core::latency::install();
+    }
     // Kept as directives, not as one `EnvFilter`, because each layer
     // needs its own: `[telemetry] span_level` asks the collector for
     // spans the text log does not print, and a filter on the subscriber

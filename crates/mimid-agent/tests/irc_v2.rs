@@ -1575,6 +1575,29 @@ async fn stats_reports_uptime_and_always_ends() {
             "{fact} is reported: {joined:#?}"
         );
     }
+    // And one line per latency instrument, both halves, each window with
+    // its count (bead mimid-604m.11). Other tests in this binary run
+    // agents too, so the counts are not known here; the shape is.
+    for instrument in mimid_agent_core::latency::all() {
+        let line = joined
+            .iter()
+            .find(|l| l.starts_with(&format!("{}: ", instrument.name())))
+            .unwrap_or_else(|| panic!("{} is reported: {joined:#?}", instrument.name()));
+        let windows: Vec<&str> = line.split_once(": ").unwrap().1.split(", ").collect();
+        assert_eq!(windows.len(), 3, "{line}");
+        for (window, minutes) in windows.iter().zip(["1m ", "5m ", "15m "]) {
+            assert!(window.starts_with(minutes), "{line}");
+            let count = window[minutes.len()..].split(' ').next().unwrap();
+            assert!(count.parse::<u64>().is_ok(), "{line}");
+        }
+    }
+    assert!(
+        joined.iter().any(|l| l.starts_with("mimid.agent.mls."))
+            && joined
+                .iter()
+                .any(|l| l.starts_with("mimid.agent.round_trip.")),
+        "both halves: {joined:#?}"
+    );
     let end = replies
         .iter()
         .find(|m| m.command == "219")
