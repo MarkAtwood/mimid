@@ -202,3 +202,132 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     drop(phone);
     alice.stop().await;
 }
+
+/// Writes `text` in the system Chat over JMAP; the created Message's id.
+async fn command(client: &Client, chat: &str, text: &str) -> String {
+    let created = client
+        .create(
+            "Message",
+            serde_json::json!({"chatId": chat, "body": text,
+                               "sentAt": "2026-12-03T12:00:00Z"}),
+        )
+        .await;
+    created["id"].as_str().expect("an id").to_owned()
+}
+
+/// Bead mimid-7n7n.31 (decision mimid-1wgh.222): a request written in
+/// the system Chat over JMAP stays as the owner's Message and is
+/// answered by a notice there; IRC shows the request as the user's
+/// PRIVMSG to the service and the answer as the service's NOTICE, as a
+/// query to it looks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_in_the_system_chat_is_answered_there_and_shown_on_irc() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    let token = alice.token();
+    let (mut irc, burst) = Irc::register(alice.irc.unwrap(), token.trim(), "irc", &CAPS).await;
+    let nick = nick_of(&burst);
+    notice(&alice, false).await;
+    irc.until("the notice", |m| {
+        service_notice(m, reachability_notice(false))
+    })
+    .await;
+
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+    let request = command(&client, &chat, "whoami").await;
+    let messages = client.messages(&chat).await;
+    let asked = messages
+        .iter()
+        .find(|m| m["id"] == request.as_str())
+        .unwrap();
+    assert_eq!(asked["body"], "whoami");
+    assert_eq!(asked["senderId"], client.account.as_str(), "the owner's");
+    let answer = messages
+        .iter()
+        .find(|m| {
+            m["body"]
+                .as_str()
+                .is_some_and(|b| b.starts_with("you are "))
+        })
+        .unwrap_or_else(|| panic!("{messages:#?}"));
+    assert_ne!(answer["senderId"], client.account.as_str(), "the server's");
+    let body = answer["body"].as_str().unwrap();
+    assert!(
+        body.contains("\n  this front end: mimid-agent-jmap-"),
+        "{body}"
+    );
+
+    let asked = irc
+        .until("the request", |m| {
+            m.command == "PRIVMSG" && m.text() == "whoami"
+        })
+        .await;
+    assert!(
+        asked.source.starts_with(&format!("{nick}!")),
+        "{}",
+        asked.raw
+    );
+    assert_eq!(asked.params[0], "mimid", "{}", asked.raw);
+    irc.until("the answer", |m| service_notice(m, "you are mimi://"))
+        .await;
+
+    drop(irc);
+    alice.stop().await;
+}
+
+/// Bead mimid-7n7n.31 (decision mimid-1wgh.221): a secret is never in
+/// the system Chat. `password add` there makes nothing and shows
+/// nothing; `passwords` lists a password made at the CLI by name, and
+/// after both the password is in neither the store's records nor the
+/// database file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_password_is_shown_or_kept_in_the_system_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    let (_, password) = alice.store_credentials().add("laptop", "cli").unwrap();
+    let secret = password.shown().to_owned();
+    notice(&alice, false).await;
+
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+    command(&client, &chat, "password add phone").await;
+    command(&client, &chat, "passwords").await;
+    command(&client, &chat, "password list").await;
+    let bodies: Vec<String> = client
+        .messages(&chat)
+        .await
+        .iter()
+        .filter_map(|m| m["body"].as_str().map(str::to_owned))
+        .collect();
+    let all = bodies.join("\n");
+    assert!(all.contains("password add is not taken here"), "{all}");
+    assert!(all.contains("laptop"), "listed by name: {all}");
+    assert!(
+        alice.credentials.list().iter().all(|c| c.name != "phone"),
+        "password add made nothing"
+    );
+
+    // Saved, then looked for in the records and on disk.
+    alice.store.save().await.unwrap();
+    let records = format!("{:?}", *alice.store.state());
+    assert!(!records.contains(&secret), "not in the records");
+    let compact: String = secret.chars().filter(|c| *c != '-').collect();
+    for entry in std::fs::read_dir(alice.store.database_path().parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_file() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        for needle in [secret.as_bytes(), compact.as_bytes()] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "{} holds the password",
+                path.display()
+            );
+        }
+    }
+    alice.stop().await;
+}

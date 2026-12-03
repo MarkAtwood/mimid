@@ -13,34 +13,16 @@
 //! shows a secret once, and a raw-verb reply can land in a status window
 //! a client renders oddly or discards.
 //!
-//! | Command | Does |
-//! |---|---|
-//! | `help` | lists these commands |
-//! | `tailnet` | whether the tailnet node let this connection in (docs/design/frontend-auth.md §4.6) |
-//! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) |
-//! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) |
-//! | `invites` | lists the pending invites, each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` |
-//! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) |
-//! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) |
-//! | `call <#channel> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) |
-//! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; draft-atwood-jmap-chat-mimi-00 §Clients), each with its fingerprint; or a contact's, with fingerprint, credential and trust (`crate::identity`) |
-//! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) |
-//! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust (`crate::identity`) |
-//! | `verify <user> code <check>` | verifies the person, `<check>` being the digits `identity` printed in the line to type, so only a code the user was shown can be confirmed (`crate::identity`, "Verifying what was shown") |
-//! | `verify <user> <digits>` | verifies the device whose fingerprint starts with `<digits>`, at least five; an ambiguous prefix is refused |
-//! | `unverify <user> [<digits>]` | the reverse of either |
-//! | `accept <user> <scid>` | accepts the did:webvh identity the contact presents in place of the pinned one (`Store::accept_identity`) |
-//! | `accept <user> basic [confirm]` | warns; with `confirm`, accepts the contact without a did:webvh identity (decision mimid-1wgh.210) |
-//! | `rooms` | the user's rooms, by the channel name this client knows them under, with their state: in, leaving, or left |
-//! | `version` | this front end's version |
-//! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) |
-//! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) |
-//! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it |
-//! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) |
-//! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) |
-//!
-//! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
-//! here and in INVITE.
+//! The commands, their parser, the help text and the handlers of those
+//! that mean the same on every front end are mimid-agent-store's
+//! ([`mimid_agent_store::service`], whose table lists them), since the
+//! JMAP system Chat takes them too (bead mimid-7n7n.31). This module is
+//! IRC's part: the [`Caller`] that answers in NOTICEs and names a user by
+//! nick, and the commands only IRC serves: `help` with IRC's prose,
+//! `tailnet`, `invites`, `rooms`, the room commands (`expire`, `burn`,
+//! `call`, `report`, `remove`, `kick`), `link`, `dcc`, `xdcc`, and
+//! `password add`, which the system Chat refuses (decision
+//! mimid-1wgh.221).
 //!
 //! # Limitations
 //!
@@ -50,13 +32,29 @@
 //! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
 //!   neither MIMI operation carries one.
 
+use std::sync::Arc;
+
 use crate::command::{TakeOut, TakeOutError, Who};
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
 use crate::names::SERVICE_NICK;
+use mimid_agent_store::Store;
 use mimid_agent_store::action::Outcome;
+use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
+use mimid_agent_store::service::{self, Caller, Command, Dialect};
+
+/// The help text, one NOTICE a line, and the lines the `HELP` verb
+/// returns as 705s (`crate::command`): one source, so the two paths
+/// cannot drift.
+pub(crate) use mimid_agent_store::service::HELP;
+
+/// How the usage lines name a user here.
+const DIALECT: Dialect = Dialect {
+    user: "nick, user URI or name@domain",
+    short: "nick",
+};
 
 /// How long a link from `link` is good for: long enough to switch to a
 /// browser and open it, short enough that a line left in a log is not a
@@ -84,88 +82,6 @@ pub(crate) struct Pack {
     /// The blob holding it.
     pub(crate) blob_id: String,
 }
-
-/// The pack number in `word`, written `#3` or `3`, from 1.
-fn pack_number(word: &str) -> Option<usize> {
-    let n: usize = word.trim_start_matches('#').parse().ok()?;
-    (n > 0).then_some(n)
-}
-
-/// The answer to `call` without a URL. It says a URL is REQUIRED rather
-/// than only showing the syntax, because a user who typed `call #chat`
-/// meaning "start a call" needs to learn that this front end cannot host
-/// one: a stock IRC client has no media stack and no way to exchange
-/// SDP, so a keyed call started from here would be a room nobody on IRC
-/// could join (bead mimid-1wgh.114.6 item 2). The link kind of call,
-/// which is what this command sends, needs somewhere to point.
-const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
-
-/// The help text, one NOTICE a line, and the lines the `HELP` verb
-/// returns as 705s (`crate::command`): one source, so the two paths
-/// cannot drift.
-///
-/// The indentation carries structure that `HELP <subject>` reads: no
-/// indent is a heading or prose, two spaces begin a command and its
-/// first word is its name, and deeper is that command's continuation.
-pub(crate) const HELP: &[&str] = &[
-    "mimid service commands:",
-    "  allow <user>  let this user's invites in (joined at the next sync)",
-    "  deny <user>   refuse this user: they can no longer invite you",
-    "  invites       list pending invites; JOIN of the invite's channel accepts it",
-    "  expire #channel [<duration>|off]  show or set how long messages are kept",
-    "                here: 90s, 30m, 12h, 7d or 2w; off keeps them",
-    "  burn #channel <text>  send text that each mimid recipient deletes once",
-    "                read; your own copy stays; other software keeps it",
-    "  call #channel <url> [<description>]  send a call to join; the URL",
-    "                must be https:// or wss://",
-    "  devices [<user>]  list your devices (the clients bound to your account)",
-    "                or a contact's, each with its fingerprint",
-    "  forget-device <id>  forget a lost device: it is unbound and removed from your rooms",
-    "  passwords     list your app passwords and the agent token",
-    "  tailnet       whether tailnet identity is on, the nodes it has let in",
-    "                with their open sessions, and the nodes denied",
-    "  tailnet deny <node>  refuse a node from now on; its sessions close",
-    "  password add <name>  make an app password for a device; shown once",
-    "  password revoke <name>  revoke one; its connections close",
-    "  identity <user>  show what is known of a user's identity: their",
-    "                did:webvh DID, the comparison code to read with them in",
-    "                person or on a call you trust, and their devices",
-    "  verify <user> code <check>  confirm the code matched: identity prints",
-    "                the exact line, so only a code you were shown is confirmed",
-    "  verify <user> <digits>  confirm a device: the first five or more",
-    "                digits of its fingerprint",
-    "  unverify <user> [<digits>]  take back a verification",
-    "  accept <user> <scid>  accept the new did:webvh identity a contact",
-    "                presents; accepting is not verifying",
-    "  accept <user> basic  accept a contact without did:webvh: warns first",
-    "  rooms         list your rooms and their state, this client's channels",
-    "                and the ones you have left included",
-    "  version       this agent's version",
-    "  whoami        which agent this is: your user, your provider, where its",
-    "                state lives, and which binding it speaks",
-    "  sync          sync now, and say what the last one did",
-    "  remove #channel <nick> [<reason>]  take someone out of the room, as",
-    "                KICK does: only a new invite brings them back",
-    "  kick #channel <nick> [<reason>]  take someone's devices out of the room;",
-    "                they stay a participant, and their devices can rejoin",
-    "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
-    "                as abusive; <reason> is a number 0-255, then free text",
-    "  xdcc list [#channel]  number the newest attachments, here or in one",
-    "                channel; xdcc info #<n> what one is; xdcc send #<n> takes it",
-    "  A DCC SEND to a channel or nick is taken and sent as an attachment;",
-    "                the address must be this connection's own or loopback.",
-    "  dcc #channel <msgid> [<n>]  offer attachment <n> (default 1) of that",
-    "                message to this client over DCC, for a client that takes",
-    "                a transfer rather than a link; local to this host",
-    "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
-    "                message, to open in a browser; it expires",
-    "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
-    "which stands for mimi://domain/u/name.",
-    "Rooms: JOIN #name hosts a new room; PART leaves a room for good;",
-    "INVITE <user> #channel invites someone; KICK #channel <nick> removes",
-    "someone from the room; TOPIC #channel :text sets the",
-    "room's subject, if your role may. No private messages.",
-];
 
 impl Session {
     /// What made a credential from here: `irc (<credential>)`.
@@ -241,71 +157,23 @@ impl Session {
         self.send(&Out::new(&source, "NOTICE", vec![me.nick, one_line(text)]));
     }
 
-    /// Text the user sent the service.
+    /// Text the user sent the service: run by
+    /// [`mimid_agent_store::service::run`] if it means the same on every
+    /// front end, else here.
     pub(crate) async fn service(&mut self, text: &str) {
-        let mut words = text.split_whitespace();
-        let command = words.next().unwrap_or_default().to_ascii_lowercase();
-        let argument = words.next();
-        match (command.as_str(), argument) {
-            ("help", _) | ("", _) => {
+        let Some(command) = service::run(self, service::parse(text, &DIALECT)).await else {
+            return;
+        };
+        match command {
+            Command::Help => {
                 for line in HELP {
                     self.service_says(line);
                 }
             }
-            ("allow" | "deny", Some(name)) => {
-                let Who::User(user) = self.who_or_address(name) else {
-                    self.service_says(&format!(
-                        "{name} is no nick here; give the user URI (mimi://<domain>/u/<name>) or <name>@<domain>"
-                    ));
-                    return;
-                };
-                let store = self.store();
-                let result = if command == "allow" {
-                    store.allow(&user).await
-                } else {
-                    store.deny(&user).await
-                };
-                match result {
-                    Ok(()) if command == "allow" => self.service_says(&format!(
-                        "allowed {user}: their invites are joined from now on"
-                    )),
-                    Ok(()) => self.service_says(&format!(
-                        "denied {user}: they may not fetch your keys to invite you, and their invites are not joined"
-                    )),
-                    Err(error) => self.service_says(&format!("{command} {user} failed: {error}")),
-                }
-            }
-            ("allow" | "deny", None) => {
-                self.service_says(&format!("usage: {command} <nick, user URI or name@domain>"));
-            }
-            // §7.15's forms, the Person record's DID, and what can be
-            // verified of them (the `identity` module).
-            ("identity", Some(name)) => self.identity_command(name).await,
-            ("identity", None) => {
-                self.service_says("usage: identity <nick, user URI or name@domain>");
-            }
-            ("verify" | "unverify" | "accept", Some(name)) => {
-                let rest: Vec<&str> = words.collect();
-                match command.as_str() {
-                    "verify" => self.verify_command(name, &rest).await,
-                    "unverify" => self.unverify_command(name, &rest).await,
-                    _ => self.accept_identity(name, &rest).await,
-                }
-            }
-            ("verify", None) => self.service_says(
-                "usage: verify <nick> code <check>, or verify <nick> <fingerprint digits>; \
-                 identity <nick> shows the line to type",
-            ),
-            ("unverify", None) => {
-                self.service_says("usage: unverify <nick> [<fingerprint digits>]")
-            }
-            ("accept", None) => {
-                self.service_says("usage: accept <nick> <scid>, or accept <nick> basic");
-            }
             // A room the user has left, or is leaving, keeps its record
             // and its channel in the client, so the state is worth
             // showing: PART alone does not say which it is.
-            ("rooms", _) => {
+            Command::Rooms => {
                 // The channel name this client knows the room by, not the
                 // room's own name: in an IRC client the user knows
                 // #lobby, and the room is named "lobby".
@@ -329,59 +197,7 @@ impl Session {
                     }
                 }
             }
-            // There is no build-revision constant to show; the crate
-            // version is what the CTCP VERSION reply already carries.
-            ("version", _) => self.service_says(VERSION),
-            // Bead mimid-i0id.10: the first thing to ask when several
-            // agents run on one machine. Never the token.
-            ("whoami", _) => {
-                // Read everything first: service_says takes &mut self.
-                let user = self.shared.store.user().to_owned();
-                let state = self.shared.store.database_path().display().to_string();
-                self.service_says(&format!("you are {user}"));
-                // The one protocol to the server (decision mimid-1wgh.177);
-                // the line stays for those who read it.
-                self.service_says("  binding: mimid's live stream");
-                self.service_says(&format!("  state: {state}"));
-                self.service_says(&format!("  this front end: {VERSION}"));
-            }
-            // Bead mimid-i0id.8: a room can sit out of sync with nothing
-            // telling the user (AGENTS.md: mark it out of sync and wait),
-            // so this is the one place that state is visible.
-            ("sync", _) => {
-                self.service_says("syncing now");
-                match self.shared.store.sync().await {
-                    Ok(report) => {
-                        self.service_says(&format!(
-                            "synced: {} message(s), {} room(s) joined, {} edit(s)",
-                            report.messages,
-                            report.joined.len(),
-                            report.edits
-                        ));
-                        if !report.pending_invites.is_empty() {
-                            self.service_says(&format!(
-                                "  {} invite(s) waiting; see invites",
-                                report.pending_invites.len()
-                            ));
-                        }
-                        // The problems are the whole point: a room out of
-                        // sync says so here and nowhere else.
-                        for problem in &report.problems {
-                            self.service_says(&format!("  problem: {problem}"));
-                        }
-                        for skipped in &report.skipped {
-                            self.service_says(&format!("  not stored: {skipped}"));
-                        }
-                    }
-                    Err(error) => {
-                        self.service_says(&format!("sync failed: {error}"));
-                        self.service_says(
-                            "  nothing is lost: what was not acknowledged comes again",
-                        );
-                    }
-                }
-            }
-            ("invites", _) => {
+            Command::Invites => {
                 let invites: Vec<Invite> = self.shared.store.state().invites.clone();
                 if invites.is_empty() {
                     self.service_says("no pending invites");
@@ -404,142 +220,52 @@ impl Session {
                     self.service_says(&format!("invite {number} from {from}: {how}"));
                 }
             }
-            ("expire", Some(channel)) => self.expire(channel, words.next()).await,
-            ("burn", Some(channel)) => {
-                // The text is the rest of the line as sent, spaces kept.
-                let text = text
-                    .trim_start()
-                    .split_once(char::is_whitespace)
-                    .and_then(|(_, rest)| rest.trim_start().split_once(char::is_whitespace))
-                    .map_or("", |(_, text)| text.trim_start());
-                self.burn(channel, text).await;
-            }
-            ("call", Some(channel)) => {
-                let Some(url) = words.next() else {
-                    self.service_says(CALL_USAGE);
-                    return;
-                };
-                // The description is the rest of the line, spaces kept.
-                let description = after_words(text, 3).trim_end();
-                self.call(channel, url, description).await;
-            }
-            ("call", None) => self.service_says(CALL_USAGE),
-            ("expire", None) => {
-                self.service_says("usage: expire #channel [<duration> or off]");
-            }
-            ("burn", None) => self.service_says("usage: burn #channel <text>"),
+            Command::Expire { channel, duration } => self.expire(channel, duration).await,
+            Command::Burn { channel, text } => self.burn(channel, text).await,
+            Command::Call {
+                channel,
+                url,
+                description,
+            } => self.call(channel, url, description).await,
             // Bead mimid-i0id.7: the service's own Limitations said
             // reports had no command in v1, so abuse reporting was
             // JMAP-only.
-            ("report", Some(channel)) => {
-                let rest: Vec<String> = words.map(str::to_owned).collect();
+            Command::Report { channel, rest } => {
+                let rest: Vec<String> = rest.into_iter().map(str::to_owned).collect();
                 self.report(channel, &rest).await;
-            }
-            ("report", None) => {
-                self.service_says("usage: report #channel <msgid>... [<reason 0-255>] [<note>]")
             }
             // Decision mimid-1wgh.182: `remove` is KICK, and `kick` keeps
             // the MIMI kick, which KICK no longer does, an IRC route. A
             // reason after the nick is taken and not sent: neither MIMI
             // operation has a field for one.
-            ("remove" | "kick", Some(channel)) => match words.next() {
-                Some(nicks) => self.take_out_service(&command, channel, nicks).await,
-                None => self.service_says(&format!("usage: {command} #channel <nick> [<reason>]")),
-            },
-            ("remove" | "kick", None) => {
-                self.service_says(&format!("usage: {command} #channel <nick> [<reason>]"));
+            Command::Remove { channel, nicks } => {
+                self.take_out_service("remove", channel, nicks).await;
+            }
+            Command::Kick { channel, nicks } => {
+                self.take_out_service("kick", channel, nicks).await;
             }
             // Bead mimid-i0id.9: IRC has no attachment story, and DCC is
             // not it; the agent already serves the blob over its loopback
             // listener behind an HMAC link.
-            ("link", Some(channel)) => {
-                let msgid = words.next().map(str::to_owned);
-                let index = words.next().and_then(|n| n.parse::<usize>().ok());
-                match msgid {
-                    Some(msgid) => self.attachment_link(channel, &msgid, index).await,
-                    None => self.service_says("usage: link #channel <msgid> [<n>]"),
-                }
-            }
-            ("link", None) => self.service_says("usage: link #channel <msgid> [<n>]"),
-            ("dcc", Some(channel)) => {
-                let msgid = words.next().map(str::to_owned);
-                let index = words.next().and_then(|n| n.parse::<usize>().ok());
-                match msgid {
-                    Some(msgid) => self.attachment_dcc(channel, &msgid, index).await,
-                    None => self.service_says("usage: dcc #channel <msgid> [<n>]"),
-                }
-            }
-            ("dcc", None) => self.service_says("usage: dcc #channel <msgid> [<n>]"),
-            ("xdcc", sub) => {
-                let what = sub.unwrap_or("").to_ascii_lowercase();
-                let arg = words.next();
-                match what.as_str() {
-                    "list" => self.xdcc_list(arg),
-                    "send" | "get" => match arg.and_then(pack_number) {
-                        Some(n) => self.xdcc_send(n).await,
-                        None => self.service_says("usage: xdcc send #<n>"),
-                    },
-                    "info" => match arg.and_then(pack_number) {
-                        Some(n) => self.xdcc_info(n),
-                        None => self.service_says("usage: xdcc info #<n>"),
-                    },
-                    _ => self.service_says(
-                        "usage: xdcc list [#channel] | xdcc send #<n> | xdcc info #<n>",
-                    ),
-                }
-            }
-            ("devices", name) => self.devices_command(name).await,
-            ("forget-device", Some(id)) => {
-                let forgotten = self.store().forget_device(id).await;
-                match forgotten {
-                    Ok(forgotten) => {
-                        self.service_says(&format!(
-                            "forgot device {id}: removed from {} room(s)",
-                            forgotten.removed_from.len()
-                        ));
-                        for (room, why) in forgotten.failed {
-                            self.service_says(&format!("not removed from {room}: {why}"));
-                        }
-                    }
-                    Err(error) => self.service_says(&format!("forget-device {id} failed: {error}")),
-                }
-            }
-            ("forget-device", None) => self.service_says("usage: forget-device <id>, from devices"),
-            ("passwords", _) | ("password", Some("list")) => {
-                for info in self.shared.credentials.list() {
-                    self.service_says(&mimid_agent_store::credentials::describe(&info));
-                }
-            }
-            ("password", Some("add")) => match words.next() {
-                Some(name) => self.password_add(name),
-                None => self.service_says("usage: password add <name>, e.g. password add phone"),
-            },
-            ("password", Some("revoke")) => match words.next() {
-                Some(name) => {
-                    let by = self.credential_label();
-                    match self.shared.credentials.revoke(name, &by) {
-                        Ok(info) => self.service_says(&format!(
-                            "revoked {}: its connections close now",
-                            info.name
-                        )),
-                        Err(error) => {
-                            self.service_says(&format!("password revoke failed: {error}"))
-                        }
-                    }
-                }
-                None => self.service_says("usage: password revoke <name>"),
-            },
-            ("password", _) => {
-                self.service_says("usage: passwords, password add <name>, password revoke <name>");
-            }
+            Command::Link {
+                channel,
+                msgid,
+                index,
+            } => self.attachment_link(channel, msgid, index).await,
+            Command::Dcc {
+                channel,
+                msgid,
+                index,
+            } => self.attachment_dcc(channel, msgid, index).await,
+            Command::XdccList(channel) => self.xdcc_list(channel),
+            Command::XdccSend(n) => self.xdcc_send(n).await,
+            Command::XdccInfo(n) => self.xdcc_info(n),
+            Command::PasswordAdd(name) => self.password_add(name),
             // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
-            ("tailnet", Some("deny")) => match words.next() {
-                Some(node) => self.tailnet_deny(node),
-                None => self
-                    .service_says("usage: tailnet deny <node>, from the node column of `tailnet`"),
-            },
-            ("tailnet", _) => self.tailnet(),
-            _ => self.service_says(&format!("unknown command {command:?}; try help")),
+            Command::TailnetDeny(node) => self.tailnet_deny(node),
+            Command::Tailnet => self.tailnet(),
+            // `run` answers every other command there is now.
+            other => self.service_says(&format!("unknown command {other:?}; try help")),
         }
     }
 
@@ -1076,6 +802,47 @@ impl Session {
     }
 }
 
+/// The service as the shared commands' caller: answers are NOTICEs from
+/// the service, a user is a nick here, a user URI or `name@domain`.
+impl Caller for Session {
+    fn store(&self) -> Arc<Store> {
+        Session::store(self)
+    }
+
+    fn credentials(&self) -> Option<Arc<Credentials>> {
+        Some(Arc::clone(&self.shared.credentials))
+    }
+
+    fn say(&mut self, line: &str) {
+        self.service_says(line);
+    }
+
+    fn user(&mut self, name: &str) -> Option<String> {
+        match self.who_or_address(name) {
+            Who::User(user) => Some(user),
+            _ => {
+                self.service_says(&format!(
+                    "{name} is no nick here; give the user URI (mimi://<domain>/u/<name>) or \
+                     <name>@<domain>"
+                ));
+                None
+            }
+        }
+    }
+
+    fn handle(&self, user: &str) -> String {
+        self.shared.names().nick(user)
+    }
+
+    fn version(&self) -> &str {
+        VERSION
+    }
+
+    fn credential_label(&self) -> String {
+        Session::credential_label(self)
+    }
+}
+
 /// Each room's URI, the channel this front end shows it as, if any, and
 /// its status, for `rooms`. The state is locked before the names
 /// ([`crate::locks`]; bead mimid-1wgh.201).
@@ -1093,18 +860,6 @@ pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, R
             )
         })
         .collect()
-}
-
-/// `text` after its first `n` words, the space after them left out.
-fn after_words(text: &str, n: usize) -> &str {
-    let mut rest = text.trim_start();
-    for _ in 0..n {
-        rest = rest
-            .split_once(char::is_whitespace)
-            .map_or("", |(_, tail)| tail)
-            .trim_start();
-    }
-    rest
 }
 
 /// The largest duration `expire` takes: a year, as mimi-content-10 §9.1
@@ -1153,16 +908,6 @@ fn show_duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_call_description_is_the_rest_of_the_line() {
-        assert_eq!(
-            after_words(" call  #c\thttps://example.com/j  Join the  Foo ", 3),
-            "Join the  Foo "
-        );
-        assert_eq!(after_words("call #c https://example.com/j", 3), "");
-        assert_eq!(after_words("call", 3), "");
-    }
 
     #[test]
     fn durations_parse_with_units_and_off() {

@@ -185,8 +185,9 @@
 //!   notices are that contact's. It is never an MLS room and nothing in
 //!   it is sent. Adding its contact to another Chat is `forbidden`; a
 //!   direct Chat with it is `alreadyExists`, naming the system Chat; a
-//!   Message created in it is `forbidden` (bead mimid-7n7n.31 will read
-//!   it as a command); a notice in it takes only `readAt`,
+//!   Message the owner creates in it is a command, the IRC service's,
+//!   kept as the owner's and answered by a notice after it, neither ever
+//!   sent (`command`; bead mimid-7n7n.31); a Message in it takes only `readAt`,
 //!   `privateMetadata` and `deletedAt`; its contact cannot be destroyed
 //!   while it exists (decision mimid-1wgh.218). The owner may destroy
 //!   its notices and the Chat itself, with its contact; the next notice
@@ -237,13 +238,13 @@
 //!
 //! - Space, SpaceInvite, SpaceBan, CustomEmoji and PresenceStatus writes
 //!   are `forbidden`, and `supports_type` is false for them.
-//! - The system Chat takes no Message from the owner yet (bead
-//!   mimid-7n7n.31), and it is this device's: the user's other devices
+//! - The system Chat takes only the IRC service's commands that name no
+//!   IRC object, and refuses `password add` (decisions mimid-1wgh.220,
+//!   mimid-1wgh.221); `passwords` and `password revoke` need
+//!   [`AgentChat::with_credentials`]. It is this device's: the user's other devices
 //!   each keep their own. What a client sets on its contact
 //!   (`displayName`, `blocked`) stays in the JMAP object and means
-//!   nothing to the store. crate-jmap's `ChatCapability` at the revision
-//!   mimid pins has no typed `systemChatId`; the daemon writes it into
-//!   the Session's JSON.
+//!   nothing to the store.
 //! - See [`moderate`] for the limits of bans and kicks; a ChatBan
 //!   mirrored from a room whose banner is not known names the accountId
 //!   as `bannedBy`.
@@ -362,6 +363,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod command;
 pub mod consent;
 mod convert;
 pub mod edits;
