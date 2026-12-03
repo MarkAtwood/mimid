@@ -370,12 +370,20 @@ async fn direct_chats_over_jmap() {
     let p = pair(&["message-tags"]).await;
     let alice = p.alice.client().await;
     let bob = p.bob.client().await;
-    let contacts = alice.get("ChatContact", None).await;
-    let bob_contact = contacts
-        .iter()
-        .find(|c| c["identity"] == json!(BOB))
-        .unwrap()["id"]
-        .clone();
+    // The invite (`Store::change_members`) records only the participants;
+    // alice's ChatContact for bob is made at a sync after it, which
+    // nothing `pair` waits for orders, so this waits for it (bead
+    // mimid-m428).
+    let bob_contact =
+        common::until_probe("alice's ChatContact for bob", &p.alice.store, || async {
+            alice
+                .get("ChatContact", None)
+                .await
+                .into_iter()
+                .find(|c| c["identity"] == json!(BOB))
+        })
+        .await["id"]
+            .clone();
     let created = alice
         .create("Chat", json!({"kind": "direct", "contactId": bob_contact}))
         .await;
@@ -402,13 +410,15 @@ async fn direct_chats_over_jmap() {
     })
     .await;
     assert_eq!(seen["kind"], json!("direct"));
-    let alice_contact = bob
-        .get("ChatContact", None)
-        .await
-        .into_iter()
-        .find(|c| c["identity"] == json!(ALICE))
-        .unwrap()["id"]
-        .clone();
+    let alice_contact =
+        common::until_probe("bob's ChatContact for alice", &p.bob.store, || async {
+            bob.get("ChatContact", None)
+                .await
+                .into_iter()
+                .find(|c| c["identity"] == json!(ALICE))
+        })
+        .await["id"]
+            .clone();
     assert_eq!(seen["contactId"], alice_contact);
     p.stop().await;
 }

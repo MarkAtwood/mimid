@@ -425,11 +425,26 @@ async fn logs_never_contain_request_bodies() {
     );
     for (_, body) in &bodies {
         assert_secret_absent(&logs, body, "fanout body");
-        for (i, window) in body.chunks(16).enumerate() {
-            assert_secret_absent(&logs, window, &format!("fanout body bytes {}..", i * 16));
+        // Every slice is BODY_SLICE_LEN octets, the last one ending at the
+        // body's end: a short tail (two octets of a 530-octet body) matched
+        // the log by chance as "9000" (bead mimid-fdy5).
+        let mut starts: Vec<usize> = (0..body.len().saturating_sub(BODY_SLICE_LEN))
+            .step_by(BODY_SLICE_LEN)
+            .collect();
+        starts.push(body.len().saturating_sub(BODY_SLICE_LEN));
+        for start in starts {
+            let window = &body[start..body.len().min(start + BODY_SLICE_LEN)];
+            assert_secret_absent(&logs, window, &format!("fanout body bytes {start}.."));
         }
     }
 }
+
+/// The length of the body slices [`logs_never_contain_request_bodies`]
+/// looks for in the log. A slice this long, in any of
+/// [`assert_secret_absent`]'s renderings (32 hex digits at the least), is
+/// in log text by chance with negligible probability. A 2-octet slice is
+/// 4 hex digits: 240 of the 65536 values matched one run's log.
+const BODY_SLICE_LEN: usize = 16;
 
 /// A peer that refuses a delivery for good (a `4xx` other than 408 and
 /// 429) does not hold up the room: the row is dropped and logged, and the
