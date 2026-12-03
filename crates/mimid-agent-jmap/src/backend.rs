@@ -441,6 +441,33 @@ impl AgentChat {
         Ok((id, chat))
     }
 
+    /// `ChatContact/set` create: refused with `invalidProperties` on
+    /// `identity` (RFC 8620 §5.3) unless the identity is a MIMI user URI
+    /// (draft-atwood-jmap-chat-mimi-00; protocol-07 §2.1), so no Person
+    /// is made for a user no room can reach (bead mimid-7n7n.16).
+    async fn create_contact<O, F>(&self, build: F) -> Result<(Id, O), BackendSetError<MemoryError>>
+    where
+        O: SetObject + Send + Sync,
+        F: FnOnce(&Id) -> O + Send,
+    {
+        let id = self.inner.mint_id();
+        let contact = build(&id);
+        let value = serde_json::to_value(&contact).map_err(serde_failure)?;
+        let identity = value["identity"].as_str().unwrap_or_default();
+        if mimid_agent_core::uri::user_uri_domain(identity).is_none() {
+            return Err(BackendSetError::SetError(Box::new(
+                set_error(
+                    SetErrorType::InvalidProperties,
+                    "identity is not a MIMI user URI (mimi://<domain>/u/<id>)",
+                )
+                .with_properties(["identity"]),
+            )));
+        }
+        let contact = self.inner.insert_object(&self.account, contact).await?;
+        self.record_local(O::TYPE_NAME, &id).await;
+        Ok((id, contact))
+    }
+
     /// `Chat/set` create of a direct Chat (draft-atwood-jmap-chat-00
     /// §Creating a Direct Chat; docs/design/agent-frontends.md §7.29):
     /// the one-to-one room with the user of `contactId`
@@ -1203,6 +1230,7 @@ impl ChatStore for AgentChat {
             .map_err(SetFailure::into_backend)?;
         let result = match O::TYPE_NAME {
             "Chat" => self.create_chat(build).await,
+            "ChatContact" => self.create_contact(build).await,
             name if local(name) => {
                 let created = self
                     .inner
