@@ -2,13 +2,17 @@
   "id": "mimid-7n7n.21",
   "title": "Hub refuses every message from a role without canSendMessage, so room-policy-04 A.3 guests cannot react",
   "description": "Found reading Telegram (mimid-7n7n.7): a broadcast room whose subscribers may react but not post. room-policy-04 Appendix A.3 (Moderated room) gives role 2 guest canReactToMessage and canDeleteOwnReaction but not canSendMessage. mimid's hub checks canSendMessage for every SubmitMessage (mimid-server hub/submit.rs:228, policy::authorize_send at hub/policy.rs:1307-1316; hub_policy.rs:1841 tests the A.3 guest is refused), and it cannot see whether the ciphertext is a reaction. So under mimid an A.3 guest can do nothing that is an application message, reactions included. protocol-07 §5.3 (SubmitMessageRequest) says only that sendingUri is an active participant and that notAllowed is 'some type of policy'; room-policy-04 §8.3 says canSendMessage lets the holder 'send instant messages' and 'setting specific message fields may require additional capabilities'. Readings: (a) canSendMessage gates every application message and the others narrow it (mimid today; A.3's guest is then dead text); (b) the hub lets through a sender holding canSendMessage OR any §8.3 capability that sends (canReactToMessage, canDeleteOwnReaction, canEditReaction...), and receivers enforce which kind, which mimid's agent does not do at all (decision mimid-1wgh.65 item 4: message capabilities are not evaluated on receive). Needs a decision bead under mimid-1wgh citing both sections, and probably a wg bead: the hub cannot enforce a per-kind capability over ciphertext, so §8.3's split only holds if receivers check it.",
+  "notes": "DECIDED Mark 2026-12-02: a WG question; tier D of the queue in mimid-1wgh.37. Label wg.",
   "status": "open",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T03:12:37.994926055Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T03:12:37.994926055Z",
+  "updated_at": "2026-12-03T03:16:20.883051196Z",
+  "labels": [
+    "wg"
+  ],
   "dependencies": [
     {
       "issue_id": "mimid-7n7n.21",
