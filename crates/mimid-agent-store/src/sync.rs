@@ -45,7 +45,8 @@
 //!   when the provider's Consent notice is set.
 //! - **Rooms**: every room the agent is in, and is not out of, has a
 //!   record, with its participants, their role indexes and the room's
-//!   role names as the agent reports them after the round's events.
+//!   role names and capabilities as the agent reports them after the
+//!   round's events.
 //! - **People**: a person record per user URI, made when the user is
 //!   first seen as a participant who is not banned, a sender, the subject
 //!   of a notice, a holder of leaves, a banned user or a banner. Each
@@ -205,11 +206,12 @@ pub enum SyncError {
     Save(crate::db::FileError),
 }
 
-/// A room's participants with their roles, and its role names, read from
-/// the agent.
+/// A room's participants with their roles, and its role names and
+/// capabilities, read from the agent.
 pub(crate) struct RoomRoles {
     pub(crate) participants: Vec<(String, u32)>,
     pub(crate) names: Vec<(u32, String)>,
+    pub(crate) capabilities: Vec<(u32, Vec<u16>)>,
 }
 
 impl RoomRoles {
@@ -218,7 +220,26 @@ impl RoomRoles {
         Self {
             participants: agent.participant_roles(room).unwrap_or_default(),
             names: agent.roles(room).unwrap_or_default(),
+            capabilities: agent
+                .role_capabilities(room)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(index, caps)| (index, caps.into_iter().map(|c| c.0).collect()))
+                .collect(),
         }
+    }
+
+    /// Sets `room`'s participants (of `participants`, with their role
+    /// indexes), role names and role capabilities.
+    pub(crate) fn apply(&self, room: &mut Room, participants: &[String]) {
+        room.participants = self.participants(participants);
+        room.role_names = self.names();
+        room.role_capabilities = self.capabilities();
+    }
+
+    /// The role capabilities by role index (decision mimid-1wgh.203).
+    pub(crate) fn capabilities(&self) -> BTreeMap<u32, Vec<u16>> {
+        self.capabilities.iter().cloned().collect()
     }
 
     /// The role index of `user`.
@@ -630,7 +651,10 @@ impl Store {
             let Some(room) = state.rooms.get_mut(&key) else {
                 continue;
             };
+            // A record written before role capabilities were kept has
+            // names and no capabilities (decision mimid-1wgh.203 item 1).
             let lacking = room.role_names.is_empty()
+                || room.role_capabilities.is_empty()
                 || room.participants.is_empty()
                 || room.participants.iter().any(|p| p.role.is_none());
             if !lacking {
@@ -639,9 +663,7 @@ impl Store {
             let Ok(participants) = agent.participants(&uri) else {
                 continue;
             };
-            let roles = RoomRoles::of(agent, &uri);
-            room.participants = roles.participants(&participants);
-            room.role_names = roles.names();
+            RoomRoles::of(agent, &uri).apply(room, &participants);
         }
     }
 
@@ -739,8 +761,7 @@ impl Store {
         }
         if let Some(room) = state.rooms.get_mut(key) {
             room.status = Status::Active;
-            room.participants = roles.participants(&participants);
-            room.role_names = roles.names();
+            roles.apply(room, &participants);
             changes.push(Change::RoomChanged(key.to_owned()));
         }
     }
@@ -790,6 +811,7 @@ impl Store {
             status: Status::Active,
             participants,
             role_names: roles.names(),
+            role_capabilities: roles.capabilities(),
             message_expiry_seconds: None,
             direct,
             parent,
@@ -1009,8 +1031,7 @@ impl Store {
             }
         }
         if let Some(room) = state.rooms.get_mut(&key) {
-            room.participants = roles.participants(participants);
-            room.role_names = roles.names();
+            roles.apply(room, participants);
         }
         changes.push(Change::RoomChanged(key));
     }

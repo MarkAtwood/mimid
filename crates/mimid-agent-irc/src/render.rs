@@ -5,7 +5,7 @@
 //! |---|---|
 //! | Active room | Channel: JOIN, 332 (the subject, the name and the room URI), 333 when the subject's setter and time are known (§7.14), 353/366 |
 //! | Subject changed | TOPIC from the Commit's sender, or from the server if not known (§7.14) |
-//! | Participants | NAMES, `@` for the role "admin"; banned users left out |
+//! | Participants | NAMES, `@` for a role holding a moderation capability (decision mimid-1wgh.203); banned users (role 1) left out |
 //! | Members changed | JOIN and PART of others; MODE +o/-o from the server |
 //! | The user out of a room | PART from the user, with the reason the user gave on another connection of this daemon, else "no longer in this room" (§7.16) |
 //! | Room deleted here | PART from the user, "deleted here" |
@@ -146,16 +146,18 @@ pub(crate) fn topic_of(room: &Room) -> String {
         .join(" | ")
 }
 
-/// The members a room shows: its participants but the banned, each with
-/// whether their role is "admin".
+/// The members a room shows: its participants but the banned (role 1
+/// "banned", room-policy-04 §8.1.3), each with whether they are a channel
+/// operator: whether their role holds a moderation capability
+/// (`Room::is_moderator`: canKick, canRemoveParticipant, canBan, canUnban
+/// or canChangeUserRole, what a chanop's KICK, `+b` and `+o` do), not
+/// what it is named. There is no voice: decision mimid-1wgh.203 items 3
+/// and 4.
 pub(crate) fn members_of(room: &Room) -> Vec<(String, bool)> {
     room.participants
         .iter()
-        .filter_map(|p| {
-            let role = p.role.and_then(|r| room.role_names.get(&r));
-            (role.map(String::as_str) != Some("banned"))
-                .then(|| (p.user.clone(), role.map(String::as_str) == Some("admin")))
-        })
+        .filter(|p| !room.is_banned(p))
+        .map(|p| (p.user.clone(), room.is_moderator(p)))
         .collect()
 }
 
@@ -1393,17 +1395,56 @@ mod tests {
         assert_eq!(data("\x02bold\x02"), "\x02bold\x02");
     }
 
+    /// Oracle: room-policy-04 §8.1.2 and §8.1.3, by hand: `@` for a role
+    /// holding canKick or canBan whatever it is named, none for a role
+    /// named "admin" holding neither; banned is role 1 named "banned",
+    /// and a role named "banned" at another index is not (bug
+    /// mimid-7n7n.13; decision mimid-1wgh.203).
+    #[test]
+    fn operators_are_chosen_by_capability_not_name() {
+        let room: Room = serde_json::from_value(serde_json::json!({
+            "key": "R", "uri": "mimi://a.example/r/x", "status": "active",
+            "participants": [
+                {"user": "mimi://a.example/u/mod", "role": 3},
+                {"user": "mimi://a.example/u/kicker", "role": 6},
+                {"user": "mimi://a.example/u/admin", "role": 5},
+                {"user": "mimi://a.example/u/reader", "role": 4},
+                {"user": "mimi://a.example/u/out", "role": 1},
+                {"user": "mimi://a.example/u/named", "role": 7},
+            ],
+            "roleNames": {"1": "banned", "3": "moderator", "4": "reader",
+                          "5": "admin", "6": "bouncer", "7": "banned"},
+            // canBan 0x000a, canKick 0x000c, canSendMessage 0x0100,
+            // canReceiveMessage 0x0101 (§10.2).
+            "roleCapabilities": {"1": [], "3": [10, 12, 256, 257], "4": [257],
+                                 "5": [256, 257], "6": [12], "7": [256, 257]},
+        }))
+        .unwrap();
+        assert_eq!(
+            members_of(&room),
+            [
+                ("mimi://a.example/u/mod".to_owned(), true),
+                ("mimi://a.example/u/kicker".to_owned(), true),
+                ("mimi://a.example/u/admin".to_owned(), false),
+                ("mimi://a.example/u/reader".to_owned(), false),
+                ("mimi://a.example/u/named".to_owned(), false),
+            ]
+        );
+    }
+
+    /// A record written before role capabilities were kept goes by the
+    /// names, as before (decision mimid-1wgh.203 item 1).
     #[test]
     fn banned_participants_are_not_members() {
         let room: Room = serde_json::from_value(serde_json::json!({
             "key": "R", "uri": "mimi://a.example/r/x", "status": "active",
             "participants": [
-                {"user": "mimi://a.example/u/a", "role": 1},
+                {"user": "mimi://a.example/u/a", "role": 3},
                 {"user": "mimi://a.example/u/b", "role": 2},
-                {"user": "mimi://a.example/u/c", "role": 0},
+                {"user": "mimi://a.example/u/c", "role": 1},
                 {"user": "mimi://a.example/u/d"},
             ],
-            "roleNames": {"0": "banned", "1": "admin", "2": "member"},
+            "roleNames": {"1": "banned", "2": "member", "3": "admin"},
         }))
         .unwrap();
         assert_eq!(

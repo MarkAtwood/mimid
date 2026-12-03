@@ -44,7 +44,6 @@ use jmap_server::{Id, UTCDate};
 use mimid_agent_store::State;
 use mimid_agent_store::convert::utc_date;
 use mimid_agent_store::record::{self, Reply, RoomStatus, Sender};
-use mimid_agent_store::sync::bans::BANNED_ROLE_INDEX;
 use serde_json::{Map, Value, json};
 
 use crate::backend::ROOM_ID;
@@ -149,10 +148,12 @@ impl Render<'_> {
 
     /// The ChatMembers of `room`, keeping the entries of `existing` for
     /// those already members; new entries are joined at `joined_at`. Each
-    /// one's role is the room's (decision mimid-1wgh.62 item 9): `admin`
-    /// for a participant whose role is named "admin", `member` otherwise;
-    /// a banned participant (role 1, "banned") is not a member, and
-    /// neither is a user with no ChatContact.
+    /// one's role is the room's (decision mimid-1wgh.203 item 3, which
+    /// replaces mimid-1wgh.62 item 9): `admin` for a participant whose
+    /// role holds a moderation capability (`Room::is_moderator`), whatever
+    /// it is named, `member` otherwise; a banned participant (role 1,
+    /// "banned") is not a member, and neither is a user with no
+    /// ChatContact.
     pub(crate) fn members(
         &self,
         room: &record::Room,
@@ -161,13 +162,13 @@ impl Render<'_> {
     ) -> Vec<ChatMember> {
         let mut members = Vec::with_capacity(room.participants.len());
         for participant in &room.participants {
-            let name = participant
-                .role
-                .and_then(|index| room.role_names.get(&index).map(|n| (index, n.as_str())));
-            let role = match name {
-                Some((BANNED_ROLE_INDEX, "banned")) => continue,
-                Some((_, "admin")) => ChatMemberRole::Admin,
-                _ => ChatMemberRole::Member,
+            if room.is_banned(participant) {
+                continue;
+            }
+            let role = if room.is_moderator(participant) {
+                ChatMemberRole::Admin
+            } else {
+                ChatMemberRole::Member
             };
             let Some(id) = self.known_id(&participant.user) else {
                 continue;
@@ -227,9 +228,10 @@ impl Render<'_> {
     /// - `mediaTypes` is empty and `subject` absent: the room carries
     ///   neither, and the announcement that used to carry them is gone.
     ///   The SDP is what says which media a call carries.
-    /// - `initiatorId` is the call room's admin by the role naming this
-    ///   module already uses, not a recorded "who pressed call". With no
-    ///   admin it is the first participant.
+    /// - `initiatorId` is the call room's first admin, as
+    ///   [`Self::members`] judges one (the creator's role holds the
+    ///   moderation capabilities), not a recorded "who pressed call".
+    ///   With no admin it is the first participant.
     pub(crate) fn new_call(&self, room: &record::Room) -> Option<Value> {
         if room.status != RoomStatus::Active {
             return None;
@@ -239,11 +241,7 @@ impl Render<'_> {
         let initiator = room
             .participants
             .iter()
-            .find(|p| {
-                p.role
-                    .and_then(|index| room.role_names.get(&index))
-                    .is_some_and(|name| name == "admin")
-            })
+            .find(|p| room.is_moderator(p))
             .or_else(|| room.participants.first())
             .map(|p| p.user.clone())
             .unwrap_or_default();
@@ -668,6 +666,7 @@ mod tests {
                 })
                 .into(),
             role_names: Default::default(),
+            role_capabilities: Default::default(),
             message_expiry_seconds: None,
             direct: false,
             parent: None,

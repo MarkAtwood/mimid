@@ -704,6 +704,7 @@ mod tests {
                 role: Some(2),
             }],
             role_names: BTreeMap::new(),
+            role_capabilities: BTreeMap::new(),
             message_expiry_seconds: None,
             direct: false,
             parent: None,

@@ -1187,6 +1187,19 @@ impl Session {
         }
     }
 
+    /// Whether the record of room `key` lets the user send to it
+    /// (`Room::may_send`); true for a room the store does not hold, which
+    /// the send then finds.
+    fn may_send(&self, key: &str) -> bool {
+        let user = self.shared.store.user().to_owned();
+        self.shared
+            .store
+            .state()
+            .rooms
+            .get(key)
+            .is_none_or(|room| room.may_send(&user))
+    }
+
     /// `PART <nick>`: closes the private query with that user (bead
     /// mimid-2vcw, option B; docs/design/agent-frontends.md §7.32). A
     /// one-to-one room cannot be left (room-policy-04 §5), so it is only
@@ -1341,6 +1354,21 @@ impl Session {
             }
         };
         let key = room;
+        // A user whose role lacks canSendMessage (room-policy-04 §8.3) is
+        // told now, not after the message waited in the outbox for the
+        // hub's refusal (decision mimid-1wgh.203 item 4).
+        if !self.may_send(&key) {
+            if !notice {
+                self.numeric(
+                    "404",
+                    &[
+                        target,
+                        "Cannot send to channel: your role in this room may not send messages (canSendMessage)",
+                    ],
+                );
+            }
+            return;
+        }
         // A client's own DCC SEND becomes an attachment of this room
         // (bead mimid-mfl7), handled here rather than through the text
         // below because it ends in a file and not a line.
