@@ -7,7 +7,14 @@
 //! - One connection for everything but attachments, opened at
 //!   [`Stream::open`] and again on the next call after it failed.
 //!   Requests share it; each waits for its `Ack` or `Error` (decision
-//!   mimid-1wgh.74).
+//!   mimid-1wgh.74). [`Stream::offline`] opens none: the agent started
+//!   from the hello it saved, its provider out of reach, and the first
+//!   call or reconnection delay opens one (bead mimid-7n7n.18; decision
+//!   mimid-1wgh.211).
+//! - Each connection's `ProviderHello` replaces the one before
+//!   ([`Stream::hello`]), unless it names another user: the stream then
+//!   closes for good with [`AgentError::WrongUser`]
+//!   (docs/design/purple-mimi.md §7.2).
 //! - A second connection for attachments ([`Stream::transfer`]:
 //!   `Upload` and `FetchAsset`; decision mimid-1wgh.184), so that a
 //!   large frame on its way holds up no other answer: opened with the
@@ -91,6 +98,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use crate::AgentError;
 use crate::backoff::Backoff;
 use crate::provider::Fetched;
+use crate::uri::normalized_uri;
 
 /// How long one request, or the hello, may take.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -506,6 +514,26 @@ impl Connection {
         ))
     }
 
+    /// A connection that is not open and never was: the current one of
+    /// a stream opened offline ([`Stream::offline`]) until the first is
+    /// opened. Its reader and writer never ran, so it notifies no `lost`;
+    /// the reconnection task sees it is not alive at once.
+    fn dead(notices: &Arc<Notices>) -> Self {
+        let (out, _) = mpsc::channel(1);
+        Self {
+            shared: Arc::new(Shared {
+                last_heard: Mutex::new(None),
+                pending: Mutex::default(),
+                feed: Mutex::default(),
+                alive: AtomicBool::new(false),
+                notices: Arc::clone(notices),
+            }),
+            out,
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(None),
+        }
+    }
+
     fn alive(&self) -> bool {
         self.shared.alive.load(Ordering::SeqCst)
     }
@@ -645,8 +673,6 @@ fn read(shared: &Shared, bytes: &[u8], wake: &Notify) -> bool {
 
 /// The live stream of one account.
 pub(crate) struct Stream {
-    /// What the server said in its hello.
-    pub hello: ProviderHello,
     link: Arc<Link>,
     /// The task that paces reconnection ([`keep`]), aborted when the
     /// stream is closed or dropped.
@@ -657,6 +683,19 @@ pub(crate) struct Stream {
 struct Link {
     url: String,
     token: String,
+    /// What the provider said in its last hello, or, before the first
+    /// connection of a stream opened offline ([`Stream::offline`]), in
+    /// the hello the agent saved ([`crate::hello`]). Each connection's
+    /// hello replaces it ([`Link::adopt`]).
+    hello: Mutex<ProviderHello>,
+    /// Whether a connection has been opened: from the start for
+    /// [`Stream::open`], from the first connection for
+    /// [`Stream::offline`].
+    reached: AtomicBool,
+    /// The user a connection's hello named in place of the one before:
+    /// the stream is closed for good, and every call fails with
+    /// [`AgentError::WrongUser`] (docs/design/purple-mimi.md §7.2).
+    wrong_user: Mutex<Option<(String, String)>>,
     connection: tokio::sync::Mutex<Arc<Connection>>,
     wake: Arc<Notify>,
     /// Notified when a connection's reader or writer ends.
@@ -861,6 +900,108 @@ impl Drop for Stream {
 }
 
 impl Link {
+    /// A link to `url` with `token`, its current connection `connection`
+    /// and the provider's `hello`.
+    fn new(
+        url: String,
+        token: &str,
+        hello: ProviderHello,
+        connection: Connection,
+        wake: Arc<Notify>,
+        lost: Arc<Notify>,
+        notices: Arc<Notices>,
+    ) -> Self {
+        Self {
+            url,
+            token: token.to_owned(),
+            hello: Mutex::new(hello),
+            reached: AtomicBool::new(false),
+            wrong_user: Mutex::new(None),
+            connection: tokio::sync::Mutex::new(Arc::new(connection)),
+            wake,
+            lost,
+            closed: AtomicBool::new(false),
+            notices,
+            bulk: Bulk::new(),
+            #[cfg(feature = "fail-points")]
+            points: FailPoints::default(),
+        }
+    }
+
+    /// The error of a call once the stream is closed: the user the
+    /// provider named in place of the configured one, if that is why
+    /// ([`Link::adopt`]), else that it was closed ([`Stream::close`]).
+    fn closed_error(&self) -> AgentError {
+        match &*lock(&self.wrong_user) {
+            Some((configured, provider)) => AgentError::WrongUser {
+                configured: configured.clone(),
+                provider: provider.clone(),
+            },
+            None => stream_error("live stream", "the stream was closed"),
+        }
+    }
+
+    /// Opens a connection whose reader and writer notify `lost` when
+    /// they end, and takes its hello ([`Link::adopt`]); a connection
+    /// whose hello is not taken is closed.
+    async fn open_connection(&self, lost: &Arc<Notify>) -> Result<Connection, AgentError> {
+        let (connection, hello) =
+            Connection::open(&self.url, &self.token, &self.wake, lost, &self.notices).await?;
+        if let Err(error) = self.adopt(hello) {
+            connection.close().await;
+            return Err(error);
+        }
+        Ok(connection)
+    }
+
+    /// Takes a new connection's `hello` in place of the one before
+    /// (bead mimid-7n7n.18; decision mimid-1wgh.211): what the agent
+    /// reads of it is the provider's as of now, so a hub key or a
+    /// capability that changed while the agent was away, or started from
+    /// its saved hello, is used from here on.
+    ///
+    /// A hello that names another user than the one before is not taken
+    /// (docs/design/purple-mimi.md §7.2: the token would run another
+    /// user's rooms under this state): the stream is closed for good and
+    /// every later call fails with [`AgentError::WrongUser`]. A hello
+    /// whose `hubSender` does not parse is not taken either, as at the
+    /// first connection, and the stream stays as it was.
+    fn adopt(&self, hello: ProviderHello) -> Result<(), AgentError> {
+        let mut current = lock(&self.hello);
+        if normalized_uri(&hello.user_uri) != normalized_uri(&current.user_uri) {
+            tracing::error!(
+                name: "agent_provider_user_changed",
+                configured = %current.user_uri,
+                provider = %hello.user_uri,
+                "the provider names another user for this agent's token; the live stream is closed"
+            );
+            *lock(&self.wrong_user) = Some((current.user_uri.clone(), hello.user_uri.clone()));
+            self.closed.store(true, Ordering::SeqCst);
+            drop(current);
+            return Err(self.closed_error());
+        }
+        crate::provider::parse_hub_sender_bytes(&hello.hub_sender)
+            .map_err(|detail| AgentError::malformed("ProviderHello", detail))?;
+        if hello.hub_sender != current.hub_sender
+            || hello.room_id_prefix != current.room_id_prefix
+            || hello.credential_types != current.credential_types
+            || hello.stores_assets != current.stores_assets
+            || hello.asset_lifetime != current.asset_lifetime
+            || hello.fetches_assets != current.fetches_assets
+            || hello.accepted_rooms != current.accepted_rooms
+        {
+            tracing::info!(
+                name: "agent_provider_hello_changed",
+                hub_sender = hello.hub_sender != current.hub_sender,
+                room_id_prefix = hello.room_id_prefix != current.room_id_prefix,
+                "the provider's hello differs from the one before; the new one is used"
+            );
+        }
+        *current = hello;
+        self.reached.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// What happens before each request of `kind` is sent: nothing,
     /// except in tests ([`FailPoints::before`]).
     #[allow(
@@ -945,41 +1086,80 @@ async fn keep(link: Arc<Link>) {
     }
 }
 
+/// The live stream's URL at the server at `server_url`.
+fn live_url(server_url: &str) -> Result<String, AgentError> {
+    let base = server_url.trim_end_matches('/');
+    match base.split_once("://") {
+        Some(("https", rest)) => Ok(format!("wss://{rest}{}", mimid_live::PATH)),
+        Some(("http", rest)) => Ok(format!("ws://{rest}{}", mimid_live::PATH)),
+        _ => Err(AgentError::Invalid(format!(
+            "{server_url} is not an http or https URL"
+        ))),
+    }
+}
+
 impl Stream {
     /// Connects to `<server_url>/mimid/live` and says hello.
     pub async fn open(server_url: &str, token: &str) -> Result<Self, AgentError> {
-        let base = server_url.trim_end_matches('/');
-        let url = match base.split_once("://") {
-            Some(("https", rest)) => format!("wss://{rest}{}", mimid_live::PATH),
-            Some(("http", rest)) => format!("ws://{rest}{}", mimid_live::PATH),
-            _ => {
-                return Err(AgentError::Invalid(format!(
-                    "{server_url} is not an http or https URL"
-                )));
-            }
-        };
+        let url = live_url(server_url)?;
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
         let notices = Arc::new(Notices::all());
         let (connection, hello) = Connection::open(&url, token, &wake, &lost, &notices).await?;
-        let link = Arc::new(Link {
-            url,
-            token: token.to_owned(),
-            connection: tokio::sync::Mutex::new(Arc::new(connection)),
-            wake,
-            lost,
-            closed: AtomicBool::new(false),
-            notices,
-            bulk: Bulk::new(),
-            #[cfg(feature = "fail-points")]
-            points: FailPoints::default(),
-        });
+        Ok(Self::over(
+            Link::new(url, token, hello, connection, wake, lost, notices),
+            true,
+        ))
+    }
+
+    /// A stream to `<server_url>/mimid/live` with no connection yet,
+    /// whose provider says `hello` until a connection's own hello
+    /// replaces it ([`Link::adopt`]): the agent started from the hello it
+    /// saved, its provider out of reach (bead mimid-7n7n.18). Every call
+    /// tries to connect, as after a lost connection, and the reconnection
+    /// task wakes the caller's sync after its first delay.
+    pub fn offline(
+        server_url: &str,
+        token: &str,
+        hello: ProviderHello,
+    ) -> Result<Self, AgentError> {
+        let url = live_url(server_url)?;
+        let notices = Arc::new(Notices::all());
+        let connection = Connection::dead(&notices);
+        Ok(Self::over(
+            Link::new(
+                url,
+                token,
+                hello,
+                connection,
+                Arc::new(Notify::new()),
+                Arc::new(Notify::new()),
+                notices,
+            ),
+            false,
+        ))
+    }
+
+    /// The stream over `link`, its connection already opened when
+    /// `reached`, and its reconnection task started.
+    fn over(link: Link, reached: bool) -> Self {
+        link.reached.store(reached, Ordering::SeqCst);
+        let link = Arc::new(link);
         let keeper = tokio::spawn(keep(Arc::clone(&link))).abort_handle();
-        Ok(Self {
-            hello,
-            link,
-            keeper,
-        })
+        Self { link, keeper }
+    }
+
+    /// What the provider said in its last hello (or, before the first
+    /// connection of an offline stream, what the agent saved of one).
+    pub fn hello(&self) -> ProviderHello {
+        lock(&self.link.hello).clone()
+    }
+
+    /// Whether a connection to the provider has been opened since the
+    /// stream was made: always for [`Stream::open`], from the first
+    /// connection for [`Stream::offline`].
+    pub fn reached(&self) -> bool {
+        self.link.reached.load(Ordering::SeqCst)
     }
 
     /// Closes the connection and waits until its reader and writer tasks
@@ -997,11 +1177,6 @@ impl Stream {
         current.close().await;
     }
 
-    /// The error of a call after [`Stream::close`].
-    fn closed_error() -> AgentError {
-        stream_error("live stream", "the stream was closed")
-    }
-
     /// Notified on each `Deliver`, `Position` and `Changed`, and, while
     /// the connection is down, each time the reconnection delay runs out.
     pub fn wake(&self) -> Arc<Notify> {
@@ -1013,17 +1188,10 @@ impl Stream {
         let link = &self.link;
         let mut current = link.connection.lock().await;
         if link.closed.load(Ordering::SeqCst) {
-            return Err(Self::closed_error());
+            return Err(link.closed_error());
         }
         if !current.alive() {
-            let (connection, _) = Connection::open(
-                &link.url,
-                &link.token,
-                &link.wake,
-                &link.lost,
-                &link.notices,
-            )
-            .await?;
+            let connection = link.open_connection(&link.lost).await?;
             *current = Arc::new(connection);
             // The new connection is not subscribed: the sync subscribes it
             // (module documentation).
@@ -1037,16 +1205,9 @@ impl Stream {
         let link = &self.link;
         let mut current = link.connection.lock().await;
         if link.closed.load(Ordering::SeqCst) {
-            return Err(Self::closed_error());
+            return Err(link.closed_error());
         }
-        let (connection, _) = Connection::open(
-            &link.url,
-            &link.token,
-            &link.wake,
-            &link.lost,
-            &link.notices,
-        )
-        .await?;
+        let connection = link.open_connection(&link.lost).await?;
         *current = Arc::new(connection);
         Ok(Arc::clone(&current))
     }
@@ -1058,7 +1219,7 @@ impl Stream {
         let bulk = &link.bulk;
         let mut slot = bulk.slot.lock().await;
         if link.closed.load(Ordering::SeqCst) {
-            return Err(Self::closed_error());
+            return Err(link.closed_error());
         }
         let open = slot.as_ref().filter(|current| current.alive()).cloned();
         let connection = match open {
@@ -1081,15 +1242,8 @@ impl Stream {
                 // Never subscribed, so it wakes no sync: nothing is
                 // delivered on it, and no Changed (binary-live-stream.md
                 // Sections 4.6, 7).
-                let opened = Connection::open(
-                    &link.url,
-                    &link.token,
-                    &link.wake,
-                    &bulk.lost,
-                    &link.notices,
-                )
-                .await;
-                let (connection, _) = match opened {
+                let opened = link.open_connection(&bulk.lost).await;
+                let connection = match opened {
                     Ok(opened) => {
                         *lock(&bulk.reopen) = Reopen::default();
                         opened
@@ -1838,5 +1992,50 @@ pub(crate) mod tests {
         // The agent was sending until the end, so the test tested
         // something.
         assert!(sent > 2, "{sent} requests sent");
+    }
+
+    /// Bead mimid-7n7n.18: a stream opened offline from a saved hello
+    /// has reached nobody and connects at its first call; the provider's
+    /// own hello then replaces the saved one, a hub key and room prefix
+    /// changed while the agent was away included.
+    #[tokio::test]
+    async fn an_offline_stream_takes_the_first_connections_hello() {
+        let (base, mut accepted) = fake_provider().await;
+        let mut saved = provider_hello(None);
+        saved.room_id_prefix = "mimi://a.example/old/".to_owned();
+        saved.hub_sender[1] = 9;
+        let stream = Stream::offline(&base, "token", saved.clone()).unwrap();
+        assert!(!stream.reached());
+        assert_eq!(stream.hello(), saved);
+        stream.barrier().await.unwrap();
+        let _socket = accepted.recv().await.unwrap();
+        assert!(stream.reached());
+        assert_eq!(stream.hello(), provider_hello(None));
+        stream.close().await;
+    }
+
+    /// docs/design/purple-mimi.md §7.2 at an offline start: the saved
+    /// hello names bob; the provider names alice for the token. The
+    /// connection is not used, and the stream stays closed with
+    /// `WrongUser`, at this call and every later one.
+    #[tokio::test]
+    async fn an_offline_stream_whose_provider_names_another_user_closes() {
+        let (base, _accepted) = fake_provider().await;
+        let mut saved = provider_hello(None);
+        saved.user_uri = "mimi://a.example/u/bob".to_owned();
+        let stream = Stream::offline(&base, "token", saved).unwrap();
+        for _ in 0..2 {
+            match stream.barrier().await {
+                Err(AgentError::WrongUser {
+                    configured,
+                    provider,
+                }) => {
+                    assert_eq!(configured, "mimi://a.example/u/bob");
+                    assert_eq!(provider, "mimi://a.example/u/alice");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!stream.reached());
     }
 }

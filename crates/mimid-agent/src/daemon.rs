@@ -18,8 +18,9 @@ use mimid_agent_store::Store;
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::runner::{
-    BeforeSync, Runner, RunnerHooks, RunnerOptions, top_up_key_packages,
+    AfterSync, BeforeSync, Runner, RunnerHooks, RunnerOptions, top_up_key_packages,
 };
+use mimid_agent_store::{SyncError, SyncReport};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 
@@ -180,6 +181,12 @@ impl Daemon {
     /// checked against the local token. Failing to publish KeyPackages is
     /// logged, not fatal: the sync loop tries again.
     ///
+    /// With the server out of reach, the agent opens from the hello it
+    /// saved on its last start (bead mimid-7n7n.18; decision
+    /// mimid-1wgh.211): the front ends serve the local history, a message
+    /// sent is queued, and what needs the provider is refused until the
+    /// sync loop reaches it. A first start has no saved hello and fails.
+    ///
     /// # Errors
     ///
     /// See [`StartError`].
@@ -214,7 +221,12 @@ impl Daemon {
             );
             agent.support_x509(trust);
         }
-        top_up_key_packages(&mut agent, config.key_packages).await;
+        // Started from the saved hello with the provider out of reach
+        // (bead mimid-7n7n.18), there is nothing to top up against; the
+        // sync loop tops up once it reaches the provider.
+        if agent.provider_reached() {
+            top_up_key_packages(&mut agent, config.key_packages).await;
+        }
         // docs/design/frontend-auth.md §3: the one credential check of
         // every front end; the agent token is one credential (§3.4).
         let credentials = Arc::new(Credentials::open(
@@ -617,6 +629,8 @@ impl Daemon {
             "mimid-agent listening"
         );
         let stop = self.stop;
+        // Set when the provider names another user (StopOnWrongUser).
+        let wrong_user: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         // The one place the stop signal is raised: it ends the sync loop,
         // the HTTP server, every local EventSource stream and every IRC
         // connection.
@@ -636,9 +650,16 @@ impl Daemon {
             RunnerOptions::new(self.sync_interval, self.key_packages)
                 .with_stream_wake(Some(Arc::clone(&self.stream_wake))),
             &stop.subscribe(),
-            self.log_watch.map_or_else(RunnerHooks::new, |watch| {
-                RunnerHooks::new().before(Box::new(watch) as Box<dyn BeforeSync>)
-            }),
+            {
+                let hooks = RunnerHooks::new().after(Box::new(StopOnWrongUser {
+                    stop: stop.clone(),
+                    error: Arc::clone(&wrong_user),
+                }) as Box<dyn AfterSync>);
+                match self.log_watch {
+                    Some(watch) => hooks.before(Box::new(watch) as Box<dyn BeforeSync>),
+                    None => hooks,
+                }
+            },
         );
         let reload = self
             .tls
@@ -786,9 +807,54 @@ impl Daemon {
         // same directory needs (bead mimid-036n).
         self.store.state_lock().release();
         tracing::info!(name: "agent_stopped", "mimid-agent stopped");
+        let wrong_user = wrong_user
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         // Either listener's failure is the daemon's; the plain one first,
-        // since it is the one that always exists.
-        served.and(served_tls).and(served_ca)
+        // since it is the one that always exists. Then the provider's
+        // naming another user, which stopped it.
+        served
+            .and(served_tls)
+            .and(served_ca)
+            .and(wrong_user.map_or(Ok(()), |error| Err(std::io::Error::other(error))))
+    }
+}
+
+/// Stops the daemon when a sync fails because the provider names another
+/// user for the token ([`AgentError::WrongUser`]): the live stream has
+/// closed for good (docs/design/purple-mimi.md §7.2), and an agent
+/// started from its saved hello (bead mimid-7n7n.18) learns it only at
+/// its first connection. [`Daemon::serve`] then returns the error, as
+/// [`Daemon::start`] would have.
+///
+/// One exception to the sync loop's "failures are retried": this one
+/// cannot succeed, and serving local history under it would hide it.
+struct StopOnWrongUser {
+    stop: watch::Sender<bool>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl AfterSync for StopOnWrongUser {
+    fn after_sync<'a>(
+        &'a mut self,
+        _store: &'a mimid_agent_store::Store,
+        outcome: Result<&'a SyncReport, &'a SyncError>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Err(SyncError::Agent(error @ AgentError::WrongUser { .. })) = outcome {
+                tracing::error!(
+                    name: "agent_stopping_wrong_user",
+                    error = error as &dyn std::error::Error,
+                    "the provider names another user for the token; stopping"
+                );
+                *self
+                    .error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error.to_string());
+                self.stop.send_replace(true);
+            }
+        })
     }
 }
 

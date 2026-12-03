@@ -1011,14 +1011,18 @@ pub(crate) fn serde_failure(e: serde_json::Error) -> BackendSetError<MemoryError
     BackendSetError::Other(MemoryError::new(format!("converting an object: {e}")))
 }
 
-/// The failure for an agent error: the hub's or the room's refusal is
-/// `forbidden`, a room the agent is not in is `notFound`, a value the
-/// agent refuses is `invalidProperties`, each with the agent's
-/// description (the client is the user's own); anything else (network,
-/// storage, MLS) is the handler's `serverFail`.
+/// The failure for an agent error: the hub's or the room's refusal, and
+/// a change the agent refuses while it has not reached its provider
+/// since it started without it (bead mimid-7n7n.18), are `forbidden`, a
+/// room the agent is not in is `notFound`, a value the agent refuses is
+/// `invalidProperties`, each with the agent's description (the client is
+/// the user's own); anything else (network, storage, MLS) is the
+/// handler's `serverFail`.
 pub(crate) fn agent_set_failure(e: AgentError) -> SetFailure {
     let kind = match &e {
-        AgentError::Refused { .. } | AgentError::NoKeyMaterial { .. } => SetErrorType::Forbidden,
+        AgentError::Refused { .. }
+        | AgentError::NoKeyMaterial { .. }
+        | AgentError::NotReached { .. } => SetErrorType::Forbidden,
         AgentError::NoSuchRoom(_) => SetErrorType::NotFound,
         AgentError::Invalid(_) => SetErrorType::InvalidProperties,
         _ => return SetFailure::Other(MemoryError::new(e.to_string())),

@@ -287,6 +287,14 @@ pub(crate) struct State {
     /// mimid-1wgh.83). Each waits for a rejoin by external Commit.
     #[serde(default)]
     pub gaps: BTreeMap<String, Gap>,
+    /// What the agent keeps of its provider's last hello, for a start
+    /// with the provider out of reach (bead mimid-7n7n.18;
+    /// [`crate::hello::SavedHello`]). Kept as JSON and read only when
+    /// needed, so a saved hello this agent cannot read leaves the rest of
+    /// the state readable: it is then not used, and the next hello
+    /// replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_hello: Option<serde_json::Value>,
 }
 
 /// A room's lost messages (decision mimid-1wgh.83): the hub acceptance
@@ -545,6 +553,7 @@ impl StateDir {
             unbind: Vec::new(),
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
+            provider_hello: None,
         };
         let connection = identity.store().connection();
         let record = record_of(&state).map_err(|e| self.refused(e))?;
@@ -558,6 +567,39 @@ impl StateDir {
             .execute_batch("COMMIT")
             .map_err(|e| self.database_error("committing the new state", e))?;
         Ok((identity, state))
+    }
+
+    /// The provider's hello saved in `user_uri`'s state
+    /// ([`State::provider_hello`]), read without creating or changing
+    /// anything: `None` when the directory holds no database yet, or one
+    /// with no state of this crate's schema version, as before a first
+    /// start finished.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::State`] if the file or its state is refused, as
+    /// [`StateDir::load_or_create`] refuses it, and
+    /// [`AgentError::Database`] if it cannot be read.
+    pub fn saved_hello(&self, user_uri: &str) -> Result<Option<serde_json::Value>, AgentError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        private_file(&self.path)?;
+        let connection = Connection::open_with_flags(
+            &self.path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| self.database_error("opening", e))?;
+        connection
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| self.database_error("configuring", e))?;
+        let version = schema_version(&connection, SCHEMA_PART)
+            .map_err(|e| self.database_error("reading the schema version", e))?;
+        if version != Some(SCHEMA_VERSION) {
+            return Ok(None);
+        }
+        let state = read(&connection, user_uri).map_err(|e| self.refused(e))?;
+        Ok(state.provider_hello)
     }
 
     /// Opens the database through mimi-mls, which applies OpenMLS's

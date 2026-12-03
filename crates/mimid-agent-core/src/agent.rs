@@ -42,6 +42,7 @@ use crate::AgentError;
 use crate::call_signal::CallSignal;
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
 use crate::frank::{self, VerifiedFrank};
+use crate::hello::SavedHello;
 use crate::journal::{self, Journaled, Receipt};
 use crate::media::MediaSecret;
 use crate::outbox;
@@ -815,6 +816,9 @@ pub struct ForgottenDevice {
 /// One user's MIMI client: its MLS groups and the live stream to its
 /// server. See the crate documentation.
 pub struct Agent {
+    /// The server URL configured, which a saved hello is of
+    /// ([`crate::hello`]).
+    server_url: String,
     me: String,
     identity: Identity,
     state: State,
@@ -919,6 +923,13 @@ impl Agent {
     /// state (minting an identity on first use). Nothing is written to
     /// the directory before the server's account is checked.
     ///
+    /// When the server cannot be reached ([`AgentError::Stream`]), the
+    /// agent opens from the hello it saved on its last start that reached
+    /// it (module `hello`; bead mimid-7n7n.18), with no connection yet,
+    /// and is read-only until a sync reaches the provider
+    /// ([`Agent::provider_reached`]). The first connection's hello is
+    /// then checked for the user as at a start.
+    ///
     /// # Errors
     ///
     /// [`AgentError::Invalid`] if `user_uri` is not a user URI,
@@ -928,7 +939,9 @@ impl Agent {
     /// files of the older layout, [`AgentError::Database`] if its database
     /// fails, [`AgentError::StreamOff`] if the server does not serve the
     /// live stream, [`AgentError::WrongUser`] if the token is another
-    /// user's, and the errors of the hello.
+    /// user's, [`AgentError::CannotStartOffline`] if the server cannot be
+    /// reached and there is no saved hello to open from (a first start)
+    /// or it does not fit, and the other errors of the hello.
     pub async fn open(config: AgentConfig) -> Result<Self, AgentError> {
         if user_uri_domain(&config.user_uri).is_none() {
             return Err(AgentError::Invalid(format!(
@@ -937,13 +950,46 @@ impl Agent {
             )));
         }
         let dir = StateDir::open(&config.state_dir)?;
-        let provider = Provider::open(&config.server_url, &config.token).await?;
+        let provider = match Provider::open(&config.server_url, &config.token).await {
+            Ok(provider) => provider,
+            // Bead mimid-7n7n.18 (Mark, 2026-12-02; decision
+            // mimid-1wgh.211): out of reach, the agent opens from the
+            // hello it saved, read-only until the provider is reached. A
+            // provider that answered and refused (a revoked token, no
+            // live stream) is not out of reach.
+            Err(cause @ AgentError::Stream { .. }) => {
+                let saved = dir.saved_hello(&config.user_uri)?;
+                let saved = match SavedHello::usable(
+                    saved.as_ref(),
+                    &config.server_url,
+                    &config.user_uri,
+                ) {
+                    Ok(saved) => saved,
+                    Err(reason) => {
+                        return Err(AgentError::CannotStartOffline {
+                            cause: Box::new(cause),
+                            reason,
+                        });
+                    }
+                };
+                tracing::warn!(
+                    name: "agent_offline_start",
+                    error = &cause as &dyn std::error::Error,
+                    "the provider cannot be reached; starting from the saved ProviderHello, \
+                     read-only until it is reached"
+                );
+                Provider::offline(&config.server_url, &config.token, &saved)?
+            }
+            Err(error) => return Err(error),
+        };
         // docs/design/purple-mimi.md §7.2: another user's token would run
-        // that user's rooms under this state.
-        if normalized_uri(provider.user_uri()) != normalized_uri(&config.user_uri) {
+        // that user's rooms under this state. At an offline start this is
+        // the saved hello's user, which `SavedHello::usable` checked; the
+        // first connection's hello is checked by the stream.
+        if normalized_uri(&provider.user_uri()) != normalized_uri(&config.user_uri) {
             let error = AgentError::WrongUser {
                 configured: config.user_uri.clone(),
-                provider: provider.user_uri().to_owned(),
+                provider: provider.user_uri(),
             };
             provider.close().await;
             return Err(error);
@@ -952,6 +998,7 @@ impl Agent {
         provider.restore_sent(&state.sent);
         let mut agent = Self {
             me: config.user_uri,
+            server_url: config.server_url.clone(),
             identity,
             state,
             dir,
@@ -977,6 +1024,7 @@ impl Agent {
             x509_checked_at: 0,
         };
         agent.load_members();
+        agent.save_hello()?;
         if let Some(path) = config.did_webvh.log_file.as_deref() {
             let credential = read_did_webvh_files(path, config.did_webvh.witness_file.as_deref())?;
             // A file older than the log the agent holds (one handed to the
@@ -1061,6 +1109,50 @@ impl Agent {
     pub async fn close(&mut self) {
         self.provider.close().await;
         tracing::debug!("the agent's connection to its server is closed");
+    }
+
+    /// Whether the agent has reached its provider since it opened. Not
+    /// yet when it opened from its saved hello with the provider out of
+    /// reach (bead mimid-7n7n.18): until then it is read-only. Reads of
+    /// the local state work; a message sent is queued in the outbox
+    /// ([`AgentError::Queued`]) and leaves at the first sync that
+    /// reaches the provider; what changes a group or needs an answer
+    /// from the provider first is refused with
+    /// [`AgentError::NotReached`].
+    #[must_use]
+    pub fn provider_reached(&self) -> bool {
+        self.provider.reached()
+    }
+
+    /// [`AgentError::NotReached`] for `what` while the provider has not
+    /// been reached since an offline start ([`Agent::provider_reached`]).
+    /// A group's state there may be days behind its hub: a Commit or
+    /// proposal built on it, or a join, waits until the agent has caught
+    /// up rather than sit in the outbox on a stale epoch.
+    fn require_provider(&self, what: &str) -> Result<(), AgentError> {
+        if self.provider.reached() {
+            Ok(())
+        } else {
+            Err(AgentError::NotReached {
+                what: what.to_owned(),
+            })
+        }
+    }
+
+    /// Keeps what the provider's hello says in the state, for the next
+    /// start with the provider out of reach ([`crate::hello`]), when it
+    /// differs from what is kept. Nothing before the provider is reached:
+    /// until then the stream's hello is the saved one.
+    fn save_hello(&mut self) -> Result<(), AgentError> {
+        if !self.provider.reached() {
+            return Ok(());
+        }
+        let hello = Some(self.provider.saved_hello(&self.server_url).to_value());
+        if self.state.provider_hello != hello {
+            self.state.provider_hello = hello;
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Declines pending invite `number`: its Welcome is dropped without
@@ -1728,6 +1820,7 @@ impl Agent {
     /// [`AgentError::Mls`] if minting fails.
     pub fn mint_key_packages(&mut self, n: u32) -> Result<Vec<Vec<u8>>, AgentError> {
         if n > 0 {
+            self.require_provider("publishing KeyPackages")?;
             self.check_credential_type()?;
         }
         (0..n)
@@ -1793,6 +1886,7 @@ impl Agent {
         fields(room = tracing::field::Empty)
     )]
     pub async fn host_room(&mut self, options: &HostOptions) -> Result<String, AgentError> {
+        self.require_provider("making a room")?;
         if options.name.len() > 255 {
             return Err(AgentError::Invalid(
                 "a room name is at most 255 octets".to_owned(),
@@ -1822,7 +1916,7 @@ impl Agent {
                     "{parent} is not a room of this agent, so it cannot be a parent room"
                 )));
             }
-            if !parent.starts_with(self.provider.room_id_prefix()) {
+            if !parent.starts_with(&self.provider.room_id_prefix()) {
                 return Err(AgentError::Invalid(format!(
                     "{parent} is not hosted by this provider, which room-policy-04 §5 requires \
                      of a parent room"
@@ -1838,7 +1932,7 @@ impl Agent {
             base32(&random::<16>()?)
         );
         let group_id = random::<16>()?.to_vec();
-        let sender = self.provider.hub_sender().clone();
+        let sender = self.provider.hub_sender()?;
         let mut components: Vec<(u16, Vec<u8>)> = if options.open {
             vec![
                 (APP_COMPONENTS, vec![0x02, 0x00, 0x22]),
@@ -1988,6 +2082,7 @@ impl Agent {
         fields(room = %room, user = %user)
     )]
     pub async fn invite(&mut self, room: &str, user: &str) -> Result<(), AgentError> {
+        self.require_provider("inviting a user")?;
         if user_uri_domain(user).is_none() {
             return Err(AgentError::Invalid(format!("{user} is not a user URI")));
         }
@@ -2223,6 +2318,7 @@ impl Agent {
     ///
     /// [`AgentError::NoSuchInvite`], or the MLS error of joining.
     pub fn join(&mut self, number: u64) -> Result<String, AgentError> {
+        self.require_provider("joining a room")?;
         // One transaction: the held messages the join decrypts leave the
         // state as their events enter the journal.
         self.in_transaction(|agent| agent.join_now(number))
@@ -4311,6 +4407,7 @@ impl Agent {
         drop(timed);
         let (state, messages) = fetched?;
         tracing::Span::current().record("fetched", messages.len());
+        self.save_hello()?;
         if messages
             .iter()
             .any(|message| !self.chat_rooms.contains_key(&message.chat))
@@ -4778,6 +4875,7 @@ impl Agent {
         request: &UpdateRequest,
         finish: Option<&outbox::Finish>,
     ) -> Result<outbox::Pending, AgentError> {
+        self.require_provider("sending proposals or joining by external Commit")?;
         let wire = encode(request)?;
         self.remember_request(request);
         self.state.sent = self.provider.sent_digests();
@@ -4820,6 +4918,7 @@ impl Agent {
         updates: &[AppDataUpdate],
         what: &str,
     ) -> Result<outbox::Pending, AgentError> {
+        self.require_provider(&format!("the {what} Commit"))?;
         let _timed = crate::latency::MLS_COMMIT.start();
         self.in_transaction(|agent| {
             let member = agent
