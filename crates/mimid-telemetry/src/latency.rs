@@ -3,9 +3,10 @@
 //! (bead mimid-604m.11).
 //!
 //! An [`Instrument`] is one operation's latencies: a ring of
-//! [`RING_MINUTES`] one-minute histograms with the same fixed buckets,
-//! read like a load average ([`Instrument::report`]: a count and p50, p95
-//! and p99 for each of [`WINDOWS_MINUTES`]), and, once
+//! [`RING_SLOTS`] histograms of one [`SLOT`] each, with the same fixed
+//! buckets, read like a load average ([`Instrument::report`]: a count and
+//! p50, p95 and p99 for each of [`WINDOWS_MINUTES`], sliding windows of
+//! about the last 1, 5 and 15 minutes), and, once
 //! [`Instrument::install`] has run, an OpenTelemetry histogram with the
 //! same bucket bounds, so a collector gets the distribution rather than
 //! three numbers computed here.
@@ -23,6 +24,31 @@
 //! The bounds are [`BOUNDS_NS`], in integer nanoseconds, so a value's
 //! bucket does not depend on floating-point rounding.
 //!
+//! # Windows
+//!
+//! The clock is cut into slots of [`SLOT`], 5 seconds, numbered
+//! `floor(t / SLOT)`. The window of `N` minutes at time `now` is the
+//! [`SLOTS_PER_MINUTE`]` * N` most recent slots, the current one included
+//! though it is not over: it holds every sample recorded at a time `t`
+//! with `floor(t / SLOT) > floor(now / SLOT) - 12 * N`. Its oldest edge is
+//! the start of a slot, between `N * 60 - 5` seconds (as a slot begins)
+//! and `N * 60` seconds (as one ends: `N * 60 s - 1 ms` on the
+//! millisecond clock) before `now`. A sample under `N * 60 - 5` seconds
+//! old is always in the window, one `N * 60` seconds old or older never,
+//! and one in between according to where in its slot `now` falls. The
+//! 1-minute window thus covers between 55 and 60 seconds, the 5-minute
+//! between 295 and 300, the 15-minute between 895 and 900.
+//!
+//! # Memory
+//!
+//! A slot is its number and [`BUCKETS`] counts, 8 bytes each: 792 bytes.
+//! The ring of [`RING_SLOTS`] is 142,560 bytes (about 139 KiB) per
+//! instrument, twelve times the 11,880 bytes of a ring of fifteen
+//! one-minute histograms. An instrument is normally a `static`, so the
+//! ring is in the binary's zeroed data, not the heap. A report sums the
+//! ring under the lock into one array of [`BUCKETS`] counts per window
+//! (2,352 bytes for three) rather than copying it out.
+//!
 //! # Precision
 //!
 //! A percentile is found by nearest rank (the `ceil(n * p)`th smallest
@@ -35,16 +61,16 @@
 //!
 //! # Limitations
 //!
-//! - The windows are whole minutes of a process clock, not sliding: the
-//!   window of `N` minutes is the current minute so far and the `N - 1`
-//!   before it, so it holds between `N - 1` and `N` minutes of samples,
-//!   and the 1-minute window is nearly empty just after a minute turns.
-//! - The minutes are counted from the first time any instrument is read
-//!   or written in the process, not from the wall clock's minutes.
-//! - A sample that reaches the ring after a later minute has taken its
-//!   slot (a thread preempted across a minute and a half of recording)
-//!   is dropped from the ring. It is still in the OpenTelemetry
-//!   histogram.
+//! - A window slides by whole slots: its oldest edge moves 5 seconds at
+//!   a time, so it is up to [`SLOT`] short of its nominal length (the
+//!   module's Windows), and a sample leaves it at a slot boundary, not
+//!   the moment it turns `N` minutes old.
+//! - The slots are counted from the first time any instrument is read or
+//!   written in the process, not from the wall clock.
+//! - A sample that reaches the ring after a later slot has taken its
+//!   place (a thread preempted for fifteen minutes between reading the
+//!   clock and taking the lock) is dropped from the ring. It is still in
+//!   the OpenTelemetry histogram.
 //! - Counts are per process, from its start; nothing is persisted.
 //! - The ring's buckets include their lower bound and OpenTelemetry's
 //!   their upper, so a sample exactly on a bound is one bucket apart in
@@ -104,14 +130,37 @@ const fn bounds_ns() -> [u64; BOUND_COUNT] {
     bounds
 }
 
-/// How long one histogram of the ring covers.
+/// A minute, the unit of [`WINDOWS_MINUTES`].
 pub const MINUTE: Duration = Duration::from_secs(60);
 
-/// How many one-minute histograms the ring keeps: the longest window.
-pub const RING_MINUTES: usize = 15;
+/// How long one histogram of the ring covers, and so the step by which a
+/// window slides. INVENTED, NOT FROM SPEC (Mark 2026-12-02: true sliding
+/// windows over 5-second slots).
+pub const SLOT: Duration = Duration::from_secs(5);
+
+/// Slots in a [`MINUTE`]: 12.
+pub const SLOTS_PER_MINUTE: u64 = MINUTE.as_secs() / SLOT.as_secs();
+
+/// The minutes the ring covers: the longest window.
+pub const RING_MINUTES: u64 = 15;
+
+/// How many slots the ring keeps: [`RING_MINUTES`] of them, 180.
+pub const RING_SLOTS: usize = (RING_MINUTES * SLOTS_PER_MINUTE) as usize;
 
 /// The windows a report covers, in minutes, like a load average.
 pub const WINDOWS_MINUTES: [u64; 3] = [1, 5, 15];
+
+// A slot is whole seconds and divides a minute, and the ring holds the
+// longest window.
+const _: () = assert!(SLOT.subsec_nanos() == 0);
+const _: () = assert!(MINUTE.as_secs().is_multiple_of(SLOT.as_secs()));
+const _: () = {
+    let mut i = 0;
+    while i < WINDOWS_MINUTES.len() {
+        assert!(WINDOWS_MINUTES[i] <= RING_MINUTES);
+        i += 1;
+    }
+};
 
 /// The percentiles a report gives, in hundredths.
 pub const PERCENTILES: [u64; 3] = [50, 95, 99];
@@ -123,36 +172,37 @@ pub fn bucket_of(ns: u64) -> usize {
     BOUNDS_NS.partition_point(|&bound| bound <= ns)
 }
 
-/// One minute's histogram.
+/// One [`SLOT`]'s histogram.
 #[derive(Clone, Copy)]
-struct Minute {
-    /// The minute of [`now_ms`] it counts, or [`Minute::EMPTY`].
-    minute: u64,
+struct Slot {
+    /// The slot of [`now_ms`] it counts, or [`Slot::EMPTY`].
+    slot: u64,
     counts: [u64; BUCKETS],
 }
 
-impl Minute {
+impl Slot {
     const EMPTY: u64 = u64::MAX;
 
     const fn new() -> Self {
         Self {
-            minute: Self::EMPTY,
+            slot: Self::EMPTY,
             counts: [0; BUCKETS],
         }
     }
 }
 
-/// A ring of [`RING_MINUTES`] one-minute histograms.
+/// A ring of [`RING_SLOTS`] histograms of one [`SLOT`] each (the
+/// module's Windows and Memory).
 ///
-/// Behind a mutex of its own, held for one increment (and, once a minute,
-/// for clearing one slot) or for one copy of the ring by a reader. It is
-/// not the agent's lock or any other: a writer never waits for anything
-/// but another writer of the same operation, or a reader copying 12 KiB.
+/// Behind a mutex of its own, held for one increment (and, at most once a
+/// slot, for clearing one) or for one reader summing the ring. It is not
+/// the agent's lock or any other: a writer never waits for anything but
+/// another writer of the same operation, or a reader's pass over 139 KiB.
 /// Atomics alone would let a sample land in a slot while another thread
-/// clears it for the next minute, losing it; the mutex keeps that exact
-/// for the price of an uncontended lock.
+/// clears it for a later one, losing it; the mutex keeps that exact for
+/// the price of an uncontended lock.
 pub struct Window {
-    ring: Mutex<[Minute; RING_MINUTES]>,
+    ring: Mutex<[Slot; RING_SLOTS]>,
 }
 
 impl Default for Window {
@@ -172,52 +222,60 @@ impl Window {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ring: Mutex::new([const { Minute::new() }; RING_MINUTES]),
+            ring: Mutex::new([const { Slot::new() }; RING_SLOTS]),
         }
     }
 
-    /// Counts a sample of `elapsed` in the minute that holds `now_ms`,
+    /// Counts a sample of `elapsed` in the slot that holds `now_ms`,
     /// milliseconds of any monotonic clock the reads use too.
     pub fn record_at(&self, now_ms: u64, elapsed: Duration) {
-        let minute = now_ms / minute_ms();
+        let slot = now_ms / slot_ms();
         let bucket = bucket_of(u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        // `as usize` of a value under RING_MINUTES.
-        let slot = &mut ring[(minute % RING_MINUTES as u64) as usize];
-        if slot.minute != minute {
-            if slot.minute != Minute::EMPTY && slot.minute > minute {
-                // A later minute has the slot already: this sample is
+        // `as usize` of a value under RING_SLOTS.
+        let held = &mut ring[(slot % RING_SLOTS as u64) as usize];
+        if held.slot != slot {
+            if held.slot != Slot::EMPTY && held.slot > slot {
+                // A later slot has the place already: this sample is
                 // older than the ring (the module's Limitations).
                 return;
             }
-            *slot = Minute {
-                minute,
+            // Cleared and claimed under the lock the increment holds, so
+            // no sample of the new slot lands before the clear.
+            *held = Slot {
+                slot,
                 counts: [0; BUCKETS],
             };
         }
-        slot.counts[bucket] = slot.counts[bucket].saturating_add(1);
+        held.counts[bucket] = held.counts[bucket].saturating_add(1);
     }
 
-    /// The report at `now_ms`, on the clock of [`Window::record_at`].
+    /// The report at `now_ms`, on the clock of [`Window::record_at`]:
+    /// the window of `N` minutes is the most recent
+    /// [`SLOTS_PER_MINUTE`]` * N` slots, the current one included (the
+    /// module's Windows).
     #[must_use]
     pub fn report_at(&self, now_ms: u64) -> Report {
-        let ring = *self.ring.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = now_ms / minute_ms();
-        Report {
-            windows: WINDOWS_MINUTES.map(|minutes| {
-                let mut counts = [0u64; BUCKETS];
-                for slot in &ring {
-                    if slot.minute != Minute::EMPTY
-                        && slot.minute <= now
-                        && now - slot.minute < minutes
-                    {
-                        for (sum, count) in counts.iter_mut().zip(slot.counts) {
+        let now = now_ms / slot_ms();
+        let mut sums = [[0u64; BUCKETS]; WINDOWS_MINUTES.len()];
+        {
+            let ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
+            for held in ring.iter() {
+                if held.slot == Slot::EMPTY || held.slot > now {
+                    continue;
+                }
+                let age = now - held.slot;
+                for (counts, minutes) in sums.iter_mut().zip(WINDOWS_MINUTES) {
+                    if age < minutes * SLOTS_PER_MINUTE {
+                        for (sum, count) in counts.iter_mut().zip(held.counts) {
                             *sum = sum.saturating_add(count);
                         }
                     }
                 }
-                Summary::of(minutes, &counts)
-            }),
+            }
+        }
+        Report {
+            windows: std::array::from_fn(|i| Summary::of(WINDOWS_MINUTES[i], &sums[i])),
         }
     }
 }
@@ -394,7 +452,8 @@ impl Instrument {
         }
     }
 
-    /// Count and percentiles over the last 1, 5 and 15 minutes.
+    /// Count and percentiles over about the last 1, 5 and 15 minutes
+    /// (the module's Windows).
     #[must_use]
     pub fn report(&self) -> Report {
         self.window.report_at(now_ms())
@@ -441,8 +500,8 @@ impl Drop for Timed<'_> {
     }
 }
 
-fn minute_ms() -> u64 {
-    u64::try_from(MINUTE.as_millis()).unwrap_or(u64::MAX)
+fn slot_ms() -> u64 {
+    u64::try_from(SLOT.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Milliseconds since this function was first called. Monotonic, so a
@@ -457,6 +516,8 @@ mod tests {
     use super::*;
 
     const MIN: u64 = 60_000;
+    /// One [`SLOT`] in milliseconds.
+    const SEC_5: u64 = 5_000;
 
     fn us(n: u64) -> Duration {
         Duration::from_micros(n)
@@ -588,34 +649,138 @@ mod tests {
         assert_eq!(report.to_string(), "1m 0, 5m 0, 15m 0");
     }
 
-    /// The windows on an injected clock: a sample leaves the 1-minute
-    /// window when the minute turns, the 5-minute window five minutes
-    /// later, and the ring after fifteen; a slot reused for a later
-    /// minute starts empty.
+    /// The constants agree with the module's Windows and Memory: 5-second
+    /// slots, 12 a minute, 180 in the ring, 792 bytes a slot and 142,560
+    /// for the ring, twelve times fifteen one-minute histograms.
+    #[test]
+    fn slots_and_memory() {
+        assert_eq!(SLOT, Duration::from_secs(5));
+        assert_eq!(SLOTS_PER_MINUTE, 12);
+        assert_eq!(RING_SLOTS, 180);
+        assert_eq!(std::mem::size_of::<Slot>(), 792);
+        assert_eq!(std::mem::size_of::<[Slot; RING_SLOTS]>(), 142_560);
+        assert_eq!(142_560 / (15 * 792), 12);
+    }
+
+    /// Each window's count at `now`.
+    fn counts(window: &Window, now: u64) -> [u64; 3] {
+        window.report_at(now).windows.map(|s| s.count)
+    }
+
+    /// The 1-minute window slides: a sample 61 s old is out of it
+    /// wherever in its slot the reading falls; one 59 s old is in it when
+    /// the reading falls in the last second of a slot (the window then
+    /// reaches back between 59 and 60 s) and out earlier in the slot,
+    /// where the window reaches back only 55 to 59 s.
+    #[test]
+    fn one_minute_is_the_last_sixty_seconds() {
+        for at in (0..2 * SEC_5).step_by(250).chain([SEC_5 - 1, SEC_5]) {
+            let window = Window::new();
+            window.record_at(at, us(500));
+            assert_eq!(counts(&window, at + 61_000)[0], 0, "61 s old, at {at}");
+            assert_eq!(counts(&window, at + 61_000)[1], 1, "in 5m, at {at}");
+            let now = at + 59_000;
+            let late_in_slot = now % SEC_5 >= SEC_5 - 1_000;
+            assert_eq!(
+                counts(&window, now)[0],
+                u64::from(late_in_slot),
+                "59 s old, at {at}, read {} ms into a slot",
+                now % SEC_5
+            );
+        }
+        // Read 4.5 s into a slot: 59 s in, 61 s out.
+        let now = 20 * SEC_5 + 4_500;
+        let window = Window::new();
+        window.record_at(now - 59_000, us(500));
+        window.record_at(now - 61_000, us(500));
+        assert_eq!(counts(&window, now), [1, 2, 2]);
+    }
+
+    /// The edge at slot granularity: every sample under 55 s old is in
+    /// the 1-minute window, none 60 s old or older, and between them the
+    /// window's oldest edge is the start of the slot 11 before the
+    /// current one.
+    #[test]
+    fn the_window_edge_is_a_slot_boundary() {
+        for at in (0..3 * SEC_5).step_by(100).chain([SEC_5 - 1]) {
+            let window = Window::new();
+            window.record_at(at, us(500));
+            assert_eq!(counts(&window, at + 54_999)[0], 1, "under 55 s, at {at}");
+            assert_eq!(counts(&window, at + 60_000)[0], 0, "60 s, at {at}");
+            // The last instant it is in: the end of the slot 11 after its own.
+            let leaves = (at / SEC_5 + 12) * SEC_5;
+            assert_eq!(counts(&window, leaves - 1)[0], 1, "at {at}");
+            assert_eq!(counts(&window, leaves)[0], 0, "at {at}");
+        }
+        // The span itself: as a slot begins the window reaches back 55 s;
+        // as it ends, 60 s less a millisecond.
+        let window = Window::new();
+        window.record_at(SEC_5 - 1, us(500));
+        window.record_at(SEC_5, us(500));
+        assert_eq!(
+            counts(&window, 12 * SEC_5)[0],
+            1,
+            "slot 12 begins: 55 s old in, 55.001 s old out"
+        );
+        assert_eq!(
+            counts(&window, 13 * SEC_5 - 1)[0],
+            1,
+            "slot 12 ends: 59.999 s old still in"
+        );
+        assert_eq!(counts(&window, 13 * SEC_5)[0], 0, "slot 13: 60 s old out");
+    }
+
+    /// The longer windows and the ring on an injected clock: a sample
+    /// leaves the 5-minute window after 60 slots and the ring after 180;
+    /// a place reused for a later slot starts empty, and a sample older
+    /// than the slot holding its place is dropped, not mixed in.
     #[test]
     fn windows_rotate_with_the_clock() {
         let window = Window::new();
         window.record_at(0, us(500));
-        window.record_at(MIN - 1, us(500));
-        let counts = |now: u64| window.report_at(now).windows.map(|s| s.count);
-        assert_eq!(counts(MIN - 1), [2, 2, 2]);
-        assert_eq!(counts(MIN), [0, 2, 2], "the next minute");
+        window.record_at(SEC_5 - 1, us(500));
+        assert_eq!(counts(&window, SEC_5 - 1), [2, 2, 2]);
+        assert_eq!(counts(&window, 12 * SEC_5 - 1), [2, 2, 2]);
+        assert_eq!(counts(&window, 12 * SEC_5), [0, 2, 2], "left 1m");
         window.record_at(3 * MIN + 5, us(500));
-        assert_eq!(counts(3 * MIN + 5), [1, 3, 3]);
-        assert_eq!(
-            counts(5 * MIN),
-            [0, 1, 3],
-            "minute 0 left the 5-minute window"
-        );
-        assert_eq!(counts(14 * MIN), [0, 0, 3]);
-        assert_eq!(counts(15 * MIN), [0, 0, 1], "minute 0 left the ring");
-        // Minute 15 takes minute 0's slot, which starts empty.
+        assert_eq!(counts(&window, 3 * MIN + 5), [1, 3, 3]);
+        assert_eq!(counts(&window, 5 * MIN - 1), [0, 3, 3]);
+        assert_eq!(counts(&window, 5 * MIN), [0, 1, 3], "slot 0 left 5m");
+        assert_eq!(counts(&window, 15 * MIN - 1), [0, 0, 3]);
+        assert_eq!(counts(&window, 15 * MIN), [0, 0, 1], "slot 0 left the ring");
+        // Slot 180 takes slot 0's place, which starts empty.
         window.record_at(15 * MIN, us(500));
-        assert_eq!(counts(15 * MIN), [1, 1, 2]);
-        assert_eq!(counts(40 * MIN), [0, 0, 0], "long idle");
-        // A sample older than the slot's minute is dropped, not mixed in.
+        assert_eq!(counts(&window, 15 * MIN), [1, 1, 2]);
+        assert_eq!(counts(&window, 40 * MIN), [0, 0, 0], "long idle");
+        // A sample older than the slot in its place is dropped.
         window.record_at(0, us(500));
-        assert_eq!(counts(15 * MIN), [1, 1, 2]);
+        assert_eq!(counts(&window, 15 * MIN), [1, 1, 2]);
+        // One in its own slot, still in the ring, is counted there.
+        window.record_at(14 * MIN, us(500));
+        assert_eq!(counts(&window, 15 * MIN), [1, 2, 3]);
+    }
+
+    /// Writers racing the rotation of one place in the ring: threads
+    /// record alternately into slot 0 and slot 180, which share a place.
+    /// Every slot-180 sample is counted, whatever the interleaving, and no
+    /// slot-0 sample is mixed into it.
+    #[test]
+    fn rotation_loses_no_sample_of_the_new_slot() {
+        const THREADS: u64 = 8;
+        const EACH: u64 = 2_000;
+        let window = Window::new();
+        let late = RING_SLOTS as u64 * SEC_5;
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..EACH {
+                        window.record_at(1, us(500));
+                        window.record_at(late + 1, us(500));
+                    }
+                });
+            }
+        });
+        assert_eq!(counts(&window, late + 1), [THREADS * EACH; 3]);
     }
 
     /// The line STATS a carries: each window, its count, and its
