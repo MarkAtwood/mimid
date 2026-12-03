@@ -174,6 +174,19 @@
 //!   `mimid_agent_store::reachability::REACHABILITY_NOTICE_INTERVAL`.
 //!   JMAP Chat has no account-level property for it. INVENTED, NOT FROM
 //!   SPEC: the notice and its text.
+//! - **Identity trust** (docs/design/identity-trust.md §6.2; bead
+//!   mimid-7n7n.10.8): the store's notices of a contact's new device (or
+//!   one of the user's own), of an X.509 certificate that does not
+//!   validate (with the certificate's hash and the device's
+//!   fingerprint), and of the user accepting an identity or verifying a
+//!   person or a device are notice Messages like the others. Since JMAP
+//!   Chat has no way yet to compare a code, verify or accept, an
+//!   identity notice's `body` ends in a paragraph saying so and naming
+//!   the line that does it at the user's mimid agent from IRC
+//!   (`/msg mimid identity <user URI>`, and the `accept` line where one
+//!   applies). A Message does not say how far its sender's device is
+//!   trusted, and devices are not shown: that needs jmap-chat-spec text
+//!   (bead mimid-7n7n.10.9). INVENTED, NOT FROM SPEC: the paragraph.
 //! - **Invites**: [`Options::invites`] decides which Welcomes `sync`
 //!   joins; by default only those sent by a user this user allowed
 //!   (`Agent::allow`).
@@ -297,6 +310,9 @@
 //!   under their ids (see `persist` for its limits).
 //! - `/set` methods on Chats and Messages hold the agent while they send,
 //!   so they wait for a running `sync` and for the hub.
+//! - A JMAP user can see that a contact's identity changed or a device
+//!   appeared, but can act on it only from IRC: there is no verify or
+//!   accept method, and no Message or ChatContact property carries trust.
 //! - The identity notice is local to this account: it is not sent to the
 //!   room, and a client may show it as the user's own message. A notice is
 //!   kept until the client destroys it.

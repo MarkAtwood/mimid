@@ -1314,8 +1314,8 @@ C against libpurple 2.14 (`prpl.h`), protocol id `prpl-mimi` (INVENTED),
   offline without them (§1.3). `set_status` does nothing: MIMI has no
   presence.
 - **Account actions** (`actions` in the plugin info): "Devices..."
-  (§8.12), "Pending invites...", "About this device" (Client id, key
-  fingerprint, state directory).
+  (§8.12), "Pending invites...", "About this device" (Client id, device
+  fingerprint as in §8.12, state directory).
 
 ### 8.2 Connection state
 
@@ -1487,8 +1487,13 @@ Registered with `purple_cmd_register` for `prpl-mimi` only
 ### 8.12 Devices
 
 "Devices..." requests `mimi_list_devices` and shows the list in a
-`purple_request_fields` dialog: each Client record's id, its key's
-fingerprint (the first 8 octets in hex, INVENTED), and "this device".
+`purple_request_fields` dialog: each Client record's id, its device
+fingerprint (the store's `Client::fingerprint`: 30 digits in six groups
+of five, over the key and the user URI, the same digits IRC's `devices`
+and `identity` show; docs/design/identity-trust.md §3, decision
+mimid-1wgh.206, which replaced this note's earlier "first 8 octets in
+hex"), and "this device". The fingerprint, not the hex Client id, is
+what a user reads aloud to compare a device.
 "Forget" on another device asks for confirmation, then calls
 `mimi_forget_device`, which destroys its Client record and removes its
 leaves from the rooms this device shares with it

@@ -35,9 +35,17 @@
 //! deleted with its messages and bans) destroys its object, if there is
 //! one; a message deleted at its expiry is hard-deleted
 //! (`ChatMessageLifecycle::expire_message`). Invites have no projection:
-//! JMAP Chat has no object for an invite. A read position another front
-//! end moved (IRC's `MARKREAD`, docs/design/agent-frontends.md §7.34) is
-//! the ReadPosition of the same key, made if there is none.
+//! JMAP Chat has no object for an invite. Nor do Client records (a
+//! person's devices and their trust) yet: their changes are skipped until
+//! the properties of bead mimid-7n7n.10.9 exist, and a notice's text is
+//! what a JMAP user learns of them (see `notice_hint`). A read position
+//! another front end moved (IRC's `MARKREAD`,
+//! docs/design/agent-frontends.md §7.34) is the ReadPosition of the same
+//! key, made if there is none.
+//!
+//! An identity-trust notice's `body` is the store's text and then a
+//! paragraph naming the IRC line that acts on it (`notice_hint`), since
+//! JMAP Chat cannot yet (docs/design/identity-trust.md §6.2).
 //!
 //! # Limitations
 //!
@@ -274,7 +282,7 @@ fn action_json(call: &record::Call) -> Value {
 /// A Message's `body` for `message`: its text, then a line of
 /// [`record::Call::text`] for each call that is no link, which is shown
 /// as text and never as a MessageAction (docs/design/agent-frontends.md
-/// §7.24).
+/// §7.24). An identity notice gains a paragraph, [`notice_hint`].
 fn body_json(message: &record::Message) -> Value {
     let mut body = message.body.clone();
     for call in message.calls.iter().filter(|c| !c.is_link()) {
@@ -283,7 +291,78 @@ fn body_json(message: &record::Message) -> Value {
         }
         body.push_str(&call.text());
     }
+    if let Some(hint) = message.notice.as_ref().and_then(notice_hint) {
+        body.push_str("\n\n");
+        body.push_str(&hint);
+    }
     json!(body)
+}
+
+/// What a JMAP client is told after the store's text of an identity
+/// notice (docs/design/identity-trust.md §6.2). JMAP Chat has no property
+/// or method yet to compare a code, verify or accept (bead
+/// mimid-7n7n.10.9, gated on spec text), so the paragraph says this app
+/// cannot, and names the line that does it at the user's mimid agent
+/// from IRC. It names the contact by user URI, which the IRC service
+/// commands take as well as a nick; this front end knows no nicks. A
+/// notice of no other kind gets none. INVENTED, NOT FROM SPEC: the texts.
+fn notice_hint(kind: &record::NoticeKind) -> Option<String> {
+    use record::NoticeKind;
+    const IRC: &str = "Your mimid agent can, from IRC:";
+    Some(match kind {
+        NoticeKind::IdentityChanged {
+            user,
+            presented: Some(scid),
+            ..
+        } => format!(
+            "This app cannot compare codes or accept an identity yet. {IRC} to compare the \
+             comparison code with them, /msg mimid identity {user} ; to accept the new \
+             identity unverified, /msg mimid accept {user} {scid}"
+        ),
+        NoticeKind::IdentityChanged {
+            user,
+            presented: None,
+            ..
+        } => format!(
+            "This app cannot verify devices or accept an identity yet. {IRC} to see their \
+             devices and fingerprints, /msg mimid identity {user} ; to accept them without \
+             did:webvh, which warns first, /msg mimid accept {user} basic"
+        ),
+        NoticeKind::CertificateUnverified { user, .. } if !user.is_empty() => format!(
+            "This app cannot verify devices yet. {IRC} to see the device's fingerprint and \
+             verify it, /msg mimid identity {user}"
+        ),
+        NoticeKind::CertificateUnverified { .. } => format!(
+            "This app cannot verify devices yet. {IRC} /msg mimid identity <user> lists a \
+             contact's devices with their fingerprints."
+        ),
+        // The store's text names the IRC lines already, the user's own
+        // (`devices`) or the contact's (`identity`).
+        NoticeKind::NewDevice { .. } => "This app cannot verify or remove devices yet. The \
+                                         /msg mimid lines above are for your mimid agent, \
+                                         from IRC."
+            .to_owned(),
+        NoticeKind::IdentityAccepted {
+            user,
+            scid: Some(_),
+            ..
+        } => format!(
+            "This app cannot compare codes yet. {IRC} to compare the comparison code with \
+             them, /msg mimid identity {user}"
+        ),
+        NoticeKind::IdentityAccepted {
+            user, scid: None, ..
+        } => format!(
+            "This app cannot verify devices yet. {IRC} to see each device's fingerprint and \
+             verify it, /msg mimid identity {user}"
+        ),
+        NoticeKind::VerificationChanged { user, .. } => {
+            format!("This app does not show what is verified yet. {IRC} /msg mimid identity {user}")
+        }
+        // The removal, lost-messages and reachability notices, and any
+        // later kind (NoticeKind is #[non_exhaustive]).
+        _ => return None,
+    })
 }
 
 fn body_type_json(body_type: mimid_agent_store::content::BodyType) -> Value {
@@ -412,6 +491,10 @@ impl JmapExt {
                 Change::BanChanged(key) | Change::BanLifted(key) => bans.changed(key),
                 Change::ReadPositionMoved(key) => positions.changed(key),
                 Change::ReadPositionForgotten(key) => gone.push((ReadPosition::TYPE_NAME, key)),
+                // Client records have none yet: JMAP Chat has no object or
+                // property for a contact's devices until bead
+                // mimid-7n7n.10.9 (docs/design/identity-trust.md §6.2).
+                Change::ClientAdded(_) | Change::ClientChanged(_) | Change::ClientForgotten(_) => {}
                 // Invites have no projection; Change is #[non_exhaustive].
                 _ => {}
             }
@@ -786,5 +869,194 @@ impl JmapExt {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mimid_agent_store::content::BodyType as Body;
+    use mimid_agent_store::notice;
+    use mimid_agent_store::record::{Message as MessageRecord, NoticeKind, Sender};
+
+    use super::message_content;
+
+    const ALICE: &str = "mimi://a.example/u/alice";
+    const SCID: &str = "QmPinnedScid";
+    const NEW_SCID: &str = "QmPresentedScid";
+    const FINGERPRINT: &str = "123456789012345678901234567890";
+
+    /// A notice of the agent's as the store keeps it: `text` from
+    /// `mimid_agent_store::notice`, `kind` what it says.
+    fn notice_record(text: String, kind: NoticeKind) -> MessageRecord {
+        MessageRecord {
+            key: "N1".into(),
+            room: "R1".into(),
+            seq: 1,
+            sender: Sender::Agent,
+            mimi_id: None,
+            aliases: Vec::new(),
+            accepted_at: 1_764_000_000_000,
+            received_at: 1_764_000_000_000,
+            sender_msg_id: "N1".into(),
+            body: text,
+            body_type: Body::Plain,
+            in_reply_to: None,
+            in_reply_to_id: None,
+            topic_id: None,
+            attachments: Vec::new(),
+            extensions: Vec::new(),
+            reactions: Vec::new(),
+            calls: Vec::new(),
+            edit_history: Vec::new(),
+            edited_at: None,
+            deleted: None,
+            kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
+            notice: Some(kind),
+            expiry: Default::default(),
+            read_at: None,
+            delivery: Default::default(),
+            ext: Default::default(),
+        }
+    }
+
+    /// The `body` a JMAP client reads for `record`.
+    fn body(record: &MessageRecord) -> String {
+        message_content(record)["body"].as_str().unwrap().to_owned()
+    }
+
+    /// Each identity notice's body is the store's text, unchanged, then
+    /// one paragraph saying this app cannot act on it yet and naming
+    /// the IRC line that does, with the contact's user URI: the
+    /// expectations are written out here from identity-trust.md §6.1's
+    /// command table, not taken from the code under test.
+    #[test]
+    fn an_identity_notice_names_what_to_verify_and_the_irc_line_that_does() {
+        let cases = [
+            (
+                notice::identity_notice(ALICE, SCID, Some(NEW_SCID)),
+                NoticeKind::IdentityChanged {
+                    user: ALICE.into(),
+                    pinned: SCID.into(),
+                    presented: Some(NEW_SCID.into()),
+                },
+                vec![
+                    format!("/msg mimid identity {ALICE}"),
+                    format!("/msg mimid accept {ALICE} {NEW_SCID}"),
+                ],
+            ),
+            (
+                notice::identity_notice(ALICE, SCID, None),
+                NoticeKind::IdentityChanged {
+                    user: ALICE.into(),
+                    pinned: SCID.into(),
+                    presented: None,
+                },
+                vec![
+                    format!("/msg mimid identity {ALICE}"),
+                    format!("/msg mimid accept {ALICE} basic"),
+                ],
+            ),
+            (
+                notice::certificate_notice(ALICE, true, "", "ab12", Some(FINGERPRINT)),
+                NoticeKind::CertificateUnverified {
+                    user: ALICE.into(),
+                    certificate: "ab12".into(),
+                    expired: true,
+                    problem: String::new(),
+                },
+                vec![format!("/msg mimid identity {ALICE}")],
+            ),
+            (
+                notice::new_device_notice(ALICE, Some(FINGERPRINT), false),
+                NoticeKind::NewDevice {
+                    user: ALICE.into(),
+                    client: "C1".into(),
+                    fingerprint: Some(FINGERPRINT.into()),
+                },
+                vec![
+                    format!("/msg mimid identity {ALICE}"),
+                    "from IRC".to_owned(),
+                ],
+            ),
+            (
+                notice::new_device_notice(ALICE, Some(FINGERPRINT), true),
+                NoticeKind::NewDevice {
+                    user: ALICE.into(),
+                    client: "C1".into(),
+                    fingerprint: Some(FINGERPRINT.into()),
+                },
+                vec!["/msg mimid devices".to_owned(), "from IRC".to_owned()],
+            ),
+            (
+                notice::identity_accepted_notice(ALICE, Some(NEW_SCID)),
+                NoticeKind::IdentityAccepted {
+                    user: ALICE.into(),
+                    previous: Some(SCID.into()),
+                    scid: Some(NEW_SCID.into()),
+                },
+                vec![format!("/msg mimid identity {ALICE}")],
+            ),
+            (
+                notice::identity_accepted_notice(ALICE, None),
+                NoticeKind::IdentityAccepted {
+                    user: ALICE.into(),
+                    previous: Some(SCID.into()),
+                    scid: None,
+                },
+                vec![
+                    "Security warning".to_owned(),
+                    format!("/msg mimid identity {ALICE}"),
+                ],
+            ),
+            (
+                notice::verification_notice(ALICE, Some("12345"), true),
+                NoticeKind::VerificationChanged {
+                    user: ALICE.into(),
+                    client: Some("C1".into()),
+                    verified: true,
+                },
+                vec![format!("/msg mimid identity {ALICE}")],
+            ),
+            (
+                notice::verification_notice(ALICE, None, false),
+                NoticeKind::VerificationChanged {
+                    user: ALICE.into(),
+                    client: None,
+                    verified: false,
+                },
+                vec![format!("/msg mimid identity {ALICE}")],
+            ),
+        ];
+        for (text, kind, wanted) in cases {
+            let shown = body(&notice_record(text.clone(), kind.clone()));
+            let (first, hint) = shown
+                .split_once("\n\n")
+                .unwrap_or_else(|| panic!("no paragraph for {kind:?}: {shown}"));
+            assert_eq!(first, text, "the store's text, unchanged");
+            assert!(hint.starts_with("This app "), "{kind:?}: {hint}");
+            assert!(!hint.contains('\n'), "one paragraph: {hint}");
+            for part in wanted {
+                assert!(shown.contains(&part), "{kind:?} lacks {part:?}: {shown}");
+            }
+        }
+    }
+
+    /// A notice of another kind, and a message, are shown as stored.
+    #[test]
+    fn other_notices_and_messages_get_no_paragraph() {
+        let removal = notice_record(
+            notice::removal_notice(ALICE),
+            NoticeKind::RemovedWithoutAppDataUpdate {
+                user: ALICE.into(),
+                epoch: 3,
+            },
+        );
+        assert_eq!(body(&removal), notice::removal_notice(ALICE));
+        let mut message = notice_record("hello\n\nthere".into(), NoticeKind::ProviderReachable);
+        message.notice = None;
+        message.sender = Sender::User(ALICE.into());
+        assert_eq!(body(&message), "hello\n\nthere");
     }
 }
