@@ -10,14 +10,14 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, UNIX_EPOCH};
 
-use jmap_did_types::{Did, WebvhError, verify_webvh_log};
+use jmap_did_types::{Did, WebvhError, WebvhPrefix, verify_webvh_log_from};
 use serde_json::Value;
 
 use crate::credential::DidWebvhCredential;
 use crate::json::{IJsonError, check_i_json};
 use crate::keys::{PublicKey, authorized_keys};
 
-pub use verified::VerifiedLog;
+pub use verified::{LogPrefix, VerifiedLog};
 
 /// Why a `did_webvh` credential's log does not verify.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -129,6 +129,22 @@ mod verified {
         pub(super) head_next_key_hashes: Vec<String>,
         pub(super) head_version_time: String,
         pub(super) head_document: serde_json::Value,
+    }
+
+    /// The entries of a log that verified, from the first, for
+    /// [`crate::verify_credential_from`] to resume from when the log
+    /// grows. Only a successful verification builds one. INVENTED, NOT
+    /// FROM SPEC (decision mimid-1wgh.228).
+    #[derive(Debug, Clone)]
+    pub struct LogPrefix {
+        pub(super) webvh: jmap_did_types::WebvhPrefix,
+    }
+
+    impl LogPrefix {
+        /// How many entries, from the first, the prefix covers.
+        pub fn entry_count(&self) -> usize {
+            self.webvh.entry_count()
+        }
     }
 
     impl VerifiedLog {
@@ -331,11 +347,121 @@ fn check_entry(line: usize, entry: &Value) -> Result<(), LogError> {
 ///
 /// Returns [`LogError`] for the first check that fails.
 pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog, LogError> {
+    walk(&WebvhPrefix::new(), credential).map(|(log, _)| log)
+}
+
+/// How [`verify_credential_from`] reached its answer. INVENTED, NOT FROM
+/// SPEC (decision mimid-1wgh.228).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resumption {
+    /// No prefix was given: every entry was verified.
+    Full,
+    /// The log began with the prefix's entries, and only the entries
+    /// after the first `entries` were verified.
+    Resumed {
+        /// How many entries the prefix covered.
+        entries: usize,
+    },
+    /// The log does not begin with the prefix's entries, byte for byte:
+    /// it is shorter, or an entry the prefix covers was rewritten. Every
+    /// entry was then verified.
+    PrefixMismatch,
+    /// Verifying from the prefix failed some other way. Every entry was
+    /// then verified, so the error is the one [`verify_credential`]
+    /// gives.
+    Fallback,
+}
+
+/// What [`verify_credential_from`] returns. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.228).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Verification {
+    /// What [`verify_credential`] returns for the same credential.
+    pub result: Result<VerifiedLog, LogError>,
+    /// The prefix of this log, to resume from when it grows; `None` when
+    /// it does not verify.
+    pub prefix: Option<LogPrefix>,
+    /// Whether the prefix given was used.
+    pub resumption: Resumption,
+}
+
+/// [`verify_credential`] of a log whose first entries `prefix` covers,
+/// verifying only the entries after them: a did:webvh log only grows
+/// (decision mimid-1wgh.228, INVENTED, NOT FROM SPEC; bead
+/// mimid-1wgh.4.81.40).
+///
+/// The did:webvh Read steps resume through
+/// [`jmap_did_types::verify_webvh_log_from`], which compares the
+/// prefix's entries with the log's by their bytes and checks witness
+/// approvals over the whole log. The profile checks of this module, each
+/// a function of one line, run on the new lines only; the checks over
+/// the whole log (the head's DID, deactivation, `witness_file`) run as
+/// [`verify_credential`] runs them.
+///
+/// Any failure while resuming, a prefix that does not match included, is
+/// followed by verifying every entry, and that result is the one
+/// returned, so [`Verification::result`] is always what
+/// [`verify_credential`] gives. [`Verification::resumption`] says which
+/// path was taken.
+pub fn verify_credential_from(
+    prefix: Option<&LogPrefix>,
+    credential: &DidWebvhCredential,
+) -> Verification {
+    let mut resumption = Resumption::Full;
+    if let Some(prefix) = prefix {
+        match walk(&prefix.webvh, credential) {
+            Ok((log, next)) => {
+                return Verification {
+                    result: Ok(log),
+                    prefix: Some(LogPrefix { webvh: next }),
+                    resumption: Resumption::Resumed {
+                        entries: prefix.entry_count(),
+                    },
+                };
+            }
+            Err(LogError::Webvh {
+                source: WebvhError::PrefixMismatch,
+                ..
+            }) => resumption = Resumption::PrefixMismatch,
+            Err(_) => resumption = Resumption::Fallback,
+        }
+    }
+    match walk(&WebvhPrefix::new(), credential) {
+        Ok((log, next)) => Verification {
+            result: Ok(log),
+            prefix: Some(LogPrefix { webvh: next }),
+            resumption,
+        },
+        Err(error) => Verification {
+            result: Err(error),
+            prefix: None,
+            resumption,
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lines the profile checks have parsed on this thread, for tests
+    /// that tell a resumed verification from a full one.
+    pub(crate) static PROFILE_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`verify_credential`] from `prefix`: the profile checks on the lines
+/// after the prefix's, the did:webvh steps resumed from it.
+fn walk(
+    prefix: &WebvhPrefix,
+    credential: &DidWebvhCredential,
+) -> Result<(VerifiedLog, WebvhPrefix), LogError> {
     let log = std::str::from_utf8(credential.did_log()).map_err(|_| LogError::NotUtf8)?;
     let lines = lines(log)?;
-    let mut entries = Vec::with_capacity(lines.len());
-    for (i, line) in lines.iter().enumerate() {
+    let mut head = None;
+    for (i, line) in lines.iter().enumerate().skip(prefix.entry_count()) {
         let number = i + 1;
+        #[cfg(test)]
+        PROFILE_CHECKED.with(|n| n.set(n.get() + 1));
         check_i_json(line.as_bytes()).map_err(|source| LogError::EntryNotIJson {
             line: number,
             source,
@@ -343,8 +469,18 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
         let entry: Value =
             serde_json::from_str(line).map_err(|_| LogError::MalformedEntry { line: number })?;
         check_entry(number, &entry)?;
-        entries.push(entry);
+        head = Some(entry);
     }
+    // When no line follows the prefix's, the head is its last line, which
+    // passed these checks when the prefix was built; the did:webvh step
+    // below refuses the prefix if that line is not the one it covered.
+    let head = match head {
+        Some(head) => head,
+        None => lines
+            .last()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            .ok_or(LogError::MalformedEntry { line: lines.len() })?,
+    };
     let witness_file = credential.witness_file();
     if !witness_file.is_empty() {
         check_i_json(witness_file).map_err(LogError::WitnessFileNotIJson)?;
@@ -352,9 +488,8 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
 
     // §Log Verification, change 1: the DID being resolved is the `id` of
     // the head's DID document.
-    let head_id = entries
-        .last()
-        .and_then(|e| e.get("state"))
+    let head_id = head
+        .get("state")
         .and_then(|s| s.get("id"))
         .and_then(Value::as_str)
         .ok_or(LogError::MalformedEntry { line: lines.len() })?;
@@ -367,8 +502,9 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
     // expressible versionTime.
     let no_clock = UNIX_EPOCH + Duration::from_secs(NO_CLOCK_SECS);
     let witness = (!witness_file.is_empty()).then_some(witness_file);
-    let log_result = verify_webvh_log(&did, credential.did_log(), witness, no_clock)
-        .map_err(|source| LogError::Webvh { entry: 0, source })?;
+    let (log_result, next) =
+        verify_webvh_log_from(prefix, &did, credential.did_log(), witness, no_clock)
+            .map_err(|source| LogError::Webvh { entry: 0, source })?;
     // §Log Verification, change 6: every carried entry must verify.
     if let Some((index, error)) = log_result.invalid_entry() {
         return Err(LogError::Webvh {
@@ -382,7 +518,7 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
         return Err(LogError::Deactivated);
     }
     let versions: Vec<_> = log_result.versions().collect();
-    if versions.len() != entries.len() {
+    if versions.len() != lines.len() {
         return Err(LogError::Webvh {
             entry: versions.len() + 1,
             source: WebvhError::MalformedEntry,
@@ -405,7 +541,7 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
     }
 
     let head = log_result.latest();
-    Ok(VerifiedLog {
+    let verified = VerifiedLog {
         scid: log_result.scid().to_owned(),
         version_ids: versions.iter().map(|v| v.version_id.clone()).collect(),
         head_did: head_id.to_owned(),
@@ -414,7 +550,8 @@ pub fn verify_credential(credential: &DidWebvhCredential) -> Result<VerifiedLog,
         head_next_key_hashes: head.parameters.next_key_hashes.clone(),
         head_version_time: head.version_time.clone(),
         head_document: head.document.clone(),
-    })
+    };
+    Ok((verified, next))
 }
 
 /// The clock this module pins, for tests that check it is never read.
@@ -462,3 +599,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "verify_resume_tests.rs"]
+mod resume_tests;
