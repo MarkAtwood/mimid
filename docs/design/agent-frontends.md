@@ -2208,6 +2208,13 @@ Added on 2026-11-20:
     - **The agent and the store.** `Agent::is_fixed_membership` and
       `Agent::is_direct` read the room's policy; `Agent::leave` refuses a
       fixed room (§5) unless the user is its only participant.
+      `Store::leave`, and `Store::change_members` with `leave`, refuse it
+      first with that same exception, as `ActionError::FixedMembership`
+      before the agent is asked, so a front end can tell §5's refusal
+      from a failure (decision mimid-1wgh.136): IRC's PART of such a
+      channel answers with a NOTICE naming it, and JMAP's `Chat/set`
+      destroy of a fixed Chat that is not direct, or an update taking
+      the owner out of its members, is `forbidden`.
       `Room::direct` is set from the policy when a room is first seen
       (`Agent::is_direct`), no longer from a name and a count;
       `Store::set_direct` is gone. `Store::direct_room` finds the active
@@ -2235,7 +2242,9 @@ Added on 2026-11-20:
       Writing to someone whose conversation the user deleted reopens
       that conversation, rather than failing with the hub's refusal of a
       second room for the pair. Whether such a delete should be durable
-      at all is bead mimid-1wgh.136. A room the agent is leaving keeps
+      was bead mimid-1wgh.136: it is, as a local hide the sync honours
+      (Mark, 2026-11-28; `Store::hide_room`, next item). A room the agent
+      is leaving keeps
       its tombstone in both places.
     - **PART and destroy on a fixed room.** §5 lets a user "remove all
       its clients from the associated MLS group" but not leave the

@@ -194,9 +194,11 @@
 //!   (RFC 8620 §6); if the save after the destroy fails, all of them stay
 //!   until a save succeeds, and a restart before that leaves them to the
 //!   quota.
-//! - `Chat/set` destroy of a direct Chat fails: room-policy-04 §5 lets
-//!   no participant leave a fixed-membership room, and what it does
-//!   instead is open for Mark (docs/design/agent-frontends.md §7.29).
+//! - room-policy-04 §5 lets no participant leave a fixed-membership room
+//!   (decision mimid-1wgh.136). `Chat/set` destroy of a direct Chat
+//!   hides it instead of leaving (docs/design/agent-frontends.md
+//!   §7.29); destroy of any other fixed-membership Chat, and an update
+//!   taking the owner out of one's members, is `forbidden`.
 //! - On a room-bound Chat, `name`, `description` and `avatarBlobId` are
 //!   `forbidden` (§Chat.roomId). Roles map only to "admin" and "member",
 //!   the room's roles of those names (draft-atwood-jmap-chat-mimi-00

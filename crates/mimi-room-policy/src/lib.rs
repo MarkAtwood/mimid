@@ -47,9 +47,14 @@
 //!   removed or banned user must all be removed, and adding clients is
 //!   only authorized together with the participant addition (§8.1.1,
 //!   §8.1.3). The §5 rules on `max_clients`, `max_users` and
-//!   `multi_device`, and the §5 rule that "ordinary users cannot leave or
-//!   be removed" from a fixed-membership room, are not checked here
-//!   (room-policy-04 §5; decision mimid-1wgh.3.50).
+//!   `multi_device` are not checked here or anywhere else in mimid
+//!   (room-policy-04 §5; decision mimid-1wgh.3.50). The §5 rule that
+//!   "ordinary users cannot leave or be removed" from a fixed-membership
+//!   room is not checked here either, but it is enforced: by
+//!   mimid-server's hub, which refuses a Commit that takes a participant
+//!   off such a room's list, and by mimid-agent-store's `Store::leave`,
+//!   which refuses to leave one (decision mimid-1wgh.136, which reopens
+//!   decision mimid-1wgh.3.50 for this rule only).
 //! - [`RoleData::check_constraints`] checks only roles defined in
 //!   `roles_list`; participants holding an undefined role are not
 //!   counted against any constraint.
