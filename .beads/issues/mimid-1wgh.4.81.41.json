@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.4.81.41",
+  "title": "One process-wide did:webvh log cache keyed by SHA-256 of the credential bytes",
+  "description": "Mark 2026-12-03 (decision 4, B includes A). mimi-mls didwebvh.rs LogCache is per room (member.rs:661 did_cache, observer.rs:518) and three paths make a fresh one per call (member.rs:914, member.rs:1052, member.rs:2637), so one contact's log is re-verified in every shared room and on those paths every time. It is keyed by the full credential content (up to 1 MiB) with LOG_CACHE_CAPACITY 4096 (worst case ~4 GiB) and clears entirely when full. Fix: one cache shared by the process (like mimid-agent-core fingerprint::cache, mimid-7n7n.25), keyed by SHA-256 of the exact serialized credential content (verification is a pure function of those bytes; draft-atwood-mls-didwebvh-credential §Resource Use), least-recently-used eviction, a named bound (decision bead, INVENTED), no fresh per-call caches. Regression tests first: the same log in two rooms verifies once; the per-call paths hit; the bound holds; results identical to uncached.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T18:54:24.378429958Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T18:54:24.378429958Z",
+  "labels": [
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.41",
+      "depends_on_id": "mimid-1wgh.4.81",
+      "type": "parent-child",
+      "created_at": "2026-12-03T18:54:24.425359801Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
