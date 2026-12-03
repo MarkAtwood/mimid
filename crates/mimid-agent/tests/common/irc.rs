@@ -169,17 +169,26 @@ impl Irc {
     ///
     /// The reader task is woken by the reactor when the server writes,
     /// so this is an await on that task. A server that writes nothing
-    /// hangs the test, and the line below says what is waiting; a
-    /// deadline could not tell that apart from a loaded machine, and
-    /// guessing one is what `calls_across_two_providers` kept failing on
-    /// (bead mimid-67e0).
+    /// for [`super::LIVENESS`] fails the test, which is not a timing:
+    /// the waits are for lines that come in milliseconds, and a guessed
+    /// tight deadline is what `calls_across_two_providers` kept failing
+    /// on (bead mimid-67e0). Before the bound a missed line hung the
+    /// test silently (bead mimid-7n7n.36).
     pub async fn next(&mut self) -> Option<Msg> {
-        eprintln!(
-            "waiting for a line from the server; {} seen, last {:?}",
-            self.seen.len(),
-            self.seen.last().map(|m| m.command.clone())
-        );
-        let line = self.lines.recv().await?;
+        self.next_for("a line from the server").await
+    }
+
+    /// [`Irc::next`], failing with `what` and the lines seen if nothing
+    /// comes within [`super::LIVENESS`].
+    async fn next_for(&mut self, what: &str) -> Option<Msg> {
+        let Ok(line) = tokio::time::timeout(super::LIVENESS, self.lines.recv()).await else {
+            panic!(
+                "no line from the server within {:?} while waiting for {what}; seen {:#?}",
+                super::LIVENESS,
+                self.seen
+            );
+        };
+        let line = line?;
         assert!(line.ends_with("\r\n"), "{line:?} ends with CR-LF");
         assert!(
             line.len() <= 512,
@@ -214,7 +223,7 @@ impl Irc {
     /// Reads lines until one satisfies `want`, and returns it.
     pub async fn until(&mut self, what: &str, want: impl Fn(&Msg) -> bool) -> Msg {
         loop {
-            match self.next().await {
+            match self.next_for(what).await {
                 Some(msg) if want(&msg) => return msg,
                 Some(_) => {}
                 None => panic!("closed before {what}; seen {:#?}", self.seen),
@@ -232,9 +241,13 @@ impl Irc {
     pub async fn sync(&mut self) -> Vec<Msg> {
         let token = format!("sync-{}", self.seen.len());
         self.send(&format!("PING :{token}")).await;
+        let what = format!("the PONG to {token}");
         let mut before = Vec::new();
         loop {
-            let msg = self.line().await;
+            let msg = self
+                .next_for(&what)
+                .await
+                .unwrap_or_else(|| panic!("closed before {what}"));
             if msg.command == "PONG" && msg.text() == token {
                 return before;
             }
@@ -244,7 +257,7 @@ impl Irc {
 
     /// Whether the server closes the connection, reading what comes first.
     pub async fn closes(&mut self) -> bool {
-        while self.next().await.is_some() {}
+        while self.next_for("the end of the connection").await.is_some() {}
         true
     }
 
