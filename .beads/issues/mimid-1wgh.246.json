@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.246",
+  "title": "Self room lifecycle: clean pass, acceptance, external-join leaf, ops from two rooms, what counts as a self-state message",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §4.1-§4.4, §6.3; decisions mimid-1wgh.229 (marker, recognition), mimid-1wgh.232 (smaller room URI wins); bead mimid-7n7n.23.6 (plan step 6). Readings the code makes where self-room.md leaves a choice.\n\nSPEC BASIS. mls-extensions-11 §5: every LeafNode of a group lists the components its GroupContext's app_components lists. RFC 9420 §12.4.3.2: an external joiner's leaf comes from no KeyPackage. Otherwise none: the self room is between one vendor's clients.\n\n1. A CLEAN PASS (§4.1: \"a pass ... in which no room failed\"). Readings: (a) OwnRoomsJoined::failed is empty; (b) every accepted Chat is a room this device is in. CHOSEN (a), plus no external Commit waiting in the outbox for its answer (a join in flight may be the self room). (b) was rejected: one accepted Chat the device can never join (all its clients kicked, the hub refusing GroupInfo) would keep it from ever making a self room. A room skipped (not accepted, pending invite, refused by the hub) does not make the pass unclean; one that failed is put in not_joinable and is not tried again until a restart, so the next pass is clean and a duplicate self room can follow, which §4.3 (step 8) resolves. The provider must keep Chat privateMetadata (decision mimid-1wgh.63), or no self room is made: no other device could find it.\n\n2. SetChatAccepted AFTER CREATION (§4.1). Readings: (a) list the Chats again under the agent right after CreateRoom and set it at once; (b) let the next pass's record_acceptance set it, as it does for every room the device makes. CHOSEN (b): no extra Chat/query under the agent's lock; the Chat the server binds at CreateRoom raises a Chat Changed, which lists the Chats again. Cost: another device finds the room one pass later.\n\n3. WHICH LEAF COMPONENTS AN EXTERNAL JOIN LISTS (§4.2). The joiner lists 0xF023 in its leaf when, and only when, the GroupInfo's GroupContext lists it in app_components (Member::group_info_app_components, read before the join verifies the signature; the join refuses a leaf that misses a required component anyway). The identity-wide list, and so every KeyPackage, never lists it.\n\n4. OPS FROM TWO SELF ROOMS (§4.3, before step 8). Readings: (a) take ops only from the room Agent::self_room picks (smaller URI); (b) take them from every recognized self room. CHOSEN (b): the merge is per entry and order-independent (§5), so a device in both rooms reaches the state either room's members send, and a device that is only in the other one (it made it before seeing the first) is not lost until step 8 snapshots it over. The pick decides where this device sends (step 7) and what it keeps (step 8). Both rooms are hidden.\n\n5. WHAT IN A SELF ROOM IS A SELF-STATE MESSAGE (§6.2, §6.3). A message is merged only if its sender (the authenticated MLS sender) is the user, and its body is one SinglePart whose contentType is application/vnd.mimid.self-state+cbor compared without ASCII case (RFC 2045 §5.1), with no parameters. Anything else in the room (text, a multipart, an external part) is dropped: no record is made of it, since the room has no record. Self-state messages this device sent (Event::Sent) are merged as well, which records their hub version.\n\n6. A SELF-STATE BODY IN ANOTHER ROOM (§6.3) goes the record path unchanged, as a message no front end can render; nothing reads its body as self-state. No extra refusal is added.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T21:56:46.547905866Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T21:56:46.547905866Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.246",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T21:56:46.62406128Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

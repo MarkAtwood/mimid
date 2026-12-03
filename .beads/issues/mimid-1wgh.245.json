@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.245",
+  "title": "[self_room] enabled false: no room made or joined; a self room already joined stays hidden and its ops are dropped",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §4.1, §4.2, §9; decision mimid-1wgh.237 (the option, default false during the build); bead mimid-7n7n.23.6 (plan step 6).\n\nSPEC BASIS. None: the self room is between one vendor's clients (mimi-content-10 §7.2, room-policy-04 §7.2 \"Not relevant to MIMI\"). .237 says only that with [self_room] enabled false \"nothing changes for anyone\" and every existing per-device test passes unchanged.\n\nTHE QUESTION. A device with [self_room] enabled false meets a self room: one another device of the user made, or one it made itself while enabled was true. What does it do?\n\nREADINGS.\n(A) Ignore the option for a room that exists: join it, hide it, merge its ops. Rejected: the device takes part in the feature its operator turned off, and joining adds a leaf the user's other devices see.\n(B) Treat it as any other room: join it and show it as a Chat. Rejected: an empty conversation the user cannot use, and its ops would be stored as unrenderable messages in a room the user sees.\n(C) Off means off, recognition stays on. CHOSEN:\n 1. No self room is made (§4.1).\n 2. join_own_rooms does not join a self room another device made: the GroupInfo's GroupContext lists the 0xF023 marker in app_components, and the room goes to OwnRoomsJoined::skipped, not tried again until the agent is opened again (the option needs a restart: Config::changes_against names [self_room] as needs-restart). A rejoin of a room the device is already in (recover_gaps) still happens.\n 3. A self room the device is already in stays a member's room, and is still recognized (Agent::is_self_room does not read the option): no Room record, no Message records, so JMAP, IRC and the dump never show it.\n 4. Its self-state messages are dropped and acknowledged, not merged into the self_state table. They are not kept for later: a device switched on again takes the next snapshot (§4.5, step 8).\n 5. forget_device still removes a forgotten device's leaves from it (§4.4): that is security hygiene, not the feature.\n\nCOST. Ops sent while a device is off are lost to it until a snapshot arrives (step 8). A device switched on joins the self room only after a restart.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T21:55:41.849950814Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T21:55:41.849950814Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.245",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T21:55:41.900210284Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
