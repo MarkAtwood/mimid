@@ -447,7 +447,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
         }
         Command::Edit { room, seq, text } => {
             let message = find_message(endpoint, &room, seq)?;
-            let edited = store
+            let (edited, _) = store
                 .edit(&message, &text, mimid_agent_store::content::BodyType::Plain)
                 .await
                 .map_err(|error| error.to_string())?;
@@ -455,7 +455,7 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
         }
         Command::Retract { room, seq } => {
             let message = find_message(endpoint, &room, seq)?;
-            let gone = store
+            let (gone, _) = store
                 .retract(&message)
                 .await
                 .map_err(|error| error.to_string())?;

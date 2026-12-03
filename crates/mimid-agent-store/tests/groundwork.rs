@@ -405,7 +405,7 @@ async fn reactions_are_sent_kept_added_up_and_taken_back() {
 
     // bob's reaction, as alice's agent decodes it.
     let mine = bob.new_key();
-    let reacted = bob.react(mine.clone(), &target, None, "👍").await.unwrap();
+    let (reacted, _) = bob.react(mine.clone(), &target, None, "👍").await.unwrap();
     assert_eq!(reacted.reactions.len(), 1);
     assert_eq!(reacted.reactions[0].key, mine);
     let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some("👍")).await;
@@ -455,7 +455,7 @@ async fn reactions_are_sent_kept_added_up_and_taken_back() {
     );
 
     // bob takes his back: alice's agent decodes the §5.7 shape.
-    let after = bob.unreact(&target, &mine).await.unwrap();
+    let (after, _) = bob.unreact(&target, &mine).await.unwrap();
     assert_eq!(after.reactions.len(), 1);
     let unlike = until_message(&mut alice, &changes, |m| {
         m.content.replaces == Some(bobs_reaction)
@@ -558,7 +558,7 @@ async fn replies_and_reactions_name_the_latest_version() {
     assert_eq!(got.content.in_reply_to, Some(edit.message_id));
 
     let mine = bob.new_key();
-    let reacted = bob.react(mine.clone(), &target, None, "👍").await.unwrap();
+    let (reacted, _) = bob.react(mine.clone(), &target, None, "👍").await.unwrap();
     assert_eq!(reacted.reactions[0].in_reply_to, Octets(edit.message_id.0));
     let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some("👍")).await;
     assert_eq!(got.content.in_reply_to, Some(edit.message_id));

@@ -152,6 +152,23 @@ pub enum AgentError {
         /// Why it could not be sent now.
         cause: Box<AgentError>,
     },
+    /// A Commit or proposals of this device (a membership or role
+    /// change, a subject change, a leave) were made and kept in the
+    /// outbox, but the provider could not be asked to send them, or its
+    /// answer was lost (`cause`): whether the hub has them is not known.
+    /// This is not a refusal. The group keeps the pending Commit or the
+    /// proposals, and the next [`crate::Agent::receive`] sends the same
+    /// bytes again; the change then arrives as it does for a Commit an
+    /// earlier attempt left ([`crate::Event::MembersChanged`], a room
+    /// leaving), or, if the hub refuses it then, as an
+    /// [`crate::Event::Problem`] (module `outbox`; bead mimid-7n7n.26).
+    #[error("{what}: {cause}; it is queued and is sent when the provider can be reached")]
+    UpdateQueued {
+        /// The operation and its room.
+        what: String,
+        /// Why it could not be sent now.
+        cause: Box<AgentError>,
+    },
     /// The user has no usable key material for us.
     #[error("keyMaterial for {user}: {code}")]
     NoKeyMaterial {

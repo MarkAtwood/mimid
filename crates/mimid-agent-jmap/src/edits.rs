@@ -77,7 +77,7 @@ impl AgentChat {
         }
         let mut patch = patch.clone();
         if retracts {
-            let record = self
+            let (record, _) = self
                 .store
                 .retract(id.as_ref())
                 .await
@@ -96,7 +96,7 @@ impl AgentChat {
                 Some(v) => serde_json::from_value(v.clone()).map_err(serde_failure)?,
                 None => stored.body_type.clone(),
             };
-            let record = self
+            let (record, _) = self
                 .store
                 .edit(id.as_ref(), &text, store_body_type(&body_type))
                 .await

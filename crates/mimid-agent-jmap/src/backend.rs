@@ -589,9 +589,14 @@ impl AgentChat {
             })
             .collect();
         changes.leave = leaving;
+        // A change the agent queued is made, as far as the client is
+        // concerned: it is sent when the provider can be reached, and
+        // the Chat follows the room when the sync reads it back (bead
+        // mimid-7n7n.26).
         self.store
             .change_members(chat_id.as_ref(), &changes)
             .await
+            .map(drop)
             .map_err(action_set_failure)
     }
 
