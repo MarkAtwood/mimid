@@ -1,7 +1,9 @@
 //! The `mimid` service nick (INVENTED, NOT FROM SPEC;
 //! docs/design/agent-frontends.md §4, §7.5): what IRC has no command for.
 //! The user sends it text (`/msg mimid <command>`) and it answers with
-//! NOTICEs from `mimid!mimid@<server>`.
+//! NOTICEs from `mimid!mimid@<server>`. The store's system Chat speaks
+//! through it too: its notices are NOTICEs from the same source
+//! ([`crate::system`]; bead mimid-7n7n.28).
 //!
 //! The same commands also reach it as a raw verb, `MIMID <command>`
 //! (`/quote MIMID ...`), which Mark asked for on 2026-11-22 for scripts

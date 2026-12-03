@@ -356,15 +356,49 @@ impl AgentChat {
         Ok(self.stored::<ChatContact>(id).await?.map(|c| c.identity))
     }
 
+    /// The id of the account's system Chat, if there is one now
+    /// (draft-atwood-jmap-chat-00 §The System Chat; bead mimid-7n7n.28):
+    /// the account capability's `systemChatId`.
+    pub fn system_chat_id(&self) -> Option<Id> {
+        self.store
+            .state()
+            .system_chat
+            .as_ref()
+            .map(|c| Id::from(c.key.as_str()))
+    }
+
+    /// The id of the system Chat's contact, the server, if there is one.
+    fn system_contact_id(&self) -> Option<Id> {
+        self.store
+            .state()
+            .system_chat
+            .as_ref()
+            .map(|c| Id::from(c.contact.as_str()))
+    }
+
     /// The MIMI user URIs of the ChatContacts `ids`, or `invalidProperties`
-    /// on `property` if one is not a ChatContact.
+    /// on `property` if one is not a ChatContact. The system Chat's
+    /// contact is `forbidden` on `property`: it is not a user, and "an
+    /// attempt to add the system Chat's contact to another Chat" MUST be
+    /// rejected so (draft-atwood-jmap-chat-00 §The System Chat; decision
+    /// mimid-1wgh.218).
     pub(crate) async fn users_of(
         &self,
         ids: &[Id],
         property: &str,
     ) -> Result<Vec<String>, SetFailure> {
         let mut users = Vec::with_capacity(ids.len());
+        let system = self.system_contact_id();
         for id in ids {
+            if system.as_ref() == Some(id) {
+                return Err(SetFailure::set(
+                    set_error(
+                        SetErrorType::Forbidden,
+                        "the system Chat's contact is the server, not a user",
+                    )
+                    .with_properties([property]),
+                ));
+            }
             match self.contact_identity(id).await.map_err(SetFailure::Other)? {
                 Some(user) => users.push(user),
                 None => {
@@ -485,6 +519,15 @@ impl AgentChat {
                     .with_properties(["contactId"]),
             ))
         })?;
+        // draft-atwood-jmap-chat-00 §The System Chat: a direct Chat with
+        // its contact is the system Chat, which exists.
+        if self.system_contact_id().as_ref() == Some(&contact)
+            && let Some(system) = self.system_chat_id()
+        {
+            return Err(BackendSetError::SetError(Box::new(
+                SetError::new(SetErrorType::AlreadyExists).with_existing_id(system),
+            )));
+        }
         let users = self
             .users_of(std::slice::from_ref(&contact), "contactId")
             .await
@@ -616,6 +659,14 @@ impl AgentChat {
     {
         let id = self.inner.mint_id();
         let mut message = build(&id);
+        // The system Chat takes no Message yet: bead mimid-7n7n.31 will
+        // read one as a command (Mark, 2026-12-03, 2B); none is ever
+        // forwarded (draft-atwood-jmap-chat-00 §The System Chat).
+        if self.system_chat_id().as_ref() == Some(&message.chat_id) {
+            return Err(forbidden(
+                "the system Chat takes no messages: it is the server's notices",
+            ));
+        }
         if self.room_of_chat(&message.chat_id).is_none() {
             return Err(forbidden("the Chat is not bound to a MIMI room"));
         }
@@ -726,6 +777,17 @@ impl AgentChat {
         account_id: &Id,
         id: &Id,
     ) -> Result<(), BackendSetError<MemoryError>> {
+        // The system Chat goes with its notices and its contact; the next
+        // notice makes a new one (Mark, 2026-12-03, 4A; decision
+        // mimid-1wgh.218). Nothing is sent.
+        if self.system_chat_id().as_ref() == Some(id) {
+            self.inner
+                .destroy_object::<O>(caller, account_id, id)
+                .await?;
+            self.store.forget_system_chat();
+            self.save_or_log().await;
+            return Ok(());
+        }
         let direct = self
             .store
             .state()
@@ -807,6 +869,10 @@ impl AgentChat {
     async fn try_record_local(&self, type_name: &str, id: &Id) -> Result<(), MemoryError> {
         let date = |d: &UTCDate| parse_utc_date(d.as_ref());
         match type_name {
+            // The system Chat's contact is no person (decision
+            // mimid-1wgh.218): what a client sets on it stays in its
+            // object.
+            "ChatContact" if self.system_contact_id().as_ref() == Some(id) => {}
             "ChatContact" => {
                 if let Some(contact) = self.stored::<ChatContact>(id).await? {
                     let held = self
@@ -1367,6 +1433,11 @@ impl ChatStore for AgentChat {
         let result = match O::TYPE_NAME {
             // It saves by itself.
             "Chat" => return self.destroy_chat::<O>(caller, account_id, id).await,
+            // The system Chat names it while it exists (decision
+            // mimid-1wgh.218).
+            "ChatContact" if self.system_contact_id().as_ref() == Some(id) => Err(forbidden(
+                "the system Chat's contact goes only with the system Chat",
+            )),
             // Destroying a Message or a local object is local.
             name if name == "Message" || local(name) => {
                 self.inner
@@ -1432,10 +1503,27 @@ impl ChatRestrictions for AgentChat {
         &self,
         _caller: &Id,
         _account_id: &Id,
-        _chat: &Chat,
+        chat: &Chat,
         _message: &Message,
         patch_keys: &[&str],
     ) -> Result<Result<(), SetError>, MemoryError> {
+        // A notice of the system Chat takes only what is local: there is
+        // no room to send anything to (decision mimid-1wgh.218).
+        const SYSTEM_ALLOWED: &[&str] = &["readAt", "privateMetadata", "deletedAt"];
+        if self.system_chat_id().as_ref() == Some(&chat.id) {
+            let refused = patch_keys
+                .iter()
+                .map(|k| k.split('/').next().unwrap_or(k))
+                .find(|k| !SYSTEM_ALLOWED.contains(k));
+            if let Some(key) = refused {
+                return Ok(Err(set_error(
+                    SetErrorType::Forbidden,
+                    format!("{key} of a notice in the system Chat cannot be changed"),
+                )
+                .with_properties([key])));
+            }
+            return Ok(Ok(()));
+        }
         const ALLOWED: &[&str] = &[
             "reactions",
             "readAt",

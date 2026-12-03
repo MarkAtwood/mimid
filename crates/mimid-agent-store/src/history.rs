@@ -65,10 +65,10 @@ pub struct Page {
 
 impl Store {
     /// At most `limit` (cut to [`MAX_HISTORY_PAGE`]) messages of room
-    /// `room` in hub order, from `point` going `direction` (see the
-    /// module documentation). A page after a [`Point::Message`] starts
-    /// with the message after it, and one before ends with the message
-    /// before it.
+    /// `room`, or of the system Chat by its key, in hub order, from
+    /// `point` going `direction` (see the module documentation). A page
+    /// after a [`Point::Message`] starts with the message after it, and
+    /// one before ends with the message before it.
     ///
     /// # Errors
     ///
@@ -85,10 +85,12 @@ impl Store {
         let limit = limit.min(MAX_HISTORY_PAGE);
         let now = crate::sync::now_ms();
         let state = self.state();
-        let record = state
-            .rooms
-            .get(room)
-            .ok_or_else(|| ActionError::NoSuchRoom(room.to_owned()))?;
+        // The system Chat has a history too, though it is no room (bead
+        // mimid-7n7n.28, step 2).
+        let record = state.rooms.get(room);
+        if record.is_none() && !state.is_system_chat(room) {
+            return Err(ActionError::NoSuchRoom(room.to_owned()));
+        }
         let mut shown: Vec<&Message> = state
             .messages
             .values()
@@ -97,9 +99,7 @@ impl Store {
             // A send still queued has no place in hub order yet (bead
             // mimid-7n7n.19).
             .filter(|m| m.delivery.is_delivered())
-            .filter(|m| {
-                crate::expiry::deadline(m, Some(record), &self.user).is_none_or(|at| at > now)
-            })
+            .filter(|m| crate::expiry::deadline(m, record, &self.user).is_none_or(|at| at > now))
             .collect();
         shown.sort_by_key(|m| (m.accepted_at, m.seq));
         let order = |m: &Message| (m.accepted_at, m.seq);

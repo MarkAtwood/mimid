@@ -323,6 +323,29 @@ impl Bob {
             .clone()
     }
 
+    /// The Messages of the system Chat (bead mimid-7n7n.28, step 2).
+    async fn system_messages(&self) -> Vec<Value> {
+        let Some(chat) = self.chat.system_chat_id() else {
+            return Vec::new();
+        };
+        let ids = self
+            .call(
+                "Message/query",
+                json!({"filter": {"chatId": chat.as_ref()}}),
+            )
+            .await["ids"]
+            .clone();
+        self.call("Message/get", json!({"ids": ids})).await["list"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// The system Chat's contact, the server.
+    fn system_contact(&self) -> String {
+        self.chat.store().system_chat().unwrap().contact
+    }
+
     async fn sync(&self) {
         let report = self.chat.sync().await.unwrap();
         assert!(report.problems.is_empty(), "{report:?}");
@@ -724,12 +747,15 @@ fn removal_notices(messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Asserts that `messages`, the room's before the revocation, are one
-/// new-device notice naming erin, from the account, and nothing else.
-fn new_device_notice(messages: &[Value]) {
+/// Asserts that the room's Messages before the revocation are none, and
+/// the system Chat's one new-device notice naming erin, from its
+/// contact, the server: the notice is account-level (bead
+/// mimid-7n7n.28, step 2).
+fn new_device_notice(room: &[Value], messages: &[Value], contact: &str) {
+    assert!(room.is_empty(), "{room:?}");
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(is_new_device_notice(&messages[0]), "{messages:?}");
-    assert_eq!(messages[0]["senderId"], "bob", "from the account");
+    assert_eq!(messages[0]["senderId"], contact, "from the server");
     let body = messages[0]["body"].as_str().unwrap();
     assert!(body.contains(ERIN), "{body}");
     assert!(!body.contains(ALICE), "{body}");
@@ -771,7 +797,11 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
     bob.sync_to_epoch(&room, epoch + 1).await;
     assert_eq!(erin_clients(&*bob.chat.agent().lock().await, &room), 2);
     poll_to_epoch(&mut a1, &server, &room, epoch + 1).await;
-    new_device_notice(&bob.messages(&room).await);
+    new_device_notice(
+        &bob.messages(&room).await,
+        &bob.system_messages().await,
+        &bob.system_contact(),
+    );
     // bob's agent stops here; it reads the revocation below.
     drop(bob);
 
@@ -1179,7 +1209,11 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
         group.epoch_authenticator().unwrap().as_bytes(),
         "a1 and mls-rs disagree"
     );
-    new_device_notice(&bob.messages(&room).await);
+    new_device_notice(
+        &bob.messages(&room).await,
+        &bob.system_messages().await,
+        &bob.system_contact(),
+    );
 
     // alice's controller revokes a2. a1's Commit changes the record and
     // removes a2 (the rules) and the mls-rs client (no AppDataUpdate).

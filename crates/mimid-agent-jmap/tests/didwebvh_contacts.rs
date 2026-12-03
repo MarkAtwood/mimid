@@ -287,10 +287,18 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     bob.sync_until(|bob| bob.chat.chat_of_room(&second_room).is_some())
         .await;
     let second_chat = bob.chat.chat_of_room(&second_room).unwrap();
-    let notices = bob.messages(&second_chat).await;
+    // The notice is account-level: in the system Chat, from its contact,
+    // the server (bead mimid-7n7n.28, step 2).
+    assert!(bob.messages(&second_chat).await.is_empty());
+    let system = bob.chat.system_chat_id().expect("the system Chat");
+    let server_contact = bob.chat.store().system_chat().unwrap().contact;
+    let notices = bob.messages(&system).await;
     assert_eq!(notices.len(), 1, "{notices:?}");
     let notice = &notices[0];
-    assert_eq!(notice["senderId"], "bob", "from the account, not alice");
+    assert_eq!(
+        notice["senderId"], server_contact,
+        "from the server, not alice"
+    );
     assert_eq!(notice["bodyType"], "text/plain");
     let body = notice["body"].as_str().unwrap();
     assert!(body.contains(ALICE), "{body}");
@@ -333,7 +341,7 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
         epoch + 1
     );
     bob.chat.sync().await.unwrap();
-    assert_eq!(bob.messages(&second_chat).await.len(), 1, "one notice");
+    assert_eq!(bob.messages(&system).await.len(), 1, "one notice");
 }
 
 /// `ChatContact.reachable` (draft-atwood-jmap-chat-00 §ChatContact; bead

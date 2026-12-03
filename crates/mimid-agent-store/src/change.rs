@@ -54,6 +54,21 @@ pub enum Change {
         /// Its bans' keys.
         bans: Vec<Key>,
     },
+    /// The system Chat ([`crate::record::SystemChat`]) was made, at the
+    /// first account-level notice since there was none (bead
+    /// mimid-7n7n.28, step 2).
+    SystemChatAdded(Key),
+    /// The system Chat was deleted with its messages
+    /// ([`crate::Store::forget_system_chat`]). Its records are gone; the
+    /// keys are what the front end may still show.
+    SystemChatForgotten {
+        /// The system Chat's key.
+        key: Key,
+        /// The key of its contact.
+        contact: Key,
+        /// Its messages' keys.
+        messages: Vec<Key>,
+    },
     /// One call signal arrived in a call's room (bead mimid-1wgh.114.5;
     /// draft-atwood-jmap-chat-mimi-00 §Calls). No record is kept for it:
     /// signalling is not content, and a front end that holds calls acts

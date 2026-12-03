@@ -130,7 +130,80 @@ pub(crate) struct Render<'a> {
     pub(crate) user: &'a str,
 }
 
+/// The `identity` of the system Chat's contact (draft-atwood-jmap-chat-00
+/// §The System Chat: "the server's own URI, which no user's identity can
+/// equal"): the user's provider as protocol-07 §3 writes a provider
+/// identifier, `mimi://<domain>` with no path, which no user URI
+/// (`mimi://<domain>/u/<id>`) equals (decision mimid-1wgh.216).
+pub(crate) fn server_uri(user: &str) -> String {
+    let domain = mimid_agent_core::uri::user_uri_domain(user).unwrap_or("localhost");
+    format!("mimi://{domain}")
+}
+
 impl Render<'_> {
+    /// The system Chat ([`record::SystemChat`]) as its Chat: a direct Chat
+    /// whose `contactId` is its contact, created when the record was
+    /// made, with no `roomId`, for it is no room (draft-atwood-jmap-chat-00
+    /// §The System Chat; bead mimid-7n7n.28).
+    pub(crate) fn system_chat(
+        &self,
+        chat: &record::SystemChat,
+    ) -> Result<Map<String, Value>, String> {
+        let mut jmap = Chat::new(
+            Id::from(chat.key.as_str()),
+            ChatKind::Direct,
+            date(chat.created_at),
+            0,
+            vec![],
+            false,
+            true,
+        );
+        jmap.contact_id = Some(Id::from(chat.contact.as_str()));
+        Ok(object(normal::<Chat>(
+            serde_json::to_value(jmap).map_err(|e| e.to_string())?,
+        )?))
+    }
+
+    /// The system Chat's contact as its ChatContact: `identity` and
+    /// `login` the server's own URI ([`server_uri`]), `reachable` false
+    /// and no `presence`, "since it is not a user"
+    /// (draft-atwood-jmap-chat-00 §The System Chat).
+    pub(crate) fn system_contact(
+        &self,
+        chat: &record::SystemChat,
+    ) -> Result<Map<String, Value>, String> {
+        let uri = server_uri(self.user);
+        let made = date(chat.created_at);
+        let mut contact = ChatContact::new(
+            Id::from(chat.contact.as_str()),
+            uri.clone(),
+            uri,
+            made.clone(),
+            made,
+            false,
+        );
+        contact.reachable = false;
+        Ok(object(normal::<ChatContact>(
+            serde_json::to_value(contact).map_err(|e| e.to_string())?,
+        )?))
+    }
+
+    /// The JMAP id of a message's sender: the user's, or for a notice of
+    /// the agent's the account's, except in the system Chat, where it is
+    /// the Chat's contact, the server, and never a person
+    /// (draft-atwood-jmap-chat-00 §The System Chat).
+    fn sender_of(&self, message: &record::Message) -> Id {
+        match &message.sender {
+            Sender::User(user) => self.id_of(user),
+            // A notice is the account's (bead mimid-1wgh.4.81.27), or the
+            // system Chat's contact's; Sender is #[non_exhaustive].
+            _ => match &self.state.system_chat {
+                Some(chat) if chat.key == message.room => Id::from(chat.contact.as_str()),
+                _ => self.account.clone(),
+            },
+        }
+    }
+
     /// The JMAP id that names `user`: the accountId for the user, else the
     /// ChatContact of their person record, if they have one.
     pub(crate) fn known_id(&self, user: &str) -> Option<Id> {
@@ -310,12 +383,7 @@ impl Render<'_> {
     ///
     /// The JMAP type refuses the object it makes.
     pub(crate) fn new_message(&self, message: &record::Message) -> Result<Message, String> {
-        let sender = match &message.sender {
-            Sender::User(user) => self.id_of(user),
-            // A notice is the account's (bead mimid-1wgh.4.81.27); Sender
-            // is #[non_exhaustive].
-            _ => self.account.clone(),
-        };
+        let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
             Id::from(message.sender_msg_id.as_str()),
@@ -460,12 +528,7 @@ impl Render<'_> {
     /// A message as a Message, `sentAt` its acceptance time and
     /// `receivedAt` its arrival here; a notice is the account's.
     pub(crate) fn message(&self, message: &record::Message) -> Result<Map<String, Value>, String> {
-        let sender = match &message.sender {
-            Sender::User(user) => self.id_of(user),
-            // Sender is #[non_exhaustive]; a notice and anything else is
-            // the account's.
-            _ => self.account.clone(),
-        };
+        let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
             Id::from(message.sender_msg_id.as_str()),

@@ -201,6 +201,18 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
         let object = seed::<Chat>(&r.ext, || render.room(r), fresh);
         out.push((Chat::TYPE_NAME, r.key.clone(), object));
     }
+    // The system Chat and its contact (bead mimid-7n7n.28): what the
+    // record renders is what a new one is.
+    if let Some(chat) = &state.system_chat {
+        let contact = || render.system_contact(chat);
+        let fresh = || render.system_contact(chat).map(Value::Object);
+        let object = seed::<ChatContact>(&chat.contact_ext, contact, fresh);
+        out.push((ChatContact::TYPE_NAME, chat.contact.clone(), object));
+        let rendered = || render.system_chat(chat);
+        let fresh = || render.system_chat(chat).map(Value::Object);
+        let object = seed::<Chat>(&chat.ext, rendered, fresh);
+        out.push((Chat::TYPE_NAME, chat.key.clone(), object));
+    }
     for b in state.bans.values() {
         let fresh = || json_of(&render.new_ban(b, now.clone()));
         let object = seed::<ChatBan>(&b.ext, || render.ban(b), fresh);
@@ -421,6 +433,7 @@ impl Frontend for JmapExt {
             .chain(state.bans.values().map(|r| &r.ext))
             .chain(state.messages.values().map(|r| &r.ext))
             .chain(state.read_positions.values().map(|r| &r.ext))
+            .chain(state.system_chat.iter().map(|c| &c.ext))
             .chain(std::iter::once(&state.ext));
         for ext in exts {
             if let Some(value) = ext.get(JMAP) {
@@ -483,8 +496,11 @@ impl JmapExt {
             let unheld = by_id
                 .keys()
                 .filter(|id| match type_name {
-                    "ChatContact" => !state.people.contains_key(*id),
-                    "Chat" => !state.rooms.contains_key(*id),
+                    "ChatContact" => {
+                        !state.people.contains_key(*id)
+                            && state.system_chat.as_ref().is_none_or(|c| c.contact != **id)
+                    }
+                    "Chat" => !state.rooms.contains_key(*id) && !state.is_system_chat(id),
                     "ChatBan" => !state.bans.contains_key(*id),
                     "Message" => !state.messages.contains_key(*id),
                     _ => !state.read_positions.contains_key(*id),
@@ -502,7 +518,7 @@ impl JmapExt {
         let empty = BTreeMap::new();
         let of = |type_name: &str, key: &str| objects.get(type_name).unwrap_or(&empty).get(key);
         let mut inexact = 0;
-        let (people, rooms, bans, messages, positions) = {
+        let (people, rooms, bans, messages, positions, system) = {
             let render = Render {
                 state: &state,
                 account: &self.account,
@@ -561,7 +577,15 @@ impl JmapExt {
                     )
                 })
                 .collect();
-            (people, rooms, bans, messages, positions)
+            let system = state.system_chat.as_ref().map(|c| {
+                let chat = of(Chat::TYPE_NAME, &c.key);
+                let contact = of(ChatContact::TYPE_NAME, &c.contact);
+                (
+                    kept::<Chat>(chat, render.system_chat(c), &mut inexact),
+                    kept::<ChatContact>(contact, render.system_contact(c), &mut inexact),
+                )
+            });
+            (people, rooms, bans, messages, positions, system)
         };
         if inexact > 0 {
             tracing::warn!(
@@ -594,6 +618,10 @@ impl JmapExt {
             if let Some(r) = state.read_positions.get_mut(&key) {
                 set_ext(&mut r.ext, ext);
             }
+        }
+        if let (Some((chat, contact)), Some(record)) = (system, state.system_chat.as_mut()) {
+            set_ext(&mut record.ext, chat);
+            set_ext(&mut record.contact_ext, contact);
         }
     }
 }

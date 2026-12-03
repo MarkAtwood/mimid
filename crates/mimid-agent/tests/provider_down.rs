@@ -337,6 +337,19 @@ async fn irc_settle(irc: &mut Irc, channel: &str, text: &str) {
         .await;
 }
 
+/// The id of `running`'s system Chat, as a client fetching the Session
+/// now reads it: the chat capability's `systemChatId`
+/// (draft-atwood-jmap-chat-00 §Account-Level Capability Object; bead
+/// mimid-7n7n.28).
+async fn system_chat(running: &Running) -> String {
+    let client = Client::connect(&running.base(), running.token().trim()).await;
+    client.session["accounts"][&client.account]["accountCapabilities"]["urn:ietf:params:jmap:chat"]
+        ["systemChatId"]
+        .as_str()
+        .expect("a systemChatId in the Session")
+        .to_owned()
+}
+
 /// The JMAP Messages of `chat` whose body holds `text`.
 async fn messages_with_text(client: &Client, chat: &str, text: &str) -> Vec<Value> {
     client
@@ -381,8 +394,14 @@ async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it
     .await;
     irc.sync().await;
     assert_eq!(irc_notices(&irc.seen, UNREACHABLE), 1, "{:#?}", irc.seen);
-    let shown = messages_with_text(&a, &chat_a, UNREACHABLE).await;
+    let system = system_chat(&alice).await;
+    let shown = messages_with_text(&a, &system, UNREACHABLE).await;
     assert_eq!(shown.len(), 1, "{shown:#?}");
+    assert!(
+        messages_with_text(&a, &chat_a, UNREACHABLE)
+            .await
+            .is_empty()
+    );
 
     server.push.refuse(false);
     alice.store.sync_wanted().notify_one();
@@ -395,7 +414,7 @@ async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it
     irc_settle(&mut irc, &channel, "and again").await;
     assert_eq!(notices(&alice.store, REACHABLE), 1);
     assert_eq!(irc_notices(&irc.seen, REACHABLE), 1, "{:#?}", irc.seen);
-    assert_eq!(messages_with_text(&a, &chat_a, REACHABLE).await.len(), 1);
+    assert_eq!(messages_with_text(&a, &system, REACHABLE).await.len(), 1);
 
     // Cut again at once: a flapping provider is not reported again
     // within the interval.
@@ -405,7 +424,7 @@ async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it
     irc_settle(&mut irc, &channel, "after the second cut").await;
     assert_eq!(notices(&alice.store, UNREACHABLE), 1);
     assert_eq!(irc_notices(&irc.seen, UNREACHABLE), 1, "{:#?}", irc.seen);
-    assert_eq!(messages_with_text(&a, &chat_a, UNREACHABLE).await.len(), 1);
+    assert_eq!(messages_with_text(&a, &system, UNREACHABLE).await.len(), 1);
     assert_eq!(notices(&alice.store, REACHABLE), 1);
 
     alice.stop().await;
@@ -1035,15 +1054,14 @@ async fn another_chat(a: &Client, name: &str) -> String {
         .to_owned()
 }
 
-/// Regression test for bead mimid-7n7n.28 (step 1; decision
-/// mimid-1wgh.202, Mark's B): with alice in three rooms, one episode of
-/// the provider being out of reach is one notice in her store, one
-/// server NOTICE on IRC addressed to her nick (the status window, not a
-/// channel), and one JMAP Message, in the most recently active Chat. The
-/// most recently active is the oldest Chat here, where the last message
-/// was sent, so a choice by the newest room would be seen.
+/// Regression test for bead mimid-7n7n.28 (decision mimid-1wgh.202,
+/// Mark's B; step 2, Mark's 1A): with alice in three rooms, one episode
+/// of the provider being out of reach is one notice in her store, one
+/// NOTICE on IRC from the `mimid` service addressed to her nick, and one
+/// JMAP Message, in the system Chat the Session names and in none of the
+/// rooms' Chats.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unreachable_provider_is_one_server_notice_and_one_message_in_the_latest_chat() {
+async fn an_unreachable_provider_is_one_service_notice_and_one_message_in_the_system_chat() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let Pair {
@@ -1097,15 +1115,17 @@ async fn an_unreachable_provider_is_one_server_notice_and_one_message_in_the_lat
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
     assert!(
-        !shown[0].source.contains('!'),
-        "from the server: {}",
+        shown[0].source.starts_with("mimid!mimid@"),
+        "from the service: {}",
         shown[0].raw
     );
     let mut per_chat = Vec::new();
     for chat in chats {
         per_chat.push(messages_with_text(&a, chat, UNREACHABLE).await.len());
     }
-    assert_eq!(per_chat, [1, 0, 0]);
+    assert_eq!(per_chat, [0, 0, 0]);
+    let system = system_chat(&alice).await;
+    assert_eq!(messages_with_text(&a, &system, UNREACHABLE).await.len(), 1);
 
     server.push.refuse(false);
     alice.store.sync_wanted().notify_one();
@@ -1122,11 +1142,17 @@ async fn an_unreachable_provider_is_one_server_notice_and_one_message_in_the_lat
         .collect();
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
+    assert!(
+        shown[0].source.starts_with("mimid!mimid@"),
+        "{}",
+        shown[0].raw
+    );
     let mut per_chat = Vec::new();
     for chat in chats {
         per_chat.push(messages_with_text(&a, chat, REACHABLE).await.len());
     }
-    assert_eq!(per_chat, [1, 0, 0]);
+    assert_eq!(per_chat, [0, 0, 0]);
+    assert_eq!(messages_with_text(&a, &system, REACHABLE).await.len(), 1);
 
     alice.stop().await;
     bob.stop().await;

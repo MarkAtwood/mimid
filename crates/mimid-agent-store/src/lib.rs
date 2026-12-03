@@ -34,7 +34,9 @@
 //! [`runner`]'s, shared by the daemon and embedders; the sync loop tells
 //! the user through one notice when the provider cannot be reached and
 //! when it is back ([`reachability`]). Where each kind of notice goes is
-//! [`notice`]'s.
+//! [`notice`]'s: the notices about the account go into the system Chat
+//! ([`record::SystemChat`]), a local Chat that is never an MLS room and
+//! from which nothing is sent (bead mimid-7n7n.28).
 //!
 //! # Limitations
 //!
@@ -54,6 +56,10 @@
 //!   front end cannot be told one happened, and the room is left
 //!   joined, blocking being neither leaving nor anything MIMI can say
 //!   (bead mimid-1wgh.155).
+//! - The system Chat lives in this store alone: the user's other
+//!   devices each keep their own, and a notice one device stores is not
+//!   seen on another (draft-atwood-jmap-chat-00 §The System Chat: it is
+//!   "never sent to another server").
 //! - See each module for its own limits.
 
 #![forbid(unsafe_code)]

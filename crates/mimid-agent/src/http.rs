@@ -367,6 +367,39 @@ pub(crate) struct Jmap {
     pub(crate) capabilities: Vec<&'static str>,
 }
 
+impl Jmap {
+    /// The Session as it is now, and its state: [`Jmap::session`] with
+    /// the account's `systemChatId` while there is a system Chat
+    /// ([`with_system_chat`]).
+    pub(crate) fn current(&self) -> (Value, String) {
+        match self.chat.system_chat_id() {
+            None => (self.session.clone(), self.session_state.clone()),
+            Some(id) => with_system_chat(&self.session, self.chat.account_id(), &id),
+        }
+    }
+}
+
+/// `session` with `systemChatId` `id` in account `account`'s chat
+/// capability (draft-atwood-jmap-chat-00 §Account-Level Capability
+/// Object; bead mimid-7n7n.28), and the state of the result, computed as
+/// [`session`] computes it. The system Chat is made at the first notice
+/// and may be destroyed and made again under a new id, so the Session
+/// moves with it: a client sees a new `sessionState` and fetches it
+/// again (RFC 8620 §2).
+pub(crate) fn with_system_chat(session: &Value, account: &Id, id: &Id) -> (Value, String) {
+    let mut session = session.clone();
+    if let Some(object) = session.as_object_mut() {
+        object.remove("state");
+    }
+    let account: &str = account.as_ref();
+    session["accounts"][account]["accountCapabilities"][CHAT_CAPABILITY]["systemChatId"] =
+        json!(id);
+    let digest = Sha256::digest(serde_json::to_vec(&session).unwrap_or_default());
+    let state: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    session["state"] = json!(state);
+    (session, state)
+}
+
 /// The CA setup page and its two downloads, built once at start so the
 /// routes copy bytes and nothing else (docs/design/frontend-auth.md §6.6).
 pub(crate) struct CaPage {
@@ -1109,7 +1142,8 @@ async fn get_session(State(endpoint): State<Arc<Endpoint>>) -> Response {
     let Some(jmap) = &endpoint.jmap else {
         return jmap_off();
     };
-    let mut response = Json(&jmap.session).into_response();
+    let (session, _) = jmap.current();
+    let mut response = Json(&session).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(NO_CACHE));
@@ -1449,7 +1483,7 @@ async fn post_api(
         .dispatch(
             request,
             jmap.chat.account_id().clone(),
-            jmap.session_state.as_str().into(),
+            jmap.current().1.as_str().into(),
         )
         .await;
     // No receiver only means no stream is open.
@@ -1574,7 +1608,7 @@ async fn get_websocket(
     };
     let chat = Arc::clone(&jmap.chat);
     let credentials = Arc::clone(&endpoint.credentials);
-    let state = jmap.session_state.clone();
+    let state = jmap.current().1;
     upgrade
         .protocols(["jmap"])
         .max_message_size(MAX_SIZE_REQUEST)

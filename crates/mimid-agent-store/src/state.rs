@@ -13,7 +13,7 @@ use crate::convert::MessageRef;
 use crate::queued::QueuedChange;
 use crate::record::{
     Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition,
-    Revision, Room, Sender, Tombstone,
+    Revision, Room, Sender, SystemChat, Tombstone,
 };
 use crate::retry::PendingAttachment;
 use crate::sync::MAX_EDIT_HISTORY;
@@ -28,6 +28,9 @@ pub struct State {
     pub ext: Ext,
     /// Rooms by key.
     pub rooms: BTreeMap<Key, Room>,
+    /// The system Chat, if there is one now (bead mimid-7n7n.28, step
+    /// 2): the home of the account-level notices, never a room.
+    pub system_chat: Option<SystemChat>,
     /// People by key.
     pub people: BTreeMap<Key, Person>,
     /// Devices by key, the user's own among them
@@ -531,6 +534,53 @@ impl State {
         self.tombstones.retain(
             |t| !matches!(t, Tombstone::Message { generation, .. } if *generation <= up_to),
         );
+    }
+
+    /// Whether `key` is the key of the system Chat ([`State::system_chat`]).
+    #[must_use]
+    pub fn is_system_chat(&self, key: &str) -> bool {
+        self.system_chat.as_ref().is_some_and(|c| c.key == key)
+    }
+
+    /// Whether `message` is a notice of the system Chat.
+    #[must_use]
+    pub fn in_system_chat(&self, message: &Message) -> bool {
+        self.is_system_chat(&message.room)
+    }
+
+    /// The messages of the system Chat, in the order they were stored
+    /// (their [`Message::seq`]); none without one.
+    #[must_use]
+    pub fn system_messages(&self) -> Vec<&Message> {
+        let Some(chat) = &self.system_chat else {
+            return Vec::new();
+        };
+        let mut messages: Vec<&Message> = self
+            .messages
+            .values()
+            .filter(|m| m.room == chat.key)
+            .collect();
+        messages.sort_by_key(|m| m.seq);
+        messages
+    }
+
+    /// Deletes the system Chat with its messages, each as
+    /// [`State::delete_message`] deletes one, with its tombstones, so a
+    /// notice the journal delivers again is not stored again. Returns the
+    /// record and its messages' keys, or `None` if there is none.
+    pub fn remove_system_chat(&mut self) -> Option<(SystemChat, Vec<Key>)> {
+        let chat = self.system_chat.take()?;
+        let keys: Vec<Key> = self
+            .messages
+            .values()
+            .filter(|m| m.room == chat.key)
+            .map(|m| m.key.clone())
+            .collect();
+        for key in &keys {
+            self.delete_message(key);
+        }
+        self.read_positions.retain(|_, p| p.room != chat.key);
+        Some((chat, keys))
     }
 
     /// The next message sequence number, taken.

@@ -220,7 +220,11 @@ fn client_of(store: &Store, agent: &Agent) -> Option<Client> {
     store.state().clients.get(&key).cloned()
 }
 
-/// `store`'s new-device notices: (room URI, the notice, its text).
+/// Where [`new_device_notices`] says a notice of the system Chat is.
+const SYSTEM: &str = "the system Chat";
+
+/// `store`'s new-device notices: (room URI, or [`SYSTEM`], the notice,
+/// its text).
 fn new_device_notices(store: &Store) -> Vec<(String, NoticeKind, String)> {
     let state = store.state();
     state
@@ -229,11 +233,14 @@ fn new_device_notices(store: &Store) -> Vec<(String, NoticeKind, String)> {
         .filter_map(|m| match &m.notice {
             Some(kind @ NoticeKind::NewDevice { .. }) => {
                 assert_eq!(m.sender, Sender::Agent);
-                Some((
-                    state.rooms[&m.room].uri.clone(),
-                    kind.clone(),
-                    m.body.clone(),
-                ))
+                // An account-level notice is in the system Chat (bead
+                // mimid-7n7n.28, step 2).
+                let place = if state.is_system_chat(&m.room) {
+                    SYSTEM.to_owned()
+                } else {
+                    state.rooms[&m.room].uri.clone()
+                };
+                Some((place, kind.clone(), m.body.clone()))
             }
             _ => None,
         })
@@ -301,7 +308,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
     let notices = new_device_notices(&bob);
     assert_eq!(notices.len(), 1, "{notices:#?}");
     let (in_room, kind, text) = &notices[0];
-    assert_eq!(in_room, &room);
+    assert_eq!(in_room, SYSTEM, "account-level: not {room}");
     assert_eq!(
         kind,
         &NoticeKind::NewDevice {
@@ -443,7 +450,7 @@ async fn the_owner_is_told_of_their_own_new_did_webvh_device() {
     let notices = new_device_notices(&alice);
     assert_eq!(notices.len(), 1, "{notices:#?}");
     let (in_room, kind, text) = &notices[0];
-    assert_eq!(in_room, &room);
+    assert_eq!(in_room, SYSTEM, "account-level: not {room}");
     assert!(
         matches!(kind, NoticeKind::NewDevice { user, client, .. }
                  if user == ALICE && *client == added.key),

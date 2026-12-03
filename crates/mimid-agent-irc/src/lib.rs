@@ -89,8 +89,16 @@
 //!   `REDACT` from the sender with `draft/message-redaction` (§7.36),
 //!   else a server NOTICE. `REDACT` of the user's own message retracts
 //!   it. Attachments are not shown (§7.4). Nothing that came
-//!   before the connection is played back unasked; a client asks with
-//!   `draft/chathistory` (§7.33, `history`), served from the store.
+//!   before the connection is played back unasked, except the system
+//!   Chat's notices below; a client asks with `draft/chathistory`
+//!   (§7.33, `history`), served from the store.
+//! - **The system Chat** (bead mimid-7n7n.28, Mark's 1A; the `system`
+//!   module): the store's notices about the account, the agent or a
+//!   person are NOTICEs from the `mimid` service nick to the user's own
+//!   nick, live and, at connect, those stored since the login's last
+//!   session (decision mimid-1wgh.217); `CHATHISTORY` with target
+//!   `mimid` returns them. A notice about one room is a server NOTICE to
+//!   its channel.
 //! - **Read markers** (§7.34, `markread`): `draft/read-marker`'s
 //!   `MARKREAD` is the store's read position of the room, the one JMAP
 //!   Chat's ReadPosition shows, both ways.
@@ -139,6 +147,9 @@
 //!   keeping it off the wrong network is the operator's, with a firewall
 //!   or a proxy (decision mimid-1wgh.92). A credential is still required
 //!   either way. A TLS handshake must end within [`HANDSHAKE_WITHIN`].
+//! - A login's mark of the system notices it was shown is saved with the
+//!   store's next save, so a crash before it shows them again at the
+//!   next connect; a revoked credential's mark stays in the store.
 //! - No attachments, history playback without chathistory, or sending
 //!   edits from IRC (§4 "Sending", §7).
 //! - Five IRCv3 capabilities are not offered, each because no line
@@ -272,6 +283,7 @@ mod register;
 mod render;
 mod sasl;
 mod service;
+mod system;
 mod webpush;
 
 use std::net::SocketAddr;
