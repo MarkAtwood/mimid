@@ -653,6 +653,8 @@ mod tests {
             did_changed_at: None,
             clients: None,
             blocked: false,
+            verified_scid: None,
+            verified_at: None,
             first_seen: ms("2026-11-20T01:45:00.000Z"),
             ext: Default::default(),
         });
@@ -700,6 +702,8 @@ mod tests {
             edited_at: None,
             deleted: None,
             kept_frank: None,
+            sender_client: None,
+            sender_trust: None,
             notice: None,
             expiry: Default::default(),
             read_at: None,

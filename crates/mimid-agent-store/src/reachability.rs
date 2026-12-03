@@ -206,6 +206,8 @@ impl Store {
                     edited_at: None,
                     deleted: None,
                     kept_frank: None,
+                    sender_client: None,
+                    sender_trust: None,
                     notice: Some(kind.clone()),
                     expiry: Default::default(),
                     read_at: None,

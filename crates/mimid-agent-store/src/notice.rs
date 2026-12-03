@@ -17,6 +17,11 @@
 //! - The new-device notice: a device not seen before appeared for a
 //!   person who already had one, or for the user
 //!   (docs/design/identity-trust.md §5.4; decision mimid-1wgh.209).
+//! - The identity-accepted notice: the user accepted a contact's changed
+//!   did:webvh identity, or accepted them without one, with a warning
+//!   (decision mimid-1wgh.210).
+//! - The verification notice: the user verified or unverified a person
+//!   or a device (decision mimid-1wgh.207).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -257,9 +262,178 @@ pub fn identity_notice(name: &str, pinned: &str, presented: Option<&str>) -> Str
     )
 }
 
+/// The first 10 octets of SHA-256 over `parts`, each ended by a NUL.
+fn hashed_ref(parts: &[&str]) -> MessageRef {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let digest = hash.finalize();
+    let mut out = [0u8; 10];
+    out.copy_from_slice(&digest[..10]);
+    out
+}
+
+/// The [`MessageRef`] of the notice that the user accepted contact
+/// `user`'s identity in `room` at `at` (milliseconds), moving the pin from
+/// `previous` to `accepted` (`basic` for none, the downgrade): the first
+/// 10 octets of SHA-256 over a label and the parts, each ended by a NUL.
+/// The time is in it so that accepting the same change again later, after
+/// the pin moved back, is a notice of its own. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.210).
+#[must_use]
+pub fn identity_accepted_notice_ref(
+    room: &str,
+    user: &str,
+    previous: Option<&str>,
+    accepted: Option<&str>,
+    at: u64,
+) -> MessageRef {
+    hashed_ref(&[
+        "mimid identity-accepted notice",
+        room,
+        user,
+        previous.unwrap_or(""),
+        accepted.unwrap_or("basic"),
+        &at.to_string(),
+    ])
+}
+
+/// The text of the notice that the user accepted contact `name`'s
+/// identity: pinned now to `accepted`, or, for `None`, the downgrade,
+/// with its warning (decision mimid-1wgh.210, Mark's Q5 A).
+#[must_use]
+pub fn identity_accepted_notice(name: &str, accepted: Option<&str>) -> String {
+    match accepted {
+        Some(scid) => format!(
+            "Notice from your mimid agent: you accepted the new did:webvh identity of {name} \
+             (SCID {scid}). Accepting is not verifying: compare the comparison code with {name} \
+             to verify it."
+        ),
+        None => format!(
+            "Security warning from your mimid agent: you accepted {name} without a did:webvh \
+             identity. {name}'s provider can now add devices for {name} that this agent will \
+             not report as a change, which is exactly what the identity guarded against. Verify \
+             each device of {name}'s by its fingerprint."
+        ),
+    }
+}
+
+/// The [`MessageRef`] of the notice that the user verified (`verified`)
+/// or unverified person `user`, or their device `client` (a
+/// [`crate::record::Client`] key; empty for the person), in `room` at
+/// `at` (milliseconds): the first 10 octets of SHA-256 over a label and
+/// the parts, each ended by a NUL. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.207).
+#[must_use]
+pub fn verification_notice_ref(
+    room: &str,
+    user: &str,
+    client: Option<&str>,
+    verified: bool,
+    at: u64,
+) -> MessageRef {
+    hashed_ref(&[
+        "mimid verification-changed notice",
+        room,
+        user,
+        client.unwrap_or(""),
+        if verified { "verified" } else { "unverified" },
+        &at.to_string(),
+    ])
+}
+
+/// The text of the notice that the user verified (`verified`) or
+/// unverified `name`: their did:webvh identity, or with `device` the
+/// device whose fingerprint's first group that is.
+#[must_use]
+pub fn verification_notice(name: &str, device: Option<&str>, verified: bool) -> String {
+    let what = match device {
+        Some(group) => format!("the device of {name} with fingerprint {group} ..."),
+        None => format!("the identity of {name}"),
+    };
+    if verified {
+        format!("Notice from your mimid agent: you verified {what}.")
+    } else {
+        format!("Notice from your mimid agent: you marked {what} as not verified.")
+    }
+}
+
+/// The label of a one-sided comparison code: only contact `name` has a
+/// did:webvh identity, so the 30 digits shown are theirs alone (decision
+/// mimid-1wgh.207, Mark's Q2 A).
+#[must_use]
+pub fn one_sided_label(name: &str) -> String {
+    format!("Verifies {name} only. {name} can't verify you until you set up did:webvh.")
+}
+
+/// What a front end says when asked to verify contact `name`, who has no
+/// did:webvh identity: there is nothing per user to verify, only devices
+/// (docs/design/identity-trust.md §5.2).
+#[must_use]
+pub fn no_user_identity(name: &str) -> String {
+    format!(
+        "{name} has no did:webvh identity, so there is nothing per-user to verify. Verify each \
+         of {name}'s devices by its fingerprint instead."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Oracle: Python, hashlib.sha256(b"mimid identity-accepted notice\0
+    // mimi://a.example/r/one\0mimi://a.example/u/alice\0
+    // QmPrevious\0basic\01700000000000\0").digest()[:10].hex(), and the
+    // same with "mimid verification-changed notice", the room, the user,
+    // "c1", "verified" and 1700000000000.
+    const ACCEPTED_KEY: &str = "0143985c4c0a97ec9dc0";
+    const VERIFIED_KEY: &str = "de8bc7a676c8a36f28e3";
+
+    #[test]
+    fn accepted_and_verification_notices_are_keyed_by_the_decision() {
+        let room = "mimi://a.example/r/one";
+        let alice = "mimi://a.example/u/alice";
+        let at = 1_700_000_000_000;
+        let key = identity_accepted_notice_ref(room, alice, Some("QmPrevious"), None, at);
+        assert_eq!(hex::encode(key), ACCEPTED_KEY);
+        assert_ne!(
+            key,
+            identity_accepted_notice_ref(room, alice, Some("QmPrevious"), None, at + 1)
+        );
+        assert_ne!(
+            key,
+            identity_accepted_notice_ref(room, alice, Some("QmPrevious"), Some("basic2"), at)
+        );
+        let key = verification_notice_ref(room, alice, Some("c1"), true, at);
+        assert_eq!(hex::encode(key), VERIFIED_KEY);
+        assert_ne!(
+            key,
+            verification_notice_ref(room, alice, Some("c1"), false, at)
+        );
+        assert_ne!(key, verification_notice_ref(room, alice, None, true, at));
+    }
+
+    #[test]
+    fn the_downgrade_notice_warns_and_the_accept_notice_does_not() {
+        let text = identity_accepted_notice("Alice", Some("QmNew"));
+        assert!(text.contains("accepted the new did:webvh identity of Alice (SCID QmNew)"));
+        assert!(!text.contains("warning"), "{text}");
+        let text = identity_accepted_notice("Alice", None);
+        assert!(text.starts_with("Security warning"), "{text}");
+        assert!(text.contains("without a did:webvh identity"), "{text}");
+        assert!(
+            text.contains("Alice's provider can now add devices"),
+            "{text}"
+        );
+        assert_eq!(
+            one_sided_label("Bob"),
+            "Verifies Bob only. Bob can't verify you until you set up did:webvh."
+        );
+        assert!(verification_notice("Bob", Some("12345"), true).contains("fingerprint 12345"));
+        assert!(verification_notice("Bob", None, false).contains("as not verified"));
+    }
 
     // Oracle: Python, hashlib.sha256(b"mimid removed-without-app-data-update
     // notice\0mimi://a.example/r/one\0mimi://b.example/u/erin\05\0")
