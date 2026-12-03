@@ -211,7 +211,7 @@ struct {
 } MimidSelfRoom;
 ```
 
-Component id **0xF022**, `MIMID_SELF_ROOM`, in the private-use range
+Component id **0xF023**, `MIMID_SELF_ROOM`, in the private-use range
 0x8000 to 0xFFFF. It is clear of mimid's other private-use ids: 0xF013
 (`did_webvh_heads`, crates/mls-didwebvh/src/config.rs:44-51), 0xF020
 (`unverified_abusive_messages`) and 0xF021 (`media_keys`)
@@ -227,7 +227,7 @@ for components it does not know (decision mimid-1wgh.6.53), never has
 to know it.
 
 Because it is in the GroupContext's `app_components`, every LeafNode in
-the group must list 0xF022 in its own `app_components`
+the group must list 0xF023 in its own `app_components`
 (mls-extensions-11 §5). Every device joins the self room by external
 Commit, never by Welcome (§4.2), so its KeyPackages need not list it,
 and peers in other rooms do not learn that the device supports a self
@@ -525,7 +525,7 @@ provider is involved at all.
 
 The provider learns:
 
-- that the user has a room of one user, with the 0xF022 marker, so that
+- that the user has a room of one user, with the 0xF023 marker, so that
   it is a mimid self room;
 - which of the user's clients are leaves, which it knows already
   (binary-live-stream.md §10);
@@ -684,10 +684,10 @@ never reach logs; these are personal data of the same kind).
 ## 11. Uncertainties
 
 1. **OpenMLS and per-group leaf capabilities.** §3.4 wants the LeafNode
-   of the self room alone to list 0xF022. Whether OpenMLS's external
+   of the self room alone to list 0xF023. Whether OpenMLS's external
    join lets the joiner's LeafNode capabilities differ from its
    KeyPackages' is not checked. If it cannot, every KeyPackage lists
-   0xF022, and peers learn the device is a mimid self-room client.
+   0xF023, and peers learn the device is a mimid self-room client.
 2. **The hub's clock.** §5.1 assumes `accepted_at` does not go
    backwards across a server clock step. If it can, two operations a
    step apart may order wrongly. MessageId tie-breaks do not help there.
