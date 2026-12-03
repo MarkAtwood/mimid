@@ -632,6 +632,32 @@ pub enum NoticeKind {
         /// Verified (`true`) or unverified.
         verified: bool,
     },
+    /// A change of the user's to a message that the agent queued was
+    /// refused by the hub when the agent sent it again, and is undone
+    /// here ([`crate::queued`]; bead mimid-7n7n.30). INVENTED, NOT FROM
+    /// SPEC.
+    #[serde(rename_all = "camelCase")]
+    ChangeRefused {
+        /// What the change was.
+        change: RefusedChange,
+        /// The key of the message it changed.
+        message: Key,
+    },
+}
+
+/// What a change named by [`NoticeKind::ChangeRefused`] was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum RefusedChange {
+    /// An edit of the user's message.
+    Edit,
+    /// The retraction of the user's message.
+    Retraction,
+    /// A reaction to a message.
+    Reaction,
+    /// The take-back of a reaction.
+    Unreaction,
 }
 
 /// What the store knew of the device that sent a received message when

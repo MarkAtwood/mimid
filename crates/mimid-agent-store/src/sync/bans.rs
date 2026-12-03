@@ -10,6 +10,12 @@
 //! a journal entry older than the committer. INVENTED, NOT FROM SPEC. A
 //! mirrored ban has no reason.
 //!
+//! An unban the agent queued removed its ban record at once, and the
+//! record was kept ([`crate::State::lifted_bans`]): if the room still
+//! holds the user banned, the hub refused the unban, and the record comes
+//! back as it was, with its banner, reason and expiry; if not, the kept
+//! record goes (bead mimid-7n7n.30).
+//!
 //! A ban whose `expires_at` has passed is lifted (draft-atwood-jmap-chat-00
 //! §ChatBan: "the server MUST lift it"): the user is unbanned in the room
 //! if the room still holds them banned, and the record is removed.
@@ -113,6 +119,30 @@ impl Store {
             for ban in lifted {
                 state.bans.remove(&ban);
                 changes.push(Change::BanLifted(ban));
+            }
+            // An unban the agent queued: taken if the user is no longer
+            // banned, refused if they still are, and then its record
+            // comes back as it was (crate::queued; bead mimid-7n7n.30).
+            let mut kept = Vec::new();
+            state.lifted_bans.retain(|b| {
+                if b.room != key {
+                    return true;
+                }
+                if banned.contains(&b.user) {
+                    kept.push(b.clone());
+                }
+                false
+            });
+            for ban in kept {
+                if state
+                    .bans
+                    .values()
+                    .any(|b| b.room == key && b.user == ban.user)
+                {
+                    continue;
+                }
+                changes.push(Change::BanAdded(ban.key.clone()));
+                state.bans.insert(ban.key.clone(), ban);
             }
             let new: Vec<&String> = banned
                 .iter()

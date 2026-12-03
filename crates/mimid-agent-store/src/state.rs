@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::content::BodyType;
 use crate::convert::MessageRef;
+use crate::queued::QueuedChange;
 use crate::record::{
     Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition,
     Revision, Room, Sender, Tombstone,
@@ -65,6 +66,14 @@ pub struct State {
     /// (`mimid-agent-jmap`'s `project_person`). `None` where no leaf of
     /// theirs carries a did:webvh credential (bead mimid-i0id.16).
     pub own_did: Option<String>,
+    /// This device's changes to messages that the agent queued, oldest
+    /// first, until the hub takes or refuses them ([`crate::queued`];
+    /// bead mimid-7n7n.30).
+    pub queued_changes: Vec<QueuedChange>,
+    /// The records of bans an unban the agent queued removed, until the
+    /// sync sees whether the room still holds their users banned
+    /// ([`crate::queued`]; bead mimid-7n7n.30).
+    pub lifted_bans: Vec<Ban>,
     /// The indexes over the records.
     indexes: Indexes,
 }
@@ -214,6 +223,22 @@ impl State {
             (message.room.clone(), crate::convert::message_ref(alias)),
             key.to_owned(),
         );
+        true
+    }
+
+    /// Removes `alias` from message `key`'s aliases, and from the index;
+    /// false if the message does not hold it.
+    pub fn remove_alias(&mut self, key: &str, alias: &mimi_content::MessageId) -> bool {
+        let Some(message) = self.messages.get_mut(key) else {
+            return false;
+        };
+        let Some(at) = message.aliases.iter().rposition(|a| a.0 == alias.0) else {
+            return false;
+        };
+        message.aliases.remove(at);
+        self.indexes
+            .message_of_ref
+            .remove(&(message.room.clone(), crate::convert::message_ref(alias)));
         true
     }
 

@@ -1,0 +1,285 @@
+//! Changes of this device's that the agent queued, kept until the hub
+//! takes or refuses them (bead mimid-7n7n.30; INVENTED, NOT FROM SPEC).
+//!
+//! An edit, a reaction, the take-back of a reaction and a retraction
+//! whose send left them in the agent's outbox are applied to the record
+//! at once (bead mimid-7n7n.26; [`crate::action`]). Each is kept here, as
+//! a [`QueuedChange`], with what undoes it. The sync that reads the
+//! agent's `Event::Sent` for it drops it; the sync that reads
+//! `Event::Unsent` for it, the hub having refused it when the agent sent
+//! it again, undoes it on the record and stores a notice of the agent's
+//! that says so ([`crate::notice::change_refused_notice`]). Front ends
+//! see the undoing as any other change of the record.
+//!
+//! An unban queued so removes the ban record at once. Its record is kept
+//! here too ([`crate::State::lifted_bans`]): if the room still holds the
+//! user banned when the sync mirrors its bans, the hub refused the unban
+//! and the record comes back as it was, with its key, banner, reason and
+//! expiry, instead of a mirrored ban without them; if it no longer does,
+//! the kept record goes ([`crate::sync::bans`]). The agent's own notice
+//! of the refusal tells the user.
+//!
+//! # Limitations
+//!
+//! - The refusals one sync reads are undone newest first, so changes
+//!   that were all refused (an edit, then the retraction of the same
+//!   message) end where they started. An edit or retraction refused
+//!   while a later version of the same message was taken is not undone
+//!   on the text: the record shows that later version, as the peers do,
+//!   and keeps the refused edit's text as a revision; only its ID goes.
+//! - A retraction undone brings back the attachments its record named,
+//!   but not an attachment fetch the retraction stopped.
+//! - A queued change whose message was deleted here is dropped when the
+//!   hub answers, with no notice.
+
+use mimi_content::MessageId;
+use mimid_agent_core::Agent;
+use serde::{Deserialize, Serialize};
+
+use crate::change::Change;
+use crate::content::BodyType;
+use crate::convert::message_ref;
+use crate::notice::change_refused_notice_ref;
+use crate::record::{
+    Attachment, Call, Deletion, Key, Message, NoticeKind, Octets, Reaction, RefusedChange, Revision,
+};
+use crate::report::KeptFrank;
+use crate::state::State;
+use crate::store::Store;
+
+/// A change of this device's to a message that the agent queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QueuedChange {
+    /// The MIMI message ID of the change's message, all 32 octets.
+    pub mimi_id: Octets<32>,
+    /// The key of the message it changed.
+    pub message: Key,
+    /// What undoes it.
+    pub undo: Undo,
+}
+
+/// What undoes a [`QueuedChange`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum Undo {
+    /// An edit: the revision it made goes back to being the text, and
+    /// the message's `edited_at` becomes this again.
+    #[serde(rename_all = "camelCase")]
+    Edit {
+        /// The message's `edited_at` before the edit.
+        edited_at: Option<u64>,
+    },
+    /// A retraction: the content it took.
+    #[serde(rename_all = "camelCase")]
+    Retraction {
+        /// The message's content before it.
+        before: Box<Content>,
+    },
+    /// A reaction: it is taken off the message.
+    Reaction,
+    /// The take-back of a reaction: the reactions it took.
+    #[serde(rename_all = "camelCase")]
+    Unreaction {
+        /// The reactions it took off the message.
+        reactions: Vec<Reaction>,
+    },
+}
+
+/// What a retraction takes from a message ([`State::retract_message`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Content {
+    /// [`Message::body`].
+    pub body: String,
+    /// [`Message::body_type`].
+    pub body_type: BodyType,
+    /// [`Message::attachments`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    /// [`Message::calls`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<Call>,
+    /// [`Message::reactions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<Reaction>,
+    /// [`Message::edit_history`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edit_history: Vec<Revision>,
+    /// [`Message::edited_at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<u64>,
+    /// [`Message::deleted`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<Deletion>,
+    /// [`Message::kept_frank`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_frank: Option<KeptFrank>,
+}
+
+impl Content {
+    /// What `message` holds that a retraction takes.
+    #[must_use]
+    pub fn of(message: &Message) -> Self {
+        Self {
+            body: message.body.clone(),
+            body_type: message.body_type,
+            attachments: message.attachments.clone(),
+            calls: message.calls.clone(),
+            reactions: message.reactions.clone(),
+            edit_history: message.edit_history.clone(),
+            edited_at: message.edited_at,
+            deleted: message.deleted,
+            kept_frank: message.kept_frank.clone(),
+        }
+    }
+}
+
+/// A refusal undone: what the notice of it says.
+#[derive(Debug)]
+pub(crate) struct Undone {
+    /// The room's key.
+    pub room: Key,
+    /// The refused change's message ID.
+    pub mimi_id: Octets<32>,
+    /// The notice's kind.
+    pub kind: NoticeKind,
+    /// The notice's text.
+    pub body: String,
+}
+
+impl Store {
+    /// Undoes this device's queued changes whose messages are among
+    /// `refused`, the messages one sync read `Event::Unsent` for, and
+    /// stores a notice of each in its room (module documentation).
+    pub(crate) fn undo_refused(
+        &self,
+        agent: &Agent,
+        refused: &[MessageId],
+        changes: &mut Vec<Change>,
+    ) {
+        if refused.is_empty() {
+            return;
+        }
+        let undone = self.state().undo_refused(refused, changes);
+        for done in undone {
+            let Some(uri) = self.state().rooms.get(&done.room).map(|r| r.uri.clone()) else {
+                continue;
+            };
+            let reference = change_refused_notice_ref(&uri, &crate::blobs::hex(&done.mimi_id.0));
+            tracing::info!(
+                name: "store_queued_change_undone",
+                room_id = %uri,
+                "a queued change the hub refused is undone"
+            );
+            let body = done.body;
+            self.store_notice(agent, &uri, "", reference, done.kind, changes, |_| body);
+        }
+    }
+}
+
+impl State {
+    /// Keeps `change`, which the agent queued.
+    pub fn queue_change(&mut self, change: QueuedChange) {
+        self.queued_changes.push(change);
+    }
+
+    /// Drops the queued change whose message is `id`: the hub took it.
+    pub fn change_sent(&mut self, id: &MessageId) {
+        self.queued_changes.retain(|q| q.mimi_id.0 != id.0);
+    }
+
+    /// Undoes the queued changes whose messages are among `refused`,
+    /// newest first (module documentation), and drops them. Each change
+    /// of a record is in `changes`; what each notice is to say is
+    /// returned, oldest first.
+    pub(crate) fn undo_refused(
+        &mut self,
+        refused: &[MessageId],
+        changes: &mut Vec<Change>,
+    ) -> Vec<Undone> {
+        let mut taken = Vec::new();
+        self.queued_changes.retain(|q| {
+            if refused.iter().any(|id| id.0 == q.mimi_id.0) {
+                taken.push(q.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut undone: Vec<Undone> = taken
+            .into_iter()
+            .rev()
+            .filter_map(|change| {
+                let done = self.undo(&change)?;
+                changes.push(Change::MessageChanged(change.message.clone()));
+                Some(done)
+            })
+            .collect();
+        undone.reverse();
+        undone
+    }
+
+    /// Undoes `change` on its record; `None` if the record is gone.
+    fn undo(&mut self, change: &QueuedChange) -> Option<Undone> {
+        let id = MessageId(change.mimi_id.0);
+        let key = change.message.as_str();
+        let message = self.messages.get_mut(key)?;
+        let latest = message.aliases.last() == Some(&change.mimi_id);
+        let (refused, reaction) = match &change.undo {
+            Undo::Edit { edited_at } => {
+                if latest && let Some(revision) = message.edit_history.pop() {
+                    message.body = revision.body;
+                    message.body_type = revision.body_type;
+                    message.edited_at = *edited_at;
+                }
+                self.remove_alias(key, &id);
+                (RefusedChange::Edit, None)
+            }
+            Undo::Retraction { before } => {
+                if latest {
+                    let before = (**before).clone();
+                    message.body = before.body;
+                    message.body_type = before.body_type;
+                    message.attachments = before.attachments;
+                    message.calls = before.calls;
+                    message.edit_history = before.edit_history;
+                    message.edited_at = before.edited_at;
+                    message.deleted = before.deleted;
+                    message.kept_frank = before.kept_frank;
+                    for reaction in before.reactions {
+                        self.add_reaction(key, reaction);
+                    }
+                }
+                self.remove_alias(key, &id);
+                (RefusedChange::Retraction, None)
+            }
+            Undo::Reaction => {
+                let taken = self.remove_reactions(key, &message_ref(&id));
+                let text = taken.first().map(|r| r.reaction.clone());
+                (RefusedChange::Reaction, text)
+            }
+            Undo::Unreaction { reactions } => {
+                let retracted = message.deleted.is_some_and(|d| d.for_all);
+                if !retracted {
+                    for reaction in reactions {
+                        self.add_reaction(key, reaction.clone());
+                    }
+                }
+                let text = reactions.first().map(|r| r.reaction.clone());
+                (RefusedChange::Unreaction, text)
+            }
+        };
+        let message = self.messages.get(key)?;
+        Some(Undone {
+            room: message.room.clone(),
+            mimi_id: change.mimi_id,
+            body: crate::notice::change_refused_notice(refused, reaction.as_deref(), &message.body),
+            kind: NoticeKind::ChangeRefused {
+                change: refused,
+                message: change.message.clone(),
+            },
+        })
+    }
+}
