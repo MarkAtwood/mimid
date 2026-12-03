@@ -198,8 +198,15 @@ impl Server {
     /// loaded machine, and guessing one is what made this test fail at
     /// 30 seconds while a passing run of it took 81 (bead mimid-zr08).
     async fn wait_for(&mut self, line: &str) -> Result<(), String> {
+        self.wait_for_line(|l| l.contains(line)).await
+    }
+
+    /// [`Server::wait_for`], for a line `wanted` accepts: one that names
+    /// more than an event, which an earlier request, such as the one
+    /// [`Server::start`] sends, may have logged already.
+    async fn wait_for_line(&mut self, wanted: impl Fn(&str) -> bool) -> Result<(), String> {
         loop {
-            if self.logs().contains(line) {
+            if self.logs().lines().any(&wanted) {
                 return Ok(());
             }
             // Registered before the check below, so a line that arrives
@@ -251,10 +258,22 @@ impl Server {
     /// Awaits the reader tasks, so every line the kernel had buffered
     /// has been drained before this reads them.
     async fn exited_stdout(&mut self) -> Vec<String> {
+        self.drain().await;
+        self.stdout.take()
+    }
+
+    /// [`Server::logs`] once the server has exited: all of it, read as
+    /// [`Server::exited_stdout`] reads standard output.
+    async fn exited_logs(&mut self) -> String {
+        self.drain().await;
+        self.logs()
+    }
+
+    /// Awaits the reader tasks, which end when the process's output does.
+    async fn drain(&mut self) {
         for reader in self.readers.drain(..) {
             reader.await.unwrap();
         }
-        self.stdout.take()
     }
 }
 
@@ -739,11 +758,16 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
     stuck.flush().await.unwrap();
     // The server says when it has taken the request, so this waits on
     // that line rather than on a guess at how long reading headers off
-    // loopback takes (bead mimid-67e0.2). `wait_for` also watches the
-    // child, so a server that never takes it fails here with the log
-    // instead of waiting.
+    // loopback takes (bead mimid-67e0.2). The line must name the stuck
+    // request's route: `Server::start`'s own request logged one already,
+    // and waiting for any let SIGTERM go before the stuck request was
+    // taken, so the server stopped at once (bead mimid-1wgh.204).
+    // `wait_for_line` also watches the child, so a server that never
+    // takes it fails here with the log instead of waiting.
     server
-        .wait_for("request started")
+        .wait_for_line(|line| {
+            line.contains("request started") && line.contains("/v1/identifierQuery/")
+        })
         .await
         .expect("the server took the stuck request");
 
@@ -755,7 +779,9 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
         "stopped before the grace period: {:?}",
         started.elapsed()
     );
-    let logs = server.logs();
+    // Read to the end: the last lines can still be in the pipe when the
+    // exit is seen.
+    let logs = server.exited_logs().await;
     assert!(
         logs.contains("abandoned") && logs.contains("mimid stopped"),
         "{logs}"
