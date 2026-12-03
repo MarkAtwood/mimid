@@ -74,7 +74,7 @@
 //!   gets the NOTICE alone (§7.38). `RESTART` is 481, the one numeric
 //!   Modern gives a command it calls optional.
 
-use mimid_agent_store::action::{MemberChanges, Role, SendOptions};
+use mimid_agent_store::action::{ActionError, MemberChanges, Role, SendOptions};
 use mimid_agent_store::convert::MessageRef;
 use mimid_agent_store::record::Key;
 
@@ -1727,6 +1727,20 @@ impl Session {
         match store.change_members(key, &changes).await {
             // The MODE line comes with the room's change.
             Ok(()) => self.save().await,
+            // No role of the room would show the user as asked (decision
+            // mimid-1wgh.203 part 3): 696 ERR_INVALIDMODEPARAM, with why.
+            Err(error @ ActionError::NoSuchRole { .. }) => {
+                let mode = if add { "+o" } else { "-o" };
+                self.numeric(
+                    "696",
+                    &[
+                        channel,
+                        "o",
+                        nick,
+                        &format!("Cannot {mode} {nick}: {error}"),
+                    ],
+                );
+            }
             Err(error) => self.server_notice(&format!("mimid: {nick} in {channel}: {error}")),
         }
     }

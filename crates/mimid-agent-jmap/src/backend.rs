@@ -1062,7 +1062,9 @@ pub(crate) fn action_set_failure(e: ActionError) -> SetFailure {
     match e {
         ActionError::Agent(e) => agent_set_failure(e),
         ActionError::NoSuchRoom(_) => forbidden("the Chat is not bound to a MIMI room"),
-        ActionError::NoAdminRole => members("the room has no admin role"),
+        // Decision mimid-1wgh.203 part 3: the reason names what the room
+        // lacks.
+        ActionError::NoSuchRole { .. } => members(&e.to_string()),
         ActionError::OwnRole => members("the owner's own role in a MIMI room cannot be changed"),
         // room-policy-04 §5; decision mimid-1wgh.136. A destroy of such a
         // Chat or the owner taken out of its members.
