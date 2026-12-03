@@ -1,8 +1,9 @@
 # The self room: user-level state shared across a user's own devices
 
-Design note, 2026-12-02, for bead mimid-7n7n.23. Design only. Nothing
-here is built, and the numbered build plan is in the bead's design field
-for Mark's approval. No sub-issue is filed.
+Design note, 2026-12-02, for bead mimid-7n7n.23. Nothing here is built.
+Mark approved building phase 1 (§2.1) on 2026-12-03; phase 2 (§2.2)
+needs its own approval. The numbered build plan is in the bead's design
+field for Mark's approval, and no sub-issue is filed until he gives it.
 
 Mark's direction (2026-12-02): a private "self room" whose only members
 are the user's own devices, carrying user-level settings (blocks,
@@ -125,9 +126,13 @@ receiving client" as "any client of the receiving user". It is what a
 user expects of a view-once or disappearing message: once seen, gone
 everywhere.
 
-This needs a decision bead (step 1 of the build plan). Until one exists,
-the per-device reading stands, and a device that turns off read sharing
-(§7.2) keeps it.
+Decision mimid-1wgh.225 (Mark, 2026-12-03) takes this reading: read on
+any of the user's devices starts the clock on all of them. It applies
+only between devices that share reads. Read sharing is off by default
+(§7.2; decision mimid-1wgh.226), and a device with it off keeps the
+per-device reading: a view-once message read elsewhere stays on that
+device until it is read there. The question goes to the WG as bead
+mimid-1wgh.37.123 (§12).
 
 A read high-water mark can arrive before the messages it covers. The
 device keeps it per room, and a message that arrives at or below it is
@@ -232,8 +237,8 @@ the group must list 0xF023 in its own `app_components`
 Commit, never by Welcome (§4.2), so its KeyPackages need not list it,
 and peers in other rooms do not learn that the device supports a self
 room. Whether OpenMLS lets an external join give its LeafNode different
-capabilities from the KeyPackages' is checked in step 3 of the build
-plan (§11).
+capabilities from the KeyPackages' is checked in step 1 of the build
+plan (§11 item 1).
 
 A device takes a room for its self room only if all of these hold:
 
@@ -547,7 +552,9 @@ when the user reads: mimid sends no read receipts
 read sends a message. A read that follows a message in a busy room by a
 second tells the provider which room was read.
 
-Mitigations, in the build plan:
+Decision mimid-1wgh.226 (Mark, 2026-12-03): read sharing is off by
+default, so a user who does nothing keeps today's exposure. For a user
+who turns it on, the build plan has these mitigations:
 
 - **Coalesce.** Read operations wait `READ_SYNC_DELAY` (INVENTED, 120
   s) after the last read and go as one message covering every room
@@ -556,11 +563,14 @@ Mitigations, in the build plan:
 - **Pad.** Every self-state message is padded to a fixed size bucket,
   so a read of one room and of ten look alike. MLS PrivateMessage has a
   padding field (RFC 9420 §6.3.1), and mimid configures none today.
-- **Turn it off.** A daemon option (INVENTED, `[self_room] share_reads`,
-  default true) stops this device sending and applying read operations.
-  Blocks and names still sync.
+- **On only when asked.** A daemon option (INVENTED, `[self_room]
+  share_reads`, default false; decision mimid-1wgh.226) makes this device
+  send and apply read operations. Blocks and names sync whatever it
+  says. The option's description and the docs say what the default
+  costs: decision mimid-1wgh.225 does not apply, and a view-once message
+  read on one device stays on the others until read there.
 
-What is left after those: the provider learns that the user read
+What is left with sharing on: the provider learns that the user read
 something in roughly the last two minutes.
 
 ## 8. Credentials
@@ -657,8 +667,12 @@ crates/mimid-agent/tests/blocked.rs, disappearing.rs do):
 - block on device A, then a message from the blocked person: B does not
   store it; unblock on A, B stores the next one;
 - rename on A shows on B's JMAP `ChatContact` and IRC nick;
-- a burn-on-read message read on A is deleted on B; one read on A before
-  B received it never reaches B's front ends;
+- with `share_reads` true on both: a burn-on-read message read on A is
+  deleted on B; one read on A before B received it never reaches B's
+  front ends;
+- with `share_reads` at its default (false) on B: the same message read
+  on A stays on B until read there, and A sends no read operation if its
+  own `share_reads` is false;
 - a new device C joins while A is online and gets the snapshot; C joins
   while A is offline and gets it when A returns;
 - two devices create self rooms at once and converge on one;
@@ -688,13 +702,20 @@ never reach logs; these are personal data of the same kind).
    join lets the joiner's LeafNode capabilities differ from its
    KeyPackages' is not checked. If it cannot, every KeyPackage lists
    0xF023, and peers learn the device is a mimid self-room client.
+   A first look, not the check: mimi-mls's external join already hands
+   OpenMLS a `LeafNodeParameters` of its own
+   (crates/mimi-mls/src/member.rs, the `leaf_node_parameters` call),
+   built from the identity-wide `leaf_components()`. Open: room creation,
+   and whether a later self-update or credential update keeps a
+   per-group list. Step 1 of the build plan settles it.
 2. **The hub's clock.** §5.1 assumes `accepted_at` does not go
    backwards across a server clock step. If it can, two operations a
    step apart may order wrongly. MessageId tie-breaks do not help there.
-3. **Read sharing by default.** §7.2 leaves read sharing on, with the
-   leak mitigated. Mark may want it off by default, or on.
-4. **"Receiving client" in content-10 §4.1.** §2.4 needs a decision
-   bead; see §12.
+3. **Read sharing by default.** Settled: off by default (decision
+   mimid-1wgh.226; §7.2).
+4. **"Receiving client" in content-10 §4.1.** Settled: read on any of
+   the user's devices counts for all of them that share reads (decision
+   mimid-1wgh.225; §2.4). The WG question is bead mimid-1wgh.37.123.
 5. **Another vendor's client on the same account** lists the self room
    among its Chats and cannot render it. mimid's own front ends hide
    it; another client may show an empty conversation.
@@ -724,9 +745,8 @@ expiration counts from when "the receiving client" reads the message.
 With several clients per user, is that each client, or the first of the
 user's clients to read it? Implementations will differ, and a sender
 cannot tell which one its peer follows. The question is short and
-stands without any of mimid's design. Following the standing practice
-of drafting upstream posts into beads, it should be drafted as a bead
-labelled `wg`, not sent.
+stands without any of mimid's design. It is drafted, not sent, as bead
+mimid-1wgh.37.123, labelled `wg`.
 
 Possibly a second: whether room-policy-04 §5's one-room-per-participant-set
 rule is meant to apply to a set of one (§3.2). That is only worth asking
