@@ -118,6 +118,10 @@ pub struct AgentChat {
     /// The push subscriptions, when the daemon enabled push
     /// ([`AgentChat::enable_push`]; crate::push).
     pub(crate) push: Option<Arc<mimid_agent_store::push::PushSubscriptions>>,
+    /// The credential table the system Chat's `passwords` and `password
+    /// revoke` act on ([`AgentChat::with_credentials`]; bead
+    /// mimid-7n7n.31).
+    pub(crate) credentials: Option<Arc<mimid_agent_store::credentials::Credentials>>,
 }
 
 impl std::fmt::Debug for AgentChat {
@@ -189,6 +193,7 @@ impl AgentChat {
             store,
             options,
             push: None,
+            credentials: None,
         }
     }
 
@@ -218,6 +223,19 @@ impl AgentChat {
         subscriptions: Arc<mimid_agent_store::push::PushSubscriptions>,
     ) -> Self {
         self.push = Some(subscriptions);
+        self
+    }
+
+    /// Gives the system Chat's commands the credential table every front
+    /// end checks logins against, so that `passwords` and `password
+    /// revoke` work there (bead mimid-7n7n.31). Without it they answer
+    /// that there is none.
+    #[must_use]
+    pub fn with_credentials(
+        mut self,
+        credentials: Arc<mimid_agent_store::credentials::Credentials>,
+    ) -> Self {
+        self.credentials = Some(credentials);
         self
     }
 
@@ -659,13 +677,11 @@ impl AgentChat {
     {
         let id = self.inner.mint_id();
         let mut message = build(&id);
-        // The system Chat takes no Message yet: bead mimid-7n7n.31 will
-        // read one as a command (Mark, 2026-12-03, 2B); none is ever
-        // forwarded (draft-atwood-jmap-chat-00 §The System Chat).
+        // A Message in the system Chat is a command (bead mimid-7n7n.31;
+        // Mark, 2026-12-03, 2B), never forwarded
+        // (draft-atwood-jmap-chat-00 §The System Chat).
         if self.system_chat_id().as_ref() == Some(&message.chat_id) {
-            return Err(forbidden(
-                "the system Chat takes no messages: it is the server's notices",
-            ));
+            return self.system_command(id, message).await;
         }
         if self.room_of_chat(&message.chat_id).is_none() {
             return Err(forbidden("the Chat is not bound to a MIMI room"));
@@ -751,6 +767,40 @@ impl AgentChat {
         message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
         message.delivery_state = crate::project::delivery_state(sent.delivery);
         message.delivered_at = crate::project::delivered_at(&sent);
+        let stored = self.insert_shown(&id, message).await?;
+        Ok((id, stored))
+    }
+
+    /// `Message/set` create in the system Chat (the `command` module):
+    /// the request is recorded as the owner's Message, run, and answered
+    /// by a notice after it; nothing reaches the agent. A request is text
+    /// alone: attachments, a reply, a topic or a call are `forbidden`.
+    async fn system_command(
+        &self,
+        id: Id,
+        mut message: Message,
+    ) -> Result<(Id, Message), BackendSetError<MemoryError>> {
+        if !message.attachments.is_empty()
+            || message.reply_to.is_some()
+            || message.topic_id.is_some()
+            || requested_call(&message)?.is_some()
+            || unsupported_message_property(&message).is_some()
+        {
+            return Err(forbidden("a command in the system Chat is its text alone"));
+        }
+        let Some(record) = self.store.record_system_request(key(&id), &message.body) else {
+            return Err(forbidden("there is no system Chat"));
+        };
+        message.sender_msg_id = Id::from(record.sender_msg_id.as_str());
+        message.delivery_state = crate::project::delivery_state(record.delivery);
+        message.delivered_at = crate::project::delivered_at(&record);
+        let lines = crate::command::answer(
+            Arc::clone(&self.store),
+            self.credentials.clone(),
+            &message.body,
+        )
+        .await;
+        self.store.answer_in_system_chat(&lines);
         let stored = self.insert_shown(&id, message).await?;
         Ok((id, stored))
     }

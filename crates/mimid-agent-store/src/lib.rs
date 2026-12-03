@@ -36,7 +36,10 @@
 //! when it is back ([`reachability`]). Where each kind of notice goes is
 //! [`notice`]'s: the notices about the account go into the system Chat
 //! ([`record::SystemChat`]), a local Chat that is never an MLS room and
-//! from which nothing is sent (bead mimid-7n7n.28).
+//! from which nothing is sent (bead mimid-7n7n.28). The `mimid` service
+//! commands, which IRC takes from its service nick and JMAP from a
+//! Message the owner writes in the system Chat, are parsed and, where
+//! they mean the same on both, run by [`service`] (bead mimid-7n7n.31).
 //!
 //! # Limitations
 //!
@@ -60,6 +63,9 @@
 //!   devices each keep their own, and a notice one device stores is not
 //!   seen on another (draft-atwood-jmap-chat-00 §The System Chat: it is
 //!   "never sent to another server").
+//! - The system Chat's commands are the IRC service's less those that
+//!   name an IRC object ([`service::IRC_ONLY`]), and `password add` is
+//!   refused there ([`service`]).
 //! - See each module for its own limits.
 
 #![forbid(unsafe_code)]
@@ -86,6 +92,7 @@ pub mod record;
 pub mod report;
 pub mod retry;
 pub mod runner;
+pub mod service;
 mod state;
 mod store;
 pub mod sync;

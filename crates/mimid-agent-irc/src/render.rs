@@ -51,7 +51,7 @@ use mimid_agent_store::record::{
 
 use crate::conn::{ChannelView, Session, ShownMessage, one_line};
 use crate::line::{Out, split_text};
-use crate::names::Identity;
+use crate::names::{Identity, SERVICE_NICK};
 
 /// Milliseconds since the UNIX epoch, now.
 pub(crate) fn now_ms() -> u64 {
@@ -124,15 +124,9 @@ pub(crate) fn account_tag(who: &Identity, on: bool) -> Vec<(String, String)> {
     }
 }
 
-/// IRCv3 server-time's `time`: `YYYY-MM-DDThh:mm:ss.sssZ`.
-pub(crate) fn server_time(ms: u64) -> String {
-    let date = mimid_agent_store::convert::utc_date(ms);
-    if date.contains('.') {
-        date
-    } else {
-        date.replace('Z', ".000Z")
-    }
-}
+/// IRCv3 server-time's `time`: `YYYY-MM-DDThh:mm:ss.sssZ`, as the
+/// service's answers show a time.
+pub(crate) use mimid_agent_store::service::shown_time as server_time;
 
 /// A room's topic (§7.14): `subject | name | URI`, leaving out an empty
 /// subject or name. Peer text is data, on one line.
@@ -162,14 +156,9 @@ pub(crate) fn members_of(room: &Room) -> Vec<(String, bool)> {
         .collect()
 }
 
-/// Peer text as data on one line: as [`data`], with every other control
-/// character a space.
-pub(crate) fn one_line_data(text: &str) -> String {
-    no_ctcp(text)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
+/// Peer text as data on one line: as [`no_ctcp`], with every other
+/// control character a space; the service's answers use it too.
+pub(crate) use mimid_agent_store::service::one_line_data;
 
 /// Peer text as data: NUL as U+2400.
 ///
@@ -783,8 +772,13 @@ impl Session {
             Sender::User(uri) => Some(uri.as_str()),
             _ => None,
         };
+        // A request the user wrote in the system Chat over JMAP is their
+        // query to the service (decision mimid-1wgh.222).
         let channel = if self.is_system_notice(&record) {
-            self.me().nick
+            match record.sender {
+                Sender::Agent => self.me().nick,
+                _ => SERVICE_NICK.to_owned(),
+            }
         } else {
             self.target_of(&record.room, sender_uri)?
         };

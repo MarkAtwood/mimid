@@ -301,7 +301,10 @@ impl Daemon {
             if config.jmap.vtc {
                 options.vtc = mimid_agent_jmap::VtcOptions::enabled();
             }
-            let mut chat = AgentChat::over(Arc::clone(&store), account.clone(), options)?;
+            // The system Chat's `passwords` and `password revoke` act on
+            // the table every front end checks (bead mimid-7n7n.31).
+            let mut chat = AgentChat::over(Arc::clone(&store), account.clone(), options)?
+                .with_credentials(Arc::clone(&credentials));
             // One subscription store for every front end that pushes: the
             // rows are keyed by front end, and the VAPID key is the
             // agent's (bead mimid-1wgh.99).

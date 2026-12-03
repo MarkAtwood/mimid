@@ -643,6 +643,10 @@ pub enum NoticeKind {
         /// The key of the message it changed.
         message: Key,
     },
+    /// The agent's answer to a command the owner wrote in the system
+    /// Chat ([`crate::service`]; bead mimid-7n7n.31; decision
+    /// mimid-1wgh.222). INVENTED, NOT FROM SPEC.
+    CommandAnswer,
 }
 
 /// What a change named by [`NoticeKind::ChangeRefused`] was.
@@ -688,7 +692,8 @@ impl NoticeKind {
             | Self::ProviderReachable
             | Self::NewDevice { .. }
             | Self::IdentityAccepted { .. }
-            | Self::VerificationChanged { .. } => true,
+            | Self::VerificationChanged { .. }
+            | Self::CommandAnswer => true,
         }
     }
 }

@@ -272,6 +272,32 @@ impl Bob {
             .clone()
     }
 
+    /// Writes `text` in the system Chat, which must exist, and returns the
+    /// body of the answer, the one new Message of the server's there
+    /// (bead mimid-7n7n.31).
+    async fn command(&self, text: &str) -> String {
+        let chat = self.chat.system_chat_id().expect("a system Chat");
+        let contact = self.system_contact();
+        let before: Vec<Value> = self.system_messages().await;
+        let answer = self
+            .call(
+                "Message/set",
+                json!({"create": {"m": {"chatId": chat.as_ref(), "body": text,
+                                        "sentAt": "2026-12-03T12:00:00Z"}}}),
+            )
+            .await;
+        assert!(answer["created"]["m"]["id"].is_string(), "{answer}");
+        let new: Vec<Value> = self
+            .system_messages()
+            .await
+            .into_iter()
+            .filter(|m| m["senderId"] == contact.as_str())
+            .filter(|m| before.iter().all(|b| b["id"] != m["id"]))
+            .collect();
+        assert_eq!(new.len(), 1, "one answer: {new:#?}");
+        new[0]["body"].as_str().unwrap().to_owned()
+    }
+
     /// The notice Messages of the system Chat whose body starts with
     /// `text`.
     async fn system_notices(&self, text: &str) -> Vec<Value> {
@@ -544,8 +570,9 @@ fn refused(answer: &Value, key: &str) -> Value {
 /// server: `identity` the provider's URI, `reachable` false, no
 /// `presence`; its notices are the contact's. Adding the contact to
 /// another Chat is `forbidden`; a direct Chat with it is `alreadyExists`
-/// naming the system Chat; a Message created in it is `forbidden` (bead
-/// mimid-7n7n.31 will read it as a command) and nothing is sent; a notice
+/// naming the system Chat; a Message created in it is a command, kept as
+/// the owner's and answered by a notice of the server's after it (bead
+/// mimid-7n7n.31, which changed this test), and nothing is sent; a notice
 /// takes only local changes. The owner destroys a notice, then the Chat,
 /// with its contact; the next notice makes a new one under a new id.
 #[tokio::test]
@@ -628,7 +655,10 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     );
     assert_eq!(bob.chat.store().state().rooms.len(), 1, "no room was made");
 
-    // A Message created there is refused, and nothing reaches alice.
+    // A Message created there is a command (bead mimid-7n7n.31): it
+    // stays as the owner's, its answer is a notice of the server's after
+    // it, and nothing reaches alice (§The System Chat: "MUST NOT forward
+    // it").
     while !a1.poll().await.unwrap().is_empty() {}
     let answer = bob
         .call(
@@ -637,8 +667,35 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
                                     "sentAt": "2026-12-03T12:00:00Z"}}}),
         )
         .await;
-    assert_eq!(answer["notCreated"]["m"]["type"], "forbidden", "{answer}");
+    let request = answer["created"]["m"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("created: {answer}"))
+        .to_owned();
+    let all = bob.system_messages().await;
+    assert_eq!(all.len(), 3, "{all:#?}");
+    let asked = all.iter().find(|m| m["id"] == request.as_str()).unwrap();
+    assert_eq!(asked["body"], "help");
+    assert_eq!(asked["senderId"], "bob", "the owner's request");
+    let answered = bob.system_notices("mimid service commands:").await;
+    assert_eq!(answered.len(), 1, "{all:#?}");
+    assert_eq!(answered[0]["senderId"], contact, "the server's answer");
+    let help = answered[0]["body"].as_str().unwrap();
+    assert!(help.contains("  identity <user>"), "{help}");
+    assert!(!help.contains("burn #channel"), "IRC's alone: {help}");
     assert!(a1.poll().await.unwrap().is_empty(), "nothing was sent");
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"destroy": [request, answered[0]["id"]]}),
+        )
+        .await;
+    assert_eq!(
+        answer["destroyed"].as_array().map(Vec::len),
+        Some(2),
+        "{answer}"
+    );
+    let notices = bob.system_messages().await;
+    assert_eq!(notices.len(), 1, "{notices:#?}");
 
     // A notice takes local changes only.
     let notice = notices[0]["id"].as_str().unwrap().to_owned();
@@ -700,4 +757,94 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     assert_ne!(again, system);
     assert_ne!(bob.system_contact(), contact);
     assert_eq!(bob.system_messages().await.len(), 1);
+}
+
+/// Bead mimid-7n7n.31: the system Chat's commands, the IRC service's,
+/// over JMAP. Oracles: the IRC service's texts for the shared commands
+/// (crates/mimid-agent-store/src/service/identity.rs, moved from IRC),
+/// decisions mimid-1wgh.220 (IRC's alone), mimid-1wgh.221 (password add)
+/// and AGENTS.md's hostile-input list. Nothing any of them does reaches
+/// alice: the system Chat is never an MLS room.
+#[tokio::test]
+async fn the_system_chat_takes_commands_and_never_sends_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = Bob::new(&server, dir.path()).await;
+    let mut a1 = agent(&server, ALICE, dir.path(), "alice-1").await;
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    a1.invite(&room, BOB).await.unwrap();
+    bob.sync_until(async |bob| bob.chat.chat_of_room(&room).is_some())
+        .await;
+    bob.chat.store().tell_reachability(false).await;
+    while !a1.poll().await.unwrap().is_empty() {}
+
+    // A shared command, its user named by address, answered as IRC would
+    // with the address where IRC has a nick.
+    let identity = bob.command("identity alice@a.example").await;
+    assert!(
+        identity.starts_with(&format!("{ALICE} (alice@a.example):")),
+        "{identity}"
+    );
+    assert!(identity.contains("verify alice@a.example "), "{identity}");
+    let version = bob.command("VERSION").await;
+    assert!(version.starts_with("mimid-agent-jmap-"), "{version}");
+    let usage = bob.command("allow").await;
+    assert_eq!(usage, "usage: allow <user URI or name@domain>");
+    let unknown = bob.command("frob").await;
+    assert_eq!(unknown, "unknown command \"frob\"; try help");
+
+    // IRC's alone (decision mimid-1wgh.220).
+    for word in ["burn #r hi", "tailnet", "rooms", "xdcc list", "kick"] {
+        let answer = bob.command(word).await;
+        assert!(
+            answer.contains("is a command of the IRC front end"),
+            "{word}: {answer}"
+        );
+    }
+    // Refused, with nowhere to keep a secret (decision mimid-1wgh.221).
+    let refused = bob.command("password add phone").await;
+    assert!(
+        refused.starts_with("password add is not taken here"),
+        "{refused}"
+    );
+    let without = bob.command("passwords").await;
+    assert_eq!(without, "this front end was given no credential table");
+
+    // Hostile text: past the limit, control and bidi characters.
+    let long = bob.command(&format!("identity {}", "x".repeat(1100))).await;
+    assert!(
+        long.starts_with("that is longer than any command"),
+        "{long}"
+    );
+    let hostile = bob
+        .command("identity \u{0}bob\u{1b}[2J\u{202e}@a.example")
+        .await;
+    assert!(
+        !hostile.contains(['\0', '\u{1b}', '\r']),
+        "control characters are data: {hostile:?}"
+    );
+    let hostile = bob.command("he\u{200b}lp \u{0}").await;
+    assert!(hostile.starts_with("unknown command"), "{hostile:?}");
+    assert!(!hostile.contains('\0'), "{hostile:?}");
+
+    // Nothing was sent: alice receives nothing, and every record of the
+    // system Chat is local.
+    assert!(a1.poll().await.unwrap().is_empty(), "nothing was sent");
+    let store = bob.chat.store();
+    let state = store.state();
+    let system = state.system_chat.as_ref().unwrap().key.clone();
+    let records: Vec<_> = state
+        .messages
+        .values()
+        .filter(|m| m.room == system)
+        .collect();
+    assert!(records.len() > 20, "{}", records.len());
+    assert!(
+        records.iter().all(|m| m.mimi_id.is_none()),
+        "no record of the system Chat has a MIMI message ID"
+    );
+    assert!(
+        !state.rooms.contains_key(&system),
+        "the system Chat is no room"
+    );
 }

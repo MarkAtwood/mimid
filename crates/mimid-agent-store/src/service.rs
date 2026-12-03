@@ -1,0 +1,832 @@
+//! The `mimid` service commands (INVENTED, NOT FROM SPEC;
+//! docs/design/agent-frontends.md §4, §7.5): what the user asks of the
+//! agent itself rather than says in a room. Two front ends take them:
+//!
+//! - IRC, from text sent to the `mimid` service nick or with the `MIMID`
+//!   verb, answered in NOTICEs from `mimid!mimid@<server>`
+//!   (mimid-agent-irc's `service` module);
+//! - JMAP Chat, from a Message the owner creates in the system Chat
+//!   ([`crate::record::SystemChat`]), answered by one notice in that Chat
+//!   (bead mimid-7n7n.31). draft-atwood-jmap-chat-00 §The System Chat
+//!   lets the server do this: it "MAY treat such a Message as a request
+//!   to the server; it MUST NOT forward it". Neither the request nor the
+//!   answer reaches the agent: both are local records
+//!   ([`Store::record_system_request`], [`Store::answer_in_system_chat`]).
+//!
+//! What they share is here: the parser ([`parse`]), the help text
+//! ([`HELP`]), and the handlers of every command that means the same in
+//! both ([`run`]). A handler answers in lines through a [`Caller`], which
+//! is the front end: it says how a user is named there, what it calls a
+//! user in a line to type back, and where a line goes. A command [`run`]
+//! does not handle comes back to the front end, which answers it itself
+//! or, on JMAP, says it is not available there ([`irc_only`]; decision
+//! mimid-1wgh.220).
+//!
+//! | Command | Does | System Chat |
+//! |---|---|---|
+//! | `help` | lists these commands | yes, the ones it takes |
+//! | `tailnet` | whether the tailnet node let this connection in (docs/design/frontend-auth.md §4.6) | no |
+//! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) | yes |
+//! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) | yes |
+//! | `invites` | lists the pending invites, each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` | no |
+//! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) | no |
+//! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | no |
+//! | `call <#channel> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) | no |
+//! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; draft-atwood-jmap-chat-mimi-00 §Clients), each with its fingerprint; or a contact's, with fingerprint, credential and trust ([`identity`]) | yes |
+//! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) | yes |
+//! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust ([`identity`]) | yes |
+//! | `verify <user> code <check>` | verifies the person, `<check>` being the digits `identity` printed in the line to type, so only a code the user was shown can be confirmed ([`identity`], "Verifying what was shown") | yes |
+//! | `verify <user> <digits>` | verifies the device whose fingerprint starts with `<digits>`, at least five; an ambiguous prefix is refused | yes |
+//! | `unverify <user> [<digits>]` | the reverse of either | yes |
+//! | `accept <user> <scid>` | accepts the did:webvh identity the contact presents in place of the pinned one (`Store::accept_identity`) | yes |
+//! | `accept <user> basic [confirm]` | warns; with `confirm`, accepts the contact without a did:webvh identity (decision mimid-1wgh.210) | yes |
+//! | `rooms` | the user's rooms, by the channel name this client knows them under, with their state: in, leaving, or left | no |
+//! | `version` | this front end's version | yes |
+//! | `whoami` | which agent this is: the user, where its state lives, the binding, this front end | yes |
+//! | `sync` | syncs now, and says what the sync did | yes |
+//! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
+//! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
+//! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
+//! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) | no |
+//! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | no |
+//! | `report <#channel> <msgid>... [<reason>]` | reports messages to the room's hub as abusive | no |
+//! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
+//!
+//! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
+//! on both front ends; a nick only on IRC.
+//!
+//! # Hostile text
+//!
+//! The text is the user's, but it arrives over a socket and is treated as
+//! untrusted: longer than [`MAX_COMMAND_BYTES`] it is refused whole
+//! ([`Command::TooLong`]) before it is split, words are split on Unicode
+//! whitespace only, the command word is compared in ASCII lowercase, and
+//! a word quoted back in an answer is quoted with `{:?}` or as data. No
+//! input makes the parser fail: every text is a [`Command`].
+//!
+//! # Limitations
+//!
+//! - English only.
+//! - The help text ([`HELP`]) is written for IRC: its prose names IRC
+//!   verbs. A front end that takes fewer commands shows the entries of
+//!   those it takes ([`help_for_system_chat`]) with prose of its own.
+//! - The commands that name a room by its IRC channel, a message by its
+//!   IRC `msgid`, or act on the IRC connection are IRC's alone
+//!   ([`IRC_ONLY`]): JMAP Chat names rooms and messages by id and has
+//!   methods of its own for each.
+
+pub mod identity;
+
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+
+use crate::Store;
+use crate::change::Change;
+use crate::convert::MessageRef;
+use crate::credentials::Credentials;
+use crate::notice::agent_notice;
+use crate::record::{Key, Message, NoticeKind, Sender};
+use crate::sync::now_ms;
+
+/// The longest command text taken, in bytes; longer is refused whole.
+/// INVENTED, NOT FROM SPEC: twice an IRC line (RFC 1459's 512 bytes), so
+/// no line IRC can deliver reaches it, and short enough that a JMAP body
+/// of [`crate::content`]'s size is not split into words.
+pub const MAX_COMMAND_BYTES: usize = 1024;
+
+/// The commands only the IRC front end serves: each names a room by the
+/// channel IRC shows it under, a message by its IRC `msgid` tag, an
+/// attachment by a DCC pack, or asks about the IRC connection (decision
+/// mimid-1wgh.220). Lowercase command words.
+pub const IRC_ONLY: &[&str] = &[
+    "tailnet", "invites", "rooms", "expire", "burn", "call", "report", "remove", "kick", "link",
+    "dcc", "xdcc",
+];
+
+/// The help text, one line each. IRC sends it as NOTICEs and as the
+/// `HELP` verb's 705s; the system Chat shows the entries of the commands
+/// it takes ([`help_for_system_chat`]).
+///
+/// The indentation carries structure that `HELP <subject>` reads: no
+/// indent is a heading or prose, two spaces begin a command and its
+/// first word is its name, and deeper is that command's continuation.
+pub const HELP: &[&str] = &[
+    "mimid service commands:",
+    "  allow <user>  let this user's invites in (joined at the next sync)",
+    "  deny <user>   refuse this user: they can no longer invite you",
+    "  invites       list pending invites; JOIN of the invite's channel accepts it",
+    "  expire #channel [<duration>|off]  show or set how long messages are kept",
+    "                here: 90s, 30m, 12h, 7d or 2w; off keeps them",
+    "  burn #channel <text>  send text that each mimid recipient deletes once",
+    "                read; your own copy stays; other software keeps it",
+    "  call #channel <url> [<description>]  send a call to join; the URL",
+    "                must be https:// or wss://",
+    "  devices [<user>]  list your devices (the clients bound to your account)",
+    "                or a contact's, each with its fingerprint",
+    "  forget-device <id>  forget a lost device: it is unbound and removed from your rooms",
+    "  passwords     list your app passwords and the agent token",
+    "  tailnet       whether tailnet identity is on, the nodes it has let in",
+    "                with their open sessions, and the nodes denied",
+    "  tailnet deny <node>  refuse a node from now on; its sessions close",
+    "  password add <name>  make an app password for a device; shown once",
+    "  password revoke <name>  revoke one; its connections close",
+    "  identity <user>  show what is known of a user's identity: their",
+    "                did:webvh DID, the comparison code to read with them in",
+    "                person or on a call you trust, and their devices",
+    "  verify <user> code <check>  confirm the code matched: identity prints",
+    "                the exact line, so only a code you were shown is confirmed",
+    "  verify <user> <digits>  confirm a device: the first five or more",
+    "                digits of its fingerprint",
+    "  unverify <user> [<digits>]  take back a verification",
+    "  accept <user> <scid>  accept the new did:webvh identity a contact",
+    "                presents; accepting is not verifying",
+    "  accept <user> basic  accept a contact without did:webvh: warns first",
+    "  rooms         list your rooms and their state, this client's channels",
+    "                and the ones you have left included",
+    "  version       this agent's version",
+    "  whoami        which agent this is: your user, your provider, where its",
+    "                state lives, and which binding it speaks",
+    "  sync          sync now, and say what the last one did",
+    "  remove #channel <nick> [<reason>]  take someone out of the room, as",
+    "                KICK does: only a new invite brings them back",
+    "  kick #channel <nick> [<reason>]  take someone's devices out of the room;",
+    "                they stay a participant, and their devices can rejoin",
+    "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
+    "                as abusive; <reason> is a number 0-255, then free text",
+    "  xdcc list [#channel]  number the newest attachments, here or in one",
+    "                channel; xdcc info #<n> what one is; xdcc send #<n> takes it",
+    "  A DCC SEND to a channel or nick is taken and sent as an attachment;",
+    "                the address must be this connection's own or loopback.",
+    "  dcc #channel <msgid> [<n>]  offer attachment <n> (default 1) of that",
+    "                message to this client over DCC, for a client that takes",
+    "                a transfer rather than a link; local to this host",
+    "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
+    "                message, to open in a browser; it expires",
+    "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
+    "which stands for mimi://domain/u/name.",
+    "Rooms: JOIN #name hosts a new room; PART leaves a room for good;",
+    "INVITE <user> #channel invites someone; KICK #channel <nick> removes",
+    "someone from the room; TOPIC #channel :text sets the",
+    "room's subject, if your role may. No private messages.",
+];
+
+/// The [`HELP`] entries the system Chat shows: the heading, and each
+/// command entry, with its continuation lines, of a command it takes.
+/// Not the IRC prose at the end, nor `password add` (decision
+/// mimid-1wgh.221).
+#[must_use]
+pub fn help_for_system_chat() -> Vec<&'static str> {
+    const TAKEN: &[&str] = &[
+        "allow",
+        "deny",
+        "devices",
+        "forget-device",
+        "passwords",
+        "password revoke",
+        "identity",
+        "verify",
+        "unverify",
+        "accept",
+        "version",
+        "whoami",
+        "sync",
+    ];
+    let mut lines = Vec::new();
+    let mut keep = false;
+    for (n, line) in HELP.iter().enumerate() {
+        let indent = line.len() - line.trim_start().len();
+        if n == 0 {
+            lines.push(*line);
+        } else if indent == 2 {
+            let entry = line.trim_start();
+            keep = TAKEN.iter().any(|taken| {
+                entry
+                    .strip_prefix(taken)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+            });
+            if keep {
+                lines.push(line);
+            }
+        } else if indent > 2 {
+            if keep {
+                lines.push(line);
+            }
+        } else {
+            keep = false;
+        }
+    }
+    lines
+}
+
+/// The answer to `call` without a URL. It says a URL is REQUIRED rather
+/// than only showing the syntax, because a user who typed `call #chat`
+/// meaning "start a call" needs to learn that this front end cannot host
+/// one: a stock IRC client has no media stack and no way to exchange
+/// SDP, so a keyed call started from here would be a room nobody on IRC
+/// could join (bead mimid-1wgh.114.6 item 2). The link kind of call,
+/// which is what this command sends, needs somewhere to point.
+pub const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
+
+/// How a front end names a user in the usage lines of the commands that
+/// take one.
+#[derive(Debug, Clone, Copy)]
+pub struct Dialect {
+    /// What a command taking a user takes, in full: on IRC `nick, user URI
+    /// or name@domain`.
+    pub user: &'static str,
+    /// The placeholder for a user in a longer usage line: on IRC `nick`.
+    pub short: &'static str,
+}
+
+/// One command, as [`parse`] read it. The words are slices of the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Command<'a> {
+    /// `help`, or no command at all.
+    Help,
+    /// `allow <user>`.
+    Allow(&'a str),
+    /// `deny <user>`.
+    Deny(&'a str),
+    /// `identity <user>`.
+    Identity(&'a str),
+    /// `verify <user> ...`, with the words after the user.
+    Verify(&'a str, Vec<&'a str>),
+    /// `unverify <user> ...`.
+    Unverify(&'a str, Vec<&'a str>),
+    /// `accept <user> ...`.
+    Accept(&'a str, Vec<&'a str>),
+    /// `rooms`.
+    Rooms,
+    /// `version`.
+    Version,
+    /// `whoami`.
+    Whoami,
+    /// `sync`.
+    Sync,
+    /// `invites`.
+    Invites,
+    /// `expire #channel [<duration>]`.
+    Expire {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The duration, if one was given.
+        duration: Option<&'a str>,
+    },
+    /// `burn #channel <text>`: the text is the rest of the line as sent,
+    /// spaces kept; it may be empty.
+    Burn {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The text.
+        text: &'a str,
+    },
+    /// `call #channel <url> [<description>]`.
+    Call {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The URL as typed.
+        url: &'a str,
+        /// The rest of the line, spaces kept, trailing space cut.
+        description: &'a str,
+    },
+    /// `report #channel <words>...`.
+    Report {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The message ids, then the reason and note.
+        rest: Vec<&'a str>,
+    },
+    /// `remove #channel <nick>`, or `kick` with [`Command::Kick`].
+    Remove {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The nick or nicks as typed.
+        nicks: &'a str,
+    },
+    /// `kick #channel <nick>`.
+    Kick {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The nick or nicks as typed.
+        nicks: &'a str,
+    },
+    /// `link #channel <msgid> [<n>]`.
+    Link {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The message id as typed.
+        msgid: &'a str,
+        /// The attachment's number, if one parsed.
+        index: Option<usize>,
+    },
+    /// `dcc #channel <msgid> [<n>]`.
+    Dcc {
+        /// The channel as typed.
+        channel: &'a str,
+        /// The message id as typed.
+        msgid: &'a str,
+        /// The attachment's number, if one parsed.
+        index: Option<usize>,
+    },
+    /// `xdcc list [#channel]`.
+    XdccList(Option<&'a str>),
+    /// `xdcc send #<n>` or `xdcc get #<n>`.
+    XdccSend(usize),
+    /// `xdcc info #<n>`.
+    XdccInfo(usize),
+    /// `devices [<user>]`.
+    Devices(Option<&'a str>),
+    /// `forget-device <id>`.
+    ForgetDevice(&'a str),
+    /// `passwords` or `password list`.
+    Passwords,
+    /// `password add <name>`.
+    PasswordAdd(&'a str),
+    /// `password revoke <name>`.
+    PasswordRevoke(&'a str),
+    /// `tailnet`.
+    Tailnet,
+    /// `tailnet deny <node>`.
+    TailnetDeny(&'a str),
+    /// A known command without what it needs: the usage line to answer.
+    Usage(String),
+    /// An unknown command word, in ASCII lowercase.
+    Unknown(String),
+    /// Text longer than [`MAX_COMMAND_BYTES`].
+    TooLong,
+}
+
+/// `text` as a command, its usage lines naming a user as `dialect` does.
+/// Never fails: see the module documentation, "Hostile text".
+#[must_use]
+pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
+    if text.len() > MAX_COMMAND_BYTES {
+        return Command::TooLong;
+    }
+    let user = dialect.user;
+    let short = dialect.short;
+    let mut words = text.split_whitespace();
+    let command = words.next().unwrap_or_default().to_ascii_lowercase();
+    let argument = words.next();
+    match (command.as_str(), argument) {
+        ("help", _) | ("", _) => Command::Help,
+        ("allow", Some(name)) => Command::Allow(name),
+        ("deny", Some(name)) => Command::Deny(name),
+        ("allow" | "deny", None) => Command::Usage(format!("usage: {command} <{user}>")),
+        ("identity", Some(name)) => Command::Identity(name),
+        ("identity", None) => Command::Usage(format!("usage: identity <{user}>")),
+        ("verify", Some(name)) => Command::Verify(name, words.collect()),
+        ("unverify", Some(name)) => Command::Unverify(name, words.collect()),
+        ("accept", Some(name)) => Command::Accept(name, words.collect()),
+        ("verify", None) => Command::Usage(format!(
+            "usage: verify <{short}> code <check>, or verify <{short}> <fingerprint digits>; \
+             identity <{short}> shows the line to type"
+        )),
+        ("unverify", None) => {
+            Command::Usage(format!("usage: unverify <{short}> [<fingerprint digits>]"))
+        }
+        ("accept", None) => Command::Usage(format!(
+            "usage: accept <{short}> <scid>, or accept <{short}> basic"
+        )),
+        ("rooms", _) => Command::Rooms,
+        ("version", _) => Command::Version,
+        ("whoami", _) => Command::Whoami,
+        ("sync", _) => Command::Sync,
+        ("invites", _) => Command::Invites,
+        ("expire", Some(channel)) => Command::Expire {
+            channel,
+            duration: words.next(),
+        },
+        ("burn", Some(channel)) => Command::Burn {
+            channel,
+            text: after_words(text, 2),
+        },
+        ("call", Some(channel)) => match words.next() {
+            Some(url) => Command::Call {
+                channel,
+                url,
+                description: after_words(text, 3).trim_end(),
+            },
+            None => Command::Usage(CALL_USAGE.to_owned()),
+        },
+        ("call", None) => Command::Usage(CALL_USAGE.to_owned()),
+        ("expire", None) => Command::Usage("usage: expire #channel [<duration> or off]".to_owned()),
+        ("burn", None) => Command::Usage("usage: burn #channel <text>".to_owned()),
+        ("report", Some(channel)) => Command::Report {
+            channel,
+            rest: words.collect(),
+        },
+        ("report", None) => {
+            Command::Usage("usage: report #channel <msgid>... [<reason 0-255>] [<note>]".to_owned())
+        }
+        ("remove" | "kick", Some(channel)) => match words.next() {
+            Some(nicks) if command == "kick" => Command::Kick { channel, nicks },
+            Some(nicks) => Command::Remove { channel, nicks },
+            None => Command::Usage(format!("usage: {command} #channel <nick> [<reason>]")),
+        },
+        ("remove" | "kick", None) => {
+            Command::Usage(format!("usage: {command} #channel <nick> [<reason>]"))
+        }
+        ("link" | "dcc", Some(channel)) => {
+            let msgid = words.next();
+            let index = words.next().and_then(|n| n.parse::<usize>().ok());
+            match msgid {
+                Some(msgid) if command == "link" => Command::Link {
+                    channel,
+                    msgid,
+                    index,
+                },
+                Some(msgid) => Command::Dcc {
+                    channel,
+                    msgid,
+                    index,
+                },
+                None => Command::Usage(format!("usage: {command} #channel <msgid> [<n>]")),
+            }
+        }
+        ("link" | "dcc", None) => {
+            Command::Usage(format!("usage: {command} #channel <msgid> [<n>]"))
+        }
+        ("xdcc", sub) => {
+            let what = sub.unwrap_or("").to_ascii_lowercase();
+            let arg = words.next();
+            match what.as_str() {
+                "list" => Command::XdccList(arg),
+                "send" | "get" => match arg.and_then(pack_number) {
+                    Some(n) => Command::XdccSend(n),
+                    None => Command::Usage("usage: xdcc send #<n>".to_owned()),
+                },
+                "info" => match arg.and_then(pack_number) {
+                    Some(n) => Command::XdccInfo(n),
+                    None => Command::Usage("usage: xdcc info #<n>".to_owned()),
+                },
+                _ => Command::Usage(
+                    "usage: xdcc list [#channel] | xdcc send #<n> | xdcc info #<n>".to_owned(),
+                ),
+            }
+        }
+        ("devices", name) => Command::Devices(name),
+        ("forget-device", Some(id)) => Command::ForgetDevice(id),
+        ("forget-device", None) => {
+            Command::Usage("usage: forget-device <id>, from devices".to_owned())
+        }
+        ("passwords", _) | ("password", Some("list")) => Command::Passwords,
+        ("password", Some("add")) => match words.next() {
+            Some(name) => Command::PasswordAdd(name),
+            None => {
+                Command::Usage("usage: password add <name>, e.g. password add phone".to_owned())
+            }
+        },
+        ("password", Some("revoke")) => match words.next() {
+            Some(name) => Command::PasswordRevoke(name),
+            None => Command::Usage("usage: password revoke <name>".to_owned()),
+        },
+        ("password", _) => Command::Usage(
+            "usage: passwords, password add <name>, password revoke <name>".to_owned(),
+        ),
+        // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
+        ("tailnet", Some("deny")) => match words.next() {
+            Some(node) => Command::TailnetDeny(node),
+            None => Command::Usage(
+                "usage: tailnet deny <node>, from the node column of `tailnet`".to_owned(),
+            ),
+        },
+        ("tailnet", _) => Command::Tailnet,
+        _ => Command::Unknown(command),
+    }
+}
+
+/// The command word of `text`, in ASCII lowercase, if it is one of
+/// [`IRC_ONLY`] (decision mimid-1wgh.220).
+#[must_use]
+pub fn irc_only(text: &str) -> Option<String> {
+    if text.len() > MAX_COMMAND_BYTES {
+        return None;
+    }
+    let word = text.split_whitespace().next()?.to_ascii_lowercase();
+    IRC_ONLY.contains(&word.as_str()).then_some(word)
+}
+
+/// The pack number in `word`, written `#3` or `3`, from 1.
+fn pack_number(word: &str) -> Option<usize> {
+    let n: usize = word.trim_start_matches('#').parse().ok()?;
+    (n > 0).then_some(n)
+}
+
+/// `text` after its first `n` words, the space after them left out.
+#[must_use]
+pub fn after_words(text: &str, n: usize) -> &str {
+    let mut rest = text.trim_start();
+    for _ in 0..n {
+        rest = rest
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, tail)| tail)
+            .trim_start();
+    }
+    rest
+}
+
+/// The user URI's domain and local part, if `uri` is
+/// `mimi://<domain>/u/<user>` with neither empty and no `/` in the user.
+#[must_use]
+pub fn parse_user_uri(uri: &str) -> Option<(&str, &str)> {
+    let rest = uri.strip_prefix("mimi://")?;
+    let (domain, path) = rest.split_once('/')?;
+    let local = path.strip_prefix("u/")?;
+    (!domain.is_empty() && !local.is_empty() && !local.contains('/')).then_some((domain, local))
+}
+
+/// The user URI `mimi://<domain>/u/<user>` that `<user>@<domain>` stands
+/// for (docs/design/agent-frontends.md §7.15), the domain in lowercase:
+/// `None` unless `text` is one `@` between a non-empty user part without
+/// `/`, `:`, `!`, `*`, `?` or whitespace and a domain of DNS letters,
+/// digits, `-` and `.` that neither starts nor ends with `.`.
+#[must_use]
+pub fn parse_user_address(text: &str) -> Option<String> {
+    let (user, domain) = text.split_once('@')?;
+    let user_ok = !user.is_empty()
+        && !user
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "/:@!*?".contains(c));
+    let domain_ok = !domain.is_empty()
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    (user_ok && domain_ok).then(|| format!("mimi://{}/u/{user}", domain.to_ascii_lowercase()))
+}
+
+/// Peer text as data on one line: NUL as U+2400, `\x01` as U+2401, every
+/// other control character, CR and LF among them, as a space.
+#[must_use]
+pub fn one_line_data(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\0' => '\u{2400}',
+            '\x01' => '\u{2401}',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// `ms` as an RFC 3339 UTC date with milliseconds, as the answers show a
+/// time.
+#[must_use]
+pub fn shown_time(ms: u64) -> String {
+    let date = crate::convert::utc_date(ms);
+    if date.contains('.') {
+        date
+    } else {
+        date.replace('Z', ".000Z")
+    }
+}
+
+/// The front end a command came through: what [`run`] and the
+/// [`identity`] handlers ask of it.
+pub trait Caller {
+    /// The store the commands act on.
+    fn store(&self) -> Arc<Store>;
+    /// The credential table, if this front end was given one.
+    fn credentials(&self) -> Option<Arc<Credentials>>;
+    /// Answers one line.
+    fn say(&mut self, line: &str);
+    /// The user URI that `name` names here; `None` after saying why it
+    /// names nobody.
+    fn user(&mut self, name: &str) -> Option<String>;
+    /// What a line the user may type back calls `user`: a nick on IRC.
+    fn handle(&self, user: &str) -> String;
+    /// This front end's name and version.
+    fn version(&self) -> &str;
+    /// Who a credential made or revoked from here was changed by, for
+    /// the credential table.
+    fn credential_label(&self) -> String;
+}
+
+/// Runs `command` if it means the same on every front end, answering
+/// through `caller`, and returns `None`; returns it unrun otherwise
+/// (`help`, `password add` and the [`IRC_ONLY`] commands), for the front
+/// end to answer.
+pub async fn run<'a, C: Caller + Send>(
+    caller: &mut C,
+    command: Command<'a>,
+) -> Option<Command<'a>> {
+    match command {
+        Command::Allow(name) => allow_or_deny(caller, "allow", name).await,
+        Command::Deny(name) => allow_or_deny(caller, "deny", name).await,
+        // §7.15's forms, the Person record's DID, and what can be
+        // verified of them (the `identity` module).
+        Command::Identity(name) => identity::identity_command(caller, name).await,
+        Command::Verify(name, rest) => identity::verify_command(caller, name, &rest).await,
+        Command::Unverify(name, rest) => identity::unverify_command(caller, name, &rest).await,
+        Command::Accept(name, rest) => identity::accept_identity(caller, name, &rest).await,
+        Command::Devices(name) => identity::devices_command(caller, name).await,
+        // There is no build-revision constant to show; the crate version
+        // is what IRC's CTCP VERSION reply already carries.
+        Command::Version => {
+            let version = caller.version().to_owned();
+            caller.say(&version);
+        }
+        // Bead mimid-i0id.10: the first thing to ask when several agents
+        // run on one machine. Never the token.
+        Command::Whoami => {
+            let store = caller.store();
+            let user = store.user().to_owned();
+            let state = store.database_path().display().to_string();
+            let version = caller.version().to_owned();
+            caller.say(&format!("you are {user}"));
+            // The one protocol to the server (decision mimid-1wgh.177);
+            // the line stays for those who read it.
+            caller.say("  binding: mimid's live stream");
+            caller.say(&format!("  state: {state}"));
+            caller.say(&format!("  this front end: {version}"));
+        }
+        // Bead mimid-i0id.8: a room can sit out of sync with nothing
+        // telling the user (AGENTS.md: mark it out of sync and wait), so
+        // this is the one place that state is visible.
+        Command::Sync => sync(caller).await,
+        Command::ForgetDevice(id) => {
+            let forgotten = caller.store().forget_device(id).await;
+            match forgotten {
+                Ok(forgotten) => {
+                    caller.say(&format!(
+                        "forgot device {id}: removed from {} room(s)",
+                        forgotten.removed_from.len()
+                    ));
+                    for (room, why) in forgotten.failed {
+                        caller.say(&format!("not removed from {room}: {why}"));
+                    }
+                }
+                Err(error) => caller.say(&format!("forget-device {id} failed: {error}")),
+            }
+        }
+        Command::Passwords => match caller.credentials() {
+            Some(credentials) => {
+                for info in credentials.list() {
+                    caller.say(&crate::credentials::describe(&info));
+                }
+            }
+            None => caller.say(NO_CREDENTIALS),
+        },
+        Command::PasswordRevoke(name) => {
+            let Some(credentials) = caller.credentials() else {
+                caller.say(NO_CREDENTIALS);
+                return None;
+            };
+            let by = caller.credential_label();
+            match credentials.revoke(name, &by) {
+                Ok(info) => {
+                    caller.say(&format!("revoked {}: its connections close now", info.name))
+                }
+                Err(error) => caller.say(&format!("password revoke failed: {error}")),
+            }
+        }
+        Command::Usage(line) => caller.say(&line),
+        Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
+        Command::TooLong => caller.say(&format!(
+            "that is longer than any command: at most {MAX_COMMAND_BYTES} bytes are read"
+        )),
+        other => return Some(other),
+    }
+    None
+}
+
+/// The answer to a credential command where no credential table was
+/// given.
+const NO_CREDENTIALS: &str = "this front end was given no credential table";
+
+/// `allow <name>` or `deny <name>` (`command`).
+async fn allow_or_deny<C: Caller + Send>(caller: &mut C, command: &str, name: &str) {
+    let Some(user) = caller.user(name) else {
+        return;
+    };
+    let store = caller.store();
+    let result = if command == "allow" {
+        store.allow(&user).await
+    } else {
+        store.deny(&user).await
+    };
+    match result {
+        Ok(()) if command == "allow" => caller.say(&format!(
+            "allowed {user}: their invites are joined from now on"
+        )),
+        Ok(()) => caller.say(&format!(
+            "denied {user}: they may not fetch your keys to invite you, and their invites are not joined"
+        )),
+        Err(error) => caller.say(&format!("{command} {user} failed: {error}")),
+    }
+}
+
+/// `sync`: syncs now and says what the sync did.
+async fn sync<C: Caller + Send>(caller: &mut C) {
+    caller.say("syncing now");
+    let store = caller.store();
+    match store.sync().await {
+        Ok(report) => {
+            caller.say(&format!(
+                "synced: {} message(s), {} room(s) joined, {} edit(s)",
+                report.messages,
+                report.joined.len(),
+                report.edits
+            ));
+            if !report.pending_invites.is_empty() {
+                caller.say(&format!(
+                    "  {} invite(s) waiting; see invites",
+                    report.pending_invites.len()
+                ));
+            }
+            // The problems are the whole point: a room out of sync says
+            // so here and nowhere else.
+            for problem in &report.problems {
+                caller.say(&format!("  problem: {problem}"));
+            }
+            for skipped in &report.skipped {
+                caller.say(&format!("  not stored: {skipped}"));
+            }
+        }
+        Err(error) => {
+            caller.say(&format!("sync failed: {error}"));
+            caller.say("  nothing is lost: what was not acknowledged comes again");
+        }
+    }
+}
+
+/// The reference octets of a local record of the system Chat that no
+/// event made: the first 10 octets of SHA-256 over `label`, a NUL and
+/// `key`, which is a fresh store key, so no two collide. INVENTED, NOT
+/// FROM SPEC.
+fn local_ref(label: &str, key: &str) -> MessageRef {
+    let mut digest = Sha256::new();
+    digest.update(b"mimid system chat ");
+    digest.update(label.as_bytes());
+    digest.update([0]);
+    digest.update(key.as_bytes());
+    let digest = digest.finalize();
+    let mut reference = [0u8; 10];
+    reference.copy_from_slice(&digest[..10]);
+    reference
+}
+
+impl Store {
+    /// Records `text`, a request the owner wrote in the system Chat, as
+    /// the owner's Message there under `key` (decision mimid-1wgh.222),
+    /// and returns it; `None` if there is no system Chat now. It is a
+    /// local record: delivered, with no MIMI message ID, and nothing is
+    /// sent (draft-atwood-jmap-chat-00 §The System Chat: the server "MUST
+    /// NOT forward it").
+    pub fn record_system_request(&self, key: Key, text: &str) -> Option<Message> {
+        let mut state = self.state();
+        let room = state.system_chat.as_ref()?.key.clone();
+        let at = now_ms();
+        let seq = state.take_seq();
+        let reference = local_ref("request", &key);
+        // A notice's record with the owner as sender and no notice kind:
+        // every other field of a local record is the same.
+        let mut message = agent_notice(
+            key,
+            room,
+            seq,
+            at,
+            &reference,
+            text.to_owned(),
+            NoticeKind::CommandAnswer,
+        );
+        message.sender = Sender::User(self.user.clone());
+        message.notice = None;
+        state.insert_message(message.clone());
+        drop(state);
+        self.record([Change::MessageAdded(message.key.clone())]);
+        Some(message)
+    }
+
+    /// Stores `lines`, the answer to a request in the system Chat, as one
+    /// notice of the agent's there ([`NoticeKind::CommandAnswer`]), and
+    /// returns its key; `None` if there is no system Chat now. Nothing is
+    /// sent.
+    pub fn answer_in_system_chat(&self, lines: &[String]) -> Option<Key> {
+        let key = self.mint();
+        let mut state = self.state();
+        let room = state.system_chat.as_ref()?.key.clone();
+        let at = now_ms();
+        let seq = state.take_seq();
+        let reference = local_ref("answer", &key);
+        state.insert_message(agent_notice(
+            key.clone(),
+            room,
+            seq,
+            at,
+            &reference,
+            lines.join("\n"),
+            NoticeKind::CommandAnswer,
+        ));
+        drop(state);
+        self.record([Change::MessageAdded(key.clone())]);
+        Some(key)
+    }
+}
+
+#[cfg(test)]
+mod tests;

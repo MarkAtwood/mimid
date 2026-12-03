@@ -107,35 +107,11 @@ pub fn fold(text: &str) -> String {
     text.to_ascii_lowercase()
 }
 
-/// The domain and local part of `mimi://<domain>/u/<local>`.
-#[must_use]
-pub fn parse_user_uri(uri: &str) -> Option<(&str, &str)> {
-    let rest = uri.strip_prefix("mimi://")?;
-    let (domain, path) = rest.split_once('/')?;
-    let local = path.strip_prefix("u/")?;
-    (!domain.is_empty() && !local.is_empty() && !local.contains('/')).then_some((domain, local))
-}
-
-/// The user URI `mimi://<domain>/u/<user>` that `<user>@<domain>` stands
-/// for (docs/design/agent-frontends.md §7.15), the domain in lowercase:
-/// `None` unless `text` is one `@` between a non-empty user part without
-/// `/`, `:`, `!`, `*`, `?` or whitespace and a domain of DNS letters,
-/// digits, `-` and `.` that neither starts nor ends with `.`.
-#[must_use]
-pub fn parse_user_address(text: &str) -> Option<String> {
-    let (user, domain) = text.split_once('@')?;
-    let user_ok = !user.is_empty()
-        && !user
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "/:@!*?".contains(c));
-    let domain_ok = !domain.is_empty()
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
-        && domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    (user_ok && domain_ok).then(|| format!("mimi://{}/u/{user}", domain.to_ascii_lowercase()))
-}
+/// The user URI forms both front ends read (bead mimid-7n7n.31): the
+/// domain and local part of `mimi://<domain>/u/<local>`, and the user
+/// URI that `<user>@<domain>` stands for (docs/design/agent-frontends.md
+/// §7.15).
+pub use mimid_agent_store::service::{parse_user_address, parse_user_uri};
 
 /// How IRC shows one user.
 #[derive(Debug, Clone, PartialEq, Eq)]

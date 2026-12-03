@@ -198,12 +198,24 @@ write made keeps its JMAP id as its key.
   is the server (`identity` the provider URI `mimi://<domain>`,
   `reachable` false, no `presence`; decision mimid-1wgh.216) and sends
   its notices; adding that contact to another Chat is `forbidden`, a
-  direct Chat with it `alreadyExists`, a Message created in it
-  `forbidden` until bead mimid-7n7n.31 reads it as a command, and a
-  notice takes only local changes (decision mimid-1wgh.218). IRC shows
+  direct Chat with it `alreadyExists`, and a Message in it takes only
+  local changes (decision mimid-1wgh.218). A Message the owner creates
+  in it is a command to the agent (bead mimid-7n7n.31; the section's
+  "MAY treat such a Message as a request to the server"): the service
+  commands of §4, parsed and, where they mean the same on both front
+  ends, run by mimid-agent-store's `service` module, which IRC's
+  service nick uses too. The request stays as the owner's Message and
+  the answer is one notice of kind `commandAnswer` after it (decision
+  mimid-1wgh.222); both are local records, never sent. The commands
+  that name an IRC channel, an IRC msgid or the IRC connection answer
+  that they are IRC's (decision mimid-1wgh.220), and `password add` is
+  refused, since an answer is a stored notice that every client reads,
+  a push carries and IRC replays; AppPassword/set and the CLI make one
+  (decision mimid-1wgh.221). IRC shows
   its notices as NOTICEs from the `mimid` service nick to the user's
   nick, live and, at connect, those a login has not been shown, and as
-  the `CHATHISTORY` target `mimid` (decision mimid-1wgh.217). The user
+  the `CHATHISTORY` target `mimid` (decision mimid-1wgh.217); a request
+  written over JMAP shows there as the user's PRIVMSG to `mimid`. The user
   may destroy it over JMAP; the next notice makes a new one under new
   keys. Account-level notices stored in rooms before it existed stay
   there (Mark, 2026-12-03, 3A).
@@ -1371,7 +1383,10 @@ From docs/irc-lessons.md "Must do":
   IRC has no command for, among them `allow <nick|uri|user@domain>`,
   `deny <nick|uri|user@domain>` (§7.5), `invites`, `report #c <msgid>...
   [reason]` and `help`; the full list is the table in
-  crates/mimid-agent-irc/src/service.rs and `/msg mimid help`. The
+  crates/mimid-agent-store/src/service.rs, which says which of them the
+  JMAP system Chat takes as well (bead mimid-7n7n.31), and `/msg mimid
+  help`. The parser and the handlers of the commands both front ends
+  take live there; IRC keeps the rest. The
   `join <number>`, `create <name>` and `leave #c` that this bullet listed
   before §7 were never built, since §7 gave each to an IRC verb: JOIN of
   an unknown name hosts the room and PART leaves it (§7.1), and JOIN of
