@@ -1,0 +1,146 @@
+//! What [`crate::Store::sync`] does with a message in the user's self room
+//! (docs/design/self-room.md §4.2, §6.2, §6.3; bead mimid-7n7n.23.6).
+//!
+//! A message in a room the agent recognizes as the user's self room
+//! (`Agent::is_self_room`) never reaches the record path: no Room record
+//! and no Message record is made for it, so no front end and no dump
+//! shows it. If `[self_room] enabled` is true (`Agent::self_room_enabled`),
+//! its body is decoded ([`super::codec`]) and merged ([`super::merge`])
+//! into the store's self-state table, which the sync's save writes in the
+//! transaction that acknowledges the delivery. Otherwise it is dropped
+//! (decision mimid-1wgh.245).
+//!
+//! A self-state body in any other room is not looked at here: it goes the
+//! record path as a message whose body the device cannot render, and
+//! changes no register (§6.3).
+//!
+//! # Limitations
+//!
+//! - A merged entry changes only the table. Applying it to the records
+//!   (a block, a contact name, a read position) and the changes front
+//!   ends see is plan step 7 (bead mimid-7n7n.23.7).
+//! - Ops are taken from every self room the device is in, not only the
+//!   one `Agent::self_room` picks: the merge is per entry and does not
+//!   depend on order (§4.3, §5; decision mimid-1wgh.246). Folding the
+//!   other room into the picked one is plan step 8 (bead
+//!   mimid-7n7n.23.8).
+//! - The sender's leaf is judged as recognition judged the room's leaves
+//!   at its current epoch, not at the epoch the message was sent in.
+
+use mimi_content::Part;
+use mimid_agent_core::uri::normalized_uri;
+use mimid_agent_core::{Agent, ReceivedMessage};
+
+use super::codec::{SELF_STATE_MEDIA_TYPE, SelfState, Version};
+use crate::Store;
+
+impl Store {
+    /// Takes `message` if it came in one of the user's self rooms, and
+    /// returns whether it did: then the caller makes no record of it. A
+    /// self-state body from the user is merged into the self-state table
+    /// when the agent has `[self_room] enabled`; anything else is
+    /// dropped.
+    pub(crate) fn take_self_room_message(&self, agent: &Agent, message: &ReceivedMessage) -> bool {
+        if !agent.is_self_room(&message.room).unwrap_or(false) {
+            return false;
+        }
+        // §6.3 and §3.4 item 4: from the user's own leaf only. Recognition
+        // has every leaf name the user; this is the sender the agent
+        // authenticated.
+        if normalized_uri(&message.sender) != normalized_uri(&self.user) {
+            dropped("sender_not_user");
+            return true;
+        }
+        if !agent.self_room_enabled() {
+            dropped("self_room_disabled");
+            return true;
+        }
+        let Some(body) = self_state_body(&message.content.nested_part.part) else {
+            dropped("not_self_state");
+            return true;
+        };
+        let decoded = match SelfState::decode(body) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                // §6.2: dropped whole, logged by kind and not by content;
+                // DecodeError carries offsets and counts only.
+                tracing::warn!(
+                    name: "self_state_not_decoded",
+                    error = &error as &dyn std::error::Error,
+                    "a self-state message did not decode and was dropped"
+                );
+                return true;
+            }
+        };
+        let mut table = self.self_state();
+        let merged = match &decoded {
+            SelfState::Ops(ops) => table.apply_ops(
+                Version {
+                    accepted_at: message.accepted_at,
+                    message_id: message.message_id,
+                },
+                ops,
+            ),
+            SelfState::Snapshot(snapshot) => table.apply_snapshot(snapshot),
+        };
+        tracing::debug!(
+            name: "self_state_merged",
+            applied = merged.applied.len(),
+            stale = merged.stale,
+            below_watermark = merged.below_watermark,
+            refused_full = merged.refused_full,
+            evicted = merged.evicted,
+            "merged a self-state message"
+        );
+        true
+    }
+}
+
+/// The octets of `part` if it is the one part of a self-state message:
+/// a single part of media type [`SELF_STATE_MEDIA_TYPE`] (§6.2). Media
+/// types compare without case (RFC 2045 §5.1); none takes parameters.
+fn self_state_body(part: &Part) -> Option<&[u8]> {
+    match part {
+        Part::Single {
+            content_type,
+            content,
+        } if content_type.eq_ignore_ascii_case(SELF_STATE_MEDIA_TYPE) => Some(content),
+        _ => None,
+    }
+}
+
+/// Logs a self-room message dropped unmerged, by why.
+fn dropped(reason: &'static str) {
+    tracing::debug!(
+        name: "self_room_message_dropped",
+        reason,
+        "a message in the self room was dropped unmerged"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_single_self_state_part_is_a_body() {
+        let single = |content_type: &str| Part::Single {
+            content_type: content_type.to_owned(),
+            content: vec![0x82],
+        };
+        assert_eq!(
+            self_state_body(&single(SELF_STATE_MEDIA_TYPE)),
+            Some(&[0x82][..])
+        );
+        assert_eq!(
+            self_state_body(&single("Application/VND.mimid.Self-State+CBOR")),
+            Some(&[0x82][..])
+        );
+        assert_eq!(self_state_body(&single("text/plain")), None);
+        assert_eq!(
+            self_state_body(&single("application/vnd.mimid.self-state+cbor; x=1")),
+            None
+        );
+        assert_eq!(self_state_body(&Part::Null), None);
+    }
+}

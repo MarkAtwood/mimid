@@ -37,6 +37,9 @@
 //! cert = "/etc/ssl/chat/fullchain.pem"
 //! key = "/etc/ssl/chat/key.pem"
 //!
+//! [self_room]                             # optional; off by default
+//! enabled = false                         # the default during the build
+//!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
 //!
@@ -158,6 +161,14 @@
 //! node and, with no `owners` configured, its owner; it refuses to start
 //! if tailscaled cannot be reached, rather than quietly serving the
 //! password rules.
+//!
+//! `[self_room] enabled` has this device make, join and read the user's
+//! self room, in which the user's own devices share user-level state
+//! (docs/design/self-room.md; decision mimid-1wgh.237). It is false by
+//! default while the feature is built. Off, no self room is made or
+//! joined; one this device is already in stays hidden from every front
+//! end and its messages are dropped (decision mimid-1wgh.245). A change
+//! needs a restart.
 //!
 //! `[irc] listen_tls` adds a TLS listener for IRC on any address the user
 //! names, off by default (client-survey.md decision S1); it needs `[tls]`,
@@ -301,6 +312,10 @@ pub struct Config {
     /// off by default.
     #[serde(default)]
     pub tailnet: crate::tailnet::TailnetSetting,
+    /// The user's self room (docs/design/self-room.md); off by default
+    /// (decision mimid-1wgh.237).
+    #[serde(default)]
+    pub self_room: SelfRoomSetting,
     /// Where to export spans, log records and metrics
     /// (`mimid_telemetry::TelemetryConfig`, the same table mimid-server
     /// takes); `None`, the default, exports nothing. The agent runs on
@@ -414,6 +429,18 @@ fn is_irc_server_name(name: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// The `[self_room]` table (docs/design/self-room.md). INVENTED names
+/// (decision mimid-1wgh.237).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRoomSetting {
+    /// Whether this device makes, joins and reads the user's self room
+    /// (`mimid_agent_core::Agent::set_self_room_enabled`); false by
+    /// default.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// The `[did_webvh]` table.
@@ -675,6 +702,7 @@ impl Config {
             irc,
             tls,
             tailnet,
+            self_room,
             telemetry,
             // Not a key of the file: two configurations of the same text
             // read from different paths have not changed.
@@ -714,6 +742,7 @@ impl Config {
             ("[irc]", irc == &running.irc),
             ("[tls]", tls == &running.tls),
             ("[tailnet]", tailnet == &running.tailnet),
+            ("[self_room]", self_room == &running.self_room),
             ("[telemetry]", telemetry == &running.telemetry),
         ] {
             if !unchanged {

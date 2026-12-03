@@ -70,6 +70,10 @@
 //!   [`Sender::Agent`], once per key ([`crate::notice`]).
 //! - **Bans** ([`bans`]): every participant a room holds in its "banned"
 //!   role has one ban record, and an expired ban is lifted.
+//! - **The self room** (docs/design/self-room.md §4): the user's self
+//!   room has no record, and its messages go to
+//!   [`crate::self_state::receive`] instead of the records, so no front
+//!   end shows it.
 //! - **Rooms deleted here** ([`Store::forget_room`]; docs/design/agent-frontends.md
 //!   §7.9): while a room's tombstone is kept, no record is made for it
 //!   and its events are dropped, messages and notices included. The
@@ -800,7 +804,8 @@ impl Store {
     /// by the room's `room_name`, with its participants and roles. A
     /// person is made for each participant who is not the user and not
     /// banned. `None` for a room deleted here ([`State::is_forgotten`]),
-    /// whose events are dropped.
+    /// whose events are dropped, and for the user's self room
+    /// (`Agent::is_self_room`), which has none.
     pub(crate) fn room_for(
         &self,
         agent: &Agent,
@@ -815,6 +820,11 @@ impl Store {
             if state.is_forgotten(uri) {
                 return None;
             }
+        }
+        // The user's self room is not a conversation: no record, so no
+        // front end shows it (docs/design/self-room.md §4.1).
+        if agent.is_self_room(uri).unwrap_or(false) {
+            return None;
         }
         let name = agent.room_name(uri).ok().flatten();
         let subject = agent.room_subject(uri).ok().flatten();
@@ -977,6 +987,10 @@ impl Store {
             // A message this device sent is stored as a received one: a
             // record of it that Store::send made already has its MIMI
             // message ID, so it is not stored twice.
+            // The self room's messages go to the self-state path, never
+            // to a record (crate::self_state::receive).
+            Event::Message(message) | Event::Sent(message)
+                if self.take_self_room_message(agent, &message) => {}
             Event::Message(message) => {
                 self.store_message(agent, *message, false, prefetched, report, changes)
                     .await;

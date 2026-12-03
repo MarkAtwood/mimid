@@ -286,7 +286,7 @@ pub mod tls;
 pub mod token;
 pub mod validity;
 
-pub use config::{Config, ConfigError, Invites, IrcSetting, JmapSetting};
+pub use config::{Config, ConfigError, Invites, IrcSetting, JmapSetting, SelfRoomSetting};
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError};
 pub use http::{
     CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_UPLOAD,
