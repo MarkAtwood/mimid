@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.214",
+  "title": "Decision: which member commits pending leave proposals, and when (ranked stagger)",
+  "description": "Needed by bead mimid-1wgh.198. Settled while building it, 2026-12-03.\n\nTHE TEXT. mls-extensions-11 §6.3 says only that a member that receives a\nSelfRemove \"includes it along with any other pending Proposals when\nsending a Commit\", and that it \"already MUST send a Commit of pending\nProposals before sending new application messages\" (RFC 9420 §12.4).\nprotocol-07 §3.5 step 3: \"The next time a client attempts to commit, the\nhub requires the client to include the cached proposals.\" Nothing says\nWHEN a member should commit pending proposals that nobody else needs to,\nor WHICH member; and room-policy-04 §5's cascade, like any hub proposal,\nwaits for a member (decision mimid-1wgh.111).\n\nTHE PROBLEM. A leave (protocol-07 §3.5, plain Remove proposals) or a hub\nRemove is real only once a member commits it. mimid already had the\nremaining member with the lowest leaf commit at once. When that member\nis away, nobody commits, and every other member's sends fail (OpenMLS\nrefuses to send while proposals are pending, per RFC 9420 §12.4).\n\nREADINGS WEIGHED:\n(a) Every member commits at once. Commit storm: only the first wins the\n    epoch, the rest are refused, and each refusal costs a round trip.\n(b) Only the lowest eligible leaf commits, ever (what mimid had). No\n    storm, no liveness.\n(c) Random jitter per member. Bounded storm, no order.\n(d) Ranked stagger: the eligible members are ranked by leaf index; rank r\n    commits once the proposals have waited r x LEAVE_COMMIT_STAGGER with\n    no Commit seen, so rank 0 at once, the next only if rank 0 has not\n    committed by then.\n\nCHOSEN: (d). Eligible members exclude every leaf a pending Remove or\nSelfRemove removes and every client of a user who sent a pending\nproposal (RFC 9420 §12.2: a Commit cannot remove its committer or carry\nthe committer's own Update; protocol-07 §3.5 removes all of a leaver's\nclients). LEAVE_COMMIT_STAGGER = 10 s. A member that tried and failed\nwaits a full round (eligible count x stagger) before trying again. A\nmember whose own leave is accepted never commits again (bead\nmimid-1wgh.198 part 1: it has forgotten the next epoch).\n\nWHY 10 s: long enough that rank 0, woken by the live stream when the\nproposals are stored, has committed and the Commit reached rank 1 before\nrank 1 tries; short against the daemon's 30 s fallback sync, which is\nwhat wakes a member when nothing else does, so rank 1 commits within\nabout 10 to 40 s of the leave.\n\nINVENTED, NOT FROM SPEC: the stagger, its value and the ranking are\nmimid's. The WG question (should a member commit a pending SelfRemove\npromptly, and which one) is bead mimid-1wgh.37.122.\n\nCode: crates/mimid-agent-core/src/agent.rs LEAVE_COMMIT_STAGGER.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T10:03:57.327152236Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T10:29:34.24890755Z",
+  "closed_at": "2026-12-03T10:29:34.24890755Z",
+  "close_reason": "Settled with mimid-1wgh.198 (a42db838)",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.214",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T10:03:57.420678305Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
