@@ -114,6 +114,21 @@
 //!   room whose only other members are the user's own devices is left at
 //!   once on this device and its other devices stay. The same rule makes
 //!   another user's client commit a member's credential Update proposal.
+//! - A device whose leave the hub accepted cannot follow the group into
+//!   a later epoch (bead mimid-1wgh.198). If a Commit that keeps it is
+//!   ever ordered (mimid's hub refuses one, decision mimid-1wgh.6.5; a hub
+//!   that let an external Commit drop the Removes would not), the device
+//!   cannot read it, and stays `Leaving` until another removal it cannot
+//!   see either: it is out of the room in fact, not in name. If
+//!   forgetting fails, the hub's acceptance is not recorded and the
+//!   proposals go again at the next [`Agent::receive`].
+//! - A leave or hub proposal waits for a member to commit it: the first
+//!   eligible one at once, the next only after [`LEAVE_COMMIT_STAGGER`]
+//!   per rank, counted from when this device first saw it in that epoch,
+//!   in memory, and checked only at an [`Agent::receive`] (decision
+//!   mimid-1wgh.214). A member back from away may try a Commit the hub
+//!   refuses, because another committed first; that is logged, not an
+//!   [`Event::Problem`].
 //! - [`Event::RemovedWithoutAppDataUpdate`] names the removed client's
 //!   user from the tree before the Commit; it is not tested end to end
 //!   through a hub with a client lacking AppDataUpdate, only below the
@@ -215,9 +230,10 @@ pub mod x509;
 pub use agent::FailPoint;
 pub use agent::{
     Agent, AgentConfig, ContentOptions, Device, DidWebvhApplied, Event, ForgottenDevice,
-    HostOptions, IdentityAccepted, InviteDetails, MAX_NOTE_LEN, MAX_REACTION_LEN,
-    MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined, PendingInvite,
-    ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent, UploadedAttachment,
+    HostOptions, IdentityAccepted, InviteDetails, LEAVE_COMMIT_STAGGER, MAX_NOTE_LEN,
+    MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined,
+    PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,
+    UploadedAttachment,
 };
 pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};

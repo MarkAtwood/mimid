@@ -1,0 +1,251 @@
+//! [`Member::forget_later_epochs`]: a member whose removal is proposed
+//! and accepted, but not yet committed, cannot follow the group into any
+//! later epoch, yet still processes the Commit that removes it (bead
+//! mimid-1wgh.198).
+//!
+//! RFC 9420 §8: the next epoch's `joiner_secret` comes from this epoch's
+//! `init_secret` and the Commit's `commit_secret`. A member's Commit, with
+//! an UpdatePath or without one, needs this epoch's `init_secret`. An
+//! external Commit replaces it with one the joiner encapsulates to the
+//! epoch's external key (§8.3), and members then need the path secret,
+//! which is encrypted to their HPKE keys (§12.4.2). Each kind of Commit
+//! has its test, so each of the two deletions is shown to be needed.
+//!
+//! Oracles: bob, a member that forgot nothing, processes the same Commit
+//! and reaches the epoch its committer made, so the Commit is valid and
+//! only what the leaver forgot stops it; and the control test shows the
+//! leaver following such a Commit when it has not forgotten.
+
+#![forbid(unsafe_code)]
+
+use mimi_mls::member::{
+    ComponentOp, ExternalJoin, Incoming, Member, MemberError, PendingProposal, Sender, WelcomeJoin,
+};
+use mimi_mls::{ErrorSource, Identity, KeyPackageKind, Store};
+
+const GROUP: &[u8] = b"room-leave";
+
+fn identity(name: &[u8]) -> Identity {
+    Identity::generate(name, Store::open_in_memory().expect("in-memory store"))
+        .expect("generate identity")
+}
+
+/// No component carries state here, so any AppDataUpdate is refused.
+fn no_components(
+    component_id: u16,
+    _current: Option<&[u8]>,
+    _op: ComponentOp<'_>,
+) -> Result<Option<Vec<u8>>, ErrorSource> {
+    Err(format!("no component {component_id:#06x}").into())
+}
+
+struct Group {
+    alice: (Identity, Member),
+    bob: (Identity, Member),
+    carol: (Identity, Member),
+    /// The GroupInfo and ratchet tree of epoch 1, for an external joiner.
+    group_info: Vec<u8>,
+    tree: Vec<u8>,
+}
+
+/// alice (leaf 0), bob (leaf 1) and carol (leaf 2) at epoch 1.
+fn group() -> Group {
+    let alice = identity(b"alice");
+    let bob = identity(b"bob");
+    let carol = identity(b"carol");
+    let mut alice_group = Member::create(&alice, GROUP, &[], &[]).expect("create");
+    let packages = [
+        bob.key_package(KeyPackageKind::OneTime)
+            .expect("KeyPackage"),
+        carol
+            .key_package(KeyPackageKind::OneTime)
+            .expect("KeyPackage"),
+    ];
+    let bundle = alice_group
+        .commit(
+            &alice,
+            &[&packages[0], &packages[1]],
+            &[],
+            &[],
+            no_components,
+        )
+        .expect("add bob and carol");
+    alice_group.merge_pending_commit(&alice).expect("merge");
+    let welcome = bundle.welcome.expect("Welcome");
+    let tree = alice_group.ratchet_tree().expect("tree");
+    let join = |who: &Identity| {
+        let WelcomeJoin { member, .. } =
+            Member::join_welcome(who, &welcome, Some(&tree)).expect("join");
+        member
+    };
+    let bob_group = join(&bob);
+    let carol_group = join(&carol);
+    assert_eq!(carol_group.own_leaf_index(), 2);
+    Group {
+        alice: (alice, alice_group),
+        bob: (bob, bob_group),
+        carol: (carol, carol_group),
+        group_info: bundle.group_info,
+        tree,
+    }
+}
+
+/// carol proposes her own Remove and, with `forget`, forgets the later
+/// epochs; returns the proposal.
+fn carol_leaves(group: &mut Group, forget: bool) -> Vec<u8> {
+    let (carol, carol_group) = &mut group.carol;
+    let remove = carol_group.propose_self_remove(carol).expect("propose");
+    if forget {
+        carol_group.forget_later_epochs(carol).expect("forget");
+    }
+    remove
+}
+
+/// A Commit that does not remove carol, as a hub that let one leave out
+/// her proposal would order it. Nobody else saw her proposal.
+#[derive(Debug, Clone, Copy)]
+enum Keeping {
+    /// alice adds dave: no UpdatePath (RFC 9420 §12.4).
+    MemberWithoutPath,
+    /// alice commits no proposal at all, which needs an UpdatePath
+    /// (RFC 9420 §12.4).
+    MemberWithPath,
+    /// dave joins by external Commit (RFC 9420 §12.4.3.2).
+    External,
+}
+
+/// The Commit `kind`, which bob, who forgot nothing, follows.
+fn commit_keeping_carol(group: &mut Group, kind: Keeping) -> Vec<u8> {
+    let dave = identity(b"dave");
+    let (commit, authenticator) = match kind {
+        Keeping::MemberWithoutPath | Keeping::MemberWithPath => {
+            let (alice, alice_group) = &mut group.alice;
+            let package = dave
+                .key_package(KeyPackageKind::OneTime)
+                .expect("KeyPackage");
+            let bundle = if matches!(kind, Keeping::MemberWithPath) {
+                alice_group.commit(alice, &[], &[], &[], no_components)
+            } else {
+                alice_group.commit(alice, &[&package], &[], &[], no_components)
+            }
+            .expect("alice commits");
+            alice_group.merge_pending_commit(alice).expect("merge");
+            (bundle.commit, alice_group.epoch_authenticator().to_vec())
+        }
+        Keeping::External => {
+            let ExternalJoin {
+                member,
+                commit_bundle,
+                ..
+            } = Member::join_external(&dave, &group.group_info, Some(&group.tree))
+                .expect("dave joins");
+            (commit_bundle.commit, member.epoch_authenticator().to_vec())
+        }
+    };
+    let (bob, bob_group) = &mut group.bob;
+    bob_group
+        .process(bob, &commit, no_components)
+        .unwrap_or_else(|e| panic!("bob follows the {kind:?} Commit: {e:?}"));
+    assert_eq!(bob_group.epoch_authenticator(), authenticator);
+    commit
+}
+
+#[test]
+fn without_forgetting_a_leaver_follows_a_commit_that_keeps_it() {
+    for kind in [
+        Keeping::MemberWithoutPath,
+        Keeping::MemberWithPath,
+        Keeping::External,
+    ] {
+        let mut group = group();
+        carol_leaves(&mut group, false);
+        let commit = commit_keeping_carol(&mut group, kind);
+        let (carol, carol_group) = &mut group.carol;
+        carol_group
+            .process(carol, &commit, no_components)
+            .unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+        assert_eq!(carol_group.epoch(), 2);
+        assert_eq!(
+            carol_group.epoch_authenticator(),
+            group.bob.1.epoch_authenticator()
+        );
+    }
+}
+
+#[test]
+fn after_forgetting_no_commit_that_keeps_the_leaver_can_be_followed() {
+    for kind in [
+        Keeping::MemberWithoutPath,
+        Keeping::MemberWithPath,
+        Keeping::External,
+    ] {
+        let mut group = group();
+        carol_leaves(&mut group, true);
+        let commit = commit_keeping_carol(&mut group, kind);
+        // Also after a restart: what was forgotten is gone from the store.
+        let (carol, carol_group) = &mut group.carol;
+        let mut reloaded = Member::load(carol, carol_group.group_id()).expect("load");
+        for member in [carol_group, &mut reloaded] {
+            let result = member.process(carol, &commit, no_components);
+            assert!(
+                matches!(result, Err(MemberError::Process(_))),
+                "{kind:?}: {result:?}"
+            );
+            assert_eq!(member.epoch(), 1, "{kind:?}");
+        }
+    }
+}
+
+#[test]
+fn after_forgetting_the_commit_that_removes_the_leaver_is_processed() {
+    let mut group = group();
+    let remove = carol_leaves(&mut group, true);
+    let (alice, alice_group) = &mut group.alice;
+    assert_eq!(
+        alice_group.process(alice, &remove, no_components).unwrap(),
+        Incoming::Proposal {
+            sender: Sender::Member(2)
+        }
+    );
+    assert_eq!(
+        alice_group.pending_proposals().unwrap(),
+        [PendingProposal {
+            sender: Sender::Member(2),
+            removes: Some(2),
+        }]
+    );
+    let bundle = alice_group
+        .commit(alice, &[], &[], &[], no_components)
+        .expect("alice commits carol's Remove by reference");
+    alice_group.merge_pending_commit(alice).expect("merge");
+    let (carol, carol_group) = &mut group.carol;
+    match carol_group.process(carol, &bundle.commit, no_components) {
+        Ok(Incoming::Commit(summary)) => {
+            assert!(summary.self_removed);
+            assert_eq!(summary.removed, [2]);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn forgetting_with_a_commit_pending_is_refused() {
+    let mut group = group();
+    let (bob, bob_group) = &mut group.bob;
+    bob_group
+        .commit(bob, &[], &[], &[], no_components)
+        .expect("bob's Commit, left pending");
+    let result = bob_group.forget_later_epochs(bob);
+    assert!(matches!(result, Err(MemberError::Merge(_))), "{result:?}");
+}
+
+#[test]
+fn forgetting_with_another_identity_is_refused() {
+    let mut group = group();
+    let alice = &group.alice.0;
+    let result = group.carol.1.forget_later_epochs(alice);
+    assert!(
+        matches!(result, Err(MemberError::WrongIdentity)),
+        "{result:?}"
+    );
+}

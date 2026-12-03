@@ -137,6 +137,12 @@
 //!   becomes a resync, allowed but reported to the caller (RFC 9420
 //!   §12.4.3.2, decision mimid-1wgh.4.55). Finding the removed leaf
 //!   verifies the GroupInfo and tree a second time.
+//! - [`Member::forget_later_epochs`] overwrites the `init_secret` inside
+//!   OpenMLS's stored `GroupEpochSecrets` by its JSON shape, since
+//!   OpenMLS offers no call for it. A new OpenMLS that stores it another
+//!   way makes the call fail, and nothing is written; it is not tried with
+//!   a guess. It sends nothing: a leave stays the plain Remove proposals
+//!   of protocol-07 §3.5, not the SelfRemove of mls-extensions-11 §6.3.
 //! - The out-of-sync mark is not stored: the OpenMLS SQLite storage gives
 //!   this crate no access to its database connection. The caller persists
 //!   it and restores it with [`Member::restore_out_of_sync`] after
@@ -295,6 +301,17 @@ pub enum Sender {
     NewMemberProposal,
     /// A new member joining by external Commit.
     NewMemberCommit,
+}
+
+/// A proposal stored for the next Commit ([`Member::pending_proposals`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingProposal {
+    /// Who sent it.
+    pub sender: Sender,
+    /// The leaf it removes: a Remove's `removed` (RFC 9420 §12.1.3), or a
+    /// SelfRemove's sender (mls-extensions-11 §6.3). `None` for any
+    /// other proposal.
+    pub removes: Option<u32>,
 }
 
 /// What a merged Commit changed.
@@ -1762,6 +1779,126 @@ impl Member {
         encode(&message)
     }
 
+    /// Deletes what would let this member follow the group into any later
+    /// epoch, for a member whose removal is proposed and accepted but not
+    /// yet committed: the leave is then real at once, not only when
+    /// another member's Commit lands (bead mimid-1wgh.198).
+    ///
+    /// The next epoch's `joiner_secret` comes from an `init_secret` and the
+    /// Commit's `commit_secret` (RFC 9420 §8), so two things go:
+    ///
+    /// - This epoch's `init_secret`, which every member's Commit builds on,
+    ///   with an UpdatePath or without one (only Adds, PSKs or ReInit,
+    ///   §12.4, whose `commit_secret` is zero). OpenMLS keeps it inside a
+    ///   private type, so it is overwritten with random bytes in the
+    ///   stored state, which is then loaded again.
+    /// - The HPKE private keys of this leaf, its direct path and any
+    ///   Update this member proposed. An external Commit brings its own
+    ///   `init_secret`, encapsulated to the epoch's external key (§8.3),
+    ///   but always an UpdatePath, whose path secret is encrypted to these
+    ///   keys (§12.4.2, §12.4.3.2).
+    ///
+    /// What processing the Commit that removes this member needs stays:
+    /// the tree, the stored proposals, and the epoch's message secrets
+    /// (the `membership_key` a PublicMessage Commit is checked with; RFC
+    /// 9420 §6.2). OpenMLS stages a Commit that removes its own member
+    /// without decrypting the path. This epoch's application messages and
+    /// exported secrets also stay readable: this member already had them.
+    ///
+    /// It cannot be undone, and the member cannot usefully commit again:
+    /// any Commit it built would lead the others to an epoch it does not
+    /// share. A caller does this only once the hub has accepted the leave.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::WrongIdentity`] if `identity` does not own
+    /// this member, [`MemberError::Merge`] if a Commit of this member's is
+    /// pending (merging it would reach the next epoch), and
+    /// [`MemberError::Load`] if the stored state cannot be read, changed
+    /// or loaded again. A caller wraps this in a transaction
+    /// ([`Store::connection`](crate::Store::connection)) to undo a partial
+    /// change.
+    pub fn forget_later_epochs(&mut self, identity: &Identity) -> Result<(), MemberError> {
+        use openmls_traits::storage::StorageProvider as _;
+        self.check_identity(identity)?;
+        if self.group.pending_commit().is_some() {
+            return Err(MemberError::Merge(
+                "a Commit of this member is pending; it would reach the next epoch".into(),
+            ));
+        }
+        let provider = identity.provider();
+        let storage = provider.storage();
+        let group_id = self.group.group_id().clone();
+        let load = |e: Box<dyn std::error::Error + Send + Sync>| MemberError::Load(e);
+        storage
+            .delete_encryption_epoch_key_pairs(
+                &group_id,
+                &self.group.epoch(),
+                self.group.own_leaf_index().u32(),
+            )
+            .map_err(|e| load(e.into()))?;
+        // The key pairs of this member's own Update proposals of the
+        // epoch, which a Commit applying one encrypts its path to.
+        let own_leaf_nodes: Vec<LeafNode> = storage
+            .own_leaf_nodes(&group_id)
+            .map_err(|e| load(e.into()))?;
+        for leaf in own_leaf_nodes.iter().chain(self.group.own_leaf()) {
+            storage
+                .delete_encryption_key_pair(leaf.encryption_key())
+                .map_err(|e| load(e.into()))?;
+        }
+        storage
+            .delete_own_leaf_nodes(&group_id)
+            .map_err(|e| load(e.into()))?;
+        let mut secrets: forget::StoredEpochSecrets = storage
+            .group_epoch_secrets(&group_id)
+            .map_err(|e| load(e.into()))?
+            .ok_or_else(|| load("the group has no stored epoch secrets".into()))?;
+        forget::overwrite_init_secret(&mut secrets, |n| {
+            openmls_traits::random::OpenMlsRand::random_vec(provider.rand(), n)
+                .map_err(|e| format!("{e:?}"))
+        })
+        .map_err(|e| load(e.into()))?;
+        storage
+            .write_group_epoch_secrets(&group_id, &secrets)
+            .map_err(|e| load(e.into()))?;
+        // The group holds its epoch secrets in memory too.
+        let group = MlsGroup::load(storage, &group_id)
+            .map_err(|e| load(e.into()))?
+            .ok_or(MemberError::GroupNotFound)?;
+        let out_of_sync = self.out_of_sync.take();
+        let did_cache = std::mem::take(&mut self.did_cache);
+        *self = Self::from_group(group, identity);
+        self.out_of_sync = out_of_sync;
+        self.did_cache = did_cache;
+        Ok(())
+    }
+
+    /// The proposals stored for the next Commit, oldest first: who sent
+    /// each, and the leaf it removes, if it is a Remove (RFC 9420
+    /// §12.1.3) or a SelfRemove (mls-extensions-11 §6.3, which removes its
+    /// sender). The agent picks a committer from them (bead
+    /// mimid-1wgh.198).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MemberError::Encode`] if an external sender's index
+    /// cannot be read.
+    pub fn pending_proposals(&self) -> Result<Vec<PendingProposal>, MemberError> {
+        self.group
+            .pending_proposals()
+            .map(|queued| {
+                let sender = convert_sender(queued.sender()).map_err(MemberError::from)?;
+                let removes = match queued.proposal() {
+                    Proposal::Remove(remove) => Some(remove.removed().u32()),
+                    Proposal::SelfRemove => member_leaf(&sender).map(|leaf| leaf.u32()),
+                    _ => None,
+                };
+                Ok(PendingProposal { sender, removes })
+            })
+            .collect()
+    }
+
     /// Merges this member's pending Commit, after the hub accepted it.
     ///
     /// # Errors
@@ -3131,4 +3268,120 @@ fn encode(message: &impl Serialize) -> Result<Vec<u8>, MemberError> {
     message
         .tls_serialize_detached()
         .map_err(|e| MemberError::Encode(e.into()))
+}
+
+/// The stored `GroupEpochSecrets` as data, for
+/// [`Member::forget_later_epochs`]. OpenMLS's own type is private to it;
+/// the store keeps it as JSON (`store::JsonCodec`).
+mod forget {
+    use openmls_traits::storage::{CURRENT_VERSION, Entity, traits};
+
+    /// The fewest octets an `init_secret` has: `Nh` of the smallest hash
+    /// any ciphersuite uses (SHA-256, RFC 9420 §17.1). Fewer means the
+    /// stored shape is not the one this module knows, and nothing is
+    /// written.
+    const MIN_INIT_SECRET_LEN: usize = 32;
+
+    /// The stored `GroupEpochSecrets` as JSON data.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(transparent)]
+    pub(super) struct StoredEpochSecrets(serde_json::Value);
+
+    impl Entity<CURRENT_VERSION> for StoredEpochSecrets {}
+    impl traits::GroupEpochSecrets<CURRENT_VERSION> for StoredEpochSecrets {}
+
+    /// Replaces the octets of `secrets`' `init_secret` with as many from
+    /// `random`, keeping the shape around them.
+    ///
+    /// # Errors
+    ///
+    /// The shape is not the one OpenMLS 0.9 stores (an object with an
+    /// `init_secret` holding one array of at least
+    /// [`MIN_INIT_SECRET_LEN`] octets), or `random` fails.
+    pub(super) fn overwrite_init_secret(
+        secrets: &mut StoredEpochSecrets,
+        random: impl FnOnce(usize) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let init = secrets
+            .0
+            .get_mut("init_secret")
+            .ok_or("the stored epoch secrets have no init_secret")?;
+        let octets = octet_array(init).ok_or("the stored init_secret is not one octet array")?;
+        if octets.len() < MIN_INIT_SECRET_LEN {
+            return Err("the stored init_secret is too short".to_owned());
+        }
+        let fresh = random(octets.len())?;
+        if fresh.len() != octets.len() {
+            return Err("too few random octets".to_owned());
+        }
+        for (slot, octet) in octets.iter_mut().zip(fresh) {
+            *slot = serde_json::Value::from(octet);
+        }
+        Ok(())
+    }
+
+    /// The one array of octets inside `value`, through any objects of one
+    /// field (`{"secret":{"value":{"vec":[...]}}}`); `None` for any other
+    /// shape.
+    fn octet_array(value: &mut serde_json::Value) -> Option<&mut Vec<serde_json::Value>> {
+        match value {
+            serde_json::Value::Array(items)
+                if items
+                    .iter()
+                    .all(|item| item.as_u64().is_some_and(|n| n <= 0xff)) =>
+            {
+                Some(items)
+            }
+            serde_json::Value::Object(fields) if fields.len() == 1 => {
+                fields.values_mut().next().and_then(octet_array)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `n` octets of `octet`, as JSON numbers.
+        fn octets(octet: u16, n: usize) -> serde_json::Value {
+            serde_json::Value::from(vec![octet; n])
+        }
+
+        fn secrets(init: serde_json::Value) -> StoredEpochSecrets {
+            StoredEpochSecrets(serde_json::json!({
+                "init_secret": init,
+                "exporter_secret": {"secret": {"value": {"vec": [1, 2, 3]}}},
+            }))
+        }
+
+        #[test]
+        fn the_init_secret_octets_are_replaced_and_nothing_else() {
+            let mut stored =
+                secrets(serde_json::json!({"secret": {"value": {"vec": octets(7, 32)}}}));
+            overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).unwrap();
+            assert_eq!(
+                stored.0,
+                serde_json::json!({
+                    "init_secret": {"secret": {"value": {"vec": octets(9, 32)}}},
+                    "exporter_secret": {"secret": {"value": {"vec": [1, 2, 3]}}},
+                })
+            );
+        }
+
+        #[test]
+        fn an_unknown_shape_is_refused() {
+            for init in [
+                serde_json::json!({"secret": {"value": {"vec": octets(7, 31)}}}),
+                serde_json::json!({"a": octets(7, 32), "b": octets(7, 32)}),
+                serde_json::json!({"secret": {"value": {"vec": octets(256, 32)}}}),
+                serde_json::json!("secret"),
+            ] {
+                let mut stored = secrets(init);
+                assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+            }
+            let mut stored = StoredEpochSecrets(serde_json::json!({}));
+            assert!(overwrite_init_secret(&mut stored, |n| Ok(vec![9; n])).is_err());
+        }
+    }
 }

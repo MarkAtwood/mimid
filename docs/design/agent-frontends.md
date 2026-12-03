@@ -848,7 +848,9 @@ step runs the full check list in AGENTS.md before its commit.
      agent's commit. The journal stays, as the hand-off between the two
      transactions.
    - A leave this agent commits from inside a Message (the lowest
-     remaining leaf commits a member's leave proposals) is sent between
+     eligible leaf commits a member's or the hub's proposals at once;
+     the next ones, in turn, at the end of a receive, decision
+     mimid-1wgh.214) is sent between
      two transactions: the first ends with the Message's position
      (`in_progress`: the Message and how many of its FanoutMessages are
      handled), the Commit goes to the server and merges, and a restart

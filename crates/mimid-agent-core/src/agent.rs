@@ -105,6 +105,14 @@ const MEMBER_ROLE_NAME: &str = "member";
 /// SPEC.
 pub const MAX_TEXT_LEN: usize = 16 * 1024;
 const TEXT_PLAIN: &str = "text/plain;charset=utf-8";
+/// How long each member waits after the one before it to commit another
+/// member's pending proposals, a leave's or the hub's (bead
+/// mimid-1wgh.198): the eligible members are ranked by leaf index, rank 0
+/// commits at once, and rank `r` once they have waited `r` times this
+/// with no Commit seen. One member commits, not all of them, unless the
+/// earlier ones are away. INVENTED, NOT FROM SPEC; decision
+/// mimid-1wgh.214.
+pub const LEAVE_COMMIT_STAGGER: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What [`Agent::open`] needs.
 #[derive(Debug, Clone)]
@@ -872,9 +880,16 @@ pub struct Agent {
     members: BTreeMap<String, Member>,
     /// [`AgentConfig::full_tree_hubs`], lowercase.
     full_tree_hubs: std::collections::BTreeSet<String>,
-    /// The room and leaf of a member whose leave proposals are stored and
-    /// not yet committed.
-    deferred_leaver: Option<(String, u32)>,
+    /// A room whose proposals from another member or the hub are stored
+    /// and not yet committed ([`Agent::maybe_commit_waiting`]).
+    deferred_commit: Option<String>,
+    /// Per room with proposals waiting for another member's Commit, when
+    /// this device commits them if nobody has (decision mimid-1wgh.214).
+    /// In memory: after a restart the wait starts again.
+    commit_waits: BTreeMap<String, CommitWait>,
+    /// [`LEAVE_COMMIT_STAGGER`], shorter in tests
+    /// ([`Agent::set_leave_commit_stagger`]).
+    leave_commit_stagger: std::time::Duration,
     /// [`AgentConfig::did_webvh`].
     did_webvh: DidWebvhConfig,
     /// Rooms [`Agent::join_own_rooms`] does not try again until a restart
@@ -1060,7 +1075,9 @@ impl Agent {
                 .iter()
                 .map(|d| d.to_ascii_lowercase())
                 .collect(),
-            deferred_leaver: None,
+            deferred_commit: None,
+            commit_waits: BTreeMap::new(),
+            leave_commit_stagger: LEAVE_COMMIT_STAGGER,
             did_webvh: config.did_webvh.clone(),
             not_joinable: std::collections::BTreeSet::new(),
             chats: None,
@@ -3922,8 +3939,14 @@ impl Agent {
     /// `canRemoveSelf`: "MUST simultaneously propose to remove all of its
     /// remaining clients"; bead mimid-pv2k), and the participant-list
     /// update removing this user, sent together as proposals. The user
-    /// leaves on every device. The room is `Leaving` until another user's
-    /// member commits them ([`Event::Left`]); if this user is the last
+    /// leaves on every device. The proposals are RFC 9420 Removes, as
+    /// protocol-07 §3.5 says, not mls-extensions-11 §6.3 SelfRemoves. The
+    /// room is `Leaving` until another user's member commits them
+    /// ([`Event::Left`]; decision mimid-1wgh.214 says which member, and
+    /// when). From the hub's acceptance on, this device cannot follow the
+    /// group into a later epoch (bead mimid-1wgh.198;
+    /// [`Member::forget_later_epochs`]): the leave is real then, and only
+    /// the Commit that removes it can still be read. If this user is the last
     /// participant the room is left at once, and, since no Commit will
     /// ever remove the account, its Chat is unbound then
     /// (binary-live-stream.md Section 8.1; a failed `Unbind` is sent
@@ -4603,8 +4626,11 @@ impl Agent {
 
     /// Reads what the server stored since the last poll and handles it:
     /// Welcomes become invites, Commits and proposals change the groups,
-    /// application messages are decrypted. A member's leave proposals are
-    /// committed by the remaining member with the lowest leaf index. A
+    /// application messages are decrypted. A member's leave proposals, or
+    /// the hub's, are committed by the remaining member with the lowest
+    /// leaf index at once, or by the next one after
+    /// [`LEAVE_COMMIT_STAGGER`] per rank if nobody has (decision
+    /// mimid-1wgh.214). A
     /// Welcome that came without its ratchet tree (`distributionService`)
     /// becomes an invite once the tree is fetched from the room's hub,
     /// after the Messages are handled (decision mimid-1wgh.81).
@@ -4709,22 +4735,30 @@ impl Agent {
             };
             // A leave Commit goes to the server between two transactions,
             // never inside one.
-            while let Some((room, leaf, handled)) = handling.in_scope(|| {
+            while let Some((room, handled)) = handling.in_scope(|| {
                 let _timed = crate::latency::MLS_HANDLE.start();
                 self.in_transaction(|agent| agent.handle_message(id, chat, body, from))
             })? {
                 let mut events = Vec::new();
-                self.maybe_commit_leave(&room, leaf, &mut events).await;
+                self.maybe_commit_waiting(&room, &mut events).await;
                 self.deliver(events);
                 self.save()?;
                 from = handled;
             }
         }
         // A leave stored outside a proposal bundle (a join's replay).
-        if let Some((room, leaf)) = self.deferred_leaver.take() {
+        if let Some(room) = self.deferred_commit.take() {
             let mut events = Vec::new();
-            self.maybe_commit_leave(&room, leaf, &mut events).await;
+            self.maybe_commit_waiting(&room, &mut events).await;
             self.deliver(events);
+        }
+        // Proposals the member ranked before this one has not committed
+        // (decision mimid-1wgh.214).
+        let mut events = Vec::new();
+        self.commit_overdue(&mut events).await;
+        if !events.is_empty() {
+            self.deliver(events);
+            self.save()?;
         }
         self.send_unbinds().await?;
         self.fetch_trees().await?;
@@ -4753,17 +4787,17 @@ impl Agent {
 
     /// Handles server Message `id` (`body`) from its FanoutMessage number
     /// `from` on, inside the caller's transaction: its events go to the
-    /// journal and it is marked handled. When a proposal makes this agent
-    /// commit a leave, it stops there: the events so far are journaled,
-    /// the position is kept in the state, and it returns the room and leaf
-    /// of the leave and how many FanoutMessages are handled.
+    /// journal and it is marked handled. When proposals may make this agent
+    /// commit them, it stops there: the events so far are journaled, the
+    /// position is kept in the state, and it returns the room and how many
+    /// FanoutMessages are handled.
     fn handle_message(
         &mut self,
         id: &str,
         chat: &str,
         body: &[u8],
         from: usize,
-    ) -> Result<Option<(String, u32, usize)>, AgentError> {
+    ) -> Result<Option<(String, usize)>, AgentError> {
         let mut events = Vec::new();
         // This device's own message or handshake: by the id the provider
         // named when it accepted it (findings log F18), in the Chat bound
@@ -4775,13 +4809,11 @@ impl Agent {
             match FanoutMessage::decode_all(body) {
                 Ok(fanouts) if !fanouts.is_empty() => {
                     for (i, fanout) in fanouts.into_iter().enumerate().skip(from) {
-                        if let Some((room, leaf)) =
-                            self.incoming(fanout, chat_room.clone(), &mut events)
-                        {
+                        if let Some(room) = self.incoming(fanout, chat_room.clone(), &mut events) {
                             self.deliver(events);
                             self.state.in_progress = Some((id.to_owned(), i + 1));
                             self.save()?;
-                            return Ok(Some((room, leaf, i + 1)));
+                            return Ok(Some((room, i + 1)));
                         }
                     }
                 }
@@ -4887,6 +4919,16 @@ impl Agent {
     #[doc(hidden)]
     pub fn fail_next(&mut self, point: FailPoint) {
         self.fail_point = Some(point);
+    }
+
+    /// Test only: sets the stagger between the members that commit a
+    /// leave in turn, [`LEAVE_COMMIT_STAGGER`] by default (decision
+    /// mimid-1wgh.214), so a test need not wait 10 s (feature
+    /// `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn set_leave_commit_stagger(&mut self, stagger: std::time::Duration) {
+        self.leave_commit_stagger = stagger;
     }
 
     /// The media secret of room `room` for the epoch its MLS group is in:
@@ -5079,7 +5121,7 @@ impl Agent {
     fn roll_back(&mut self) {
         let _ = self.connection().execute_batch("ROLLBACK");
         self.undelivered.clear();
-        self.deferred_leaver = None;
+        self.deferred_commit = None;
         match crate::state::read(self.connection(), &self.me) {
             Ok(state) => self.state = state,
             Err(why) => tracing::error!(
@@ -5488,6 +5530,23 @@ impl Agent {
                 {
                     r.status = RoomStatus::Leaving;
                     self.withdraw(room);
+                    self.commit_waits.remove(room);
+                    // The leave is real now, not when a member commits it
+                    // (bead mimid-1wgh.198): this device forgets what
+                    // would let it follow the group into a later epoch, in
+                    // this transaction. It keeps what processing the
+                    // Commit that removes it needs (Member::
+                    // forget_later_epochs). Not before the hub's answer: a
+                    // refused leave leaves the room active, and a device
+                    // that had forgotten could no longer follow it. No
+                    // Commit of this device's can be pending (OpenMLS
+                    // refuses proposals while one is), so the outbox
+                    // holds nothing that needs the next epoch.
+                    if !*alone && let Some(member) = self.members.get_mut(room) {
+                        member
+                            .forget_later_epochs(&self.identity)
+                            .map_err(|e| AgentError::mls("forgetting the later epochs", e))?;
+                    }
                     if *alone {
                         self.finish_leaving(room);
                         // binary-live-stream.md Section 8.1: no member is
@@ -5617,16 +5676,16 @@ impl Agent {
     }
 
     /// Handles one FanoutMessage, stored in a Chat bound to `chat_room`
-    /// if the server named one. Returns the room and leaf of a leave
-    /// this agent is to commit, when the proposals of a Proposal fanout
-    /// call for one ([`Agent::maybe_commit_leave`]): the caller sends that
-    /// Commit outside its transaction.
+    /// if the server named one. Returns the room whose stored proposals
+    /// this agent may have to commit, after a Proposal fanout
+    /// ([`Agent::maybe_commit_waiting`]): the caller sends that Commit
+    /// outside its transaction.
     fn incoming(
         &mut self,
         fanout: FanoutMessage,
         chat_room: Option<String>,
         events: &mut Vec<Event>,
-    ) -> Option<(String, u32)> {
+    ) -> Option<String> {
         match fanout.event {
             FanoutEvent::Application { message, frank } => {
                 self.incoming_mls(&message, fanout.timestamp, frank.as_ref(), events);
@@ -5642,7 +5701,7 @@ impl Agent {
                 for proposal in &more_proposals {
                     self.incoming_mls(proposal, fanout.timestamp, None, events);
                 }
-                return self.deferred_leaver.take();
+                return self.deferred_commit.take();
             }
             FanoutEvent::Welcome {
                 message,
@@ -6050,15 +6109,17 @@ impl Agent {
                     room: room.clone(),
                     sender: name,
                 });
-                if let Sender::Member(leaf) = sender {
-                    // Taken as a §3.5 leave: the proposals a member sends
-                    // here are its own Remove and participant-list update,
-                    // or an Update carrying a new did_webvh credential it
-                    // could not commit (bead mimid-1wgh.4.81.28); either
-                    // way the lowest other leaf commits them. Committed
-                    // once the FanoutMessage's proposals are all stored, or
-                    // at the end of the poll.
-                    self.deferred_leaver = Some((room, leaf));
+                if matches!(sender, Sender::Member(_) | Sender::External(_)) {
+                    // The proposals a member sends here are a §3.5 leave
+                    // (its Removes and participant-list update) or an
+                    // Update carrying a new did_webvh credential it could
+                    // not commit (bead mimid-1wgh.4.81.28); the hub's are
+                    // an operator's removal or room-policy-04 §5's cascade
+                    // (decision mimid-1wgh.111). Either way the first
+                    // eligible member commits them, once the
+                    // FanoutMessage's proposals are all stored or at the
+                    // end of the poll (decision mimid-1wgh.214).
+                    self.deferred_commit = Some(room);
                 }
             }
             Ok(Incoming::Commit(summary)) => {
@@ -6140,36 +6201,81 @@ impl Agent {
         })
     }
 
-    /// The remaining member with the lowest leaf index commits a member's
-    /// leave proposals by reference, adding nothing of its own (a hub may
-    /// count a change of the committer's as a second change). A client of
-    /// the leaver's user is not a candidate: a leave removes all of them
-    /// (bead mimid-pv2k), and a Commit cannot remove its committer
-    /// (RFC 9420 §12.4).
-    async fn maybe_commit_leave(&mut self, room: &str, leaver: u32, events: &mut Vec<Event>) {
-        let Some(member) = self.members.get(room) else {
-            return;
-        };
-        let clients = leaf_users(member);
-        let leaving_user = clients
-            .iter()
-            .find(|client| client.leaf == leaver)
-            .map(|client| normalized_uri(&client.user));
-        let committer = clients
-            .iter()
-            .filter(|client| {
-                client.leaf != leaver
-                    && leaving_user
-                        .as_ref()
-                        .is_none_or(|user| *user != normalized_uri(&client.user))
-            })
-            .map(|client| client.leaf)
-            .min();
-        if committer != Some(member.own_leaf_index()) {
-            return;
+    /// Commits `room`'s stored proposals from another member or the hub at
+    /// once if this device is the first eligible committer
+    /// ([`commit_rank`]); a later one waits for [`Agent::commit_overdue`]
+    /// (decision mimid-1wgh.214).
+    async fn maybe_commit_waiting(&mut self, room: &str, events: &mut Vec<Event>) {
+        if let Some((0, eligible)) = self.waiting_rank(room) {
+            self.commit_waiting(room, eligible, events).await;
         }
+    }
+
+    /// Commits the stored proposals of each room whose turn has come for
+    /// this device: the proposals have waited its rank times
+    /// [`LEAVE_COMMIT_STAGGER`] since it first saw them in this epoch, and
+    /// nobody has committed them (decision mimid-1wgh.214). The wait is
+    /// kept in memory and starts again after a restart.
+    async fn commit_overdue(&mut self, events: &mut Vec<Event>) {
+        let rooms: Vec<String> = self.members.keys().cloned().collect();
+        let now = std::time::Instant::now();
+        for room in rooms {
+            let (Some((rank, eligible)), Some(epoch)) = (
+                self.waiting_rank(&room),
+                self.members.get(&room).map(Member::epoch),
+            ) else {
+                self.commit_waits.remove(&room);
+                continue;
+            };
+            let stagger = self.leave_commit_stagger;
+            let wait = self
+                .commit_waits
+                .entry(room.clone())
+                .and_modify(|wait| {
+                    if wait.epoch != epoch {
+                        *wait = CommitWait::new(epoch, now, stagger, rank);
+                    }
+                })
+                .or_insert_with(|| CommitWait::new(epoch, now, stagger, rank));
+            if now >= wait.due {
+                self.commit_waiting(&room, eligible, events).await;
+            }
+        }
+        let members = &self.members;
+        self.commit_waits
+            .retain(|room, _| members.contains_key(room));
+    }
+
+    /// This device's rank among the eligible committers of `room`'s stored
+    /// proposals and how many there are ([`commit_rank`]); `None` when it
+    /// is not to commit them: no proposals, not eligible, the room not
+    /// active (a member whose leave is accepted never commits again; bead
+    /// mimid-1wgh.198), the group out of sync, or an update of this
+    /// device's for the room still in the outbox.
+    fn waiting_rank(&self, room: &str) -> Option<(usize, usize)> {
+        if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return None;
+        }
+        let member = self.members.get(room)?;
+        if member.out_of_sync().is_some() {
+            return None;
+        }
+        let rank = commit_rank(member)?;
+        let queued = outbox::all(self.connection())
+            .map(|entries| entries.iter().any(|entry| entry.room == room))
+            .unwrap_or(true);
+        (!queued).then_some(rank)
+    }
+
+    /// Commits `room`'s stored proposals by reference, adding nothing of
+    /// its own (a hub may count a change of the committer's as a second
+    /// change). After a failure this device waits a full round, `eligible`
+    /// times the stagger, before it tries again.
+    async fn commit_waiting(&mut self, room: &str, eligible: usize, events: &mut Vec<Event>) {
+        let epoch = self.members.get(room).map_or(0, Member::epoch);
         match self.commit(room, &[], &[], &[], "leave").await {
             Ok(()) => {
+                self.commit_waits.remove(room);
                 let participants = self
                     .members
                     .get(room)
@@ -6186,12 +6292,107 @@ impl Agent {
                     committer: Some(self.me.clone()),
                 });
             }
-            Err(e) => events.push(Event::Problem {
-                room: Some(room.to_owned()),
-                description: format!("committing a leave: {e}"),
-            }),
+            Err(e) => {
+                self.commit_waits.insert(
+                    room.to_owned(),
+                    CommitWait::new(
+                        epoch,
+                        std::time::Instant::now(),
+                        self.leave_commit_stagger,
+                        eligible,
+                    ),
+                );
+                // A refusal is what a member back from away gets when one
+                // ranked after it committed first, and the Commit that did
+                // is among the Messages it has yet to read: nothing for
+                // the user.
+                if matches!(e, AgentError::Refused { .. }) {
+                    tracing::info!(
+                        name: "leave_commit_refused",
+                        room_id = room,
+                        error = &e as &dyn std::error::Error,
+                        "the hub refused a Commit of waiting proposals; trying again later"
+                    );
+                } else {
+                    events.push(Event::Problem {
+                        room: Some(room.to_owned()),
+                        description: format!("committing a leave: {e}"),
+                    });
+                }
+            }
         }
     }
+}
+
+/// When this device commits a room's waiting proposals if nobody has
+/// ([`Agent::commit_overdue`]).
+#[derive(Debug, Clone, Copy)]
+struct CommitWait {
+    /// The epoch the proposals are for; a Commit moves it, and the wait
+    /// starts again for whatever is stored then.
+    epoch: u64,
+    due: std::time::Instant,
+}
+
+impl CommitWait {
+    /// Due `turns` times `stagger` after `now`.
+    fn new(
+        epoch: u64,
+        now: std::time::Instant,
+        stagger: std::time::Duration,
+        turns: usize,
+    ) -> Self {
+        let turns = u32::try_from(turns).unwrap_or(u32::MAX);
+        Self {
+            epoch,
+            due: now + stagger.saturating_mul(turns),
+        }
+    }
+}
+
+/// This client's rank among the members eligible to commit `member`'s
+/// stored proposals, by leaf index, and how many are eligible; `None` if
+/// none are stored or this client is not eligible (decision
+/// mimid-1wgh.214). Not eligible: a leaf a stored Remove or SelfRemove
+/// removes (RFC 9420 §12.2: a Commit cannot remove its committer), and
+/// every client of a user who sent a stored proposal (§12.2: nor carry
+/// the committer's own Update; protocol-07 §3.5 removes all of a
+/// leaver's clients, bead mimid-pv2k).
+fn commit_rank(member: &Member) -> Option<(usize, usize)> {
+    let pending = member.pending_proposals().ok()?;
+    if pending.is_empty() {
+        return None;
+    }
+    let clients = leaf_users(member);
+    let user_of = |leaf: u32| {
+        clients
+            .iter()
+            .find(|client| client.leaf == leaf)
+            .map(|client| normalized_uri(&client.user).into_owned())
+    };
+    let proposers: std::collections::BTreeSet<String> = pending
+        .iter()
+        .filter_map(|proposal| match proposal.sender {
+            Sender::Member(leaf) => user_of(leaf),
+            _ => None,
+        })
+        .collect();
+    let removed: std::collections::BTreeSet<u32> = pending
+        .iter()
+        .filter_map(|proposal| proposal.removes)
+        .collect();
+    let mut eligible: Vec<u32> = clients
+        .iter()
+        .filter(|client| {
+            !removed.contains(&client.leaf)
+                && !proposers.contains(normalized_uri(&client.user).as_ref())
+        })
+        .map(|client| client.leaf)
+        .collect();
+    eligible.sort_unstable();
+    let own = member.own_leaf_index();
+    let rank = eligible.iter().position(|leaf| *leaf == own)?;
+    Some((rank, eligible.len()))
 }
 
 /// The user of each leaf in `leaves`, from `clients` (the leaves before
