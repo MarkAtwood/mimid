@@ -1,0 +1,7 @@
+{
+  "id": "1796267568139036932-1",
+  "issue_id": "mimid-7n7n.12",
+  "author": "Mark Atwood",
+  "text": "From Telegram (mimid-7n7n.7): a second one-to-one conversation with one peer (Telegram's secret chat: device-bound, multi_device false) can only be a MIMI room as a parent-dependent fixed room under the DM, since room-policy-04 §5 allows one fixed room per participant set and decision mimid-1wgh.110 leaves parent-dependent rooms out of that count. Under today's test it would show as a call, and sync.rs:540-551 would accept it with no prompt, where Telegram requires the peer to be asked (core.telegram.org/api/end-to-end: 'must be prompted to accept or reject'). A second case for a call marker that is not 'has a parent'.",
+  "created_at": "2026-12-03T03:12:48.139036932Z"
+}

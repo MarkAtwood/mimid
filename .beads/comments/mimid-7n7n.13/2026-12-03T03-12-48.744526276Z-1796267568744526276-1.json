@@ -1,0 +1,7 @@
+{
+  "id": "1796267568744526276-1",
+  "issue_id": "mimid-7n7n.13",
+  "author": "Mark Atwood",
+  "text": "From Telegram (mimid-7n7n.7): a broadcast room (channel, gigagroup) is one where the user's own role lacks canSendMessage. A front end can only show that (IRC +m or no voice, a read-only JMAP Chat) if the record keeps capabilities: today a user without canSendMessage is offered a send box and learns at the hub's notAllowed (hub/submit.rs:228). Another reason to keep role_capabilities in the record.",
+  "created_at": "2026-12-03T03:12:48.744526276Z"
+}
