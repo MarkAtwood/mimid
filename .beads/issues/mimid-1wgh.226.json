@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.226",
+  "title": "Read sharing over the self room is off by default",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §7.2; bead mimid-7n7n.23. Mark 2026-12-03 (self-room decision 3c) chose B over A (on by default, with READ_SYNC_DELAY coalescing and padding) and C (on, no delay): [self_room] share_reads defaults to false. Why: the provider today learns nothing about when the user reads (mimid sends no read receipts); off by default keeps that. Coalescing and padding still apply when a user turns it on. Blocks and contact names sync regardless. Cost accepted: for a user who leaves the default, decision mimid-1wgh.225 (read on any device expires everywhere) does not apply, and view-once copies stay on that user's other devices until read there; the docs and the option's description must say so.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T18:52:59.552050344Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T18:53:05.714487581Z",
+  "closed_at": "2026-12-03T18:53:05.714487581Z",
+  "close_reason": "Mark 2026-12-03 chose B.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.226",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T18:52:59.595960842Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
