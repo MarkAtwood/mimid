@@ -27,7 +27,9 @@ use std::sync::Arc;
 
 use mimid_agent_core::mls_didwebvh::PublicKey;
 use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
-use mimid_agent_core::{Agent, AgentConfig, AgentError, DidWebvhConfig, Event, HostOptions};
+use mimid_agent_core::{
+    Agent, AgentConfig, AgentError, DidWebvhConfig, Event, HostOptions, SenderBinding,
+};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -494,4 +496,104 @@ async fn a_contact_pinned_to_an_scid_cannot_be_added_with_a_basic_credential() {
         "{refused:?}"
     );
     assert_eq!(bob.participants(&second).unwrap(), [BOB]);
+}
+
+/// docs/design/identity-trust.md §4.1 (bead mimid-7n7n.10.3): each
+/// received message carries its sending leaf's signature key and that
+/// leaf's binding. bob pins alice's SCID through a1 in one room; a1's
+/// message is `DidWebvh`, bob's to a1 is `Basic`; then a3, a device of
+/// alice's under another log and so another SCID, hosts a second room
+/// with bob, and its message is `DidWebvhChanged` against the pin, which
+/// the message does not move.
+#[tokio::test]
+async fn a_received_message_carries_its_sender_key_and_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut a1 = agent(&server, ALICE, dir.path(), "a1", DidWebvhConfig::default()).await;
+    let mut bob = agent(&server, BOB, dir.path(), "bob", DidWebvhConfig::default()).await;
+    let controller = Controller::create(&[key(&a1)]);
+    let scid = controller.log.verified().scid().to_owned();
+    let did = controller.log.verified().head_did().to_owned();
+    a1.use_did_webvh_credential(controller.log.credential().unwrap())
+        .await
+        .unwrap();
+    a1.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(2).await.unwrap();
+
+    let one = bob.host_room(&HostOptions::named("one")).await.unwrap();
+    bob.invite(&one, ALICE).await.unwrap();
+    assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
+    let number = poll_until(&mut a1, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    assert_eq!(a1.join(number).unwrap(), one);
+
+    // (b) A did:webvh leaf whose SCID is the pinned one.
+    a1.send_text(&one, "from a1").await.unwrap();
+    let got = poll_until(&mut bob, &server, |e| match e {
+        Event::Message(m) if m.room == one => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.sender_key, a1.signature_public_key());
+    assert_eq!(
+        got.sender_binding,
+        Some(SenderBinding::DidWebvh {
+            scid: scid.clone(),
+            did: Some(did),
+        })
+    );
+    // The listing says the same of the leaf.
+    let listed = bob
+        .clients(&one)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.signature_key == a1.signature_public_key())
+        .unwrap();
+    assert_eq!(Some(listed.binding), got.sender_binding);
+
+    // (a) A BasicCredential leaf of a user with no pin.
+    bob.send_text(&one, "from bob").await.unwrap();
+    let got = poll_until(&mut a1, &server, |e| match e {
+        Event::Message(m) if m.sender == BOB => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.sender_key, bob.signature_public_key());
+    assert_eq!(got.sender_binding, Some(SenderBinding::Basic));
+
+    // (c) A did:webvh leaf whose SCID is not the pinned one.
+    let mut a3 = agent(&server, ALICE, dir.path(), "a3", DidWebvhConfig::default()).await;
+    let other = Controller::create(&[key(&a3)]);
+    let other_scid = other.log.verified().scid().to_owned();
+    assert_ne!(other_scid, scid);
+    a3.use_did_webvh_credential(other.log.credential().unwrap())
+        .await
+        .unwrap();
+    let two = a3.host_room(&HostOptions::named("two")).await.unwrap();
+    a3.invite(&two, BOB).await.unwrap();
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    assert_eq!(bob.join(number).unwrap(), two);
+    a3.send_text(&two, "from a3").await.unwrap();
+    let got = poll_until(&mut bob, &server, |e| match e {
+        Event::Message(m) if m.room == two => Some(m.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(got.sender, ALICE);
+    assert_eq!(got.sender_key, a3.signature_public_key());
+    assert_eq!(
+        got.sender_binding,
+        Some(SenderBinding::DidWebvhChanged {
+            scid: Some(other_scid),
+            pinned: scid.clone(),
+        })
+    );
+    assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
 }

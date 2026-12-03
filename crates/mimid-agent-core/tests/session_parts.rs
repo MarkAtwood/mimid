@@ -23,6 +23,8 @@ fn received(content: MimiContent) -> ReceivedMessage {
         content,
         text: None,
         frank: None,
+        sender_key: Vec::new(),
+        sender_binding: None,
     }
 }
 

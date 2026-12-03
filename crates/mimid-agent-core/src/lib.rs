@@ -188,6 +188,7 @@
 mod agent;
 pub mod asset;
 pub mod backoff;
+pub mod binding;
 pub mod call_signal;
 pub mod didwebvh;
 mod error;
@@ -215,6 +216,7 @@ pub use agent::{
     MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage,
     ReportOutcome, ReportedMessage, RoomInfo, Sent, UploadedAttachment,
 };
+pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
 pub use didwebvh::{DidWebvhConfig, RoomClient};
 pub use error::{AgentError, Source};
