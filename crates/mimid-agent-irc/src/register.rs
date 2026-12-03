@@ -524,7 +524,8 @@ impl Session {
         self.burst();
     }
 
-    /// 001 to 005, 900, 422, then the rooms and the invites.
+    /// 001 to 005, 900, 422, then the rooms and the invites, then the
+    /// system Chat's notices this login has not been shown.
     fn burst(&mut self) {
         let me = self.shared.names().own().clone();
         self.me = Some(me.clone());
@@ -599,6 +600,9 @@ impl Session {
         self.feed = Some(store.subscribe());
         self.mark = store.last_seq();
         self.show_all();
+        // What the system Chat holds that this login has not been shown
+        // (crate::system; decision mimid-1wgh.217).
+        self.replay_system_notices();
     }
 }
 

@@ -225,15 +225,12 @@ fn key_of(agent: &Agent) -> String {
     client_id(agent.signature_public_key()).to_string()
 }
 
-/// `store`'s notices of `kind`'s variant: (room URI, the notice, its text).
-/// The URI of the room an account-level notice of `store`'s goes into
-/// now (`notice::notice_room`; bead mimid-7n7n.28).
-fn latest_room(store: &Store) -> String {
-    let state = store.state();
-    let key = mimid_agent_store::notice::notice_room(&state).expect("a room");
-    state.rooms[&key].uri.clone()
-}
+/// Where [`notices`] says a notice of the system Chat is: an
+/// account-level notice goes there (bead mimid-7n7n.28, step 2).
+const SYSTEM: &str = "the system Chat";
 
+/// `store`'s notices of `kind`'s variant: (room URI, or [`SYSTEM`], the
+/// notice, its text).
 fn notices(store: &Store, which: fn(&NoticeKind) -> bool) -> Vec<(String, NoticeKind, String)> {
     let state = store.state();
     state
@@ -242,11 +239,12 @@ fn notices(store: &Store, which: fn(&NoticeKind) -> bool) -> Vec<(String, Notice
         .filter_map(|m| {
             let kind = m.notice.as_ref().filter(|k| which(k))?;
             assert_eq!(m.sender, Sender::Agent);
-            Some((
-                state.rooms[&m.room].uri.clone(),
-                kind.clone(),
-                m.body.clone(),
-            ))
+            let place = if state.is_system_chat(&m.room) {
+                SYSTEM.to_owned()
+            } else {
+                state.rooms[&m.room].uri.clone()
+            };
+            Some((place, kind.clone(), m.body.clone()))
         })
         .collect()
 }
@@ -277,7 +275,7 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
     assert_eq!(first.sender_trust, Some(SenderTrust::Provider));
 
     // A one-to-one room. A verification notice is account-level (bead
-    // mimid-7n7n.28): one, in the most recently active room.
+    // mimid-7n7n.28): one, in the system Chat.
     a1.publish_key_packages(1).await.unwrap();
     let (_direct, made) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
     assert!(made);
@@ -302,7 +300,7 @@ async fn a_verified_persons_new_basic_device_is_unverified_and_snapshots_stay() 
         matches!(k, NoticeKind::VerificationChanged { .. })
     });
     assert_eq!(verified.len(), 1, "{verified:#?}");
-    assert_eq!(verified[0].0, latest_room(&bob));
+    assert_eq!(verified[0].0, SYSTEM);
     assert_eq!(
         verified[0].1,
         NoticeKind::VerificationChanged {
@@ -482,7 +480,7 @@ async fn an_accepted_downgrade_warns_and_the_next_sync_rebinds() {
     let warned = notices(&bob, |k| matches!(k, NoticeKind::IdentityAccepted { .. }));
     assert_eq!(warned.len(), 1, "{warned:#?}");
     let (room, kind, text) = &warned[0];
-    assert_eq!(room, &latest_room(&bob), "the most recently active room");
+    assert_eq!(room, SYSTEM);
     assert_eq!(
         kind,
         &NoticeKind::IdentityAccepted {
@@ -644,4 +642,81 @@ async fn verifying_a_changed_contact_accepts_only_the_compared_scid() {
     assert!(bob.unverify_person(ALICE).await);
     assert!(!bob.unverify_person(ALICE).await);
     assert_eq!(bob.state().people[&person].verified_scid, None);
+}
+
+/// Regression test for bead mimid-7n7n.28, step 2: an account-level
+/// notice goes into the system Chat, made at the first one even for a
+/// user in no room, and later ones into the same Chat; the Chat is no
+/// room, and its history is readable like a room's. Deleted, it goes
+/// with its notices, and the next notice makes a new one under a new
+/// key (Mark, 2026-12-03, 4A).
+#[tokio::test]
+async fn account_notices_make_and_fill_the_system_chat_and_it_comes_back_new() {
+    use mimid_agent_store::history::{Direction, Point};
+    use mimid_agent_store::reachability::reachability_notice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = store(&server, BOB, dir.path(), "bob").await;
+    assert!(bob.system_chat().is_none(), "none before the first notice");
+
+    let seq = bob.last_seq();
+    bob.tell_reachability(false).await;
+    let chat = bob.system_chat().expect("made by the first notice");
+    assert!(bob.state().rooms.is_empty(), "the system Chat is no room");
+    let published: Vec<Change> = bob
+        .changes_since(seq)
+        .unwrap()
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    assert!(published.contains(&Change::SystemChatAdded(chat.key.clone())));
+    bob.tell_reachability(true).await;
+    assert_eq!(bob.system_chat().unwrap().key, chat.key, "the same Chat");
+    let notices = notices(&bob, |k| {
+        matches!(
+            k,
+            NoticeKind::ProviderUnreachable | NoticeKind::ProviderReachable
+        )
+    });
+    let texts: Vec<&str> = notices.iter().map(|(_, _, t)| t.as_str()).collect();
+    assert_eq!(
+        texts,
+        [reachability_notice(false), reachability_notice(true)],
+        "{notices:#?}"
+    );
+    assert!(notices.iter().all(|(place, _, _)| place == SYSTEM));
+    let page = bob
+        .history(&chat.key, &Point::Edge, Direction::Before, 10)
+        .unwrap();
+    assert_eq!(page.messages.len(), 2);
+
+    let seq = bob.last_seq();
+    assert_eq!(bob.forget_system_chat(), Some(chat.key.clone()));
+    assert!(bob.system_chat().is_none());
+    assert!(bob.state().messages.is_empty(), "its notices went with it");
+    bob.save().await.unwrap();
+    let published: Vec<Change> = bob
+        .changes_since(seq)
+        .unwrap()
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    assert!(
+        published.iter().any(
+            |c| matches!(c, Change::SystemChatForgotten { key, messages, .. }
+                if *key == chat.key && messages.len() == 2)
+        ),
+        "{published:#?}"
+    );
+    assert_eq!(bob.forget_system_chat(), None);
+
+    // A reachability notice is keyed by its millisecond: the next one is
+    // a later one.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    bob.tell_reachability(false).await;
+    let again = bob.system_chat().expect("made again by the next notice");
+    assert_ne!(again.key, chat.key);
+    assert_ne!(again.contact, chat.contact);
+    assert_eq!(bob.state().system_messages().len(), 1);
 }

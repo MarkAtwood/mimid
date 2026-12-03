@@ -28,6 +28,7 @@
 //! | Person | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt` |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `roomId` (made only), `members` (a group Chat), `messageExpirySeconds` |
 //! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll` |
+//! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
 //! | Read position | ReadPosition | `chatId` (made only), `lastReadMessageId`, `lastReadAt`; destroyed when the record is gone |
 //!
@@ -466,6 +467,7 @@ impl JmapExt {
             Named::default(),
         );
         let mut gone: Vec<(&'static str, String)> = Vec::new();
+        let mut system_added = false;
         for change in changes.iter().cloned() {
             match change {
                 Change::PersonAdded(key) => people.added(key),
@@ -482,6 +484,16 @@ impl JmapExt {
                     gone.push((Chat::TYPE_NAME, key));
                     gone.extend(messages.into_iter().map(|m| (Message::TYPE_NAME, m)));
                     gone.extend(bans.into_iter().map(|b| (ChatBan::TYPE_NAME, b)));
+                }
+                Change::SystemChatAdded(_) => system_added = true,
+                Change::SystemChatForgotten {
+                    key,
+                    contact,
+                    messages,
+                } => {
+                    gone.push((Chat::TYPE_NAME, key));
+                    gone.extend(messages.into_iter().map(|m| (Message::TYPE_NAME, m)));
+                    gone.push((ChatContact::TYPE_NAME, contact));
                 }
                 Change::MessageAdded(key) => messages.added(key),
                 Change::MessageChanged(key) => messages.changed(key),
@@ -502,6 +514,9 @@ impl JmapExt {
         for key in &people.keys {
             self.project_person(store, key, people.added.contains(key))
                 .await?;
+        }
+        if system_added {
+            self.project_system_chat(store).await?;
         }
         for key in &rooms.keys {
             self.project_room(
@@ -683,6 +698,44 @@ impl JmapExt {
                         .await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The system Chat and its contact (bead mimid-7n7n.28, step 2), each
+    /// made if absent: an object that exists was shown already.
+    async fn project_system_chat(&self, store: &Store) -> Result<(), SyncError> {
+        let Some(chat) = store.state().system_chat.clone() else {
+            return Ok(());
+        };
+        let (contact, object) = {
+            let state = store.state();
+            let render = self.render(&state);
+            (
+                render.system_contact(&chat).map_err(SyncError::Store)?,
+                render.system_chat(&chat).map_err(SyncError::Store)?,
+            )
+        };
+        if self
+            .stored::<ChatContact>(&Id::from(chat.contact.as_str()))
+            .await?
+            .is_none()
+        {
+            self.inner
+                .insert_object(
+                    &self.account,
+                    from_json::<ChatContact>(Value::Object(contact))?,
+                )
+                .await?;
+        }
+        if self
+            .stored::<Chat>(&Id::from(chat.key.as_str()))
+            .await?
+            .is_none()
+        {
+            self.inner
+                .insert_object(&self.account, from_json::<Chat>(Value::Object(object))?)
+                .await?;
         }
         Ok(())
     }

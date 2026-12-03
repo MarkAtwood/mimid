@@ -166,25 +166,39 @@
 //!   and a client may ignore, so it is set without the capability.
 //! - **Provider unreachable** (bead mimid-7n7n.20): when syncs start
 //!   failing because the provider cannot be reached, the store's sync
-//!   loop stores one plain-text notice, sent by the accountId like the
-//!   others, saying so and that messages sent will be queued (they are
+//!   loop stores one plain-text notice in the system Chat, saying so and
+//!   that messages sent will be queued (they are
 //!   `pending`); when it is back, one more saying that. Nothing more
 //!   while the state holds, and an unreachable notice no more often than
 //!   `mimid_agent_store::reachability::REACHABILITY_NOTICE_INTERVAL`.
 //!   INVENTED, NOT FROM SPEC: the notice and its text.
-//! - **Account-level notices** (bead mimid-7n7n.28, step 1): that one,
-//!   and the notices about a person (a changed or accepted identity, a
-//!   new device, a certificate that does not validate, a verification),
-//!   are stored once, in the Chat of the user's most recently active room
-//!   (`mimid_agent_store::notice::notice_room`), not in every Chat they
-//!   concern. JMAP Chat has no account-level place for them yet; step 2
-//!   of the bead gives them a local-only Chat of their own.
+//! - **The system Chat** (draft-atwood-jmap-chat-00 §The System Chat;
+//!   bead mimid-7n7n.28): that notice, and the notices about a person (a
+//!   changed or accepted identity, a new device, a certificate that does
+//!   not validate, a verification), are stored once, in the store's
+//!   system Chat, not in every Chat they concern. It is a Chat of kind
+//!   `direct`, made with the first such notice, whose id is the account
+//!   capability's `systemChatId` ([`AgentChat::system_chat_id`]) and
+//!   whose `contactId` is a ChatContact for the server, not a user:
+//!   `identity` and `login` the provider's URI `mimi://<domain>`,
+//!   `reachable` false, no `presence` (decision mimid-1wgh.216). Its
+//!   notices are that contact's. It is never an MLS room and nothing in
+//!   it is sent. Adding its contact to another Chat is `forbidden`; a
+//!   direct Chat with it is `alreadyExists`, naming the system Chat; a
+//!   Message created in it is `forbidden` (bead mimid-7n7n.31 will read
+//!   it as a command); a notice in it takes only `readAt`,
+//!   `privateMetadata` and `deletedAt`; its contact cannot be destroyed
+//!   while it exists (decision mimid-1wgh.218). The owner may destroy
+//!   its notices and the Chat itself, with its contact; the next notice
+//!   makes a new one under a new id. Room notices (a removal, lost
+//!   messages, a refused change) stay in their room's Chat, sent by the
+//!   accountId.
 //! - **Identity trust** (docs/design/identity-trust.md §6.2; bead
 //!   mimid-7n7n.10.8): the store's notices of a contact's new device (or
 //!   one of the user's own), of an X.509 certificate that does not
 //!   validate (with the certificate's hash and the device's
 //!   fingerprint), and of the user accepting an identity or verifying a
-//!   person or a device are notice Messages like the others. Since JMAP
+//!   person or a device are notice Messages of the system Chat. Since JMAP
 //!   Chat has no way yet to compare a code, verify or accept, an
 //!   identity notice's `body` ends in a paragraph saying so and naming
 //!   the line that does it at the user's mimid agent from IRC
@@ -223,6 +237,13 @@
 //!
 //! - Space, SpaceInvite, SpaceBan, CustomEmoji and PresenceStatus writes
 //!   are `forbidden`, and `supports_type` is false for them.
+//! - The system Chat takes no Message from the owner yet (bead
+//!   mimid-7n7n.31), and it is this device's: the user's other devices
+//!   each keep their own. What a client sets on its contact
+//!   (`displayName`, `blocked`) stays in the JMAP object and means
+//!   nothing to the store. crate-jmap's `ChatCapability` at the revision
+//!   mimid pins has no typed `systemChatId`; the daemon writes it into
+//!   the Session's JSON.
 //! - See [`moderate`] for the limits of bans and kicks; a ChatBan
 //!   mirrored from a room whose banner is not known names the accountId
 //!   as `bannedBy`.

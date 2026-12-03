@@ -186,6 +186,9 @@ const QUEUED_CHANGES: &str = "queuedChanges";
 /// [`State::lifted_bans`], written only when there are any (bead
 /// mimid-7n7n.30). A database without it has none.
 const LIFTED_BANS: &str = "liftedBans";
+/// [`State::system_chat`], written only when there is one (bead
+/// mimid-7n7n.28, step 2). A database without it has none.
+const SYSTEM_CHAT: &str = "systemChat";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -241,6 +244,9 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             vec![],
             json(&state.lifted_bans)?,
         );
+    }
+    if let Some(chat) = &state.system_chat {
+        put("meta", SYSTEM_CHAT.to_owned(), vec![], json(chat)?);
     }
     for r in state.rooms.values() {
         put("rooms", r.key.clone(), vec![text(&r.uri)], json(r)?);
@@ -477,6 +483,9 @@ impl Database {
         }
         if let Some(row) = meta.get(LIFTED_BANS) {
             state.lifted_bans = from_json("meta", LIFTED_BANS, &row.record)?;
+        }
+        if let Some(row) = meta.get(SYSTEM_CHAT) {
+            state.system_chat = Some(from_json("meta", SYSTEM_CHAT, &row.record)?);
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

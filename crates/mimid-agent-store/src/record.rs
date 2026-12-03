@@ -8,7 +8,7 @@
 //! [`crate::action`]). Users are named by their MIMI user URI everywhere,
 //! never by a key, so a record never needs another to say who it means.
 //!
-//! Room, Message, Person, Client, Ban and ReadPosition records carry an
+//! Room, SystemChat, Message, Person, Client, Ban and ReadPosition records carry an
 //! [`Ext`] map, keyed by front end (`"jmap"`, `"irc"`): the store saves
 //! it with the record and never reads it.
 //!
@@ -662,11 +662,10 @@ pub enum RefusedChange {
 
 impl NoticeKind {
     /// Whether the notice is about the account, this agent or a person,
-    /// and not about one room (bead mimid-7n7n.28, step 1; decision
+    /// and not about one room (bead mimid-7n7n.28; decision
     /// mimid-1wgh.202, Mark's B). Such a notice is stored once, in the
-    /// room [`crate::notice::notice_room`] picks, keyed without a room;
-    /// IRC shows it as one server NOTICE to the user, outside every
-    /// channel. INVENTED, NOT FROM SPEC.
+    /// [`SystemChat`], keyed without a room; IRC shows it as a NOTICE
+    /// from the `mimid` service nick. INVENTED, NOT FROM SPEC.
     ///
     /// Room-level: a removal from this room
     /// ([`NoticeKind::RemovedWithoutAppDataUpdate`]), this room's
@@ -1171,6 +1170,34 @@ pub struct Ban {
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
+}
+
+/// The system Chat: the local home of the agent's account-level notices
+/// ([`NoticeKind::is_account_level`]; bead mimid-7n7n.28, step 2), what
+/// draft-atwood-jmap-chat-00 §The System Chat calls "the place for
+/// notices about the account and its server". It is never an MLS room,
+/// nothing in it is ever sent, and it is made when the first such
+/// notice is stored (`Store::store_account_notice`). Its
+/// messages are [`Message`] records whose [`Message::room`] is
+/// [`SystemChat::key`]. The user may delete it
+/// ([`crate::Store::forget_system_chat`]); the next notice makes a new
+/// one, under new keys (Mark, 2026-12-03, 4A).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SystemChat {
+    /// The store key: the system Chat's JMAP id.
+    pub key: Key,
+    /// The key of the contact that stands for the agent in it: the
+    /// `contactId` of the JMAP Chat, never a [`Person`].
+    pub contact: Key,
+    /// When it was made, in milliseconds.
+    pub created_at: u64,
+    /// Front-end extensions of the Chat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ext: Ext,
+    /// Front-end extensions of its contact.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contact_ext: Ext,
 }
 
 /// How far the user has read in a room.

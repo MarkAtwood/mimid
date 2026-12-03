@@ -34,15 +34,17 @@
 //! # Where a notice goes
 //!
 //! A notice about one room (the removal notice, the lost-messages
-//! notice) goes into that room. Every other kind is about the account,
-//! this agent or a person ([`NoticeKind::is_account_level`]; bead
-//! mimid-7n7n.28, step 1; decision mimid-1wgh.202, Mark's B): it is
-//! stored once, however many rooms its event came from, keyed without a
-//! room, in the room [`notice_room`] picks, the user's most recently
-//! active (`Store::store_account_notice`). IRC shows it as one server
-//! NOTICE to the user, outside every channel; JMAP as a Message in that
-//! room's Chat. The room is a stopgap: step 2 of the bead gives these
-//! notices a Chat of their own.
+//! notice, the change-refused notice) goes into that room. Every other
+//! kind is about the account, this agent or a person
+//! ([`NoticeKind::is_account_level`]; decision mimid-1wgh.202, Mark's
+//! B): it is stored once, however many rooms its event came from, keyed
+//! without a room, in the system Chat ([`SystemChat`]; bead
+//! mimid-7n7n.28, step 2; draft-atwood-jmap-chat-00 §The System Chat),
+//! which `Store::store_account_notice` makes if there is none. The system
+//! Chat is never an MLS room and nothing in it is sent. JMAP shows it as
+//! the account's system Chat (`systemChatId`), IRC as NOTICEs from the
+//! `mimid` service nick. Account-level notices stored in rooms before it
+//! existed stay there (Mark, 2026-12-03, 3A).
 //!
 //! # Limitations
 //!
@@ -50,7 +52,13 @@
 //! - An account-level notice stored before bead mimid-7n7n.28 was keyed
 //!   by its room, so the same event delivered again after an upgrade
 //!   stores one more, keyed without one.
-//! - [`notice_room`] reads every message's time, once per notice.
+//! - Whether a notice was stored already is found by reading every
+//!   room's index and every tombstone, once per notice.
+//! - A notice deleted by the user, or deleted with the system Chat, is
+//!   kept from coming back only until the agent's delivery is next
+//!   acknowledged, as any message deleted here is
+//!   ([`crate::State::clear_message_tombstones`]); notices are made once
+//!   per event, so none comes back in practice.
 
 use std::collections::BTreeMap;
 
@@ -58,7 +66,7 @@ use sha2::{Digest, Sha256};
 
 use crate::change::Change;
 use crate::convert::MessageRef;
-use crate::record::{Delivery, Key, Message, NoticeKind, RoomStatus, Sender};
+use crate::record::{Delivery, Key, Message, NoticeKind, Octets, Sender, SystemChat, Tombstone};
 use crate::state::State;
 use crate::store::Store;
 use crate::sync::now_ms;
@@ -438,43 +446,17 @@ pub fn change_refused_notice(
     )
 }
 
-/// The room an account-level notice goes into
-/// ([`NoticeKind::is_account_level`]; bead mimid-7n7n.28, step 1;
-/// decision mimid-1wgh.202): the user's most recently active room. Of
-/// the active rooms, a chat before a call's room, then the one whose
-/// latest message from a user (the agent's notices do not count) the hub
-/// accepted last, then the newest record; `None` when the user is in no
-/// room. INVENTED, NOT FROM SPEC.
-#[must_use]
-pub fn notice_room(state: &State) -> Option<Key> {
-    let mut latest: BTreeMap<&str, u64> = BTreeMap::new();
-    for message in state.messages.values() {
-        if message.sender == Sender::Agent {
-            continue;
-        }
-        let at = latest.entry(message.room.as_str()).or_default();
-        *at = (*at).max(message.accepted_at);
-    }
-    state
-        .rooms
-        .values()
-        .filter(|room| room.status == RoomStatus::Active)
-        .max_by_key(|room| {
-            (
-                !room.call,
-                latest.get(room.key.as_str()).copied().unwrap_or(0),
-                room.key.as_str(),
-            )
-        })
-        .map(|room| room.key.clone())
-}
-
-/// Whether an agent's notice keyed `reference` is in any room, or was
-/// deleted from one since the last acknowledgement.
+/// Whether an agent's notice keyed `reference` is in any room or in the
+/// system Chat, or was deleted from one since the last acknowledgement,
+/// a system Chat deleted since included.
 fn notice_stored(state: &State, reference: &MessageRef) -> bool {
-    state.rooms.keys().any(|room| {
-        state.message_of_ref(room, reference).is_some() || state.is_deleted(room, reference)
-    })
+    let in_room = |room: &str| state.message_of_ref(room, reference).is_some();
+    state.rooms.keys().any(|room| in_room(room))
+        || state.system_chat.as_ref().is_some_and(|c| in_room(&c.key))
+        || state
+            .tombstones
+            .iter()
+            .any(|t| matches!(t, Tombstone::Message { reference: Octets(r), .. } if r == reference))
 }
 
 /// The record of a notice of the agent's ([`Sender::Agent`]): `body` of
@@ -528,12 +510,13 @@ impl Store {
     /// Stores an account-level notice of `kind` about `user` (empty for
     /// none), its text `body` of the user's display name (or URI; "a
     /// member" for an empty `user`), keyed by `reference`, a key without
-    /// a room, in the room [`notice_room`] picks, unless a notice of that
-    /// key is in any room already, or was deleted from one: an event
-    /// delivered again, or reported for several rooms, stores one (module
-    /// documentation). `near`, the agent and the URI of the room the
-    /// event came from, makes that room's record first if there is none,
-    /// as a room-level notice would. Returns whether a notice was stored.
+    /// a room, in the system Chat, made now if there is none, unless a
+    /// notice of that key is in any room or the system Chat already, or
+    /// was deleted from one: an event delivered again, or reported for
+    /// several rooms, stores one (module documentation). `near`, the agent
+    /// and the URI of the room the event came from, makes that room's
+    /// record first if there is none, as a room-level notice would.
+    /// Returns whether a notice was stored.
     pub(crate) fn store_account_notice(
         &self,
         near: Option<(&mimid_agent_core::Agent, &str)>,
@@ -551,9 +534,6 @@ impl Store {
         if notice_stored(&state, &reference) {
             return false;
         }
-        let Some(room) = notice_room(&state) else {
-            return false;
-        };
         let name = if user.is_empty() {
             "a member".to_owned()
         } else {
@@ -566,6 +546,22 @@ impl Store {
                 .unwrap_or_else(|| user.to_owned())
         };
         let at = now_ms();
+        let room = match &state.system_chat {
+            Some(chat) => chat.key.clone(),
+            None => {
+                let chat = SystemChat {
+                    key: self.mint(),
+                    contact: self.mint(),
+                    created_at: at,
+                    ext: BTreeMap::new(),
+                    contact_ext: BTreeMap::new(),
+                };
+                let key = chat.key.clone();
+                state.system_chat = Some(chat);
+                changes.push(Change::SystemChatAdded(key.clone()));
+                key
+            }
+        };
         let key = self.mint();
         let seq = state.take_seq();
         state.insert_message(agent_notice(
@@ -579,6 +575,29 @@ impl Store {
         ));
         changes.push(Change::MessageAdded(key));
         true
+    }
+
+    /// The system Chat, if there is one now (bead mimid-7n7n.28, step 2).
+    #[must_use]
+    pub fn system_chat(&self) -> Option<SystemChat> {
+        self.state().system_chat.clone()
+    }
+
+    /// Deletes the system Chat with its notices, as the user asked
+    /// (draft-atwood-jmap-chat-00 §The System Chat: the server "MAY
+    /// create the system Chat again after the owner destroys it"; Mark,
+    /// 2026-12-03, 4A): the next account-level notice makes a new one,
+    /// under new keys. Nothing is sent. Returns the key it had, or `None`
+    /// if there was none.
+    pub fn forget_system_chat(&self) -> Option<Key> {
+        let (chat, messages) = self.state().remove_system_chat()?;
+        let key = chat.key.clone();
+        self.record([Change::SystemChatForgotten {
+            key: chat.key,
+            contact: chat.contact,
+            messages,
+        }]);
+        Some(key)
     }
 }
 

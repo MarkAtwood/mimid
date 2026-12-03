@@ -345,6 +345,50 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
 
+/// Bead mimid-7n7n.28, step 2: the system Chat reads back as written,
+/// with its notices and both its front-end extensions, as one meta row
+/// while there is one; deleting it takes the row and its notices, and
+/// leaves a tombstone for each notice.
+#[test]
+fn the_system_chat_reads_back_and_goes() {
+    use mimid_agent_store::record::SystemChat;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state();
+    let mut db = database(&dir);
+    db.save(&state).unwrap();
+    state.system_chat = Some(SystemChat {
+        key: "S1".to_owned(),
+        contact: "S2".to_owned(),
+        created_at: 1_700_000_003_000,
+        ext: BTreeMap::from([("jmap".to_owned(), json!({"muted": true}))]),
+        contact_ext: BTreeMap::from([("jmap".to_owned(), json!({"displayName": "agent"}))]),
+    });
+    let mut notice = message("M6", "S1", 6, Sender::Agent, 6);
+    notice.mimi_id = None;
+    notice.aliases.clear();
+    notice.notice = Some(NoticeKind::ProviderUnreachable);
+    state.insert_message(notice);
+    state.next_seq = 7;
+    // The meta row, the message, and the next sequence number.
+    assert_eq!(db.save(&state).unwrap(), 3);
+    drop(db);
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read, state);
+    assert!(read.is_system_chat("S1"));
+    assert_eq!(read.system_messages().len(), 1);
+
+    let (chat, messages) = state.remove_system_chat().unwrap();
+    assert_eq!((chat.key.as_str(), messages), ("S1", vec!["M6".to_owned()]));
+    assert!(state.is_deleted("S1", &[6; 10]));
+    assert!(state.remove_system_chat().is_none());
+    // The meta row and the message go; a tombstone comes, and the
+    // tombstone generation moves.
+    assert_eq!(db.save(&state).unwrap(), 4);
+    drop(db);
+    assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
+}
+
 /// Bead mimid-1wgh.177.1.40.9: a store saved before message tombstones
 /// had generations, with no `tombstoneGeneration` in its meta and none
 /// in its tombstones, reads back with generation 0 for both, and the

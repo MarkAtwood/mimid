@@ -180,11 +180,33 @@ write made keeps its JMAP id as its key.
   previous, scid}` (`scid` none for the downgrade, whose text is a
   warning; decision mimid-1wgh.210) and `VerificationChanged {user,
   client, verified}`. The store keeps the kind and writes the text, so
-  each front end renders it its own way: IRC as a server NOTICE, an
-  identity notice with a line naming the service command; JMAP as a
-  Message from the account, an identity notice with a paragraph naming
-  the IRC line, since JMAP Chat cannot act on it yet (identity-trust.md
-  §6.2).
+  each front end renders it its own way: IRC as a NOTICE, an identity
+  notice with a line naming the service command; JMAP as a Message, an
+  identity notice with a paragraph naming the IRC line, since JMAP Chat
+  cannot act on it yet (identity-trust.md §6.2). A notice about one room
+  (`RemovedWithoutAppDataUpdate`, `MessagesLost`, `ChangeRefused`) is in
+  that room, from the server on IRC and from the account on JMAP. Every
+  other kind is account-level and is stored once, in the system Chat
+  (bead mimid-7n7n.28; decision mimid-1wgh.202).
+- **System Chat** (bead mimid-7n7n.28, step 2; draft-atwood-jmap-chat-00
+  §The System Chat): one per store, made at the first account-level
+  notice: its key, the key of its contact, when it was made, and an
+  `ext` for each. It is never an MLS room and nothing in it is sent; its
+  notices are Message records whose room is its key. The feed carries
+  `SystemChatAdded` and `SystemChatForgotten`. JMAP shows it as a direct
+  Chat named by the account capability's `systemChatId`, whose contact
+  is the server (`identity` the provider URI `mimi://<domain>`,
+  `reachable` false, no `presence`; decision mimid-1wgh.216) and sends
+  its notices; adding that contact to another Chat is `forbidden`, a
+  direct Chat with it `alreadyExists`, a Message created in it
+  `forbidden` until bead mimid-7n7n.31 reads it as a command, and a
+  notice takes only local changes (decision mimid-1wgh.218). IRC shows
+  its notices as NOTICEs from the `mimid` service nick to the user's
+  nick, live and, at connect, those a login has not been shown, and as
+  the `CHATHISTORY` target `mimid` (decision mimid-1wgh.217). The user
+  may destroy it over JMAP; the next notice makes a new one under new
+  keys. Account-level notices stored in rooms before it existed stay
+  there (Mark, 2026-12-03, 3A).
 - **Invite**: pending invite number, inviter (`Agent::inviter`), whether
   the policy refused it. The policy moves with it (backend.rs:51-64).
 - **Ban**: room, user, `banned_by` (person key or the owner), local
@@ -1178,7 +1200,7 @@ never change, so logs and scripts keep working.
 | Edit | A new PRIVMSG from the original sender, text `(edited) <new text>`, with its own msgid and `+draft/reply` naming the first version. |
 | Retraction | NOTICE to the channel from the server: `<nick> retracted a message`. With message-tags, `+draft/reply` names it. The text is not repeated. |
 | Reactions | TAGMSG from the reacting user with `+draft/react` and `+draft/reply`, without message-tags an ACTION line; a client's `+draft/react` TAGMSG reacts (§7.27). |
-| Notices | NOTICE to the channel from the server name, with the store's notice text. IRC has a system sender, so the JMAP rule that the account sends them (sync.rs:446-452) does not apply. |
+| Notices | A notice about the room: NOTICE to the channel from the server name, with the store's notice text. IRC has a system sender, so the JMAP rule that the account sends them (sync.rs:446-452) does not apply. A notice of the system Chat (about the account, the agent or a person): NOTICE from `mimid!mimid@<server>` to the user's nick, live, at connect for what this login has not been shown, and from `CHATHISTORY` target `mimid` (bead mimid-7n7n.28; decision mimid-1wgh.217). |
 | Attachments | One NOTICE line per attachment from the sender: file name, size, media type and an agent URL (question 4). Without the HTTP endpoint, no URL. |
 | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel name the room will have, read from the Welcome before joining (§7.13). JOIN of that name accepts it (`Agent::join` through the store); the client then gets JOIN of the same name. Only when the Welcome cannot be read is it `&invite-<number>`, whose JOIN is answered with JOIN and PART of it before the room's JOIN. The `&` channel never exists. |
 | Invite someone | `INVITE <nick> #c` is `Store::invite`. A user URI or `user@domain` (for `mimi://domain/u/user`, §7.15) in place of the nick is also taken, since a user never seen has no nick. |
@@ -1344,8 +1366,9 @@ From docs/irc-lessons.md "Must do":
   know gets 421; a verb it knows and cannot apply gets the numeric that
   says so, by class below.
 - **Flood control**: none on loopback.
-- **The `mimid` service nick** (INVENTED, NOT FROM SPEC): what IRC has no
-  command for, among them `allow <nick|uri|user@domain>`,
+- **The `mimid` service nick** (INVENTED, NOT FROM SPEC): the system
+  Chat's notices come from it (bead mimid-7n7n.28, Mark's 1A); and what
+  IRC has no command for, among them `allow <nick|uri|user@domain>`,
   `deny <nick|uri|user@domain>` (§7.5), `invites`, `report #c <msgid>...
   [reason]` and `help`; the full list is the table in
   crates/mimid-agent-irc/src/service.rs and `/msg mimid help`. The

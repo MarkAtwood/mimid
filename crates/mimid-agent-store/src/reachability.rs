@@ -4,9 +4,9 @@
 //! [`Reachability`], which says when the user is to be told, and
 //! [`Store::tell_reachability`] stores the notice that tells them: one
 //! account-level agent notice ([`crate::notice`] "Where a notice goes";
-//! bead mimid-7n7n.28, step 1), which IRC shows as one server NOTICE to
-//! the user and JMAP as a Message whose `senderId` is the account, in
-//! the user's most recently active Chat. Not in the user's self room:
+//! bead mimid-7n7n.28), in the system Chat, which IRC shows as a NOTICE
+//! from the `mimid` service nick and JMAP as a Message of the account's
+//! system Chat (`systemChatId`). Not in the user's self room:
 //! reachability is a fact about this device, and must not reach the
 //! user's other devices (decision mimid-1wgh.202).
 //!
@@ -34,9 +34,6 @@
 //!   connection lost and opened again between two syncs is not seen, and
 //!   one lost is seen at the next sync, which the stream's reconnection
 //!   delay wakes.
-//! - The notice is stored in one of the user's rooms, so one in none is
-//!   not told, and over JMAP it reads as part of that room. JMAP Chat has
-//!   no account-level place for it yet (bead mimid-7n7n.28, step 2).
 //! - The state is in memory: a restart starts again from reachable.
 //! - The texts are English only.
 
@@ -152,8 +149,8 @@ pub fn reachability_notice(reachable: bool) -> &'static str {
 
 impl Store {
     /// Stores the notice that the provider is reachable (`reachable`) or
-    /// cannot be reached, as the agent's, in the user's most recently
-    /// active room ([`crate::notice::notice_room`]), publishes it and
+    /// cannot be reached, as the agent's, in the system Chat
+    /// ([`crate::record::SystemChat`]), publishes it and
     /// saves (module documentation). A failed save is logged; the record
     /// stays, and the next save writes it.
     pub async fn tell_reachability(&self, reachable: bool) {

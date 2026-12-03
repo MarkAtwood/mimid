@@ -23,10 +23,11 @@
 //!   `msgid` and, with server-time, `time`. With `draft/event-playback`
 //!   each message's reactions follow it as TAGMSG lines.
 //! - Errors are `FAIL CHATHISTORY INVALID_PARAMS` or `INVALID_TARGET`.
-//! - A notice of the agent's about the account, the agent or a person is
-//!   left out: it is shown to the user's nick, not as a line of the room
-//!   the store keeps it in (`crate::render::is_account_notice`; bead
-//!   mimid-7n7n.28).
+//! - The target `mimid`, the service nick, is the system Chat: its
+//!   notices, as NOTICEs from the service (`crate::system`; bead
+//!   mimid-7n7n.28; decision mimid-1wgh.217). `TARGETS` lists it while it
+//!   holds one. An account-level notice stored in a room before the
+//!   system Chat existed is a line of that room (Mark, 2026-12-03, 3A).
 //!
 //! # Limitations
 //!
@@ -36,9 +37,6 @@
 //! - Messages shown from history count as read, as live ones do
 //!   (§7.22).
 //! - Attachments are not shown (§7.4), here as live.
-//! - Account-level notices are shown only live, so one stored while no
-//!   client was connected is not shown on IRC at all (bead
-//!   mimid-7n7n.28, step 2, gives them a place of their own).
 
 use mimid_agent_store::Store;
 use mimid_agent_store::action::ActionError;
@@ -47,6 +45,7 @@ use mimid_agent_store::record::{Key, Message, RoomStatus};
 
 use crate::conn::Session;
 use crate::line::{Line, Out};
+use crate::names::SERVICE_NICK;
 use crate::render::{server_time, shown_now};
 
 /// A message reference of a `CHATHISTORY` command.
@@ -145,7 +144,19 @@ impl Session {
             return;
         }
         let target = line.params[1].clone();
-        let Some(room) = self.target_room(&target) else {
+        let system = crate::names::fold(&target) == SERVICE_NICK;
+        let room = if system {
+            self.shared.store.system_chat().map(|c| c.key)
+        } else {
+            self.target_room(&target)
+        };
+        // The service with no system Chat now has no history: an empty
+        // batch, not an error, as for a query with no messages.
+        if system && room.is_none() {
+            self.history_batch(&target, &[], false);
+            return;
+        }
+        let Some(room) = room else {
             self.history_fail(
                 "INVALID_TARGET",
                 &[sub, &target],
@@ -249,9 +260,6 @@ impl Session {
             .map(|id| ("batch".to_owned(), id.clone()))
             .collect();
         for record in messages {
-            if crate::render::is_account_notice(record) {
-                continue;
-            }
             let key = record.key.clone();
             let Some(m) = self.shown_record(record.clone()) else {
                 continue;
@@ -370,6 +378,13 @@ impl Session {
         };
         let store = self.store();
         let mut targets = Vec::new();
+        // The system Chat, under the service's nick (crate::system).
+        if let Some(chat) = store.system_chat()
+            && let Ok(page) = store.history(&chat.key, &Point::Edge, Direction::Before, 1)
+            && let Some(latest) = page.messages.last()
+        {
+            targets.push((SERVICE_NICK.to_owned(), latest.accepted_at));
+        }
         for (key, peer, hidden) in rooms {
             let Ok(page) = store.history(&key, &Point::Edge, Direction::Before, 1) else {
                 continue;

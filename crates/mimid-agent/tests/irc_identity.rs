@@ -303,13 +303,13 @@ async fn join_own_room(second: &mut Agent, room: &str) {
     panic!("alice's second device never joined {room}");
 }
 
-/// Regression test for bead mimid-7n7n.28 (step 1): a new device of a
-/// contact who shares three rooms with bob is one server NOTICE on IRC,
-/// addressed to bob's nick (the status window, not a channel), and one
-/// notice in his store, in the most recently active room: the oldest
-/// here, where alice last wrote.
+/// Regression test for bead mimid-7n7n.28: a new device of a contact who
+/// shares three rooms with bob is one NOTICE on IRC from the `mimid`
+/// service, addressed to bob's nick (step 2, Mark's 1A; step 1 sent it
+/// from the server), and one notice in his store, in the system Chat and
+/// in none of the rooms.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_device_in_several_shared_rooms_is_one_server_notice() {
+async fn a_new_device_in_several_shared_rooms_is_one_service_notice() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     let server = server(dir, &[ALICE, BOB]).await;
@@ -369,20 +369,20 @@ async fn a_new_device_in_several_shared_rooms_is_one_server_notice() {
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
     assert!(
-        !shown[0].source.contains('!'),
-        "from the server: {}",
+        shown[0].source.starts_with("mimid!mimid@"),
+        "from the service: {}",
         shown[0].raw
     );
-    let stored: Vec<String> = {
+    let stored: Vec<bool> = {
         let state = bob.store.state();
         state
             .messages
             .values()
             .filter(|m| m.body == text)
-            .map(|m| state.rooms[&m.room].uri.clone())
+            .map(|m| state.in_system_chat(m))
             .collect()
     };
-    assert_eq!(stored, [rooms[0].clone()]);
+    assert_eq!(stored, [true], "one, in the system Chat");
 
     drop(irc);
     bob.stop().await;

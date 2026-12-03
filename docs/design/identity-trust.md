@@ -469,8 +469,19 @@ account-level (`NoticeKind::is_account_level`). It is stored once,
 keyed without a room, in the user's most recently active room
 (`notice::notice_room`), and IRC shows it as one server NOTICE to the
 user's nick, not in a channel. The per-room placement this section and
-§5.4 describe is how it was built first. Step 2 of that bead moves
-these notices into a local-only system Chat.
+§5.4 describe is how it was built first.
+
+Superseded again by step 2 of that bead (Mark, 2026-12-03, 1A to 4A):
+these notices go into the store's system Chat (`record::SystemChat`),
+a local Chat that is never an MLS room and from which nothing is sent,
+made at the first such notice (draft-atwood-jmap-chat-00 §The System
+Chat). JMAP shows it as the account's system Chat (`systemChatId`, a
+direct Chat whose contact is the server, `identity` the provider URI,
+decision mimid-1wgh.216); IRC as NOTICEs from the `mimid` service
+nick, replayed at connect for what a login has not been shown, and as
+`CHATHISTORY` target `mimid` (decision mimid-1wgh.217). Notices
+already stored in rooms stay there (3A); the user may destroy the
+Chat, and the next notice makes a new one (4A).
 
 Built (bead mimid-7n7n.10.6, `mimid_agent_store::action::identity`),
 with these differences from the list above:
@@ -531,9 +542,10 @@ device fingerprint and the certificate hash it already carries.
 
 Built (bead mimid-7n7n.10.5): the notices go to each room where the key
 is a leaf, through the store's existing notice path, until bead
-mimid-7n7n.28 moves every agent notice to the local mimid chat
-(decision mimid-1wgh.202). A Client's binding can change with no
-Commit, when a pin is accepted or an `x509` check comes out otherwise;
+mimid-7n7n.28 moves every account-level notice to the system Chat
+(decision mimid-1wgh.202; built, step 2: see §5.2). A Client's binding
+can change with no Commit, when a pin is accepted or an `x509` check
+comes out otherwise;
 `Agent::binding_generation` counts those, and the store's leaf cache and
 its refresh gate are keyed by it as well as by the epochs.
 
@@ -714,9 +726,9 @@ where there is an encoding, a PROVENANCE file.
    Commit (decision mimid-1wgh.61), so a contact in ten shared rooms
    gives ten notices. The alternative, one notice in the direct room, is
    invisible to a user who has no direct room with them. Settled by
-   decision mimid-1wgh.202: agent notices go to a local-only mimid chat;
-   until bead mimid-7n7n.28 builds it, the new-device notice goes to
-   each room where the key is a leaf.
+   decision mimid-1wgh.202: agent notices go to a local-only mimid chat,
+   built by bead mimid-7n7n.28 as the store's system Chat (step 2); the
+   new-device notice is stored there once.
 5. **The IRC tag's name.** Vendor tags are `<domain>/<name>`; mimid has no
    domain of its own to vendor under. Settled (Mark's Q5 on bead
    mimid-7n7n.10): `reviewcommit.com/trust`, a server tag (no `+`), its

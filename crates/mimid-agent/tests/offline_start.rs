@@ -220,7 +220,14 @@ async fn the_daemon_starts_with_the_provider_down_and_serves_local_history() {
         .as_str()
         .unwrap_or_else(|| panic!("{answer}"));
     assert!(refusal.contains("needs the provider"), "{answer}");
-    assert_eq!(a.get("Chat", None).await.len(), 1);
+    // The room's Chat, beside the system Chat that holds the notice that
+    // the provider can't be reached (bead mimid-7n7n.28, step 2).
+    let rooms = a.get("Chat", None).await;
+    assert_eq!(
+        rooms.iter().filter(|c| c["roomId"].is_string()).count(),
+        1,
+        "{rooms:#?}"
+    );
 
     server.push.refuse(false);
 

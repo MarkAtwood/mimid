@@ -1,17 +1,19 @@
 //! The identity-trust notices in JMAP Chat (bead mimid-7n7n.10.8;
 //! docs/design/identity-trust.md §6.2, the part buildable without spec
-//! changes): each arrives as a notice Message in its Chat, sent by the
-//! accountId like the notices before it, its `body` the store's text and
-//! then a paragraph saying that this app cannot act on it yet and naming
-//! the IRC line that does, at the user's mimid agent.
+//! changes): each arrives as a notice Message in the account's system
+//! Chat (bead mimid-7n7n.28, step 2), sent by its contact, the server,
+//! its `body` the store's text and then a paragraph saying that this app
+//! cannot act on it yet and naming the IRC line that does, at the user's
+//! mimid agent.
 //!
 //! - alice has two BasicCredential devices. bob verifies the first by its
-//!   key (as IRC's `verify <nick> <digits>` does): a verification notice
-//!   in his Chat with alice. Her second device joins the room: a
-//!   new-device notice in that room's Chat.
+//!   key (as IRC's `verify <nick> <digits>` does): a verification
+//!   notice. Her second device joins the room: a new-device notice.
 //! - alice is pinned to a did:webvh SCID; a BasicCredential device of
 //!   hers invites bob: an identity notice naming the accept-basic line.
 //!   bob accepts the downgrade: the warning notice.
+//! - The system Chat itself (draft-atwood-jmap-chat-00 §The System Chat):
+//!   each MUST of that section, and its destruction and return.
 //!
 //! Oracles: the notice texts are `mimid_agent_store::notice`'s, which the
 //! store's own tests (tests/trust.rs) tie to the events; the IRC lines
@@ -252,6 +254,39 @@ impl Bob {
             .collect()
     }
 
+    /// The Messages of the system Chat, as a client reads them.
+    async fn system_messages(&self) -> Vec<Value> {
+        let Some(chat) = self.chat.system_chat_id() else {
+            return Vec::new();
+        };
+        let ids = self
+            .call(
+                "Message/query",
+                json!({"filter": {"chatId": chat.as_ref()}}),
+            )
+            .await["ids"]
+            .clone();
+        self.call("Message/get", json!({"ids": ids})).await["list"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    /// The notice Messages of the system Chat whose body starts with
+    /// `text`.
+    async fn system_notices(&self, text: &str) -> Vec<Value> {
+        self.system_messages()
+            .await
+            .into_iter()
+            .filter(|m| m["body"].as_str().is_some_and(|b| b.starts_with(text)))
+            .collect()
+    }
+
+    /// The system Chat's contact, the server.
+    fn system_contact(&self) -> String {
+        self.chat.store().system_chat().unwrap().contact
+    }
+
     /// Syncs until `done` holds, woken between syncs by the server or
     /// by what the last sync wrote.
     async fn sync_until(&self, done: impl AsyncFn(&Self) -> bool) {
@@ -267,10 +302,11 @@ impl Bob {
     }
 }
 
-/// `notice`, a Message `bob` reads, is the account's, plain text, the
-/// store's `text` and then one paragraph that holds each of `lines`.
-fn assert_notice(notice: &Value, text: &str, lines: &[String]) {
-    assert_eq!(notice["senderId"], "bob", "from the account: {notice}");
+/// `notice`, a Message `bob` reads, is the server's, sent by `sender`,
+/// the system Chat's contact, plain text, the store's `text` and then one
+/// paragraph that holds each of `lines`.
+fn assert_notice(notice: &Value, sender: &str, text: &str, lines: &[String]) {
+    assert_eq!(notice["senderId"], sender, "from the server: {notice}");
     assert_eq!(notice["bodyType"], "text/plain");
     let body = notice["body"].as_str().unwrap();
     let (first, hint) = body.split_once("\n\n").expect(body);
@@ -294,9 +330,9 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
     bob.sync_until(async |bob| bob.chat.chat_of_room(&room).is_some())
         .await;
 
-    // A Chat with alice, the newest room and with no message in either,
-    // so the most recently active, where the verification notice goes
-    // (bead mimid-7n7n.28); bob verifies her first device by its key.
+    // A Chat with alice; bob verifies her first device by its key. The
+    // notice goes into the system Chat, not this one (bead
+    // mimid-7n7n.28, step 2).
     let store = bob.chat.store();
     let (direct, made) = store.open_direct(store.new_key(), ALICE).await.unwrap();
     assert!(made);
@@ -310,16 +346,17 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
         .unwrap()[..5]
         .to_owned();
     let text = verification_notice(ALICE, Some(&group), true);
-    let verified = bob.notices(&direct.uri, &text).await;
+    assert!(bob.notices(&direct.uri, &text).await.is_empty());
+    let verified = bob.system_notices(&text).await;
     assert_eq!(verified.len(), 1, "{verified:#?}");
     assert_notice(
         &verified[0],
+        &bob.system_contact(),
         &text,
         &[format!("/msg mimid identity {ALICE}")],
     );
 
-    // alice writes in the room, now the most recently active, where the
-    // new-device notice goes; then her second device joins it.
+    // alice writes in the room; then her second device joins it.
     a1.send_text(&room, "hello").await.unwrap();
     bob.sync_until(async |bob| {
         bob.messages(&room)
@@ -345,15 +382,21 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
         .clone()
         .unwrap();
     let text = new_device_notice(ALICE, Some(&fingerprint), false);
-    bob.sync_until(async |bob| !bob.notices(&room, &text).await.is_empty())
+    bob.sync_until(async |bob| !bob.system_notices(&text).await.is_empty())
         .await;
-    let new = bob.notices(&room, &text).await;
+    let new = bob.system_notices(&text).await;
     assert_eq!(new.len(), 1, "{new:#?}");
+    assert!(bob.notices(&room, &text).await.is_empty());
     assert!(
         text.contains(&format!("/msg mimid identity {ALICE}")),
         "{text}"
     );
-    assert_notice(&new[0], &text, &["from IRC".to_owned()]);
+    assert_notice(
+        &new[0],
+        &bob.system_contact(),
+        &text,
+        &["from IRC".to_owned()],
+    );
 }
 
 /// The identity notice for a BasicCredential device against a pin, and
@@ -383,12 +426,13 @@ async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc
     let two = basic.host_room(&HostOptions::named("two")).await.unwrap();
     basic.invite(&two, BOB).await.unwrap();
     let text = identity_notice(ALICE, &scid, None);
-    bob.sync_until(async |bob| !bob.notices(&two, &text).await.is_empty())
+    bob.sync_until(async |bob| !bob.system_notices(&text).await.is_empty())
         .await;
-    let changed = bob.notices(&two, &text).await;
+    let changed = bob.system_notices(&text).await;
     assert_eq!(changed.len(), 1, "{changed:#?}");
     assert_notice(
         &changed[0],
+        &bob.system_contact(),
         &text,
         &[
             format!("/msg mimid identity {ALICE}"),
@@ -396,25 +440,29 @@ async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc
         ],
     );
 
-    // The downgrade: the warning, in the room of the identity notice.
+    // The downgrade: the warning, in the system Chat too.
     let store = bob.chat.store();
     let accepted = store.accept_identity(ALICE, None).await.unwrap();
     assert!(accepted.is_downgrade());
     store.save().await.unwrap();
     let text = identity_accepted_notice(ALICE, None);
     assert!(text.starts_with("Security warning"), "{text}");
-    let warned = bob.notices(&two, &text).await;
+    let warned = bob.system_notices(&text).await;
     assert_eq!(warned.len(), 1, "{warned:#?}");
-    assert_notice(&warned[0], &text, &[format!("/msg mimid identity {ALICE}")]);
+    assert_notice(
+        &warned[0],
+        &bob.system_contact(),
+        &text,
+        &[format!("/msg mimid identity {ALICE}")],
+    );
 }
 
-/// Regression test for bead mimid-7n7n.28 (step 1): a new device of a
-/// contact who shares three rooms with bob, seen in all three at one
-/// sync, is one notice, in the Chat of the most recently active room:
-/// the oldest here, where alice last wrote, so a choice by the newest
-/// room would be seen.
+/// Regression test for bead mimid-7n7n.28: a new device of a contact who
+/// shares three rooms with bob, seen in all three at one sync, is one
+/// notice, in the system Chat and in none of the rooms' Chats (step 2;
+/// step 1 put it in the most recently active room).
 #[tokio::test]
-async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_latest_chat() {
+async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_system_chat() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let bob = Bob::new(&server, dir.path()).await;
@@ -470,7 +518,8 @@ async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_latest_chat() {
     for room in &rooms {
         per_room.push(bob.notices(room, &text).await.len());
     }
-    assert_eq!(per_room, [1, 0, 0]);
+    assert_eq!(per_room, [0, 0, 0]);
+    assert_eq!(bob.system_notices(&text).await.len(), 1);
     let stored = store
         .state()
         .messages
@@ -478,4 +527,177 @@ async fn a_new_device_in_three_shared_rooms_is_one_notice_in_the_latest_chat() {
         .filter(|m| m.body == text)
         .count();
     assert_eq!(stored, 1);
+}
+
+/// The `notCreated` or `notUpdated` entry `key` of a `Chat/set` answer.
+fn refused(answer: &Value, key: &str) -> Value {
+    let entry = &answer["notCreated"][key];
+    if entry.is_null() {
+        answer["notUpdated"][key].clone()
+    } else {
+        entry.clone()
+    }
+}
+
+/// Regression test for bead mimid-7n7n.28, step 2: the system Chat as
+/// draft-atwood-jmap-chat-00 §The System Chat has it. Its contact is the
+/// server: `identity` the provider's URI, `reachable` false, no
+/// `presence`; its notices are the contact's. Adding the contact to
+/// another Chat is `forbidden`; a direct Chat with it is `alreadyExists`
+/// naming the system Chat; a Message created in it is `forbidden` (bead
+/// mimid-7n7n.31 will read it as a command) and nothing is sent; a notice
+/// takes only local changes. The owner destroys a notice, then the Chat,
+/// with its contact; the next notice makes a new one under a new id.
+#[tokio::test]
+async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = Bob::new(&server, dir.path()).await;
+    let mut a1 = agent(&server, ALICE, dir.path(), "alice-1").await;
+    let room = a1.host_room(&HostOptions::named("r")).await.unwrap();
+    a1.invite(&room, BOB).await.unwrap();
+    bob.sync_until(async |bob| bob.chat.chat_of_room(&room).is_some())
+        .await;
+    let group = bob.chat.chat_of_room(&room).unwrap();
+    assert_eq!(bob.chat.system_chat_id(), None, "none before a notice");
+
+    let store = bob.chat.store();
+    store.tell_reachability(false).await;
+    let system = bob.chat.system_chat_id().expect("made by the notice");
+    let contact = bob.system_contact();
+
+    // The Chat and its contact.
+    let chat = &bob
+        .call("Chat/get", json!({"ids": [system.as_ref()]}))
+        .await["list"][0];
+    assert_eq!(chat["kind"], "direct", "{chat}");
+    assert_eq!(chat["contactId"], contact, "{chat}");
+    assert!(chat.get("roomId").is_none_or(Value::is_null), "{chat}");
+    let server_contact = &bob.call("ChatContact/get", json!({"ids": [contact]})).await["list"][0];
+    assert_eq!(
+        server_contact["identity"], "mimi://a.example",
+        "{server_contact}"
+    );
+    assert_eq!(server_contact["reachable"], false, "{server_contact}");
+    assert!(
+        server_contact.get("presence").is_none_or(Value::is_null),
+        "{server_contact}"
+    );
+    let notices = bob.system_messages().await;
+    assert_eq!(notices.len(), 1, "{notices:#?}");
+    assert_eq!(
+        notices[0]["senderId"], contact,
+        "the server's, not a person's"
+    );
+    assert!(
+        bob.messages(&room).await.is_empty(),
+        "no notice in the room"
+    );
+
+    // §The System Chat: "MUST answer a Chat/set create of a direct Chat
+    // with that contact with alreadyExists and the system Chat's id".
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"create": {"d": {"kind": "direct", "contactId": contact}}}),
+        )
+        .await;
+    let entry = refused(&answer, "d");
+    assert_eq!(entry["type"], "alreadyExists", "{answer}");
+    assert_eq!(entry["existingId"], system.as_ref(), "{answer}");
+
+    // "MUST reject, with a forbidden SetError, an attempt to add the
+    // system Chat's contact to another Chat": a new group, and the room's.
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"create": {"g": {"kind": "group", "name": "g", "memberIds": [contact]}}}),
+        )
+        .await;
+    assert_eq!(refused(&answer, "g")["type"], "forbidden", "{answer}");
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"update": {group.as_ref(): {"addMembers": [{"id": contact}]}}}),
+        )
+        .await;
+    assert_eq!(
+        refused(&answer, group.as_ref())["type"],
+        "forbidden",
+        "{answer}"
+    );
+    assert_eq!(bob.chat.store().state().rooms.len(), 1, "no room was made");
+
+    // A Message created there is refused, and nothing reaches alice.
+    while !a1.poll().await.unwrap().is_empty() {}
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"create": {"m": {"chatId": system.as_ref(), "body": "help",
+                                    "sentAt": "2026-12-03T12:00:00Z"}}}),
+        )
+        .await;
+    assert_eq!(answer["notCreated"]["m"]["type"], "forbidden", "{answer}");
+    assert!(a1.poll().await.unwrap().is_empty(), "nothing was sent");
+
+    // A notice takes local changes only.
+    let notice = notices[0]["id"].as_str().unwrap().to_owned();
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&notice: {"reactions/r1": {"emoji": "\u{1f44d}",
+                                                         "senderId": "bob",
+                                                         "sentAt": "2026-12-03T12:00:00Z"}}}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notUpdated"][&notice]["type"], "forbidden",
+        "{answer}"
+    );
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&notice: {"readAt": "2026-12-03T12:00:00Z"}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&notice).is_some(), "{answer}");
+
+    // The contact goes only with the Chat.
+    let answer = bob
+        .call("ChatContact/set", json!({"destroy": [contact]}))
+        .await;
+    assert_eq!(
+        answer["notDestroyed"][&contact]["type"], "forbidden",
+        "{answer}"
+    );
+
+    // The owner destroys the notice, then the Chat.
+    store.tell_reachability(true).await;
+    assert_eq!(bob.system_messages().await.len(), 2);
+    let answer = bob.call("Message/set", json!({"destroy": [notice]})).await;
+    assert_eq!(answer["destroyed"], json!([notice]), "{answer}");
+    assert_eq!(bob.system_messages().await.len(), 1);
+    let answer = bob
+        .call("Chat/set", json!({"destroy": [system.as_ref()]}))
+        .await;
+    assert_eq!(answer["destroyed"], json!([system.as_ref()]), "{answer}");
+    assert_eq!(bob.chat.system_chat_id(), None);
+    assert!(
+        store.state().messages.values().all(|m| m.notice.is_none()),
+        "its notices went with it"
+    );
+    let gone = bob.call("ChatContact/get", json!({"ids": [contact]})).await;
+    assert_eq!(gone["notFound"], json!([contact]), "{gone}");
+    assert!(
+        bob.chat.chat_of_room(&room).is_some(),
+        "the room's Chat stays"
+    );
+
+    // The next notice makes a new one.
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    store.tell_reachability(false).await;
+    let again = bob.chat.system_chat_id().expect("made again");
+    assert_ne!(again, system);
+    assert_ne!(bob.system_contact(), contact);
+    assert_eq!(bob.system_messages().await.len(), 1);
 }
