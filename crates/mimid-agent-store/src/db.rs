@@ -180,6 +180,12 @@ const NEXT_SEQ: &str = "nextSeq";
 /// [`State::tombstone_generation`]. A database without it was saved
 /// before tombstones had generations: 0.
 const TOMBSTONE_GENERATION: &str = "tombstoneGeneration";
+/// [`State::queued_changes`], written only when there are any (bead
+/// mimid-7n7n.30). A database without it has none.
+const QUEUED_CHANGES: &str = "queuedChanges";
+/// [`State::lifted_bans`], written only when there are any (bead
+/// mimid-7n7n.30). A database without it has none.
+const LIFTED_BANS: &str = "liftedBans";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +226,22 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
         vec![],
         json(&state.tombstone_generation)?,
     );
+    if !state.queued_changes.is_empty() {
+        put(
+            "meta",
+            QUEUED_CHANGES.to_owned(),
+            vec![],
+            json(&state.queued_changes)?,
+        );
+    }
+    if !state.lifted_bans.is_empty() {
+        put(
+            "meta",
+            LIFTED_BANS.to_owned(),
+            vec![],
+            json(&state.lifted_bans)?,
+        );
+    }
     for r in state.rooms.values() {
         put("rooms", r.key.clone(), vec![text(&r.uri)], json(r)?);
     }
@@ -449,6 +471,12 @@ impl Database {
         }
         if let Some(row) = meta.get(TOMBSTONE_GENERATION) {
             state.tombstone_generation = from_json("meta", TOMBSTONE_GENERATION, &row.record)?;
+        }
+        if let Some(row) = meta.get(QUEUED_CHANGES) {
+            state.queued_changes = from_json("meta", QUEUED_CHANGES, &row.record)?;
+        }
+        if let Some(row) = meta.get(LIFTED_BANS) {
+            state.lifted_bans = from_json("meta", LIFTED_BANS, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

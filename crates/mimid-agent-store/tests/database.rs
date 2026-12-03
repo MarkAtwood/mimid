@@ -307,6 +307,44 @@ fn a_save_writes_only_what_changed() {
     assert_eq!(db.save(&read).unwrap(), 0);
 }
 
+/// Bead mimid-7n7n.30: the changes queued and the bans an unban queued
+/// lifted read back as written, each one meta row while it has any, and
+/// the row goes when they do.
+#[test]
+fn queued_changes_and_lifted_bans_read_back_and_go() {
+    use mimid_agent_store::queued::{Content, QueuedChange, Undo};
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state();
+    let mut db = database(&dir);
+    db.save(&state).unwrap();
+    let before = state.messages["M1"].clone();
+    state.queue_change(QueuedChange {
+        mimi_id: Octets([7; 32]),
+        message: "M1".to_owned(),
+        undo: Undo::Retraction {
+            before: Box::new(Content::of(&before)),
+        },
+    });
+    state.queue_change(QueuedChange {
+        mimi_id: Octets([8; 32]),
+        message: "M1".to_owned(),
+        undo: Undo::Edit {
+            edited_at: Some(1_700_000_000_000),
+        },
+    });
+    state.lifted_bans = state.bans.values().cloned().collect();
+    assert_eq!(db.save(&state).unwrap(), 2, "two meta rows");
+    drop(db);
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read, state);
+    state.queued_changes.clear();
+    state.lifted_bans.clear();
+    assert_eq!(db.save(&state).unwrap(), 2, "both rows go");
+    drop(db);
+    assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
+}
+
 /// Bead mimid-1wgh.177.1.40.9: a store saved before message tombstones
 /// had generations, with no `tombstoneGeneration` in its meta and none
 /// in its tombstones, reads back with generation 0 for both, and the

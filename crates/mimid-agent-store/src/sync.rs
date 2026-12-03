@@ -391,6 +391,16 @@ impl Store {
             self.fill_roles(&agent);
             self.reconcile_rooms(&agent, &mut changes);
             let mut committers = bans::Committers::default();
+            // This device's queued changes the hub refused, undone once
+            // every event is in, newest first (crate::queued; bead
+            // mimid-7n7n.30).
+            let refused: Vec<mimi_content::MessageId> = events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::Unsent { message_id, .. } => Some(*message_id),
+                    _ => None,
+                })
+                .collect();
             for (index, event) in events.into_iter().enumerate() {
                 if let Event::MembersChanged {
                     room, committer, ..
@@ -407,6 +417,7 @@ impl Store {
                 )
                 .await;
             }
+            self.undo_refused(&agent, &refused, &mut changes);
             self.mirror_bans(&agent, &committers, &mut changes);
             // A Commit or a join may bring or change a person's did_webvh
             // leaves, and may add or remove the leaves whose count is
@@ -969,6 +980,9 @@ impl Store {
                     .await;
             }
             Event::Sent(message) => {
+                // A queued change the hub took is not undone
+                // (crate::queued).
+                self.state().change_sent(&message.message_id);
                 self.store_message(agent, *message, true, prefetched, report, changes)
                     .await;
             }

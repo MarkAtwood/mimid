@@ -61,10 +61,11 @@
 //!   a leave) change the records when the sync reads them back, as for
 //!   one an earlier attempt left; a ban is recorded and an unban's
 //!   record removed at once, as when accepted. If the hub refuses one
-//!   when the agent sends it again, the agent's notice says so and the
-//!   record is not set back: an edit, reaction or retraction stays
-//!   applied here only, and the sync's ban mirroring restores a ban the
-//!   room still holds without its reason.
+//!   when the agent sends it again, the agent's notice says so; an edit,
+//!   reaction, take-back or retraction is then undone on the record, with
+//!   a notice of the store's, and an unban's record comes back as it was
+//!   ([`crate::queued`]; bead mimid-7n7n.30). A refused Commit of another
+//!   kind changes no record, as none was changed for it.
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -83,6 +84,7 @@ use crate::blobs::{BlobError, MIN_UNREFERENCED_AGE, hex};
 use crate::change::Change;
 use crate::content::BodyType;
 use crate::convert::{message_ref, sender_msg_id};
+use crate::queued::{Content, QueuedChange, Undo};
 use crate::record::{
     Attachment, Ban, Call, Deletion, Delivery, Key, Message, MessageExpiry, Octets, Person,
     Reaction, ReadPosition, Reply, Room, RoomStatus as Status, Sender, is_moderation,
@@ -134,6 +136,19 @@ impl Sending {
 }
 
 impl Sending {
+    /// Keeps a queued change of message `key` with what `undo` makes to
+    /// undo it, for the sync that reads the hub's answer to it (bead
+    /// mimid-7n7n.30; [`crate::queued`]); nothing for one accepted.
+    fn keep(&self, state: &mut crate::State, key: &str, undo: impl FnOnce() -> Undo) {
+        if self.delivery == Delivery::Pending {
+            state.queue_change(QueuedChange {
+                mimi_id: Octets(self.message_id.0),
+                message: key.to_owned(),
+                undo: undo(),
+            });
+        }
+    }
+
     /// Whether it was accepted or queued.
     fn outcome(&self) -> Outcome {
         if self.delivery == Delivery::Pending {
@@ -1753,8 +1768,10 @@ impl Store {
         )?;
         let edited = {
             let mut state = self.state();
+            let edited_at = state.messages.get(key).and_then(|m| m.edited_at);
             state.edit_message(key, text.to_owned(), body_type, sent.accepted_at);
             state.add_alias(key, &sent.message_id);
+            sent.keep(&mut state, key, || Undo::Edit { edited_at });
             state.messages.get(key).cloned()
         };
         drop(agent);
@@ -1781,7 +1798,13 @@ impl Store {
         )?;
         let retracted = {
             let mut state = self.state();
+            let before = state.messages.get(key).map(Content::of);
             state.retract_message(key, sent.accepted_at);
+            if let Some(before) = before {
+                sent.keep(&mut state, key, || Undo::Retraction {
+                    before: Box::new(before),
+                });
+            }
             state.add_alias(key, &sent.message_id);
             state.messages.get(key).cloned()
         };
@@ -1833,6 +1856,7 @@ impl Store {
                     accepted_at: sent.accepted_at,
                 },
             );
+            sent.keep(&mut state, message, || Undo::Reaction);
             state.messages.get(message).cloned()
         };
         drop(agent);
@@ -1883,7 +1907,8 @@ impl Store {
         let now = {
             let mut state = self.state();
             let reference = message_ref(&mimi_content::MessageId(mimi_id.0));
-            state.remove_reactions(message, &reference);
+            let reactions = state.remove_reactions(message, &reference);
+            sent.keep(&mut state, message, || Undo::Unreaction { reactions });
             state.messages.get(message).cloned()
         };
         drop(agent);
@@ -2005,6 +2030,14 @@ impl Store {
         let uri = {
             let mut state = self.state();
             state.bans.remove(key);
+            // Kept until the sync sees whether the hub took the unban
+            // (crate::queued; bead mimid-7n7n.30).
+            if outcome == Outcome::Queued {
+                state
+                    .lifted_bans
+                    .retain(|b| !(b.room == ban.room && b.user == ban.user));
+                state.lifted_bans.push(ban.clone());
+            }
             state.rooms.get(&ban.room).map(|r| r.uri.clone())
         };
         self.record([Change::BanLifted(key.to_owned())]);

@@ -22,6 +22,10 @@
 //!   (decision mimid-1wgh.210).
 //! - The verification notice: the user verified or unverified a person
 //!   or a device (decision mimid-1wgh.207).
+//! - The change-refused notice: an edit, reaction, take-back of a
+//!   reaction or retraction that the agent queued was refused by the hub
+//!   when sent again, and is undone here ([`crate::queued`]; bead
+//!   mimid-7n7n.30).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -379,9 +383,126 @@ pub fn no_user_identity(name: &str) -> String {
     )
 }
 
+/// How many characters of a message's text a change-refused notice
+/// quotes. INVENTED VALUE, NOT FROM SPEC.
+pub const NOTICE_EXCERPT_CHARS: usize = 40;
+
+/// The [`MessageRef`] of the notice that the queued change whose MIMI
+/// message ID is `change` (hex) was refused in `room`: the first 10
+/// octets of SHA-256 over a label and the parts, each ended by a NUL.
+/// INVENTED, NOT FROM SPEC (bead mimid-7n7n.30).
+#[must_use]
+pub fn change_refused_notice_ref(room: &str, change: &str) -> MessageRef {
+    hashed_ref(&["mimid change-refused notice", room, change])
+}
+
+/// The text of the notice that a change of `kind` to the message whose
+/// text is now `body` was refused by the room and is undone here; for a
+/// reaction or its take-back, `reaction` is the reaction (bead
+/// mimid-7n7n.30). The text is quoted up to [`NOTICE_EXCERPT_CHARS`]
+/// characters, each control character a space.
+#[must_use]
+pub fn change_refused_notice(
+    kind: crate::record::RefusedChange,
+    reaction: Option<&str>,
+    body: &str,
+) -> String {
+    use crate::record::RefusedChange;
+    let mut excerpt: String = body
+        .chars()
+        .take(NOTICE_EXCERPT_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if body.chars().nth(NOTICE_EXCERPT_CHARS).is_some() {
+        excerpt.push_str("...");
+    }
+    let message = if excerpt.trim().is_empty() {
+        "a message without text".to_owned()
+    } else {
+        format!("\"{excerpt}\"")
+    };
+    let reaction = reaction.map_or_else(String::new, |r| format!(" {r}"));
+    let (what, undone) = match kind {
+        RefusedChange::Edit => (
+            format!("your edit of {message}"),
+            "the message is shown as the room has it",
+        ),
+        RefusedChange::Retraction => (
+            format!("your retraction of {message}"),
+            "the message is shown again",
+        ),
+        RefusedChange::Reaction => (
+            format!("your reaction{reaction} to {message}"),
+            "the reaction is taken off here",
+        ),
+        RefusedChange::Unreaction => (
+            format!("taking back your reaction{reaction} to {message}"),
+            "the reaction is shown again",
+        ),
+    };
+    format!(
+        "Notice from your mimid agent: {what} was refused by the room and was not delivered; \
+         {undone}."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::record::RefusedChange;
+
+    #[test]
+    fn change_refused_notices_name_the_change_and_quote_the_text_safely() {
+        let text = change_refused_notice(RefusedChange::Edit, None, "hello");
+        assert!(
+            text.contains("your edit of \"hello\" was refused by the room and was not delivered"),
+            "{text}"
+        );
+        let text = change_refused_notice(RefusedChange::Unreaction, Some("👍"), "hi");
+        assert!(
+            text.contains("taking back your reaction 👍 to \"hi\""),
+            "{text}"
+        );
+        let text = change_refused_notice(RefusedChange::Reaction, Some("🎉"), "");
+        assert!(
+            text.contains("your reaction 🎉 to a message without text"),
+            "{text}"
+        );
+        // At the limit, quoted whole; past it, cut with an ellipsis.
+        let at = "x".repeat(NOTICE_EXCERPT_CHARS);
+        let text = change_refused_notice(RefusedChange::Retraction, None, &at);
+        assert!(text.contains(&format!("\"{at}\"")), "{text}");
+        let past = "y".repeat(NOTICE_EXCERPT_CHARS + 1);
+        let text = change_refused_notice(RefusedChange::Retraction, None, &past);
+        assert!(
+            text.contains(&format!("\"{}...\"", &past[..NOTICE_EXCERPT_CHARS])),
+            "{text}"
+        );
+        // Control characters, a null among them, become spaces; text of
+        // control characters only is no text.
+        let text = change_refused_notice(RefusedChange::Edit, None, "a\nb\0c\u{1b}");
+        assert!(text.contains("\"a b c \""), "{text}");
+        assert!(!text.contains('\n') && !text.contains('\0'), "{text}");
+        let text = change_refused_notice(RefusedChange::Edit, None, "\n\t");
+        assert!(text.contains("a message without text"), "{text}");
+    }
+
+    #[test]
+    fn change_refused_notices_are_keyed_by_room_and_change() {
+        let key = change_refused_notice_ref("mimi://a.example/r/one", "00ff");
+        assert_eq!(
+            key,
+            change_refused_notice_ref("mimi://a.example/r/one", "00ff")
+        );
+        assert_ne!(
+            key,
+            change_refused_notice_ref("mimi://a.example/r/one", "00fe")
+        );
+        assert_ne!(
+            key,
+            change_refused_notice_ref("mimi://a.example/r/two", "00ff")
+        );
+    }
 
     // Oracle: Python, hashlib.sha256(b"mimid identity-accepted notice\0
     // mimi://a.example/r/one\0mimi://a.example/u/alice\0

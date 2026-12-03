@@ -526,6 +526,8 @@ async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once
     })
     .await;
 
+    // Nothing is kept for a change the hub took (bead mimid-7n7n.30).
+    assert!(alice.store.state().queued_changes.is_empty());
     let (mine, theirs) = both_of(&alice, &bob, &keys[0]);
     let theirs = theirs.expect("bob has the edited message");
     for record in [&mine, &theirs] {
@@ -759,5 +761,254 @@ async fn irc_reactions_and_redactions_with_the_provider_down_are_queued() {
     }
 
     alice.stop().await;
+    bob.stop().await;
+}
+
+/// The words of the store's notice that a queued change was refused (bead
+/// mimid-7n7n.30).
+const REFUSED: &str = "was refused by the room and was not delivered";
+
+/// A room bob hosts at his hub (b.example) with `invite`, which alice's
+/// daemon has joined: bob's store's key for it and alice's.
+async fn room_at_bobs_hub(alice: &Running, bob: &Running, invite: &[&str]) -> (String, String) {
+    let invite: Vec<String> = invite.iter().map(|u| (*u).to_owned()).collect();
+    let room = bob
+        .store
+        .create_room(bob.store.new_key(), "refused", &invite)
+        .await
+        .expect("bob's room");
+    let uri = room.uri.clone();
+    let room_of = |s: &Store| {
+        s.state()
+            .rooms
+            .values()
+            .find(|r| r.uri == uri)
+            .map(|r| r.key.clone())
+    };
+    until_store("alice in the room", &alice.store, |s| room_of(s).is_some()).await;
+    let chat_a = room_of(&alice.store).unwrap();
+    (room.key, chat_a)
+}
+
+/// Lets alice's provider take connections again after bob's Commit has
+/// moved his room on, so everything alice's agent queued meanwhile is
+/// `epochTooOld` when sent again (protocol-07 §5.4).
+async fn refuse_on_resend(a: &Server, alice: &Running, bob: &Running, chat_b: &str) {
+    bob.store
+        .set_subject(chat_b, "moved on")
+        .await
+        .expect("bob's subject change");
+    a.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+}
+
+/// Regression test for bead mimid-7n7n.30: an edit, the take-back of a
+/// reaction, a reaction and a retraction that alice's agent queued while
+/// her provider was cut, each refused by bob's hub when the agent sends
+/// it again (`epochTooOld`), are undone on alice's records, each with a
+/// notice that says so, and never reach bob. Never is checked after a
+/// later message has reached him, since the hub delivers in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_edits_reactions_and_retractions_the_hub_refuses_are_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let options = SendOptions::new();
+    let mut keys = Vec::new();
+    for text in ["to edit", "to react to", "to retract"] {
+        let key = alice.store.new_key();
+        alice
+            .store
+            .send_message(key.clone(), &chat_a, text, &[], &options)
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let liked = alice.store.new_key();
+    alice
+        .store
+        .react(liked.clone(), &keys[0], None, "👍")
+        .await
+        .unwrap();
+    until_store("bob to have the reaction", &bob.store, |s| {
+        records(s, "to edit")
+            .first()
+            .is_some_and(|m| m.reactions.len() == 1)
+            && !records(s, "to react to").is_empty()
+            && !records(s, "to retract").is_empty()
+    })
+    .await;
+    let liked_before = alice.store.state().messages[&keys[0]].reactions.clone();
+
+    provider_down(&a).await;
+    alice
+        .store
+        .edit(&keys[0], "edited, then refused", BodyType::Plain)
+        .await
+        .expect("a queued edit is not an error");
+    alice
+        .store
+        .unreact(&keys[0], &liked)
+        .await
+        .expect("a queued take-back of a reaction is not an error");
+    alice
+        .store
+        .react(alice.store.new_key(), &keys[1], None, "🎉")
+        .await
+        .expect("a queued reaction is not an error");
+    alice
+        .store
+        .retract(&keys[2])
+        .await
+        .expect("a queued retraction is not an error");
+
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_store("the four refusals told", &alice.store, |s| {
+        notices(s, REFUSED) == 4
+    })
+    .await;
+    {
+        let state = alice.store.state();
+        let edited = &state.messages[&keys[0]];
+        assert_eq!(edited.body, "to edit", "{edited:#?}");
+        assert!(edited.edit_history.is_empty(), "{edited:#?}");
+        assert_eq!(edited.edited_at, None, "{edited:#?}");
+        assert!(edited.aliases.is_empty(), "{edited:#?}");
+        assert_eq!(edited.reactions, liked_before, "{edited:#?}");
+        let reacted = &state.messages[&keys[1]];
+        assert!(reacted.reactions.is_empty(), "{reacted:#?}");
+        let retracted = &state.messages[&keys[2]];
+        assert_eq!(retracted.body, "to retract", "{retracted:#?}");
+        assert_eq!(retracted.deleted, None, "{retracted:#?}");
+        assert!(retracted.aliases.is_empty(), "{retracted:#?}");
+    }
+    for what in [
+        "your edit of",
+        "taking back your reaction",
+        "your reaction",
+        "your retraction of",
+    ] {
+        assert!(
+            alice
+                .store
+                .state()
+                .messages
+                .values()
+                .any(|m| m.sender == Sender::Agent
+                    && m.body.contains(REFUSED)
+                    && m.body.contains(what)),
+            "no notice of {what}"
+        );
+    }
+
+    // A later message reaches bob; none of the refused changes did.
+    let after = "sent after the refusals";
+    alice
+        .store
+        .send_message(alice.store.new_key(), &chat_a, after, &[], &options)
+        .await
+        .unwrap();
+    until_store("bob to receive the later message", &bob.store, |s| {
+        !records(s, after).is_empty()
+    })
+    .await;
+    // Nothing is kept for a change the hub has answered.
+    assert!(alice.store.state().queued_changes.is_empty());
+    for key in &keys {
+        let (mine, theirs) = both_of(&alice, &bob, key);
+        let theirs = theirs.expect("bob has the message");
+        assert_eq!(mine.body, theirs.body, "{mine:#?} {theirs:#?}");
+        assert_eq!(mine.deleted, None, "{mine:#?}");
+        assert_eq!(theirs.deleted, None, "{theirs:#?}");
+        assert!(theirs.aliases.is_empty(), "{theirs:#?}");
+        assert_eq!(
+            mine.reactions.len(),
+            theirs.reactions.len(),
+            "{mine:#?} {theirs:#?}"
+        );
+    }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// carol, on alice's provider, whom alice bans in bob's room.
+const CAROL: &str = "mimi://a.example/u/carol";
+
+/// The role `user` holds in the record of room `chat` in `store`.
+fn role_of(store: &Store, chat: &str, user: &str) -> Option<u32> {
+    store.state().rooms[chat]
+        .participants
+        .iter()
+        .find(|p| p.user == user)
+        .and_then(|p| p.role)
+}
+
+/// Regression test for bead mimid-7n7n.30: an unban alice's agent queued
+/// while her provider was cut, refused by bob's hub when sent again,
+/// brings the ban record back as it was, with its key and its reason,
+/// not as a ban mirrored from the room without them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_unban_the_hub_refuses_keeps_its_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE, CAROL], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let carol = Running::start(&config(&a, CAROL, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE, CAROL]).await;
+    let member = role_of(&alice.store, &chat_a, ALICE);
+    let mut admin = mimid_agent_store::action::MemberChanges::new();
+    admin
+        .roles
+        .push((ALICE.to_owned(), mimid_agent_store::action::Role::Admin));
+    bob.store
+        .change_members(&chat_b, &admin)
+        .await
+        .expect("alice made an admin");
+    until_store("alice an admin", &alice.store, |s| {
+        role_of(s, &chat_a, ALICE) != member
+    })
+    .await;
+    let (ban, _) = alice
+        .store
+        .ban(
+            alice.store.new_key(),
+            &chat_a,
+            CAROL,
+            Some("spam".to_owned()),
+            None,
+        )
+        .await
+        .expect("alice bans carol");
+    until_store("bob to see the ban", &bob.store, |s| {
+        s.state().bans.values().any(|b| b.user == CAROL)
+    })
+    .await;
+
+    provider_down(&a).await;
+    let lifted = alice
+        .store
+        .unban(&ban.key)
+        .await
+        .expect("a queued unban is not an error");
+    assert!(lifted.is_some());
+    assert!(!alice.store.state().bans.contains_key(&ban.key));
+
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_store("the ban back", &alice.store, |s| {
+        s.state().bans.values().any(|b| b.user == CAROL)
+    })
+    .await;
+    let bans: Vec<_> = alice.store.state().bans.values().cloned().collect();
+    assert_eq!(bans.len(), 1, "{bans:#?}");
+    assert_eq!(bans[0].key, ban.key, "{bans:#?}");
+    assert_eq!(bans[0].reason.as_deref(), Some("spam"), "{bans:#?}");
+    assert_eq!(bans[0].banned_by, ALICE, "{bans:#?}");
+    assert!(alice.store.state().lifted_bans.is_empty());
+
+    alice.stop().await;
+    carol.stop().await;
     bob.stop().await;
 }

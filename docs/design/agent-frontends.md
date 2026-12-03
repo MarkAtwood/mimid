@@ -969,7 +969,14 @@ step runs the full check list in AGENTS.md before its commit.
       when the sync reads it back (a leave's record stays active until
       then); a ban's record is made, and an unban's removed, at once. A
       refusal when the agent sends one again is the agent's notice
-      (`Event::Problem`); the record is not set back.
+      (`Event::Problem`). An edit, reaction, take-back or retraction so
+      refused (its `Event::Unsent`) is undone on the record, from what
+      the store kept when it was queued, with a notice of the store's
+      that names it (`NoticeKind::ChangeRefused`; mimid-agent-store
+      `queued`; bead mimid-7n7n.30); an unban so refused brings its ban
+      record back as it was, reason and all, when the sync finds the
+      room still holds the user banned. Other refused Commits changed no
+      record and change none.
     - Restart, or a lost answer. `Agent::receive` first sends every entry
       again, oldest first, with the same bytes; it never encrypts again,
       which would use a ratchet generation twice or skip one. The provider

@@ -73,6 +73,7 @@ pub mod links;
 pub mod notice;
 pub mod push;
 pub mod push_crypto;
+pub mod queued;
 pub mod reachability;
 pub mod record;
 pub mod report;
