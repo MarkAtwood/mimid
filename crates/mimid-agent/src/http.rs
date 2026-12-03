@@ -1454,15 +1454,16 @@ async fn websocket(
     // axum's frames in, the crate's frames out. A binary frame is not
     // JMAP (RFC 8887 §4.1 is text), and an oversized one is told apart
     // from a close so the crate can answer each as the RFC says.
-    let inbound = source.map(|frame| {
-        Ok::<Inbound, std::convert::Infallible>(match frame {
-            Ok(Message::Text(text)) => Inbound::Text(text.to_string()),
-            Ok(Message::Binary(_)) => Inbound::Binary,
-            Ok(Message::Close(_)) | Err(_) => Inbound::Close,
+    let inbound = source.filter_map(|frame| {
+        let inbound = match frame {
+            Ok(Message::Text(text)) => Some(Inbound::Text(text.to_string())),
+            Ok(Message::Binary(_)) => Some(Inbound::Binary),
+            Ok(Message::Close(_)) | Err(_) => Some(Inbound::Close),
             // Ping and Pong are the transport's; axum answers a Ping
-            // itself, so neither reaches JMAP.
-            Ok(_) => return Ok(Inbound::Text(String::new())),
-        })
+            // itself, so neither reaches JMAP (bead mimid-1wgh.193).
+            Ok(Message::Ping(_) | Message::Pong(_)) => None,
+        };
+        std::future::ready(inbound.map(Ok::<Inbound, std::convert::Infallible>))
     });
     let outbound = sink.with(|out: Outbound| async move {
         Ok::<Message, axum::Error>(match out {
