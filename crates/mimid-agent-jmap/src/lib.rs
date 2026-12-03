@@ -288,13 +288,12 @@
 //!   anything of theirs is in a shared group, and it is no fresher than
 //!   the last sync. The draft forbids a client to present it as
 //!   presence; nothing here can make one comply.
-//! - crate-jmap does not know `reachable` as server-set, so
-//!   `ChatContact/set` treats it as an unknown property rather than
-//!   with `invalidProperties`: `create` refuses it (it takes only
-//!   `identity`), an `update` carrying nothing else fails with
-//!   `invalidPatch`, and one carrying it beside `displayName` or
-//!   `blocked` drops it in silence. Either way the value is not
-//!   changed.
+//! - `ChatContact/set` refuses `reachable` as it does any server-set
+//!   property (RFC 8620 §5.3): an update that changes it fails with
+//!   `invalidProperties`, `displayName` or `blocked` beside it included,
+//!   but one that repeats the stored value passes as a no-op. Whether
+//!   such an update is refused therefore turns on whether the value has
+//!   changed since the client last read it.
 //! - ChatContact `did` follows the rooms the agent is in; a user who
 //!   leaves every room keeps the last DID seen. Per-member did_webvh
 //!   status in a Chat (§Negotiation's SHOULD) waits for JMAP Chat
