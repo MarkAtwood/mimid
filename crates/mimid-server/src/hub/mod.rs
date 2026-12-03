@@ -138,11 +138,10 @@ impl Room {
     /// that accepts an event (submitMessage, a Commit, a proposal bundle)
     /// takes its timestamp here and nowhere else.
     ///
-    /// Never before the room's last one, and never held at it while the
-    /// clock reads behind it, so a clock that steps back leaves the room's
-    /// events one millisecond apart, in hub order, until it passes the
-    /// last stamp again (bug mimid-7n7n.35; mimi-content-10 §3.4;
-    /// decision mimid-1wgh.244).
+    /// Always after the room's last one, so no two events of a room share
+    /// a stamp and `accepted_at` alone gives hub order, even when the
+    /// clock steps back or reads the same millisecond twice (bug
+    /// mimid-7n7n.35; mimi-content-10 §3.4; decision mimid-1wgh.244).
     fn stamp(&mut self, now_ms: u64) -> u64 {
         let accepted_at = next_accepted_at(self.last_accepted_at, now_ms);
         self.last_accepted_at = accepted_at;
@@ -151,19 +150,18 @@ impl Room {
 }
 
 /// The `accepted_at` of a room's next event after one stamped at `last`,
-/// when the clock reads `now_ms`: the clock if it has not gone back, else
-/// `last + 1` (decision mimid-1wgh.244, which Mark has yet to settle).
+/// when the clock reads `now_ms`: the later of the clock and `last + 1`
+/// (decision mimid-1wgh.244, reading B; bead mimid-7n7n.37).
 ///
-/// Two events share a stamp only when the clock reads the same
-/// millisecond for both, the ties within a millisecond that receivers
-/// already break (docs/design/self-room.md §5.1). Always `last + 1`
-/// instead would make every stamp in a room unique.
+/// Strictly later than `last`, always, so a room's stamps are unique and
+/// increase in hub order. A clock that reads the same millisecond twice,
+/// or one that has stepped back, leaves the room's events one millisecond
+/// apart until it passes the last stamp again. The cost: a room taking
+/// more than one event per millisecond runs ahead of the wall clock until
+/// it slows. Receivers keep their MessageId tie-break for stamps from
+/// different hubs (docs/design/self-room.md §5.1).
 fn next_accepted_at(last: u64, now_ms: u64) -> u64 {
-    if now_ms >= last {
-        now_ms
-    } else {
-        last.saturating_add(1)
-    }
+    now_ms.max(last.saturating_add(1))
 }
 
 /// The AppDataUpdate operations among an epoch's pending proposals, per

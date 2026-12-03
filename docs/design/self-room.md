@@ -362,8 +362,11 @@ pair:
 version = (accepted_at, MessageId)    // compared lexicographically
 ```
 
-with the MessageId of mimi-content-10 §3.3 (32 octets) breaking ties
-within a millisecond. Every device sees the same pair for the same
+with the MessageId of mimi-content-10 §3.3 (32 octets) breaking any
+tie. One hub never stamps two events of a room alike (below), so within
+a room a tie does not occur; the tie-break stays so that the order is
+total whatever the stamps, for instance after a room moves hubs. Every
+device sees the same pair for the same
 message, so every device orders operations the same way, whatever order
 they arrive in and whether they arrive as operations or inside a
 snapshot.
@@ -379,13 +382,15 @@ The provider orders the operations and could choose which of two
 concurrent changes wins. It cannot forge or alter one, and it can
 already drop any message. §8.2 covers what a dishonest provider can do.
 
-That `accepted_at` never goes back within a room is a property of the
-hub, not of the merge: the merge compares versions as given. The hub
-keeps it across a wall-clock step (bug mimid-7n7n.35): while its clock
-reads behind a room's last stamp, each event in that room is stamped
-one millisecond after the last, so the stamps keep hub order; the
-room's last stamp is stored with the room and survives a restart and
-retention (§11 item 2; decision mimid-1wgh.244).
+That `accepted_at` strictly increases within a room is a property of
+the hub, not of the merge: the merge compares versions as given. The
+hub stamps each event with the later of its clock and one millisecond
+after the room's last stamp (decision mimid-1wgh.244, reading B), so
+the stamps keep hub order across a wall-clock step (bug mimid-7n7n.35)
+and two events in the same millisecond still get different stamps. A
+room taking more than one event a millisecond runs ahead of the wall
+clock until it slows. The room's last stamp is stored with the room and
+survives a restart and retention (§11 item 2).
 
 ### 5.2 Registers
 
@@ -798,14 +803,12 @@ never reach logs; these are personal data of the same kind).
    the hub hosting such a room and accepting the external join. A device
    added by Welcome would still need 0xF023 in its KeyPackage, which is
    why §4.2 joins by external Commit only.
-2. **The hub's clock.** Settled (bug mimid-7n7n.35): `accepted_at`
-   does not go backwards within a room. The hub stamps an event with its
-   clock when the clock has not gone back, else one millisecond after
-   the room's last stamp, kept in `room.last_accepted_at`. Two events
-   share a stamp only when the clock reads the same millisecond for
-   both, which the MessageId tie-break covers. Whether stamps should
-   instead be unique per room is decision mimid-1wgh.244, open for
-   Mark.
+2. **The hub's clock.** Settled (bug mimid-7n7n.35; decision
+   mimid-1wgh.244, Mark chose B): `accepted_at` strictly increases
+   within a room. The hub stamps an event with the later of its clock
+   and one millisecond after the room's last stamp, kept in
+   `room.last_accepted_at`, so no two events of a room share a stamp.
+   The MessageId tie-break stays for safety.
 3. **Read sharing by default.** Settled: off by default (decision
    mimid-1wgh.226; §7.2).
 4. **"Receiving client" in content-10 §4.1.** Settled: read on any of
