@@ -22,7 +22,23 @@ three beads:
 
 The `x509` credential's `CertificateUnverified` (decisions mimid-1wgh.187
 to .190) fits the same trust state. The build plan is in the design
-field of mimid-7n7n.10, for Mark's approval; no sub-issues are filed.
+field of mimid-7n7n.10, approved by Mark 2026-12-02 and filed as its
+sub-issues. Built, as of 2026-12-03:
+
+| Step | Bead | What |
+|---|---|---|
+| 0 | mimid-7n7n.10.1 | decisions mimid-1wgh.206 to .210 |
+| 1 | mimid-7n7n.10.2 | §3: the fingerprint module, with its Python oracle |
+| 2 | mimid-7n7n.10.3 | §4.1: the sender binding per message and per leaf |
+| 3 | mimid-7n7n.10.4 | §4.3: accept |
+| 4 | mimid-7n7n.10.5 | §5.1, §5.4: Client records, the new-device notice |
+| 5 | mimid-7n7n.10.6 | §5.2, §5.3: verify, unverify, the trust snapshot, their notices |
+| 6 | mimid-7n7n.10.7 | §6.1: IRC |
+| 7 | mimid-7n7n.10.8 | §6.2, the part without spec changes: JMAP notices; the docs |
+| 9 | mimid-7n7n.10.10 | the "Comparing identities" section of draft-atwood-mls-didwebvh-credential, committed locally |
+
+Not built: step 8 (mimid-7n7n.10.9), the JMAP properties of §6.2,
+gated on Mark's approval of jmap-chat-spec and crate-jmap text.
 Values marked INVENTED, NOT FROM SPEC are mimid's own and open to change.
 Sizes are estimates.
 
@@ -560,12 +576,20 @@ trust value (name open, Uncertainties). Notices stay server NOTICEs
 
 ### 6.2 JMAP
 
-Without spec changes (buildable now):
+Without spec changes (built by bead mimid-7n7n.10.8):
 
 - the new notice kinds arrive as Messages, as notices do today
   (render.rs:313-318), with texts that name the IRC command's JMAP
   counterpart only once there is one; until then they say what to verify
-  and that the user's mimid agent can do it from IRC.
+  and that the user's mimid agent can do it from IRC. As built, the
+  `body` is the store's text, shared with IRC, and then one paragraph
+  of the JMAP front end's own (mimid-agent-jmap `project::notice_hint`)
+  saying this app cannot do it yet and naming the IRC line with the
+  contact's user URI: `/msg mimid identity <user>` for every identity
+  notice, and `/msg mimid accept <user> <scid>` or `... basic` for an
+  identity change. The store's texts are unchanged, as IRC's lines are
+  added in IRC's renderer. The Client changes on the feed are skipped by
+  the JMAP projection until step 8 gives them somewhere to go.
 
 Everything else needs jmap-chat-spec and crate-jmap text, each write
 with Mark's approval (AGENTS.md), and decision mimid-1wgh.4.81.27 rules
@@ -692,9 +716,10 @@ where there is an encoding, a PROVENANCE file.
    instead, leaving forget-person as the only way out. Settled: allowed
    with a warning (decision mimid-1wgh.210), built as
    `Agent::accept_identity(user, None)` (bead mimid-7n7n.10.4).
-8. **purple-mimi.md §8.12** shows device fingerprints as "the first 8
-   octets in hex, INVENTED". If this note's fingerprint is accepted, that
-   note should change to it; this commit does not edit it.
-9. **agent-frontends.md §2's record list** (around line 140) names Person
-   and Notice fields; it gets the Client record and the new notice kinds
-   when they are built, not before.
+8. **purple-mimi.md §8.12** showed device fingerprints as "the first 8
+   octets in hex, INVENTED". Settled: this note's fingerprint was
+   accepted (decision mimid-1wgh.206), and §8.12 now shows it (bead
+   mimid-7n7n.10.8).
+9. **agent-frontends.md §2's record list** named Person and Notice
+   fields only. Settled: it has the Client record, the new Person and
+   Message fields and every notice kind (bead mimid-7n7n.10.8).

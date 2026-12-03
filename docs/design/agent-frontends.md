@@ -137,26 +137,60 @@ write made keeps its JMAP id as its key.
   reference octets when not stored; `topic_id`; attachments; edit history
   (at most `MAX_EDIT_HISTORY`, edits.rs:47) and `edited_at`; retracted
   (`deleted_at`, `deleted_for_all`); locally deleted; the kept report
-  record (`KeptFrank`); a notice kind with its key when it is a notice.
+  record (`KeptFrank`); a notice kind with its key when it is a notice;
+  for a received message, `sender_client`, the Client key of the device
+  that sent it, and `sender_trust`, that device's trust when it arrived
+  (`changed`, `certificateUnverified`, `verified`, `unverified`,
+  `pinned`, `certified` or `provider`), a snapshot never rewritten
+  (docs/design/identity-trust.md §2.3, §5.3; decision mimid-1wgh.208).
 - **Order**: a store sequence number on every message, given when stored.
   History is ordered by (`accepted_at`, sequence). `senderMsgId` gives the
   same id to sender and receivers; the sequence is local only.
 - **Person**: key; user URI; display name (local, set by the user);
-  did:webvh DID and `did_changed_at`; first seen.
+  did:webvh DID and `did_changed_at`; first seen; `verified_scid` and
+  `verified_at`, the did:webvh SCID the user verified by comparison code
+  and when (identity-trust.md §2.2).
+- **Client**: a device, one signature key seen as a leaf of a room this
+  device is in, a contact's or the user's own. Key: the key's `clientId`
+  (identity-trust.md §3.2), so one key is one record; user URI (as its
+  leaf presents it, proven only by its binding); the key in hex; the
+  30-digit device fingerprint (decision mimid-1wgh.206); its binding as
+  of the last sync that found it a leaf (pinned or changed did:webvh,
+  `x509` valid or not, basic); first and last seen; `verified_at`.
+  Kept after its leaf is gone, since whether a key was seen before is
+  what the new-device notice turns on; forgotten with its person. The
+  feed carries `ClientAdded`, `ClientChanged` and `ClientForgotten`
+  (identity-trust.md §5.1, §5.5). JMAP has no object for it yet (bead
+  mimid-7n7n.10.9); IRC shows it through the service nick.
 - **Attachment**: blob id (`s` + SHA-256 hex); file name (made safe,
   sync.rs:1017-1034); media type; size; SHA-256. Pending retries keep the
   ExternalPart, its attempt count and next try, as `PendingAttachment`
   does now (retry.rs:81-94).
-- **Notice**: a Message with sender `Agent` and kind `IdentityChanged
-  {user, pinned, presented}` or `RemovedWithoutAppDataUpdate {user,
-  epoch}`, keyed by `notice_ref` or `removal_notice_ref` (sync.rs:942-985).
-  The store keeps the kind, so each front end renders it its own way.
+- **Notice**: a Message with sender `Agent` and one of these kinds, each
+  keyed by its own function of mimid-agent-store's `notice` module (or
+  `reachability_notice_ref`), so a replay stores it once:
+  `IdentityChanged {user, pinned, presented}`; `CertificateUnverified
+  {user, certificate, expired, problem}`, whose text names the
+  certificate's SHA-256 and the device's fingerprint;
+  `RemovedWithoutAppDataUpdate {user, epoch}`; `MessagesLost {from,
+  to}`; `ProviderUnreachable` and `ProviderReachable`; and, from
+  identity-trust.md §5.2 and §5.4, `NewDevice {user, client,
+  fingerprint}` (a contact's device not seen before, or any new one of
+  the user's own; decision mimid-1wgh.209), `IdentityAccepted {user,
+  previous, scid}` (`scid` none for the downgrade, whose text is a
+  warning; decision mimid-1wgh.210) and `VerificationChanged {user,
+  client, verified}`. The store keeps the kind and writes the text, so
+  each front end renders it its own way: IRC as a server NOTICE, an
+  identity notice with a line naming the service command; JMAP as a
+  Message from the account, an identity notice with a paragraph naming
+  the IRC line, since JMAP Chat cannot act on it yet (identity-trust.md
+  §6.2).
 - **Invite**: pending invite number, inviter (`Agent::inviter`), whether
   the policy refused it. The policy moves with it (backend.rs:51-64).
 - **Ban**: room, user, `banned_by` (person key or the owner), local
   `reason` and `expires_at`, as the ChatBan holds them now.
 - **Read position**: per room, the last read message key and when.
-- **Front-end extensions**: every Room, Message, Person and Ban record has
+- **Front-end extensions**: every Room, Message, Person, Client and Ban record has
   `ext: BTreeMap<String, serde_json::Value>`, keyed by front end
   (`"jmap"`, `"irc"`). The store keeps and saves it and never reads it.
   JMAP keeps `privateMetadata`, `readAt` and other JMAP-only properties
