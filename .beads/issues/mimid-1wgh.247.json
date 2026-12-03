@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.247",
+  "title": "Self-state table full: a refused new key raises one account-level notice",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §5.4; decision mimid-1wgh.242 item 6; bead mimid-7n7n.23.7 (plan step 7). Chosen by the step-7 agent; NOT reviewed by Mark.\n\nSPEC BASIS. None: the self room is between one vendor's clients. .242 item 6 has a merge past MAX_SELF_STATE_ENTRIES with every entry live refuse the new key and count it (Merged::refused_full), keeping existing state. self-room.md says nothing of telling the user.\n\nTHE QUESTION. When a merge refuses a new key because the table is full, does the user learn of it, and how?\n\nREADINGS.\n(A) Log only. Rejected: a block or a contact made on another device silently fails to arrive here; the user believes it is in force on every device.\n(B) A notice per refused entry. Rejected: a device at the cap would get one per op its other devices send, and a snapshot could bring hundreds.\n(C) One account-level notice of the agent's, kept once. CHOSEN.\n\nCHOSEN.\n- A new NoticeKind::SelfStateFull (account-level, NoticeKind::is_account_level true), stored in the system Chat like the other account-level notices (decision mimid-1wgh.202), text: \"a change to your blocks, contact names or read positions made on another of your devices was not kept on this device, which already holds the most it can (100000). Changes to what it holds still apply.\"\n- One fixed key (notice::self_state_full_notice_ref, SHA-256 over a label): stored once while it is kept, however many merges refuse; deleted by the user, the next refusal raises it again.\n- A WARN log line `self_state_full` with the count only, no URI or name.\n- Nothing of the refused op reaches the records (no Person made, no name set).\n- No schema bump: a NoticeKind variant is new JSON in an existing column, as ChangeRefused and CommandAnswer were.\n\nCOST. The notice does not say which change was lost. An older binary reading a database holding this notice fails to parse that message record.\n\nCode: crates/mimid-agent-store/src/self_state/apply.rs (Store::apply_merged, self_state_full_notice), notice.rs, record.rs. Test: crates/mimid-agent-store/tests/self_state_apply.rs a_full_table_refusing_a_key_raises_a_notice.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T22:49:00.130529021Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T22:49:00.130529021Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.247",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T22:49:00.191063538Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
