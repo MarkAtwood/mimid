@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.228",
   "title": "Decision: incremental did:webvh verification, its prefix cache key and bound (INVENTED, NOT FROM SPEC)",
   "description": "Bead mimid-1wgh.4.81.40; draft-atwood-mls-didwebvh-credential-00 §Log Verification and §Resource Use define no incremental verification. mls-didwebvh adds LogPrefix, verify_credential_from(Option\u003c\u0026LogPrefix\u003e, \u0026DidWebvhCredential) -\u003e Verification {result, prefix, resumption} and Resumption, over crate-jmap's verify_webvh_log_from/WebvhPrefix (crate-jmap e6324db8). Any incremental failure, a PrefixMismatch included, is followed by full verification, whose result is returned, so errors are the full verifier's. mimi-mls didwebvh::cache keeps prefixes beside the verified logs, keyed by (SCID, entry count, SHA-256 of the last entry's line); the SCID and not the head DID, because a portable DID's head DID changes on a move while its SCID does not. Lookup tries the new log's own lines from the last down, so a hit needs that line byte-identical; crate-jmap then compares every prefix line by a SHA-256 over their bytes, since entryHash does not cover proofs. Bound: PREFIX_CACHE_CAPACITY = 64 prefixes, least recently used evicted first, in the same lock and tick as the logs. A prefix holds every version's DID document, several times a VerifiedLog, so the bound is lower than LOG_CACHE_CAPACITY (256); a miss costs one full verification, and a log grows rarely. A prefix that matched by key and was refused by crate-jmap (an earlier entry rewritten) is logged at WARN as did_webvh_log_rewritten, a rate-limited mimid-telemetry Refusal, since a peer decides how often. Readings not taken: keying by head DID (breaks on a move); trusting the last entry's hash for the whole prefix (proofs are outside entryHash); no bound (a hostile peer could grow it); caching witness approvals (the witness file is replaced, and a later proof approves earlier entries; crate-jmap rechecks witnesses over the whole log).",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T19:33:55.813013658Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T19:33:55.813013658Z",
+  "updated_at": "2026-12-03T19:58:44.40967545Z",
+  "closed_at": "2026-12-03T19:58:44.40967545Z",
+  "close_reason": "Prefix cache keyed by (SCID, entry count, SHA-256 of last line), PREFIX_CACHE_CAPACITY = 64 LRU; full fallback on any incremental failure (bead mimid-1wgh.4.81.40)",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.228",
