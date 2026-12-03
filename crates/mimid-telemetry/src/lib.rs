@@ -1,7 +1,8 @@
 //! What `mimid` and `mimid-agent` say about themselves: the log's JSON
 //! format ([`logging`]), the OpenTelemetry export both can be configured
-//! with ([`Telemetry`]), and the refusals whose volume a sender would
-//! otherwise decide ([`refusals`]).
+//! with ([`Telemetry`]), the refusals whose volume a sender would
+//! otherwise decide ([`refusals`]), and the windowed latency histogram a
+//! binary names its operations' instruments with ([`latency`]).
 //!
 //! `tracing` is the instrumentation API everywhere in mimid. This crate
 //! holds no call sites of its own: it decides what becomes of the events
@@ -33,7 +34,8 @@
 //! - The crate holds one instrument, `mimid.refusals`, because a refusal
 //!   is counted in the libraries under both binaries. Everything else a
 //!   binary measures it names itself, since the vocabulary is its own:
-//!   `route` and `peer` mean nothing to an agent.
+//!   `route` and `peer` mean nothing to an agent. [`latency`] holds the
+//!   type of such an instrument and none of its own.
 //! - A metric label is never a value an unauthenticated sender chooses,
 //!   so `mimid.refusals` is labelled by event and not by reason.
 
@@ -41,6 +43,7 @@
 
 #[cfg(feature = "export")]
 mod export;
+pub mod latency;
 #[cfg(feature = "export")]
 pub mod logging;
 pub mod refusals;

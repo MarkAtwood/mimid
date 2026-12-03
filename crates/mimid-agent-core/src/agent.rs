@@ -1815,6 +1815,7 @@ impl Agent {
         // message costs, with the caller holding the agent mutex across
         // all of them (beads mimid-604m.2, mimid-604m.6). Every step here
         // is synchronous, so the transaction closes before Room/create.
+        let timed = crate::latency::MLS_CREATE_GROUP.start();
         let (member, group_info, tree) = self.in_transaction(|agent| {
             let mut member = Member::create(&agent.identity, &group_id, &senders, &components)
                 .map_err(|e| AgentError::mls("creating the MLS group", e))?;
@@ -1831,6 +1832,7 @@ impl Agent {
                 .map_err(|e| AgentError::mls("the ratchet tree", e))?;
             Ok((member, bundle.group_info, tree))
         })?;
+        drop(timed);
         let hosted = self.provider.create_room(&room, &group_info, &tree).await?;
         if hosted != room {
             return Err(AgentError::malformed(
@@ -2111,9 +2113,11 @@ impl Agent {
         {
             forget_group(&self.identity, stale);
         }
+        let timed = crate::latency::MLS_WELCOME.start();
         let member = Member::join_welcome(&self.identity, &welcome, tree.as_deref())
             .map_err(|e| AgentError::mls("joining from the Welcome", e))?
             .member;
+        drop(timed);
         let used = self.state.invites.remove(index);
         let chat_room = used.room;
         self.state.consumed_welcomes.push(used.welcome);
@@ -2559,6 +2563,7 @@ impl Agent {
         // group is kept and a later join (a Welcome, or this again) can be
         // made.
         let mut why = NotJoined::Never;
+        let timed = crate::latency::MLS_EXTERNAL_JOIN.start();
         let entry = self
             .in_transaction(|agent| {
                 // A rollback reads the groups again, the old one included.
@@ -2585,6 +2590,7 @@ impl Agent {
                 agent.queue_update(room, outbox::Kind::ExternalCommit, &request, Some(&finish))
             })
             .map_err(|e| (e, why))?;
+        drop(timed);
         // The room is joined in the transaction that handles the answer
         // (Agent::joined_externally); without an answer the entry stays
         // and the next sync sends the same Commit again.
@@ -3326,6 +3332,7 @@ impl Agent {
         content: &MimiContent,
         silent: bool,
     ) -> Result<Sent, AgentError> {
+        let _whole = crate::latency::ROUND_TRIP_SEND.start();
         let bytes = content
             .encode()
             .map_err(|e| AgentError::encoding("encoding mimi-content", e))?;
@@ -3346,6 +3353,7 @@ impl Agent {
         // the submit below is a network call. A send that took seconds
         // says here which of the two it was.
         let staged = tracing::debug_span!("mls_encrypt_and_stage").entered();
+        let timed = crate::latency::MLS_ENCRYPT.start();
         let (message, entry) = self.in_transaction(|agent| {
             let member = agent
                 .members
@@ -3375,16 +3383,19 @@ impl Agent {
             }
             Ok((message, entry))
         })?;
+        drop(timed);
         drop(staged);
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::BeforeSend)?;
         let submit = tracing::debug_span!("provider_submit");
-        let accepted = match self
+        let timed = crate::latency::ROUND_TRIP_SUBMIT.start();
+        let sent = self
             .provider
             .send(room, &message, silent)
             .instrument(submit)
-            .await
-        {
+            .await;
+        drop(timed);
+        let accepted = match sent {
             Ok(accepted) => accepted,
             Err(refused @ AgentError::Refused { .. }) => {
                 self.in_transaction(|agent| agent.drop_outbox(entry))?;
@@ -4091,12 +4102,17 @@ impl Agent {
         fields(fetched = tracing::field::Empty)
     )]
     pub async fn receive(&mut self) -> Result<(Vec<Event>, Receipt), AgentError> {
+        let _whole = crate::latency::ROUND_TRIP_RECEIVE.start();
         // What a crash or a lost answer left in the outbox goes first, so
         // a Commit of this device is merged before later Messages need its
         // epoch.
-        self.finish_outbox()
+        let timed = crate::latency::ROUND_TRIP_FINISH_OUTBOX.start();
+        let finished = self
+            .finish_outbox()
             .instrument(tracing::debug_span!("finish_outbox"))
-            .await?;
+            .await;
+        drop(timed);
+        finished?;
         let since = self.state.message_state.clone();
         // A device that has never received and whose key nothing names
         // yet starts at the account's current position: what is stored
@@ -4108,11 +4124,14 @@ impl Agent {
         // same reason as the send's two halves: one is the provider's
         // answer, the other this agent's decryption and writes (bead
         // mimid-604m).
-        let (state, messages) = self
+        let timed = crate::latency::ROUND_TRIP_FETCH.start();
+        let fetched = self
             .provider
             .messages_since(since.as_deref(), &self.state.last_handled, from_now)
             .instrument(tracing::debug_span!("provider_fetch"))
-            .await?;
+            .await;
+        drop(timed);
+        let (state, messages) = fetched?;
         tracing::Span::current().record("fetched", messages.len());
         if messages
             .iter()
@@ -4145,6 +4164,7 @@ impl Agent {
             // A leave Commit goes to the server between two transactions,
             // never inside one.
             while let Some((room, leaf, handled)) = handling.in_scope(|| {
+                let _timed = crate::latency::MLS_HANDLE.start();
                 self.in_transaction(|agent| agent.handle_message(id, chat, body, from))
             })? {
                 let mut events = Vec::new();
@@ -4622,6 +4642,7 @@ impl Agent {
         updates: &[AppDataUpdate],
         what: &str,
     ) -> Result<outbox::Pending, AgentError> {
+        let _timed = crate::latency::MLS_COMMIT.start();
         self.in_transaction(|agent| {
             let member = agent
                 .members
@@ -4692,7 +4713,10 @@ impl Agent {
         if !again {
             self.fail_at(FailPoint::BeforeSend)?;
         }
-        let (response, ids) = self.provider.update(&entry.room, &request).await?;
+        let timed = crate::latency::ROUND_TRIP_UPDATE.start();
+        let updated = self.provider.update(&entry.room, &request).await;
+        drop(timed);
+        let (response, ids) = updated?;
         #[cfg(feature = "fail-points")]
         if !again {
             self.fail_at(FailPoint::AfterAccepted)?;
@@ -4755,7 +4779,10 @@ impl Agent {
                     };
                     let silent = outbox::is_silent(self.connection(), id)
                         .map_err(|e| self.dir.database_error("reading the outbox", e))?;
-                    match self.provider.send(&entry.room, &message, silent).await {
+                    let timed = crate::latency::ROUND_TRIP_SUBMIT.start();
+                    let sent = self.provider.send(&entry.room, &message, silent).await;
+                    drop(timed);
+                    match sent {
                         Ok(accepted) => {
                             let content = entry.content.clone().unwrap_or_default();
                             self.in_transaction(|agent| {

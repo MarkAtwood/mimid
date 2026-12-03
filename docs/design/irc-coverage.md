@@ -147,7 +147,7 @@ Questions about users and the server.
 | `LINKS` | Modern | this agent alone; Modern gives LINKS no parameters |
 | `STATS u` | RFC 2812 §5.2 | uptime |
 | `STATS m` | RFC 2812 §5.2 | every verb this front end parsed, with counts and bytes |
-| `STATS a` | `ircdocs-numerics.yaml` (249, Hybrid) | the agent's own state: rooms by status, channels shown, messages, people, nicks kept, invites pending, the change feed's position |
+| `STATS a` | `ircdocs-numerics.yaml` (249, Hybrid) | the agent's own state: rooms by status, channels shown, messages, people, nicks kept, invites pending, the change feed's position; then each latency instrument's count and p50/p95/p99 over 1, 5 and 15 minutes (bead mimid-604m.11) |
 | `TIME` | Modern | the agent's clock as an ISO-8601 instant, the same form `server-time` uses |
 | `MOTD`, `INFO`, `HELP` | Modern | 422, 371/374, and the service nick's own help |
 | `TRACE`, `SERVLIST`, `SQUERY` | Modern | this connection and the service; there is no server link |

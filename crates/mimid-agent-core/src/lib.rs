@@ -182,6 +182,7 @@ mod error;
 pub mod frank;
 pub mod groups;
 mod journal;
+pub mod latency;
 mod lock;
 pub mod media;
 mod outbox;
