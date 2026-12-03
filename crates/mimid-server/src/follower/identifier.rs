@@ -9,8 +9,9 @@
 //!   compared after RFC 3986 §6.2.2 normalization (scheme and host case,
 //!   percent-encoding; decision mimid-1wgh.52);
 //! - its nickname is `<id>` as text: a `nick` searchValue is
-//!   percent-encoded (RFC 3986 §2.1, every octet outside the unreserved
-//!   set) into `mimi://<domain>/u/<value>` and compared the same way. §5.8
+//!   percent-encoded (RFC 3986 §2.1, every octet that is not a §3.3
+//!   `pchar`, and `%`; decision mimid-1wgh.197) into
+//!   `mimi://<domain>/u/<value>` and compared the same way. §5.8
 //!   says "nick means that the nickname or handle matches exactly"
 //!   without the URI, which is how Haven reads a bare name (IETF 127
 //!   table, 2026-11-15);
@@ -142,13 +143,22 @@ impl Follower {
     }
 
     /// The user URI a `nick` names on this provider:
-    /// `mimi://<domain>/u/<nick>`, with every octet of `nick` outside the
-    /// RFC 3986 §2.3 unreserved set percent-encoded (§2.1), so a nick is
-    /// one path segment whatever it holds.
+    /// `mimi://<domain>/u/<nick>`, with every octet of `nick` that is not
+    /// an RFC 3986 §3.3 `pchar` percent-encoded (§2.1), and `%` too, so a
+    /// nick is text and one path segment whatever it holds. Sub-delims,
+    /// `:` and `@` stay literal: their percent-encodings are different
+    /// URIs (§2.2), and a user id such as `+48123456789` holds them as is
+    /// (bead mimid-7n7n.17; decision mimid-1wgh.197).
     fn nick_uri(&self, nick: &str) -> String {
         let mut uri = format!("mimi://{}/u/", self.domain);
         for byte in nick.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            let unreserved =
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
+            let sub_delim = matches!(
+                byte,
+                b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+            );
+            if unreserved || sub_delim || matches!(byte, b':' | b'@') {
                 uri.push(char::from(byte));
             } else {
                 uri.push_str(&format!("%{byte:02X}"));

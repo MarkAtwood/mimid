@@ -444,7 +444,8 @@ fn query_all(elements: &[(u8, &[u8])]) -> Vec<u8> {
 
 /// protocol-07 §5.8: "nick means that the nickname or handle matches
 /// exactly", without the URI. A local user's nick is the id in its user
-/// URI, compared as text: percent-encoded into the URI, so case and every
+/// URI, compared as text: percent-encoded into the URI where a path
+/// segment cannot hold it (decision mimid-1wgh.197), so case and every
 /// character count, and a `/` cannot reach another path.
 #[tokio::test]
 async fn a_nick_is_the_id_in_the_user_uri() {
@@ -500,5 +501,113 @@ async fn handle_and_nick_must_name_the_same_user() {
         )
         .await,
         (StatusCode::OK, no_results(UNSUPPORTED_FIELD))
+    );
+}
+
+/// Bead mimid-7n7n.17: a user id may hold any `pchar` (RFC 3986 §3.3), so
+/// the sub-delims, `:` and `@` (§2.2) stand for themselves in a user URI.
+/// A nick holding them finds the user whose id is that text, an
+/// E.164-shaped id being the likely case; a purely numeric id is found as
+/// before (decision mimid-1wgh.197).
+#[tokio::test]
+async fn a_nick_with_reserved_path_characters_finds_its_user() {
+    let ids = [
+        "+48123456789",
+        "48123456789",
+        "a!b",
+        "a$b",
+        "a&b",
+        "a'b",
+        "a(b)",
+        "a*b",
+        "a+b",
+        "a,b",
+        "a;b",
+        "a=b",
+        "a:b",
+        "a@b",
+    ];
+    let users: Vec<String> = ids
+        .iter()
+        .map(|id| format!("mimi://b.example/u/{id}"))
+        .collect();
+    let user_refs: Vec<&str> = users.iter().map(String::as_str).collect();
+    let b = provider("b.example", &user_refs).await;
+    for (id, uri) in ids.iter().zip(&users) {
+        assert_eq!(
+            post(&b.app, PATH, FROM_A, &query(NICK, id.as_bytes())).await,
+            (StatusCode::OK, success(uri)),
+            "nick {id:?}"
+        );
+        // AND semantics: the handle and the nick name the same user.
+        assert_eq!(
+            post(
+                &b.app,
+                PATH,
+                FROM_A,
+                &query_all(&[(HANDLE, uri.as_bytes()), (NICK, id.as_bytes())])
+            )
+            .await,
+            (StatusCode::OK, success(uri)),
+            "handle and nick {id:?}"
+        );
+    }
+    // RFC 3986 §6.2.2.2 decodes only unreserved characters: a
+    // percent-encoded sub-delim is a different URI, so this handle names
+    // nobody, while a percent-encoded digit is the digit itself.
+    assert_eq!(
+        post(
+            &b.app,
+            PATH,
+            FROM_A,
+            &query(HANDLE, b"mimi://b.example/u/%2B48123456789")
+        )
+        .await,
+        (StatusCode::OK, no_results(NOT_FOUND))
+    );
+    assert_eq!(
+        post(
+            &b.app,
+            PATH,
+            FROM_A,
+            &query(HANDLE, b"mimi://b.example/u/+%348123456789")
+        )
+        .await,
+        (StatusCode::OK, success("mimi://b.example/u/+48123456789"))
+    );
+    // A nick is text: its `%` is a percent sign, and what one path segment
+    // cannot hold as data (`/ ? # [ ]`, space) is still percent-encoded.
+    for nick in [
+        "%2B48123456789",
+        "+%348123456789",
+        "+48123456789/",
+        "+48123456789?",
+        "+48123456789#",
+        "[+48123456789]",
+        "+48 123456789",
+    ] {
+        assert_eq!(
+            post(&b.app, PATH, FROM_A, &query(NICK, nick.as_bytes())).await,
+            (StatusCode::OK, no_results(NOT_FOUND)),
+            "{nick:?}"
+        );
+    }
+}
+
+/// A user whose id holds a percent-encoded sub-delim is a different URI
+/// from the one with the sub-delim itself (RFC 3986 §2.2): the nick
+/// `+4812` does not name it, and its handle does (decision
+/// mimid-1wgh.197).
+#[tokio::test]
+async fn a_nick_does_not_name_a_percent_encoded_sub_delim() {
+    let encoded = "mimi://b.example/u/%2B4812";
+    let b = provider("b.example", &[encoded]).await;
+    assert_eq!(
+        post(&b.app, PATH, FROM_A, &query(NICK, b"+4812")).await,
+        (StatusCode::OK, no_results(NOT_FOUND))
+    );
+    assert_eq!(
+        post(&b.app, PATH, FROM_A, &query(HANDLE, encoded.as_bytes())).await,
+        (StatusCode::OK, success(encoded))
     );
 }
