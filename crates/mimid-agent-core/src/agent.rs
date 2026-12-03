@@ -691,6 +691,25 @@ pub enum Event {
         /// The SCID the leaf presents, or `None` for a BasicCredential.
         presented: Option<String>,
     },
+    /// RFC 9420 §5.3: a leaf in a room carries an `x509` credential whose
+    /// chain does not validate against this agent's anchors now, because
+    /// it expired since it was seen (decision mimid-1wgh.189) or never
+    /// validated here (decision mimid-1wgh.190). The member stays; this
+    /// tells the user, as [`Event::IdentityChanged`] does for `did_webvh`
+    /// (module [`crate::x509`]). Repeated with every check while it lasts.
+    CertificateUnverified {
+        /// The room URI.
+        room: String,
+        /// The user URI the certificate presents (its one user URI SAN,
+        /// decision mimid-1wgh.187), unverified; empty if it names none.
+        user: String,
+        /// The SHA-256 of the end-entity certificate's DER, lowercase hex.
+        certificate: String,
+        /// Whether the problem is that a certificate of the path expired.
+        expired: bool,
+        /// Why the chain does not validate, in English.
+        problem: String,
+    },
     /// A Commit that changed the `did_webvh` record removed a client of
     /// `user` because its leaf lacks the AppDataUpdate proposal type
     /// (mls-extensions-11 §4.7; decision mimid-1wgh.4.81.37; bead
@@ -807,6 +826,10 @@ pub struct Agent {
     /// hub.
     #[cfg(test)]
     fail_credential_commits: bool,
+    /// When [`Agent::receive`] last checked every room's `x509` leaves,
+    /// in seconds since the UNIX epoch (module [`crate::x509`]). In memory
+    /// only.
+    x509_checked_at: u64,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -912,6 +935,7 @@ impl Agent {
             fail_point: None,
             #[cfg(test)]
             fail_credential_commits: false,
+            x509_checked_at: 0,
         };
         agent.load_members();
         if let Some(path) = config.did_webvh.log_file.as_deref() {
@@ -1333,14 +1357,49 @@ impl Agent {
         Ok(outcome)
     }
 
+    /// Has this agent support the `x509` credential of RFC 9420 §5.3,
+    /// validating other members' chains against `trust` (module
+    /// [`crate::x509`]): every leaf it builds from now on lists `x509`, an
+    /// invited user's `x509` KeyPackage must validate, and other members'
+    /// certificates that do not are reported as
+    /// [`Event::CertificateUnverified`]. Call it right after
+    /// [`Agent::open`], before KeyPackages are published, as the daemon
+    /// does with its `[x509]` anchors. Not stored.
+    pub fn support_x509(&mut self, trust: mimi_mls::x509::TrustStore) {
+        self.identity.support_x509(trust);
+    }
+
+    /// The [`Event::CertificateUnverified`] of every active room, when
+    /// [`crate::x509::RECHECK_SECONDS`] have passed since the last such
+    /// check, so that a certificate that expires in a quiet room is
+    /// reported.
+    fn recheck_certificates(&mut self) -> Vec<Event> {
+        if self.identity.x509_trust().is_none() {
+            return Vec::new();
+        }
+        let now = unix_now();
+        if now.saturating_sub(self.x509_checked_at) < crate::x509::RECHECK_SECONDS {
+            return Vec::new();
+        }
+        self.x509_checked_at = now;
+        self.members
+            .iter()
+            .flat_map(|(room, member)| {
+                crate::x509::certificate_events(room, member, &self.identity, now)
+            })
+            .collect()
+    }
+
     /// Checks every leaf of `room` against the contact pins, pinning new
-    /// SCIDs, and returns an [`Event::IdentityChanged`] per mismatch.
+    /// SCIDs, and returns an [`Event::IdentityChanged`] per mismatch; and
+    /// an [`Event::CertificateUnverified`] per `x509` leaf whose chain
+    /// does not validate (module [`crate::x509`]).
     fn check_contacts(&mut self, room: &str) -> Vec<Event> {
         let Some(member) = self.members.get(room) else {
             return Vec::new();
         };
         let me = normalized_uri(&self.me);
-        let mut events = Vec::new();
+        let mut events = crate::x509::certificate_events(room, member, &self.identity, unix_now());
         for client in room_clients(member, &self.identity) {
             let user = normalized_uri(&client.user);
             if client.user.is_empty() || user == me {
@@ -1931,6 +1990,19 @@ impl Agent {
                     );
                     continue;
                 }
+                // An x509 KeyPackage must validate against this agent's
+                // anchors now: refused here, where the agent adds the
+                // user itself, though only reported for a member already
+                // in a room (decision mimid-1wgh.190; module crate::x509).
+                let x509 = match self.identity.x509_trust() {
+                    Some(trust) => info.x509(trust, unix_now()).map_err(|e| {
+                        AgentError::Invalid(format!(
+                            "an X.509 KeyPackage for {user} does not validate: {e}"
+                        ))
+                    })?,
+                    None => None,
+                };
+                let x509_user = x509.as_ref().and_then(|x509| x509.user_uri());
                 // A did_webvh KeyPackage names its user in its verified log
                 // (decision mimid-1wgh.4.81.21).
                 let did_webvh = match self.identity.did_webvh_code_points() {
@@ -1945,9 +2017,12 @@ impl Agent {
                 // The URI as given may be another spelling of the one in
                 // the credential (RFC 3986 §6.2.2; decision mimid-1wgh.52):
                 // compare normal forms, then use the credential's bytes.
-                let identity = match &did_webvh {
-                    Some(log) => mimi_mls::didwebvh::mimi_user_uri(log),
-                    None => info
+                // An x509 KeyPackage names its user in its one user URI SAN
+                // (decision mimid-1wgh.187).
+                let identity = match (&did_webvh, &x509_user) {
+                    (Some(log), _) => mimi_mls::didwebvh::mimi_user_uri(log),
+                    (None, Some(uri)) => Some(uri.as_str()),
+                    (None, None) => info
                         .identity()
                         .and_then(|bytes| std::str::from_utf8(bytes).ok()),
                 }
@@ -4113,6 +4188,11 @@ impl Agent {
             .await;
         drop(timed);
         finished?;
+        let recheck = self.recheck_certificates();
+        if !recheck.is_empty() {
+            self.deliver(recheck);
+            self.save()?;
+        }
         let since = self.state.message_state.clone();
         // A device that has never received and whose key nothing names
         // yet starts at the account's current position: what is stored
@@ -5794,6 +5874,14 @@ fn list_change(
             added_participants: pairs(added, role_index),
         })?,
     })
+}
+
+/// The system clock in seconds since the UNIX epoch, the time `x509`
+/// chains are judged at; 0 before the epoch.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// The participant list (protocol-07 §7.5) of `member`'s group.

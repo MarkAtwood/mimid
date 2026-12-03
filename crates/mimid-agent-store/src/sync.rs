@@ -115,7 +115,8 @@ use mimid_telemetry::refusals::Refusal;
 use crate::change::Change;
 use crate::convert::{MessageRef, message_ref, sender_msg_id, topic_id};
 use crate::notice::{
-    identity_notice, lost_notice, lost_notice_ref, notice_ref, removal_notice, removal_notice_ref,
+    certificate_notice, certificate_notice_ref, identity_notice, lost_notice, lost_notice_ref,
+    notice_ref, removal_notice, removal_notice_ref,
 };
 use crate::record::{
     Call, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply, Room,
@@ -847,6 +848,24 @@ impl Store {
                     identity_notice(name, &pinned, presented.as_deref())
                 });
                 self.refresh_dids(agent, Some((&user, presented.as_deref())), changes);
+            }
+            Event::CertificateUnverified {
+                room,
+                user,
+                certificate,
+                expired,
+                problem,
+            } => {
+                let reference = certificate_notice_ref(&room, &user, &certificate, &problem);
+                let kind = NoticeKind::CertificateUnverified {
+                    user: user.clone(),
+                    certificate: certificate.clone(),
+                    expired,
+                    problem: problem.clone(),
+                };
+                self.store_notice(agent, &room, &user, reference, kind, changes, |name| {
+                    certificate_notice(name, expired, &problem)
+                });
             }
             Event::RemovedWithoutAppDataUpdate { room, user, epoch } => {
                 let reference = removal_notice_ref(&room, &user, epoch);

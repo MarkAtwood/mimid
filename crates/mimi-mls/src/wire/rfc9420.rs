@@ -468,6 +468,36 @@ impl VerifiedKeyPackageInfo {
         Ok(Some(log))
     }
 
+    /// For a LeafNode whose credential is `x509` (RFC 9420 §5.3): the
+    /// credential, its end entity bound to the LeafNode's `signature_key`
+    /// and its chain validated against `trust` at `now` (seconds since the
+    /// UNIX epoch), naming a user ([`crate::x509::X509Credential::user_uri`]).
+    /// `None` for any other credential type.
+    ///
+    /// This is the check for a KeyPackage the caller is about to add: one
+    /// whose chain does not validate is refused here, unlike another
+    /// member's leaf already in a group (decision mimid-1wgh.190).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::x509::X509Error`] if the credential does not decode or is
+    /// not bound to the `signature_key`, and
+    /// [`crate::x509::X509Error::Chain`] if the chain does not validate.
+    pub fn x509(
+        &self,
+        trust: &crate::x509::TrustStore,
+        now: u64,
+    ) -> Result<Option<crate::x509::X509Credential>, crate::x509::X509Error> {
+        if self.credential.credential_type() != CredentialType::X509 {
+            return Ok(None);
+        }
+        let x509 = crate::x509::X509Credential::from_content(self.credential.serialized_content())?;
+        x509.check_binding(&self.signature_key)?;
+        x509.validate(trust, now)
+            .map_err(crate::x509::X509Error::Chain)?;
+        Ok(Some(x509))
+    }
+
     /// Returns the LeafNode's `signature_key`, without its length prefix.
     pub fn signature_key(&self) -> &[u8] {
         &self.signature_key

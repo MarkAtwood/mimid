@@ -187,6 +187,10 @@ impl Daemon {
         config.check()?;
         let server_token = read_server_token(&config.token_file)?;
         let token = LocalToken::load_or_create(&config.state_dir)?;
+        let x509 = config
+            .x509
+            .to_trust_store()
+            .map_err(|e| AgentError::Invalid(format!("[x509]: {e}")))?;
         let mut agent = Agent::open(AgentConfig {
             server_url: config.server_url.clone(),
             token: server_token,
@@ -199,6 +203,17 @@ impl Daemon {
                 .map_err(|e| AgentError::Invalid(format!("[did_webvh]: {e}")))?,
         })
         .await?;
+        // Before any KeyPackage is published, so that every one lists x509
+        // (bead mimid-7yn7.4.1.3).
+        if let Some(trust) = x509 {
+            tracing::info!(
+                name: "agent_x509_anchors",
+                anchors = trust.anchor_count(),
+                intermediates = trust.intermediate_count(),
+                "x509 credentials are checked against the configured anchors"
+            );
+            agent.support_x509(trust);
+        }
         top_up_key_packages(&mut agent, config.key_packages).await;
         // docs/design/frontend-auth.md §3: the one credential check of
         // every front end; the agent token is one credential (§3.4).

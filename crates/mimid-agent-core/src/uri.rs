@@ -107,6 +107,32 @@ pub fn room_uri_domain(uri: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// mimi-mls keeps a copy of [`user_uri_domain`]'s shape for X.509
+    /// user URI SANs (`mimi_mls::x509::is_user_uri`); the two agree.
+    #[test]
+    fn mimi_mls_classifies_user_uris_as_user_uri_domain_does() {
+        for uri in [
+            "mimi://a.example/u/alice",
+            "mimi://a.example/d/SvPfLlwBQi-6oddVRrkqpw/04c7",
+            "mimi://a.example/r/room",
+            "mimi://a.example/u/",
+            "mimi:///u/alice",
+            "mimi://a.example/u/a/b",
+            "mimi://a.example/u/a?b",
+            "mimi://a.example/u/a#b",
+            "mimi://a.example",
+            "MIMI://a.example/u/alice",
+            "https://a.example/u/alice",
+            "",
+        ] {
+            assert_eq!(
+                mimi_mls::x509::is_user_uri(uri),
+                user_uri_domain(uri).is_some(),
+                "{uri}"
+            );
+        }
+    }
+
     #[test]
     fn room_uri_domain_takes_only_room_uris() {
         assert_eq!(

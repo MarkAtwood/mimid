@@ -10,6 +10,10 @@
 //! - The lost-messages notice: messages of the room could not be
 //!   delivered, because the provider no longer had what this device
 //!   missed (`Event::MessagesLost`; decision mimid-1wgh.83).
+//! - The certificate notice: a member's X.509 certificate does not
+//!   validate against the agent's anchors, and the member stays
+//!   (`Event::CertificateUnverified`; decisions mimid-1wgh.189,
+//!   mimid-1wgh.190).
 //!
 //! # Limitations
 //!
@@ -98,6 +102,51 @@ pub fn lost_notice(from: Option<u64>, to: u64) -> String {
     }
 }
 
+/// The [`MessageRef`] of the certificate notice for `user`'s end-entity
+/// certificate `certificate` (its SHA-256, hex) in `room`, for `problem`:
+/// the first 10 octets of SHA-256 over the parts, each ended by a NUL. A
+/// problem reported again at the next check makes no second notice; a
+/// new one (the same certificate, now expired) does.
+#[must_use]
+pub fn certificate_notice_ref(
+    room: &str,
+    user: &str,
+    certificate: &str,
+    problem: &str,
+) -> MessageRef {
+    let mut hash = Sha256::new();
+    for part in [
+        "mimid certificate-unverified notice",
+        room,
+        user,
+        certificate,
+        problem,
+    ] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let digest = hash.finalize();
+    let mut out = [0u8; 10];
+    out.copy_from_slice(&digest[..10]);
+    out
+}
+
+/// The text of a certificate notice for `name`, the user the certificate
+/// names (unverified), with `problem` from the agent.
+#[must_use]
+pub fn certificate_notice(name: &str, expired: bool, problem: &str) -> String {
+    let what = if expired {
+        "has expired".to_owned()
+    } else {
+        format!("could not be verified ({problem})")
+    };
+    format!(
+        "Security notice from your mimid agent, not from {name}: the X.509 certificate a \
+         device of {name} presents in this chat {what}. The device stays in the chat. Verify \
+         it with {name} by other means before you trust messages from that device."
+    )
+}
+
 /// The text of a removal notice for `name` (bead mimid-4lp4.4).
 #[must_use]
 pub fn removal_notice(name: &str) -> String {
@@ -161,6 +210,34 @@ mod tests {
         let text = lost_notice(None, 1_700_000_100_123);
         assert!(
             text.contains("messages up to 2023-11-14T22:15:00.123Z could not be delivered"),
+            "{text}"
+        );
+    }
+
+    // Oracle: Python, hashlib.sha256(b"mimid certificate-unverified notice\0
+    // mimi://a.example/r/one\0mimi://a.example/u/carol\000ff\0certificate 0
+    // of the path has expired\0").digest()[:10].hex().
+    #[test]
+    fn certificate_notices_are_keyed_by_room_user_certificate_and_problem() {
+        let room = "mimi://a.example/r/one";
+        let carol = "mimi://a.example/u/carol";
+        let expired = "certificate 0 of the path has expired";
+        let key = certificate_notice_ref(room, carol, "00ff", expired);
+        assert_eq!(hex::encode(key), "2b7e7e61b13e97d6c68b");
+        // The same problem again is the same notice; a new problem for the
+        // same certificate, or another certificate, is another.
+        assert_eq!(key, certificate_notice_ref(room, carol, "00ff", expired));
+        assert_ne!(
+            key,
+            certificate_notice_ref(room, carol, "00ff", "untrusted")
+        );
+        assert_ne!(key, certificate_notice_ref(room, carol, "00fe", expired));
+        let text = certificate_notice(carol, true, expired);
+        assert!(text.contains("has expired"), "{text}");
+        assert!(text.contains("not from mimi://a.example/u/carol"), "{text}");
+        let text = certificate_notice(carol, false, "no valid path");
+        assert!(
+            text.contains("could not be verified (no valid path)"),
             "{text}"
         );
     }

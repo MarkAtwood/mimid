@@ -46,7 +46,23 @@
 //! heads_component = 0xf013                # the default
 //! log_file = "/home/alice/.config/mimid-agent/did.jsonl"
 //! witness_file = "/home/alice/.config/mimid-agent/did-witness.json"
+//!
+//! [x509]                                  # optional; absent means no x509
+//! anchors = ["/etc/mimid-agent/messaging-root.pem"]
+//! intermediates = ["/etc/mimid-agent/messaging-ca.pem"]  # optional
 //! ```
+//!
+//! `[x509]` turns on the `x509` credential of RFC 9420 §5.3
+//! (`mimid_agent_core::x509`): `anchors` are PEM files of the CA
+//! certificates other members' certificate chains must lead to, and
+//! `intermediates` PEM files of CA certificates a chain may leave out. With
+//! at least one anchor the agent lists `x509` in its leaves, refuses to
+//! invite a user whose X.509 KeyPackage does not validate, and reports a
+//! member whose certificate does not validate, or has expired, as a
+//! notice in the room; the member stays (decisions mimid-1wgh.189,
+//! mimid-1wgh.190). Without the table, or with no anchors, it does none
+//! of that and lists no `x509`. Certificates are not checked for
+//! revocation (decision mimid-1wgh.188). The files are read at start.
 //!
 //! `[did_webvh]` configures draft-atwood-mls-didwebvh-credential
 //! (`mimid_agent_core::DidWebvhConfig`). The agent uses a BasicCredential
@@ -261,6 +277,9 @@ pub struct Config {
     /// draft-atwood-mls-didwebvh-credential (bead mimid-1wgh.4.81.18).
     #[serde(default)]
     pub did_webvh: DidWebvhSetting,
+    /// RFC 9420 §5.3 `x509` credentials (bead mimid-7yn7.4.1.4).
+    #[serde(default)]
+    pub x509: X509Setting,
     /// The most octets of unreferenced blobs kept (decision
     /// mimid-1wgh.68).
     #[serde(default = "default_blob_quota_bytes")]
@@ -467,6 +486,68 @@ impl DidWebvhSetting {
     }
 }
 
+/// The `[x509]` table.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct X509Setting {
+    /// PEM files of the anchors other members' chains must lead to.
+    #[serde(default)]
+    pub anchors: Vec<PathBuf>,
+    /// PEM files of intermediate CA certificates a chain may omit.
+    #[serde(default)]
+    pub intermediates: Vec<PathBuf>,
+}
+
+/// The largest `[x509]` PEM file read, in octets. INVENTED, NOT FROM
+/// SPEC.
+pub const MAX_X509_PEM_FILE_LEN: u64 = 4 * 1024 * 1024;
+
+impl X509Setting {
+    /// The trust store the files name, or `None` with no anchor files.
+    ///
+    /// # Errors
+    ///
+    /// A file that cannot be read, is larger than
+    /// [`MAX_X509_PEM_FILE_LEN`], or holds no certificate or one that is
+    /// not X.509; an `intermediates` list without `anchors`.
+    pub fn to_trust_store(&self) -> Result<Option<mimid_agent_core::x509::TrustStore>, String> {
+        if self.anchors.is_empty() {
+            return if self.intermediates.is_empty() {
+                Ok(None)
+            } else {
+                Err("intermediates without anchors".to_owned())
+            };
+        }
+        let read_all = |paths: &[PathBuf]| -> Result<Vec<Vec<u8>>, String> {
+            let mut ders = Vec::new();
+            for path in paths {
+                let len = std::fs::metadata(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .len();
+                if len > MAX_X509_PEM_FILE_LEN {
+                    return Err(format!(
+                        "{}: larger than {MAX_X509_PEM_FILE_LEN} octets",
+                        path.display()
+                    ));
+                }
+                let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let found = mimid_agent_core::x509::TrustStore::pem_certificates(&pem)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                if found.is_empty() {
+                    return Err(format!("{}: no PEM certificate", path.display()));
+                }
+                ders.extend(found);
+            }
+            Ok(ders)
+        };
+        let anchors = read_all(&self.anchors)?;
+        let intermediates = read_all(&self.intermediates)?;
+        mimid_agent_core::x509::TrustStore::new(&anchors, &intermediates)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Which room invites the agent joins: [`InvitePolicy`] in the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -587,6 +668,7 @@ impl Config {
             allowed_origins,
             full_tree_hubs,
             did_webvh,
+            x509,
             blob_quota_bytes,
             blob_quota_count,
             jmap,
@@ -627,6 +709,7 @@ impl Config {
                 blob_quota_count == &running.blob_quota_count,
             ),
             ("[did_webvh]", did_webvh == &running.did_webvh),
+            ("[x509]", x509 == &running.x509),
             ("[jmap]", jmap == &running.jmap),
             ("[irc]", irc == &running.irc),
             ("[tls]", tls == &running.tls),
@@ -980,6 +1063,50 @@ mod tests {
             ))
             .is_err(),
             "an unknown key in the table is refused"
+        );
+    }
+
+    /// A PEM fixture of mimi-mls's x509 tests (generate.py, PROVENANCE).
+    fn x509_fixture(name: &str) -> String {
+        format!(
+            "{}/../mimi-mls/tests/fixtures/x509/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
+    }
+
+    #[test]
+    fn x509_is_off_without_anchors_and_reads_pem_files() {
+        let config = Config::parse(&config_with_listen("127.0.0.1:0")).unwrap();
+        assert_eq!(config.x509.to_trust_store().unwrap().map(|_| ()), None);
+        let config = Config::parse(&format!(
+            "{}\n[x509]\nanchors = [\"{}\"]\nintermediates = [\"{}\"]\n",
+            config_with_listen("127.0.0.1:0"),
+            x509_fixture("ec-root.pem"),
+            x509_fixture("ec-int.pem"),
+        ))
+        .unwrap();
+        let trust = config.x509.to_trust_store().unwrap().expect("anchors");
+        assert_eq!((trust.anchor_count(), trust.intermediate_count()), (1, 1));
+        // Intermediates alone, a missing file, a file with no PEM
+        // certificate and an unknown key are refused.
+        for table in [
+            format!("intermediates = [\"{}\"]", x509_fixture("ec-int.pem")),
+            "anchors = [\"/nonexistent/root.pem\"]".to_owned(),
+            format!("anchors = [\"{}\"]", x509_fixture("ec-root.der")),
+        ] {
+            let config = Config::parse(&format!(
+                "{}\n[x509]\n{table}\n",
+                config_with_listen("127.0.0.1:0")
+            ))
+            .unwrap();
+            assert!(config.x509.to_trust_store().is_err(), "{table}");
+        }
+        assert!(
+            Config::parse(&format!(
+                "{}\n[x509]\nanchor = []\n",
+                config_with_listen("127.0.0.1:0")
+            ))
+            .is_err()
         );
     }
 

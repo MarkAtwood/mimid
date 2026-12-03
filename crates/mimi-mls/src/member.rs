@@ -176,7 +176,26 @@ use crate::identity::{
     leaf_capabilities, leaf_extensions,
 };
 use crate::wire::check_safe_aad;
+use crate::x509::{ChainProblem, TrustStore, X509Credential, X509Error};
 use crate::{ErrorSource, Identity};
+
+/// One current member whose credential is `x509`, as
+/// [`Member::x509_members`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct X509Member {
+    /// The leaf index.
+    pub leaf: u32,
+    /// The user URI its end entity presents
+    /// ([`X509Credential::user_uri`]), unverified unless `problem` is
+    /// `None`.
+    pub user: Option<String>,
+    /// The SHA-256 of its end-entity certificate's DER, which names the
+    /// certificate in reports.
+    pub end_entity_sha256: [u8; 32],
+    /// Why its chain does not validate, or `None` if it does.
+    pub problem: Option<ChainProblem>,
+}
 
 /// An external sender for the GroupContext `external_senders` extension
 /// (RFC 9420 §12.1.8.1), with a BasicCredential.
@@ -565,6 +584,13 @@ pub enum MemberError {
     /// state is unchanged.
     #[error("refused by the did_webvh rules")]
     DidWebvh(#[source] DidWebvhError),
+    /// An `x509` credential in a leaf does not decode, its end entity's key
+    /// is not the leaf's `signature_key` (RFC 9420 §5.3), or it is not a
+    /// valid successor (§5.3.1; decision mimid-1wgh.192). The group state
+    /// is unchanged. A chain that does not validate is not this error
+    /// (decision mimid-1wgh.190).
+    #[error("an x509 credential is invalid")]
+    X509(#[source] X509Error),
 }
 
 /// One client's membership in one MLS group.
@@ -737,6 +763,7 @@ impl Member {
                 rand,
                 random_grease_value(rand),
                 identity.did_webvh_code_points(),
+                identity.x509_trust().is_some(),
             ))
             .with_leaf_node_extensions(leaf_extensions)
             .map_err(|e| MemberError::Create(e.into()))?
@@ -842,6 +869,7 @@ impl Member {
             )
             .map_err(|e| MemberError::Join(e.into()))?;
         for leaf in tree.leaves() {
+            check_credential(leaf)?;
             check_leaf(leaf.extensions(), &required)?;
         }
         // draft-atwood-mls-didwebvh-credential-00 §Group Consistency Rules:
@@ -992,7 +1020,7 @@ fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>
             .map(|uri| uri.as_bytes().to_vec())
             .unwrap_or_default());
     }
-    Ok(basic_identity(leaf.credential()))
+    Ok(presented_identity(leaf.credential()))
 }
 
 /// Stages a TLS-encoded Welcome `MLSMessage` for `identity` (RFC 9420
@@ -1230,6 +1258,7 @@ impl Member {
                 rand,
                 random_grease_value(rand),
                 identity.did_webvh_code_points(),
+                identity.x509_trust().is_some(),
             ))
             .with_extensions(leaf_extensions)
             .build();
@@ -2108,6 +2137,32 @@ impl Member {
             .collect()
     }
 
+    /// Every current member whose credential is `x509`, its chain
+    /// validated against `trust` at `now`, seconds since the UNIX epoch
+    /// (RFC 9420 §5.3, §5.3.1). A member whose chain does not validate is
+    /// still a member: its problem is reported for the caller to show the
+    /// user, never acted on here (decisions mimid-1wgh.189, mimid-1wgh.190).
+    /// Its binding to the leaf was checked when it entered the group, so a
+    /// leaf that fails to decode here cannot occur; it would be skipped.
+    pub fn x509_members(&self, trust: &TrustStore, now: u64) -> Vec<X509Member> {
+        self.group
+            .members()
+            .filter(|member| {
+                member.credential.credential_type() == openmls::prelude::CredentialType::X509
+            })
+            .filter_map(|member| {
+                let x509 =
+                    X509Credential::from_content(member.credential.serialized_content()).ok()?;
+                Some(X509Member {
+                    leaf: member.index.u32(),
+                    user: x509.user_uri(),
+                    end_entity_sha256: x509.end_entity_sha256(),
+                    problem: x509.validate(trust, now).err(),
+                })
+            })
+            .collect()
+    }
+
     /// The current members as (leaf index, leaf signature key): the
     /// SignaturePublicKey octets of each leaf, without the length prefix,
     /// which name the client (draft-atwood-jmap-chat-mimi-00 §Clients).
@@ -2490,6 +2545,7 @@ pub(crate) enum SharedError {
     MissingAppComponent(ComponentId),
     ComponentNotListed(ComponentId),
     LeafComponentNotListed(ComponentId),
+    X509(X509Error),
 }
 
 impl From<SharedError> for MemberError {
@@ -2524,6 +2580,7 @@ impl From<SharedError> for MemberError {
             SharedError::LeafComponentNotListed(component_id) => {
                 Self::LeafComponentNotListed(component_id)
             }
+            SharedError::X509(error) => Self::X509(error),
         }
     }
 }
@@ -2569,15 +2626,25 @@ pub(crate) fn check_staged_leaves(
     // mimid-krmn.9).
     let before = required_lists(current.group_context().extensions())?;
     for add in staged.add_proposals() {
-        check_leaf(
-            add.add_proposal().key_package().leaf_node().extensions(),
-            &before,
-        )?;
+        let leaf = add.add_proposal().key_package().leaf_node();
+        check_credential(leaf)?;
+        check_leaf(leaf.extensions(), &before)?;
     }
     for update in staged.update_proposals() {
-        check_leaf(update.update_proposal().leaf_node().extensions(), &before)?;
+        let leaf = update.update_proposal().leaf_node();
+        check_credential(leaf)?;
+        if let openmls::prelude::Sender::Member(index) = update.sender()
+            && let Some(old) = current.leaf(*index)
+        {
+            check_credential_successor(old, leaf)?;
+        }
+        check_leaf(leaf.extensions(), &before)?;
     }
     if let Some(leaf) = staged.update_path_leaf_node() {
+        check_credential(leaf)?;
+        if let Some(old) = committer.and_then(|index| current.leaf(index)) {
+            check_credential_successor(old, leaf)?;
+        }
         check_leaf(leaf.extensions(), &before)?;
     }
 
@@ -2694,6 +2761,7 @@ pub(crate) fn check_tree(
             continue;
         }
         if let Some(leaf) = group.leaf(member.index) {
+            check_credential(leaf)?;
             check_leaf(leaf.extensions(), required)?;
         }
     }
@@ -2713,6 +2781,13 @@ pub(crate) fn check_proposal_leaf(
         Proposal::Update(update) => update.leaf_node(),
         _ => return Ok(()),
     };
+    check_credential(leaf)?;
+    if let Proposal::Update(_) = proposal.proposal()
+        && let openmls::prelude::Sender::Member(index) = proposal.sender()
+        && let Some(old) = current.leaf(*index)
+    {
+        check_credential_successor(old, leaf)?;
+    }
     let required = required_lists(current.group_context().extensions())?;
     check_leaf(leaf.extensions(), &required)
 }
@@ -2939,14 +3014,59 @@ pub(crate) fn member_identity(
             .map(String::into_bytes)
             .unwrap_or_default();
     }
-    basic_identity(credential)
+    presented_identity(credential)
 }
 
-/// The BasicCredential identity, or empty for any other credential type.
-pub(crate) fn basic_identity(credential: &Credential) -> Vec<u8> {
+/// The BasicCredential identity, or the user URI an `x509` credential's
+/// end entity presents ([`X509Credential::user_uri`]; decision
+/// mimid-1wgh.187), unverified; empty for any other credential type and
+/// for an `x509` credential that names no user.
+pub(crate) fn presented_identity(credential: &Credential) -> Vec<u8> {
+    if credential.credential_type() == openmls::prelude::CredentialType::X509 {
+        return X509Credential::from_content(credential.serialized_content())
+            .ok()
+            .and_then(|x509| x509.user_uri())
+            .map(String::into_bytes)
+            .unwrap_or_default();
+    }
     BasicCredential::try_from(credential.clone())
         .map(|basic| basic.identity().to_vec())
         .unwrap_or_default()
+}
+
+/// RFC 9420 §5.3: an `x509` credential in `leaf` decodes strictly and its
+/// end entity's key is the leaf's `signature_key` (decisions
+/// mimid-1wgh.190, mimid-1wgh.191). Every LeafNode that enters a group
+/// passes through here; one that fails is invalid. Its chain is not
+/// validated here: that is reported, not refused ([`Member::x509_members`]).
+pub(crate) fn check_credential(leaf: &LeafNode) -> Result<(), SharedError> {
+    let credential = leaf.credential();
+    if credential.credential_type() != openmls::prelude::CredentialType::X509 {
+        return Ok(());
+    }
+    X509Credential::from_content(credential.serialized_content())
+        .and_then(|x509| x509.check_binding(leaf.signature_key().as_slice()))
+        .map_err(SharedError::X509)
+}
+
+/// RFC 9420 §5.3.1: `new`, an Update or UpdatePath leaf, is a valid
+/// successor of `old`, the leaf it replaces, where either is `x509`
+/// (decision mimid-1wgh.192).
+pub(crate) fn check_credential_successor(
+    old: &LeafNode,
+    new: &LeafNode,
+) -> Result<(), SharedError> {
+    let parts = |leaf: &LeafNode| {
+        let credential = leaf.credential();
+        (
+            u16::from(credential.credential_type()),
+            credential.serialized_content().to_vec(),
+        )
+    };
+    let (old_type, old_content) = parts(old);
+    let (new_type, new_content) = parts(new);
+    crate::x509::check_successor((old_type, &old_content), (new_type, &new_content))
+        .map_err(SharedError::X509)
 }
 
 fn encode(message: &impl Serialize) -> Result<Vec<u8>, MemberError> {
