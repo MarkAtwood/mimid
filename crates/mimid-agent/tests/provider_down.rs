@@ -23,12 +23,12 @@
 
 mod common;
 
-use common::irc::Irc;
+use common::irc::{Irc, Msg};
 use common::{ALICE, BOB, Client, Running, Server, config, server, until_store};
 use mimid_agent::config::IrcSetting;
 use mimid_agent_store::Store;
 use mimid_agent_store::action::SendOptions;
-use mimid_agent_store::record::Delivery;
+use mimid_agent_store::record::{Delivery, Sender};
 use serde_json::{Value, json};
 
 /// The client's `sentAt` for every Message it posts.
@@ -282,6 +282,126 @@ async fn a_privmsg_with_the_provider_down_is_queued_then_shown_once() {
     }
     assert_eq!(records(&alice.store, text).len(), 1);
     assert_eq!(bob_counts(&bob, after, &[text]).await, [1]);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Words of the agent's notice that the provider cannot be reached (bead
+/// mimid-7n7n.20), as both front ends show them.
+const UNREACHABLE: &str = "your provider can't be reached";
+
+/// Words of its notice that the provider is back.
+const REACHABLE: &str = "your provider is reachable again";
+
+/// Runs `count` syncs of `alice`'s store while the provider refuses every
+/// connection, each proven to have run by a refused reconnection.
+async fn failed_syncs(server: &Server, alice: &Running, count: usize) {
+    for _ in 0..count {
+        let before = server.push.refused();
+        alice.store.sync_wanted().notify_one();
+        server
+            .push
+            .until("a sync's reconnection refused", before + 1, |p| p.refused())
+            .await;
+    }
+}
+
+/// How many of the agent's notices in `store` hold `text`.
+fn notices(store: &Store, text: &str) -> usize {
+    store
+        .state()
+        .messages
+        .values()
+        .filter(|m| m.sender == Sender::Agent && m.body.contains(text))
+        .count()
+}
+
+/// How many of `seen` are NOTICEs holding `text`.
+fn irc_notices(seen: &[Msg], text: &str) -> usize {
+    seen.iter()
+        .filter(|m| m.command == "NOTICE" && m.text().contains(text))
+        .count()
+}
+
+/// Sends `text` over IRC to `channel` and reads up to its echo, so every
+/// change the store published before it has been shown.
+async fn irc_settle(irc: &mut Irc, channel: &str, text: &str) {
+    irc.send(&format!("PRIVMSG {channel} :{text}")).await;
+    irc.until("the echo", |m| m.command == "PRIVMSG" && m.text() == text)
+        .await;
+}
+
+/// The JMAP Messages of `chat` whose body holds `text`.
+async fn messages_with_text(client: &Client, chat: &str, text: &str) -> Vec<Value> {
+    client
+        .messages(chat)
+        .await
+        .into_iter()
+        .filter(|m| m["body"].as_str().is_some_and(|b| b.contains(text)))
+        .collect()
+}
+
+/// Regression test for bead mimid-7n7n.20: the user is told once, on IRC
+/// and over JMAP, that the provider cannot be reached, however many syncs
+/// fail, and once that it is back; cut again within
+/// `REACHABILITY_NOTICE_INTERVAL` of the last such notice, nothing more
+/// is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it_is_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair {
+        alice,
+        bob,
+        a,
+        chat_a,
+        ..
+    } = pair(&server, dir.path(), true).await;
+    let (mut irc, _) =
+        Irc::register(alice.irc.unwrap(), alice.token().trim(), "someone", &CAPS).await;
+    let channel = irc.until_command("JOIN").await.params[0].clone();
+
+    provider_down(&server).await;
+    until_store("the unreachable notice", &alice.store, |s| {
+        notices(s, UNREACHABLE) > 0
+    })
+    .await;
+    // Each refusal shows the sync before it ended, its notice handled.
+    failed_syncs(&server, &alice, 3).await;
+    assert_eq!(notices(&alice.store, UNREACHABLE), 1);
+    irc.until("the unreachable notice", |m| {
+        m.command == "NOTICE" && m.text().contains(UNREACHABLE)
+    })
+    .await;
+    irc.sync().await;
+    assert_eq!(irc_notices(&irc.seen, UNREACHABLE), 1, "{:#?}", irc.seen);
+    let shown = messages_with_text(&a, &chat_a, UNREACHABLE).await;
+    assert_eq!(shown.len(), 1, "{shown:#?}");
+
+    server.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+    irc.until("the reachable notice", |m| {
+        m.command == "NOTICE" && m.text().contains(REACHABLE)
+    })
+    .await;
+    // More syncs, with the provider up: nothing more is said.
+    irc_settle(&mut irc, &channel, "once the provider is back").await;
+    irc_settle(&mut irc, &channel, "and again").await;
+    assert_eq!(notices(&alice.store, REACHABLE), 1);
+    assert_eq!(irc_notices(&irc.seen, REACHABLE), 1, "{:#?}", irc.seen);
+    assert_eq!(messages_with_text(&a, &chat_a, REACHABLE).await.len(), 1);
+
+    // Cut again at once: a flapping provider is not reported again
+    // within the interval.
+    provider_down(&server).await;
+    failed_syncs(&server, &alice, 3).await;
+    server.push.refuse(false);
+    irc_settle(&mut irc, &channel, "after the second cut").await;
+    assert_eq!(notices(&alice.store, UNREACHABLE), 1);
+    assert_eq!(irc_notices(&irc.seen, UNREACHABLE), 1, "{:#?}", irc.seen);
+    assert_eq!(messages_with_text(&a, &chat_a, UNREACHABLE).await.len(), 1);
+    assert_eq!(notices(&alice.store, REACHABLE), 1);
 
     alice.stop().await;
     bob.stop().await;

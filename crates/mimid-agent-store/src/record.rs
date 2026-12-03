@@ -494,6 +494,12 @@ pub enum NoticeKind {
         /// That of the last message lost.
         to: u64,
     },
+    /// The provider cannot be reached: syncs fail, and messages the user
+    /// sends are queued (bead mimid-7n7n.20; [`crate::reachability`]).
+    ProviderUnreachable,
+    /// The provider can be reached again, after a
+    /// [`NoticeKind::ProviderUnreachable`].
+    ProviderReachable,
 }
 
 /// A message in a room: received, sent by the user, or a notice.

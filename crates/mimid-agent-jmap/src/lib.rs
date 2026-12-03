@@ -161,6 +161,16 @@
 //!   verifies the did:webvh logs its peers carry in their MLS
 //!   credentials). `did` is a property of ChatContact that the server sets
 //!   and a client may ignore, so it is set without the capability.
+//! - **Provider unreachable** (bead mimid-7n7n.20): when syncs start
+//!   failing because the provider cannot be reached, the store's sync
+//!   loop stores one plain-text notice in each active Chat, sent by the
+//!   accountId like the others, saying so and that messages sent will be
+//!   queued (they are `pending`); when it is back, one more saying that.
+//!   Nothing more while the state holds, and an unreachable notice no
+//!   more often than
+//!   `mimid_agent_store::reachability::REACHABILITY_NOTICE_INTERVAL`.
+//!   JMAP Chat has no account-level property for it. INVENTED, NOT FROM
+//!   SPEC: the notice and its text.
 //! - **Invites**: [`Options::invites`] decides which Welcomes `sync`
 //!   joins; by default only those sent by a user this user allowed
 //!   (`Agent::allow`).
