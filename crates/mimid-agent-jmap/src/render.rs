@@ -87,9 +87,7 @@ fn object(value: Value) -> Map<String, Value> {
 /// §ChatContact): a device of the person's is a leaf of the MLS group of
 /// a room the user shares with them ([`record::Person::clients`] above
 /// zero). A count no sync has taken yet is nothing known, which the
-/// draft makes `false`. Neither presence nor a count reaches the client:
-/// crate-jmap's ChatContact has no field for it, so it travels in the
-/// type's `extra`.
+/// draft makes `false`. Neither presence nor a count reaches the client.
 pub(crate) fn reachable(person: &record::Person) -> bool {
     person.clients.is_some_and(|n| n > 0)
 }
@@ -391,7 +389,7 @@ impl Render<'_> {
     /// A person as a ChatContact.
     pub(crate) fn person(&self, person: &record::Person) -> Result<Map<String, Value>, String> {
         let seen = date(person.first_seen);
-        let contact = ChatContact::new(
+        let mut contact = ChatContact::new(
             Id::from(person.key.as_str()),
             person.user.clone(),
             person.user.clone(),
@@ -399,6 +397,7 @@ impl Render<'_> {
             seen,
             person.blocked,
         );
+        contact.reachable = reachable(person);
         let mut value = object(serde_json::to_value(contact).map_err(|e| e.to_string())?);
         value.insert("displayName".to_owned(), json!(person.display_name));
         value.insert("did".to_owned(), json!(person.did));
@@ -406,7 +405,6 @@ impl Render<'_> {
             "didChangedAt".to_owned(),
             json!(person.did_changed_at.map(utc_date)),
         );
-        value.insert("reachable".to_owned(), json!(reachable(person)));
         Ok(object(normal::<ChatContact>(Value::Object(value))?))
     }
 

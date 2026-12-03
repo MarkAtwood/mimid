@@ -391,7 +391,10 @@ async fn reachable_is_a_device_in_a_shared_room_and_no_client_sets_it() {
     assert_eq!(dave_contact["reachable"], json!(false), "{dave_contact}");
     let alice_id = alice_contact["id"].clone();
 
-    // An update carrying only `reachable` changes nothing and is refused.
+    // An update changing `reachable` is refused with `invalidProperties`
+    // naming it (RFC 8620 §5.3: a server-set property different to the
+    // current value).
+    let refused = json!({"type": "invalidProperties", "properties": ["reachable"]});
     let answer = bob
         .call(
             "ChatContact/set",
@@ -403,12 +406,13 @@ async fn reachable_is_a_device_in_a_shared_room_and_no_client_sets_it() {
         .await;
     assert!(answer["updated"].is_null(), "{answer}");
     for id in [&alice_id, &dave] {
-        assert!(
-            answer["notUpdated"][id.as_str().unwrap()]["type"].is_string(),
+        assert_eq!(
+            answer["notUpdated"][id.as_str().unwrap()],
+            refused,
             "{answer}"
         );
     }
-    // Beside a property a client may set, it is not written either.
+    // Beside a property a client may set, the whole update is refused.
     let answer = bob
         .call(
             "ChatContact/set",
@@ -417,7 +421,12 @@ async fn reachable_is_a_device_in_a_shared_room_and_no_client_sets_it() {
             }}),
         )
         .await;
-    assert!(answer["notUpdated"].is_null(), "{answer}");
+    assert!(answer["updated"].is_null(), "{answer}");
+    assert_eq!(
+        answer["notUpdated"][alice_id.as_str().unwrap()],
+        refused,
+        "{answer}"
+    );
     // A create carrying it is refused, naming it.
     let answer = bob
         .call(
@@ -435,7 +444,7 @@ async fn reachable_is_a_device_in_a_shared_room_and_no_client_sets_it() {
     // A sync after the writes changes nothing either.
     bob.chat.sync().await.unwrap();
     let alice_contact = bob.contact(ALICE).await;
-    assert_eq!(alice_contact["displayName"], json!("A."));
+    assert!(alice_contact["displayName"].is_null(), "{alice_contact}");
     assert_eq!(alice_contact["reachable"], json!(true), "{alice_contact}");
     assert_eq!(bob.contact(DAVE).await["reachable"], json!(false));
     drop(alice);

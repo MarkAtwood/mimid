@@ -1850,7 +1850,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jmap-base-client"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1879,7 +1879,7 @@ dependencies = [
 [[package]]
 name = "jmap-blob-client"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-base-client",
  "jmap-blob-types",
@@ -1891,7 +1891,7 @@ dependencies = [
 [[package]]
 name = "jmap-blob-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "jmap-types",
@@ -1904,7 +1904,7 @@ dependencies = [
 [[package]]
 name = "jmap-chat-client"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-base-client",
  "jmap-blob-client",
@@ -1920,7 +1920,7 @@ dependencies = [
 [[package]]
 name = "jmap-chat-server"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1943,7 +1943,7 @@ dependencies = [
 [[package]]
 name = "jmap-chat-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-cid-types",
  "jmap-did-types",
@@ -1957,7 +1957,7 @@ dependencies = [
 [[package]]
 name = "jmap-cid-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -1967,7 +1967,7 @@ dependencies = [
 [[package]]
 name = "jmap-did-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -1983,7 +1983,7 @@ dependencies = [
 [[package]]
 name = "jmap-metadata-server"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "icu_casemap",
  "icu_normalizer",
@@ -1995,7 +1995,7 @@ dependencies = [
 [[package]]
 name = "jmap-metadata-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "serde",
 ]
@@ -2003,7 +2003,7 @@ dependencies = [
 [[package]]
 name = "jmap-object-history-server"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-object-history-types",
  "jmap-types",
@@ -2013,7 +2013,7 @@ dependencies = [
 [[package]]
 name = "jmap-object-history-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-types",
  "serde",
@@ -2023,7 +2023,7 @@ dependencies = [
 [[package]]
 name = "jmap-peer-auth"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -2041,7 +2041,7 @@ dependencies = [
 [[package]]
 name = "jmap-search"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "icu_casemap",
  "icu_normalizer",
@@ -2053,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "jmap-server"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "http",
  "jmap-metadata-types",
@@ -2069,7 +2069,7 @@ dependencies = [
 [[package]]
 name = "jmap-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "icu_segmenter",
  "iri-string",
@@ -2081,7 +2081,7 @@ dependencies = [
 [[package]]
 name = "jmap-vtc-server"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "base64 0.22.1",
  "jmap-object-history-server",
@@ -2097,7 +2097,7 @@ dependencies = [
 [[package]]
 name = "jmap-vtc-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "jmap-object-history-types",
  "jmap-types",
@@ -2108,7 +2108,7 @@ dependencies = [
 [[package]]
 name = "jmap-websocket"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=a28bf508#a28bf50801cf7cd9c3afe065f6faf03bd99d9353"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=89e27f13#89e27f137d230252f8a29e561f9b698cdc00a23f"
 dependencies = [
  "futures",
  "jmap-server",
