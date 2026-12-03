@@ -131,11 +131,16 @@ pub enum ActionError {
     /// The store holds no message of this key.
     #[error("no message {0}")]
     NoSuchMessage(Key),
-    /// A role change to admin in a room with no role named "admin" and
-    /// not exactly one role holding a moderation capability
-    /// ([`Role::Admin`]).
-    #[error("the room has no admin role")]
-    NoAdminRole,
+    /// A role change to `role` in a room with no role that qualifies for
+    /// it (see [`Role`]; decision mimid-1wgh.203 part 3), for
+    /// `reason`. Nothing is sent.
+    #[error("{}", reason.text(*role))]
+    NoSuchRole {
+        /// The role asked for.
+        role: Role,
+        /// Why no role of the room qualifies.
+        reason: NoRole,
+    },
     /// A role change of the user themselves.
     #[error("the user's own role in a MIMI room cannot be changed")]
     OwnRole,
@@ -212,40 +217,91 @@ impl ActionError {
 
 /// A role a user can be given in a room: draft-atwood-jmap-chat-mimi-00
 /// §Moderation's "admin" and "member", which IRC's `+o` and `-o` give too
-/// (decision mimid-1wgh.203 item 6).
+/// (decision mimid-1wgh.203 part 3, as Mark decided it 2026-12-02).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Role {
-    /// The room's role named "admin"; in a room without one, its one
-    /// role that holds a moderation capability ([`crate::record::MODERATION`]).
+    /// A role that shows as admin: one holding a moderation capability
+    /// ([`crate::record::MODERATION`]), the one named "admin" first.
     Admin,
-    /// The room's role named "member" (`Agent::member_role`); in a room
-    /// with roles but none so named, its one role that holds
-    /// `canSendMessage` and no moderation capability.
+    /// A role that shows as a member who may post: one holding
+    /// `canSendMessage` and no moderation capability, the one named
+    /// "member" first. In a room without roles, `Agent::member_role`.
     Member,
 }
 
-impl Role {
-    /// The index of the role this stands for among `roles`, by name and
-    /// then by capability (decision mimid-1wgh.203 item 6); `None` if no
-    /// role is named so and none or more than one fits by capability.
-    /// Roles 0 and 1 (room-policy-04 §3, §8.1.3) are never chosen by
+/// Why no role of a room qualifies for a [`Role`]
+/// ([`ActionError::NoSuchRole`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NoRole {
+    /// The room's roles carry no capabilities (a room without a
+    /// `roles_list`), so the name decides, and no role has it.
+    NoName,
+    /// No role but 0 and 1 holds a moderation capability.
+    NoModeration,
+    /// No role but 0 and 1 holds `canSendMessage` without a moderation
     /// capability.
-    pub(crate) fn index_in(self, roles: &RoomRoles) -> Option<u32> {
-        let name = match self {
+    NoSender,
+}
+
+impl NoRole {
+    /// The reason, in words a user reads: an IRC numeric's text, a JMAP
+    /// SetError's description.
+    fn text(self, role: Role) -> String {
+        match self {
+            Self::NoName => format!("the room has no role named \"{}\"", role.name()),
+            Self::NoModeration => "no role in the room holds a moderation capability \
+                 (canKick, canRemoveParticipant, canBan, canUnban or canChangeUserRole), \
+                 so no role would make the user an admin"
+                .to_owned(),
+            Self::NoSender => "no role in the room holds canSendMessage without a \
+                 moderation capability, so no role would make the user a member who may post"
+                .to_owned(),
+        }
+    }
+}
+
+impl Role {
+    /// The name draft-atwood-jmap-chat-mimi-00 §Moderation gives it.
+    fn name(self) -> &'static str {
+        match self {
             Self::Admin => "admin",
             Self::Member => "member",
-        };
+        }
+    }
+
+    /// The index of the role this stands for among `roles` (decision
+    /// mimid-1wgh.203 part 3): of the roles that qualify by capability,
+    /// never role 0 or 1 (room-policy-04 §3, §8.1.3), the one named as
+    /// draft-atwood-jmap-chat-mimi-00 §Moderation names this, else the
+    /// lowest index. A [`Role::Admin`] qualifies by holding any of
+    /// [`crate::record::MODERATION`], what shows a user as an admin
+    /// ([`crate::record::Room::is_moderator`]), so the user given it is
+    /// shown so; a [`Role::Member`] by holding `canSendMessage` and none
+    /// of them.
+    ///
+    /// Roles without capabilities (a room without a `roles_list`) are
+    /// chosen by name alone, as before the capabilities were kept.
+    pub(crate) fn index_in(self, roles: &RoomRoles) -> Result<u32, NoRole> {
+        let name = self.name();
         // Octet for octet (draft-atwood-jmap-chat-mimi-00 §Moderation).
-        if let Some((index, _)) = roles
-            .names
-            .iter()
-            .find(|(_, n)| n.as_bytes() == name.as_bytes())
-        {
-            return Some(*index);
+        let named = |index: u32| {
+            roles
+                .names
+                .iter()
+                .any(|(i, n)| *i == index && n.as_bytes() == name.as_bytes())
+        };
+        if roles.capabilities.is_empty() {
+            return roles
+                .names
+                .iter()
+                .find(|(_, n)| n.as_bytes() == name.as_bytes())
+                .map(|(index, _)| *index)
+                .ok_or(NoRole::NoName);
         }
         let send = mimi_room_policy::Capability::CAN_SEND_MESSAGE.0;
-        let mut fits = roles
+        roles
             .capabilities
             .iter()
             .filter(|(index, caps)| {
@@ -256,11 +312,12 @@ impl Role {
                         Self::Member => !is_moderation(caps) && caps.contains(&send),
                     }
             })
-            .map(|(index, _)| *index);
-        match (fits.next(), fits.next()) {
-            (Some(index), None) => Some(index),
-            _ => None,
-        }
+            .map(|(index, _)| *index)
+            .min_by_key(|index| (!named(*index), *index))
+            .ok_or(match self {
+                Self::Admin => NoRole::NoModeration,
+                Self::Member => NoRole::NoSender,
+            })
     }
 }
 
@@ -930,7 +987,7 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`], [`ActionError::OwnRole`] if a role
-    /// change names the user, [`ActionError::NoAdminRole`],
+    /// change names the user, [`ActionError::NoSuchRole`],
     /// [`ActionError::FixedMembership`] for a leave [`Store::leave`]
     /// refuses, and [`ActionError::Agent`]. The changes before a failed
     /// one stay made.
@@ -953,10 +1010,15 @@ impl Store {
             }
             for (user, role) in &changes.roles {
                 let index = match (role, role.index_in(&RoomRoles::of(&agent, &uri))) {
-                    (_, Some(index)) => index,
-                    (Role::Admin, None) => return Err(ActionError::NoAdminRole),
+                    (_, Ok(index)) => index,
                     // An open room's member role, or the agent's error.
-                    (Role::Member, None) => agent.member_role(&uri)?,
+                    (Role::Member, Err(NoRole::NoName)) => agent.member_role(&uri)?,
+                    (role, Err(reason)) => {
+                        return Err(ActionError::NoSuchRole {
+                            role: *role,
+                            reason,
+                        });
+                    }
                 };
                 agent.change_role(&uri, user, index).await?;
             }
@@ -2187,37 +2249,70 @@ mod tests {
         }
     }
 
-    /// Oracle: decision mimid-1wgh.203 item 6 by hand: the names of
-    /// draft-atwood-jmap-chat-mimi-00 §Moderation first, then the one
-    /// role that fits by capability, never role 0 or 1.
+    /// Oracle: decision mimid-1wgh.203 part 3 as Mark decided it
+    /// (2026-12-02), by hand: a role qualifies by capability (admin: any
+    /// moderation capability; member: canSendMessage and none), never
+    /// role 0 or 1; among several, the one named "admin" or "member",
+    /// then the lowest index. A room whose roles carry no capabilities
+    /// goes by the names alone.
     #[test]
-    fn roles_are_chosen_by_name_then_by_capability() {
+    fn roles_are_chosen_by_capability_then_by_name() {
         let named = roles(&[
             (1, "banned", &[]),
             (2, "member", &[256, 257]),
-            (3, "admin", &[256]),
+            (3, "admin", &[10, 256]),
             (4, "moderator", &[10, 12, 256]),
+            (5, "participant", &[256]),
         ]);
-        assert_eq!(Role::Admin.index_in(&named), Some(3));
-        assert_eq!(Role::Member.index_in(&named), Some(2));
+        assert_eq!(Role::Admin.index_in(&named), Ok(3));
+        assert_eq!(Role::Member.index_in(&named), Ok(2));
 
-        let other = roles(&[
+        // Bug mimid-7n7n.29: "admin" without powers, "member" without
+        // canSendMessage; neither is chosen.
+        let figurehead = roles(&[
             (1, "banned", &[10]),
+            (2, "member", &[257]),
             (3, "moderator", &[10, 12, 256]),
-            (4, "reader", &[257]),
+            (4, "admin", &[256, 257]),
             (5, "participant", &[256, 257]),
         ]);
-        assert_eq!(Role::Admin.index_in(&other), Some(3));
-        assert_eq!(Role::Member.index_in(&other), Some(5));
+        assert_eq!(Role::Admin.index_in(&figurehead), Ok(3));
+        assert_eq!(Role::Member.index_in(&figurehead), Ok(4));
 
-        let two = roles(&[
+        let unnamed = roles(&[
             (3, "moderator", &[10]),
             (4, "bouncer", &[12]),
             (5, "a", &[256]),
             (6, "b", &[256]),
         ]);
-        assert_eq!(Role::Admin.index_in(&two), None);
-        assert_eq!(Role::Member.index_in(&two), None);
-        assert_eq!(Role::Member.index_in(&roles(&[])), None);
+        assert_eq!(Role::Admin.index_in(&unnamed), Ok(3));
+        assert_eq!(Role::Member.index_in(&unnamed), Ok(5));
+
+        // Roles 0 and 1 are never chosen, whatever they hold.
+        let none = roles(&[
+            (0, "admin", &[10, 256]),
+            (1, "member", &[256]),
+            (2, "reader", &[257]),
+            (3, "admin", &[256]),
+        ]);
+        assert_eq!(Role::Admin.index_in(&none), Err(NoRole::NoModeration));
+        assert_eq!(Role::Member.index_in(&none), Ok(3));
+        let silent = roles(&[(2, "member", &[257]), (3, "admin", &[10])]);
+        assert_eq!(Role::Member.index_in(&silent), Err(NoRole::NoSender));
+
+        // No capabilities known: the names alone.
+        let names_only = RoomRoles {
+            participants: Vec::new(),
+            names: vec![(2, "member".to_owned()), (3, "admin".to_owned())],
+            capabilities: Vec::new(),
+        };
+        assert_eq!(Role::Admin.index_in(&names_only), Ok(3));
+        assert_eq!(Role::Member.index_in(&names_only), Ok(2));
+        let unnamed_only = RoomRoles {
+            names: vec![(3, "moderator".to_owned())],
+            ..names_only
+        };
+        assert_eq!(Role::Admin.index_in(&unnamed_only), Err(NoRole::NoName));
+        assert_eq!(Role::Member.index_in(&roles(&[])), Err(NoRole::NoName));
     }
 }
