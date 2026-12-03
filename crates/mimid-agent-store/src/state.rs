@@ -508,6 +508,24 @@ impl State {
         seq
     }
 
+    /// The key of the active one-to-one room with `peer`
+    /// ([`Room::direct_peer`] from [`State::user`]), if there is one; the
+    /// oldest by key, which is the first this store recorded (keys are
+    /// ULIDs, `Store::new_key`), if there are several. Two can exist: the
+    /// hub refuses a second one-to-one room for a pair only among the
+    /// rooms it hosts itself (decision mimid-1wgh.89, reading 5).
+    ///
+    /// What `Store::direct_room` answers, for a front end that holds the
+    /// lock already and must give the same answer (bead mimid-7n7n.22).
+    #[must_use]
+    pub fn direct_room(&self, peer: &str) -> Option<&Key> {
+        self.rooms
+            .values()
+            .filter(|r| r.status == crate::record::RoomStatus::Active)
+            .find(|r| r.direct_peer(&self.user) == Some(peer))
+            .map(|r| &r.key)
+    }
+
     /// The key of the room with URI `uri`.
     #[must_use]
     pub fn room_of_uri(&self, uri: &str) -> Option<&Key> {

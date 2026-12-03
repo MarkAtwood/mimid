@@ -16,6 +16,10 @@
 //!   outside `[A-Za-z0-9_.-]`, at most [`CHANNELLEN`]; a room with no
 //!   usable name gets the id part of its URI. A collision gets `-` and 4
 //!   base32 characters of SHA-256 of the room URI.
+//! - **A second one-to-one room with the same user** (§7.32; decision
+//!   mimid-1wgh.199): the query with the nick is the room
+//!   `Store::direct_room` answers; any other is a channel named after the
+//!   nick, kept like any other channel name ([`second_direct`]).
 //! - **Pending invites** (§7.13): an invite whose Welcome could be read
 //!   is shown under the channel name its room will have, made by the same
 //!   rules from the room name and URI in the Welcome, and held from then
@@ -44,6 +48,9 @@
 //!   nick may come out with another suffix.
 //! - A room the user is no longer in gives its channel name up: it is not
 //!   shown, and JOIN of the name hosts a new room (§7.1).
+//! - A second one-to-one room with a user stays a channel until the next
+//!   start if the first one stops being active while the daemon runs;
+//!   then it is the query (decision mimid-1wgh.199).
 //! - Non-Latin room names come out as ids.
 //! - The name held for a room whose invite was accepted is given up only
 //!   when the room arrives; if the room never does, the name stays held
@@ -57,7 +64,7 @@
 //!   be reported at all. Only a persisted history could (bead
 //!   mimid-1wgh.140.8).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mimid_agent_store::State;
 use mimid_agent_store::record::{Ext, Invite, Key, Person, Room, RoomStatus};
@@ -551,6 +558,12 @@ impl Names {
     /// record's `ext["irc"]`, in key order. A kept name that another took
     /// first, or that is malformed, is given again.
     pub fn load(&mut self, state: &mut State) {
+        let seconds: BTreeSet<Key> = state
+            .rooms
+            .keys()
+            .filter(|key| second_direct(state, key).is_some())
+            .cloned()
+            .collect();
         for person in state.people.values_mut() {
             if let Some(nick) = kept(&person.ext, "nick")
                 && is_nick(&nick)
@@ -561,7 +574,7 @@ impl Names {
             }
         }
         for room in state.rooms.values_mut() {
-            if room.status != RoomStatus::Active || room.direct {
+            if room.status != RoomStatus::Active || (room.direct && !seconds.contains(&room.key)) {
                 continue;
             }
             if let Some(channel) = kept(&room.ext, "channel")
@@ -575,8 +588,9 @@ impl Names {
         for person in state.people.values_mut() {
             self.note_person(person);
         }
-        for room in state.rooms.values_mut() {
-            self.note_room(room);
+        let keys: Vec<Key> = state.rooms.keys().cloned().collect();
+        for key in keys {
+            self.note_room(state, &key);
         }
         for invite in &state.invites {
             self.invite_channel(invite);
@@ -716,10 +730,37 @@ impl Names {
     /// for every call, whose signalling messages are not content and
     /// whose "join" does nothing. The JMAP front end skips these rooms
     /// for the same reason (`mimid_agent_jmap`'s `Render::is_call_room`).
-    pub fn note_room(&mut self, room: &mut Room) {
+    ///
+    /// A **second one-to-one room with the same user** (bead
+    /// mimid-7n7n.22; decision mimid-1wgh.199) is a
+    /// channel and not the query: the query with a user stands for the
+    /// room `Store::direct_room` answers, the first one recorded, so that
+    /// a PRIVMSG to the nick and the lines from it are the same room.
+    /// Every other gets a channel named after the user's nick (or the
+    /// name its invite held, if it was joined by JOIN of that name), kept
+    /// like any other channel name. See [`second_direct`].
+    pub fn note_room(&mut self, state: &mut State, key: &str) {
+        let second = second_direct(state, key);
+        if let Some(room) = state.rooms.get_mut(key) {
+            self.note_room_as(room, second.as_deref());
+        }
+    }
+
+    /// [`Names::note_room`] for `room`, given what [`second_direct`]
+    /// says of it.
+    fn note_room_as(&mut self, room: &mut Room, second: Option<&str>) {
         if room.status != RoomStatus::Active || is_call_room(room) {
             self.forget_room(&room.key);
             room.ext.remove(EXT_KEY);
+            return;
+        }
+        if let Some(peer) = second {
+            let nick = self.nick(peer);
+            let channel = self.channel_for(room, Some(&nick));
+            if kept(&room.ext, "channel").as_deref() != Some(channel.as_str()) {
+                room.ext
+                    .insert(EXT_KEY.to_owned(), json!({ "channel": channel }));
+            }
             return;
         }
         if room.direct {
@@ -739,7 +780,7 @@ impl Names {
             }
             return;
         }
-        let channel = self.channel_for(room);
+        let channel = self.channel_for(room, None);
         if kept(&room.ext, "channel").as_deref() != Some(channel.as_str()) {
             room.ext
                 .insert(EXT_KEY.to_owned(), json!({ "channel": channel }));
@@ -747,8 +788,9 @@ impl Names {
     }
 
     /// The channel name of `room`, given now if it has none: the one held
-    /// for its URI, if any, else a new one.
-    fn channel_for(&mut self, room: &Room) -> String {
+    /// for its URI, if any, else a new one from `name`, if given, or
+    /// else from the room's own name.
+    fn channel_for(&mut self, room: &Room, name: Option<&str>) -> String {
         if let Some(channel) = self.channels.get(&room.key) {
             return channel.clone();
         }
@@ -757,7 +799,7 @@ impl Names {
                 .held
                 .remove(&folded)
                 .map_or(folded, |hold| hold.channel),
-            None => self.new_channel(room.name.as_deref(), &room.uri),
+            None => self.new_channel(name.or(room.name.as_deref()), &room.uri),
         };
         self.rooms.insert(fold(&channel), room.key.clone());
         self.channels.insert(room.key.clone(), channel.clone());
@@ -903,6 +945,20 @@ impl Names {
             self.rooms.remove(&fold(&channel));
         }
     }
+}
+
+/// The other user of room `key`, if it is an active one-to-one room
+/// that is not the one [`State::direct_room`] answers for that user: a
+/// second one-to-one room with the same person, which IRC shows as a
+/// channel ([`Names::note_room`]; bead mimid-7n7n.22).
+#[must_use]
+pub fn second_direct(state: &State, key: &str) -> Option<String> {
+    let room = state.rooms.get(key)?;
+    if room.status != RoomStatus::Active || is_call_room(room) {
+        return None;
+    }
+    let peer = room.direct_peer(&state.user)?;
+    (state.direct_room(peer).map(String::as_str) != Some(key)).then(|| peer.to_owned())
 }
 
 /// When the user last closed the private query of one-to-one room
@@ -1089,6 +1145,58 @@ mod tests {
             "key": key, "uri": uri, "name": name, "status": "active",
         }))
         .unwrap()
+    }
+
+    /// A one-to-one room with `ME` and `peer`.
+    fn direct(key: &str, uri: &str, peer: &str) -> Room {
+        serde_json::from_value(json!({
+            "key": key, "uri": uri, "status": "active", "direct": true,
+            "participants": [{ "user": ME }, { "user": peer }],
+        }))
+        .unwrap()
+    }
+
+    /// Bead mimid-7n7n.22. Oracles: decision mimid-1wgh.89 reading 5
+    /// (two one-to-one rooms with one user can exist, one per hub);
+    /// `State::direct_room` (the first recorded is the one a PRIVMSG to
+    /// the nick writes in); §4 (a name is kept in `ext["irc"]` and read
+    /// back at the next start).
+    #[test]
+    fn a_second_room_with_one_user_is_a_channel_kept_across_restarts() {
+        const BOB: &str = "mimi://b.example/u/bob";
+        let mut state = State::new(ME);
+        for room in [
+            direct("01A", "mimi://a.example/r/first", BOB),
+            direct("01B", "mimi://b.example/r/second", BOB),
+            room("01C", "mimi://a.example/r/group", Some("bob-b")),
+        ] {
+            state.rooms.insert(room.key.clone(), room);
+        }
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.channel("01A"), None);
+        assert_eq!(names.channel("01B"), Some("#bob-b"));
+        assert_eq!(second_direct(&state, "01A"), None);
+        assert_eq!(second_direct(&state, "01B").as_deref(), Some(BOB));
+        assert_eq!(state.rooms["01A"].ext.get(EXT_KEY), None);
+        assert_eq!(
+            kept(&state.rooms["01B"].ext, "channel").as_deref(),
+            Some("#bob-b")
+        );
+        // The group named "bob-b" came later in key order and took the
+        // collision suffix.
+        let group = names.channel("01C").unwrap().to_owned();
+        assert_ne!(group, "#bob-b");
+        assert!(group.starts_with("#bob-b-"), "{group}");
+
+        // A restart reads the same names back.
+        let before = state.clone();
+        let mut again = Names::new(ME);
+        again.load(&mut state);
+        assert_eq!(again.channel("01A"), None);
+        assert_eq!(again.channel("01B"), Some("#bob-b"));
+        assert_eq!(again.channel("01C"), Some(group.as_str()));
+        assert_eq!(state, before);
     }
 
     /// Oracle: §7.15 (Mark, 2026-11-21): `user@domain` stands for
@@ -1341,7 +1449,7 @@ mod tests {
         names.forget_invite(1);
         assert_eq!(names.held("#Bside"), Some(Held::Joining));
         let mut r = room("R1", "mimi://b.example/r/q1", Some("renamed since"));
-        names.note_room(&mut r);
+        names.note_room_as(&mut r, None);
         assert_eq!(names.channel("R1"), Some("#Bside"));
         assert_eq!(names.held("#Bside"), None);
         assert_eq!(r.ext["irc"], json!({"channel": "#Bside"}));
@@ -1368,13 +1476,13 @@ mod tests {
         let mut names = Names::new(ME);
         // A room shown first: the invite gets the suffix.
         let mut mine = room("R1", "mimi://a.example/r/mine", Some("bside"));
-        names.note_room(&mut mine);
+        names.note_room_as(&mut mine, None);
         let theirs = "mimi://b.example/r/theirs";
         let shown = names.invite_channel(&invite(1, Some(theirs), Some("bside")));
         assert_eq!(shown, format!("#bside{}", suffix(theirs, 0)));
         // The room arrives under the name the invite showed.
         let mut joined = room("R2", theirs, Some("bside"));
-        names.note_room(&mut joined);
+        names.note_room_as(&mut joined, None);
         assert_eq!(names.channel("R2"), Some(shown.as_str()));
 
         // An invite first: a room the user hosts afterwards, before
@@ -1384,7 +1492,7 @@ mod tests {
         assert_eq!(pending, "#bside");
         let hosted = "mimi://a.example/r/hosted";
         let mut r = room("R3", hosted, Some("bside"));
-        names.note_room(&mut r);
+        names.note_room_as(&mut r, None);
         assert_eq!(
             names.channel("R3"),
             Some(format!("#bside{}", suffix(hosted, 0)).as_str())
@@ -1400,7 +1508,7 @@ mod tests {
         // Joined by the invite policy: the room takes the name before the
         // invite is forgotten.
         let mut r = room("R4", theirs, Some("bside"));
-        names.note_room(&mut r);
+        names.note_room_as(&mut r, None);
         assert_eq!(names.channel("R4"), Some("#bside"));
         names.forget_invite(2);
         assert_eq!(names.room_of("#bside"), Some(&"R4".to_owned()));
@@ -1415,7 +1523,7 @@ mod tests {
         let mut names = Names::new(ME);
         let chat = "mimi://a.example/r/chat";
         let mut parent = room("R1", chat, Some("lobby"));
-        names.note_room(&mut parent);
+        names.note_room_as(&mut parent, None);
         assert_eq!(names.channel("R1"), Some("#lobby"));
 
         // The call's room: active, not direct, and parent-dependent.
@@ -1427,7 +1535,7 @@ mod tests {
             "parent": chat,
         }))
         .unwrap();
-        names.note_room(&mut call);
+        names.note_room_as(&mut call, None);
         assert_eq!(names.channel("R2"), None, "a call room gets no channel");
         assert!(
             !call.ext.contains_key(EXT_KEY),
@@ -1441,10 +1549,10 @@ mod tests {
         // that becomes parent-dependent must not keep a channel it was
         // given before.
         let mut was_a_channel = room("R3", "mimi://a.example/r/three", Some("three"));
-        names.note_room(&mut was_a_channel);
+        names.note_room_as(&mut was_a_channel, None);
         assert_eq!(names.channel("R3"), Some("#three"));
         was_a_channel.parent = Some(chat.to_owned());
-        names.note_room(&mut was_a_channel);
+        names.note_room_as(&mut was_a_channel, None);
         assert_eq!(names.channel("R3"), None);
         assert!(!was_a_channel.ext.contains_key(EXT_KEY));
     }

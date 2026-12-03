@@ -59,9 +59,7 @@ impl Frontend for IrcExt {
                         }
                     }
                     Change::RoomAdded(key) | Change::RoomChanged(key) | Change::RoomLeft(key) => {
-                        if let Some(room) = state.rooms.get_mut(key) {
-                            names.note_room(room);
-                        }
+                        names.note_room(&mut state, key);
                     }
                     Change::RoomForgotten { key, .. } => names.forget_room(key),
                     Change::InvitePending(number) => {

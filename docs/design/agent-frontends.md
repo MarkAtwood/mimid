@@ -2375,6 +2375,21 @@ Added on 2026-11-20:
       the JOIN is answered with JOIN and PART of the name (reason "a
       private query with <nick>"), as for `&invite-<n>`, and the client
       keeps no dead window. INVENTED, NOT FROM SPEC.
+    - **A second one-to-one room with the same user** (bead
+      mimid-7n7n.22; decision mimid-1wgh.199). Two can exist: a hub
+      refuses a second one for a pair only among the rooms it hosts
+      (decision mimid-1wgh.89 reading 5), so two opens on two providers
+      make two. The query with the nick is the room `Store::direct_room`
+      answers, the first one recorded, which is also the room a PRIVMSG
+      to the nick writes in. Every other one is a channel, named after
+      the nick (`#bob-b`, with the collision suffix if taken) or, if it
+      was joined by JOIN of its invite's name, that name; kept in
+      `ext["irc"]["channel"]` like any channel name, so a restart shows
+      the same. Its JOIN is followed by a server NOTICE to the channel
+      naming the hub of each room. PART of it tries to leave, which
+      room-policy-04 §5 refuses. If the first room stops being active
+      while the daemon runs, the second stays a channel until the next
+      start. INVENTED, NOT FROM SPEC.
     - **Closing** (option B). `PART <nick>` hides the query: the room
       and the user's devices stay, nothing is sent, and the time is kept
       in the room's `ext["irc"]["hiddenAt"]` (INVENTED, NOT FROM SPEC).
@@ -2388,7 +2403,8 @@ Added on 2026-11-20:
     - Tests: mimid-agent `tests/irc_v2.rs`
       `private_queries_are_one_to_one_rooms`,
       `a_query_from_a_stranger_waits_as_an_invite`,
-      `private_queries_across_two_providers`.
+      `private_queries_across_two_providers`,
+      `two_one_to_one_rooms_with_one_peer_have_two_targets`.
 
 33. **chathistory in IRC v2 (epic mimid-i0id; Mark's S2, which lifts
     §7.6).** IRCv3 `draft/chathistory` (work in progress, read from
