@@ -1385,7 +1385,12 @@ impl Session {
             .send_message(message_key.clone(), &key, &text, &[], &options)
             .await
         {
-            Ok(_) => self.save().await,
+            // Queued is not failed: no 404, which would have the user
+            // send it again (bead mimid-7n7n.19).
+            Ok(sent) => {
+                self.tell_if_queued(target, &sent);
+                self.save().await;
+            }
             Err(error) => {
                 self.own_sends.remove(&message_key);
                 if !notice {
@@ -1996,6 +2001,14 @@ impl Session {
             .send_message(message_key.clone(), room, "", &[file], &options)
             .await
         {
+            Ok(sent) if sent.delivery == mimid_agent_store::record::Delivery::Pending => {
+                self.service_says(&format!(
+                    "{} is queued as an attachment and will be sent when your provider \
+                     can be reached",
+                    send.file_name
+                ));
+                self.save().await;
+            }
             Ok(_) => {
                 self.service_says(&format!(
                     "sent {} as an attachment, {} octets",
@@ -2898,7 +2911,8 @@ impl Session {
             .send_message(message_key.clone(), &room, &body, &[], &options)
             .await
         {
-            Ok(_) => {
+            Ok(sent) => {
+                self.tell_if_queued(&nick, &sent);
                 self.save().await;
                 // §5.2: "<user> :Summoning user to IRC".
                 self.numeric("342", &[&nick, "Summoning user to IRC"]);

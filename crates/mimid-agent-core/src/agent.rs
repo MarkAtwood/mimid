@@ -630,6 +630,16 @@ pub enum Event {
     /// `outbox`), so a caller that records sent messages gets it after a
     /// crash too; one that recorded it already skips it.
     Sent(Box<ReceivedMessage>),
+    /// A message this device sent, which a send left queued
+    /// ([`AgentError::Queued`]), was refused by the hub when the outbox
+    /// sent it again: it will not be sent. An [`Event::Problem`] after it
+    /// says why (bead mimid-7n7n.19).
+    Unsent {
+        /// The room URI.
+        room: String,
+        /// The message's MIMI message ID.
+        message_id: MessageId,
+    },
     /// A Commit changed the room; `participants` is the participant list
     /// after it.
     MembersChanged {
@@ -3478,8 +3488,15 @@ impl Agent {
                 return Err(refused);
             }
             // The outcome is unknown: the entry stays, and the next sync
-            // sends the same bytes again (module outbox).
-            Err(e) => return Err(e),
+            // sends the same bytes again (module outbox). Queued, not
+            // failed, so a caller does not have the user send it twice
+            // (bead mimid-7n7n.19).
+            Err(e) => {
+                return Err(AgentError::Queued {
+                    message_id,
+                    cause: Box::new(e),
+                });
+            }
         };
         #[cfg(feature = "fail-points")]
         self.fail_at(FailPoint::AfterAccepted)?;
@@ -4871,7 +4888,17 @@ impl Agent {
                             })?;
                         }
                         Err(AgentError::Refused { reason, .. }) => {
+                            let content = entry.content.clone().unwrap_or_default();
                             self.in_transaction(|agent| {
+                                // A caller that recorded it as queued
+                                // learns it will not be sent (bead
+                                // mimid-7n7n.19).
+                                if let Ok(message) = received(&content, &agent.me, &entry.room, 0) {
+                                    agent.deliver(vec![Event::Unsent {
+                                        room: entry.room.clone(),
+                                        message_id: message.message_id,
+                                    }]);
+                                }
                                 agent.give_up(
                                     id,
                                     &entry.room,

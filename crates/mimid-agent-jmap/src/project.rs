@@ -27,7 +27,7 @@
 //! |---|---|---|
 //! | Person | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt` |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `roomId` (made only), `members` (a group Chat), `messageExpirySeconds` |
-//! | Message | Message | `senderMsgId`, `senderId`, `chatId`, `sentAt`, `receivedAt`, `replyTo`, `topicId`, `deliveryState`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll` |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll` |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
 //! | Read position | ReadPosition | `chatId` (made only), `lastReadMessageId`, `lastReadAt`; destroyed when the record is gone |
 //!
@@ -57,7 +57,7 @@ use jmap_chat_server::{ChatMessageLifecycle, ChatStore};
 /// What [`JmapExt::project`] lists for a Message hard-deleted at its
 /// expiry, beside the type names of the objects it destroys.
 const EXPIRED: &str = "expired Message";
-use jmap_chat_types::{BodyType, Chat, ChatBan, ChatContact, Message, ReadPosition};
+use jmap_chat_types::{BodyType, Chat, ChatBan, ChatContact, DeliveryState, Message, ReadPosition};
 use jmap_server::{
     BackendSetError, GetObject, Id, JmapObject, JmapReads, SetErrorType, SetObject, now_utc_string,
 };
@@ -178,6 +178,56 @@ const MESSAGE_CONTENT: [&str; 9] = [
     "deletedAt",
     "deletedForAll",
 ];
+
+/// The Message properties a sent message's delivery owns: rewritten when
+/// its `deliveryState` is not the record's, as when a send that was
+/// queued reaches the hub (bead mimid-7n7n.19).
+const MESSAGE_DELIVERY: [&str; 5] = [
+    "deliveryState",
+    "deliveredAt",
+    "senderMsgId",
+    "sentAt",
+    "receivedAt",
+];
+
+/// The `deliveryState` of a message whose record says `delivery`
+/// (draft-atwood-jmap-chat-00 §Message): a send queued in the agent's
+/// outbox is `pending` ("enqueued but not yet acknowledged"), one the hub
+/// then refused `failed`, anything else `delivered` (bead mimid-7n7n.19).
+pub(crate) fn delivery_state(delivery: record::Delivery) -> DeliveryState {
+    match delivery {
+        record::Delivery::Pending => DeliveryState::Pending,
+        record::Delivery::Failed => DeliveryState::Failed,
+        _ => DeliveryState::Delivered,
+    }
+}
+
+/// The `deliveredAt` of the user's own message `message`: the hub's
+/// acceptance time once it is delivered, none before.
+pub(crate) fn delivered_at(message: &record::Message) -> Option<jmap_server::UTCDate> {
+    (message.delivery == record::Delivery::Delivered)
+        .then(|| crate::convert::utc_date(message.accepted_at))
+}
+
+/// The [`MESSAGE_DELIVERY`] properties of `message`.
+fn delivery_json(message: &record::Message) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert(
+        "deliveryState".to_owned(),
+        json!(delivery_state(message.delivery)),
+    );
+    fields.insert(
+        "deliveredAt".to_owned(),
+        delivered_at(message).map_or(Value::Null, |at| json!(at)),
+    );
+    fields.insert("senderMsgId".to_owned(), json!(message.sender_msg_id));
+    fields.insert("sentAt".to_owned(), json!(utc_date(message.accepted_at)));
+    fields.insert(
+        "receivedAt".to_owned(),
+        json!(utc_date(message.received_at)),
+    );
+    fields
+}
 
 /// The ChatContact properties the store owns after the contact is made.
 const CONTACT_PROJECTED: [&str; 3] = ["did", "didChangedAt", "reachable"];
@@ -662,10 +712,11 @@ impl JmapExt {
                         "message {key} names a sender with no ChatContact"
                     )));
                 }
-                let jmap = self
+                let mut jmap = self
                     .render(&store.state())
                     .new_message(&message)
                     .map_err(SyncError::Store)?;
+                jmap.delivery_state = delivery_state(message.delivery);
                 self.inner.insert_object(&self.account, jmap).await?;
             }
             // A Message a client is destroying.
@@ -677,12 +728,25 @@ impl JmapExt {
                 // object, so only what really differs is written.
                 let mut desired = existing.clone();
                 let reactions = self.render(&store.state()).reactions(&message);
+                // A send that was queued and has now reached the hub, or
+                // been refused (bead mimid-7n7n.19).
+                let settled = !same(
+                    "deliveryState",
+                    existing.get("deliveryState"),
+                    Some(&json!(delivery_state(message.delivery))),
+                );
                 if let Value::Object(desired) = &mut desired {
                     desired.extend(shown_content(&message));
                     desired.insert("reactions".to_owned(), reactions);
+                    if settled {
+                        desired.extend(delivery_json(&message));
+                    }
                 }
                 let desired = to_json(&from_json::<Message>(desired)?)?;
-                let patch = patch_of(&existing, &desired, &MESSAGE_CONTENT);
+                let mut patch = patch_of(&existing, &desired, &MESSAGE_CONTENT);
+                if settled {
+                    patch.extend(patch_of(&existing, &desired, &MESSAGE_DELIVERY));
+                }
                 if !patch.is_empty() {
                     self.inner
                         .update_object::<Message>(

@@ -730,6 +730,7 @@ mod tests {
             notice: None,
             expiry: MessageExpiry::default(),
             read_at: None,
+            delivery: Default::default(),
             ext: Ext::new(),
         }
     }

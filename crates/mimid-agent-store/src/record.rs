@@ -592,9 +592,43 @@ pub struct Message {
     /// ([`crate::Store::mark_read`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<u64>,
+    /// Whether the hub has it, for a message this device sent
+    /// ([`Delivery`]); [`Delivery::Delivered`] for every other.
+    #[serde(default, skip_serializing_if = "Delivery::is_delivered")]
+    pub delivery: Delivery,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
+}
+
+/// Whether a message this device sent has reached the hub (bead
+/// mimid-7n7n.19). A send whose outcome is unknown, because the provider
+/// could not be reached or its answer was lost, is not a failure: the
+/// agent keeps the message in its outbox and sends the same bytes again
+/// at a later sync (`mimid_agent_core::AgentError::Queued`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum Delivery {
+    /// The hub accepted it, or it was received. Its `accepted_at` and
+    /// `sender_msg_id` are the hub's.
+    #[default]
+    Delivered,
+    /// Queued in the agent's outbox, not yet accepted. Its `accepted_at`,
+    /// `received_at` and `sender_msg_id` are from when it was queued,
+    /// and become the hub's when it is accepted, under the same key.
+    Pending,
+    /// Queued, then refused by the hub when it was sent again: it will
+    /// not be sent.
+    Failed,
+}
+
+impl Delivery {
+    /// Whether it is [`Delivery::Delivered`].
+    #[must_use]
+    pub fn is_delivered(&self) -> bool {
+        *self == Self::Delivered
+    }
 }
 
 impl Message {

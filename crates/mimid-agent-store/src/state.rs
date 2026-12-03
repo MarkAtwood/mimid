@@ -622,6 +622,7 @@ mod tests {
             notice: None,
             expiry: Default::default(),
             read_at: None,
+            delivery: Default::default(),
             ext: Ext::new(),
         }
     }

@@ -1075,7 +1075,10 @@ impl Session {
             .send_with(message_key.clone(), &key, text, &[], expiry)
             .await
         {
-            Ok(_) => self.save().await,
+            Ok(sent) => {
+                self.tell_if_queued(channel, &sent);
+                self.save().await;
+            }
             Err(error) => {
                 self.own_sends.remove(&message_key);
                 self.service_says(&format!("{channel}: not sent: {error}"));
@@ -1110,7 +1113,10 @@ impl Session {
             )
             .await
         {
-            Ok(_) => self.save().await,
+            Ok(sent) => {
+                self.tell_if_queued(channel, &sent);
+                self.save().await;
+            }
             Err(error) => {
                 self.own_sends.remove(&message_key);
                 self.service_says(&format!("{channel}: not sent: {error}"));
