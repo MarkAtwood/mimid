@@ -15,6 +15,10 @@
 //!   (`Event::CertificateUnverified`; decisions mimid-1wgh.189,
 //!   mimid-1wgh.190).
 //!
+//! The notices that the provider cannot be reached, and that it is back,
+//! are [`crate::reachability`]'s: the sync loop makes them, not a journal
+//! event.
+//!
 //! # Limitations
 //!
 //! - The texts are English only.

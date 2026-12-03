@@ -11,7 +11,10 @@
 //!   the outcome to the caller's [`AfterSync`] hook, if any, and tops the
 //!   KeyPackages up ([`Store::top_up_key_packages`]): it lists them only
 //!   when the provider's notice says they changed or the last top-up
-//!   ended short, and publishes without the agent's lock.
+//!   ended short, and publishes without the agent's lock. Between the
+//!   two hooks, when the provider has become unreachable or reachable
+//!   again by the sync's outcome, it tells the user with a notice in each
+//!   room ([`crate::reachability`], bead mimid-7n7n.20).
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
@@ -31,8 +34,10 @@
 //! # Limitations
 //!
 //! - Failures are logged and retried at the next turn, never returned.
-//!   An embedder that must act on one (tell its user the server cannot be
-//!   reached) installs an [`AfterSync`] hook.
+//!   One that means the provider cannot be reached is told to the user
+//!   once, as a notice in each room ([`crate::reachability`]); an
+//!   embedder that must act on a failure otherwise (close the account)
+//!   installs an [`AfterSync`] hook.
 //! - A hook runs inside the sync loop, which waits for it: one that
 //!   blocks holds the next sync up.
 //! - Nothing here watches the state lock or takes an account over; that
@@ -51,6 +56,7 @@ use mimid_agent_core::{Agent, Notice};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::reachability::Reachability;
 use crate::{Store, SyncError, SyncReport};
 
 /// The longest the expiry loop sleeps without looking again, so a clock
@@ -450,6 +456,7 @@ async fn sync_loop(
     mut hooks: RunnerHooks,
 ) {
     let sync_now = Arc::clone(store.sync_wanted());
+    let mut reachability = Reachability::new();
     loop {
         if *stop.borrow() {
             return;
@@ -465,6 +472,11 @@ async fn sync_loop(
                 error = error as &dyn std::error::Error,
                 "sync with the server failed"
             ),
+        }
+        // Before the hook, so an embedder's hook sees the notice the
+        // front ends do (bead mimid-7n7n.20).
+        if let Some(reachable) = reachability.observe(outcome.as_ref(), std::time::Instant::now()) {
+            store.tell_reachability(reachable).await;
         }
         if let Some(hook) = hooks.after_sync.as_mut() {
             hook.after_sync(&store, outcome.as_ref()).await;

@@ -31,7 +31,9 @@
 //! ([`Store::subscribe`], [`Store::changes_since`]). So several front ends
 //! can serve one store, each seeing what the others did. The loops that
 //! run around a serving store (sync, expiry, KeyPackage top-up) are
-//! [`runner`]'s, shared by the daemon and embedders.
+//! [`runner`]'s, shared by the daemon and embedders; the sync loop tells
+//! the user through a notice in each room when the provider cannot be
+//! reached and when it is back ([`reachability`]).
 //!
 //! # Limitations
 //!
@@ -71,6 +73,7 @@ pub mod links;
 pub mod notice;
 pub mod push;
 pub mod push_crypto;
+pub mod reachability;
 pub mod record;
 pub mod report;
 pub mod retry;
