@@ -1261,6 +1261,15 @@ impl Agent {
         self.identity.did_webvh_log().map(|log| log.scid())
     }
 
+    /// The code points under which this device reads `did_webvh` leaves:
+    /// its credential's, else those of `DidWebvhConfig::code_points` when
+    /// `support` is on, or `None` for a BasicCredential identity without
+    /// support, which reads no leaf's SCID or DID ([`Agent::clients`]).
+    /// A caller that keeps [`Agent::clients`] keys it by this as well.
+    pub fn did_webvh_code_points(&self) -> Option<mimi_mls::mls_didwebvh::CodePoints> {
+        self.identity.did_webvh_code_points()
+    }
+
     /// The SCID pinned for `user` (draft-atwood-mls-didwebvh-credential-01
     /// §Reference Identifiers), if any.
     pub fn pinned_scid(&self, user: &str) -> Option<&str> {
