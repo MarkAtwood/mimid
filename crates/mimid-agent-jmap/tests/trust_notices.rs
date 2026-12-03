@@ -2,9 +2,8 @@
 //! docs/design/identity-trust.md §6.2, the part buildable without spec
 //! changes): each arrives as a notice Message in the account's system
 //! Chat (bead mimid-7n7n.28, step 2), sent by its contact, the server,
-//! its `body` the store's text and then a paragraph saying that this app
-//! cannot act on it yet and naming the IRC line that does, at the user's
-//! mimid agent.
+//! its `body` the store's text and then a paragraph naming the line that
+//! acts on it, to write in the system Chat (bead mimid-7n7n.33).
 //!
 //! - alice has two BasicCredential devices. bob verifies the first by its
 //!   key (as IRC's `verify <nick> <digits>` does): a verification
@@ -16,9 +15,10 @@
 //!   each MUST of that section, and its destruction and return.
 //!
 //! Oracles: the notice texts are `mimid_agent_store::notice`'s, which the
-//! store's own tests (tests/trust.rs) tie to the events; the IRC lines
-//! expected are written out here from identity-trust.md §6.1's command
-//! table, with alice's user URI, which those commands take. A device's
+//! store's own tests (tests/trust.rs) tie to the events; the system Chat
+//! lines expected are written out here from mimid-agent-store's service
+//! command table, with alice as `alice@a.example`, which those commands
+//! take. A device's
 //! key is its agent's own signature key. What a JMAP client reads is read
 //! through bob's `Message/query` and `Message/get`.
 
@@ -330,22 +330,24 @@ impl Bob {
 
 /// `notice`, a Message `bob` reads, is the server's, sent by `sender`,
 /// the system Chat's contact, plain text, the store's `text` and then one
-/// paragraph that holds each of `lines`.
+/// paragraph that names each of `lines` as what to write in the system
+/// Chat, and no IRC `/msg` line (bead mimid-7n7n.33).
 fn assert_notice(notice: &Value, sender: &str, text: &str, lines: &[String]) {
     assert_eq!(notice["senderId"], sender, "from the server: {notice}");
     assert_eq!(notice["bodyType"], "text/plain");
     let body = notice["body"].as_str().unwrap();
     let (first, hint) = body.split_once("\n\n").expect(body);
     assert_eq!(first, text);
-    assert!(hint.starts_with("This app "), "{hint}");
+    assert!(!hint.contains("/msg"), "{hint}");
     for line in lines {
-        assert!(hint.contains(line.as_str()), "{line:?} not in {hint:?}");
+        let line = format!("write in the system Chat: {line}");
+        assert!(hint.contains(&line), "{line:?} not in {hint:?}");
     }
 }
 
 /// The verification notice and the new-device notice.
 #[tokio::test]
-async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
+async fn a_verification_and_a_new_device_are_notices_naming_the_system_chat_line() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let bob = Bob::new(&server, dir.path()).await;
@@ -379,7 +381,7 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
         &verified[0],
         &bob.system_contact(),
         &text,
-        &[format!("/msg mimid identity {ALICE}")],
+        &["identity alice@a.example".to_owned()],
     );
 
     // alice writes in the room; then her second device joins it.
@@ -421,14 +423,14 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_irc_line() {
         &new[0],
         &bob.system_contact(),
         &text,
-        &["from IRC".to_owned()],
+        &["devices alice@a.example".to_owned()],
     );
 }
 
 /// The identity notice for a BasicCredential device against a pin, and
 /// the downgrade's warning.
 #[tokio::test]
-async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc_line() {
+async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_system_chat_line() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let bob = Bob::new(&server, dir.path()).await;
@@ -461,8 +463,8 @@ async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc
         &bob.system_contact(),
         &text,
         &[
-            format!("/msg mimid identity {ALICE}"),
-            format!("/msg mimid accept {ALICE} basic"),
+            "identity alice@a.example".to_owned(),
+            "accept alice@a.example basic".to_owned(),
         ],
     );
 
@@ -479,7 +481,7 @@ async fn a_changed_identity_and_an_accepted_downgrade_are_notices_naming_the_irc
         &warned[0],
         &bob.system_contact(),
         &text,
-        &[format!("/msg mimid identity {ALICE}")],
+        &["identity alice@a.example".to_owned()],
     );
 }
 

@@ -607,12 +607,15 @@ Without spec changes (built by bead mimid-7n7n.10.8):
   counterpart only once there is one; until then they say what to verify
   and that the user's mimid agent can do it from IRC. As built, the
   `body` is the store's text, shared with IRC, and then one paragraph
-  of the JMAP front end's own (mimid-agent-jmap `project::notice_hint`)
-  saying this app cannot do it yet and naming the IRC line with the
-  contact's user URI: `/msg mimid identity <user>` for every identity
-  notice, and `/msg mimid accept <user> <scid>` or `... basic` for an
-  identity change. The store's texts are unchanged, as IRC's lines are
-  added in IRC's renderer. The Client changes on the feed are skipped by
+  of the JMAP front end's own (mimid-agent-jmap `project::notice_hint`).
+  Since bead mimid-7n7n.31 the system Chat takes the service's commands,
+  so the paragraph names the line to write there (bead mimid-7n7n.33),
+  the contact as `name@domain` where that stands for the user URI:
+  `identity <user>` for every identity notice, `accept <user> <scid>`
+  or `accept <user> basic` for an identity change, and `devices <user>`
+  for a new device, whose store text names the IRC line. The store's
+  texts are unchanged, as IRC's `/msg mimid` lines are added in IRC's
+  renderer. The Client changes on the feed are skipped by
   the JMAP projection until step 8 gives them somewhere to go.
 
 Everything else needs jmap-chat-spec and crate-jmap text, each write

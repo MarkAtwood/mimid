@@ -200,13 +200,15 @@
 //!   validate (with the certificate's hash and the device's
 //!   fingerprint), and of the user accepting an identity or verifying a
 //!   person or a device are notice Messages of the system Chat. Since JMAP
-//!   Chat has no way yet to compare a code, verify or accept, an
-//!   identity notice's `body` ends in a paragraph saying so and naming
-//!   the line that does it at the user's mimid agent from IRC
-//!   (`/msg mimid identity <user URI>`, and the `accept` line where one
-//!   applies). A Message does not say how far its sender's device is
-//!   trusted, and devices are not shown: that needs jmap-chat-spec text
-//!   (bead mimid-7n7n.10.9). INVENTED, NOT FROM SPEC: the paragraph.
+//!   Chat has no property yet to compare a code, verify or accept, an
+//!   identity notice's `body` ends in a paragraph naming the line to
+//!   write in the system Chat, whose commands do it (bead mimid-7n7n.33):
+//!   `identity <user>`, and the `accept` or `devices` line where one
+//!   applies, the user as `name@domain` where that stands for the URI.
+//!   IRC names its `/msg mimid` lines instead. A Message does not say
+//!   how far its sender's device is trusted, and devices are not shown:
+//!   that needs jmap-chat-spec text (bead mimid-7n7n.10.9). INVENTED,
+//!   NOT FROM SPEC: the paragraph.
 //! - **Invites**: [`Options::invites`] decides which Welcomes `sync`
 //!   joins; by default only those sent by a user this user allowed
 //!   (`Agent::allow`).

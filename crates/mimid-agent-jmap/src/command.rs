@@ -127,7 +127,7 @@ impl Caller for SystemChat {
 
 /// `user` as `name@domain` if that stands for it
 /// ([`parse_user_address`]), else the URI itself.
-fn address_of(user: &str) -> String {
+pub(crate) fn address_of(user: &str) -> String {
     if let Some((domain, local)) = parse_user_uri(user) {
         let short = format!("{local}@{domain}");
         if parse_user_address(&short).as_deref() == Some(user) {

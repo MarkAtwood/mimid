@@ -160,4 +160,24 @@ mod tests {
                 .contains("/msg mimid accept bob-a basic")
         );
     }
+
+    /// Bead mimid-7n7n.33: the JMAP rendering names the system Chat's
+    /// line; IRC keeps `/msg mimid`, with the nick, for every identity
+    /// notice it adds a line to.
+    #[test]
+    fn identity_notices_keep_the_msg_line_on_irc() {
+        let kinds = [
+            serde_json::json!({"identityChanged": {"user": BOB, "pinned": SCID, "presented": "QmNew"}}),
+            serde_json::json!({"identityChanged": {"user": BOB, "pinned": SCID, "presented": null}}),
+            serde_json::json!({"identityAccepted": {"user": BOB, "previous": SCID, "scid": "QmNew"}}),
+            serde_json::json!({"identityAccepted": {"user": BOB, "previous": SCID}}),
+        ];
+        for kind in kinds {
+            let kind: NoticeKind = serde_json::from_value(kind).unwrap();
+            let hint = notice_hint(&kind, "bob-a").unwrap();
+            assert!(hint.contains("/msg mimid "), "{kind:?}: {hint}");
+            assert!(hint.contains(" bob-a"), "{kind:?}: {hint}");
+            assert!(!hint.contains("system Chat"), "{kind:?}: {hint}");
+        }
+    }
 }
