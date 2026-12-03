@@ -1,0 +1,51 @@
+# PROVENANCE: comparison code and device fingerprint oracle
+# (bead mimid-7n7n.10.2; decision mimid-1wgh.206; docs/design/identity-trust.md §3)
+#
+# fingerprint_gen.py implements Signal's fingerprint arithmetic from the
+# text of libsignal's rust/protocol/src/fingerprint.rs (5200 rounds of
+# SHA-512 over version || key || id || key, then previous || key; six
+# 5-octet big-endian chunks mod 100000; halves ordered lesser first). It
+# never calls or reads mimid code. Before printing anything it reproduces
+# libsignal's version-1 test vector (fingerprint_test_v1: Alice and Bob's
+# identity keys and phone numbers, version 0x0000) in two ways, the
+# displayable 60 digits and the first 32 octets of each side's hash as
+# the scannable fingerprint carries them, and checks its RFC 9420 §2.1.2
+# varint encoder against that section's examples, the RFC 8032 §7.1
+# TEST 1 public key, and the RFC 6979 A.2.5 P-256 public key (both
+# derived by pyca/cryptography from their published private keys). Any
+# mismatch exits non-zero with nothing on stdout.
+#
+# It then prints mimid's vectors (versions 0x6D01 and 0x6D02, clientId)
+# over two SCIDs read from the DIF did:webvh test suite, so the SCIDs
+# too come from outside mimid. fingerprint_gen.out is its unmodified
+# stdout; src/fingerprint.rs's tests read it with include_str! (offline).
+#
+# Regenerate (from this directory):
+#   python3 -I fingerprint_gen.py \
+#     ../../../../mls-didwebvh/tests/fixtures/dif-didwebvh-test-suite/basic-create/python/did.jsonl \
+#     ../../../../mls-didwebvh/tests/fixtures/dif-didwebvh-test-suite/basic-create/rust/did.jsonl \
+#     > fingerprint_gen.out
+# Generated: 2026-12-02 with Python 3.12.3, pyca/cryptography 41.0.7 and
+#            the standard library (hashlib, base64, json).
+#
+# Sources:
+#   libsignal  https://github.com/signalapp/libsignal
+#              commit b248c7c0fff748b3a105cdd224e9205144996b6c (read only, never built or run)
+#              rust/protocol/src/fingerprint.rs
+#              sha256 65341e810bd7736e26467d8b0479934484d04d78c19d02675057650310d07302
+#              java/shared/java/org/signal/libsignal/protocol/fingerprint/NumericFingerprintGenerator.java
+#              sha256 bfd541c1bbc1bc14b1adbae20e5c287cb9f67b37318c920f62f4247131d76306
+#   RFC 9420   ~/PROJECT/IETF/specs/rfc9420.txt
+#              sha256 251ab11076c43fd4b8dc080a068a8caaf55e2fc5e6aa61d4274961627f32624b
+#   RFC 8032   ~/PROJECT/IETF/specs/rfc8032.txt
+#              sha256 ed63657ff389301282b169b0abde9b5dd2c7e4d524fdfa5da6ff3094fc93c4c3
+#   RFC 6979   appendix A.2.5, private key x and public key (Ux, Uy)
+#   Inputs (see their own PROVENANCE in
+#   crates/mls-didwebvh/tests/fixtures/dif-didwebvh-test-suite, DIF
+#   didwebvh-test-suite commit 703f97f):
+a381f2a65a380fe341a28fa83ec62621ea7b627742b8b900541563ef2d0ccfb7  basic-create/python/did.jsonl
+9f6d6f451959930d04decebd750070a4672c420df9301c9a1f26780498b23f10  basic-create/rust/did.jsonl
+#
+# Files:
+7efc8aac8b5ff5fe17d5427110d2c0f7c78f2326c2e55e5eb480d959c776a4c1  fingerprint_gen.py
+088cf2d073014c396e939dcdf8cf6609b4c12d3879bc442b1cae563d63baba43  fingerprint_gen.out

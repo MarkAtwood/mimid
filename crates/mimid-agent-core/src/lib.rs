@@ -191,6 +191,7 @@ pub mod backoff;
 pub mod call_signal;
 pub mod didwebvh;
 mod error;
+pub mod fingerprint;
 pub mod frank;
 pub mod groups;
 mod hello;
