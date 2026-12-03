@@ -1,1 +1,2 @@
 {"id":"01a239e9-4a60-795b-bd7f-c25849285884","issue_id":"mimid-1wgh.197","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-03T03:18:39.968615623Z"}
+{"id":"01a23a32-19ed-7b0b-a131-04390691c9fd","issue_id":"mimid-1wgh.197","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Accepted by Mark 2026-12-02: a nick is percent-encoded only outside RFC 3986 pchar (plus %).","created_at":"2026-12-03T04:38:11.693725368Z"}

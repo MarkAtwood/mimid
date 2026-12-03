@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.197",
   "title": "decision: identifierQuery nick keeps sub-delims, ':' and '@' literal in the user URI",
   "description": "protocol-07 §5.8: \"nick means that the nickname or handle user part matches exactly (for example: alice.smith)\". mimid answers a nick for a local user by building mimi://\u003cdomain\u003e/u/\u003cnick\u003e and comparing it, after RFC 3986 §6.2.2 normalization (decision mimid-1wgh.52), with the user URIs it holds. The draft does not say how the nick's text becomes the URI's path segment, and RFC 3986 gives two spellings for a reserved character that a segment may hold (§2.2): the character itself, or its percent-encoding, which are NOT equivalent (§2.2, §6.2.2.2 decodes only unreserved characters).\n\nReadings:\n(a) percent-encode every octet outside unreserved (RFC 3986 §2.3). The previous code. A user whose id holds a sub-delim, ':' or '@' (e.g. mimi://p.example/u/+48123456789, an E.164-shaped id) is never found by its own id, because '+' becomes %2B. Bug mimid-7n7n.17.\n(b) percent-encode only what a path segment cannot hold as data: every octet outside RFC 3986 §3.3 pchar (unreserved / sub-delims / \":\" / \"@\"), and '%' itself, so the nick stays text. Sub-delims, ':' and '@' stand for themselves.\n(c) try both spellings, (b) then (a).\n\nChosen: (b). A user URI's id is written with its sub-delims literal in every case mimid creates or meets (the agent's and server's user URI checks accept them as is), and the \"user part\" the draft compares is the text of that segment. A user whose URI holds a percent-encoded sub-delim (e.g. /u/%2B4812) is a different URI from /u/+4812 under RFC 3986; its nick is not '+4812', and it is found by its handle. (c) would answer one query with either of two distinct users, and AND semantics across elements would then need a set per element, for a spelling nobody uses.\n\nUnchanged: '%' in a nick is a percent sign (%25), so a nick is never read as already percent-encoded; '/', '?', '#', '[', ']', space, controls and non-ASCII octets are percent-encoded, so a nick is one path segment whatever it holds.\n\nCode: crates/mimid-server/src/follower/identifier.rs nick_uri. Tests: crates/mimid-server/tests/identifier_query.rs.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T03:18:39.877248125Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T03:18:39.877248125Z",
+  "updated_at": "2026-12-03T04:38:11.683435617Z",
+  "closed_at": "2026-12-03T04:38:11.683435617Z",
+  "close_reason": "Accepted by Mark 2026-12-02: a nick is percent-encoded only outside RFC 3986 pchar (plus %).",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.197",
