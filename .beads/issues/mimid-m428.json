@@ -3,11 +3,15 @@
   "title": "direct_chats_over_jmap fails on main: alice has no ChatContact for bob",
   "description": "mimid-agent tests/groundwork.rs direct_chats_over_jmap panics at line 377 (unwrap of the ChatContact with identity BOB in alice's ChatContact/get) on main 4e037bcc, every run (4 of 4, alone and in the workspace run). Found while running the full suite for mimid-7n7n.22; that branch's change did not cause it (reverting it leaves the failure). Not investigated.",
   "notes": "Checked 2026-12-02: passes 3/3 on main (4e037bcc) and 3/3 on the .22 branch at low load (~13), the whole groundwork binary each time. Not broken on main: it fails under heavy load (seen at load 140+). Likely cause: line 377 unwraps bob's ChatContact from a single ChatContact/get before alice's sync has made it; fix is to wait with common::until_probe like the rest of the test does. Test-only fix.",
-  "status": "open",
+  "status": "in_progress",
   "priority": 3,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T05:29:18.483221101Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T05:31:41.258908375Z"
+  "updated_at": "2026-12-03T07:23:54.973126504Z",
+  "started_at": "2026-12-03T07:23:54.973126504Z",
+  "lease_expires_at": "2026-12-03T07:28:54.973126504Z",
+  "heartbeat_at": "2026-12-03T07:23:54.973126504Z"
 }
