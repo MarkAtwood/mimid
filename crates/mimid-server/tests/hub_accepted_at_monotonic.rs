@@ -1,12 +1,14 @@
 //! A room's `accepted_at` does not go back when the hub's wall clock does
-//! (bug mimid-7n7n.35; decision mimid-1wgh.244).
+//! and is never repeated within a room (bug mimid-7n7n.35; decision
+//! mimid-1wgh.244 B; bead mimid-7n7n.37).
 //!
 //! mimi-content-10 §3.4 gives clients the hub's accepted timestamp "for
 //! fine grain sorting of messages into a consistent order", and the self
 //! room orders state by (accepted_at, MessageId) (docs/design/self-room.md
-//! §5.1). Each test steps a manual clock backwards between two events and
-//! checks that the later event still carries the later timestamp, on every
-//! path that stamps one: submitMessage, a Commit and a proposal bundle.
+//! §5.1). The tests step a manual clock backwards between two events, or
+//! hold it still, and check that the later event still carries the later
+//! timestamp, on every path that stamps one: submitMessage, a Commit and a
+//! proposal bundle.
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
@@ -208,11 +210,11 @@ async fn rooms_are_stamped_independently() {
         "room two has no stamp ahead of the clock"
     );
     assert_eq!(send(&hub, ROOM_ID, &mut one, b"one, after").await, T + 1);
-    // A clock that reads the room's last stamp again is not behind it:
-    // the same millisecond, as before the bug (decision mimid-1wgh.244).
+    // A clock that reads the room's last stamp again still moves the
+    // room on by one millisecond (decision mimid-1wgh.244 B).
     assert_eq!(
         send(&hub, OTHER_ROOM, &mut two, b"two, again").await,
-        T - STEP_BACK
+        T - STEP_BACK + 1
     );
     close_hub(store, hub).await;
 }
@@ -254,6 +256,30 @@ async fn commits_and_proposals_share_the_room_floor() {
 
     let db = submit::inspect(&path).await;
     assert_eq!(logged(&db, ROOM_ID).await, [commit, proposals]);
+    db.close().await;
+    close_hub(store, hub).await;
+}
+
+/// The regression test for bead mimid-7n7n.37: two events in one room in
+/// the same millisecond get distinct stamps, the later one after the
+/// earlier, in the response and the log (decision mimid-1wgh.244 B: a
+/// room's stamps are unique). Oracle: the clock never moves, so any
+/// difference comes from the hub.
+#[tokio::test]
+async fn two_events_in_one_millisecond_get_distinct_increasing_stamps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let clock = ManualClock::new(T);
+    let (store, hub) = open(&path, clock).await;
+    let mut alice = submit::create_room(&hub, ROOM_ID, b"group-one").await;
+
+    let first = send(&hub, ROOM_ID, &mut alice, b"first").await;
+    let second = send(&hub, ROOM_ID, &mut alice, b"second, same ms").await;
+    assert_eq!(first, T);
+    assert_eq!(second, T + 1, "a room's stamps are unique");
+
+    let db = submit::inspect(&path).await;
+    assert_eq!(logged(&db, ROOM_ID).await, [first, second]);
     db.close().await;
     close_hub(store, hub).await;
 }

@@ -239,7 +239,7 @@ fn check(
     // without a valid frank_aad item is refused. In a room without
     // franking, messages are accepted unfranked: franking is a SHOULD
     // (decision mimid-1wgh.52).
-    // Bug mimid-7n7n.35: never before the room's last event.
+    // Bug mimid-7n7n.35, decision mimid-1wgh.244: after the room's last event.
     let accepted_at = room.stamp(hub.clock.now_ms());
     let observer = &room.observer;
     let frank = if room::is_franked(observer)? {

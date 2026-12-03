@@ -55,10 +55,11 @@ fn a() -> mimid_server::config::Domain {
     mimid_server::config::Domain::try_from("a.example".to_owned()).unwrap()
 }
 
-fn success() -> UpdateResult {
-    UpdateResult::Success {
-        accepted_timestamp: NOW,
-    }
+/// `success` at `accepted_timestamp`: [`NOW`] for a room's first event
+/// under the fixed clock, then one millisecond more for each event after
+/// it (decision mimid-1wgh.244: a room's stamps are unique).
+fn success(accepted_timestamp: u64) -> UpdateResult {
+    UpdateResult::Success { accepted_timestamp }
 }
 
 /// A plain OpenMLS member.
@@ -207,9 +208,9 @@ async fn assert_refused(hub: &Hub, path: &Path, request: &[u8], reason: &str) {
     db.close().await;
 }
 
-async fn assert_accepted(hub: &Hub, request: &[u8]) {
+async fn assert_accepted(hub: &Hub, request: &[u8], accepted_timestamp: u64) {
     let accepted = hub.update(ROOM_ID, &a(), request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(accepted_timestamp));
 }
 
 const UNKNOWN: &str = "an AppDataUpdate names a component the hub does not know";
@@ -247,7 +248,7 @@ async fn update_after_a_cached_remove_of_the_same_component_is_refused() {
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-remove-update", true).await;
     let first = room.dave.propose(&remove(ROOM_METADATA));
-    assert_accepted(&hub, &proposal_request(&first, &[])).await;
+    assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
         .dave
         .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
@@ -266,7 +267,7 @@ async fn second_remove_of_the_same_component_is_refused() {
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-remove-remove", true).await;
     let first = room.dave.propose(&remove(ROOM_METADATA));
-    assert_accepted(&hub, &proposal_request(&first, &[])).await;
+    assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
         .alice_group
         .propose_app_data_update(
@@ -308,7 +309,7 @@ async fn second_room_metadata_update_in_an_epoch_is_refused() {
     let first = room
         .dave
         .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
-    assert_accepted(&hub, &proposal_request(&first, &[])).await;
+    assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
         .alice_group
         .propose_app_data_update(
@@ -346,7 +347,7 @@ async fn valid_update_is_accepted_and_committable() {
     let proposal = room
         .dave
         .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
-    assert_accepted(&hub, &proposal_request(&proposal, &[])).await;
+    assert_accepted(&hub, &proposal_request(&proposal, &[]), NOW).await;
 
     room.alice_group
         .process(&room.alice, &proposal, metadata_apply)
@@ -358,7 +359,7 @@ async fn valid_update_is_accepted_and_committable() {
     room.alice_group.merge_pending_commit(&room.alice).unwrap();
     let tree = room.alice_group.ratchet_tree().unwrap();
     let request = commit_request(&bundle.commit, None, &bundle.group_info, &tree);
-    assert_accepted(&hub, &request).await;
+    assert_accepted(&hub, &request, NOW + 1).await;
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 2);
     close_hub(store, hub).await;
 }
@@ -370,7 +371,7 @@ async fn cached_remove_survives_a_restart() {
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-restart", true).await;
     let first = room.dave.propose(&remove(ROOM_METADATA));
-    assert_accepted(&hub, &proposal_request(&first, &[])).await;
+    assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     close_hub(store, hub).await;
 
     let (store, hub) = open_hub(&path).await;

@@ -45,10 +45,11 @@ fn b() -> mimid_server::config::Domain {
     from("b.example")
 }
 
-fn success() -> UpdateResult {
-    UpdateResult::Success {
-        accepted_timestamp: NOW,
-    }
+/// `success` at `accepted_timestamp`: [`NOW`] for a room's first event
+/// under the fixed clock, then one millisecond more for each event after
+/// it (decision mimid-1wgh.244: a room's stamps are unique).
+fn success(accepted_timestamp: u64) -> UpdateResult {
+    UpdateResult::Success { accepted_timestamp }
 }
 
 /// Decodes one outbox body: a single FanoutMessage.
@@ -80,10 +81,10 @@ async fn concurrent_commits_one_wins_and_tree_matches_mls_rs() {
     ];
     let wrong_epoch = UpdateResult::WrongEpoch { current_epoch: 2 };
     let (winner, commit) = match results {
-        [ref first, ref second] if *first == success() && *second == wrong_epoch => {
+        [ref first, ref second] if *first == success(NOW) && *second == wrong_epoch => {
             (&alice.applied, &alice.commit)
         }
-        [ref first, ref second] if *first == wrong_epoch && *second == success() => {
+        [ref first, ref second] if *first == wrong_epoch && *second == success(NOW) => {
             (&bob.applied, &bob.commit)
         }
         other => panic!("not exactly one success and one wrongEpoch: {other:?}"),
@@ -132,7 +133,7 @@ async fn commit_retry_gets_same_response_and_writes_nothing() {
     let mut room = mls_rs_room(&hub, ROOM_ID, b"group-retry").await;
     let commit = prepare_commit(&mut room.alice);
     let first = hub.update(ROOM_ID, &a(), &commit.request).await.unwrap();
-    assert_eq!(response(&first).0, success());
+    assert_eq!(response(&first).0, success(NOW));
     let db = connect(&path).await;
     let before = counts(&db).await;
     let again = hub.update(ROOM_ID, &b(), &commit.request).await.unwrap();
@@ -161,7 +162,7 @@ async fn envelope_mismatch_is_refused_before_any_write() {
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 1);
 
     let accepted = hub.update(ROOM_ID, &b(), &commit.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     db.close().await;
     close_hub(store, hub).await;
 }
@@ -297,7 +298,7 @@ async fn policy_denied_commit_leaves_epoch_open() {
         &tree,
     );
     let accepted = hub.update(ROOM_ID, &a(), &request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     let state = hub.public_state(ROOM_ID).await.unwrap();
     assert_eq!(state.epoch, 2);
     assert_eq!(state.ratchet_tree, tree);
@@ -351,7 +352,7 @@ async fn welcome_goes_to_added_users_domains_with_full_tree() {
         &tree,
     );
     let accepted = hub.update(ROOM_ID, &a(), &request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     let state = hub.public_state(ROOM_ID).await.unwrap();
     assert_eq!(state.ratchet_tree, tree);
 
@@ -439,7 +440,7 @@ async fn commit_missing_pending_proposal_is_not_allowed() {
         .update(ROOM_ID, &b(), &proposal_request(&proposal, &[]))
         .await
         .unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
 
     let db = connect(&path).await;
     let mut without = room.alice.clone();
@@ -458,7 +459,7 @@ async fn commit_missing_pending_proposal_is_not_allowed() {
         .unwrap();
     let including = prepare_commit(&mut room.alice);
     let accepted = hub.update(ROOM_ID, &a(), &including.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW + 1));
     assert_eq!(
         counts(&db).await.2,
         0,
@@ -501,7 +502,7 @@ async fn proposals_are_stored_and_fanned_out_verbatim() {
     assert_eq!(counts(&db).await, (0, 0, 0));
 
     let accepted = hub.update(ROOM_ID, &b(), &request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     let pending: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
         "SELECT epoch, proposal, hub_accepted_time FROM pending_proposal ORDER BY seq",
     )
@@ -548,7 +549,7 @@ async fn external_commit_refused_while_proposals_pending() {
         .update(ROOM_ID, &b(), &proposal_request(&proposal, &[]))
         .await
         .unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
 
     let external = |alice: &mls_rs::Group<_>, carol: &mls_rs::Client<_>| {
         let group_info = alice.group_info_message_allowing_ext_commit(false).unwrap();
@@ -587,12 +588,12 @@ async fn external_commit_refused_while_proposals_pending() {
         .unwrap();
     let commit = prepare_commit(&mut room.alice);
     let accepted = hub.update(ROOM_ID, &a(), &commit.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW + 1));
     let joined = hub
         .update(ROOM_ID, &c, &external(&commit.applied, &room.carol))
         .await
         .unwrap();
-    assert_eq!(response(&joined).0, success());
+    assert_eq!(response(&joined).0, success(NOW + 2));
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 3);
     db.close().await;
     close_hub(store, hub).await;
@@ -623,7 +624,7 @@ async fn group_info_with_ratchet_tree_is_refused() {
     assert_eq!(counts(&db).await, (0, 0, 0));
 
     let accepted = hub.update(ROOM_ID, &a(), &prepared.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     let snapshot = &store.rooms().await.unwrap()[0];
     let stored = snapshot.group_info.clone();
     assert_eq!(
@@ -709,7 +710,7 @@ async fn failure_after_merge_restores_stored_state() {
         .await
         .unwrap();
     let accepted = hub.update(ROOM_ID, &a(), &prepared.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     assert_eq!(
         hub.public_state(ROOM_ID).await.unwrap().ratchet_tree,
         prepared.applied.export_tree().to_bytes().unwrap()
@@ -738,7 +739,7 @@ async fn restart_replays_pending_proposals() {
         .update(ROOM_ID, &b(), &proposal_request(&proposal, &[]))
         .await
         .unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW));
     close_hub(store, hub).await;
 
     let (store, hub) = open_hub(&path).await;
@@ -756,7 +757,7 @@ async fn restart_replays_pending_proposals() {
         .unwrap();
     let including = prepare_commit(&mut room.alice);
     let accepted = hub.update(ROOM_ID, &a(), &including.request).await.unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW + 1));
     assert_eq!(
         hub.public_state(ROOM_ID).await.unwrap().ratchet_tree,
         including.applied.export_tree().to_bytes().unwrap()
@@ -796,7 +797,7 @@ async fn trace_logs_never_contain_hub_secrets() {
         .update(ROOM_ID, &a(), &prepare_commit(&mut room.alice).request)
         .await
         .unwrap();
-    assert_eq!(response(&accepted).0, success());
+    assert_eq!(response(&accepted).0, success(NOW + 1));
 
     let secret = store.hub_secret().await.unwrap().unwrap();
     let text = logs.contents();

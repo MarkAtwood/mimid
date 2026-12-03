@@ -78,20 +78,21 @@ async fn participant_client_joins_with_member() {
         .update(ROOM_ID, &from("b.example"), &request)
         .await
         .unwrap();
-    assert_accepted(&accepted);
+    assert_accepted(&accepted, NOW);
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 2);
     db.close().await;
     close_hub(store, hub).await;
 }
 
-/// Asserts that an `UpdateRoomResponse` is `success` at [`NOW`].
-fn assert_accepted(bytes: &[u8]) {
+/// Asserts that an `UpdateRoomResponse` is `success` at
+/// `accepted_timestamp`: [`NOW`] for a room's first event under the fixed
+/// clock, then one millisecond more for each event after it (decision
+/// mimid-1wgh.244: a room's stamps are unique).
+fn assert_accepted(bytes: &[u8], accepted_timestamp: u64) {
     assert_eq!(
         response(bytes),
         (
-            mimi_protocol::UpdateResult::Success {
-                accepted_timestamp: NOW
-            },
+            mimi_protocol::UpdateResult::Success { accepted_timestamp },
             String::new()
         )
     );
@@ -130,7 +131,7 @@ async fn listed_user_joins_with_mls_rs() {
         .update(ROOM_ID, &from("a.example"), &request)
         .await
         .unwrap();
-    assert_accepted(&accepted);
+    assert_accepted(&accepted, NOW);
 
     let requester = Requester::new(CAROL);
     let response = hub
@@ -168,7 +169,7 @@ async fn listed_user_joins_with_mls_rs() {
         .update(ROOM_ID, &from("c.example"), &request)
         .await
         .unwrap();
-    assert_accepted(&accepted);
+    assert_accepted(&accepted, NOW + 1);
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 3);
     close_hub(store, hub).await;
 }
@@ -200,7 +201,7 @@ async fn pending_proposals_are_included() {
         )
         .await
         .unwrap();
-    assert_accepted(&accepted);
+    assert_accepted(&accepted, NOW);
 
     let requester = Requester::new(CAROL);
     let response = hub
