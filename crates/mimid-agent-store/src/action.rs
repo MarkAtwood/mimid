@@ -677,16 +677,10 @@ impl Store {
 
     /// The key of the active one-to-one room with `user`
     /// ([`Room::direct_peer`]), if there is one; the oldest, by key, if
-    /// there are several.
+    /// there are several ([`crate::State::direct_room`]).
     #[must_use]
     pub fn direct_room(&self, user: &str) -> Option<Key> {
-        let state = self.state();
-        state
-            .rooms
-            .values()
-            .filter(|r| r.status == Status::Active)
-            .find(|r| r.direct_peer(&self.user) == Some(user))
-            .map(|r| r.key.clone())
+        self.state().direct_room(user).cloned()
     }
 
     /// The one-to-one room with `user` (docs/design/client-survey.md §10

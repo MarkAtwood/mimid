@@ -48,7 +48,7 @@ use mimid_agent_store::record::{
     Invite, Key, Message, OnBehalfOf, Reply, Room, RoomStatus, Sender,
 };
 
-use crate::conn::{ChannelView, Session, ShownMessage};
+use crate::conn::{ChannelView, Session, ShownMessage, one_line};
 use crate::line::{Out, split_text};
 use crate::names::Identity;
 
@@ -252,6 +252,19 @@ pub(crate) struct RoomShown {
     /// Who set the subject and when, in seconds, if both are known.
     pub(crate) topic_set: Option<(Identity, u64)>,
     pub(crate) members: Vec<(Identity, bool)>,
+    /// For a second one-to-one room with a user, shown as a channel
+    /// ([`crate::names::second_direct`]; bead mimid-7n7n.22), the NOTICE
+    /// that says so when the channel is joined.
+    pub(crate) second: Option<String>,
+}
+
+/// The provider part of room URI `uri` (`mimi://<domain>/...`), which
+/// is the hub hosting the room, or the URI itself if it has none.
+fn hub_of(uri: &str) -> &str {
+    uri.strip_prefix("mimi://")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|domain| !domain.is_empty())
+        .unwrap_or(uri)
 }
 
 /// A message as a connection shows it.
@@ -448,6 +461,9 @@ impl Session {
     /// accepted with JOIN of a channel name, answers that JOIN with JOIN
     /// and PART of the name: the room is a private query, not a channel
     /// (docs/irc-lessons.md "Answer a JOIN under the name it asked for").
+    /// A second one-to-one room with the same user is a channel (bead
+    /// mimid-7n7n.22) under the name the JOIN asked for, which its
+    /// invite held, and `show_room` answers that JOIN.
     fn answer_accepted_query(&mut self, key: &str) {
         let (uri, peer) = {
             let state = self.shared.store.state();
@@ -466,6 +482,9 @@ impl Session {
         let Some(name) = self.accepted_names.remove(&uri) else {
             return;
         };
+        if self.shared.names().channel(key).is_some() {
+            return;
+        }
         let me = self.me();
         let out = join_line(&me, &name, self.caps.extended_join, self.caps.account_tag);
         self.send(&out);
@@ -479,13 +498,26 @@ impl Session {
     /// Room `key` as this connection shows it, if the user is in it.
     pub(crate) fn room_shown(&self, key: &str) -> Option<RoomShown> {
         let mut state = self.shared.store.state();
-        let room = state.rooms.get_mut(key)?;
-        if room.status != RoomStatus::Active {
+        if state.rooms.get(key)?.status != RoomStatus::Active {
             return None;
         }
         let mut names = self.shared.names();
-        names.note_room(room);
+        names.note_room(&mut state, key);
         let channel = names.channel(key)?.to_owned();
+        let second = crate::names::second_direct(&state, key).map(|peer| {
+            let nick = names.nick(&peer);
+            let first = state
+                .direct_room(&peer)
+                .and_then(|first| state.rooms.get(first))
+                .map_or("", |first| hub_of(&first.uri));
+            let here = state.rooms.get(key).map_or("", |room| hub_of(&room.uri));
+            format!(
+                "mimid: {channel} is a second one-to-one room with {nick}, hosted by {here}; \
+                 the private query {nick} is the one hosted by {first}. \
+                 What is written here goes to this room."
+            )
+        });
+        let room = state.rooms.get(key)?;
         let members = members_of(room)
             .into_iter()
             .map(|(uri, op)| (names.identity(&uri), op))
@@ -499,6 +531,7 @@ impl Session {
             topic: topic_of(room),
             topic_set,
             members,
+            second,
         })
     }
 
@@ -616,6 +649,14 @@ impl Session {
         }
         self.topic_reply(shown);
         self.names_reply(&channel, &shown.members);
+        if let Some(text) = &shown.second {
+            let out = Out::new(
+                &self.shared.server,
+                "NOTICE",
+                vec![channel.clone(), one_line(text)],
+            );
+            self.send_cut(out);
+        }
         self.channels.insert(
             key.to_owned(),
             ChannelView {

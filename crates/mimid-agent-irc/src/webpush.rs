@@ -419,15 +419,16 @@ fn message_line(shared: &Shared, m: &Message) -> Option<Pushed> {
         }
         let replies_to_me = matches!(&m.in_reply_to, Some(Reply::Message(k))
             if state.messages.get(k).is_some_and(|t| t.sender == Sender::User(me.uri.clone())));
-        if room.direct_peer(&me.uri) == Some(sender.as_str()) {
-            (me.nick.clone(), true, replies_to_me)
-        } else {
-            (
-                shared.names().channel(&m.room)?.to_owned(),
-                false,
-                replies_to_me,
-            )
-        }
+        let direct = room.direct_peer(&me.uri) == Some(sender.as_str());
+        // A second one-to-one room with the sender is a channel (bead
+        // mimid-7n7n.22): pushed as a one-to-one message is, under the
+        // channel's name.
+        let target = match shared.names().channel(&m.room) {
+            Some(channel) => channel.to_owned(),
+            None if direct => me.nick.clone(),
+            None => return None,
+        };
+        (target, direct, replies_to_me)
     };
     let first = data(m.body.lines().find(|l| !l.trim().is_empty())?);
     if !direct && !replies_to_me && !mentions(&m.body, &me.nick) {
@@ -491,9 +492,10 @@ fn lines_of(shared: &Shared, change: &Change) -> Option<Pushed> {
                 let position = state.read_positions.get(key)?;
                 let at = state.messages.get(position.message.as_ref()?)?.accepted_at;
                 let room = state.rooms.get(&position.room)?;
+                let shown = shared.names().channel(&position.room).is_some();
                 let target = match room.direct_peer(&me.uri) {
-                    Some(peer) => peer.to_owned(),
-                    None => String::new(),
+                    Some(peer) if !shown => peer.to_owned(),
+                    _ => String::new(),
                 };
                 (target, at)
             };

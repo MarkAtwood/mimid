@@ -387,6 +387,119 @@ async fn history_scene(alice: &Running, bob: &Running, n: usize) -> (Irc, Irc) {
     (a, b)
 }
 
+/// The key of the room of `daemon`'s message with body `body`, once it
+/// is recorded.
+fn room_of_body(daemon: &Running, body: &str) -> Option<String> {
+    daemon
+        .store
+        .state()
+        .messages
+        .values()
+        .find(|m| m.body == body)
+        .map(|m| m.room.clone())
+}
+
+/// The URI of `daemon`'s room `key`.
+fn room_uri(daemon: &Running, key: &str) -> String {
+    daemon.store.state().rooms[key].uri.clone()
+}
+
+/// Bead mimid-7n7n.22, regression. Oracles: decision mimid-1wgh.89
+/// reading 5 (a hub refuses a second one-to-one room for a pair only
+/// among the rooms it hosts, so two opens on two providers make two);
+/// RFC 2812 §3.3.1 (a private message's target is a nick, a channel's
+/// message its channel); the records of each daemon's store, which say
+/// which room a line was written in.
+///
+/// alice (a.example) opens a query with bob (b.example), who takes
+/// invites from allowed users only, so alice's room waits at bob's as an
+/// invite while bob opens one of his own, hosted on b.example. alice's
+/// daemon joins bob's; bob then accepts alice's. Each now holds two
+/// one-to-one rooms with the other. The query with the nick is the
+/// first room each recorded; the other is a channel named after the
+/// nick. Lines from each room arrive under its own target, and a line
+/// sent to each target is written in that room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_one_to_one_rooms_with_one_peer_have_two_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&with_irc(config(&a, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&b, BOB_B, dir.path(), "from-allowed"))).await;
+    let mut ai = register(&alice, &CAPS).await;
+    let mut bi = register(&bob, &CAPS).await;
+
+    // alice's room, hosted on a.example: an invite at bob's.
+    ai.send("PRIVMSG bob@b.example :in alice's room").await;
+    let echo = privmsg_from(&mut ai, ALICE_MASK).await;
+    assert_eq!(echo.params, [BOB_B_NICK, "in alice's room"]);
+    let invite = bi.until_command("INVITE").await;
+    let invited = invite.params[1].clone();
+
+    // bob's own room, hosted on b.example; alice's daemon joins it.
+    bi.send("PRIVMSG alice@a.example :in bob's room").await;
+    let echo = privmsg_from(&mut bi, BOB_B_MASK).await;
+    assert_eq!(echo.params, [ALICE_NICK, "in bob's room"]);
+    let second_a = format!("#{BOB_B_NICK}");
+    let got = privmsg_from(&mut ai, BOB_B_MASK).await;
+    assert_eq!(
+        got.params,
+        [second_a.as_str(), "in bob's room"],
+        "the second room is not the query: {:#?}",
+        ai.seen
+    );
+    let notice = ai
+        .seen
+        .iter()
+        .find(|m| m.command == "NOTICE" && m.params[0] == second_a)
+        .unwrap_or_else(|| panic!("no NOTICE in {second_a}: {:#?}", ai.seen));
+    assert!(notice.text().contains("b.example"), "{}", notice.raw);
+    assert!(notice.text().contains("a.example"), "{}", notice.raw);
+
+    // bob accepts alice's room under the name its invite showed: it is
+    // his second room with alice, so a channel under that name.
+    bi.send(&format!("JOIN {invited}")).await;
+    let got = privmsg_from(&mut bi, ALICE_MASK).await;
+    assert_eq!(got.params, [invited.as_str(), "in alice's room"]);
+    assert_eq!(direct_rooms(&alice).len(), 2);
+    assert_eq!(direct_rooms(&bob).len(), 2);
+
+    // Each target is its own room, both ways.
+    ai.send(&format!("PRIVMSG {BOB_B_NICK} :to the query"))
+        .await;
+    let got = privmsg_from(&mut bi, ALICE_MASK).await;
+    assert_eq!(got.params, [invited.as_str(), "to the query"]);
+    ai.send(&format!("PRIVMSG {second_a} :to the channel"))
+        .await;
+    let got = privmsg_from(&mut bi, ALICE_MASK).await;
+    assert_eq!(got.params, [BOB_B_NICK, "to the channel"]);
+    bi.send(&format!("PRIVMSG {invited} :bob in alice's room"))
+        .await;
+    let got = privmsg_from(&mut ai, BOB_B_MASK).await;
+    assert_eq!(got.params, [ALICE_NICK, "bob in alice's room"]);
+    bi.send(&format!("PRIVMSG {ALICE_NICK} :bob in his room"))
+        .await;
+    let got = privmsg_from(&mut ai, BOB_B_MASK).await;
+    assert_eq!(got.params, [second_a.as_str(), "bob in his room"]);
+
+    // The records agree: each line is in the room its target names.
+    for (daemon, body, hub) in [
+        (&alice, "in alice's room", "mimi://a.example/"),
+        (&alice, "to the query", "mimi://a.example/"),
+        (&alice, "bob in alice's room", "mimi://a.example/"),
+        (&alice, "in bob's room", "mimi://b.example/"),
+        (&alice, "to the channel", "mimi://b.example/"),
+        (&alice, "bob in his room", "mimi://b.example/"),
+        (&bob, "to the query", "mimi://a.example/"),
+        (&bob, "to the channel", "mimi://b.example/"),
+    ] {
+        let key = room_of_body(daemon, body).unwrap_or_else(|| panic!("{body} not recorded"));
+        assert!(room_uri(daemon, &key).starts_with(hub), "{body}");
+    }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
 /// Oracles: IRCv3 `chathistory` (draft), written out by hand: ISUPPORT
 /// `CHATHISTORY` and `MSGREFTYPES`; a `chathistory` batch naming the
 /// target for BEFORE, AFTER, LATEST, AROUND and BETWEEN, ascending, every
