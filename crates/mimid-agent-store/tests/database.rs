@@ -1,8 +1,8 @@
 //! The store's SQLite database (docs/design/agent-frontends.md §7.10):
 //! every record reads back as it was written, including users and rooms
 //! that are not known and tombstones; a save writes only what changed; a
-//! database of version 12 is brought to version 13, and one of another
-//! user or any other schema version is refused.
+//! database of version 12 or 13 is brought to version 14, and one of
+//! another user or any other schema version is refused.
 //!
 //! Oracle: the records written. The database is the store's own format,
 //! with no outside source; what it must do is give back what it was given.
@@ -468,7 +468,7 @@ fn another_users_store_and_another_schema_are_refused() {
     drop(connection);
     // An older store than version 12 (§7.10: none is converted) and a
     // newer one.
-    for other in [SCHEMA_VERSION - 2, SCHEMA_VERSION + 1] {
+    for other in [11, SCHEMA_VERSION + 1] {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute(
@@ -508,8 +508,9 @@ INSERT INTO people (key, user, record) VALUES ('P1', 'mimi://a.example/u/alice',
 ";
 
 /// Bead mimid-7n7n.10.5: a store of version 12 opens, is brought to
-/// version 13 with an empty `clients` table, reads back its records,
-/// and saves Client records from then on.
+/// version 14 with an empty `clients` table and empty self-state tables
+/// (bead mimid-7n7n.23.4), reads back its records, and saves Client
+/// records from then on.
 #[test]
 fn a_version_12_store_opens_and_gains_the_clients_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -533,8 +534,9 @@ fn a_version_12_store_opens_and_gains_the_clients_table() {
         )
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     drop(connection);
+    assert!(db.load_self_state().unwrap().is_empty());
 
     let client = state().clients.into_values().next().unwrap();
     read.clients.insert(client.key.clone(), client);
@@ -542,9 +544,42 @@ fn a_version_12_store_opens_and_gains_the_clients_table() {
     // leaves out (`ext`, `tombstoneGeneration`).
     assert_eq!(db.save(&read).unwrap(), 3);
     drop(db);
-    // Opened again it is version 13 already, and reads the client back.
+    // Opened again it is version 14 already, and reads the client back.
     let again = database_at(&path).load(BOB).unwrap().unwrap();
     assert_eq!(again, read);
+}
+
+/// Bead mimid-7n7n.23.4: a store of version 13 (version 12's tables and
+/// `clients`) opens, is brought to version 14 with empty self-state
+/// tables, and keeps its records.
+#[test]
+fn a_version_13_store_opens_and_gains_the_self_state_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.sqlite");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute_batch(SCHEMA_12).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL,
+                                   record TEXT NOT NULL);
+             UPDATE schema_version SET version = 13 WHERE part = 'store';",
+        )
+        .unwrap();
+    drop(connection);
+
+    let mut db = Database::open(&path).unwrap();
+    let read = db.load(BOB).unwrap().expect("the old store");
+    assert_eq!(read.next_seq, 3);
+    assert!(db.load_self_state().unwrap().is_empty());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE part = 'store'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
 }
 
 fn database_at(path: &std::path::Path) -> Database {
