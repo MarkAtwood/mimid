@@ -44,9 +44,11 @@
 //! - **members**: the room's participant list, mirrored at each `sync`.
 //!   The owner's entry is the accountId; every other participant is a
 //!   ChatContact whose `identity` and `login` are its MIMI user URI, made
-//!   when first seen (§Senders). A participant whose room role is named
-//!   "admin" is `admin`, any other `member`, and a banned one (role 1,
-//!   "banned") is not listed.
+//!   when first seen (§Senders). A participant whose room role holds a
+//!   moderation capability (canKick, canRemoveParticipant, canBan,
+//!   canUnban or canChangeUserRole), whatever it is named, is `admin`,
+//!   any other `member`, and a banned one (role 1, "banned") is not
+//!   listed (decision mimid-1wgh.203).
 //! - **Moderation** ([`moderate`]; draft-atwood-jmap-chat-mimi-00
 //!   §Moderation, decision mimid-1wgh.62): `ChatBan/set` create and
 //!   destroy ban and unban a member of a room-bound Chat through the
@@ -224,8 +226,10 @@
 //! - On a room-bound Chat, `name`, `description` and `avatarBlobId` are
 //!   `forbidden` (§Chat.roomId). Roles map only to "admin" and "member",
 //!   the room's roles of those names (draft-atwood-jmap-chat-mimi-00
-//!   §Moderation); other roles of a room show
-//!   as `member`, and the owner's own role cannot be changed.
+//!   §Moderation), or in a room without one so named its one moderating
+//!   role, or its one other role that may send (decision mimid-1wgh.203
+//!   item 6); other roles of a room show as `admin` or `member` by their
+//!   capabilities, and the owner's own role cannot be changed.
 //! - The account's limits are what the agent takes: `text/plain` only,
 //!   at most `MAX_TEXT_LEN` octets, no threads, and attachments only with
 //!   a blob store. A `bodyType` other than `text/plain` is

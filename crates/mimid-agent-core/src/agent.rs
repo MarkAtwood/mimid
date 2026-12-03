@@ -3662,6 +3662,28 @@ impl Agent {
             .unwrap_or_default())
     }
 
+    /// The capabilities of each role of an active room's `roles_list`
+    /// (room-policy-04 §3 `role_capabilities`) as (`role_index`,
+    /// capabilities); empty as [`Agent::roles`] is.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn role_capabilities(&self, room: &str) -> Result<Vec<(u32, Vec<Capability>)>, AgentError> {
+        Ok(self
+            .member(room)?
+            .component(ROLES_LIST)
+            .and_then(|data| RoleData::tls_deserialize_exact(data).ok())
+            .map(|roles| {
+                roles
+                    .roles
+                    .into_iter()
+                    .map(|r| (r.role_index, r.role_capabilities))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     /// The index of `room`'s role named "member", matched octet for octet
     /// against `role_name` in its `roles_list` (draft-atwood-jmap-chat-mimi-00
     /// §Moderation; clean-room finding C8): the role this agent gives the

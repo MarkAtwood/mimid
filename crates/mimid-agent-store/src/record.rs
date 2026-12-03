@@ -25,6 +25,7 @@
 
 use std::collections::BTreeMap;
 
+use mimi_room_policy::{BANNED_ROLE_INDEX, Capability};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::content::BodyType;
@@ -139,6 +140,15 @@ pub struct Room {
     /// The room's role names by index.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_names: BTreeMap<u32, String>,
+    /// The room's role capabilities by role index: each role's
+    /// room-policy-04 §3 `role_capabilities`, as their §10.2 registry
+    /// values. What a participant may do is read from here, not from the
+    /// role's name ([`Room::is_moderator`], [`Room::may_send`]; decision
+    /// mimid-1wgh.203). Empty for a room without a `roles_list`, and in a
+    /// record written before they were kept, which a sync fills from the
+    /// group of an active room.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub role_capabilities: BTreeMap<u32, Vec<u16>>,
     /// The user's local expiry policy for the room, in seconds
     /// (draft-atwood-jmap-chat-00 §Chat `messageExpirySeconds`): a
     /// message older than this, counted from its arrival here
@@ -195,13 +205,85 @@ impl Room {
             .collect()
     }
 
-    /// Whether `participant` holds the role named "banned".
-    fn is_banned(&self, participant: &Participant) -> bool {
-        participant
-            .role
-            .and_then(|r| self.role_names.get(&r))
-            .is_some_and(|name| name == "banned")
+    /// Whether `participant` is banned: holds role 1, and role 1 is named
+    /// "banned" (room-policy-04 §8.1.3 fixes both). A role named "banned"
+    /// at another index is an ordinary role.
+    #[must_use]
+    pub fn is_banned(&self, participant: &Participant) -> bool {
+        participant.role == Some(BANNED_ROLE_INDEX)
+            && self
+                .role_names
+                .get(&BANNED_ROLE_INDEX)
+                .is_some_and(|name| name == "banned")
     }
+
+    /// Whether `participant`'s role holds any of the capabilities in
+    /// [`MODERATION`] (room-policy-04 §8.1.2, §8.1.3): who an IRC channel
+    /// operator or a JMAP Chat admin is (decision mimid-1wgh.203 item 3).
+    /// Never a banned participant. A record without
+    /// [`Room::role_capabilities`] goes by the role's name, "admin", as
+    /// before they were kept.
+    #[must_use]
+    pub fn is_moderator(&self, participant: &Participant) -> bool {
+        let Some(role) = participant.role else {
+            return false;
+        };
+        if self.is_banned(participant) {
+            return false;
+        }
+        if self.role_capabilities.is_empty() {
+            return self.role_names.get(&role).is_some_and(|n| n == "admin");
+        }
+        self.role_capabilities
+            .get(&role)
+            .is_some_and(|caps| is_moderation(caps))
+    }
+
+    /// Whether `user` may send messages to the room: their role holds
+    /// `canSendMessage` (room-policy-04 §8.3). A front end can show a
+    /// room the user may only read, and refuse at once a send the hub
+    /// would refuse (decision mimid-1wgh.203 items 4 and 5). A banned
+    /// user may not. True when it cannot be told: a room without a
+    /// `roles_list`, a record without [`Room::role_capabilities`], or a
+    /// user who is not listed or whose role is not known yet; the hub
+    /// decides then.
+    #[must_use]
+    pub fn may_send(&self, user: &str) -> bool {
+        let Some(participant) = self.participants.iter().find(|p| p.user == user) else {
+            return true;
+        };
+        if self.is_banned(participant) {
+            return false;
+        }
+        let Some(role) = participant.role else {
+            return true;
+        };
+        if self.role_capabilities.is_empty() {
+            return true;
+        }
+        self.role_capabilities
+            .get(&role)
+            .is_some_and(|caps| caps.contains(&Capability::CAN_SEND_MESSAGE.0))
+    }
+}
+
+/// The capabilities any one of which makes a role's holders moderators
+/// ([`Room::is_moderator`]): what an IRC channel operator can do, KICK,
+/// `+b` and `+o` (room-policy-04 §8.1.2, §8.1.3; decision mimid-1wgh.203
+/// item 3).
+pub const MODERATION: [Capability; 5] = [
+    Capability::CAN_KICK,
+    Capability::CAN_REMOVE_PARTICIPANT,
+    Capability::CAN_BAN,
+    Capability::CAN_UN_BAN,
+    Capability::CAN_CHANGE_USER_ROLE,
+];
+
+/// Whether `capabilities`, room-policy-04 §10.2 values, hold any of
+/// [`MODERATION`].
+#[must_use]
+pub fn is_moderation(capabilities: &[u16]) -> bool {
+    MODERATION.iter().any(|c| capabilities.contains(&c.0))
 }
 
 /// A change of a room's subject: the Commit that made it.
@@ -917,4 +999,102 @@ pub struct Invite {
     pub parent: Option<String>,
     /// The invite policy refused it.
     pub refused: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODERATOR: &str = "mimi://a.example/u/moderator";
+    const READER: &str = "mimi://a.example/u/reader";
+    const MEMBER: &str = "mimi://a.example/u/member";
+    const BANNED: &str = "mimi://a.example/u/banned";
+    const FIGUREHEAD: &str = "mimi://a.example/u/figurehead";
+    const NAMED_BANNED: &str = "mimi://a.example/u/named-banned";
+
+    /// Roles 1 "banned", 2 "member", 3 "moderator" (canKick, canBan),
+    /// 4 "reader", 5 "admin" (no moderation), 6 "banned" (not index 1),
+    /// one participant in each. canBan 0x000a, canKick 0x000c,
+    /// canSendMessage 0x0100, canReceiveMessage 0x0101 (room-policy-04
+    /// §10.2).
+    fn room() -> Room {
+        serde_json::from_value(serde_json::json!({
+            "key": "R", "uri": "mimi://a.example/r/x", "status": "active",
+            "participants": [
+                {"user": BANNED, "role": 1},
+                {"user": MEMBER, "role": 2},
+                {"user": MODERATOR, "role": 3},
+                {"user": READER, "role": 4},
+                {"user": FIGUREHEAD, "role": 5},
+                {"user": NAMED_BANNED, "role": 6},
+            ],
+            "roleNames": {"1": "banned", "2": "member", "3": "moderator",
+                          "4": "reader", "5": "admin", "6": "banned"},
+            "roleCapabilities": {"1": [], "2": [256, 257], "3": [10, 12, 256, 257],
+                                 "4": [257], "5": [256, 257], "6": [256, 257]},
+        }))
+        .unwrap()
+    }
+
+    fn participant<'a>(room: &'a Room, user: &str) -> &'a Participant {
+        room.participants.iter().find(|p| p.user == user).unwrap()
+    }
+
+    /// Oracle: room-policy-04 §8.1.2, §8.1.3 and §8.3 by hand (bug
+    /// mimid-7n7n.13).
+    #[test]
+    fn authority_is_read_from_capabilities() {
+        let room = room();
+        let moderators: Vec<&str> = room
+            .participants
+            .iter()
+            .filter(|p| room.is_moderator(p))
+            .map(|p| p.user.as_str())
+            .collect();
+        assert_eq!(moderators, [MODERATOR]);
+        let banned: Vec<&str> = room
+            .participants
+            .iter()
+            .filter(|p| room.is_banned(p))
+            .map(|p| p.user.as_str())
+            .collect();
+        assert_eq!(banned, [BANNED]);
+        for (user, may) in [
+            (BANNED, false),
+            (MEMBER, true),
+            (MODERATOR, true),
+            (READER, false),
+            (FIGUREHEAD, true),
+            (NAMED_BANNED, true),
+            ("mimi://a.example/u/stranger", true),
+        ] {
+            assert_eq!(room.may_send(user), may, "{user}");
+        }
+        assert_eq!(room.others(MODERATOR).len(), 4);
+    }
+
+    /// Role 1 under another name is not the banned role (§8.1.3: "the
+    /// role needs to exist exactly as described").
+    #[test]
+    fn role_one_is_banned_only_by_that_name() {
+        let mut room = room();
+        room.role_names.insert(1, "guest".to_owned());
+        assert!(!room.is_banned(participant(&room, BANNED)));
+    }
+
+    /// A record from before role capabilities were kept: authority by
+    /// name, as it was, and everyone not banned may send (decision
+    /// mimid-1wgh.203 item 1).
+    #[test]
+    fn a_record_without_capabilities_goes_by_names() {
+        let mut room = room();
+        room.role_capabilities.clear();
+        let text = serde_json::to_value(&room).unwrap();
+        assert!(text.get("roleCapabilities").is_none(), "{text}");
+        let room: Room = serde_json::from_value(text).unwrap();
+        assert!(room.is_moderator(participant(&room, FIGUREHEAD)));
+        assert!(!room.is_moderator(participant(&room, MODERATOR)));
+        assert!(room.may_send(READER));
+        assert!(!room.may_send(BANNED));
+    }
 }

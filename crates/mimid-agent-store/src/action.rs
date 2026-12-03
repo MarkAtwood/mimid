@@ -72,7 +72,7 @@ use crate::content::BodyType;
 use crate::convert::{message_ref, sender_msg_id};
 use crate::record::{
     Attachment, Ban, Call, Deletion, Delivery, Key, Message, MessageExpiry, Octets, Person,
-    Reaction, ReadPosition, Reply, Room, RoomStatus as Status, Sender,
+    Reaction, ReadPosition, Reply, Room, RoomStatus as Status, Sender, is_moderation,
 };
 use crate::state::RemovedRoom;
 use crate::store::Store;
@@ -131,7 +131,9 @@ pub enum ActionError {
     /// The store holds no message of this key.
     #[error("no message {0}")]
     NoSuchMessage(Key),
-    /// A role change to admin in a room with no role named "admin".
+    /// A role change to admin in a room with no role named "admin" and
+    /// not exactly one role holding a moderation capability
+    /// ([`Role::Admin`]).
     #[error("the room has no admin role")]
     NoAdminRole,
     /// A role change of the user themselves.
@@ -208,15 +210,58 @@ impl ActionError {
     }
 }
 
-/// A role a user can be given in a room.
+/// A role a user can be given in a room: draft-atwood-jmap-chat-mimi-00
+/// §Moderation's "admin" and "member", which IRC's `+o` and `-o` give too
+/// (decision mimid-1wgh.203 item 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Role {
-    /// The room's role named "admin".
+    /// The room's role named "admin"; in a room without one, its one
+    /// role that holds a moderation capability ([`crate::record::MODERATION`]).
     Admin,
-    /// The room's role named "member" (draft-atwood-jmap-chat-mimi-00
-    /// §Moderation; `Agent::member_role`).
+    /// The room's role named "member" (`Agent::member_role`); in a room
+    /// with roles but none so named, its one role that holds
+    /// `canSendMessage` and no moderation capability.
     Member,
+}
+
+impl Role {
+    /// The index of the role this stands for among `roles`, by name and
+    /// then by capability (decision mimid-1wgh.203 item 6); `None` if no
+    /// role is named so and none or more than one fits by capability.
+    /// Roles 0 and 1 (room-policy-04 §3, §8.1.3) are never chosen by
+    /// capability.
+    pub(crate) fn index_in(self, roles: &RoomRoles) -> Option<u32> {
+        let name = match self {
+            Self::Admin => "admin",
+            Self::Member => "member",
+        };
+        // Octet for octet (draft-atwood-jmap-chat-mimi-00 §Moderation).
+        if let Some((index, _)) = roles
+            .names
+            .iter()
+            .find(|(_, n)| n.as_bytes() == name.as_bytes())
+        {
+            return Some(*index);
+        }
+        let send = mimi_room_policy::Capability::CAN_SEND_MESSAGE.0;
+        let mut fits = roles
+            .capabilities
+            .iter()
+            .filter(|(index, caps)| {
+                *index != 0
+                    && *index != mimi_room_policy::BANNED_ROLE_INDEX
+                    && match self {
+                        Self::Admin => is_moderation(caps),
+                        Self::Member => !is_moderation(caps) && caps.contains(&send),
+                    }
+            })
+            .map(|(index, _)| *index);
+        match (fits.next(), fits.next()) {
+            (Some(index), None) => Some(index),
+            _ => None,
+        }
+    }
 }
 
 /// Changes to a room's participants, made in this order: invites,
@@ -391,16 +436,15 @@ impl Store {
             .ok_or_else(|| ActionError::NoSuchRoom(key.to_owned()))
     }
 
-    /// Sets the participants, role indexes and role names of room `key`
-    /// from the agent, if it is in the room.
+    /// Sets the participants, role indexes, role names and role
+    /// capabilities of room `key` from the agent, if it is in the room.
     fn refresh_participants(&self, agent: &mimid_agent_core::Agent, key: &str, uri: &str) {
         let Ok(participants) = agent.participants(uri) else {
             return;
         };
         let roles = RoomRoles::of(agent, uri);
         if let Some(room) = self.state().rooms.get_mut(key) {
-            room.participants = roles.participants(&participants);
-            room.role_names = roles.names();
+            roles.apply(room, &participants);
         }
     }
 
@@ -484,6 +528,7 @@ impl Store {
             status: Status::Active,
             participants: roles.participants(&participants),
             role_names: roles.names(),
+            role_capabilities: roles.capabilities(),
             message_expiry_seconds: None,
             direct,
             parent,
@@ -856,14 +901,11 @@ impl Store {
                 agent.remove(&uri, user).await?;
             }
             for (user, role) in &changes.roles {
-                let index = match role {
-                    Role::Admin => agent
-                        .roles(&uri)?
-                        .into_iter()
-                        .find(|(_, name)| name == "admin")
-                        .map(|(index, _)| index)
-                        .ok_or(ActionError::NoAdminRole)?,
-                    Role::Member => agent.member_role(&uri)?,
+                let index = match (role, role.index_in(&RoomRoles::of(&agent, &uri))) {
+                    (_, Some(index)) => index,
+                    (Role::Admin, None) => return Err(ActionError::NoAdminRole),
+                    // An open room's member role, or the agent's error.
+                    (Role::Member, None) => agent.member_role(&uri)?,
                 };
                 agent.change_role(&uri, user, index).await?;
             }
@@ -2066,5 +2108,57 @@ impl Store {
         // The next save, the sync's, publishes the change.
         self.want_sync();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// canBan 0x000a, canKick 0x000c, canSendMessage 0x0100,
+    /// canReceiveMessage 0x0101 (room-policy-04 §10.2).
+    fn roles(roles: &[(u32, &str, &[u16])]) -> RoomRoles {
+        RoomRoles {
+            participants: Vec::new(),
+            names: roles
+                .iter()
+                .map(|(i, n, _)| (*i, (*n).to_owned()))
+                .collect(),
+            capabilities: roles.iter().map(|(i, _, c)| (*i, c.to_vec())).collect(),
+        }
+    }
+
+    /// Oracle: decision mimid-1wgh.203 item 6 by hand: the names of
+    /// draft-atwood-jmap-chat-mimi-00 §Moderation first, then the one
+    /// role that fits by capability, never role 0 or 1.
+    #[test]
+    fn roles_are_chosen_by_name_then_by_capability() {
+        let named = roles(&[
+            (1, "banned", &[]),
+            (2, "member", &[256, 257]),
+            (3, "admin", &[256]),
+            (4, "moderator", &[10, 12, 256]),
+        ]);
+        assert_eq!(Role::Admin.index_in(&named), Some(3));
+        assert_eq!(Role::Member.index_in(&named), Some(2));
+
+        let other = roles(&[
+            (1, "banned", &[10]),
+            (3, "moderator", &[10, 12, 256]),
+            (4, "reader", &[257]),
+            (5, "participant", &[256, 257]),
+        ]);
+        assert_eq!(Role::Admin.index_in(&other), Some(3));
+        assert_eq!(Role::Member.index_in(&other), Some(5));
+
+        let two = roles(&[
+            (3, "moderator", &[10]),
+            (4, "bouncer", &[12]),
+            (5, "a", &[256]),
+            (6, "b", &[256]),
+        ]);
+        assert_eq!(Role::Admin.index_in(&two), None);
+        assert_eq!(Role::Member.index_in(&two), None);
+        assert_eq!(Role::Member.index_in(&roles(&[])), None);
     }
 }

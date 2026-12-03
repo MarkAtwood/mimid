@@ -100,6 +100,7 @@ fn state() -> State {
             },
         ],
         role_names: BTreeMap::from([(1, "banned".to_owned()), (2, "member".to_owned())]),
+        role_capabilities: BTreeMap::from([(1, vec![]), (2, vec![0x0100, 0x0101])]),
         message_expiry_seconds: Some(86_400),
         direct: true,
         parent: None,
