@@ -22,7 +22,8 @@ use mimi_mls::wire::{
 };
 use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{
-    CALL_ROOM, FRANK_AAD, FRANKING_AGENT, MEDIA_KEYS, PARTICIPANT_LIST, ROOM_METADATA,
+    CALL_ROOM, FRANK_AAD, FRANKING_AGENT, MEDIA_KEYS, MIMID_SELF_ROOM, PARTICIPANT_LIST,
+    ROOM_METADATA,
 };
 use mimi_protocol::{
     AbuseReport, AbuseType, AbusiveMessage, ClientKeyMaterial, FanoutEvent, FanoutMessage, Frank,
@@ -101,6 +102,9 @@ const BANNED_ROLE_NAME: &str = "banned";
 /// clean-room finding C8): the role a member has is the room's role of
 /// this name, matched octet for octet.
 const MEMBER_ROLE_NAME: &str = "member";
+/// The role of a self room's one user, 2 "self" in [`self_roles`]
+/// (decision mimid-1wgh.230).
+const SELF_ROLE_NAME: &str = "self";
 /// The longest text sent as one message, in octets. INVENTED, NOT FROM
 /// SPEC.
 pub const MAX_TEXT_LEN: usize = 16 * 1024;
@@ -192,6 +196,20 @@ pub struct HostOptions {
     /// ([`InviteDetails::call`], [`Agent::is_call_room`]). Only with
     /// [`HostOptions::parent`]: a call belongs to a chat.
     pub call: bool,
+    /// The user's self room, where its own devices share user-level state
+    /// (docs/design/self-room.md §3; decisions mimid-1wgh.229,
+    /// mimid-1wgh.230): room-policy-04 §5 with `max_users` 1 and not
+    /// `fixed_membership`, the creator in role 2 "self",
+    /// which holds no capability that adds a user, lets one leave or
+    /// changes a role. No `room_metadata`, no `franking_agent` and no
+    /// history policy. The GroupContext carries the
+    /// `mimi_protocol::component_id::MIMID_SELF_ROOM` marker, which only
+    /// this group's own leaf lists, not the identity's KeyPackages
+    /// (self-room.md §3.4). [`crate::self_room`] recognizes the room.
+    ///
+    /// Only with every other option at its [`HostOptions::self_room`]
+    /// value. A hub that requires franking refuses to host it.
+    pub self_room: bool,
 }
 
 impl HostOptions {
@@ -206,6 +224,7 @@ impl HostOptions {
             direct: false,
             parent: None,
             call: false,
+            self_room: false,
         }
     }
 
@@ -235,6 +254,16 @@ impl HostOptions {
     pub fn direct() -> Self {
         Self {
             direct: true,
+            ..Self::named("")
+        }
+    }
+
+    /// The user's self room ([`HostOptions::self_room`]): no name and no
+    /// metadata.
+    pub fn self_room() -> Self {
+        Self {
+            metadata: false,
+            self_room: true,
             ..Self::named("")
         }
     }
@@ -2171,6 +2200,13 @@ impl Agent {
                 "a call's room is a parent-dependent room; it needs a parent".to_owned(),
             ));
         }
+        // self-room.md §3.3: one policy, no metadata; anything else would
+        // make a room that crate::self_room does not recognize.
+        if options.self_room && *options != HostOptions::self_room() {
+            return Err(AgentError::Invalid(
+                "a self room takes no name, metadata, roles, parent or other kind".to_owned(),
+            ));
+        }
         if let Some(parent) = &options.parent {
             if options.open {
                 return Err(AgentError::Invalid(
@@ -2202,7 +2238,9 @@ impl Agent {
         );
         let group_id = random::<16>()?.to_vec();
         let sender = self.provider.hub_sender()?;
-        let mut components: Vec<(u16, Vec<u8>)> = if options.open {
+        let mut components: Vec<(u16, Vec<u8>)> = if options.self_room {
+            self_room_components(&self.me)?
+        } else if options.open {
             vec![
                 (APP_COMPONENTS, vec![0x02, 0x00, 0x22]),
                 // An open room has no roles_list: any non-zero role.
@@ -2294,8 +2332,21 @@ impl Agent {
         // is synchronous, so the transaction closes before Room/create.
         let timed = crate::latency::MLS_CREATE_GROUP.start();
         let (member, group_info, tree) = self.in_transaction(|agent| {
-            let mut member = Member::create(&agent.identity, &group_id, &senders, &components)
-                .map_err(|e| AgentError::mls("creating the MLS group", e))?;
+            // self-room.md §3.4: the marker is required of every leaf in
+            // this group, and listed in this group's leaf alone.
+            let leaf_components: &[u16] = if options.self_room {
+                &[MIMID_SELF_ROOM]
+            } else {
+                &[]
+            };
+            let mut member = Member::create_with_leaf_components(
+                &agent.identity,
+                &group_id,
+                &senders,
+                &components,
+                leaf_components,
+            )
+            .map_err(|e| AgentError::mls("creating the MLS group", e))?;
             #[cfg(feature = "fail-points")]
             agent.fail_at(FailPoint::FirstCommit)?;
             let bundle = member
@@ -4198,6 +4249,40 @@ impl Agent {
     /// [`AgentError::NoSuchRoom`].
     pub fn is_call_room(&self, room: &str) -> Result<bool, AgentError> {
         Ok(self.member(room)?.component(CALL_ROOM).is_some())
+    }
+
+    /// Whether `room` is this user's self room ([`HostOptions::self_room`]):
+    /// `Ok(())` if it meets the four conditions of decision
+    /// mimid-1wgh.229 now, else the first it fails ([`crate::self_room`]).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn self_room_check(
+        &self,
+        room: &str,
+    ) -> Result<Result<(), crate::self_room::NotSelfRoom>, AgentError> {
+        let member = self.member(room)?;
+        let leaves = match self.leaf_cache.get(room, member) {
+            Some(cached) => cached.leaves.clone(),
+            None => member.leaves(&self.identity).into(),
+        };
+        let facts = crate::self_room::Facts::of(member, &leaves);
+        Ok(crate::self_room::recognize(
+            &facts,
+            self.me.as_bytes(),
+            self.did_webvh_scid(),
+        ))
+    }
+
+    /// Whether `room` is this user's self room: [`Agent::self_room_check`]
+    /// passes.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn is_self_room(&self, room: &str) -> Result<bool, AgentError> {
+        Ok(self.self_room_check(room)?.is_ok())
     }
 
     /// The `base_room_policy` of an active room, `None` if it has none or
@@ -6845,6 +6930,81 @@ fn direct_roles() -> RoleData {
                     Capability::CAN_REPLY_TO_MESSAGE,
                     Capability::CAN_REACT_TO_MESSAGE,
                     Capability::CAN_REPORT_ABUSE,
+                ],
+            ),
+        ],
+    }
+}
+
+/// The GroupContext components of a self room ([`HostOptions::self_room`])
+/// whose one user is `me` (docs/design/self-room.md §3.3, §3.4):
+/// `app_components` listing `participant_list`, `roles_list`,
+/// `base_room_policy` and `mimid_self_room`, then each of them in id
+/// order. The marker is required like the rest (mls-extensions-11 §5).
+pub(crate) fn self_room_components(me: &str) -> Result<Vec<(u16, Vec<u8>)>, AgentError> {
+    Ok(vec![
+        (
+            APP_COMPONENTS,
+            vec![0x08, 0x00, 0x22, 0x00, 0x25, 0x00, 0x27, 0xf0, 0x23],
+        ),
+        (PARTICIPANT_LIST, participant_list(me, ROLE)?),
+        (ROLES_LIST, encode(&self_roles())?),
+        (BASE_ROOM_POLICY, encode(&self_base_policy())?),
+        // decision mimid-1wgh.229: set once here, never updated.
+        (
+            MIMID_SELF_ROOM,
+            encode(&mimi_protocol::MimidSelfRoom::new())?,
+        ),
+    ])
+}
+
+/// The base_room_policy of a self room ([`HostOptions::self_room`];
+/// docs/design/self-room.md §3.3, decision mimid-1wgh.230): not
+/// `fixed_membership`, so it does not take the one fixed-membership room
+/// the set {user} may have (room-policy-04 §5); `max_users` 1, which with
+/// [`self_roles`] keeps the membership fixed; otherwise as
+/// [`default_base_policy`]: several devices, no `max_clients`, no
+/// pseudonyms, persistent, not discoverable.
+fn self_base_policy() -> BaseRoomPolicy {
+    BaseRoomPolicy {
+        fixed_membership: Bool::False,
+        max_users: Some(1),
+        ..default_base_policy()
+    }
+}
+
+/// The roles of a self room ([`HostOptions::self_room`]; decision
+/// mimid-1wgh.230):
+///
+/// - 1 "banned", no capabilities, as in every mimid room;
+/// - 2 "self", the user's own: add and remove an own client (room-policy-04
+///   §8.1.1, §8.1.2), so its devices join and leave, and send and receive
+///   (§8.3). No `canAddParticipant`, `canOpenJoin`,
+///   `canJoinIfPreauthorized`, `canUseJoinCode`, `canRemoveSelf` or §8.1.3
+///   role change, and no role transitions.
+fn self_roles() -> RoleData {
+    let role = |role_index: u32, name: &str, role_capabilities: Vec<Capability>| Role {
+        role_index,
+        role_name: name.to_owned(),
+        role_description: String::new(),
+        role_capabilities,
+        minimum_participants_constraint: 0,
+        maximum_participants_constraint: None,
+        minimum_active_participants_constraint: 0,
+        maximum_active_participants_constraint: None,
+        authorized_role_changes: Vec::new(),
+    };
+    RoleData {
+        roles: vec![
+            role(BANNED_ROLE_INDEX, BANNED_ROLE_NAME, vec![]),
+            role(
+                ROLE,
+                SELF_ROLE_NAME,
+                vec![
+                    Capability::CAN_ADD_OWN_CLIENT,
+                    Capability::CAN_REMOVE_OWN_CLIENT,
+                    Capability::CAN_SEND_MESSAGE,
+                    Capability::CAN_RECEIVE_MESSAGE,
                 ],
             ),
         ],

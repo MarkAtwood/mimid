@@ -220,6 +220,7 @@ mod lock;
 pub mod media;
 mod outbox;
 mod provider;
+pub mod self_room;
 mod state;
 mod stream;
 pub mod uri;

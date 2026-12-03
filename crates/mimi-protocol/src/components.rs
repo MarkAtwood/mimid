@@ -2,7 +2,8 @@
 //! components mimid rooms carry: `participant_list` (protocol-07 §7.5),
 //! `room_metadata` (§7.6), `franking_agent` (§5.4.1) and the
 //! room-policy-04 `roles_list` (§3), `preauth_list` (§4) and
-//! `base_room_policy` (§5).
+//! `base_room_policy` (§5), and mimid's own `mimid_self_room` marker
+//! (docs/design/self-room.md §3.4; INVENTED, NOT FROM SPEC).
 //!
 //! mls-extensions-11 §4.7 hands the application, per component ID, the
 //! `update` fields of a commit's AppDataUpdate proposals in commit order;
@@ -29,7 +30,9 @@
 //!
 //! [`apply_commit_op`] wraps it as the `apply` function for every
 //! component a Commit updates (decision mimid-1wgh.6.53), adding
-//! `room_metadata` and `franking_agent`.
+//! `room_metadata` and `franking_agent`, and the logic of
+//! `mimid_self_room`, which the creator sets once (mls-extensions-11 §4.6)
+//! and which no update or remove may change (decision mimid-1wgh.243).
 //!
 //! # Limitations
 //!
@@ -47,7 +50,10 @@
 //!   mimid-1wgh.64, mimid-1wgh.6.42).
 //! - AppDataUpdates for components other than these six and the
 //!   [`MLS_BUILT_IN`] ones are invalid, including the room-policy-04 §6
-//!   and §7 components (decision mimid-1wgh.6.53).
+//!   and §7 components (decision mimid-1wgh.6.53). `mimid_self_room` is
+//!   not among the six: [`is_known_component`] does not accept it, so a
+//!   hub refuses a standalone AppDataUpdate naming it as it refuses any
+//!   unknown component's.
 
 use std::collections::HashSet;
 
@@ -56,7 +62,7 @@ use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ComponentID, PREAUTH_LIST
 use mimi_room_policy::{BaseRoomPolicy, PreAuthData, RoleData};
 use tls_codec::{Deserialize, Serialize};
 
-use crate::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
+use crate::component_id::{FRANKING_AGENT, MIMID_SELF_ROOM, PARTICIPANT_LIST, ROOM_METADATA};
 use crate::{
     FrankingAgentUpdate, ParticipantListData, ParticipantListUpdate, RoomMetaUpdate, UserRolePair,
 };
@@ -119,6 +125,12 @@ pub enum ComponentError {
     /// mimid-1wgh.6.53).
     #[error("component {0:#06x} is unknown")]
     UnknownComponent(ComponentID),
+    /// The component's data is set once, by the group's creator
+    /// (mls-extensions-11 §4.6), and its application logic calls every
+    /// update or remove of it invalid (§4.7): `mimid_self_room`
+    /// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.243).
+    #[error("component {0:#06x} cannot be changed")]
+    Immutable(ComponentID),
 }
 
 /// One user's participant-list change, from the role at the start of the
@@ -387,10 +399,15 @@ pub fn apply_updates(
 ///   (decision mimid-1wgh.6.42);
 /// - a `remove` of any of these components passes through; room policy
 ///   refuses it for the policy components;
+/// - `mimid_self_room` (docs/design/self-room.md §3.4) is set once by the
+///   creator, and an update or a remove of it is invalid (decision
+///   mimid-1wgh.243): either would make a self room of an ordinary room
+///   or an ordinary room of a self room;
 /// - every other component is unknown, and its AppDataUpdate is invalid.
 ///
 /// # Errors
 ///
+/// [`ComponentError::Immutable`] for `mimid_self_room`,
 /// [`ComponentError::UnknownComponent`] for any other component, and the
 /// errors of [`apply_updates`] or of decoding an update.
 pub fn apply_commit_op(
@@ -398,6 +415,11 @@ pub fn apply_commit_op(
     current: Option<&[u8]>,
     op: ComponentOp<'_>,
 ) -> Result<Option<Vec<u8>>, ComponentError> {
+    // mls-extensions-11 §4.7: "Applications can make more restrictive
+    // validity rules"; decision mimid-1wgh.243.
+    if component_id == MIMID_SELF_ROOM {
+        return Err(ComponentError::Immutable(component_id));
+    }
     if !is_known_component(component_id) {
         return Err(ComponentError::UnknownComponent(component_id));
     }

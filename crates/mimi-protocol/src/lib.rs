@@ -71,6 +71,11 @@
 //! - [`component_id::CALL_ROOM`] (0xF022), which marks a call's own room,
 //!   is INVENTED, NOT FROM SPEC (decision mimid-1wgh.205). Only mimid's
 //!   agents set or read it; a hub carries it unread.
+//! - [`component_id::MIMID_SELF_ROOM`] (0xF023) and its data
+//!   [`MimidSelfRoom`], which mark a user's self room, are INVENTED, NOT
+//!   FROM SPEC (decision mimid-1wgh.229). Only mimid's agents set or read
+//!   them; a hub carries them unread, and no AppDataUpdate may change them
+//!   (decision mimid-1wgh.243).
 //! - MLS structures come from [`mimi_mls::wire`], which cannot decode a
 //!   SemiPrivateMessage. A [`HandshakeBundle`] or [`FanoutMessage`] whose
 //!   handshake is a SemiPrivateMessage, which §5.3 and §5.5 allow, is
@@ -179,6 +184,7 @@ mod identifier;
 mod identifier_uri;
 mod key_material;
 mod notify;
+mod self_room;
 mod submit;
 mod update;
 mod uri_template;
@@ -219,6 +225,7 @@ pub use key_material::{
     KeyMaterialRequestTbs, KeyMaterialResponse, KeyMaterialUserCode,
 };
 pub use notify::{FanoutEvent, FanoutMessage, NotifyRequest};
+pub use self_room::MimidSelfRoom;
 pub use serde_json;
 pub use submit::{SubmitMessageRequest, SubmitMessageResponse, SubmitResponseCode, SubmitResult};
 pub use tls_codec;
@@ -285,6 +292,21 @@ pub mod component_id {
     /// every member (mls-extensions-11 §5), so a client that does not
     /// list this one cannot join a call room.
     pub const CALL_ROOM: u16 = 0xf022;
+    /// `mimid_self_room`, the GroupContext component that marks the room a
+    /// user's own devices share their user-level state in, carrying
+    /// [`MimidSelfRoom`](crate::MimidSelfRoom) (docs/design/self-room.md
+    /// §3.4). The creator sets it in the first GroupContext
+    /// (mls-extensions-11 §4.6) and nothing changes it
+    /// ([`components::apply_commit_op`](crate::components::apply_commit_op)).
+    ///
+    /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.229): a value in the
+    /// private-use range 0x8000 to 0xFFFF of mls-extensions-11 §7.5.
+    /// Nothing outside mimid needs it, so no draft asks IANA for one. Only
+    /// the self room's leaves list it, not every leaf: a GroupContext
+    /// component is required of every member (§5), and a device lists it
+    /// in that one group's leaf alone
+    /// (`mimi_mls::member::Member::create_with_leaf_components`).
+    pub const MIMID_SELF_ROOM: u16 = 0xf023;
 }
 
 /// End-to-end protocol selector (protocol-07 §5).
