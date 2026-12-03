@@ -18,6 +18,9 @@
 //!   [`RECHECK_SECONDS`] while it receives, so a certificate that expires in
 //!   a quiet room is reported too.
 //!
+//! Each check's result is kept per room and leaf until the next, as the
+//! leaf's [`crate::SenderBinding`] (module [`crate::binding`]).
+//!
 //! A leaf whose end entity is not bound to its key is never kept: mimi-mls
 //! refuses it (RFC 9420 §5.3's MUST; decision mimid-1wgh.190).
 //!
@@ -36,48 +39,112 @@
 //! - The anchors are read when the daemon starts; a change needs a
 //!   restart.
 
+use std::collections::BTreeMap;
+
 use mimi_mls::Identity;
 use mimi_mls::member::Member;
+use mimi_mls::x509::ChainProblem;
 pub use mimi_mls::x509::TrustStore;
 
 use crate::Event;
+use crate::binding::SenderBinding;
 
 /// The longest the agent goes, while receiving, without checking its
 /// rooms' `x509` leaves again. INVENTED, NOT FROM SPEC.
 pub const RECHECK_SECONDS: u64 = 60 * 60;
 
-/// The [`Event::CertificateUnverified`] of every `x509` leaf of `member`'s
-/// group, other than this device's own, whose chain does not validate
-/// against `identity`'s anchors at `now` (seconds since the UNIX epoch).
-/// None for an identity without anchors.
-pub(crate) fn certificate_events(
-    room: &str,
+/// One `x509` leaf's last check, which the agent keeps per room and leaf
+/// (module [`crate::binding`]) so a message costs no chain validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LeafCheck {
+    /// The user URI its end entity presents, unverified unless `problem`
+    /// is `None`.
+    user: Option<String>,
+    /// The SHA-256 of its end-entity certificate's DER, lowercase hex.
+    certificate: String,
+    /// Whether it failed for an expired certificate, and why it failed;
+    /// `None` if it validated.
+    problem: Option<(bool, String)>,
+}
+
+impl LeafCheck {
+    pub(crate) fn new(
+        user: Option<String>,
+        end_entity_sha256: [u8; 32],
+        problem: Option<&ChainProblem>,
+    ) -> Self {
+        Self {
+            user,
+            certificate: hex::encode(end_entity_sha256),
+            problem: problem.map(|problem| {
+                (
+                    matches!(problem, ChainProblem::Expired { .. }),
+                    problem.to_string(),
+                )
+            }),
+        }
+    }
+
+    /// The leaf's binding as of this check.
+    pub(crate) fn binding(&self) -> SenderBinding {
+        match &self.problem {
+            None => SenderBinding::X509 {
+                certificate: self.certificate.clone(),
+            },
+            Some((expired, problem)) => SenderBinding::X509Unverified {
+                certificate: self.certificate.clone(),
+                expired: *expired,
+                problem: problem.clone(),
+            },
+        }
+    }
+}
+
+/// The check of every `x509` leaf of `member`'s group, other than this
+/// device's own, against `identity`'s anchors at `now` (seconds since the
+/// UNIX epoch), by leaf index. Empty for an identity without anchors,
+/// whose leaves do not list `x509`, so that no leaf of its groups can
+/// carry one (RFC 9420 §7.2: a leaf's credential type is one every member
+/// supports).
+pub(crate) fn check_leaves(
     member: &Member,
     identity: &Identity,
     now: u64,
-) -> Vec<Event> {
+) -> BTreeMap<u32, LeafCheck> {
     let Some(trust) = identity.x509_trust() else {
-        return Vec::new();
+        return BTreeMap::new();
     };
     let own = member.own_leaf_index();
     member
         .x509_members(trust, now)
         .into_iter()
         .filter(|leaf| leaf.leaf != own)
-        .filter_map(|leaf| {
-            let problem = leaf.problem?;
+        .map(|leaf| {
+            let check = LeafCheck::new(leaf.user, leaf.end_entity_sha256, leaf.problem.as_ref());
+            (leaf.leaf, check)
+        })
+        .collect()
+}
+
+/// The [`Event::CertificateUnverified`] of every leaf of `room` whose
+/// check, of `checks` ([`check_leaves`]), failed.
+pub(crate) fn certificate_events(room: &str, checks: &BTreeMap<u32, LeafCheck>) -> Vec<Event> {
+    checks
+        .iter()
+        .filter_map(|(leaf, check)| {
+            let (expired, problem) = check.problem.clone()?;
             tracing::warn!(
                 name: "x509_certificate_unverified",
-                leaf = leaf.leaf,
+                leaf = *leaf,
                 problem = %problem,
                 "a member's X.509 certificate does not validate; the member stays"
             );
             Some(Event::CertificateUnverified {
                 room: room.to_owned(),
-                user: leaf.user.unwrap_or_default(),
-                certificate: hex::encode(leaf.end_entity_sha256),
-                expired: matches!(problem, mimi_mls::x509::ChainProblem::Expired { .. }),
-                problem: problem.to_string(),
+                user: check.user.clone().unwrap_or_default(),
+                certificate: check.certificate.clone(),
+                expired,
+                problem,
             })
         })
         .collect()

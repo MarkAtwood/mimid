@@ -39,6 +39,7 @@ use mimi_room_policy::{
 };
 
 use crate::AgentError;
+use crate::binding::{LeafCache, RoomLeaves, SenderBinding, leaf_binding};
 use crate::call_signal::CallSignal;
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
 use crate::frank::{self, VerifiedFrank};
@@ -346,6 +347,17 @@ pub struct ReceivedMessage {
     /// The hub's frank, verified (protocol-07 §5.4.1.3), or `None` for an
     /// unfranked message in a room that does not require franking.
     pub frank: Option<VerifiedFrank>,
+    /// The sending leaf's SignaturePublicKey octets, without the length
+    /// prefix, read in the epoch the message was decrypted in: the device
+    /// that sent it (docs/design/identity-trust.md §4.1). Empty for a
+    /// message this device sent and for one journaled before this field
+    /// existed.
+    pub sender_key: Vec<u8>,
+    /// How the sending leaf's key was bound to `sender` when the message
+    /// was decrypted (docs/design/identity-trust.md §2.1, §4.1; decision
+    /// mimid-1wgh.207). `None` for a message this device sent and for one
+    /// journaled before this field existed.
+    pub sender_binding: Option<SenderBinding>,
 }
 
 impl ReceivedMessage {
@@ -873,6 +885,10 @@ pub struct Agent {
     /// in seconds since the UNIX epoch (module [`crate::x509`]). In memory
     /// only.
     x509_checked_at: u64,
+    /// Each room's leaves and `x509` checks at its current epoch, from
+    /// which a received message's sender binding is read (module
+    /// [`crate::binding`]). In memory only.
+    leaf_cache: LeafCache,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1022,6 +1038,7 @@ impl Agent {
             #[cfg(test)]
             fail_credential_commits: false,
             x509_checked_at: 0,
+            leaf_cache: LeafCache::default(),
         };
         agent.load_members();
         agent.save_hello()?;
@@ -1402,18 +1419,59 @@ impl Agent {
         }
     }
 
-    /// The leaves of an active room: each one's user, its signature key
-    /// and, for a `did_webvh` leaf, its SCID
+    /// The leaves of an active room: each one's user, its signature key,
+    /// for a `did_webvh` leaf its SCID
     /// (draft-atwood-mls-didwebvh-credential-01 §Negotiation:
     /// "Applications SHOULD indicate to users which members are
-    /// authenticated by a did_webvh credential").
+    /// authenticated by a did_webvh credential"), and its binding now
+    /// (module [`crate::binding`]).
     ///
     /// # Errors
     ///
     /// [`AgentError::NoSuchRoom`].
     pub fn clients(&self, room: &str) -> Result<Vec<RoomClient>, AgentError> {
         let member = self.member(room)?;
-        Ok(room_clients(member, &self.identity))
+        let leaves = match self.leaf_cache.get(room, member) {
+            Some(cached) => cached.clone(),
+            None => RoomLeaves::read(member, &self.identity, unix_now()),
+        };
+        let me = normalized_uri(&self.me);
+        Ok(leaves
+            .leaves
+            .iter()
+            .map(|leaf| RoomClient {
+                leaf: leaf.leaf,
+                user: String::from_utf8_lossy(&leaf.identity).into_owned(),
+                scid: leaf.scid.clone(),
+                did: leaf.did.clone(),
+                signature_key: leaf.signature_key.clone(),
+                binding: leaf_binding(leaf, &leaves.x509, &self.state.pinned_scids, &me),
+            })
+            .collect())
+    }
+
+    /// The signature key and binding of leaf `leaf` of `room` now
+    /// (docs/design/identity-trust.md §4.1), or `None` if the room has no
+    /// such leaf.
+    fn sender_of(&mut self, room: &str, leaf: u32) -> Option<(Vec<u8>, SenderBinding)> {
+        let leaves = self.room_leaves(room)?;
+        let found = leaves.leaf(leaf)?;
+        let me = normalized_uri(&self.me);
+        let binding = leaf_binding(found, &leaves.x509, &self.state.pinned_scids, &me);
+        Some((found.signature_key.clone(), binding))
+    }
+
+    /// `room`'s leaves at its current epoch, from the cache or read now
+    /// and cached (module [`crate::binding`]); `None` for a room this
+    /// agent is not a member of.
+    fn room_leaves(&mut self, room: &str) -> Option<RoomLeaves> {
+        let member = self.members.get(room)?;
+        if let Some(cached) = self.leaf_cache.get(room, member) {
+            return Some(cached.clone());
+        }
+        let read = RoomLeaves::read(member, &self.identity, unix_now());
+        self.leaf_cache.insert(room, read.clone());
+        Some(read)
     }
 
     /// The user's clients as the server lists them, this device among
@@ -1514,12 +1572,13 @@ impl Agent {
             return Vec::new();
         }
         self.x509_checked_at = now;
-        self.members
-            .iter()
-            .flat_map(|(room, member)| {
-                crate::x509::certificate_events(room, member, &self.identity, now)
-            })
-            .collect()
+        let mut events = Vec::new();
+        for (room, member) in &self.members {
+            let checks = crate::x509::check_leaves(member, &self.identity, now);
+            events.extend(crate::x509::certificate_events(room, &checks));
+            self.leaf_cache.set_x509(room, member, checks);
+        }
+        events
     }
 
     /// Checks every leaf of `room` against the contact pins, pinning new
@@ -1527,27 +1586,30 @@ impl Agent {
     /// an [`Event::CertificateUnverified`] per `x509` leaf whose chain
     /// does not validate (module [`crate::x509`]).
     fn check_contacts(&mut self, room: &str) -> Vec<Event> {
-        let Some(member) = self.members.get(room) else {
+        // The leaves at the room's epoch now: after a Commit or a join, a
+        // new entry, whose `x509` checks are made now.
+        let Some(leaves) = self.room_leaves(room) else {
             return Vec::new();
         };
         let me = normalized_uri(&self.me);
-        let mut events = crate::x509::certificate_events(room, member, &self.identity, unix_now());
-        for client in room_clients(member, &self.identity) {
-            let user = normalized_uri(&client.user);
-            if client.user.is_empty() || user == me {
+        let mut events = crate::x509::certificate_events(room, &leaves.x509);
+        for leaf in leaves.leaves.iter() {
+            let user_uri = String::from_utf8_lossy(&leaf.identity);
+            let user = normalized_uri(&user_uri);
+            if user_uri.is_empty() || user == me {
                 continue;
             }
             if let Pin::Changed { pinned, presented } =
-                check_pin(&mut self.state.pinned_scids, &user, client.scid.as_deref())
+                check_pin(&mut self.state.pinned_scids, &user, leaf.scid.as_deref())
             {
                 tracing::warn!(
                     name: "did_webvh_scid_changed",
-                    leaf = client.leaf,
+                    leaf = leaf.leaf,
                     "a contact's leaf presents another SCID than the pinned one"
                 );
                 events.push(Event::IdentityChanged {
                     room: room.to_owned(),
-                    user: client.user,
+                    user: user_uri.into_owned(),
                     pinned,
                     presented,
                 });
@@ -3732,7 +3794,7 @@ impl Agent {
             .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
         let own_leaf = member.own_leaf_index();
         let me = normalized_uri(&self.me);
-        let siblings: Vec<u32> = room_clients(member, &self.identity)
+        let siblings: Vec<u32> = leaf_users(member)
             .into_iter()
             .filter(|client| client.leaf != own_leaf && normalized_uri(&client.user) == me)
             .map(|client| client.leaf)
@@ -4925,7 +4987,7 @@ impl Agent {
                 .members
                 .get_mut(room)
                 .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
-            let before = room_clients(member, &agent.identity);
+            let before = leaf_users(member);
             let bundle = member
                 .commit(&agent.identity, adds, removes, updates, apply_commit_op)
                 .map_err(|e| AgentError::mls(format!("building the {what} Commit"), e))?;
@@ -5324,6 +5386,7 @@ impl Agent {
             forget_group(&self.identity, member);
         }
         self.media_secrets.remove(room);
+        self.leaf_cache.remove(room);
         if let Some(r) = self.state.rooms.get_mut(room) {
             r.status = RoomStatus::Left;
         }
@@ -5691,7 +5754,7 @@ impl Agent {
         // its room metadata, to tell whether it changed.
         let (before, metadata_before) = if message.content_type() == Some(ContentType::Commit) {
             (
-                room_clients(member, &self.identity),
+                leaf_users(member),
                 member.component(ROOM_METADATA).map(<[u8]>::to_vec),
             )
         } else {
@@ -5716,14 +5779,26 @@ impl Agent {
         }
         match result {
             Ok(Incoming::Application {
+                sender: sender_leaf,
                 sender_identity,
                 data,
                 safe_aad,
                 ..
             }) => {
                 let sender = String::from_utf8_lossy(&sender_identity).into_owned();
+                // The sending leaf in the epoch the message was decrypted
+                // in: an application message moves no epoch, and the
+                // group decrypts none of an earlier one.
+                let (sender_key, sender_binding) = self
+                    .sender_of(&room, sender_leaf)
+                    .map_or((Vec::new(), None), |(key, binding)| (key, Some(binding)));
+                let Some(member) = self.members.get(&room) else {
+                    return;
+                };
                 let checked =
                     received(&data, &sender, &room, accepted_at).and_then(|mut message| {
+                        message.sender_key = sender_key;
+                        message.sender_binding = sender_binding;
                         // protocol-07 §5.4.1.3; mimi-protocol#159 (bead
                         // mimid-1wgh.13.6).
                         message.frank = frank::check(&frank::Received {
@@ -5852,7 +5927,7 @@ impl Agent {
         let Some(member) = self.members.get(room) else {
             return;
         };
-        let clients = room_clients(member, &self.identity);
+        let clients = leaf_users(member);
         let leaving_user = clients
             .iter()
             .find(|client| client.leaf == leaver)
@@ -5898,7 +5973,7 @@ impl Agent {
 
 /// The user of each leaf in `leaves`, from `clients` (the leaves before
 /// the Commit that removed them); empty for a leaf not among them.
-fn users_of(clients: &[RoomClient], leaves: &[u32]) -> Vec<String> {
+fn users_of(clients: &[LeafUser], leaves: &[u32]) -> Vec<String> {
     leaves
         .iter()
         .map(|leaf| {
@@ -5916,7 +5991,7 @@ fn users_of(clients: &[RoomClient], leaves: &[u32]) -> Vec<String> {
 /// whose identity is `me` and that the Commit does not remove, a member
 /// it adds, or the joiner of an external Commit (binary-live-stream.md
 /// Section 8.1).
-fn account_remains(me: &str, before: &[RoomClient], summary: &CommitSummary) -> bool {
+fn account_remains(me: &str, before: &[LeafUser], summary: &CommitSummary) -> bool {
     let me = normalized_uri(me);
     let is_me = |identity: &[u8]| normalized_uri(&String::from_utf8_lossy(identity)) == me;
     before
@@ -5994,6 +6069,8 @@ fn received(
         application_data: data.to_vec(),
         text,
         frank: None,
+        sender_key: Vec::new(),
+        sender_binding: None,
     })
 }
 
@@ -6092,19 +6169,23 @@ fn unix_now() -> u64 {
 }
 
 /// The participant list (protocol-07 §7.5) of `member`'s group.
-/// The leaves of `member`'s group with their users and SCIDs, each
-/// `did_webvh` credential decoded once ([`Member::leaves`]; bead
-/// mimid-7n7n.24).
-fn room_clients(member: &Member, identity: &Identity) -> Vec<RoomClient> {
+/// One leaf's index and user, for the agent's own bookkeeping of who a
+/// Commit removes or who commits a leave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LeafUser {
+    leaf: u32,
+    user: String,
+}
+
+/// The leaves of `member`'s group with their users, as
+/// [`Member::members`] gives them.
+fn leaf_users(member: &Member) -> Vec<LeafUser> {
     member
-        .leaves(identity)
+        .members()
         .into_iter()
-        .map(|leaf| RoomClient {
-            leaf: leaf.leaf,
-            user: String::from_utf8_lossy(&leaf.identity).into_owned(),
-            scid: leaf.scid,
-            did: leaf.did,
-            signature_key: leaf.signature_key,
+        .map(|(leaf, identity)| LeafUser {
+            leaf,
+            user: String::from_utf8_lossy(&identity).into_owned(),
         })
         .collect()
 }
@@ -6678,12 +6759,9 @@ mod tests {
     // the same).
     #[test]
     fn removed_leaves_are_named_from_the_tree_before_the_commit() {
-        let client = |leaf: u32, user: &str| RoomClient {
+        let client = |leaf: u32, user: &str| LeafUser {
             leaf,
             user: user.to_owned(),
-            scid: None,
-            did: None,
-            signature_key: Vec::new(),
         };
         let before = [
             client(0, "mimi://a.example/u/alice"),

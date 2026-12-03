@@ -40,6 +40,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{Event, ReceivedMessage};
+use crate::binding::SenderBinding;
 use crate::frank::VerifiedFrank;
 
 /// One journaled [`Event`]. Binary fields are hex: a received message's
@@ -67,6 +68,16 @@ pub(crate) enum Journaled {
         /// received one.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own: bool,
+        /// [`ReceivedMessage::sender_key`], hex. Absent for a sent message
+        /// and in entries written before bead mimid-7n7n.10.3, which read
+        /// as an unknown key.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        sender_key: String,
+        /// [`ReceivedMessage::sender_binding`]. Absent for a sent message
+        /// and in entries written before bead mimid-7n7n.10.3, which read
+        /// as an unknown binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender_binding: Option<SenderBinding>,
     },
     /// [`Event::Unsent`]; the message ID in hex.
     Unsent {
@@ -294,6 +305,8 @@ impl Journaled {
             content,
             text,
             frank,
+            sender_key,
+            sender_binding,
             ..
         } = self
         else {
@@ -325,6 +338,8 @@ impl Journaled {
             application_data,
             text: text.clone(),
             frank,
+            sender_key: unhex(sender_key, "the sender key")?,
+            sender_binding: sender_binding.clone(),
         })
     }
 }
@@ -356,6 +371,8 @@ fn message_of(message: ReceivedMessage, own: bool) -> Result<Journaled, String> 
         text: message.text,
         frank,
         own,
+        sender_key: hex::encode(&message.sender_key),
+        sender_binding: message.sender_binding,
     })
 }
 
@@ -458,6 +475,61 @@ mod tests {
             );
             assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
         }
+    }
+
+    /// mimi-content-10's delete example, a message's content as received.
+    const DELETE: &[u8] = include_bytes!("../../mimi-content/tests/fixtures/wg-10/delete.cbor");
+
+    /// A received message's entry as one written before bead
+    /// mimid-7n7n.10.3 holds it, without `senderKey` and `senderBinding`,
+    /// in the journal's documented form: it still decodes, to an unknown
+    /// sender key and binding, and encodes back to the same bytes.
+    #[test]
+    fn a_message_entry_from_before_sender_bindings_replays() {
+        let id = "11".repeat(32);
+        let content = hex::encode(DELETE);
+        let entry = format!(
+            r#"{{"kind":"message","room":"mimi://a.example/r/one","sender":"mimi://a.example/u/alice","messageId":"{id}","acceptedAt":1700000000000,"content":"{content}","text":null,"frank":null}}"#
+        );
+        let journaled: Journaled = serde_json::from_str(&entry).unwrap();
+        let Event::Message(message) = journaled.event() else {
+            panic!("{entry} is not a message");
+        };
+        assert_eq!(message.sender, "mimi://a.example/u/alice");
+        assert_eq!(message.application_data, DELETE);
+        assert!(message.sender_key.is_empty());
+        assert_eq!(message.sender_binding, None);
+        assert_eq!(
+            serde_json::to_string(&Journaled::of(Event::Message(message))).unwrap(),
+            entry
+        );
+    }
+
+    /// A received message's entry with its sender's key and binding,
+    /// written by hand: both come back, and it encodes to the same bytes.
+    #[test]
+    fn a_message_entry_keeps_its_sender_key_and_binding() {
+        let id = "11".repeat(32);
+        let content = hex::encode(DELETE);
+        let entry = format!(
+            r#"{{"kind":"message","room":"mimi://a.example/r/one","sender":"mimi://a.example/u/alice","messageId":"{id}","acceptedAt":1700000000000,"content":"{content}","text":null,"frank":null,"senderKey":"00ff","senderBinding":{{"kind":"didWebvhChanged","scid":"QmB","pinned":"QmA"}}}}"#
+        );
+        let journaled: Journaled = serde_json::from_str(&entry).unwrap();
+        let Event::Message(message) = journaled.event() else {
+            panic!("{entry} is not a message");
+        };
+        assert_eq!(message.sender_key, [0x00, 0xff]);
+        assert_eq!(
+            message.sender_binding,
+            Some(SenderBinding::DidWebvhChanged {
+                scid: Some("QmB".to_owned()),
+                pinned: "QmA".to_owned(),
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&Journaled::of(Event::Message(message))).unwrap(),
+            entry
+        );
     }
 
     /// A `certificateUnverified` entry (module `crate::x509`), written by

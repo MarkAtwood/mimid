@@ -131,7 +131,7 @@ mimid-agent-core:
 |---|---|---|
 | `basic` | BasicCredential leaf of a user with no pin | the provider's word only |
 | `didWebvh {scid, did}` | did:webvh leaf whose SCID equals the pin (or was pinned now) | the verified log (mls-didwebvh), the pin |
-| `didWebvhChanged {scid?, pinned}` | did:webvh leaf with another SCID, or a BasicCredential leaf of a pinned user (`scid` absent) | `Pin::Changed` |
+| `didWebvhChanged {scid?, pinned}` | did:webvh leaf with another SCID, or a leaf of a pinned user with another credential, BasicCredential or `x509` (`scid` absent) | `Pin::Changed` |
 | `x509 {certificate}` | `x509` leaf whose chain validates against the anchors now | the chain check of x509.rs |
 | `x509Unverified {certificate, expired, problem}` | `x509` leaf whose chain does not validate | the same check, `problem` set |
 

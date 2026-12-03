@@ -41,6 +41,8 @@ use std::path::PathBuf;
 
 use mimi_mls::mls_didwebvh::CodePoints;
 
+use crate::binding::SenderBinding;
+
 /// How an agent uses the `did_webvh` credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DidWebvhConfig {
@@ -99,6 +101,9 @@ pub struct RoomClient {
     /// (draft-atwood-jmap-chat-mimi-00 §Clients), where the leaf index
     /// names it only within one.
     pub signature_key: Vec<u8>,
+    /// How the leaf's key is bound to `user` now
+    /// (docs/design/identity-trust.md §2.1; module [`crate::binding`]).
+    pub binding: SenderBinding,
 }
 
 /// What [`check_pin`] makes of a leaf presented for a contact.
@@ -128,16 +133,26 @@ pub(crate) fn check_pin(
     user: &str,
     scid: Option<&str>,
 ) -> Pin {
+    let pin = peek_pin(pins, user, scid);
+    if let (Pin::Matches, Some(scid)) = (&pin, scid) {
+        pins.entry(user.to_owned())
+            .or_insert_with(|| scid.to_owned());
+    }
+    pin
+}
+
+/// What [`check_pin`] would answer, without pinning: an SCID of a user
+/// with no pin is [`Pin::Matches`], as it would be pinned now. For a
+/// received message or a listing, which must not pin
+/// (docs/design/identity-trust.md §4.1).
+pub(crate) fn peek_pin(pins: &BTreeMap<String, String>, user: &str, scid: Option<&str>) -> Pin {
     match (pins.get(user), scid) {
         (Some(pinned), Some(scid)) if pinned == scid => Pin::Matches,
         (Some(pinned), presented) => Pin::Changed {
             pinned: pinned.clone(),
             presented: presented.map(str::to_owned),
         },
-        (None, Some(scid)) => {
-            pins.insert(user.to_owned(), scid.to_owned());
-            Pin::Matches
-        }
+        (None, Some(_)) => Pin::Matches,
         (None, None) => Pin::Unpinned,
     }
 }
@@ -195,6 +210,31 @@ mod tests {
         );
         // The pin is not moved by a change.
         assert_eq!(pins.get(alice).map(String::as_str), Some("QmA"));
+    }
+
+    #[test]
+    fn peeking_at_a_pin_answers_as_checking_does_and_pins_nothing() {
+        let alice = "mimi://a.example/u/alice";
+        let empty = BTreeMap::new();
+        assert_eq!(peek_pin(&empty, alice, None), Pin::Unpinned);
+        assert_eq!(peek_pin(&empty, alice, Some("QmA")), Pin::Matches);
+        assert!(empty.is_empty());
+        let pinned = BTreeMap::from([(alice.to_owned(), "QmA".to_owned())]);
+        assert_eq!(peek_pin(&pinned, alice, Some("QmA")), Pin::Matches);
+        assert_eq!(
+            peek_pin(&pinned, alice, Some("QmB")),
+            Pin::Changed {
+                pinned: "QmA".to_owned(),
+                presented: Some("QmB".to_owned())
+            }
+        );
+        assert_eq!(
+            peek_pin(&pinned, alice, None),
+            Pin::Changed {
+                pinned: "QmA".to_owned(),
+                presented: None
+            }
+        );
     }
 
     /// RFC 9420 §11.1 by hand: `ExtensionType extension_types<V>;
