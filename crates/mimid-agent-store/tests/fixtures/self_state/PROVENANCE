@@ -1,0 +1,40 @@
+# PROVENANCE: self-state payload fixtures (bead mimid-7n7n.23.3)
+#
+# Source: the CDDL of docs/design/self-room.md §6.2 (decision
+# mimid-1wgh.231), with the snapshot's optional watermark of decision
+# mimid-1wgh.241. Nothing here was produced by the code under test
+# (crates/mimid-agent-store/src/self_state/codec.rs).
+#
+# *.hex: hand-encoded on 2026-12-03, byte by byte from the diagnostic
+# notation at the top of each file, with a comment on each line. Format:
+# hex digits, whitespace ignored, ';' starts a comment. The hex of the
+# URI and name strings and of the integers above 2^32 was taken from
+# Python's str.encode().hex() and hex(); the heads around them were
+# written by hand.
+#
+# *.cbor: written by gen_cbor2.py, which builds the same values in Python
+# and encodes them with cbor2 6.3.0 (https://pypi.org/project/cbor2/,
+# Python 3.12.3, in a venv outside the repository) as
+# cbor2.dumps(value, canonical=True), RFC 8949 §4.2.1 core deterministic
+# encoding: an encoder independent of mimid.
+# Regenerate: python3 -I gen_cbor2.py (writes beside the script).
+#
+# ../../self_state_codec.rs requires each .hex file's bytes to equal its
+# .cbor file, to decode to the expected value, and to re-encode to the
+# same bytes; and every file in this directory but this one to be listed
+# below with its SHA-256.
+#
+# SHA-256                                                           file
+149bfe418f51de424cd00672d49ab91ebe6904957d81378e01e5b28ebf484124  gen_cbor2.py
+98803813a09e068d800678b4d6513b2df55f9d6091c8b4d138203144dc1215f5  ops-block.hex
+cd79d538de88dead4a2d300ba5a42fec35d189344f4866ef8067abffd3b49bea  ops-block.cbor
+11f0c77461ebd85871093c05d939c28522ab5bcd7671fde06606e0aa4fe8ca3b  ops-contact.hex
+869318485c8764f8b6ea3f5341ed63bb7dc06402b9a439d1ee7fe4d8c6c54d24  ops-contact.cbor
+e162029c5d76896384efdb073bab629fe31532eac02fab87bd958ce6059a2050  ops-read.hex
+87bfb996c359b6f8c8edd74683869b4b507123b7a076dddb4b6c51d43b3a554e  ops-read.cbor
+d5e8892cf1cd2370d773fad7a3994699528bda25a424deb0e1762af6dcd95538  ops-unknown.hex
+aab337e4316732f859d388758b809e3a59b3a00b6be27b3f800bf72785aee612  ops-unknown.cbor
+780c2b7feb830c80a01916fe038d6fb5c9120d9b09f45c0da01d69f2fa81b5fa  snapshot.hex
+e9982072c322fbb3b0f3b4f8327ac3c43e2ddfca737bc084100c4b06745d82e4  snapshot.cbor
+8a5d885be1d53c411e54aa4ebb18edefa2e3941db8f22e0afaebbc2e3dcab937  snapshot-watermark.hex
+4162513f30b7101de6d5c5b77f9a6bc79ccfbb8ddabe4ecf1ac1ab4d59eb1d71  snapshot-watermark.cbor

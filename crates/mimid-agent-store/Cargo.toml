@@ -21,6 +21,9 @@ p256 = { version = "=0.13.2", features = ["ecdh", "ecdsa"] }
 # App passwords, the SCRAM salt and nonces (credentials); already in the
 # lockfile.
 getrandom = "=0.3.4"
+# User and room URIs in self-state operations are parsed as RFC 3986 URIs
+# (self_state::codec), with the parser mimi-protocol uses.
+iri-string.workspace = true
 mimid-agent-core = { path = "../mimid-agent-core" }
 mimi-content = { path = "../mimi-content" }
 # The room-policy-04 §10.2 capability values a room record's roles keep
@@ -30,6 +33,8 @@ mimi-room-policy = { path = "../mimi-room-policy" }
 # cannot set the log's size (bead mimid-sami). No exporter: that is
 # the `export` feature, which only the binaries turn on.
 mimid-telemetry = { path = "../mimid-telemetry" }
+# The self-state payload's encoder (self_state::codec), as mimi-content's.
+minicbor.workspace = true
 # The store's database: the rusqlite openmls_sqlite_storage (mimi-mls's
 # MLS store) uses, so the workspace has one SQLite.
 rusqlite = { version = "=0.37.0", features = ["bundled"] }

@@ -490,7 +490,10 @@ SelfState = [
 
 Ops = [0, [+ Op]]                     ; versioned by the carrying message
 
-Snapshot = [1, [+ VersionedEntry]]    ; any subset is a valid snapshot
+Snapshot = [1, [+ VersionedEntry],    ; any subset is a valid snapshot
+            ? watermark: Version]     ; decision mimid-1wgh.241
+
+Version = [accepted_at: uint, message_id: bstr .size 32]
 
 VersionedEntry = [
   accepted_at: uint,                  ; version of the op that set it
@@ -519,6 +522,17 @@ limits enforced at parse time. The limits below are all INVENTED
 `MAX_DISPLAY_NAME_BYTES` (256), and `MAX_SELF_STATE_ENTRIES` (§5.4). A message that
 fails to decode is dropped whole, logged by kind and not by content, and
 changes nothing.
+
+The codec (crates/mimid-agent-store/src/self_state/codec.rs) settles
+what the CDDL leaves open, in decision mimid-1wgh.240: URIs at most
+`MAX_SELF_STATE_URI_BYTES` (8000, decision mimid-1wgh.206's user URI
+limit) and RFC 3986 `URI`s, not normalized; an `UnknownOp` nested at
+most `MAX_UNKNOWN_OP_DEPTH` (8) levels deep and deterministically
+encoded throughout; `MAX_OPS_PER_MESSAGE` bounding a snapshot's entries
+too; and a `Contact` with `present` false carrying a null name only.
+The snapshot's optional `watermark` is the eviction watermark of
+decision mimid-1wgh.239 (§5.4), placed by decision mimid-1wgh.241; when
+to send it is step 8's.
 
 ### 6.3 Where operations are accepted
 

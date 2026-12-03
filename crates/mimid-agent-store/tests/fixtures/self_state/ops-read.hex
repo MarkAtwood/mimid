@@ -1,0 +1,21 @@
+; [1, [0, [[2, "mimi://a.example/r/team", 1764806400123,
+;           h'01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+;           1764806405000]]]]
+; A read high-water mark (§5.2). Both times are above 2^32, so each takes
+; the eight-octet head 1b (their hex by Python hex()).
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    00                                          ;     kind: unsigned(0), Ops
+    81                                          ;     ops: array(1)
+      85                                        ;       Read: array(5)
+        02                                      ;         kind: unsigned(2)
+        77                                      ;         room: text(23)
+          6d696d693a2f2f612e6578616d706c652f722f7465616d
+                                                ;           "mimi://a.example/r/team"
+        1b 0000019ae6a8987b                     ;         accepted_at: 1764806400123
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa      ;           16 octets aa
+          aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa        ;           15 octets aa
+        1b 0000019ae6a8ab88                     ;         read_at: 1764806405000

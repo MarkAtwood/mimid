@@ -1,0 +1,26 @@
+; [1, [0, [[0, "mimi://a.example/u/bob", false],
+;          [7, {"a": 1, "b": [h'00ff', -2]}, 1.5, null]]]]
+; An unblock, then an op of kind 7, which this version does not know
+; (§5.5): it must come back byte for byte.
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    00                                          ;     kind: unsigned(0), Ops
+    82                                          ;     ops: array(2)
+      83                                        ;       Block: array(3)
+        00                                      ;         kind: unsigned(0)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;           "mimi://a.example/u/bob"
+        f4                                      ;         blocked: false
+      84                                        ;       UnknownOp: array(4)
+        07                                      ;         kind: unsigned(7)
+        a2                                      ;         map(2)
+          61 61                                 ;           text(1) "a"
+          01                                    ;           unsigned(1)
+          61 62                                 ;           text(1) "b"
+          82                                    ;           array(2)
+            42 00ff                             ;             bytes(2) h'00ff'
+            21                                  ;             negative(1) = -2
+        f9 3e00                                 ;         half float 1.5
+        f6                                      ;         null
