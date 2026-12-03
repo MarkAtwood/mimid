@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.239",
+  "title": "Self-state eviction watermark: changes at or below the newest evicted tombstone's version are ignored",
+  "description": "INVENTED, NOT FROM SPEC. Gap found filing mimid-1wgh.233: when MAX_SELF_STATE_ENTRIES (100 000) evicts a tombstone, an older 'true' (block, contact) for that key in another device's snapshot or a replayed op would apply again, so an unblocked person is blocked again on every device and a forgotten contact returns. Readings: (a) a watermark: the store keeps the highest version (accepted_at, MessageId; decision mimid-1wgh.232) among evicted tombstones, and any incoming op or snapshot entry for a key with no entry, at or below that version, is ignored; (b) never evict tombstones; (c) accept and document. CHOSEN (a), Mark 2026-12-03. Why: one value, exact, the standard compaction rule; costs only that a device offline past the watermark cannot add genuinely stale changes, which is correct. Built in self-room step 4 (mimid-7n7n.23.4); the watermark travels in snapshots (step 8) as the max of both sides. docs/design/self-room.md §5.4 to be updated in step 4.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T19:50:41.2176034Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T19:50:57.633125776Z",
+  "closed_at": "2026-12-03T19:50:57.633125776Z",
+  "close_reason": "Mark 2026-12-03 chose (a).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.239",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T19:50:44.297385337Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
