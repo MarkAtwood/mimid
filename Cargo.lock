@@ -2593,6 +2593,7 @@ name = "mimi-mls"
 version = "0.1.0"
 dependencies = [
  "der 0.7.10",
+ "mimid-telemetry",
  "mls-didwebvh",
  "mls-rs",
  "mls-rs-core",
@@ -2608,6 +2609,7 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror",
  "tls_codec 0.5.0",
+ "tracing",
  "x509-cert",
  "zeroize",
 ]

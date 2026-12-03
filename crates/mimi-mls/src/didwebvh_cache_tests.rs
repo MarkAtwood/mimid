@@ -1,6 +1,7 @@
 //! The process-wide cache of verified `did_webvh` logs (bead
 //! mimid-1wgh.4.81.41): one log is verified once however many rooms,
-//! members, observers and joins see it.
+//! members, observers and joins see it; and a log that grew resumes from
+//! the prefix of the log it grew from (bead mimid-1wgh.4.81.40).
 //!
 //! Oracles: the logs are written by `mls_didwebvh::controller`; how many
 //! times each was verified is counted by [`super::verifications`], keyed
@@ -8,8 +9,11 @@
 //! a name no other test uses, so tests running in parallel do not share a
 //! count.
 
+use mimid_telemetry::refusals::Refusal;
 use mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
-use mls_didwebvh::{CodePoints, DidWebvhCredential, PublicKey, verify_credential};
+use mls_didwebvh::{
+    CodePoints, DidWebvhCredential, PublicKey, Resumption, VerifiedLog, verify_credential,
+};
 use openmls::prelude::{Credential, CredentialType};
 
 use super::verifications;
@@ -158,7 +162,7 @@ fn typed(content: Vec<u8>) -> Credential {
 /// never holds more than its capacity.
 #[test]
 fn the_bound_holds_and_evicts_the_least_recently_used() {
-    let cache = super::LogCache::new(3);
+    let cache = super::LogCache::new(3, 3);
     let credentials: Vec<Credential> = (0..5u8)
         .map(|n| {
             let credential = log(&format!("cache-bound-{n}"), 90 + n, &[[n; 32]])
@@ -198,7 +202,7 @@ fn cached_results_equal_uncached_verification() {
         .expect("credential");
     let content = good.encode().expect("encode");
     let uncached = verify_credential(&good).expect("verifies");
-    let cache = super::LogCache::new(2);
+    let cache = super::LogCache::new(2, 2);
     for _ in 0..2 {
         let cached = cache
             .verify(CP, &typed(content.clone()))
@@ -233,4 +237,157 @@ fn cached_results_equal_uncached_verification() {
     // Another credential type is not a did_webvh credential.
     let basic = Credential::new(CredentialType::Basic, b"alice".to_vec());
     assert!(cache.verify(CP, &basic).expect("not ours").is_none());
+}
+
+/// The credential of each version of a log named `name`: `[0]` holds one
+/// entry, `[n]` holds `n + 1`, each later entry listing another device.
+fn versions(name: &str, seed: u8, entries: usize) -> Vec<DidWebvhCredential> {
+    let signer = UpdateKey::from_seed(&[seed; 32]);
+    let mut log = log(name, seed, &[[seed; 32]]);
+    let mut out = vec![log.credential().expect("credential")];
+    for n in 1..entries {
+        let device = u8::try_from(n).expect("small");
+        log.append(
+            &format!("2026-11-20T09:00:{n:02}Z"),
+            &Parameters::default(),
+            &signer,
+            &[[device; 32]],
+        )
+        .expect("append");
+        out.push(log.credential().expect("credential"));
+    }
+    out
+}
+
+fn verify_in(
+    cache: &super::LogCache,
+    credential: &DidWebvhCredential,
+) -> (Vec<u8>, Result<VerifiedLog, super::DidWebvhError>) {
+    let content = credential.encode().expect("encode");
+    let result = cache
+        .verify(CP, &typed(content.clone()))
+        .map(|log| VerifiedLog::clone(&log.expect("did_webvh")));
+    (content, result)
+}
+
+/// Bead mimid-1wgh.4.81.40: a log that grew by one entry resumes from the
+/// prefix of the log it grew from, and gives what verifying it in full
+/// gives. That only the new entry is parsed and stepped is mls-didwebvh's
+/// `a_log_extended_by_one_entry_checks_only_that_entry` and crate-jmap's
+/// `resuming_steps_only_the_new_entries`.
+#[test]
+fn a_log_extended_by_one_entry_resumes_from_its_prefix() {
+    let cache = super::LogCache::new(4, 4);
+    let logs = versions("cache-grow", 111, 3);
+    let (first, _) = verify_in(&cache, &logs[1]);
+    assert_eq!(verifications::resumptions(&first), [Resumption::Full]);
+    let (grown, result) = verify_in(&cache, &logs[2]);
+    assert_eq!(
+        verifications::resumptions(&grown),
+        [Resumption::Resumed { entries: 2 }]
+    );
+    assert_eq!(
+        result.expect("verifies"),
+        verify_credential(&logs[2]).expect("verifies")
+    );
+    assert_eq!(cache.prefixes(), 2);
+}
+
+/// A log whose earlier entry was changed under an unchanged last entry
+/// finds the cached prefix by its key, is refused by it, and is verified
+/// in full and refused with the full verifier's error; the rewrite is
+/// counted as `did_webvh_log_rewritten`.
+#[test]
+fn a_modified_earlier_entry_is_verified_in_full_and_refused() {
+    let cache = super::LogCache::new(4, 4);
+    let logs = versions("cache-rewrite", 112, 3);
+    verify_in(&cache, &logs[2]).1.expect("verifies");
+    let text = String::from_utf8(logs[2].did_log().to_vec()).expect("UTF-8");
+    let lines: Vec<&str> = text.lines().collect();
+    let altered = lines[1].replacen("09:00:01Z", "09:00:02Z", 1);
+    assert_ne!(altered, lines[1]);
+    let rewritten = DidWebvhCredential::new(
+        format!("{}\n{altered}\n{}\n", lines[0], lines[2]).into_bytes(),
+        Vec::new(),
+    )
+    .expect("within limits");
+
+    let before = Refusal::DidWebvhLogRewritten.total();
+    let (content, result) = verify_in(&cache, &rewritten);
+    assert_eq!(
+        verifications::resumptions(&content),
+        [Resumption::PrefixMismatch]
+    );
+    let full = verify_credential(&rewritten).expect_err("refused");
+    assert!(
+        matches!(&result, Err(super::DidWebvhError::Log(e)) if *e == full),
+        "{result:?}"
+    );
+    assert!(Refusal::DidWebvhLogRewritten.total() > before);
+}
+
+/// A truncated log, and a log of the same length whose last entry
+/// differs, match no cached prefix and are verified in full.
+#[test]
+fn a_truncated_log_or_another_last_entry_is_verified_in_full() {
+    let cache = super::LogCache::new(4, 4);
+    let logs = versions("cache-fork", 113, 3);
+    verify_in(&cache, &logs[2]).1.expect("verifies");
+
+    let (truncated, result) = verify_in(&cache, &logs[1]);
+    assert_eq!(verifications::resumptions(&truncated), [Resumption::Full]);
+    assert_eq!(
+        result.expect("verifies"),
+        verify_credential(&logs[1]).expect("verifies")
+    );
+
+    // The same first two entries, and a third listing another device.
+    let signer = UpdateKey::from_seed(&[113; 32]);
+    let mut other = log("cache-fork", 113, &[[113; 32]]);
+    other
+        .append(
+            "2026-11-20T09:00:01Z",
+            &Parameters::default(),
+            &signer,
+            &[[1; 32]],
+        )
+        .expect("append");
+    assert_eq!(other.did_log(), logs[1].did_log());
+    other
+        .append(
+            "2026-11-20T09:00:02Z",
+            &Parameters::default(),
+            &signer,
+            &[[0xee; 32]],
+        )
+        .expect("append");
+    let other = other.credential().expect("credential");
+    assert_ne!(other.did_log(), logs[2].did_log());
+    // A cache holding only the three-entry log, since the two-entry one
+    // verified above is a prefix of this log too.
+    let cache = super::LogCache::new(4, 4);
+    verify_in(&cache, &logs[2]).1.expect("verifies");
+    let (content, result) = verify_in(&cache, &other);
+    assert_eq!(verifications::resumptions(&content), [Resumption::Full]);
+    assert_eq!(
+        result.expect("verifies"),
+        verify_credential(&other).expect("verifies")
+    );
+}
+
+/// The prefix cache holds at most its capacity.
+#[test]
+fn the_prefix_bound_holds() {
+    let cache = super::LogCache::new(8, 2);
+    for n in 0..4u8 {
+        verify_in(
+            &cache,
+            &versions(&format!("cache-prefix-bound-{n}"), 120 + n, 1)[0],
+        )
+        .1
+        .expect("verifies");
+        assert!(cache.prefixes() <= 2);
+    }
+    assert_eq!(cache.prefixes(), 2);
+    assert_eq!(super::cache::PREFIX_CACHE_CAPACITY, 64);
 }

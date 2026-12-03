@@ -64,7 +64,8 @@
 //!   that covers it fails (decision mimid-1wgh.4.65).
 //! - Verified logs are cached in memory for the whole process, up to
 //!   256, least recently used evicted first (`cache`; decision
-//!   mimid-1wgh.227).
+//!   mimid-1wgh.227), with up to 64 prefixes from which a log that grew
+//!   is verified from its new entries only (decision mimid-1wgh.228).
 //! - A member without AppDataUpdate (stock mls-rs) is dropped by every
 //!   record change, and cannot parse the Commit that drops it. Only the
 //!   record triggers this: an AppDataUpdate of another component, or an
@@ -954,26 +955,35 @@ pub(crate) mod verifications {
     use std::collections::HashMap;
     use std::sync::{Mutex, PoisonError};
 
+    use mls_didwebvh::Resumption;
     use sha2::{Digest, Sha256};
 
-    static COUNTS: Mutex<Option<HashMap<[u8; 32], usize>>> = Mutex::new(None);
+    type Counts = HashMap<[u8; 32], Vec<Resumption>>;
 
-    pub(crate) fn record(content: &[u8]) {
+    static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
+
+    pub(crate) fn record(content: &[u8], resumption: Resumption) {
         let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-        *counts
+        counts
             .get_or_insert_with(HashMap::new)
             .entry(Sha256::digest(content).into())
-            .or_default() += 1;
+            .or_default()
+            .push(resumption);
     }
 
-    /// How many times the log in `content` was verified.
-    pub(crate) fn of(content: &[u8]) -> usize {
+    /// How the log in `content` was verified, each time it was.
+    pub(crate) fn resumptions(content: &[u8]) -> Vec<Resumption> {
         let counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
         counts
             .as_ref()
             .and_then(|counts| counts.get(&<[u8; 32]>::from(Sha256::digest(content))))
-            .copied()
-            .unwrap_or(0)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How many times the log in `content` was verified.
+    pub(crate) fn of(content: &[u8]) -> usize {
+        resumptions(content).len()
     }
 }
 

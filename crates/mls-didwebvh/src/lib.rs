@@ -9,6 +9,9 @@
 //!   draft's 1,048,576-byte limits on `did_log` and `witness_file`;
 //! - [`verify_credential`]: §Log Verification and §did:webvh Profile, giving
 //!   a [`VerifiedLog`];
+//! - [`verify_credential_from`]: the same for a log that has grown,
+//!   verifying only the entries after the [`LogPrefix`] of a shorter copy
+//!   (INVENTED, NOT FROM SPEC; decision mimid-1wgh.228);
 //! - [`DidWebvhHeads`]: the `did_webvh_heads` record, which mimid carries
 //!   as an `app_data_dictionary` component rather than as the draft's
 //!   GroupContext extension (decision mimid-1wgh.4.81.33);
@@ -81,4 +84,7 @@ pub use heads::{DidWebvhHead, DidWebvhHeads};
 pub use json::{IJsonError, MAX_SAFE_INTEGER, check_i_json};
 pub use keys::{PublicKey, authorized_keys, decode_ed25519_multikey, ed25519_multikey};
 pub use tls::{DecodeError, EncodeError};
-pub use verify::{LogError, VerifiedLog, verify_credential};
+pub use verify::{
+    LogError, LogPrefix, Resumption, Verification, VerifiedLog, verify_credential,
+    verify_credential_from,
+};
