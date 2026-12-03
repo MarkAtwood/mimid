@@ -751,7 +751,6 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     );
 
     // The next notice makes a new one.
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     store.tell_reachability(false).await;
     let again = bob.chat.system_chat_id().expect("made again");
     assert_ne!(again, system);

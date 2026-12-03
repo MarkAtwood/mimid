@@ -134,6 +134,11 @@ pub struct Store {
     /// Whether the last KeyPackage top-up ended short of its target
     /// ([`Store::top_up_key_packages`]), so the next one lists again.
     pub(crate) key_packages_short: std::sync::atomic::AtomicBool,
+    /// How many reachability notices this store has made since it
+    /// opened: the next one's ordinal, which with its millisecond keys it
+    /// ([`crate::reachability::reachability_notice_ref`]; bead
+    /// mimid-7n7n.32).
+    pub(crate) reachability_notices: std::sync::atomic::AtomicU64,
     /// Rooms deleted here whose blobs go after the next save that writes.
     forgotten: Mutex<Vec<ForgottenRoom>>,
     /// The blobs of messages deleted at their expiry, with when, which go
@@ -177,6 +182,7 @@ impl Store {
             stream_wake,
             provider,
             key_packages_short: std::sync::atomic::AtomicBool::new(false),
+            reachability_notices: std::sync::atomic::AtomicU64::new(0),
             consents: Mutex::new((0, None)),
             consent_lists: std::sync::atomic::AtomicU64::new(1),
             database,

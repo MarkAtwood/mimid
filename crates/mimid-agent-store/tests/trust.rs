@@ -711,12 +711,42 @@ async fn account_notices_make_and_fill_the_system_chat_and_it_comes_back_new() {
     );
     assert_eq!(bob.forget_system_chat(), None);
 
-    // A reachability notice is keyed by its millisecond: the next one is
-    // a later one.
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     bob.tell_reachability(false).await;
     let again = bob.system_chat().expect("made again by the next notice");
     assert_ne!(again.key, chat.key);
     assert_ne!(again.contact, chat.contact);
     assert_eq!(bob.state().system_messages().len(), 1);
+}
+
+/// Regression test for bead mimid-7n7n.32: the provider lost, back and
+/// lost again in one millisecond is three notices, the last saying it is
+/// lost, not two that leave the user told it is back.
+#[tokio::test]
+async fn reachability_transitions_in_one_millisecond_are_each_told() {
+    use mimid_agent_store::reachability::reachability_notice;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let bob = store(&server, BOB, dir.path(), "bob").await;
+
+    let at = 1_700_000_100_123;
+    bob.tell_reachability_at(false, at).await;
+    bob.tell_reachability_at(true, at).await;
+    bob.tell_reachability_at(false, at).await;
+    let notices = notices(&bob, |k| {
+        matches!(
+            k,
+            NoticeKind::ProviderUnreachable | NoticeKind::ProviderReachable
+        )
+    });
+    let texts: Vec<&str> = notices.iter().map(|(_, _, t)| t.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            reachability_notice(false),
+            reachability_notice(true),
+            reachability_notice(false)
+        ],
+        "{notices:#?}"
+    );
 }
