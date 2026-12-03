@@ -1419,6 +1419,89 @@ async fn a_hidden_direct_room_comes_back_with_its_next_message() {
     assert_eq!(bob.state().room_of_uri(&direct.uri), Some(&again.key));
 }
 
+/// Oracle: room-policy-04 §5 ("Ordinary users cannot leave or be
+/// removed" from a fixed-membership room); decision mimid-1wgh.136.
+/// `Store::leave` of a one-to-one room is refused as such before the
+/// agent is asked: the room stays active in the agent and in the
+/// records, and no `RoomLeft` is published. The one exception the hub
+/// makes (`is_being_created_by`, decision mimid-1wgh.89) holds here too:
+/// a fixed-membership room whose only participant is the user, its
+/// others never added, can be left.
+#[tokio::test]
+async fn a_one_to_one_room_cannot_be_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, _, _, changes) = alice_and_bob(dir.path()).await;
+    let (direct, _) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    let mut invite = None;
+    let mut watch = changes.watch_agent(&alice);
+    while invite.is_none() {
+        let progressed = !alice.poll().await.unwrap().is_empty();
+        invite = alice.invites().first().map(|i| i.number);
+        if invite.is_some() {
+            break;
+        }
+        // A poll that read something may have more to read.
+        if progressed {
+            continue;
+        }
+        watch.next("bob's invite to reach alice").await;
+    }
+    alice.join(invite.expect("bob's invite")).unwrap();
+    bob.sync().await.unwrap();
+
+    let seq = bob.last_seq();
+    let refused = bob.leave(&direct.key).await;
+    assert!(
+        matches!(
+            refused,
+            Err(mimid_agent_store::ActionError::FixedMembership)
+        ),
+        "{refused:?}"
+    );
+    bob.sync().await.unwrap();
+    assert_eq!(
+        bob.state().rooms[&direct.key].status,
+        mimid_agent_store::record::RoomStatus::Active
+    );
+    assert!(
+        bob.agent()
+            .lock()
+            .await
+            .rooms()
+            .iter()
+            .any(|r| r.uri == direct.uri && r.status == mimid_agent_core::RoomStatus::Active),
+        "the devices stay"
+    );
+    assert!(
+        !bob.changes_since(seq)
+            .unwrap()
+            .iter()
+            .any(|(_, c)| matches!(c, mimid_agent_store::Change::RoomLeft(_))),
+        "no RoomLeft"
+    );
+    assert_eq!(
+        alice.participants(&direct.uri).unwrap().len(),
+        2,
+        "bob is still a participant at alice's"
+    );
+
+    // The exception: a fixed-membership room with bob alone.
+    let alone = bob
+        .agent()
+        .lock()
+        .await
+        .host_room(&HostOptions::direct())
+        .await
+        .unwrap();
+    until_store(&bob, &changes, |s| s.state().room_of_uri(&alone).is_some()).await;
+    let key = bob.state().room_of_uri(&alone).cloned().unwrap();
+    bob.leave(&key).await.unwrap();
+    assert_eq!(
+        bob.state().rooms[&key].status,
+        mimid_agent_store::record::RoomStatus::Leaving
+    );
+}
+
 /// How many of `user`'s clients `store` counted in a shared group, as the
 /// person record has it.
 fn clients_of(store: &Store, user: &str) -> Option<u32> {

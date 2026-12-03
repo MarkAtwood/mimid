@@ -112,6 +112,12 @@ pub enum ActionError {
     /// ([`Store::hide_room`]) that is not an active one-to-one room.
     #[error("not a one-to-one room with someone else")]
     NotDirect,
+    /// A leave of a room-policy-04 §5 fixed-membership room, a one-to-one
+    /// room among them: "Ordinary users cannot leave or be removed"
+    /// (decision mimid-1wgh.136). [`Store::hide_room`] takes a one-to-one
+    /// room out of the user's view without leaving it.
+    #[error("a participant of a fixed-membership room cannot leave it (room-policy-04 §5)")]
+    FixedMembership,
     /// An edit or retraction of a message with [`MAX_ALIASES`] versions.
     #[error("the message has too many versions")]
     TooManyVersions,
@@ -789,8 +795,10 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`], [`ActionError::OwnRole`] if a role
-    /// change names the user, [`ActionError::NoAdminRole`], and
-    /// [`ActionError::Agent`]. The changes before a failed one stay made.
+    /// change names the user, [`ActionError::NoAdminRole`],
+    /// [`ActionError::FixedMembership`] for a leave [`Store::leave`]
+    /// refuses, and [`ActionError::Agent`]. The changes before a failed
+    /// one stay made.
     pub async fn change_members(
         &self,
         key: &str,
@@ -821,6 +829,7 @@ impl Store {
                 agent.change_role(&uri, user, index).await?;
             }
             if changes.leave {
+                self.check_leave(&agent, &uri)?;
                 agent.leave(&uri).await?;
                 if let Some(room) = self.state().rooms.get_mut(key) {
                     room.status = Status::Leaving;
@@ -861,10 +870,16 @@ impl Store {
     /// leaves, and only a new invite brings them back
     /// (`Agent::leave`). The record stays, as leaving.
     ///
+    /// A fixed-membership room, a one-to-one room among them, cannot be
+    /// left (room-policy-04 §5: "Ordinary users cannot leave or be
+    /// removed"; decision mimid-1wgh.136), except by a user who is its
+    /// only participant. Nothing is sent then. [`Store::hide_room`] takes
+    /// a one-to-one room out of the user's view instead.
+    ///
     /// # Errors
     ///
-    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if leaving
-    /// fails.
+    /// [`ActionError::NoSuchRoom`], [`ActionError::FixedMembership`], and
+    /// [`ActionError::Agent`] if leaving fails.
     pub async fn leave(&self, key: &str) -> Result<(), ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
@@ -873,6 +888,7 @@ impl Store {
             .iter()
             .any(|r| r.uri == uri && r.status == RoomStatus::Active);
         if active {
+            self.check_leave(&agent, &uri)?;
             agent.leave(&uri).await?;
             if let Some(room) = self.state().rooms.get_mut(key) {
                 room.status = Status::Leaving;
@@ -881,6 +897,32 @@ impl Store {
             self.want_sync();
         }
         Ok(())
+    }
+
+    /// Refuses a leave of `uri` if it is a fixed-membership room, read
+    /// from its `base_room_policy` (`Agent::is_fixed_membership`), before
+    /// the agent is asked to send anything: room-policy-04 §5, "Ordinary
+    /// users cannot leave or be removed" (decision mimid-1wgh.136, which
+    /// reopens decision mimid-1wgh.3.50 for this rule only).
+    ///
+    /// The hub makes one exception (`is_being_created_by`, decision
+    /// mimid-1wgh.89) and this mirrors it: a room whose participant list
+    /// is the user alone can be left. The agent reaches that state when
+    /// the Commit naming the others fails after the room was hosted, the
+    /// hub's refusal of a second one-to-one room for a pair being the
+    /// usual case, and `Store::host` then leaves the half-made room
+    /// through the agent. Refusing here would strand the user in a room the hub
+    /// lets them abandon, and §5's list is the one "specified when they
+    /// are created", which a room of its creator alone has not had yet.
+    fn check_leave(&self, agent: &mimid_agent_core::Agent, uri: &str) -> Result<(), ActionError> {
+        if !agent.is_fixed_membership(uri)? {
+            return Ok(());
+        }
+        if agent.participants(uri)? == [self.user.as_str()] {
+            Ok(())
+        } else {
+            Err(ActionError::FixedMembership)
+        }
     }
 
     /// Deletes room `key` here with everything the store keeps of it
