@@ -65,9 +65,9 @@
 //!   `session` is a call to join, kept in the message as a
 //!   [`crate::record::Call`] and never fetched
 //!   (docs/design/agent-frontends.md §7.24).
-//! - **Notices**: the identity-change and removed-without-AppDataUpdate
-//!   notices are messages from [`Sender::Agent`], once per key
-//!   ([`crate::notice`]).
+//! - **Notices**: the identity-change, certificate, new-device and
+//!   removed-without-AppDataUpdate notices are messages from
+//!   [`Sender::Agent`], once per key ([`crate::notice`]).
 //! - **Bans** ([`bans`]): every participant a room holds in its "banned"
 //!   role has one ban record, and an expired ban is lifted.
 //! - **Rooms deleted here** ([`Store::forget_room`]; docs/design/agent-frontends.md
@@ -107,11 +107,14 @@
 //!   (docs/design/agent-frontends.md §3 step 10, invariant I7).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use mimi_content::{ExternalPart, MessageId};
+use mimid_agent_core::fingerprint::{client_id, device_fingerprint};
 use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{
-    Agent, AgentError, Event, Notice, ReceivedMessage, ReportedMessage, RoomStatus,
+    Agent, AgentError, Event, Notice, ReceivedMessage, ReportedMessage, RoomClient, RoomStatus,
+    SenderBinding,
 };
 use mimid_telemetry::refusals::Refusal;
 
@@ -119,11 +122,11 @@ use crate::change::Change;
 use crate::convert::{MessageRef, message_ref, sender_msg_id, topic_id};
 use crate::notice::{
     certificate_notice, certificate_notice_ref, identity_notice, lost_notice, lost_notice_ref,
-    notice_ref, removal_notice, removal_notice_ref,
+    new_device_notice, new_device_notice_ref, notice_ref, removal_notice, removal_notice_ref,
 };
 use crate::record::{
-    Call, Delivery, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply, Room,
-    RoomStatus as Status, Sender, SubjectSet,
+    Call, Client, Delivery, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply,
+    Room, RoomStatus as Status, Sender, SubjectSet,
 };
 use crate::report::KeptFrank;
 use crate::state::State;
@@ -407,16 +410,23 @@ impl Store {
             self.mirror_bans(&agent, &committers, &mut changes);
             // A Commit or a join may bring or change a person's did_webvh
             // leaves, and may add or remove the leaves whose count is
-            // their reachability. Both are projections of leaf state, so
-            // both are refreshed on the same moved epoch. Each reads again
+            // their reachability and whose keys are the Client records.
+            // All are projections of leaf state, so all are refreshed on
+            // the same moved epoch. Each reads again
             // only the leaves of the rooms whose epoch moved, the others
             // coming from the cache ([`leaves`]; bead mimid-7n7n.24).
-            let epochs: BTreeMap<String, u64> = agent
-                .rooms()
-                .into_iter()
-                .filter(|room| room.status != RoomStatus::Left)
-                .filter_map(|room| agent.epoch(&room.uri).ok().map(|e| (room.uri, e)))
-                .collect();
+            // The agent's binding generation too: an accepted pin or an
+            // x509 check that came out otherwise changes leaves' bindings
+            // with no epoch moving (bead mimid-7n7n.10.5).
+            let epochs = (
+                agent
+                    .rooms()
+                    .into_iter()
+                    .filter(|room| room.status != RoomStatus::Left)
+                    .filter_map(|room| agent.epoch(&room.uri).ok().map(|e| (room.uri, e)))
+                    .collect::<BTreeMap<String, u64>>(),
+                agent.binding_generation(),
+            );
             let moved = {
                 let mut last = self
                     .did_epochs
@@ -903,8 +913,27 @@ impl Store {
                     expired,
                     problem: problem.clone(),
                 };
+                // The device that presents the certificate, by its leaf's
+                // binding, which carries the same hash
+                // (docs/design/identity-trust.md §5.4).
+                let device = agent.clients(&room).ok().and_then(|clients| {
+                    clients.into_iter().find(|client| match &client.binding {
+                        SenderBinding::X509 { certificate: c }
+                        | SenderBinding::X509Unverified { certificate: c, .. } => *c == certificate,
+                        _ => false,
+                    })
+                });
                 self.store_notice(agent, &room, &user, reference, kind, changes, |name| {
-                    certificate_notice(name, expired, &problem)
+                    let fingerprint = device.and_then(|client| {
+                        device_fingerprint(&client.signature_key, &client.user).ok()
+                    });
+                    certificate_notice(
+                        name,
+                        expired,
+                        &problem,
+                        &certificate,
+                        fingerprint.as_ref().map(|half| half.digits()),
+                    )
                 });
             }
             Event::RemovedWithoutAppDataUpdate { room, user, epoch } => {
@@ -1184,7 +1213,7 @@ impl Store {
         let mut seen: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         // The user's own, which goes to `State::own_did`.
         let mut mine: Vec<(String, String)> = Vec::new();
-        for clients in self.room_leaves(agent) {
+        for (_, clients) in self.room_leaves(agent) {
             for client in clients.iter() {
                 if client.user.is_empty() {
                     continue;
@@ -1248,7 +1277,10 @@ impl Store {
     /// user shares with them, each client counted once however many such
     /// groups it is in: the reachability MONITOR reports and JMAP's
     /// `ChatContact.reachable` shows (docs/design/agent-frontends.md
-    /// §7.39, decision mimid-1wgh.146).
+    /// §7.39, decision mimid-1wgh.146). Then keeps a
+    /// [`crate::record::Client`] record of every leaf's key, the user's
+    /// own devices included, and stores the new-device notices
+    /// (`record_clients`).
     ///
     /// Two differences from `refresh_dids`, which walks the same rooms
     /// and the same leaves. A user absent from every room is set to `0`
@@ -1274,19 +1306,21 @@ impl Store {
     /// ([`mimid_agent_core::uri::normalized_uri`]). `refresh_dids`
     /// compares them raw, which bead mimid-1wgh.147 holds.
     pub(crate) fn refresh_clients(&self, agent: &Agent, changes: &mut Vec<Change>) {
+        let me = normalized_uri(&self.user).into_owned();
+        let leaves = self.room_leaves(agent);
         // Normalized user URI -> the signature keys of its leaves across
         // every shared room: a device in five shared rooms is one client,
         // not five (bead mimid-1wgh.151). The leaf index names a client
         // only within its group; the signature key names it everywhere
         // (draft-atwood-jmap-chat-mimi-00 §Clients).
         let mut counted: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for clients in self.room_leaves(agent) {
+        for (_, clients) in &leaves {
             for client in clients.iter() {
-                if client.user.is_empty() || client.user == self.user {
+                if client.user.is_empty() {
                     continue;
                 }
                 let user = normalized_uri(&client.user).into_owned();
-                if user == self.user {
+                if user == me {
                     continue;
                 }
                 counted
@@ -1295,22 +1329,197 @@ impl Store {
                     .insert(client.signature_key.clone());
             }
         }
-        let mut state = self.state();
-        let keys: Vec<Key> = state.people.keys().cloned().collect();
-        for key in keys {
-            let Some(person) = state.people.get_mut(&key) else {
-                continue;
-            };
-            let wanted = counted
-                .get(normalized_uri(&person.user).as_ref())
-                .map_or(0, |devices| {
-                    u32::try_from(devices.len()).unwrap_or(u32::MAX)
-                });
-            if person.clients == Some(wanted) {
-                continue;
+        {
+            let mut state = self.state();
+            let keys: Vec<Key> = state.people.keys().cloned().collect();
+            for key in keys {
+                let Some(person) = state.people.get_mut(&key) else {
+                    continue;
+                };
+                let wanted = counted
+                    .get(normalized_uri(&person.user).as_ref())
+                    .map_or(0, |devices| {
+                        u32::try_from(devices.len()).unwrap_or(u32::MAX)
+                    });
+                if person.clients == Some(wanted) {
+                    continue;
+                }
+                person.clients = Some(wanted);
+                changes.push(Change::PersonChanged(key));
             }
-            person.clients = Some(wanted);
-            changes.push(Change::PersonChanged(key));
+        }
+        self.record_clients(agent, &leaves, changes);
+    }
+
+    /// Upserts a [`crate::record::Client`] for each key of `leaves` (the
+    /// rooms' leaves as `room_leaves` read them, so no credential is
+    /// decoded again), and stores the new-device notice for each key not
+    /// seen before (docs/design/identity-trust.md §5.4; decision
+    /// mimid-1wgh.209), in each room where it is a leaf:
+    ///
+    /// - for a contact who had a Client record before this pass, if the
+    ///   key's binding is `basic`, `x509` or `x509Unverified`. A
+    ///   `did_webvh` key of the pinned SCID is not announced: the
+    ///   contact's own controller listed it, and the comparison code
+    ///   covers it. One that breaks the pin has its identity notice;
+    /// - for the user's own, whatever its binding, `did_webvh` included,
+    ///   if the user had one before this pass: a provider can mint a
+    ///   leaf for its own user as for anyone, and a controller key can
+    ///   be stolen;
+    /// - never for this device's own key, nor for a person's first
+    ///   devices, the ones seen in the pass that makes their first
+    ///   record: there is nothing yet to differ from.
+    ///
+    /// A key's fingerprint costs
+    /// [`mimid_agent_core::fingerprint::ITERATIONS`] SHA-512 rounds, so it
+    /// is computed once, when the record is made or its user changes, and
+    /// outside the records' lock.
+    ///
+    /// Limitations:
+    ///
+    /// - One record per key: a key presented for two users at once is
+    ///   recorded for the first in room order.
+    /// - The notices go to the rooms where the key is a leaf, not yet to
+    ///   the local mimid chat of decision mimid-1wgh.202 (bead
+    ///   mimid-7n7n.28 moves every notice there).
+    fn record_clients(
+        &self,
+        agent: &Agent,
+        leaves: &[(String, Arc<[RoomClient]>)],
+        changes: &mut Vec<Change>,
+    ) {
+        /// One key as this pass found it.
+        struct Seen {
+            user: String,
+            signature_key: Vec<u8>,
+            binding: SenderBinding,
+            rooms: Vec<String>,
+        }
+        /// A notice due: its room, user, Client key, fingerprint, and
+        /// whether the device is the user's own.
+        struct Due {
+            room: String,
+            user: String,
+            client: Key,
+            fingerprint: Option<String>,
+            own: bool,
+        }
+
+        let me = normalized_uri(&self.user).into_owned();
+        let this_device = agent.signature_public_key().to_vec();
+        let mut seen: BTreeMap<Key, Seen> = BTreeMap::new();
+        for (room, clients) in leaves {
+            for client in clients.iter() {
+                if client.user.is_empty() {
+                    continue;
+                }
+                let key = client_id(&client.signature_key).to_string();
+                let entry = seen.entry(key).or_insert_with(|| Seen {
+                    user: normalized_uri(&client.user).into_owned(),
+                    signature_key: client.signature_key.clone(),
+                    binding: client.binding.clone(),
+                    rooms: Vec::new(),
+                });
+                if !entry.rooms.contains(room) {
+                    entry.rooms.push(room.clone());
+                }
+            }
+        }
+        // The keys whose record is new or names another user, with their
+        // fingerprints, computed without the records' lock.
+        let fresh: Vec<Key> = {
+            let state = self.state();
+            seen.iter()
+                .filter(|(key, s)| state.clients.get(*key).is_none_or(|c| c.user != s.user))
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        let fingerprints: BTreeMap<Key, Option<String>> = fresh
+            .into_iter()
+            .map(|key| {
+                let s = &seen[&key];
+                let digits = device_fingerprint(&s.signature_key, &s.user)
+                    .ok()
+                    .map(|half| half.digits().to_owned());
+                (key, digits)
+            })
+            .collect();
+        let now = now_ms();
+        let mut due: Vec<Due> = Vec::new();
+        {
+            let mut state = self.state();
+            // Whose devices the store knew before this pass.
+            let known: BTreeSet<String> = state.clients.values().map(|c| c.user.clone()).collect();
+            for (key, s) in seen {
+                let Some(fingerprint) = fingerprints.get(&key) else {
+                    let Some(record) = state.clients.get_mut(&key) else {
+                        continue;
+                    };
+                    record.last_seen = now;
+                    if record.binding != s.binding {
+                        record.binding = s.binding;
+                        changes.push(Change::ClientChanged(key));
+                    }
+                    continue;
+                };
+                let own = s.user == me;
+                let announced = own
+                    || matches!(
+                        s.binding,
+                        SenderBinding::Basic
+                            | SenderBinding::X509 { .. }
+                            | SenderBinding::X509Unverified { .. }
+                    );
+                if known.contains(&s.user) && announced && s.signature_key != this_device {
+                    due.extend(s.rooms.iter().map(|room| Due {
+                        room: room.clone(),
+                        user: s.user.clone(),
+                        client: key.clone(),
+                        fingerprint: fingerprint.clone(),
+                        own,
+                    }));
+                }
+                let added = !state.clients.contains_key(&key);
+                state.clients.insert(
+                    key.clone(),
+                    Client {
+                        key: key.clone(),
+                        user: s.user,
+                        signature_key: crate::blobs::hex(&s.signature_key),
+                        fingerprint: fingerprint.clone(),
+                        binding: s.binding,
+                        first_seen: now,
+                        last_seen: now,
+                        ext: BTreeMap::new(),
+                    },
+                );
+                changes.push(if added {
+                    Change::ClientAdded(key)
+                } else {
+                    Change::ClientChanged(key)
+                });
+            }
+        }
+        for notice in due {
+            let reference = new_device_notice_ref(&notice.room, &notice.user, &notice.client);
+            let kind = NoticeKind::NewDevice {
+                user: notice.user.clone(),
+                client: notice.client,
+                fingerprint: notice.fingerprint.clone(),
+            };
+            // The user's own notice names no one, so it makes no person
+            // record of the user.
+            let named = if notice.own { "" } else { notice.user.as_str() };
+            let (fingerprint, own) = (notice.fingerprint, notice.own);
+            self.store_notice(
+                agent,
+                &notice.room,
+                named,
+                reference,
+                kind,
+                changes,
+                |name| new_device_notice(name, fingerprint.as_deref(), own),
+            );
         }
     }
 

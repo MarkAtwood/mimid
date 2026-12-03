@@ -8,7 +8,7 @@
 //! [`crate::action`]). Users are named by their MIMI user URI everywhere,
 //! never by a key, so a record never needs another to say who it means.
 //!
-//! Room, Message, Person, Ban and ReadPosition records carry an
+//! Room, Message, Person, Client, Ban and ReadPosition records carry an
 //! [`Ext`] map, keyed by front end (`"jmap"`, `"irc"`): the store saves
 //! it with the record and never reads it.
 //!
@@ -589,6 +589,20 @@ pub enum NoticeKind {
     /// The provider can be reached again, after a
     /// [`NoticeKind::ProviderUnreachable`].
     ProviderReachable,
+    /// A device not seen before appeared for a person who already had
+    /// one, or for the user (docs/design/identity-trust.md §5.4; decision
+    /// mimid-1wgh.209). INVENTED, NOT FROM SPEC.
+    #[serde(rename_all = "camelCase")]
+    NewDevice {
+        /// The device's user URI, normalized; the user's own for one of
+        /// theirs.
+        user: String,
+        /// The device's [`Client`] key.
+        client: Key,
+        /// Its fingerprint ([`Client::fingerprint`]), if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fingerprint: Option<String>,
+    },
 }
 
 /// A message in a room: received, sent by the user, or a notice.
@@ -879,6 +893,47 @@ pub struct Person {
     /// count in [`Person::clients`], and they are told nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// Front-end extensions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ext: Ext,
+}
+
+/// A device: one signature key seen as a leaf of a room this device is in,
+/// a contact's or one of the user's own (docs/design/identity-trust.md
+/// §5.1). INVENTED, NOT FROM SPEC, all of it (decision mimid-1wgh.207).
+///
+/// Kept after its leaf is gone, because whether a key was ever seen
+/// before is what the new-device notice turns on (§5.4); it goes with its
+/// person ([`crate::Store::forget_person`]). Written by each sync that
+/// reads the rooms' leaves (`crate::sync`'s `refresh_clients`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Client {
+    /// The store key: the key's `clientId`
+    /// ([`mimid_agent_core::fingerprint::client_id`]), not a minted key,
+    /// so the same key is the same record wherever it is seen.
+    pub key: Key,
+    /// The user URI its leaf presents, in RFC 3986 normal form
+    /// ([`mimid_agent_core::uri::normalized_uri`]): not proven unless
+    /// [`Client::binding`] proves it.
+    pub user: String,
+    /// The leaf's SignaturePublicKey octets, without the length prefix,
+    /// as lowercase hex.
+    pub signature_key: String,
+    /// The device fingerprint, 30 digits
+    /// ([`mimid_agent_core::fingerprint::device_fingerprint`] over the
+    /// key and `user`); `None` for a key that function refuses (empty, or
+    /// over its length limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// How its key is bound to `user`, as of the last refresh that found
+    /// it a leaf.
+    pub binding: mimid_agent_core::SenderBinding,
+    /// When the store first saw it, in milliseconds.
+    pub first_seen: u64,
+    /// When a refresh last found it a leaf of a room this device is in,
+    /// in milliseconds.
+    pub last_seen: u64,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,

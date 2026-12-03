@@ -14,6 +14,9 @@
 //!   validate against the agent's anchors, and the member stays
 //!   (`Event::CertificateUnverified`; decisions mimid-1wgh.189,
 //!   mimid-1wgh.190).
+//! - The new-device notice: a device not seen before appeared for a
+//!   person who already had one, or for the user
+//!   (docs/design/identity-trust.md §5.4; decision mimid-1wgh.209).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -136,19 +139,90 @@ pub fn certificate_notice_ref(
 }
 
 /// The text of a certificate notice for `name`, the user the certificate
-/// names (unverified), with `problem` from the agent.
+/// names (unverified), with `problem` from the agent: it names the
+/// certificate by `certificate`, its SHA-256 in hex, and the device by
+/// `fingerprint`, its 30 digits, when the device's leaf was found
+/// (docs/design/identity-trust.md §5.4).
 #[must_use]
-pub fn certificate_notice(name: &str, expired: bool, problem: &str) -> String {
+pub fn certificate_notice(
+    name: &str,
+    expired: bool,
+    problem: &str,
+    certificate: &str,
+    fingerprint: Option<&str>,
+) -> String {
     let what = if expired {
         "has expired".to_owned()
     } else {
         format!("could not be verified ({problem})")
     };
+    let device = match fingerprint {
+        Some(digits) => format!(" The device's fingerprint is {}.", grouped(digits)),
+        None => String::new(),
+    };
     format!(
         "Security notice from your mimid agent, not from {name}: the X.509 certificate a \
          device of {name} presents in this chat {what}. The device stays in the chat. Verify \
-         it with {name} by other means before you trust messages from that device."
+         it with {name} by other means before you trust messages from that device. The \
+         certificate's SHA-256 is {certificate}.{device}"
     )
+}
+
+/// The [`MessageRef`] of the new-device notice for device `client` (its
+/// [`crate::record::Client`] key) of `user` in `room`: the first 10
+/// octets of SHA-256 over a label and the parts, each ended by a NUL. A
+/// device is announced once per room, however often its leaves are read
+/// again. INVENTED, NOT FROM SPEC (decision mimid-1wgh.209).
+#[must_use]
+pub fn new_device_notice_ref(room: &str, user: &str, client: &str) -> MessageRef {
+    let mut hash = Sha256::new();
+    for part in ["mimid new-device notice", room, user, client] {
+        hash.update(part.as_bytes());
+        hash.update([0]);
+    }
+    let digest = hash.finalize();
+    let mut out = [0u8; 10];
+    out.copy_from_slice(&digest[..10]);
+    out
+}
+
+/// The text of a new-device notice (docs/design/identity-trust.md §5.4;
+/// decision mimid-1wgh.209): for contact `name`'s device, or with `own`
+/// for one of the user's own. `fingerprint` is the device's 30 digits, of
+/// which the first group is shown, as a device is named in commands.
+#[must_use]
+pub fn new_device_notice(name: &str, fingerprint: Option<&str>, own: bool) -> String {
+    let device = match fingerprint {
+        Some(digits) => format!("fingerprint {} ...", digits.get(..5).unwrap_or(digits)),
+        None => "no fingerprint can be shown for its key".to_owned(),
+    };
+    if own {
+        format!(
+            "Security notice from your mimid agent: a new device was added to your identity \
+             ({device}). If this wasn't you, your identity key may be compromised: find the \
+             device with /msg mimid devices and remove it with forget-device."
+        )
+    } else {
+        format!(
+            "Security notice from your mimid agent, not from {name}: {name} has a device not \
+             seen before ({device}). Their provider can add devices for them. If {name} did \
+             not just add one, verify it with {name} in person or by a call you trust: /msg \
+             mimid identity {name}."
+        )
+    }
+}
+
+/// `digits` in groups of five, separated by spaces, as
+/// [`mimid_agent_core::fingerprint::Half`] displays them.
+fn grouped(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len() + digits.len() / 5);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && i % 5 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The text of a removal notice for `name` (bead mimid-4lp4.4).
@@ -236,14 +310,70 @@ mod tests {
             certificate_notice_ref(room, carol, "00ff", "untrusted")
         );
         assert_ne!(key, certificate_notice_ref(room, carol, "00fe", expired));
-        let text = certificate_notice(carol, true, expired);
+        let digits = "012345678901234567890123456789";
+        let text = certificate_notice(carol, true, expired, "00ff", Some(digits));
         assert!(text.contains("has expired"), "{text}");
         assert!(text.contains("not from mimi://a.example/u/carol"), "{text}");
-        let text = certificate_notice(carol, false, "no valid path");
+        assert!(
+            text.contains("The certificate's SHA-256 is 00ff."),
+            "{text}"
+        );
+        assert!(
+            text.contains("fingerprint is 01234 56789 01234 56789 01234 56789."),
+            "{text}"
+        );
+        let text = certificate_notice(carol, false, "no valid path", "00ff", None);
         assert!(
             text.contains("could not be verified (no valid path)"),
             "{text}"
         );
+        assert!(text.ends_with("SHA-256 is 00ff."), "{text}");
+    }
+
+    // Oracle: Python, hashlib.sha256(b"mimid new-device notice\0
+    // mimi://a.example/r/one\0mimi://a.example/u/alice\0
+    // abcdefghijklmnopqrstuvwxyz\0").digest()[:10].hex().
+    #[test]
+    fn new_device_notices_are_keyed_by_room_user_and_client() {
+        let room = "mimi://a.example/r/one";
+        let alice = "mimi://a.example/u/alice";
+        let client = "abcdefghijklmnopqrstuvwxyz";
+        let key = new_device_notice_ref(room, alice, client);
+        assert_eq!(hex::encode(key), "b146bf083471ea1b9ada");
+        assert_ne!(
+            key,
+            new_device_notice_ref("mimi://a.example/r/two", alice, client)
+        );
+        assert_ne!(
+            key,
+            new_device_notice_ref(room, alice, "abcdefghijklmnopqrstuvwxy2")
+        );
+        assert_ne!(key, notice_ref(room, alice, client, None));
+    }
+
+    #[test]
+    fn new_device_notices_name_the_device_and_who_is_told() {
+        let digits = "987654321098765432109876543210";
+        let text = new_device_notice("Alice", Some(digits), false);
+        assert!(
+            text.contains("not from Alice: Alice has a device not seen before"),
+            "{text}"
+        );
+        assert!(text.contains("(fingerprint 98765 ...)"), "{text}");
+        assert!(text.contains("Their provider can add devices"), "{text}");
+        assert!(text.contains("/msg mimid identity Alice"), "{text}");
+        let own = new_device_notice("Zed", Some(digits), true);
+        assert!(
+            own.contains("a new device was added to your identity (fingerprint 98765 ...)"),
+            "{own}"
+        );
+        assert!(
+            own.contains("If this wasn't you, your identity key may be compromised"),
+            "{own}"
+        );
+        assert!(!own.contains("Zed"), "the own variant names no one: {own}");
+        let text = new_device_notice("Alice", None, false);
+        assert!(text.contains("no fingerprint can be shown"), "{text}");
     }
 
     #[test]

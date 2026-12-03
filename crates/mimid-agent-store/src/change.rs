@@ -22,8 +22,16 @@ pub enum Change {
     /// many of their clients are in a group this user shares
     /// ([`crate::record::Person::clients`]).
     PersonChanged(Key),
-    /// A person record was removed ([`crate::Store::forget_person`]).
+    /// A person record was removed ([`crate::Store::forget_person`]),
+    /// and with it their [`crate::record::Client`] records.
     PersonForgotten(Key),
+    /// A device was first seen: a [`crate::record::Client`] record was
+    /// made (docs/design/identity-trust.md §5.5).
+    ClientAdded(Key),
+    /// A device's binding, user or fingerprint changed. Its `lastSeen`
+    /// moving alone is not published: it moves at every refresh that
+    /// finds the device, and says nothing a front end shows.
+    ClientChanged(Key),
     /// A room was joined, hosted or found.
     RoomAdded(Key),
     /// A room's participants or roles changed, or may have: the front end

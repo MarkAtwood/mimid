@@ -51,9 +51,10 @@ use serde_json::{Map, Value, json};
 /// table of OpenMLS's, which hold the private keys and the epoch
 /// secrets. `agent_state` is in it because its row is documented to
 /// hold no private key.
-pub const PLAIN: [&str; 13] = [
+pub const PLAIN: [&str; 14] = [
     "agent_state",
     "bans",
+    "clients",
     "credential_meta",
     "journal",
     "messages",

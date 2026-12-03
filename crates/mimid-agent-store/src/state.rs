@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::content::BodyType;
 use crate::convert::MessageRef;
 use crate::record::{
-    Ban, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition, Revision,
-    Room, Sender, Tombstone,
+    Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition,
+    Revision, Room, Sender, Tombstone,
 };
 use crate::retry::PendingAttachment;
 use crate::sync::MAX_EDIT_HISTORY;
@@ -29,6 +29,9 @@ pub struct State {
     pub rooms: BTreeMap<Key, Room>,
     /// People by key.
     pub people: BTreeMap<Key, Person>,
+    /// Devices by key, the user's own among them
+    /// (docs/design/identity-trust.md §5.1).
+    pub clients: BTreeMap<Key, Client>,
     /// Messages by key.
     pub messages: BTreeMap<Key, Message>,
     /// Bans by key.
@@ -300,9 +303,13 @@ impl State {
         true
     }
 
-    /// Removes person `key`; the user gets a new record when next seen.
+    /// Removes person `key` and their [`Client`] records; the user gets a
+    /// new record when next seen, and their devices are then first seen
+    /// again (docs/design/identity-trust.md §5.1).
     pub fn remove_person(&mut self, key: &str) -> Option<Person> {
         let person = self.people.remove(key)?;
+        let user = mimid_agent_core::uri::normalized_uri(&person.user).into_owned();
+        self.clients.retain(|_, client| client.user != user);
         self.reindex();
         Some(person)
     }
