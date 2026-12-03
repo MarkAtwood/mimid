@@ -201,7 +201,7 @@ impl AgentChat {
             Err(failure) => return refused(failure),
         };
         match self.store.kick(chat.id.as_ref(), &users).await {
-            Ok(()) => Ok(Ok(())),
+            Ok(_) => Ok(Ok(())),
             Err(e) => refused(action_set_failure(e)),
         }
     }

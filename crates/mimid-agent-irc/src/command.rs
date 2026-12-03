@@ -74,7 +74,7 @@
 //!   gets the NOTICE alone (§7.38). `RESTART` is 481, the one numeric
 //!   Modern gives a command it calls optional.
 
-use mimid_agent_store::action::{ActionError, MemberChanges, Role, SendOptions};
+use mimid_agent_store::action::{ActionError, MemberChanges, Outcome, Role, SendOptions};
 use mimid_agent_store::convert::MessageRef;
 use mimid_agent_store::record::Key;
 
@@ -1234,7 +1234,18 @@ impl Session {
         // the change reaches them.
         self.shared.set_part_reason(key, Some(reason));
         match store.leave(key).await {
-            Ok(()) => {
+            // Queued (bead mimid-7n7n.26): the PART comes, with the
+            // reason kept above, when the room's record is leaving, at
+            // the sync after the agent has sent the leave.
+            Ok(Outcome::Queued) => {
+                let channel = self
+                    .channels
+                    .get(key)
+                    .map_or_else(|| key.to_owned(), |view| view.name.clone());
+                self.tell_if_change_queued(&format!("your leaving {channel}"), Outcome::Queued);
+                self.save().await;
+            }
+            Ok(_) => {
                 if let Some(view) = self.channels.remove(key) {
                     self.part_own(&view.name, reason);
                 }
@@ -1497,7 +1508,12 @@ impl Session {
         }
         let store = self.store();
         match store.retract(&key).await {
-            Ok(_) => self.save().await,
+            // Queued is not failed (bead mimid-7n7n.26): no FAIL, which
+            // would have the user redact it again.
+            Ok((_, outcome)) => {
+                self.tell_if_change_queued(&format!("your deletion in {target}"), outcome);
+                self.save().await;
+            }
             Err(error) => fail(
                 self,
                 vec![
@@ -1557,7 +1573,7 @@ impl Session {
             if result.is_err() {
                 self.own_sends.remove(&key);
             }
-            result.map(|_| ())
+            result.map(|(_, outcome)| outcome)
         } else if let Some(reaction) = unreact {
             let me = self.me();
             let own = store.state().messages.get(&message).and_then(|m| {
@@ -1567,14 +1583,21 @@ impl Session {
                     .map(|r| r.key.clone())
             });
             match own {
-                Some(key) => store.unreact(&message, &key).await.map(|_| ()),
+                Some(key) => store
+                    .unreact(&message, &key)
+                    .await
+                    .map(|(_, outcome)| outcome),
                 None => return,
             }
         } else {
             return;
         };
         match result {
-            Ok(()) => self.save().await,
+            // Queued is not failed (bead mimid-7n7n.26).
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your reaction in {target}"), outcome);
+                self.save().await;
+            }
             Err(error) => {
                 let text = one_line(&format!("Reaction not sent: {error}"));
                 let server = self.shared.server.clone();
@@ -1683,7 +1706,7 @@ impl Session {
             store
                 .ban(store.new_key(), key, &user, None, None)
                 .await
-                .map(|_| ())
+                .map(|(_, outcome)| outcome)
         } else {
             let ban = store
                 .state()
@@ -1692,7 +1715,10 @@ impl Session {
                 .find(|b| b.room == key && b.user == user)
                 .map(|b| b.key.clone());
             match ban {
-                Some(ban) => store.unban(&ban).await.map(|_| ()),
+                Some(ban) => store
+                    .unban(&ban)
+                    .await
+                    .map(|lifted| lifted.map_or(Outcome::Accepted, |(_, outcome)| outcome)),
                 None => {
                     self.server_notice(&format!("mimid: {nick} is not banned in {channel}"));
                     return;
@@ -1700,7 +1726,8 @@ impl Session {
             }
         };
         match result {
-            Ok(()) => {
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your ban change in {channel}"), outcome);
                 let server = self.shared.server.clone();
                 let mode = if add { "+b" } else { "-b" };
                 self.send(&Out::new(
@@ -1725,8 +1752,12 @@ impl Session {
             .push((user, if add { Role::Admin } else { Role::Member }));
         let store = self.store();
         match store.change_members(key, &changes).await {
-            // The MODE line comes with the room's change.
-            Ok(()) => self.save().await,
+            // The MODE line comes with the room's change; for a change
+            // queued (bead mimid-7n7n.26), once the sync reads it back.
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your role change in {channel}"), outcome);
+                self.save().await;
+            }
             // No role of the room would show the user as asked (decision
             // mimid-1wgh.203 part 3): 696 ERR_INVALIDMODEPARAM, with why.
             Err(error @ ActionError::NoSuchRole { .. }) => {
@@ -1766,7 +1797,10 @@ impl Session {
         // with the room's change, to every connection.
         let store = self.store();
         match store.set_subject(&key, subject).await {
-            Ok(()) => self.save().await,
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your topic of {channel}"), outcome);
+                self.save().await;
+            }
             Err(error) if let Some(capability) = error.missing_capability() => {
                 self.numeric(
                     "482",
@@ -3150,7 +3184,12 @@ impl Session {
             return;
         };
         match self.take_out(channel, nicks, TakeOut::Remove).await {
-            Ok(()) => self.server_notice(&format!(
+            // Queued is not failed (bead mimid-7n7n.26).
+            Ok(Outcome::Queued) => self.tell_if_change_queued(
+                &format!("your removal of {nicks} from {channel}"),
+                Outcome::Queued,
+            ),
+            Ok(_) => self.server_notice(&format!(
                 "mimid: {nicks} removed from {channel}; only a new invite brings them back"
             )),
             Err(TakeOutError::NoChannel) => self.numeric("403", &[channel, "No such channel"]),
@@ -3172,7 +3211,7 @@ impl Session {
         channel: &str,
         nicks: &str,
         how: TakeOut,
-    ) -> Result<(), TakeOutError> {
+    ) -> Result<Outcome, TakeOutError> {
         let key = self.shown_room(channel).ok_or(TakeOutError::NoChannel)?;
         let mut users = Vec::new();
         for nick in nicks.split(',').filter(|n| !n.is_empty()) {
@@ -3193,9 +3232,9 @@ impl Session {
             }
             TakeOut::Kick => store.kick(&key, &users).await,
         };
-        result.map_err(TakeOutError::Failed)?;
+        let outcome = result.map_err(TakeOutError::Failed)?;
         self.save().await;
-        Ok(())
+        Ok(outcome)
     }
 
     async fn invite(&mut self, line: &Line) {
@@ -3215,7 +3254,8 @@ impl Session {
         changes.invite.push(user.clone());
         let store = self.store();
         match store.change_members(&key, &changes).await {
-            Ok(()) => {
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your invite of {nick} to {channel}"), outcome);
                 let who = self.shared.names().identity(&user);
                 let name = self.channels[&key].name.clone();
                 self.numeric("341", &[&who.nick, &name]);

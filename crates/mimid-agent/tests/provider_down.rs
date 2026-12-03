@@ -3,7 +3,9 @@
 //! same bytes when the provider is back, so the store records it as
 //! pending under the caller's key and settles that record then. A user
 //! told it failed would type it again, and the peers would get two
-//! separately encrypted copies.
+//! separately encrypted copies. The same holds for edits, reactions,
+//! retractions and Commits (bead mimid-7n7n.26): each is answered as
+//! made, said to be queued on IRC, and reaches the peer once.
 //!
 //! The provider is made unreachable through the test server's switch on
 //! its live stream (`common::PushControl`): every open connection is cut
@@ -24,11 +26,14 @@
 mod common;
 
 use common::irc::{Irc, Msg};
-use common::{ALICE, BOB, Client, Running, Server, config, server, until_store};
+use common::{
+    ALICE, BOB, BOB_B, Client, Running, Server, config, server, two_providers, until_store,
+};
 use mimid_agent::config::IrcSetting;
 use mimid_agent_store::Store;
 use mimid_agent_store::action::SendOptions;
-use mimid_agent_store::record::{Delivery, Sender};
+use mimid_agent_store::content::BodyType;
+use mimid_agent_store::record::{Delivery, Message, Sender};
 use serde_json::{Value, json};
 
 /// The client's `sentAt` for every Message it posts.
@@ -402,6 +407,356 @@ async fn the_user_is_told_once_that_the_provider_is_unreachable_and_once_that_it
     assert_eq!(irc_notices(&irc.seen, UNREACHABLE), 1, "{:#?}", irc.seen);
     assert_eq!(messages_with_text(&a, &chat_a, UNREACHABLE).await.len(), 1);
     assert_eq!(notices(&alice.store, REACHABLE), 1);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// alice's record of message `key` and bob's of the same message, found
+/// by its first MIMI message ID.
+fn both_of(alice: &Running, bob: &Running, key: &str) -> (Message, Option<Message>) {
+    let mine = alice.store.state().messages[key].clone();
+    let theirs = bob
+        .store
+        .state()
+        .messages
+        .values()
+        .find(|m| m.mimi_id == mine.mimi_id)
+        .cloned();
+    (mine, theirs)
+}
+
+/// Lets connections through again once alice's store has said the
+/// provider cannot be reached, and waits until a sync of hers has
+/// reached it: the notice that it is reachable again (bead
+/// mimid-7n7n.20), which follows a sync whose first step sent everything
+/// the agent's outbox kept.
+async fn provider_back(server: &Server, alice: &Running) {
+    until_store("the unreachable notice", &alice.store, |s| {
+        notices(s, UNREACHABLE) > 0
+    })
+    .await;
+    server.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+    until_store("the reachable notice", &alice.store, |s| {
+        notices(s, REACHABLE) > 0
+    })
+    .await;
+}
+
+/// Regression test for bead mimid-7n7n.26 at the store: an edit, a
+/// reaction, the take-back of a reaction and a retraction made while the
+/// provider is cut are not errors and are applied to alice's records at
+/// once; once the provider is back, each reaches bob once. Once is
+/// checked by the records' versions (one revision, one alias) and
+/// reactions, after a later message has reached bob, since the hub
+/// delivers in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_reactions_and_retractions_with_the_provider_down_are_applied_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair {
+        alice, bob, chat_a, ..
+    } = pair(&server, dir.path(), false).await;
+    let options = SendOptions::new();
+    let mut keys = Vec::new();
+    for text in ["to edit", "to react to", "to retract"] {
+        let key = alice.store.new_key();
+        alice
+            .store
+            .send_message(key.clone(), &chat_a, text, &[], &options)
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    let liked = alice.store.new_key();
+    alice
+        .store
+        .react(liked.clone(), &keys[0], None, "👍")
+        .await
+        .unwrap();
+    until_store("bob to have the reaction", &bob.store, |s| {
+        records(s, "to edit")
+            .first()
+            .is_some_and(|m| m.reactions.len() == 1)
+            && !records(s, "to react to").is_empty()
+            && !records(s, "to retract").is_empty()
+    })
+    .await;
+
+    provider_down(&server).await;
+    alice
+        .store
+        .edit(&keys[0], "edited", BodyType::Plain)
+        .await
+        .expect("a queued edit is not an error");
+    alice
+        .store
+        .unreact(&keys[0], &liked)
+        .await
+        .expect("a queued take-back of a reaction is not an error");
+    alice
+        .store
+        .react(alice.store.new_key(), &keys[1], None, "🎉")
+        .await
+        .expect("a queued reaction is not an error");
+    alice
+        .store
+        .retract(&keys[2])
+        .await
+        .expect("a queued retraction is not an error");
+    // Applied to alice's records at once.
+    {
+        let state = alice.store.state();
+        assert_eq!(state.messages[&keys[0]].body, "edited");
+        assert!(state.messages[&keys[0]].reactions.is_empty());
+        assert_eq!(state.messages[&keys[1]].reactions.len(), 1);
+        assert!(state.messages[&keys[2]].deleted.is_some_and(|d| d.for_all));
+    }
+
+    provider_back(&server, &alice).await;
+    let after = "sent once the provider is back";
+    alice
+        .store
+        .send_message(alice.store.new_key(), &chat_a, after, &[], &options)
+        .await
+        .unwrap();
+    until_store("bob to receive the later message", &bob.store, |s| {
+        !records(s, after).is_empty()
+    })
+    .await;
+
+    let (mine, theirs) = both_of(&alice, &bob, &keys[0]);
+    let theirs = theirs.expect("bob has the edited message");
+    for record in [&mine, &theirs] {
+        assert_eq!(record.body, "edited", "{record:#?}");
+        assert_eq!(record.edit_history.len(), 1, "{record:#?}");
+        assert_eq!(record.aliases.len(), 1, "{record:#?}");
+        assert!(record.reactions.is_empty(), "{record:#?}");
+    }
+    let (mine, theirs) = both_of(&alice, &bob, &keys[1]);
+    let theirs = theirs.expect("bob has the message reacted to");
+    for record in [&mine, &theirs] {
+        assert_eq!(record.reactions.len(), 1, "{record:#?}");
+        assert_eq!(record.reactions[0].reaction, "🎉");
+        assert_eq!(record.reactions[0].sender, ALICE);
+    }
+    let (mine, theirs) = both_of(&alice, &bob, &keys[2]);
+    let theirs = theirs.expect("bob has the retracted message");
+    for record in [&mine, &theirs] {
+        assert!(record.deleted.is_some_and(|d| d.for_all), "{record:#?}");
+        assert_eq!(record.aliases.len(), 1, "{record:#?}");
+    }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// `Event::Unsent` end to end (beads mimid-7n7n.19, mimid-7n7n.26): a
+/// message alice's agent queued while her provider was cut, which the
+/// hub refuses when the agent sends it again, ends `Failed` under the
+/// key it was queued under, and never reaches bob. The hub is bob's
+/// (b.example), so his Commit moves the room on while alice's provider
+/// is cut; her message, of the epoch before, is then `epochTooOld`
+/// (protocol-07 §5.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_message_the_hub_refuses_when_sent_again_is_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let bc = bob.client().await;
+    let alice_contact = bc.create("ChatContact", json!({"identity": ALICE})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat_b = bc
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": "refused", "memberIds": [alice_contact]}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uri = bob.store.state().rooms[&chat_b].uri.clone();
+    let room_of = |s: &Store| {
+        s.state()
+            .rooms
+            .values()
+            .find(|r| r.uri == uri)
+            .map(|r| r.key.clone())
+    };
+    until_store("alice in the room", &alice.store, |s| room_of(s).is_some()).await;
+    let chat_a = room_of(&alice.store).unwrap();
+
+    provider_down(&a).await;
+    let text = "queued, then refused";
+    let key = alice.store.new_key();
+    let sent = alice
+        .store
+        .send_message(key.clone(), &chat_a, text, &[], &SendOptions::new())
+        .await
+        .expect("a queued send is not an error");
+    assert_eq!(sent.delivery, Delivery::Pending);
+    // bob's Commit, at his hub, which alice's provider being cut does not
+    // stop.
+    bob.store
+        .set_subject(&chat_b, "moved on")
+        .await
+        .expect("bob's subject change");
+
+    a.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+    until_store("the queued message failed", &alice.store, |s| {
+        s.state()
+            .messages
+            .get(&key)
+            .is_some_and(|m| m.delivery == Delivery::Failed)
+    })
+    .await;
+    assert_eq!(records(&alice.store, text).len(), 1);
+
+    // A later message reaches bob; the refused one never did.
+    let after = "sent after the refusal";
+    alice
+        .store
+        .send_message(
+            alice.store.new_key(),
+            &chat_a,
+            after,
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bob_counts(&bob, after, &[text]).await, [0]);
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// The role bob holds in the record of room `chat` in `store`.
+fn bob_role(store: &Store, chat: &str) -> Option<u32> {
+    store.state().rooms[chat]
+        .participants
+        .iter()
+        .find(|p| p.user == BOB)
+        .and_then(|p| p.role)
+}
+
+/// Regression test for bead mimid-7n7n.26 over JMAP: a role change made
+/// while the provider is cut is answered as made, not as a failure; once
+/// the provider is back bob holds the new role, by one Commit: the
+/// group's epoch at both has moved by one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_change_with_the_provider_down_is_made_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair {
+        alice,
+        bob,
+        a,
+        chat_a,
+        chat_b,
+    } = pair(&server, dir.path(), false).await;
+    let bob_contact = a
+        .get("ChatContact", None)
+        .await
+        .into_iter()
+        .find(|c| c["identity"] == json!(BOB))
+        .expect("bob's ChatContact")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let uri = alice.store.state().rooms[&chat_a].uri.clone();
+    let epoch = alice.store.agent().lock().await.epoch(&uri).unwrap();
+    let before = bob_role(&alice.store, &chat_a);
+    assert_eq!(bob_role(&bob.store, &chat_b), before);
+
+    provider_down(&server).await;
+    let answer = a
+        .call(
+            "Chat/set",
+            json!({"update": {&chat_a: {"updateMemberRoles": [{"id": bob_contact, "role": "admin"}]}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&chat_a).is_some(), "{answer}");
+
+    provider_back(&server, &alice).await;
+    until_store("bob's new role, at bob", &bob.store, |s| {
+        bob_role(s, &chat_b).is_some_and(|role| Some(role) != before)
+    })
+    .await;
+    until_store("bob's new role, at alice", &alice.store, |s| {
+        bob_role(s, &chat_a) == bob_role(&bob.store, &chat_b)
+    })
+    .await;
+    assert_eq!(
+        alice.store.agent().lock().await.epoch(&uri).unwrap(),
+        epoch + 1
+    );
+    assert_eq!(
+        bob.store.agent().lock().await.epoch(&uri).unwrap(),
+        epoch + 1
+    );
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Regression test for bead mimid-7n7n.26 over IRC: a reaction and a
+/// REDACT sent while the provider is cut get no FAIL and no NOTICE that
+/// they were not sent, but a NOTICE each that it is queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn irc_reactions_and_redactions_with_the_provider_down_are_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let Pair { alice, bob, .. } = pair(&server, dir.path(), true).await;
+    let caps = [
+        "message-tags",
+        "server-time",
+        "echo-message",
+        "draft/message-redaction",
+    ];
+    let (mut irc, _) =
+        Irc::register(alice.irc.unwrap(), alice.token().trim(), "someone", &caps).await;
+    let channel = irc.until_command("JOIN").await.params[0].clone();
+    let text = "to react to and redact";
+    irc.send(&format!("PRIVMSG {channel} :{text}")).await;
+    let echo = irc
+        .until("the echo", |m| m.command == "PRIVMSG" && m.text() == text)
+        .await;
+    let msgid = echo.tags["msgid"].clone();
+
+    provider_down(&server).await;
+    irc.send(&format!(
+        "@+draft/react=👍;+draft/reply={msgid} TAGMSG {channel}"
+    ))
+    .await;
+    irc.send(&format!("REDACT {channel} {msgid}")).await;
+    let answers = irc.sync().await;
+    assert!(!answers.iter().any(|m| m.command == "FAIL"), "{answers:#?}");
+    assert!(
+        !answers
+            .iter()
+            .any(|m| m.command == "NOTICE" && m.text().contains("not sent")),
+        "{answers:#?}"
+    );
+    // Not the agent's notice that the provider cannot be reached, which
+    // says that messages will be queued and may come in between.
+    for what in ["your reaction", "your deletion"] {
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|m| m.command == "NOTICE"
+                    && m.text().contains(what)
+                    && m.text().contains("queued"))
+                .count(),
+            1,
+            "{what}: {answers:#?}"
+        );
+    }
 
     alice.stop().await;
     bob.stop().await;

@@ -49,9 +49,22 @@
 //!   or its answer was lost) is not a failure (bead mimid-7n7n.19):
 //!   [`Store::send_message`] and [`Store::send_call`] record it as
 //!   [`Delivery::Pending`], and the sync that sends it settles that
-//!   record. The other writes that send (edits, reactions, retractions,
-//!   membership changes) still report it as their error, though the
-//!   agent sends them again too.
+//!   record.
+//! - The other writes that send are not failures then either (bead
+//!   mimid-7n7n.26); each returns [`Outcome::Queued`]. An edit, a
+//!   reaction, its take-back and a retraction are applied to the record
+//!   at once, at the time they were queued, as the user made them, and
+//!   are not marked pending: [`Delivery`] is the first version's. The
+//!   sync that sends one skips its `Event::Sent` as already recorded, so
+//!   the record keeps the queued time, not the hub's. A Commit or
+//!   proposals (an invite, a removal, a role or subject change, a kick,
+//!   a leave) change the records when the sync reads them back, as for
+//!   one an earlier attempt left; a ban is recorded and an unban's
+//!   record removed at once, as when accepted. If the hub refuses one
+//!   when the agent sends it again, the agent's notice says so and the
+//!   record is not set back: an edit, reaction or retraction stays
+//!   applied here only, and the sync's ban mirroring restores a ban the
+//!   room still holds without its reason.
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -78,9 +91,9 @@ use crate::state::RemovedRoom;
 use crate::store::Store;
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
 
-/// What a send of a new message came to: accepted by the hub, or queued
-/// in the agent's outbox with its outcome unknown (bead mimid-7n7n.19).
-struct Outcome {
+/// What a send of a message came to: accepted by the hub, or queued in
+/// the agent's outbox with its outcome unknown (bead mimid-7n7n.19).
+struct Sending {
     message_id: mimi_content::MessageId,
     /// The hub's acceptance time; for a queued message, when it was
     /// queued.
@@ -88,7 +101,7 @@ struct Outcome {
     delivery: Delivery,
 }
 
-impl Outcome {
+impl Sending {
     /// The outcome of an agent send: a queued message
     /// ([`AgentError::Queued`]) is not an error, as the agent sends it
     /// again; every other error is.
@@ -113,6 +126,64 @@ impl Outcome {
             }
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+impl Sending {
+    /// Whether it was accepted or queued.
+    fn outcome(&self) -> Outcome {
+        if self.delivery == Delivery::Pending {
+            Outcome::Queued
+        } else {
+            Outcome::Accepted
+        }
+    }
+}
+
+/// What a write that sends to the room came to, when it was not refused
+/// (bead mimid-7n7n.26): an edit, a reaction or its take-back, a
+/// retraction, a membership, role or subject change, a ban, an unban, a
+/// kick or a leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// The hub accepted it, or there was nothing to send.
+    Accepted,
+    /// The provider could not be reached, or its answer was lost: the
+    /// agent keeps it in its outbox and sends the same bytes at a later
+    /// sync. It is not a failure, and making it again would make it
+    /// twice. A front end says it is queued.
+    Queued,
+}
+
+impl Outcome {
+    /// [`Outcome::Queued`] if either is.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        if self == Self::Queued || other == Self::Queued {
+            Self::Queued
+        } else {
+            Self::Accepted
+        }
+    }
+}
+
+/// The outcome of an agent call that sends a Commit or proposals: one
+/// left queued (`AgentError::UpdateQueued`) is not an error, as the agent
+/// sends it again; every other error is.
+fn update_outcome(result: Result<(), AgentError>) -> Result<Outcome, AgentError> {
+    match result {
+        Ok(()) => Ok(Outcome::Accepted),
+        Err(AgentError::UpdateQueued { what, cause }) => {
+            tracing::info!(
+                name: "store_update_queued",
+                operation = %what,
+                reason = %cause,
+                "a change is queued until the provider can be reached"
+            );
+            Ok(Outcome::Queued)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -990,23 +1061,27 @@ impl Store {
     /// change names the user, [`ActionError::NoSuchRole`],
     /// [`ActionError::FixedMembership`] for a leave [`Store::leave`]
     /// refuses, and [`ActionError::Agent`]. The changes before a failed
-    /// one stay made.
+    /// one stay made. A change the agent queued is not an error: the
+    /// result is then [`Outcome::Queued`], and the records change when
+    /// the sync reads it back; a leave leaves the room's record active
+    /// until then.
     pub async fn change_members(
         &self,
         key: &str,
         changes: &MemberChanges,
-    ) -> Result<(), ActionError> {
+    ) -> Result<Outcome, ActionError> {
         let uri = self.room_uri(key)?;
         if changes.roles.iter().any(|(user, _)| *user == self.user) {
             return Err(ActionError::OwnRole);
         }
         let mut agent = self.agent.lock().await;
         let result = async {
+            let mut outcome = Outcome::Accepted;
             for user in &changes.invite {
-                agent.invite(&uri, user).await?;
+                outcome = outcome.and(update_outcome(agent.invite(&uri, user).await)?);
             }
             for user in &changes.remove {
-                agent.remove(&uri, user).await?;
+                outcome = outcome.and(update_outcome(agent.remove(&uri, user).await)?);
             }
             for (user, role) in &changes.roles {
                 let index = match (role, role.index_in(&RoomRoles::of(&agent, &uri))) {
@@ -1020,17 +1095,22 @@ impl Store {
                         });
                     }
                 };
-                agent.change_role(&uri, user, index).await?;
+                outcome = outcome.and(update_outcome(agent.change_role(&uri, user, index).await)?);
             }
             if changes.leave {
                 self.check_leave(&agent, &uri)?;
-                agent.leave(&uri).await?;
-                if let Some(room) = self.state().rooms.get_mut(key) {
-                    room.status = Status::Leaving;
+                let left = update_outcome(agent.leave(&uri).await)?;
+                // A queued leave: the sync makes the record leaving once
+                // the agent has sent it (reconcile_rooms).
+                if left == Outcome::Accepted {
+                    if let Some(room) = self.state().rooms.get_mut(key) {
+                        room.status = Status::Leaving;
+                    }
+                    self.record([Change::RoomLeft(key.to_owned())]);
                 }
-                self.record([Change::RoomLeft(key.to_owned())]);
+                outcome = outcome.and(left);
             }
-            Ok(())
+            Ok(outcome)
         }
         .await;
         self.refresh_participants(&agent, key, &uri);
@@ -1051,13 +1131,14 @@ impl Store {
     ///
     /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`]:
     /// `AgentError::NotPermitted` if the user's role lacks the
-    /// capability, else the agent's or the hub's refusal.
-    pub async fn set_subject(&self, key: &str, subject: &str) -> Result<(), ActionError> {
+    /// capability, else the agent's or the hub's refusal. A change the
+    /// agent queued is [`Outcome::Queued`].
+    pub async fn set_subject(&self, key: &str, subject: &str) -> Result<Outcome, ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
         let result = agent.set_room_subject(&uri, subject).await;
         self.want_sync();
-        Ok(result?)
+        Ok(update_outcome(result)?)
     }
 
     /// Leaves room `key`, if the agent is in it: every device of the user
@@ -1073,24 +1154,29 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`], [`ActionError::FixedMembership`], and
-    /// [`ActionError::Agent`] if leaving fails.
-    pub async fn leave(&self, key: &str) -> Result<(), ActionError> {
+    /// [`ActionError::Agent`] if leaving fails. A leave the agent queued
+    /// is [`Outcome::Queued`], and the record stays active until the
+    /// sync after the agent has sent it.
+    pub async fn leave(&self, key: &str) -> Result<Outcome, ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
         let active = agent
             .rooms()
             .iter()
             .any(|r| r.uri == uri && r.status == RoomStatus::Active);
-        if active {
-            self.check_leave(&agent, &uri)?;
-            agent.leave(&uri).await?;
+        if !active {
+            return Ok(Outcome::Accepted);
+        }
+        self.check_leave(&agent, &uri)?;
+        let outcome = update_outcome(agent.leave(&uri).await)?;
+        if outcome == Outcome::Accepted {
             if let Some(room) = self.state().rooms.get_mut(key) {
                 room.status = Status::Leaving;
             }
             self.record([Change::RoomLeft(key.to_owned())]);
-            self.want_sync();
         }
-        Ok(())
+        self.want_sync();
+        Ok(outcome)
     }
 
     /// Refuses a leave of `uri` if it is a fixed-membership room, read
@@ -1370,7 +1456,7 @@ impl Store {
             room_uri: None,
             other: content.extensions.clone(),
         });
-        let sent = Outcome::of(
+        let sent = Sending::of(
             agent
                 .send_uploaded_with(&uri, text, &uploaded, &content)
                 .await,
@@ -1464,7 +1550,7 @@ impl Store {
         // Held until the record is in, as in Store::send_with.
         let mut agent = self.agent.lock().await;
         let options = crate::expiry::content_options(&expiry);
-        let sent = Outcome::of(
+        let sent = Sending::of(
             agent
                 .send_session_link(
                     &uri,
@@ -1600,13 +1686,15 @@ impl Store {
     /// [`ActionError::NoSuchMessage`], [`ActionError::NoSuchRoom`] for a
     /// message of a room the store does not hold,
     /// [`ActionError::NotEditable`], [`ActionError::TooManyVersions`], and
-    /// [`ActionError::Agent`] if sending fails.
+    /// [`ActionError::Agent`] if sending fails. An edit the agent queued
+    /// is applied, at the time it was queued, and is
+    /// [`Outcome::Queued`] (module documentation).
     pub async fn edit(
         &self,
         key: &str,
         text: &str,
         body_type: BodyType,
-    ) -> Result<Message, ActionError> {
+    ) -> Result<(Message, Outcome), ActionError> {
         let Editable {
             uri,
             first,
@@ -1624,9 +1712,11 @@ impl Store {
         options.extensions.extend(extensions);
         // Locked until the alias is in, as in Store::send.
         let mut agent = self.agent.lock().await;
-        let sent = agent
-            .send_edit_with(&uri, &first, text, &options, self.silent_edits())
-            .await?;
+        let sent = Sending::of(
+            agent
+                .send_edit_with(&uri, &first, text, &options, self.silent_edits())
+                .await,
+        )?;
         let edited = {
             let mut state = self.state();
             state.edit_message(key, text.to_owned(), body_type, sent.accepted_at);
@@ -1634,7 +1724,7 @@ impl Store {
             state.messages.get(key).cloned()
         };
         drop(agent);
-        self.changed_message(key, edited)
+        Ok((self.changed_message(key, edited)?, sent.outcome()))
     }
 
     /// Retracts the user's message `key` for everyone (decision
@@ -1646,13 +1736,15 @@ impl Store {
     /// # Errors
     ///
     /// As [`Store::edit`].
-    pub async fn retract(&self, key: &str) -> Result<Message, ActionError> {
+    pub async fn retract(&self, key: &str) -> Result<(Message, Outcome), ActionError> {
         let Editable { uri, first, .. } = self.editable(key)?;
         // Locked until the alias is in, as in Store::send.
         let mut agent = self.agent.lock().await;
-        let sent = agent
-            .send_retraction(&uri, &first, self.silent_edits())
-            .await?;
+        let sent = Sending::of(
+            agent
+                .send_retraction(&uri, &first, self.silent_edits())
+                .await,
+        )?;
         let retracted = {
             let mut state = self.state();
             state.retract_message(key, sent.accepted_at);
@@ -1660,7 +1752,7 @@ impl Store {
             state.messages.get(key).cloned()
         };
         drop(agent);
-        self.changed_message(key, retracted)
+        Ok((self.changed_message(key, retracted)?, sent.outcome()))
     }
 
     /// Reacts with `reaction` to message `message` (mimi-content-10
@@ -1675,13 +1767,14 @@ impl Store {
     /// a notice, [`ActionError::NoSuchRoom`], and [`ActionError::Agent`]:
     /// `AgentError::Invalid` for an empty reaction or one over
     /// `MAX_REACTION_LEN` octets, else the agent's or the hub's refusal.
+    /// A reaction the agent queued is kept, and is [`Outcome::Queued`].
     pub async fn react(
         &self,
         key: Key,
         message: &str,
         version: Option<&crate::convert::MessageRef>,
         reaction: &str,
-    ) -> Result<Message, ActionError> {
+    ) -> Result<(Message, Outcome), ActionError> {
         let room = self
             .state()
             .messages
@@ -1692,7 +1785,7 @@ impl Store {
         let (_, target) = self.reply_to(&room, message, version)?;
         // Locked until the reaction is in, as in Store::send.
         let mut agent = self.agent.lock().await;
-        let sent = agent.send_reaction(&uri, &target, reaction).await?;
+        let sent = Sending::of(agent.send_reaction(&uri, &target, reaction).await)?;
         let reacted = {
             let mut state = self.state();
             state.add_reaction(
@@ -1709,7 +1802,7 @@ impl Store {
             state.messages.get(message).cloned()
         };
         drop(agent);
-        self.changed_message(message, reacted)
+        Ok((self.changed_message(message, reacted)?, sent.outcome()))
     }
 
     /// Takes back the user's reaction `reaction` to message `message`
@@ -1723,7 +1816,11 @@ impl Store {
     /// [`ActionError::NoSuchMessage`], [`ActionError::NoSuchReaction`] if
     /// the message holds no reaction of that key that the user sent,
     /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`].
-    pub async fn unreact(&self, message: &str, reaction: &str) -> Result<Message, ActionError> {
+    pub async fn unreact(
+        &self,
+        message: &str,
+        reaction: &str,
+    ) -> Result<(Message, Outcome), ActionError> {
         let (room, mimi_id, target) = {
             let state = self.state();
             let record = state
@@ -1739,14 +1836,16 @@ impl Store {
         };
         let uri = self.room_uri(&room)?;
         let mut agent = self.agent.lock().await;
-        agent
-            .send_unreaction(
-                &uri,
-                &mimi_content::MessageId(mimi_id.0),
-                &mimi_content::MessageId(target.0),
-                self.silent_edits(),
-            )
-            .await?;
+        let sent = Sending::of(
+            agent
+                .send_unreaction(
+                    &uri,
+                    &mimi_content::MessageId(mimi_id.0),
+                    &mimi_content::MessageId(target.0),
+                    self.silent_edits(),
+                )
+                .await,
+        )?;
         let now = {
             let mut state = self.state();
             let reference = message_ref(&mimi_content::MessageId(mimi_id.0));
@@ -1754,7 +1853,7 @@ impl Store {
             state.messages.get(message).cloned()
         };
         drop(agent);
-        self.changed_message(message, now)
+        Ok((self.changed_message(message, now)?, sent.outcome()))
     }
 
     /// Marks message `key` deleted here at `at`, in milliseconds, unless
@@ -1802,7 +1901,8 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the ban
-    /// fails.
+    /// fails. A ban the agent queued is recorded as one accepted, and is
+    /// [`Outcome::Queued`].
     pub async fn ban(
         &self,
         ban_key: Key,
@@ -1810,10 +1910,10 @@ impl Store {
         user: &str,
         reason: Option<String>,
         expires_at: Option<u64>,
-    ) -> Result<Ban, ActionError> {
+    ) -> Result<(Ban, Outcome), ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
-        agent.ban(&uri, user).await?;
+        let outcome = update_outcome(agent.ban(&uri, user).await)?;
         let ban = Ban {
             key: ban_key,
             room: key.to_owned(),
@@ -1830,7 +1930,7 @@ impl Store {
             Change::RoomChanged(key.to_owned()),
         ]);
         self.want_sync();
-        Ok(ban)
+        Ok((ban, outcome))
     }
 
     /// Sets the local `reason` and `expires_at` (milliseconds) of ban
@@ -1860,12 +1960,14 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::Agent`] if the unban fails; the record then stays.
-    pub async fn unban(&self, key: &str) -> Result<Option<Ban>, ActionError> {
+    /// An unban the agent queued removes the record as one accepted, and
+    /// is [`Outcome::Queued`].
+    pub async fn unban(&self, key: &str) -> Result<Option<(Ban, Outcome)>, ActionError> {
         let mut agent = self.agent.lock().await;
         let Some(ban) = self.state().bans.get(key).cloned() else {
             return Ok(None);
         };
-        self.lift_ban(&mut agent, &ban).await?;
+        let outcome = update_outcome(self.lift_ban(&mut agent, &ban).await)?;
         let uri = {
             let mut state = self.state();
             state.bans.remove(key);
@@ -1877,7 +1979,7 @@ impl Store {
             self.record([Change::RoomChanged(ban.room.clone())]);
         }
         self.want_sync();
-        Ok(Some(ban))
+        Ok(Some((ban, outcome)))
     }
 
     /// Kicks each of `users` from room `key` (`Agent::kick`): their
@@ -1887,15 +1989,17 @@ impl Store {
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] for the
-    /// first kick that fails; the kicks before it stay made.
-    pub async fn kick(&self, key: &str, users: &[String]) -> Result<(), ActionError> {
+    /// first kick that fails; the kicks before it stay made. A kick the
+    /// agent queued is [`Outcome::Queued`].
+    pub async fn kick(&self, key: &str, users: &[String]) -> Result<Outcome, ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
         let result = async {
+            let mut outcome = Outcome::Accepted;
             for user in users {
-                agent.kick(&uri, user).await?;
+                outcome = outcome.and(update_outcome(agent.kick(&uri, user).await)?);
             }
-            Ok(())
+            Ok(outcome)
         }
         .await;
         // The records change with the agent's member change, at the sync.

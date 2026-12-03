@@ -569,6 +569,23 @@ impl Session {
         self.send_cut(Out::new(&server, "FAIL", params));
     }
 
+    /// Tells the client, if `outcome` is a change the provider could not
+    /// be reached for, that it is queued (bead mimid-7n7n.26), in place of
+    /// the error it would have had: the agent sends it when it can.
+    /// `what` names the change, as "your reaction in #room".
+    pub(crate) fn tell_if_change_queued(
+        &mut self,
+        what: &str,
+        outcome: mimid_agent_store::action::Outcome,
+    ) {
+        if outcome == mimid_agent_store::action::Outcome::Queued {
+            self.server_notice(&format!(
+                "Not sent yet: {what} is queued and will be sent when your provider \
+                 can be reached."
+            ));
+        }
+    }
+
     /// Tells the client, if `sent` is a message the provider could not be
     /// reached for, that it is queued (bead mimid-7n7n.19): the agent
     /// sends it when it can, and the line shows it then, as any other

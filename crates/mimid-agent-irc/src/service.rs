@@ -48,6 +48,7 @@ use crate::conn::{Session, VERSION, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
 use crate::names::SERVICE_NICK;
+use mimid_agent_store::action::Outcome;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
 
 /// How long a link from `link` is good for: long enough to switch to a
@@ -192,11 +193,16 @@ impl Session {
             TakeOut::Remove
         };
         match self.take_out(channel, nicks, how).await {
-            Ok(()) if command == "kick" => self.service_says(&format!(
+            // Queued is not failed (bead mimid-7n7n.26).
+            Ok(Outcome::Queued) => self.service_says(&format!(
+                "not sent yet: your {command} of {nicks} in {channel} is queued and will be \
+                 sent when your provider can be reached"
+            )),
+            Ok(_) if command == "kick" => self.service_says(&format!(
                 "kicked {nicks} from {channel}: their devices left; they stay a participant \
                  and their devices can rejoin"
             )),
-            Ok(()) => self.service_says(&format!(
+            Ok(_) => self.service_says(&format!(
                 "removed {nicks} from {channel}: only a new invite brings them back"
             )),
             Err(TakeOutError::NoChannel) => {

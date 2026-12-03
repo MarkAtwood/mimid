@@ -705,7 +705,9 @@ pub enum Event {
     /// A message this device sent, which a send left queued
     /// ([`AgentError::Queued`]), was refused by the hub when the outbox
     /// sent it again: it will not be sent. An [`Event::Problem`] after it
-    /// says why (bead mimid-7n7n.19).
+    /// says why (bead mimid-7n7n.19). An edit, reaction or retraction
+    /// queued and refused so is reported the same way, under its own
+    /// message ID.
     Unsent {
         /// The room URI.
         room: String,
@@ -1867,7 +1869,8 @@ impl Agent {
     /// without `room_metadata` or a subject that is no `Utf8String`,
     /// [`AgentError::NotPermitted`] if the user's role lacks
     /// `canChangeRoomSubject`, [`AgentError::Refused`] if the hub refuses,
-    /// and the errors of building the Commit.
+    /// [`AgentError::UpdateQueued`] if the Commit is queued, and the
+    /// errors of building it.
     pub async fn set_room_subject(&mut self, room: &str, subject: &str) -> Result<(), AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
@@ -2314,7 +2317,8 @@ impl Agent {
     ///
     /// [`AgentError::NoKeyMaterial`] if the user has not consented or has
     /// no usable KeyPackage, [`AgentError::Refused`] if the hub refuses the
-    /// Commit, and the errors of building it.
+    /// Commit, [`AgentError::UpdateQueued`] if it is queued, and the
+    /// errors of building it.
     #[tracing::instrument(
         level = "debug",
         name = "agent_invite",
@@ -3926,7 +3930,9 @@ impl Agent {
     /// # Errors
     ///
     /// [`AgentError::NoSuchRoom`] if the room is not active, the hub's
-    /// refusal, and the errors of reaching the server.
+    /// refusal, [`AgentError::UpdateQueued`] if the proposals are queued
+    /// (the room stays active until they are sent), and the errors of
+    /// reaching the server.
     pub async fn leave(&mut self, room: &str) -> Result<(), AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
@@ -4179,8 +4185,9 @@ impl Agent {
     ///
     /// [`AgentError::Invalid`] for this user itself, a user not in the
     /// participant list or one with no client in the group,
-    /// [`AgentError::Refused`] if the hub refuses (the room policy), and
-    /// the errors of building the Commit.
+    /// [`AgentError::Refused`] if the hub refuses (the room policy),
+    /// [`AgentError::UpdateQueued`] if the Commit is queued, and the
+    /// errors of building it.
     pub async fn kick(&mut self, room: &str, user: &str) -> Result<(), AgentError> {
         let target = self.moderation_target(room, user)?;
         if target.leaves.is_empty() {
@@ -5225,7 +5232,8 @@ impl Agent {
     /// in one transaction: [`Agent::update_accepted`], or
     /// [`Agent::update_refused`]. Without an answer (an error reaching the
     /// server) the entry stays, with what it left in the group, and the
-    /// next sync sends the same bytes again ([`Agent::finish_outbox`]).
+    /// next sync sends the same bytes again ([`Agent::finish_outbox`]);
+    /// the error is then [`AgentError::UpdateQueued`], unless `again`.
     /// `again` is for an entry an earlier attempt left: a refusal is then
     /// an [`Event::Problem`], not an error, and a finished Commit's new
     /// membership is journaled, since no caller is left to report it.
@@ -5248,7 +5256,20 @@ impl Agent {
         let timed = crate::latency::ROUND_TRIP_UPDATE.start();
         let updated = self.provider.update(&entry.room, &request).await;
         drop(timed);
-        let (response, ids) = updated?;
+        let (response, ids) = match updated {
+            Ok(answer) => answer,
+            // The outcome is unknown: the entry stays, and the next sync
+            // sends the same bytes again. Queued, not failed, so a caller
+            // does not have the user make the change twice (bead
+            // mimid-7n7n.26).
+            Err(e) if !again => {
+                return Err(AgentError::UpdateQueued {
+                    what: format!("{what} in {}", entry.room),
+                    cause: Box::new(e),
+                });
+            }
+            Err(e) => return Err(e),
+        };
         #[cfg(feature = "fail-points")]
         if !again {
             self.fail_at(FailPoint::AfterAccepted)?;

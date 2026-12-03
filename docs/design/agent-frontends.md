@@ -920,7 +920,20 @@ step runs the full check list in AGENTS.md before its commit.
       is queued; the sync that sends it settles the same record
       (`Delivered`, with the hub's time and `senderMsgId`; IRC shows it
       then), or marks it `Failed` on the `Event::Unsent` a refusal at
-      that point journals.
+      that point journals. The other writes are not failures then either
+      (bead mimid-7n7n.26): an edit, reaction, take-back or retraction is
+      `AgentError::Queued` too, and a Commit or proposals of this device
+      (an invite, removal, role or subject change, kick, ban, unban or
+      leave) `AgentError::UpdateQueued`; the store method returns
+      `Outcome::Queued`, JMAP answers the change as made and IRC says in
+      a NOTICE that it is queued. An edit, reaction, take-back or
+      retraction is applied to the record at once, at the time it was
+      queued, and not marked pending; the sync that sends it skips its
+      `Event::Sent` as recorded. A Commit's change reaches the records
+      when the sync reads it back (a leave's record stays active until
+      then); a ban's record is made, and an unban's removed, at once. A
+      refusal when the agent sends one again is the agent's notice
+      (`Event::Problem`); the record is not set back.
     - Restart, or a lost answer. `Agent::receive` first sends every entry
       again, oldest first, with the same bytes; it never encrypts again,
       which would use a ratchet generation twice or skip one. The provider

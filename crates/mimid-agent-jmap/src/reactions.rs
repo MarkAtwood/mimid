@@ -86,7 +86,7 @@ impl AgentChat {
                 )));
             }
             let emoji = value.get("emoji").and_then(Value::as_str).unwrap_or("");
-            let record = self
+            let (record, _) = self
                 .store
                 .react(reaction.to_owned(), id.as_ref(), None, emoji)
                 .await
