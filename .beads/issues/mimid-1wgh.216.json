@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.216",
+  "title": "The system Chat's contact: its identity is the provider URI mimi://\u003cdomain\u003e",
+  "description": "draft-atwood-jmap-chat-00 §The System Chat: the system Chat's contact 'represents the server, not a user; that ChatContact's identity is the server's own URI, which no user's identity can equal'. The JMAP server here is the user's own mimid agent, which has no URI of its own. Readings: (a) the provider identifier of protocol-07 §3 (Table 1: Provider, no path, mimi://a.example), for the user's domain; (b) the agent's JMAP Session URL (http://127.0.0.1:port/...), which changes with the listener and is not a MIMI URI; (c) an invented URN. CHOSEN (a): mimi://\u003cdomain of the user URI\u003e. Why: it is a URI the protocol defines for the user's server, stable across restarts and listeners, and no user URI (mimi://\u003cdomain\u003e/u/\u003cid\u003e) can equal it, as the draft requires; ChatContact/set create refuses it already, since it is not a user URI. Also chosen, INVENTED, NOT FROM SPEC: the notices of the system Chat have senderId = that contact, not the accountId the agent's room notices carry, because the draft says a client unaware of systemChatId shows it 'as an ordinary direct Chat with that contact' and that a client 'MUST NOT present its messages as written by a person'; the owner is a person. Bead mimid-7n7n.28 step 2.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T15:54:09.54023202Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T16:34:17.030420669Z",
+  "closed_at": "2026-12-03T16:34:17.030420669Z",
+  "close_reason": "Decided and built in bead mimid-7n7n.28 step 2 (commit 8dc7c256)",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.216",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T15:54:09.599235646Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
