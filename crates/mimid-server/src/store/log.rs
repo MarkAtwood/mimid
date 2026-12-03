@@ -358,11 +358,33 @@ impl Store {
         .await?;
         accepted_at.map(from_sql_int).transpose()
     }
+
+    /// The latest `accepted_at` stored for `room_id`: the floor of its
+    /// next event's (bug mimid-7n7n.35; decision mimid-1wgh.244). 0 for a
+    /// room with no event yet, and `None` for a room not stored.
+    ///
+    /// It is kept on the room, not read from `room_event`, so retention
+    /// does not lower it: logging an event raises it in the same
+    /// transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails, and
+    /// [`StoreError::OutOfRange`] if the stored time is negative.
+    pub async fn last_accepted_at(&self, room_id: &str) -> Result<Option<u64>, StoreError> {
+        let last: Option<i64> =
+            sqlx::query_scalar("SELECT last_accepted_at FROM room WHERE room_id = ?")
+                .bind(room_id)
+                .fetch_optional(&self.reader)
+                .await?;
+        last.map(from_sql_int).transpose()
+    }
 }
 
 /// Inserts `event` and its `outbox` rows in `tx`, at the room's next
-/// fanout sequence. Each outbox row is due at `event.accepted_at`.
-/// Returns the event's sequence number (`room_event.seq`, which is not
+/// fanout sequence, and raises the room's `last_accepted_at` to
+/// `event.accepted_at` ([`Store::last_accepted_at`]). Each outbox row is
+/// due at `event.accepted_at`. Returns the event's sequence number (`room_event.seq`, which is not
 /// the fanout sequence: see [`next_fanout_seq`]).
 async fn insert_event(
     tx: &mut Transaction<'_, Sqlite>,
@@ -383,6 +405,13 @@ async fn insert_event(
     .bind(fanout_seq)
     .fetch_one(&mut **tx)
     .await?;
+    // max(): the store keeps the floor whatever it is handed; the hub's
+    // stamp is what makes it rise (decision mimid-1wgh.244).
+    sqlx::query("UPDATE room SET last_accepted_at = max(last_accepted_at, ?) WHERE room_id = ?")
+        .bind(accepted_at)
+        .bind(event.room_id)
+        .execute(&mut **tx)
+        .await?;
     for entry in outbox {
         // Every row of one fanout carries the same sequence: it numbers
         // the delivery, and the same message to five followers is one
@@ -590,6 +619,53 @@ mod tests {
 
         assert_eq!(fanout_seqs(&store, "one").await, (vec![1, 2], vec![1, 2]));
         assert_eq!(fanout_seqs(&store, "two").await, (vec![1], vec![1]));
+    }
+
+    /// A room's `last_accepted_at` follows its latest event, is not
+    /// lowered by an event handed an earlier time, and survives a restart
+    /// and a prune that deletes every event, as `next_fanout_seq` does
+    /// (bug mimid-7n7n.35). Oracle: the times appended.
+    #[tokio::test]
+    async fn last_accepted_at_only_rises_and_outlives_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let one = "mimi://a.example/r/one";
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        {
+            let store = store_with_room(&dir).await;
+            add_room(&store, "two").await;
+            assert_eq!(store.last_accepted_at(one).await.unwrap(), Some(0));
+            for (hash, accepted_at) in [(&b"h1"[..], 500), (b"h2", 900), (b"h3", 100)] {
+                store
+                    .append_event(&at(hash, one, accepted_at), &ONE_ROW)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(store.last_accepted_at(one).await.unwrap(), Some(900));
+            assert_eq!(
+                store
+                    .last_accepted_at("mimi://a.example/r/two")
+                    .await
+                    .unwrap(),
+                Some(0),
+                "another room is not raised"
+            );
+            assert_eq!(
+                store
+                    .last_accepted_at("mimi://a.example/r/none")
+                    .await
+                    .unwrap(),
+                None
+            );
+            store.close().await;
+        }
+        let store = Store::open(&path, &domain).await.unwrap();
+        sqlx::query("DELETE FROM room_event")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(store.last_accepted_at(one).await.unwrap(), Some(900));
+        store.close().await;
     }
 
     /// Oracle: §4, "never reused or renumbered", across the two things

@@ -315,7 +315,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26
+                24, 25, 26, 27
             ]
         );
 
@@ -712,6 +712,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(blobs, [("01ARYZ6S41TSV4RRFFQ69G5FAV".to_owned(),)]);
+        store.close().await;
+    }
+
+    /// Migration 0027 gives each room stored before it the latest
+    /// `accepted_at` of its logged events, and 0 to a room with none (bug
+    /// mimid-7n7n.35). Oracle: the rows as inserted.
+    #[tokio::test]
+    async fn migration_27_takes_each_rooms_last_accepted_at_from_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path).unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!().run_to(26, &pool).await.unwrap();
+        for statement in [
+            "INSERT INTO room (room_id, group_id, epoch, group_info, ratchet_tree, created_at) \
+             VALUES ('mimi://a.example/r/one', x'01', 1, x'01', x'02', 10), \
+                    ('mimi://a.example/r/two', x'02', 1, x'01', x'02', 20)",
+            // Out of order in the log: the clock stepped back before 0027.
+            "INSERT INTO room_event (room_id, epoch, accepted_at, kind, hash, fanout_seq) \
+             VALUES ('mimi://a.example/r/one', 1, 900, 'application', x'01', 1), \
+                    ('mimi://a.example/r/one', 1, 500, 'application', x'02', 2)",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        for (room, last) in [
+            ("mimi://a.example/r/one", Some(900)),
+            ("mimi://a.example/r/two", Some(0)),
+            ("mimi://a.example/r/three", None),
+        ] {
+            assert_eq!(store.last_accepted_at(room).await.unwrap(), last, "{room}");
+        }
         store.close().await;
     }
 }
