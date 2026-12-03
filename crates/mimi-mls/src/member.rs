@@ -176,7 +176,7 @@ use openmls::prelude::{
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use tls_codec::{Deserialize, Serialize};
 
-use crate::didwebvh::{self, DidWebvhError, LogCache};
+use crate::didwebvh::{self, DidWebvhError};
 use crate::identity::{
     APP_COMPONENTS, CIPHERSUITE, COMPONENT_GREASE, CONTENT_MEDIA_TYPES, SAFE_AAD,
     leaf_capabilities, leaf_extensions,
@@ -639,8 +639,6 @@ pub struct Member {
     /// Set when this member refuses a Commit for its current epoch that MLS
     /// authenticated.
     out_of_sync: Option<OutOfSync>,
-    /// Verified `did_webvh` logs, so each is verified once.
-    did_cache: LogCache,
     /// The owner identity's `did_webvh` code points when the member was
     /// built, for reporting `did_webvh` leaves by their user URI.
     code_points: Option<mls_didwebvh::CodePoints>,
@@ -658,7 +656,6 @@ impl Member {
             group,
             owner_signature_key: identity.signature_public_key().to_vec(),
             out_of_sync: None,
-            did_cache: LogCache::default(),
             code_points: identity.did_webvh_code_points(),
         }
     }
@@ -911,11 +908,10 @@ impl Member {
         }
         // draft-atwood-mls-didwebvh-credential-00 §Group Consistency Rules:
         // a joiner by Welcome checks the tree and GroupContext it receives.
-        let mut did_cache = LogCache::default();
         if let Some(code_points) = identity.did_webvh_code_points() {
             didwebvh::check_join(
                 code_points,
-                &mut did_cache,
+                didwebvh::shared(),
                 staged.group_context().extensions(),
                 tree.leaves(),
             )
@@ -926,8 +922,7 @@ impl Member {
             .map_err(|e| MemberError::Join(e.into()))?;
         // The Welcome was decrypted with this identity's KeyPackage, so the
         // new leaf belongs to it.
-        let mut member = Self::from_group(group, identity);
-        member.did_cache = did_cache;
+        let member = Self::from_group(group, identity);
         Ok(WelcomeJoin { member, inviter })
     }
 
@@ -1049,7 +1044,7 @@ fn welcome_signer(identity: &Identity, staged: &StagedWelcome) -> Result<Vec<u8>
         .welcome_sender()
         .map_err(|e| MemberError::Join(e.into()))?;
     if let Some(code_points) = identity.did_webvh_code_points()
-        && let Some(log) = LogCache::default()
+        && let Some(log) = didwebvh::shared()
             .verify_leaf(code_points, leaf)
             .map_err(MemberError::DidWebvh)?
     {
@@ -1477,7 +1472,7 @@ impl Member {
             {
                 checked = match didwebvh::plan(
                     code_points,
-                    &mut self.did_cache,
+                    didwebvh::shared(),
                     staged,
                     self.group.public_group(),
                     own_index,
@@ -1485,7 +1480,7 @@ impl Member {
                     Ok(plan) if plan.heads.is_none() && plan.removes.is_empty() => {
                         didwebvh::check_staged(
                             code_points,
-                            &mut self.did_cache,
+                            didwebvh::shared(),
                             staged,
                             self.group.public_group(),
                             Some(own_index),
@@ -1867,10 +1862,8 @@ impl Member {
             .map_err(|e| load(e.into()))?
             .ok_or(MemberError::GroupNotFound)?;
         let out_of_sync = self.out_of_sync.take();
-        let did_cache = std::mem::take(&mut self.did_cache);
         *self = Self::from_group(group, identity);
         self.out_of_sync = out_of_sync;
-        self.did_cache = did_cache;
         Ok(())
     }
 
@@ -2068,7 +2061,7 @@ impl Member {
                 // draft-atwood-mls-didwebvh-credential-00 §When the Rules
                 // Apply: a proposal's leaf is checked on its own.
                 if let Some(code_points) = code_points {
-                    didwebvh::check_proposal(code_points, &mut self.did_cache, proposal.proposal())
+                    didwebvh::check_proposal(code_points, didwebvh::shared(), proposal.proposal())
                         .map_err(MemberError::DidWebvh)?;
                 }
                 // A proposal that arrives again, such as this member's own
@@ -2094,7 +2087,7 @@ impl Member {
                 if let Some(code_points) = code_points {
                     didwebvh::check_staged(
                         code_points,
-                        &mut self.did_cache,
+                        didwebvh::shared(),
                         &staged,
                         self.group.public_group(),
                         member_leaf(&sender),
@@ -2634,13 +2627,13 @@ fn inspect_tree(
     // the external Commit, which cannot change the record, must satisfy the
     // rules with the record unchanged.
     if let Some(code_points) = identity.did_webvh_code_points() {
-        let mut cache = LogCache::default();
+        let cache = didwebvh::shared();
         let extensions = group.group_context().extensions();
         let leaves: Vec<&LeafNode> = group
             .members()
             .filter_map(|member| group.leaf(member.index))
             .collect();
-        didwebvh::check_join(code_points, &mut cache, extensions, leaves.iter().copied())
+        didwebvh::check_join(code_points, cache, extensions, leaves.iter().copied())
             .map_err(MemberError::DidWebvh)?;
         let own = identity.credential_with_key();
         let after = group
@@ -2652,7 +2645,7 @@ fn inspect_tree(
                 own.signature_key.as_slice(),
                 &own.credential,
             )));
-        let record = didwebvh::check_external_join(code_points, &mut cache, extensions, after)
+        let record = didwebvh::check_external_join(code_points, cache, extensions, after)
             .map_err(MemberError::DidWebvh)?;
         return Ok((resync.map(|index| index.u32()), record));
     }

@@ -62,8 +62,9 @@
 //! - A pending AppDataUpdate that records an SCID with no leaf cannot be
 //!   undone by a later update (entries are never removed), so every Commit
 //!   that covers it fails (decision mimid-1wgh.4.65).
-//! - Verified logs are cached in memory by credential bytes, up to 4,096,
-//!   and the cache starts over when full.
+//! - Verified logs are cached in memory for the whole process, up to
+//!   256, least recently used evicted first (`cache`; decision
+//!   mimid-1wgh.227).
 //! - A member without AppDataUpdate (stock mls-rs) is dropped by every
 //!   record change, and cannot parse the Commit that drops it. Only the
 //!   record triggers this: an AppDataUpdate of another component, or an
@@ -73,13 +74,12 @@
 //! [`Member`]: crate::member::Member
 //! [`Observer`]: crate::observer::Observer
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mls_didwebvh::rules::{self, Leaf, RuleError};
 use mls_didwebvh::{
     CodePoints, DecodeError, DidWebvhCredential, DidWebvhHeads, LogError, VerifiedLog,
-    verify_credential,
 };
 use openmls::component::ComponentsList;
 use openmls::group::{QueuedProposal, StagedCommit};
@@ -91,6 +91,10 @@ use tls_codec::{Deserialize, Serialize};
 
 use crate::identity::APP_COMPONENTS;
 use crate::member::AppDataUpdate;
+
+mod cache;
+
+pub(crate) use cache::{LogCache, shared};
 
 /// Why a `did_webvh` check failed.
 #[derive(Debug, thiserror::Error)]
@@ -146,59 +150,6 @@ pub enum DidWebvhError {
     /// key.
     #[error("the credential does not authorize this identity's signature key")]
     NotAuthorized,
-}
-
-/// How many verified logs a [`LogCache`] keeps before it starts over.
-const LOG_CACHE_CAPACITY: usize = 4096;
-
-/// Verified logs by credential content, so that a log shared by several
-/// leaves, or seen again in the next Commit, is verified once (draft
-/// §Resource Use: "Implementations SHOULD verify a log shared by several
-/// leaves once"). Verification is a pure function of the bytes, so a hit
-/// gives the same answer a fresh verification would.
-#[derive(Default)]
-pub(crate) struct LogCache {
-    logs: HashMap<Vec<u8>, Arc<VerifiedLog>>,
-}
-
-impl LogCache {
-    /// The verified log of `credential`, or `None` if it is not a
-    /// `did_webvh` credential.
-    pub(crate) fn verify(
-        &mut self,
-        code_points: CodePoints,
-        credential: &Credential,
-    ) -> Result<Option<Arc<VerifiedLog>>, DidWebvhError> {
-        if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
-            return Ok(None);
-        }
-        let content = credential.serialized_content();
-        if let Some(log) = self.logs.get(content) {
-            return Ok(Some(Arc::clone(log)));
-        }
-        let decoded = DidWebvhCredential::decode(content).map_err(DidWebvhError::Credential)?;
-        let log = Arc::new(verify_credential(&decoded).map_err(DidWebvhError::Log)?);
-        if self.logs.len() >= LOG_CACHE_CAPACITY {
-            self.logs.clear();
-        }
-        self.logs.insert(content.to_vec(), Arc::clone(&log));
-        Ok(Some(log))
-    }
-
-    /// Verifies `leaf`'s credential and its binding to the leaf's
-    /// `signature_key`. Returns the log, or `None` for another credential
-    /// type.
-    pub(crate) fn verify_leaf(
-        &mut self,
-        code_points: CodePoints,
-        leaf: &LeafNode,
-    ) -> Result<Option<Arc<VerifiedLog>>, DidWebvhError> {
-        let Some(log) = self.verify(code_points, leaf.credential())? else {
-            return Ok(None);
-        };
-        rules::check_binding(leaf.signature_key().as_slice(), &log).map_err(DidWebvhError::Rule)?;
-        Ok(Some(log))
-    }
 }
 
 /// The `did_webvh` credential `credential` as an OpenMLS credential.
@@ -459,7 +410,7 @@ pub(crate) struct Plan {
 /// log verified and bound, and successors checked.
 fn did_leaves(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     leaves: &[ResultingLeaf<'_>],
 ) -> Result<Vec<(usize, Arc<VerifiedLog>)>, DidWebvhError> {
     let did_type = CredentialType::from(code_points.credential_type());
@@ -510,7 +461,7 @@ fn as_rule_leaves<'a>(
 /// to against `current`, the group before it.
 pub(crate) fn check_staged(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     staged: &StagedCommit,
     current: &PublicGroup,
     committer: Option<LeafNodeIndex>,
@@ -697,7 +648,7 @@ pub(crate) fn removes_without_app_data_update(
 /// leads to as staged so far.
 pub(crate) fn plan(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     staged: &StagedCommit,
     current: &PublicGroup,
     committer: LeafNodeIndex,
@@ -734,7 +685,7 @@ pub(crate) fn plan(
 /// the GroupContext rules, and [`rules::check_join`].
 pub(crate) fn check_join<'a>(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     extensions: &Extensions<GroupContext>,
     leaves: impl IntoIterator<Item = &'a LeafNode>,
 ) -> Result<(), DidWebvhError> {
@@ -766,7 +717,7 @@ pub(crate) fn check_join<'a>(
 /// externally (its Open Issue 1).
 pub(crate) fn check_external_join<'a>(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     extensions: &Extensions<GroupContext>,
     leaves: impl IntoIterator<Item = (&'a [u8], &'a Credential)>,
 ) -> Result<Option<DidWebvhHeads>, DidWebvhError> {
@@ -798,7 +749,7 @@ pub(crate) fn check_external_join<'a>(
 /// a Commit covering it would be.
 pub(crate) fn check_proposal(
     code_points: CodePoints,
-    cache: &mut LogCache,
+    cache: &LogCache,
     proposal: &Proposal,
 ) -> Result<(), DidWebvhError> {
     match proposal {
@@ -994,6 +945,41 @@ pub(crate) fn scid_of(code_points: CodePoints, credential: &Credential) -> Optio
     let entry: serde_json::Value = serde_json::from_slice(first).ok()?;
     entry["parameters"]["scid"].as_str().map(str::to_owned)
 }
+
+/// How many times this process verified each log, by SHA-256 of the
+/// credential content, never evicted, so that a test can tell a cache hit
+/// from a miss. Tests running in parallel each use logs of their own.
+#[cfg(test)]
+pub(crate) mod verifications {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use sha2::{Digest, Sha256};
+
+    static COUNTS: Mutex<Option<HashMap<[u8; 32], usize>>> = Mutex::new(None);
+
+    pub(crate) fn record(content: &[u8]) {
+        let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        *counts
+            .get_or_insert_with(HashMap::new)
+            .entry(Sha256::digest(content).into())
+            .or_default() += 1;
+    }
+
+    /// How many times the log in `content` was verified.
+    pub(crate) fn of(content: &[u8]) -> usize {
+        let counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        counts
+            .as_ref()
+            .and_then(|counts| counts.get(&<[u8; 32]>::from(Sha256::digest(content))))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+#[path = "didwebvh_cache_tests.rs"]
+mod cache_tests;
 
 #[cfg(test)]
 mod tests {

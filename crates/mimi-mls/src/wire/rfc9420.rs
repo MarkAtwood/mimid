@@ -454,18 +454,14 @@ impl VerifiedKeyPackageInfo {
         &self,
         code_points: crate::mls_didwebvh::CodePoints,
     ) -> Result<Option<crate::mls_didwebvh::VerifiedLog>, crate::didwebvh::DidWebvhError> {
-        use crate::didwebvh::DidWebvhError;
-        if self.credential.credential_type() != CredentialType::from(code_points.credential_type())
-        {
+        // The process-wide cache (bead mimid-1wgh.4.81.41): a KeyPackage
+        // carries the log its user's leaves in every room carry.
+        let Some(log) = crate::didwebvh::shared().verify(code_points, &self.credential)? else {
             return Ok(None);
-        }
-        let decoded =
-            crate::mls_didwebvh::DidWebvhCredential::decode(self.credential.serialized_content())
-                .map_err(DidWebvhError::Credential)?;
-        let log = crate::mls_didwebvh::verify_credential(&decoded).map_err(DidWebvhError::Log)?;
+        };
         crate::mls_didwebvh::rules::check_binding(&self.signature_key, &log)
-            .map_err(DidWebvhError::Rule)?;
-        Ok(Some(log))
+            .map_err(crate::didwebvh::DidWebvhError::Rule)?;
+        Ok(Some(crate::mls_didwebvh::VerifiedLog::clone(&log)))
     }
 
     /// For a LeafNode whose credential is `x509` (RFC 9420 §5.3): the
