@@ -2,19 +2,16 @@
   "id": "mimid-1wgh.240",
   "title": "Self-state codec: limits and readings the §6.2 CDDL leaves open",
   "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §6.2; decision mimid-1wgh.231; built in self-room step 3 (mimid-7n7n.23.3), crates/mimid-agent-store/src/self_state/codec.rs.\n\nTHE QUESTION. The §6.2 CDDL and decision .231 name three limits and say 'deterministic CBOR as mimi-content-10 §6.1, URIs parsed as URIs'. They leave open: (1) a bound on URI length; (2) a bound on nesting inside UnknownOp's '* any'; (3) whether MAX_OPS_PER_MESSAGE bounds a Snapshot's entries; (4) what 'deterministic' means for values inside an UnknownOp; (5) a Contact with present false and a non-null name; (6) which error an unknown SelfState version gets.\n\nCHOSEN.\n(1) MAX_SELF_STATE_URI_BYTES = mimid-agent-core fingerprint::MAX_USER_URI_LEN (8000, decision mimid-1wgh.206), for user and room URIs alike, checked on the declared length before the octets are read. A URI must match RFC 3986 URI (iri-string UriStr, as mimi-protocol IdentifierUri, decision mimid-1wgh.36): a scheme is required, relative references and the empty string are refused, so it is ASCII and has no NUL. Not normalized: kept as received.\n(2) MAX_UNKNOWN_OP_DEPTH = 8: the UnknownOp array is level 1, each array, map or tag inside it one more. Twice mimi-content's MAX_EXTENSION_DEPTH (4, decision mimid-1wgh.2.14), because an op is a whole record, not one value. Checked before the container's contents are read, which bounds the recursion.\n(3) Yes: MAX_OPS_PER_MESSAGE (1024) bounds the entries of one Snapshot message as it bounds the ops of one Ops message. A snapshot is already chunked (§6.2), so the cap costs only that chunking also counts entries.\n(4) RFC 8949 §4.2.1 core deterministic encoding throughout, as mimi-content's decoder applies it to extension values: shortest heads, definite lengths, map keys in bytewise order with no repeat, floats in shortest form, bignums in preferred serialization (§3.4.3), simple values below 32 only in the one-byte form; and the one NaN mimi-content-10 §6.2 allows (0xf97e00), so that a NaN has one encoding. Map keys may be any item.\n(5) Refused (ContactAbsentWithName): 'absent' then has one encoding, and a forget does not carry a name around.\n(6) The version is read before the array length is checked, so a version-2 message of another shape reports UnsupportedVersion, not a length error.\nErrors name the field and offset only, never content (§6.2: logged by kind, not content).",
-  "notes": "Correction to the close reason: these readings were chosen by the step-3 agent, not in the plan Mark approved. Labelled human for Mark to confirm or reopen.",
+  "notes": "Correction to the close reason: these readings were chosen by the step-3 agent, not in the plan Mark approved. Labelled human for Mark to confirm or reopen.\nReviewed and confirmed by Mark 2026-12-03.",
   "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T20:02:30.800669598Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T20:02:40.260531676Z",
+  "updated_at": "2026-12-03T20:28:08.39753807Z",
   "closed_at": "2026-12-03T20:02:35.295485032Z",
   "close_reason": "Chosen in self-room step 3 (mimid-7n7n.23.3); invented values in a phase-1 plan Mark approved 2026-12-03, not individually reviewed.",
-  "labels": [
-    "human"
-  ],
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.240",

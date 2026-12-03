@@ -2,19 +2,16 @@
   "id": "mimid-1wgh.241",
   "title": "Self-state snapshot carries the eviction watermark as an optional third element",
   "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §5.4, §6.2; decision mimid-1wgh.239 (the watermark travels in snapshots, step 8); built in step 3 (mimid-7n7n.23.3).\n\nTHE QUESTION. Decision .239 sends the eviction watermark (the newest evicted tombstone's version, (accepted_at, MessageId), decision .232) in snapshots, but the §6.2 CDDL Snapshot = [1, [+ VersionedEntry]] has no place for it. Where does it go?\n\nREADINGS.\n(a) An optional third element of the Snapshot body: Snapshot = [1, [+ VersionedEntry], ? watermark: Version], Version = [accepted_at: uint, message_id: bstr .size 32]. A snapshot without a watermark is byte for byte the note's shape.\n(b) A fourth op kind (3) carried as a VersionedEntry whose version is the watermark. Rejected: a watermark is not a register and would be an UnknownOp to nobody yet, but it would make kind 3 mean something only in snapshots, and an Ops message would need a rule against it.\n(c) Leave it to step 8 and raise SelfState's version then. Rejected: no device has shipped version 1 yet, so adding it now costs nothing, and a version bump later would cost a compatibility path.\n\nCHOSEN (a). Built in the codec now (Snapshot::watermark); step 8 decides when to send it and in which chunk. self-room.md §6.2's CDDL updated in the same commit.",
-  "notes": "Correction to the close reason: these readings were chosen by the step-3 agent, not in the plan Mark approved. Labelled human for Mark to confirm or reopen.",
+  "notes": "Correction to the close reason: these readings were chosen by the step-3 agent, not in the plan Mark approved. Labelled human for Mark to confirm or reopen.\nReviewed and confirmed by Mark 2026-12-03.",
   "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T20:02:33.559496444Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T20:02:40.680892579Z",
+  "updated_at": "2026-12-03T20:28:08.626060719Z",
   "closed_at": "2026-12-03T20:02:35.626180819Z",
   "close_reason": "Chosen in self-room step 3 (mimid-7n7n.23.3); invented values in a phase-1 plan Mark approved 2026-12-03, not individually reviewed.",
-  "labels": [
-    "human"
-  ],
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.241",
