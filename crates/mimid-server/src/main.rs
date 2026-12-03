@@ -53,6 +53,13 @@
 //!   live stream at once; requests in flight get
 //!   [`SHUTDOWN_GRACE`] to finish, and whatever is still running then is
 //!   abandoned and the process exits (bead mimid-9q1u).
+//! - SIGUSR1 logs the server's state as one `state_dump` event, and
+//!   SIGUSR2 switches the log to `debug` and back (`log_level_changed`;
+//!   bead mimid-1wgh.196). Both are handled from the start of `main`;
+//!   one that arrives before that, while the process is still being
+//!   loaded, takes the default action and ends it. The dump leaves out
+//!   the number of open live-stream connections and the depth of the
+//!   fanout queue, which have no accessor.
 //! - On shutdown the fanout worker is abandoned mid-request; the row is
 //!   sent again on the next start.
 //! - The hub's signing and franking keys are stored unencrypted in the
@@ -63,8 +70,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use base64::Engine;
@@ -89,11 +96,11 @@ use mimid_server::stream::blobs::BlobSweeper;
 use mimid_server::stream::{self, StreamOptions};
 use mimid_server::tls::ProxyPolicy;
 use mimid_telemetry::Telemetry;
-use mimid_telemetry::logging::{LogFormat, json_subscriber};
+use mimid_telemetry::logging::{LogFormat, LogLevel, log_layer};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer as _};
 
 /// How long after SIGINT or SIGTERM the requests in flight, the local
 /// control listener and the database get to finish before `mimid` exits
@@ -118,6 +125,11 @@ async fn main() -> anyhow::Result<()> {
         println!("{body}");
         return Ok(());
     }
+    // First of all, before anything that can take time: until these are
+    // installed, SIGUSR1 and SIGUSR2 end the process (bead
+    // mimid-1wgh.196). A failure is logged once there is a log.
+    let started = Instant::now();
+    let diagnostic = DiagnosticSignals::install();
     let format = LogFormat::from_env()?;
     let mut args = std::env::args_os().skip(1);
     let (Some(config_path), None) = (args.next().map(PathBuf::from), args.next()) else {
@@ -141,21 +153,25 @@ async fn main() -> anyhow::Result<()> {
     // The WebSocket layer writes frames, the live stream's bearer token
     // among them, at TRACE: capped whatever RUST_LOG says.
     let log_directives = mimid_telemetry::logging::cap_secret_bearing(&log_directives);
-    let filter = EnvFilter::new(&log_directives);
-    match format {
-        LogFormat::Json => json_subscriber(filter, std::io::stdout)
-            .with(telemetry.layers(&log_directives))
-            .init(),
-        // A registry rather than `fmt()`'s subscriber: every layer here
-        // has a filter of its own, which only a registry supports.
-        _ => tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_filter(filter))
-            .with(telemetry.layers(&log_directives))
-            .init(),
-    }
+    // A registry rather than `fmt()`'s subscriber: every layer here has
+    // a filter of its own, which only a registry supports. SIGUSR2
+    // changes the log layer's alone.
+    let (log, log_level) = log_layer(format, &log_directives, std::io::stdout);
+    tracing_subscriber::registry()
+        .with(log)
+        .with(telemetry.layers(&log_directives))
+        .init();
     // Before any other startup work, so a signal from here on shuts down
     // cleanly (bead mimid-8jsy).
     let signals = shutdown_signal();
+    // Set once the database is open; a SIGUSR1 before then says so.
+    let serving: Arc<OnceLock<DumpSources>> = Arc::new(OnceLock::new());
+    tokio::spawn(diagnostic.run(
+        log_level,
+        Arc::clone(&serving),
+        config.peers.keys().cloned().collect(),
+        started,
+    ));
     if let Some(telemetry_config) = &config.telemetry {
         tracing::info!(
             name: "telemetry_configured",
@@ -201,6 +217,11 @@ async fn main() -> anyhow::Result<()> {
         config.peers.keys().cloned(),
         Duration::from_secs(config.peer_clock_tolerance_secs),
     );
+    // Only this sets it, once.
+    let _ = serving.set(DumpSources {
+        store: store.clone(),
+        clocks: Arc::clone(&clocks),
+    });
     // Peers on the mimi-protocol #190 extension points (bead
     // mimid-1wgh.55.5); protocol-07 for every other.
     let wire_profiles: BTreeMap<Domain, mimi_protocol::WireProfile> = config
@@ -534,5 +555,166 @@ fn shutdown_signal() -> impl Future<Output = ()> {
             () = wait(terminate) => "SIGTERM",
         };
         tracing::info!(name: "shutdown_requested", signal, "shutting down");
+    }
+}
+
+/// What the SIGUSR1 dump reads, once the database is open.
+struct DumpSources {
+    store: Store,
+    clocks: Arc<PeerClocks>,
+}
+
+/// SIGUSR1 and SIGUSR2, installed at the start of `main` (bead
+/// mimid-1wgh.196): each one's default action ends the process, and a
+/// stray one must not. A signal that arrives before [`Self::run`] is
+/// polled is kept and handled then.
+struct DiagnosticSignals {
+    dump: Option<Signal>,
+    level: Option<Signal>,
+    /// The handlers that could not be installed, logged by
+    /// [`Self::run`], since there is no log yet when they are installed.
+    failures: Vec<(&'static str, std::io::Error)>,
+}
+
+impl DiagnosticSignals {
+    fn install() -> Self {
+        let mut failures = Vec::new();
+        let mut install = |kind: SignalKind, name: &'static str| match signal(kind) {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                failures.push((name, error));
+                None
+            }
+        };
+        let dump = install(SignalKind::user_defined1(), "SIGUSR1");
+        let level = install(SignalKind::user_defined2(), "SIGUSR2");
+        Self {
+            dump,
+            level,
+            failures,
+        }
+    }
+
+    /// Logs the state on every SIGUSR1 ([`log_state`], in a task of its
+    /// own, since it reads the database) and switches the log level on
+    /// every SIGUSR2 ([`toggle_log_level`]). Never returns.
+    async fn run(
+        self,
+        level: LogLevel,
+        serving: Arc<OnceLock<DumpSources>>,
+        peers: Vec<Domain>,
+        started: Instant,
+    ) {
+        let Self {
+            mut dump,
+            level: mut toggle,
+            failures,
+        } = self;
+        for (signal, error) in failures {
+            tracing::error!(
+                name: "diagnostic_signal_unavailable",
+                error = &error as &dyn std::error::Error,
+                signal,
+                "cannot listen for the signal; a stray one ends the process"
+            );
+        }
+        let peers = Arc::new(peers);
+        loop {
+            tokio::select! {
+                () = next(&mut dump) => {
+                    tokio::spawn(log_state(started, Arc::clone(&serving), Arc::clone(&peers)));
+                }
+                () = next(&mut toggle) => toggle_log_level(&level),
+            }
+        }
+    }
+}
+
+/// Resolves on `signal`'s next delivery; never, if there is no handler.
+async fn next(signal: &mut Option<Signal>) {
+    match signal {
+        Some(handler) => {
+            if handler.recv().await.is_none() {
+                // The runtime's signal driver is gone: nothing more comes.
+                *signal = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// SIGUSR1: the server's state as one INFO event, `state_dump` (bead
+/// mimid-1wgh.196), from accessors that already exist: the configured
+/// peers and how many are skewed now ([`PeerClocks::is_skewed`]), the
+/// local accounts, the rooms hosted here, and the events of the hub's
+/// and the follower's logs. The database counts are absent while it is
+/// still opening (`serving` false); a query that fails leaves its count
+/// out and puts its error in `query_error`. Counts only: no secret, no
+/// user, no room.
+async fn log_state(started: Instant, serving: Arc<OnceLock<DumpSources>>, peers: Arc<Vec<Domain>>) {
+    let mut query_error: Option<String> = None;
+    let mut keep = |result: Result<_, mimid_server::store::StoreError>| match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            query_error.get_or_insert_with(|| error.to_string());
+            None
+        }
+    };
+    let sources = serving.get();
+    let (mut skewed, mut accounts, mut rooms, mut events) = (None, None, None, None);
+    if let Some(sources) = sources {
+        skewed = Some(
+            peers
+                .iter()
+                .filter(|peer| sources.clocks.is_skewed(peer))
+                .count(),
+        );
+        accounts = keep(sources.store.accounts().await.map(|all| all.len()));
+        rooms = keep(sources.store.rooms().await.map(|all| all.len()));
+        events = sources
+            .store
+            .event_counts()
+            .await
+            .map_err(|error| {
+                query_error.get_or_insert_with(|| error.to_string());
+            })
+            .ok();
+    }
+    tracing::info!(
+        name: "state_dump",
+        signal = "SIGUSR1",
+        uptime_secs = started.elapsed().as_secs(),
+        serving = sources.is_some(),
+        peers = peers.len(),
+        peers_skewed = skewed,
+        local_accounts = accounts,
+        hub_rooms = rooms,
+        hub_events = events.as_ref().map(|e| e.hub),
+        follower_events = events.as_ref().map(|e| e.follower),
+        query_error,
+        "state dump"
+    );
+}
+
+/// SIGUSR2: the log's filter to `debug`, or back to `RUST_LOG`'s, with
+/// one INFO event, `log_level_changed`, saying which is now in effect.
+/// The OpenTelemetry export keeps its own filters.
+fn toggle_log_level(level: &LogLevel) {
+    let toggled = level.toggle(|change| {
+        tracing::info!(
+            name: "log_level_changed",
+            signal = "SIGUSR2",
+            level = if change.debug { "debug" } else { "configured" },
+            filter = change.directives,
+            "log level changed"
+        );
+    });
+    if let Err(error) = toggled {
+        tracing::error!(
+            name: "log_level_change_failed",
+            error = &error as &dyn std::error::Error,
+            "the log level was not changed"
+        );
     }
 }

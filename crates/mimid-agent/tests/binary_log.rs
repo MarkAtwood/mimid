@@ -160,8 +160,8 @@ impl Agent {
 /// `[telemetry]` is there to put a line in the log before the daemon
 /// starts, which is what lets the test signal the process during its
 /// startup; every signal is off, so nothing is exported and nothing is
-/// flushed at the exit.
-fn config_file(dir: &Path, server_base: &str, token: &str) -> std::path::PathBuf {
+/// flushed at the exit. `extra` is more top-level keys.
+fn config_file(dir: &Path, server_base: &str, token: &str, extra: &str) -> std::path::PathBuf {
     let token_file = dir.join("alice-server-token");
     std::fs::write(&token_file, format!("{token}\n")).unwrap();
     let path = dir.join("mimid-agent.toml");
@@ -174,6 +174,7 @@ fn config_file(dir: &Path, server_base: &str, token: &str) -> std::path::PathBuf
              state_dir = \"{}\"\n\
              listen = \"127.0.0.1:0\"\n\
              key_packages = 3\n\
+             {extra}\
              \n\
              [telemetry]\n\
              endpoint = \"http://127.0.0.1:4318\"\n\
@@ -204,7 +205,7 @@ fn config_file(dir: &Path, server_base: &str, token: &str) -> std::path::PathBuf
 async fn json_log_format_writes_named_events() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
-    let config = config_file(dir.path(), &server.base, &server.tokens[ALICE]);
+    let config = config_file(dir.path(), &server.base, &server.tokens[ALICE], "");
     let mut agent = Agent::start(
         &config,
         &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
@@ -278,4 +279,254 @@ fn unknown_log_format_stops_startup() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("MIMID_LOG_FORMAT"), "{stderr}");
     assert!(output.stdout.is_empty());
+}
+
+/// How long one wait for a line of the SIGUSR1 and SIGUSR2 tests may
+/// take before the test fails rather than hangs: far beyond any start on
+/// a loaded machine.
+const SIGNAL_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+impl Agent {
+    /// Sends `signal` by name (`-USR1`) without waiting for anything.
+    fn send(&self, signal: &str) {
+        let pid = self.child.id().expect("the child is running").to_string();
+        let sent = std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    }
+
+    /// The JSON lines of standard output so far.
+    fn json_lines(&self) -> Vec<serde_json::Value> {
+        self.stdout
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| panic!("not JSON: {line}")))
+            .collect()
+    }
+
+    /// Waits until standard output holds `count` events named `event`,
+    /// and returns the index of the last of them. Fails if the agent
+    /// exits first, or after [`SIGNAL_WAIT`].
+    async fn wait_for_event(&mut self, event: &str, count: usize) -> usize {
+        let waited = tokio::time::timeout(SIGNAL_WAIT, async {
+            loop {
+                let arrived = self.stdout.arrived.notified();
+                let found: Vec<usize> = self
+                    .json_lines()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| line["event"] == event)
+                    .map(|(index, _)| index)
+                    .collect();
+                if found.len() >= count {
+                    return found[count - 1];
+                }
+                tokio::select! {
+                    status = self.child.wait() => {
+                        panic!("the agent exited ({status:?}) waiting for {event}:\n{}", self.logs());
+                    }
+                    () = arrived => {}
+                }
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|_| panic!("no {count} x {event} in time:\n{}", self.logs()))
+    }
+
+    /// Waits for a line of standard output at level DEBUG, after
+    /// [`SIGNAL_WAIT`] at most.
+    async fn wait_for_debug(&mut self) {
+        let waited = tokio::time::timeout(SIGNAL_WAIT, async {
+            loop {
+                let arrived = self.stdout.arrived.notified();
+                if self
+                    .json_lines()
+                    .iter()
+                    .any(|line| line["level"] == "DEBUG")
+                {
+                    return;
+                }
+                tokio::select! {
+                    status = self.child.wait() => {
+                        panic!("the agent exited ({status:?}) waiting for DEBUG:\n{}", self.logs());
+                    }
+                    () = arrived => {}
+                }
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|_| panic!("no DEBUG line in time:\n{}", self.logs()));
+    }
+
+    /// Asserts the process is still running.
+    fn assert_running(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "the agent exited:\n{}",
+            self.logs()
+        );
+    }
+}
+
+/// The 15-minute count of `instrument` in a `state_dump` line, as
+/// `STATS a` prints it: `1m 3 p50 ..., 5m 3 ..., 15m 3 ...`.
+fn fifteen_minute_count(dump: &serde_json::Value, instrument: &str) -> u64 {
+    let report = dump["fields"][instrument]
+        .as_str()
+        .unwrap_or_else(|| panic!("no {instrument} in {dump}"));
+    let window = report
+        .split(", ")
+        .find(|window| window.starts_with("15m "))
+        .unwrap_or_else(|| panic!("no 15m window in {report:?}"));
+    window
+        .split(' ')
+        .nth(1)
+        .and_then(|count| count.parse().ok())
+        .unwrap_or_else(|| panic!("no count in {window:?}"))
+}
+
+/// SIGUSR1 logs one `state_dump` event of `STATS a`'s counts and every
+/// latency instrument, and leaves the agent running; SIGUSR2 turns DEBUG
+/// events on (`log_level_changed`, level `debug`) and the next one turns
+/// them off again (bead mimid-1wgh.196).
+///
+/// The sync loop runs every 200 ms, and each sync writes a DEBUG line
+/// (`sync done`) and counts one `mimid.agent.round_trip.receive`. That
+/// the second SIGUSR2 turned DEBUG off is shown by dumping until two
+/// more syncs have finished after a dump the agent made once the filter
+/// was back, and finding no DEBUG line after that dump.
+///
+/// Oracles: the agent's own event names, its latency instruments'
+/// names as mimid-agent-core lists them, and the `RUST_LOG` the test
+/// sets.
+#[tokio::test]
+async fn sigusr1_dumps_state_and_sigusr2_toggles_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = config_file(
+        dir.path(),
+        &server.base,
+        &server.tokens[ALICE],
+        "sync_interval_ms = 200\n",
+    );
+    let mut agent = Agent::start(
+        &config,
+        &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
+        "agent_listening",
+    )
+    .await;
+
+    agent.send("-USR1");
+    let dump = agent.wait_for_event("state_dump", 1).await;
+    let dump = agent.json_lines()[dump].clone();
+    assert_eq!(dump["level"], "INFO");
+    let fields = &dump["fields"];
+    assert_eq!(fields["signal"], "SIGUSR1");
+    assert_eq!(fields["serving"], true);
+    assert!(fields["uptime_secs"].is_u64(), "{dump}");
+    for count in [
+        "rooms_active",
+        "rooms_leaving",
+        "rooms_left",
+        "messages",
+        "people",
+        "invites_pending",
+        "change_feed_at",
+    ] {
+        assert!(fields[count].is_u64(), "{count}: {dump}");
+    }
+    assert_eq!(fields["rooms_active"], 0);
+    for instrument in mimid_agent_core::latency::all() {
+        let report = fields[instrument.name()].as_str().unwrap_or_default();
+        assert!(
+            report.starts_with("1m ") && report.contains(", 5m ") && report.contains(", 15m "),
+            "{}: {dump}",
+            instrument.name()
+        );
+    }
+    agent.assert_running();
+
+    agent.send("-USR2");
+    let on = agent.wait_for_event("log_level_changed", 1).await;
+    let on = agent.json_lines()[on].clone();
+    assert_eq!(on["level"], "INFO");
+    assert_eq!(on["fields"]["level"], "debug");
+    assert_eq!(
+        on["fields"]["filter"],
+        "debug,tungstenite=debug,tokio_tungstenite=debug"
+    );
+    agent.wait_for_debug().await;
+    agent.assert_running();
+
+    agent.send("-USR2");
+    let off = agent.wait_for_event("log_level_changed", 2).await;
+    let off = agent.json_lines()[off].clone();
+    assert_eq!(off["fields"]["level"], "configured");
+    assert_eq!(
+        off["fields"]["filter"],
+        "info,tungstenite=debug,tokio_tungstenite=debug"
+    );
+    // Handled after the toggle has returned, so after the filter is back.
+    agent.send("-USR1");
+    let back = agent.wait_for_event("state_dump", 2).await;
+    let receive = "mimid.agent.round_trip.receive";
+    let before = fifteen_minute_count(&agent.json_lines()[back], receive);
+    let mut dumps = 2;
+    let synced = tokio::time::timeout(SIGNAL_WAIT, async {
+        loop {
+            agent.send("-USR1");
+            dumps += 1;
+            let dump = agent.wait_for_event("state_dump", dumps).await;
+            if fifteen_minute_count(&agent.json_lines()[dump], receive) >= before + 2 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(synced.is_ok(), "no two syncs in time:\n{}", agent.logs());
+    let after: Vec<serde_json::Value> = agent.json_lines().split_off(back);
+    assert!(
+        after.iter().all(|line| line["level"] != "DEBUG"),
+        "a DEBUG line after the second SIGUSR2:\n{}",
+        agent.logs()
+    );
+    agent.assert_running();
+
+    let status = agent.interrupt().await;
+    assert!(status.success(), "{status:?}\n{}", agent.logs());
+    let text = agent.exited_stdout().await.join("\n");
+    assert!(
+        !text.contains(&server.tokens[ALICE]),
+        "the server token reached the log"
+    );
+}
+
+/// A SIGUSR1 and a SIGUSR2 at the agent's first line, while it is still
+/// starting, do not end it: the handlers go in before the configuration
+/// is read. The signals are handled at once, the dump saying the daemon
+/// is not serving yet, and the agent goes on to serve (bead
+/// mimid-1wgh.196).
+#[tokio::test]
+async fn sigusr1_during_startup_does_not_end_the_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = config_file(dir.path(), &server.base, &server.tokens[ALICE], "");
+    let mut agent = Agent::start(
+        &config,
+        &[("RUST_LOG", "info"), ("MIMID_LOG_FORMAT", "json")],
+        "agent_telemetry_configured",
+    )
+    .await;
+    agent.send("-USR1");
+    agent.send("-USR2");
+    agent.wait_for_event("agent_listening", 1).await;
+    agent.wait_for_event("state_dump", 1).await;
+    agent.wait_for_event("log_level_changed", 1).await;
+    agent.assert_running();
+    let status = agent.interrupt().await;
+    assert!(status.success(), "{status:?}\n{}", agent.logs());
 }

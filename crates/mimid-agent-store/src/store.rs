@@ -15,7 +15,7 @@ use crate::blobs::BlobStore;
 use crate::change::Change;
 use crate::db::{Database, FileError};
 use crate::feed::{Feed, TooOld};
-use crate::record::Key;
+use crate::record::{Key, RoomStatus};
 use crate::state::State;
 use crate::sync::InvitePolicy;
 
@@ -730,4 +730,58 @@ impl Store {
     pub fn pending_attachments(&self) -> usize {
         self.state().pending_attachments.len()
     }
+
+    /// How many of each record the agent holds, for IRC's `STATS a` and
+    /// the daemon's SIGUSR1 dump (beads mimid-ea57, mimid-1wgh.196).
+    ///
+    /// Read from the records alone, so the agent is never locked for it:
+    /// a sync holds that lock for as long as a sync takes, and a
+    /// diagnostic that blocks behind the thing it is diagnosing is worth
+    /// less than one that says only what it can see. The outbox's depth
+    /// and which groups are out of sync live in the agent and have no
+    /// accessor (bead mimid-1wgh.138.6), so they are not here.
+    #[must_use]
+    pub fn record_counts(&self) -> RecordCounts {
+        let state = self.state();
+        let mut counts = RecordCounts {
+            rooms_active: 0,
+            rooms_leaving: 0,
+            rooms_left: 0,
+            messages: state.messages.len(),
+            people: state.people.len(),
+            invites_pending: state.invites.len(),
+            change_feed_at: 0,
+        };
+        for room in state.rooms.values() {
+            match room.status {
+                RoomStatus::Active => counts.rooms_active += 1,
+                RoomStatus::Leaving => counts.rooms_leaving += 1,
+                RoomStatus::Left => counts.rooms_left += 1,
+            }
+        }
+        drop(state);
+        counts.change_feed_at = self.last_seq();
+        counts
+    }
+}
+
+/// How many of each record the agent holds ([`Store::record_counts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RecordCounts {
+    /// Rooms the user is in.
+    pub rooms_active: usize,
+    /// Rooms the user asked to leave that the hub has not yet removed
+    /// them from.
+    pub rooms_leaving: usize,
+    /// Rooms the user is out of.
+    pub rooms_left: usize,
+    /// Messages held.
+    pub messages: usize,
+    /// People known.
+    pub people: usize,
+    /// Invites not yet joined or declined.
+    pub invites_pending: usize,
+    /// Where the change feed stands ([`Store::last_seq`]).
+    pub change_feed_at: u64,
 }

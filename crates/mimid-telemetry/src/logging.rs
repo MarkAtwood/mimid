@@ -33,6 +33,12 @@
 //! `<field>.sources` the messages of its source chain, as the text format
 //! shows them.
 //!
+//! [`log_layer`] builds the writing layer either binary installs, in
+//! either format, together with the [`LogLevel`] that switches its filter
+//! to `debug` and back while the process runs (both binaries do it on
+//! SIGUSR2; bead mimid-1wgh.196). Only the writing layer's filter
+//! changes: the OpenTelemetry layers keep their own.
+//!
 //! # Limitations
 //!
 //! - The text format does not show event names; select `json` to see
@@ -43,6 +49,7 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -50,8 +57,8 @@ use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::{JsonFields, Writer};
 use tracing_subscriber::fmt::time::{FormatTime, SystemTime};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormattedFields, MakeWriter};
-use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::{EnvFilter, Layer as _};
+use tracing_subscriber::registry::{LookupSpan, Registry};
+use tracing_subscriber::{EnvFilter, Layer, reload};
 
 /// The environment variable that selects the log output format.
 pub const LOG_FORMAT_VAR: &str = "MIMID_LOG_FORMAT";
@@ -152,6 +159,148 @@ where
             .event_format(JsonEvents)
             .with_filter(filter),
     )
+}
+
+/// The layer that writes the log, as either binary installs it on a
+/// [`Registry`]: boxed, because the two [`LogFormat`]s are two types.
+pub type LogLayer = Box<dyn Layer<Registry> + Send + Sync + 'static>;
+
+/// The layer that writes the log to `writer` in `format`, keeping what
+/// `directives` (as `RUST_LOG` spells them) enable, and the [`LogLevel`]
+/// that switches that filter to [`debug_directives`] and back while the
+/// process runs (bead mimid-1wgh.196).
+///
+/// The filter is the layer's own, as in [`json_subscriber`]: a layer
+/// added beside it, such as [`crate::Telemetry::layers`], keeps its own
+/// filter, so switching the log to `debug` changes nothing that is
+/// exported.
+pub fn log_layer<W>(format: LogFormat, directives: &str, writer: W) -> (LogLayer, LogLevel)
+where
+    W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
+{
+    let (filter, handle) = reload::Layer::new(EnvFilter::new(directives));
+    let layer = match format {
+        LogFormat::Json => tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .fmt_fields(JsonFields::new())
+            .event_format(JsonEvents)
+            .with_filter(filter)
+            .boxed(),
+        LogFormat::Text => tracing_subscriber::fmt::layer()
+            .with_writer(writer)
+            .with_filter(filter)
+            .boxed(),
+    };
+    let level = LogLevel {
+        handle,
+        configured: directives.to_owned(),
+        debug: Mutex::new(false),
+    };
+    (layer, level)
+}
+
+/// The level [`LogLevel::toggle`] switches the log to, before the caps
+/// of [`cap_secret_bearing`].
+pub const DEBUG_DIRECTIVES: &str = "debug";
+
+/// The directives [`LogLevel::toggle`] switches the log to:
+/// [`DEBUG_DIRECTIVES`] with [`SECRET_BEARING_TARGETS`] capped as ever.
+#[must_use]
+pub fn debug_directives() -> String {
+    cap_secret_bearing(DEBUG_DIRECTIVES)
+}
+
+/// The log's filter, switched between the directives it was started with
+/// and [`debug_directives`] (bead mimid-1wgh.196). Made by [`log_layer`].
+pub struct LogLevel {
+    handle: reload::Handle<EnvFilter, Registry>,
+    configured: String,
+    /// Whether [`debug_directives`] are in effect. A mutex rather than an
+    /// atomic, so that two toggles cannot interleave their reloads.
+    debug: Mutex<bool>,
+}
+
+impl fmt::Debug for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogLevel")
+            .field("configured", &self.configured)
+            .field("debug", &self.is_debug())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`LogLevel::toggle`] switched the log to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LevelChange {
+    /// Whether the log is now at [`debug_directives`]; `false` is the
+    /// configured directives.
+    pub debug: bool,
+    /// The directives now in effect, as `RUST_LOG` spells them.
+    pub directives: String,
+}
+
+/// [`LogLevel::toggle`] could not change the filter: the subscriber it
+/// belongs to is gone.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot change the log's filter")]
+pub struct LogLevelError(#[source] reload::Error);
+
+impl LogLevel {
+    /// The directives the log was started with.
+    #[must_use]
+    pub fn configured(&self) -> &str {
+        &self.configured
+    }
+
+    /// Whether [`debug_directives`] are in effect.
+    #[must_use]
+    pub fn is_debug(&self) -> bool {
+        *self.debug.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Switches the log from the configured directives to
+    /// [`debug_directives`], or back, and returns what is now in effect.
+    ///
+    /// `announce` is called with the change while the debug directives
+    /// are in effect: after the switch to them, and before the switch
+    /// back. An INFO event it logs is then written whatever the
+    /// configured directives are, `warn` included. This crate holds no
+    /// call site, so the event is the caller's.
+    ///
+    /// # Errors
+    ///
+    /// [`LogLevelError`] if the subscriber the filter belongs to has been
+    /// dropped. On the way back, `announce` has been called by then.
+    pub fn toggle(
+        &self,
+        announce: impl FnOnce(&LevelChange),
+    ) -> Result<LevelChange, LogLevelError> {
+        let mut debug = self.debug.lock().unwrap_or_else(PoisonError::into_inner);
+        let change = if *debug {
+            let change = LevelChange {
+                debug: false,
+                directives: self.configured.clone(),
+            };
+            announce(&change);
+            self.handle
+                .reload(EnvFilter::new(&self.configured))
+                .map_err(LogLevelError)?;
+            change
+        } else {
+            let change = LevelChange {
+                debug: true,
+                directives: debug_directives(),
+            };
+            self.handle
+                .reload(EnvFilter::new(&change.directives))
+                .map_err(LogLevelError)?;
+            announce(&change);
+            change
+        };
+        *debug = change.debug;
+        Ok(change)
+    }
 }
 
 /// Formats each event as one JSON line (see the module documentation).
@@ -327,6 +476,15 @@ pub mod testing {
         fn exit(&self, _: &Id) {}
     }
 
+    /// Sets `Undecided` (above) as the global subscriber, once per process.
+    pub fn undecided_global() {
+        static GLOBAL: Once = Once::new();
+        GLOBAL.call_once(|| {
+            tracing::subscriber::set_global_default(Undecided)
+                .expect("no other global subscriber in the unit tests");
+        });
+    }
+
     #[derive(Clone, Default)]
     pub struct Buffer(pub Arc<Mutex<Vec<u8>>>);
 
@@ -345,11 +503,7 @@ pub mod testing {
     /// every level, with each line's timestamp removed after checking
     /// that it is a string.
     pub fn lines(emit: impl FnOnce()) -> Vec<Value> {
-        static GLOBAL: Once = Once::new();
-        GLOBAL.call_once(|| {
-            tracing::subscriber::set_global_default(Undecided)
-                .expect("no other global subscriber in the unit tests");
-        });
+        undecided_global();
         let buffer = Buffer::default();
         let writer = buffer.clone();
         let subscriber = json_subscriber(EnvFilter::new("trace"), move || writer.clone());
@@ -475,6 +629,86 @@ mod tests {
                 "fields": {"count": 3},
             })]
         );
+    }
+
+    /// The text a [`testing::Buffer`] holds.
+    fn text_of(buffer: &testing::Buffer) -> String {
+        String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap()
+    }
+
+    /// The first toggle lets DEBUG events through, the second stops them
+    /// again, and the announcement of each is written even when the
+    /// configured directives would drop an INFO event. A second layer
+    /// with its own filter, as the OpenTelemetry layers are, is not
+    /// changed by either (bead mimid-1wgh.196).
+    #[test]
+    fn toggle_switches_the_log_to_debug_and_back() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        testing::undecided_global();
+        for (format, configured) in [(LogFormat::Json, "info"), (LogFormat::Text, "warn")] {
+            let log = testing::Buffer::default();
+            let writer = log.clone();
+            let (layer, level) = log_layer(format, configured, move || writer.clone());
+            let other = testing::Buffer::default();
+            let other_writer = other.clone();
+            let subscriber = tracing_subscriber::registry().with(layer).with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(move || other_writer.clone())
+                    .with_filter(EnvFilter::new("info")),
+            );
+            let announce = |change: &LevelChange| {
+                tracing::info!(
+                    name: "announced",
+                    debug = change.debug,
+                    directives = change.directives,
+                    "ANNOUNCED"
+                );
+            };
+            let mut changes = Vec::new();
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!("BEFORE");
+                changes.push(level.toggle(announce).unwrap());
+                assert!(level.is_debug());
+                tracing::debug!("DURING");
+                changes.push(level.toggle(announce).unwrap());
+                assert!(!level.is_debug());
+                tracing::debug!("AFTER");
+            });
+            assert_eq!(level.configured(), configured);
+            assert_eq!(
+                changes,
+                [
+                    LevelChange {
+                        debug: true,
+                        directives: "debug,tungstenite=debug,tokio_tungstenite=debug".into(),
+                    },
+                    LevelChange {
+                        debug: false,
+                        directives: configured.into(),
+                    },
+                ]
+            );
+            let text = text_of(&log);
+            assert!(!text.contains("BEFORE"), "{format:?}: {text}");
+            assert!(text.contains("DURING"), "{format:?}: {text}");
+            assert!(!text.contains("AFTER"), "{format:?}: {text}");
+            assert_eq!(text.matches("ANNOUNCED").count(), 2, "{format:?}: {text}");
+            let other = text_of(&other);
+            assert!(!other.contains("DURING"), "{format:?}: {other}");
+        }
+    }
+
+    /// With the subscriber gone there is no filter to change, and the
+    /// toggle says so rather than claiming a level.
+    #[test]
+    fn toggle_without_its_subscriber_fails() {
+        let (layer, level) = log_layer(LogFormat::Json, "info", std::io::sink);
+        drop(layer);
+        let mut announced = false;
+        assert!(level.toggle(|_| announced = true).is_err());
+        assert!(!announced);
+        assert!(!level.is_debug());
     }
 
     #[test]
