@@ -1,0 +1,30 @@
+{
+  "id": "mimid-7n7n.10.10",
+  "title": "identity-trust 9: 'Comparing identities' section in draft-atwood-mls-didwebvh-credential",
+  "description": "Plan step 9 on mimid-7n7n.10 (Mark Q1: B). After step 1 is tested: inputs, versions, SCID text form, Signal's arithmetic by reference, rendering. Local commit to Mark's draft repo, regenerate its built artifact if it keeps one; nothing sent; no JMAP.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:26:08.020222423Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:26:08.020222423Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.10.10",
+      "depends_on_id": "mimid-7n7n.10",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:26:09.013411472Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.10.10",
+      "depends_on_id": "mimid-7n7n.10.2",
+      "type": "blocks",
+      "created_at": "2026-12-03T06:26:29.191349503Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

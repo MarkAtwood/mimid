@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.10.1",
+  "title": "identity-trust 0: decision beads for the invented choices",
+  "description": "Plan step 0 on mimid-7n7n.10 (approved by Mark 2026-12-02, option A). File under mimid-1wgh, one per INVENTED choice: (a) comparison code and device fingerprint construction (0x6D01/0x6D02, SCID as 46 ASCII octets, TLS-encoded SignaturePublicKey, 5200 iterations); (b) binding / verification / sender-trust model and precedence; (c) message trust snapshot plus live device trust (Mark Q4: A); (d) new-device notice rules incl. owner always notified for did:webvh (Q3: C), notices to the local mimid chat (decision mimid-1wgh.202); (e) accept rules, downgrade allowed with warning (Q5: A); one-sided half shown with label (Q2: A). Each records Mark's 2026-12-02 answer and is closed.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T06:25:33.039914755Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T06:25:33.039914755Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.10.1",
+      "depends_on_id": "mimid-7n7n.10",
+      "type": "parent-child",
+      "created_at": "2026-12-03T06:25:33.865155732Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
