@@ -14,9 +14,6 @@
   "started_at": "2026-12-03T01:07:41.204918515Z",
   "lease_expires_at": "2026-12-03T01:12:41.204918515Z",
   "heartbeat_at": "2026-12-03T01:07:41.204918515Z",
-  "labels": [
-    "human"
-  ],
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.114.9",
