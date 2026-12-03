@@ -701,6 +701,7 @@ mod tests {
             notice: None,
             expiry: Default::default(),
             read_at: None,
+            delivery: Default::default(),
             ext: Default::default(),
         };
         let mut m1 = message("M1", 1, CAROL, "01M7VA1QTK2Y4V6ER4Z3A3V6QN", "hello");

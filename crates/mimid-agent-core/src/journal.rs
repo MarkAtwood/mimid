@@ -68,6 +68,11 @@ pub(crate) enum Journaled {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         own: bool,
     },
+    /// [`Event::Unsent`]; the message ID in hex.
+    Unsent {
+        room: String,
+        message_id: String,
+    },
     MembersChanged {
         room: String,
         epoch: u64,
@@ -139,6 +144,10 @@ impl Journaled {
                     description: format!("a sent message could not be journaled: {why}"),
                 })
             }
+            Event::Unsent { room, message_id } => Self::Unsent {
+                room,
+                message_id: hex::encode(message_id.0),
+            },
             Event::MembersChanged {
                 room,
                 epoch,
@@ -206,6 +215,22 @@ impl Journaled {
                     description: format!("a journaled message does not decode: {why}"),
                 },
             },
+            Self::Unsent { room, message_id } => {
+                let id = unhex(&message_id, "the message ID").and_then(|id| {
+                    <[u8; 32]>::try_from(id)
+                        .map_err(|_| "the message ID is not 32 octets".to_owned())
+                });
+                match id {
+                    Ok(id) => Event::Unsent {
+                        room,
+                        message_id: MessageId(id),
+                    },
+                    Err(why) => Event::Problem {
+                        room: Some(room),
+                        description: format!("a journaled unsent message does not decode: {why}"),
+                    },
+                }
+            }
             Self::MembersChanged {
                 room,
                 epoch,
@@ -454,5 +479,34 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
+    }
+
+    /// An `unsent` entry (bead mimid-7n7n.19), written by hand in the
+    /// journal's form, decodes to the event and encodes back to the same
+    /// bytes; one whose message ID is not 32 octets is a Problem.
+    #[test]
+    fn unsent_entries_round_trip() {
+        let entry = concat!(
+            r#"{"kind":"unsent","room":"mimi://a.example/r/one","messageId":"#,
+            r#""0102030405060708091011121314151617181920212223242526272829303132"}"#
+        );
+        let journaled: Journaled = serde_json::from_str(entry).unwrap();
+        let event = journaled.event();
+        let mut octets = [0u8; 32];
+        for (i, octet) in octets.iter_mut().enumerate() {
+            // 01, 02, ... 09, then 10 to 32 as decimal digits read as hex.
+            *octet = u8::try_from((i + 1) / 10 * 16 + (i + 1) % 10).unwrap();
+        }
+        assert_eq!(
+            event,
+            Event::Unsent {
+                room: "mimi://a.example/r/one".to_owned(),
+                message_id: MessageId(octets),
+            }
+        );
+        assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
+        let short: Journaled =
+            serde_json::from_str(r#"{"kind":"unsent","room":"r","messageId":"0102"}"#).unwrap();
+        assert!(matches!(short.event(), Event::Problem { .. }));
     }
 }

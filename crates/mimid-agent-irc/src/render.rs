@@ -326,6 +326,7 @@ impl Session {
                 }
             }
             Change::MessageAdded(key) => self.show_message(key),
+            Change::MessageChanged(key) if self.settled(key) => self.show_message(key),
             Change::MessageChanged(key) => self.show_change(key),
             // IRC cannot take a line back; the record is gone, so nothing
             // shows it again (docs/design/agent-frontends.md §7.20).
@@ -762,8 +763,42 @@ impl Session {
         })
     }
 
-    /// Shows a message stored now.
+    /// Whether message `key` is the user's own, sent since this
+    /// connection registered and not shown here: a send that was queued
+    /// and has now reached the hub (bead mimid-7n7n.19), which is shown
+    /// as it would have been when it was stored.
+    fn settled(&self, key: &str) -> bool {
+        if self.shown.contains_key(key) {
+            return false;
+        }
+        let me = self.me();
+        self.shared
+            .store
+            .state()
+            .messages
+            .get(key)
+            .is_some_and(|m| {
+                m.delivery.is_delivered()
+                    && m.sender == Sender::User(me.uri.clone())
+                    && m.accepted_at >= self.connected_at
+            })
+    }
+
+    /// Shows a message stored now. A send still queued, or refused after
+    /// it was, is not shown: the line would say it was sent (bead
+    /// mimid-7n7n.19). It is shown when it reaches the hub
+    /// ([`Session::settled`]).
     fn show_message(&mut self, key: &str) {
+        let queued = self
+            .shared
+            .store
+            .state()
+            .messages
+            .get(key)
+            .is_some_and(|m| !m.delivery.is_delivered());
+        if queued {
+            return;
+        }
         let own_send = self.own_sends.remove(key);
         if self.shown.contains_key(key) {
             return;

@@ -9,7 +9,8 @@
 //! A page holds what a front end may show: a message deleted here (its
 //! record gone, or [`crate::record::Deletion`] not for all) is left out,
 //! and so is one whose expiry has come ([`crate::expiry::deadline`]) but
-//! that the store has not deleted yet. A retracted message stays, as the
+//! that the store has not deleted yet, and so is a send the hub has not
+//! accepted ([`crate::record::Delivery`]). A retracted message stays, as the
 //! placeholder front ends show for it.
 //!
 //! # Limitations
@@ -93,6 +94,9 @@ impl Store {
             .values()
             .filter(|m| m.room == room)
             .filter(|m| !m.deleted.is_some_and(|d| !d.for_all))
+            // A send still queued has no place in hub order yet (bead
+            // mimid-7n7n.19).
+            .filter(|m| m.delivery.is_delivered())
             .filter(|m| {
                 crate::expiry::deadline(m, Some(record), &self.user).is_none_or(|at| at > now)
             })

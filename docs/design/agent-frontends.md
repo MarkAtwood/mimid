@@ -913,7 +913,14 @@ step runs the full check list in AGENTS.md before its commit.
       Commit: merged, its events journaled, entry removed. Refused: the
       entry is removed (a Commit cleared) and the refusal returned. No
       answer (an error reaching the server): the entry stays, and with it
-      a Commit's pending state.
+      a Commit's pending state. A message is then `AgentError::Queued`,
+      not a failure (bead mimid-7n7n.19): `Store::send_message` and
+      `send_call` record it as `Delivery::Pending` under the caller's key,
+      JMAP creates its Message `pending` and IRC says in a NOTICE that it
+      is queued; the sync that sends it settles the same record
+      (`Delivered`, with the hub's time and `senderMsgId`; IRC shows it
+      then), or marks it `Failed` on the `Event::Unsent` a refusal at
+      that point journals.
     - Restart, or a lost answer. `Agent::receive` first sends every entry
       again, oldest first, with the same bytes; it never encrypts again,
       which would use a ratchet generation twice or skip one. The provider

@@ -104,7 +104,10 @@
 //!   `inReplyTo` resolves to `replyTo` within the Chat; `topicId` follows
 //!   §Topics. Own Messages are `deliveryState` `"delivered"` with
 //!   `deliveredAt` once the hub accepts them; received ones are
-//!   `"delivered"`.
+//!   `"delivered"`. One the provider could not be reached for is created
+//!   `"pending"` and becomes `"delivered"` when the agent's outbox sends
+//!   it, the same Message with the hub's `senderMsgId` and `sentAt`, or
+//!   `"failed"` if the hub then refuses it (bead mimid-7n7n.19).
 //! - **did:webvh contacts** (draft-atwood-mls-didwebvh-credential-01
 //!   §Reference Identifiers; bead mimid-1wgh.4.81.27): a ChatContact whose
 //!   user has `did_webvh` leaves in the agent's rooms carries that user's

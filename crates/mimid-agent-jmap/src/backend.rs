@@ -10,8 +10,7 @@ use jmap_chat_server::{
     DelegateSpacePolicy,
 };
 use jmap_chat_types::{
-    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, DeliveryState, Message,
-    ReadPosition,
+    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, Message, ReadPosition,
 };
 use jmap_server::{
     BackendSetError, Dispatcher, GetObject, Id, JmapAccounts, JmapObject, JmapReads, SetError,
@@ -21,7 +20,6 @@ use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::convert::utc_date;
 use crate::project::VTC;
 use mimid_agent_store::action::{MemberChanges, OutgoingFile, Role, SendOptions};
 use mimid_agent_store::blobs::{BlobError, BlobQuota, BlobStore, MAX_ATTACHMENT_LEN};
@@ -621,8 +619,8 @@ impl AgentChat {
                 .await
                 .map_err(action_failure)?;
             message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
-            message.delivery_state = DeliveryState::Delivered;
-            message.delivered_at = Some(utc_date(sent.accepted_at));
+            message.delivery_state = crate::project::delivery_state(sent.delivery);
+            message.delivered_at = crate::project::delivered_at(&sent);
             let stored = self.insert_shown(&id, message).await?;
             return Ok((id, stored));
         }
@@ -652,8 +650,8 @@ impl AgentChat {
             .await
             .map_err(action_failure)?;
         message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
-        message.delivery_state = DeliveryState::Delivered;
-        message.delivered_at = Some(utc_date(sent.accepted_at));
+        message.delivery_state = crate::project::delivery_state(sent.delivery);
+        message.delivered_at = crate::project::delivered_at(&sent);
         let stored = self.insert_shown(&id, message).await?;
         Ok((id, stored))
     }

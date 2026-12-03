@@ -62,6 +62,7 @@ fn message(key: &str, room: &str, seq: u64, sender: Sender, n: u8) -> Message {
         notice: None,
         expiry: Default::default(),
         read_at: None,
+        delivery: Default::default(),
         ext: BTreeMap::new(),
     }
 }

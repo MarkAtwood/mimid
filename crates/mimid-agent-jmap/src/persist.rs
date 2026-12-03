@@ -215,7 +215,11 @@ fn seeds(render: &Render<'_>, now: &UTCDate) -> Vec<(&'static str, String, Seed)
         {
             continue;
         }
-        let fresh = || json_of(&render.new_message(m)?);
+        let fresh = || {
+            let mut message = render.new_message(m)?;
+            message.delivery_state = crate::project::delivery_state(m.delivery);
+            json_of(&message)
+        };
         let object = seed::<Message>(&m.ext, || render.message(m), fresh);
         out.push((Message::TYPE_NAME, m.key.clone(), object));
     }

@@ -45,6 +45,13 @@
 //!   them in a room, as before the store.
 //! - A reaction is one emoji sequence per message; several at once
 //!   (mimi-content-10 Appendix B.2) are received, not sent.
+//! - A send whose outcome is unknown (the provider could not be reached,
+//!   or its answer was lost) is not a failure (bead mimid-7n7n.19):
+//!   [`Store::send_message`] and [`Store::send_call`] record it as
+//!   [`Delivery::Pending`], and the sync that sends it settles that
+//!   record. The other writes that send (edits, reactions, retractions,
+//!   membership changes) still report it as their error, though the
+//!   agent sends them again too.
 //! - Each method locks the agent for its own calls only; a front end that
 //!   needs several in a row ([`Store::change_members`]) gets them under
 //!   one lock, as [`Store::open_direct`] holds it over its look for the
@@ -64,12 +71,50 @@ use crate::change::Change;
 use crate::content::BodyType;
 use crate::convert::{message_ref, sender_msg_id};
 use crate::record::{
-    Attachment, Ban, Call, Deletion, Key, Message, MessageExpiry, Octets, Person, Reaction,
-    ReadPosition, Reply, Room, RoomStatus as Status, Sender,
+    Attachment, Ban, Call, Deletion, Delivery, Key, Message, MessageExpiry, Octets, Person,
+    Reaction, ReadPosition, Reply, Room, RoomStatus as Status, Sender,
 };
 use crate::state::RemovedRoom;
 use crate::store::Store;
 use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
+
+/// What a send of a new message came to: accepted by the hub, or queued
+/// in the agent's outbox with its outcome unknown (bead mimid-7n7n.19).
+struct Outcome {
+    message_id: mimi_content::MessageId,
+    /// The hub's acceptance time; for a queued message, when it was
+    /// queued.
+    accepted_at: u64,
+    delivery: Delivery,
+}
+
+impl Outcome {
+    /// The outcome of an agent send: a queued message
+    /// ([`AgentError::Queued`]) is not an error, as the agent sends it
+    /// again; every other error is.
+    fn of(sent: Result<mimid_agent_core::Sent, AgentError>) -> Result<Self, ActionError> {
+        match sent {
+            Ok(sent) => Ok(Self {
+                message_id: sent.message_id,
+                accepted_at: sent.accepted_at,
+                delivery: Delivery::Delivered,
+            }),
+            Err(AgentError::Queued { message_id, cause }) => {
+                tracing::info!(
+                    name: "store_send_queued",
+                    reason = %cause,
+                    "a message is queued until the provider can be reached"
+                );
+                Ok(Self {
+                    message_id,
+                    accepted_at: now_ms(),
+                    delivery: Delivery::Pending,
+                })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
 
 /// Why a write was not made. Nothing was sent, except where a variant
 /// says otherwise.
@@ -1050,11 +1095,19 @@ impl Store {
     /// from the blob store, encrypted, uploaded and sent as an
     /// ExternalPart), and records it under `key` as the user's.
     ///
+    /// A message the agent could not hand to the provider, or whose
+    /// answer was lost, is queued in the agent's outbox and sent again at
+    /// a later sync: it is recorded as [`Delivery::Pending`], not
+    /// refused, and that sync makes the same record
+    /// [`Delivery::Delivered`] (or [`Delivery::Failed`] if the hub then
+    /// refuses it), with [`Change::MessageChanged`] (bead mimid-7n7n.19).
+    ///
     /// # Errors
     ///
     /// [`ActionError::NoSuchRoom`]; [`ActionError::NoBlobStore`],
     /// [`ActionError::NoSuchBlob`] or [`ActionError::Blob`] for the
-    /// attachments; [`ActionError::Agent`] if sending fails.
+    /// attachments; [`ActionError::Agent`] if sending fails: the hub
+    /// refused it, or it was not sent at all.
     pub async fn send(
         &self,
         key: Key,
@@ -1163,9 +1216,11 @@ impl Store {
             room_uri: None,
             other: content.extensions.clone(),
         });
-        let sent = agent
-            .send_uploaded_with(&uri, text, &uploaded, &content)
-            .await?;
+        let sent = Outcome::of(
+            agent
+                .send_uploaded_with(&uri, text, &uploaded, &content)
+                .await,
+        )?;
         // The id the agent computed, on the outermost span of this send:
         // every line written below it names the message (bead
         // mimid-604m).
@@ -1202,6 +1257,7 @@ impl Store {
             notice: None,
             expiry,
             read_at: None,
+            delivery: sent.delivery,
             ext: BTreeMap::new(),
         };
         state.insert_message(message.clone());
@@ -1230,7 +1286,8 @@ impl Store {
     /// [`crate::content::MAX_CALL_DESCRIPTION_CHARS`];
     /// [`ActionError::NoSuchRoom`]; [`ActionError::Expiry`] as for
     /// [`Store::send_with`]; [`ActionError::Agent`] if sending fails.
-    /// Nothing is sent on any but the last.
+    /// Nothing is sent on any but the last. A send whose outcome is
+    /// unknown is recorded as pending, as for [`Store::send`].
     pub async fn send_call(
         &self,
         key: Key,
@@ -1253,16 +1310,18 @@ impl Store {
         // Held until the record is in, as in Store::send_with.
         let mut agent = self.agent.lock().await;
         let options = crate::expiry::content_options(&expiry);
-        let sent = agent
-            .send_session_link(
-                &uri,
-                text,
-                &call.url,
-                &call.description,
-                call.expires.unwrap_or(0),
-                &options,
-            )
-            .await?;
+        let sent = Outcome::of(
+            agent
+                .send_session_link(
+                    &uri,
+                    text,
+                    &call.url,
+                    &call.description,
+                    call.expires.unwrap_or(0),
+                    &options,
+                )
+                .await,
+        )?;
         let mut state = self.state();
         let seq = state.take_seq();
         let message = Message {
@@ -1294,6 +1353,7 @@ impl Store {
             notice: None,
             expiry,
             read_at: None,
+            delivery: sent.delivery,
             ext: BTreeMap::new(),
         };
         state.insert_message(message.clone());

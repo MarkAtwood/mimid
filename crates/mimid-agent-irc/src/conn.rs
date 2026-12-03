@@ -565,6 +565,24 @@ impl Session {
         self.send_cut(Out::new(&server, "FAIL", params));
     }
 
+    /// Tells the client, if `sent` is a message the provider could not be
+    /// reached for, that it is queued (bead mimid-7n7n.19): the agent
+    /// sends it when it can, and the line shows it then, as any other
+    /// message this connection sent. `target` is what the client sent
+    /// it to.
+    pub(crate) fn tell_if_queued(
+        &mut self,
+        target: &str,
+        sent: &mimid_agent_store::record::Message,
+    ) {
+        if sent.delivery == mimid_agent_store::record::Delivery::Pending {
+            self.server_notice(&format!(
+                "Not sent yet: your message to {target} is queued and will be sent \
+                 when your provider can be reached."
+            ));
+        }
+    }
+
     /// Queues a NOTICE from the server to the client.
     pub(crate) fn server_notice(&mut self, text: &str) {
         let out = Out::new(

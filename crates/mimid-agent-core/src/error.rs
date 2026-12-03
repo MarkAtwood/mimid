@@ -111,6 +111,20 @@ pub enum AgentError {
         /// The response code and description.
         reason: String,
     },
+    /// A message was encrypted and kept in the outbox, but the provider
+    /// could not be asked to send it, or its answer was lost (`cause`):
+    /// whether the hub has it is not known. This is not a refusal. The
+    /// next [`crate::Agent::receive`] sends the same bytes again, and the
+    /// message then arrives as [`crate::Event::Sent`] under `message_id`,
+    /// or, if the hub refuses it then, as [`crate::Event::Unsent`]
+    /// (module `outbox`; bead mimid-7n7n.19).
+    #[error("{cause}; the message is queued and is sent when the provider can be reached")]
+    Queued {
+        /// The message's MIMI message ID (mimi-content-10 §3.3).
+        message_id: mimi_content::MessageId,
+        /// Why it could not be sent now.
+        cause: Box<AgentError>,
+    },
     /// The user has no usable key material for us.
     #[error("keyMaterial for {user}: {code}")]
     NoKeyMaterial {

@@ -119,7 +119,7 @@ use crate::notice::{
     notice_ref, removal_notice, removal_notice_ref,
 };
 use crate::record::{
-    Call, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply, Room,
+    Call, Delivery, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply, Room,
     RoomStatus as Status, Sender, SubjectSet,
 };
 use crate::report::KeptFrank;
@@ -901,6 +901,23 @@ impl Store {
                 self.store_message(agent, *message, true, prefetched, report, changes)
                     .await;
             }
+            Event::Unsent { room, message_id } => {
+                let mut state = self.state();
+                let Some(room) = state.room_of_uri(&room).cloned() else {
+                    return;
+                };
+                let key = state
+                    .message_of_ref(&room, &message_ref(&message_id))
+                    .cloned();
+                if let Some(key) = key
+                    && let Some(record) = state.messages.get_mut(&key)
+                    && record.delivery == Delivery::Pending
+                    && record.mimi_id == Some(Octets(message_id.0))
+                {
+                    record.delivery = Delivery::Failed;
+                    changes.push(Change::MessageChanged(key));
+                }
+            }
             Event::MembersChanged {
                 room, participants, ..
             } => self.set_participants(agent, &room, &participants, changes),
@@ -938,6 +955,32 @@ impl Store {
             // Invites are read from Agent::invites; proposals need nothing.
             _ => {}
         }
+    }
+
+    /// Settles record `key` if it is this user's message that a send left
+    /// queued ([`Delivery::Pending`], or [`Delivery::Failed`] that the hub
+    /// accepted after all) and `received` is that message as the hub
+    /// accepted it: it takes the hub's acceptance time and the
+    /// `senderMsgId` its recipients derive, under the same key (bead
+    /// mimid-7n7n.19). Whether it changed the record.
+    fn settle(&self, state: &mut State, key: &str, received: &ReceivedMessage) -> bool {
+        let Some(record) = state.messages.get_mut(key) else {
+            return false;
+        };
+        if record.delivery == Delivery::Delivered
+            || received.sender != self.user
+            || record.sender != Sender::User(self.user.clone())
+            || record.mimi_id != Some(Octets(received.message_id.0))
+        {
+            return false;
+        }
+        record.delivery = Delivery::Delivered;
+        record.accepted_at = received.accepted_at;
+        // As for a message this device sent: its arrival is the hub's
+        // acceptance (record::Message::received_at).
+        record.received_at = received.accepted_at;
+        record.sender_msg_id = sender_msg_id(received.accepted_at, &received.message_id);
+        true
     }
 
     /// Sets the participants of room `uri` to `participants`, with their
@@ -1074,6 +1117,7 @@ impl Store {
             notice: Some(kind),
             expiry: Default::default(),
             read_at: None,
+            delivery: Delivery::Delivered,
             ext: BTreeMap::new(),
         });
         changes.push(Change::MessageAdded(key));
@@ -1317,9 +1361,14 @@ impl Store {
         };
         let reference = message_ref(&received.message_id);
         {
-            let state = self.state();
-            if state.message_of_ref(&room, &reference).is_some()
-                || state.reaction_of_ref(&room, &reference).is_some()
+            let mut state = self.state();
+            if let Some(key) = state.message_of_ref(&room, &reference).cloned() {
+                if self.settle(&mut state, &key, &received) {
+                    changes.push(Change::MessageChanged(key));
+                }
+                return;
+            }
+            if state.reaction_of_ref(&room, &reference).is_some()
                 || state.is_deleted(&room, &reference)
             {
                 return;
@@ -1473,6 +1522,7 @@ impl Store {
             notice: None,
             expiry,
             read_at: None,
+            delivery: Delivery::Delivered,
             ext: BTreeMap::new(),
         });
         changes.push(Change::MessageAdded(key.clone()));
