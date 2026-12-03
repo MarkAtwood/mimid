@@ -49,8 +49,10 @@
 //! - **People**: a person record per user URI, made when the user is
 //!   first seen as a participant who is not banned, a sender, the subject
 //!   of a notice, a holder of leaves, a banned user or a banner. Each
-//!   person's did:webvh DID is set again whenever an active room's epoch
-//!   moves ([`Store::sync`]).
+//!   person's did:webvh DID and client count are set again whenever an
+//!   active room's epoch moves ([`Store::sync`]), from each room's leaves
+//!   as of its epoch, read again only for a room whose epoch moved
+//!   ([`leaves`]).
 //! - **Messages**: a received message is stored once per room and
 //!   reference octets, with its first MIMI message ID; a reply resolves
 //!   within the room, to any version. Edits and retractions change the
@@ -128,6 +130,7 @@ use crate::store::Store;
 
 pub mod attachments;
 pub mod bans;
+pub mod leaves;
 pub mod replace;
 
 pub use attachments::MAX_ATTACHMENTS_PER_MESSAGE;
@@ -384,7 +387,9 @@ impl Store {
             // A Commit or a join may bring or change a person's did_webvh
             // leaves, and may add or remove the leaves whose count is
             // their reachability. Both are projections of leaf state, so
-            // both are refreshed on the same moved epoch.
+            // both are refreshed on the same moved epoch. Each reads again
+            // only the leaves of the rooms whose epoch moved, the others
+            // coming from the cache ([`leaves`]; bead mimid-7n7n.24).
             let epochs: BTreeMap<String, u64> = agent
                 .rooms()
                 .into_iter()
@@ -1145,14 +1150,8 @@ impl Store {
         let mut seen: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         // The user's own, which goes to `State::own_did`.
         let mut mine: Vec<(String, String)> = Vec::new();
-        for room in agent.rooms() {
-            if room.status == RoomStatus::Left || self.state().is_forgotten(&room.uri) {
-                continue;
-            }
-            let Ok(clients) = agent.clients(&room.uri) else {
-                continue;
-            };
-            for client in clients {
+        for clients in self.room_leaves(agent) {
+            for client in clients.iter() {
                 if client.user.is_empty() {
                     continue;
                 }
@@ -1164,12 +1163,12 @@ impl Store {
                 let entry = if own {
                     &mut mine
                 } else {
-                    seen.entry(client.user).or_default()
+                    seen.entry(client.user.clone()).or_default()
                 };
-                if let (Some(scid), Some(did)) = (client.scid, client.did)
-                    && !entry.iter().any(|(_, d)| *d == did)
+                if let (Some(scid), Some(did)) = (&client.scid, &client.did)
+                    && !entry.iter().any(|(_, d)| d == did)
                 {
-                    entry.push((scid, did));
+                    entry.push((scid.clone(), did.clone()));
                 }
             }
         }
@@ -1247,14 +1246,8 @@ impl Store {
         // only within its group; the signature key names it everywhere
         // (draft-atwood-jmap-chat-mimi-00 §Clients).
         let mut counted: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
-        for room in agent.rooms() {
-            if room.status == RoomStatus::Left || self.state().is_forgotten(&room.uri) {
-                continue;
-            }
-            let Ok(clients) = agent.clients(&room.uri) else {
-                continue;
-            };
-            for client in clients {
+        for clients in self.room_leaves(agent) {
+            for client in clients.iter() {
                 if client.user.is_empty() || client.user == self.user {
                     continue;
                 }
@@ -1265,7 +1258,7 @@ impl Store {
                 counted
                     .entry(user)
                     .or_default()
-                    .insert(client.signature_key);
+                    .insert(client.signature_key.clone());
             }
         }
         let mut state = self.state();

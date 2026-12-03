@@ -422,3 +422,51 @@ fn a_did_webvh_key_material_request_implies_the_record_component() {
 fn info_suite() -> mimi_mls::wire::CipherSuite {
     mimi_mls::wire::CipherSuite::tls_deserialize_exact([0x00, 0x01]).expect("suite")
 }
+
+/// `Member::leaves` reads each leaf's user URI, signature key, SCID and
+/// DID with one decode of its credential (bead mimid-7n7n.24).
+///
+/// Oracle: what the test put in Alice's log (her user URI, through
+/// `create_also_known_as`) and the controller's own verified log (the
+/// SCID and the head DID), and each device's signature key; Bob's
+/// BasicCredential leaf has his identity and neither SCID nor DID.
+#[test]
+fn leaves_read_the_user_scid_and_did_of_each_leaf() {
+    let mut bob = device(BOB);
+    bob.support_did_webvh(CP);
+    let mut alice_d1 = device(b"unset");
+    let log = alice_log(&[key(&alice_d1)]);
+    alice_d1
+        .set_did_webvh_credential(CP, log.credential().expect("credential"))
+        .expect("d1");
+    let d1_kp = alice_d1.key_package(KeyPackageKind::OneTime).expect("kp");
+    let mut b = Member::create(&bob, b"room", &[], &[]).expect("create");
+    b.commit(&bob, &[&d1_kp], &[], &[], no_components)
+        .expect("add alice");
+    b.merge_pending_commit(&bob).expect("merge");
+
+    let leaves: Vec<_> = b
+        .leaves(&bob)
+        .into_iter()
+        .map(|l| (l.leaf, l.identity, l.signature_key, l.scid, l.did))
+        .collect();
+    assert_eq!(
+        leaves,
+        [
+            (
+                0,
+                BOB.to_vec(),
+                bob.signature_public_key().to_vec(),
+                None,
+                None
+            ),
+            (
+                1,
+                ALICE.as_bytes().to_vec(),
+                alice_d1.signature_public_key().to_vec(),
+                Some(log.verified().scid().to_owned()),
+                Some(log.verified().head_did().to_owned()),
+            ),
+        ]
+    );
+}

@@ -469,8 +469,10 @@ them. If {name} did not just add one, verify it: /msg mimid identity
 {name}." The x509 certificate notice text (notice.rs:137-148) gains the
 device fingerprint and the certificate hash it already carries.
 
-This walk is the full rescan bead mimid-7n7n.24 wants to make
-incremental; the Client upsert adds to its cost and should move with it.
+Since bead mimid-7n7n.24 this walk reads again only the leaves of the
+rooms whose epoch moved; the others come from a cache keyed by room and
+epoch (mimid-agent-store's `sync::leaves`). The Client upsert should
+read the same cached leaves, and could upsert only the moved rooms'.
 
 ### 5.5 Change feed and persistence
 

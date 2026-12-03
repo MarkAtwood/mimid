@@ -5913,20 +5913,19 @@ fn unix_now() -> u64 {
 }
 
 /// The participant list (protocol-07 §7.5) of `member`'s group.
-/// The leaves of `member`'s group with their users and SCIDs.
+/// The leaves of `member`'s group with their users and SCIDs, each
+/// `did_webvh` credential decoded once ([`Member::leaves`]; bead
+/// mimid-7n7n.24).
 fn room_clients(member: &Member, identity: &Identity) -> Vec<RoomClient> {
-    let scids: BTreeMap<u32, String> = member.did_webvh_members(identity).into_iter().collect();
-    let dids: BTreeMap<u32, String> = member.did_webvh_member_dids(identity).into_iter().collect();
-    let mut keys: BTreeMap<u32, Vec<u8>> = member.member_signature_keys().into_iter().collect();
     member
-        .members()
+        .leaves(identity)
         .into_iter()
-        .map(|(leaf, user)| RoomClient {
-            leaf,
-            user: String::from_utf8_lossy(&user).into_owned(),
-            scid: scids.get(&leaf).cloned(),
-            did: dids.get(&leaf).cloned(),
-            signature_key: keys.remove(&leaf).unwrap_or_default(),
+        .map(|leaf| RoomClient {
+            leaf: leaf.leaf,
+            user: String::from_utf8_lossy(&leaf.identity).into_owned(),
+            scid: leaf.scid,
+            did: leaf.did,
+            signature_key: leaf.signature_key,
         })
         .collect()
 }

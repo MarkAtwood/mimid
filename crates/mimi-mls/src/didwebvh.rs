@@ -929,6 +929,60 @@ pub(crate) fn did_of(code_points: CodePoints, credential: &Credential) -> Option
     entry["state"]["id"].as_str().map(str::to_owned)
 }
 
+/// What [`identifiers_of`] reads from one `did_webvh` credential: what
+/// [`user_uri_of`], [`scid_of`] and [`did_of`] each read, each `None`
+/// where that function's would be.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Identifiers {
+    pub(crate) user: Option<String>,
+    pub(crate) scid: Option<String>,
+    pub(crate) did: Option<String>,
+}
+
+/// [`user_uri_of`], [`scid_of`] and [`did_of`] of a `did_webvh`
+/// credential already verified, from one decode of the credential and
+/// one JSON parse of each of the log's first and last entries (one parse
+/// when they are the same line); `None` for another credential type or a
+/// credential that does not decode, where each of the three is `None`
+/// too. A log may be up to a mebibyte, so a caller that wants more than
+/// one of the three reads them here rather than decoding it again for
+/// each (bead mimid-7n7n.24).
+pub(crate) fn identifiers_of(
+    code_points: CodePoints,
+    credential: &Credential,
+) -> Option<Identifiers> {
+    if credential.credential_type() != CredentialType::from(code_points.credential_type()) {
+        return None;
+    }
+    let decoded = DidWebvhCredential::decode(credential.serialized_content()).ok()?;
+    let log = decoded.did_log();
+    let parse = |line: &[u8]| serde_json::from_slice::<serde_json::Value>(line).ok();
+    let first_line = log.split(|&b| b == b'\n').next();
+    // §did:webvh Profile: every line ends in LF, so the head is the last
+    // non-empty piece.
+    let head_line = log.split(|&b| b == b'\n').rfind(|line| !line.is_empty());
+    let first = first_line.and_then(parse);
+    let head = if head_line == first_line {
+        first.clone()
+    } else {
+        head_line.and_then(parse)
+    };
+    let scid = first
+        .as_ref()
+        .and_then(|entry| entry["parameters"]["scid"].as_str())
+        .map(str::to_owned);
+    let did = head
+        .as_ref()
+        .and_then(|entry| entry["state"]["id"].as_str())
+        .map(str::to_owned);
+    let user = head
+        .as_ref()
+        .and_then(|entry| entry["state"]["alsoKnownAs"].as_array())
+        .and_then(|entries| only_mimi_uri(entries.iter().filter_map(serde_json::Value::as_str)))
+        .map(str::to_owned);
+    Some(Identifiers { user, scid, did })
+}
+
 /// The SCID of a `did_webvh` credential already verified, read from the
 /// first entry's `scid` parameter without verifying again.
 pub(crate) fn scid_of(code_points: CodePoints, credential: &Credential) -> Option<String> {
