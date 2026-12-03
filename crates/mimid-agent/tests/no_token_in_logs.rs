@@ -6,8 +6,9 @@
 //! carries the server token), and shutdown,
 //! contains neither the local token nor the user's token at the server,
 //! nor an app password in any spelling it was used in (as PASS and as a
-//! bearer token) or any SCRAM value, and has the start event with both
-//! listen addresses.
+//! bearer token) or any SCRAM value, nor a WebSocket ticket used and
+//! then refused as spent, and has the start event with both listen
+//! addresses.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +39,37 @@ impl Write for Capture {
     }
 }
 
+/// The page origin the daemon allows, for the WebSocket ticket.
+const APP: &str = "http://app.example:3000";
+
+/// The status of a browser's upgrade of `/jmap/ws` with `ticket` in the
+/// query, from [`APP`], with no `Authorization` header.
+async fn ws_with_ticket(daemon: &Running, ticket: &str) -> u16 {
+    let url = format!(
+        "{}/jmap/ws?ticket={ticket}",
+        daemon.base().replacen("http://", "ws://", 1)
+    );
+    let request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", daemon.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap")
+        .header("Origin", APP)
+        .body(())
+        .unwrap();
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((_, response)) => response.status().as_u16(),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(other) => panic!("the upgrade failed below HTTP: {other}"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_token_reaches_the_log() {
     let capture = Capture::default();
@@ -58,8 +90,27 @@ async fn no_token_reaches_the_log() {
         listen: "127.0.0.1:0".parse().unwrap(),
         ..mimid_agent::config::IrcSetting::default()
     });
+    alice_config.allowed_origins = vec![APP.to_owned()];
     let alice = Running::start(&alice_config).await;
     let token = alice.token();
+    // A WebSocket ticket (decision mimid-1wgh.195): minted, used from the
+    // allowed page, then used again and refused. Its text is in the
+    // upgrade's request line both times.
+    let minted = reqwest::Client::new()
+        .post(format!("{}/mimid/ws-ticket", alice.base()))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let ticket = serde_json::from_slice::<serde_json::Value>(&minted).unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ws_with_ticket(&alice, &ticket).await, 101);
+    assert_eq!(ws_with_ticket(&alice, &ticket).await, 401);
     // An app password, used as PASS (spelled loudly) and as a bearer token.
     let (_, password) = alice.store_credentials().add("canary", "cli").unwrap();
     let password = password.shown().to_owned();
@@ -243,6 +294,7 @@ async fn no_token_reaches_the_log() {
     // The refused reconnections failed syncs, and were logged as such.
     assert!(log.contains("sync with the server failed"), "{log}");
     assert!(!log.contains(&token), "the local token is in the log");
+    assert!(!log.contains(&ticket), "a WebSocket ticket is in the log");
     assert!(!log.contains(push_path), "a push endpoint is in the log");
     for part in register_keys.split(';') {
         let value = part.split_once('=').unwrap().1.trim_end_matches('=');
