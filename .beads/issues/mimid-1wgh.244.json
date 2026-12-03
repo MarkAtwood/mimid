@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.244",
+  "title": "Hub accepted_at after a clock step back: the clock, or last + 1 when the clock is behind",
+  "description": "INVENTED, NOT FROM SPEC. Bug mimid-7n7n.35; docs/design/self-room.md §5.1, §11 item 2.\n\nSPEC BASIS. mimi-content-10 §3.4: the hub records the time it accepts each message, in whole milliseconds since the UNIX epoch; \"The accepted timestamp MUST be available to each receiving MIMI client. The client can use it for fine grain sorting of messages into a consistent order.\" Nothing says it is monotonic within a room, or unique. protocol-07 carries it as FanoutMessage.timestamp and accepted_timestamp, and it is in the franking context (§5.4.1), so it must be fixed when the event is accepted and never restamped (followers take it from the fanout as given).\n\nTHE QUESTION. When the hub's wall clock reads behind the room's last accepted_at (an NTP step, a VM restore, an operator), what does the next event in that room get?\n\nREADINGS.\n(1) The later of now and last: max(now, last). Never earlier. But after a step back of D, every event for D shares the last stamp, and receivers fall back on their tie-break for the whole window: the self room on MessageId (a hash, so a later rename loses half the time, the harm the bug names), the agent store's hidden-room reveal (state.rs reveal_hidden_room, accepted_at \u003e after) does not reveal a room for a message in the window, IRC CHATHISTORY by time (mimid-agent-irc history.rs) cannot split them.\n(2) Strictly later, always: max(now, last + 1). No two events of a room ever share a stamp, so accepted_at alone is hub order. Costs: a room taking more than 1000 events a second runs ahead of the wall clock until it slows; and 6 existing tests in 3 files (hub_app_data_update_proposals.rs, hub_group_info.rs, hub_update.rs) that run a FixedClock and expect every event stamped at exactly that time would need their expectations changed.\n(3) The clock when it has not gone back, last + 1 when it has: if now \u003e= last { now } else { last + 1 }. Never earlier, and never pinned at one stamp while the clock is behind, so a step back leaves events 1 ms apart in hub order until the clock catches up. Two events share a stamp only when the clock itself reads the same millisecond for both, which is what happened before the bug was fixed and what self-room.md §5.1 already calls \"ties within a millisecond\".\n\nCHOSEN, PENDING MARK. (3), in mimid-server hub/mod.rs next_accepted_at, called by Room::stamp for submitMessage, Commits and proposal bundles. It fixes the bug's harm (ordering across a step) without changing what a steady clock produces. (2) is a one-line change to next_accepted_at plus the 6 test expectations, if Mark wants accepted_at unique per room; the receivers listed under (1) would then never need a tie-break within a room. (1) alone was rejected: it leaves a step-sized window of ties.\n\nWHERE THE FLOOR LIVES. room.last_accepted_at (migration 0027), raised to max(old, accepted_at) in the transaction that logs the event (store/log.rs insert_event), not MAX(room_event.accepted_at), because retention deletes events, as with next_fanout_seq (0018). Loaded into the in-memory Room on Hub::open and whenever a room is rebuilt after a refused or failed write. Followers never stamp.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T21:34:00.427414695Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T21:34:00.427414695Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.244",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T21:34:00.480744573Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
