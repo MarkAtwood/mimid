@@ -13,6 +13,14 @@ openmls_traits.workspace = true
 # Exact pin: must be the version openmls 0.9.2 itself depends on.
 openmls_basic_credential = "=0.6.0"
 mls-didwebvh = { path = "../mls-didwebvh" }
+# RFC 9420 §5.3 X.509 credentials (module x509, bead mimid-7yn7.4.1.2):
+# RFC 5280 path validation from crate-pkix at the rev and features
+# mimid-server pins, with no TLS stack; x509-cert and der at the versions
+# crate-pkix uses, x509-cert's pem for anchor files the caller has read.
+pkix-path = { git = "https://github.com/MarkAtwood/crate-pkix", rev = "1a02f504db1640c916f670081be64c5eddf3ce9d", default-features = false, features = ["std", "rsa", "p256", "p384"] }
+x509-cert = { version = "=0.2.5", default-features = false, features = ["std", "pem"] }
+der = { version = "=0.7.10", features = ["std"] }
+sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

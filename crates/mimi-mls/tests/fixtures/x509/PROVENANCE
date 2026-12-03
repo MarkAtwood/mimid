@@ -1,0 +1,63 @@
+# PROVENANCE: X.509 MLS credential fixtures (RFC 9420 §5.3)
+#
+# Source:     generate.py in this directory, run once on 2026-12-02 as
+#             `python3 -I generate.py` from this directory.
+# Generator:  Python `cryptography` 41.0.7 (OpenSSL 3.0.13 backend),
+#             Python 3.12.3. Not the code under test: mimi-mls only reads
+#             these files.
+# Oracle:     OpenSSL 3.0.13 `openssl verify -attime 1780272000` accepts
+#             alice.der and device-user.der (with ec-int.pem, anchor
+#             ec-root.pem) and rsa-leaf.der
+#             (with rsa-int, anchor rsa-root), and refuses expired.der as
+#             "certificate has expired"; `openssl x509 -ext subjectAltName`
+#             shows bidi-raw.der's U+202E. Checked 2026-12-02.
+#
+# Keys are fresh on every run, so a rerun replaces every file and every
+# row below. The *.ed25519 files are test keys (raw 32-octet Ed25519 seeds)
+# made for these certificates and used nowhere else.
+# generate.py's docstring says what each file is for.
+#
+# Format: one row per file, whitespace-separated:
+#   <SHA-256 of the file>  <file name>
+# Checked by tests/x509_credential.rs.
+cb496afc64d2e4adc720efb8398ad4fc9c8b71ed51b6040c7755a8962a219716  alice.der
+affb67f5de3cfc1ea7fc0f440b32a0a5a9d666c1ce2e26e802e1fca462403f1d  alice.ed25519
+67df01919e5dfd43cfd07a1db415da4debd6ed70837625a2b3b8f0c79f5d554d  alice-noncanonical.der
+9110f498458acf11257a4a20ffceffddc4771ecfaf172fa6bb9a0bbbf5292399  bidi-raw.der
+a7b77e92b7d9a313498824ce10719866b0ddf50a0f541ec9d1f5bfaf8b8633bc  bidi-raw.ed25519
+b7f16d29518b205348415a1cf469eabbf93d35853aa4d09da16c6044a790c5d3  bob.der
+65de617f10022240d333e5feb2e4dba81fcb0e3167a59448ca959ef1bf0d16a6  bob.ed25519
+32904850416b5d08012a5d17e892a8a88aa007d642796fb89697775717c86600  deep-int1.der
+e1911b7d6ee6532f3e97f43a0a8033c7b131460b504018555db0acdf20bda8be  deep-int2.der
+6961ad25768f4c4734d918bc41a56978d57f41c3d1ea93726f3bd8edb6ba0247  deep-int3.der
+3a709903242ba0c2500f975cfbcb4a1cfc57bac617300d2410eb461e4e970ca1  deep-int4.der
+3a443e1c3e049557b4b24d144ec263cc924c0ff2f54e0a87749b94f75fb7ecea  deep-int5.der
+042c2eaa9a15388364440ff69d2d8105dd6541f05346dca668b0a139626082c2  deep-leaf.der
+b8c87ce18001a64c359f30b85a0206dc05cc0dd2bb4faf5953af8d6a036b3c87  deep-leaf.ed25519
+3414aac5fd6ea186c99f2ce10517436e544c8b3cad215c044d0d0acfda62688c  device-only.der
+d1c6b12779f290ee982b4340cb76999793a6eb744b64bac2d6dfe90c1ec9c698  device-only.ed25519
+8c985ed110cfe1c993d109b7b7082f3583d779ed786d585f44d1a71f6ee3dbdc  device-user.der
+82314b0515dc5e8620b12801f4a00c5b088af04939e32c4c02a61de82c502d9d  device-user.ed25519
+fb0ad8bb8c2ccb219ea87f3e56b41ae5687c5789945d334efb220d58aeeff334  ec-int.der
+745d1586d728952f895645a5bccc6fb016527e03c6c1bdbdb6a2f09134dd094a  ec-int.pem
+e9e8d4797e9b501ab357fabf025cf5d56ecb3ea8a08815d4b442bfb19a2cc966  ec-root.der
+77a46eeb8637b89e325187300b036368efa94e33601d71dc4e951c302895f51e  ec-root.pem
+56fd058a18283c6983a8c408335116fc67bee0458b121fc55bf862f30084358c  expired.der
+be27f30c75edc4148aab7474290ab8e7d7c66569dc39f6c5486804d6f2d778b6  expired.ed25519
+81ea5e1bbab4fd4ff97d6ca5e2a7557df7f5baf0eb71db9416ebc44a4b6dfa0a  generate.py
+40dfd27cf0f9359bc2f96601073900b816a077dbc6282cd4b518a3effe736eef  no-uri.der
+4738a21125a155f2fcd5da18466717d2a97da0ac1dd25c68374d9657c1270f0e  no-uri.ed25519
+3d97d7a87329faa8c34e57bebf7ee5bfe46488356b9129665758e34dda81baa1  other-root.der
+44a767cde336e971d193f38236331050056897a19f0c7151201b9f421f9d3dbc  other-root.pem
+b530b0f4d0ac94d37c072cd157247c6322e9671744f0014cdeebda74a15a01ef  rsa-int.der
+68077a72c6363dd8691e6d996d1bedad2ec774855417993c9ff8485f73295def  rsa-leaf.der
+d333f374a6a4e6308e1ba2a88383aad784cb37b9030bd2c3abad2159fe711f9b  rsa-leaf.ed25519
+e781f2d92c12c5a4135b93e0c0b537344342689565259c97f60a1be34ed319f9  rsa-root.der
+0ee5f9ecda0942aa096c6db69ebac964e239111665fe36f518c4da059aff73cc  two-uris.der
+34d92c99edf78b567813d5e5f0d5ddab04ce1fdd3e654fc4c7a4654d4f120f0b  two-uris.ed25519
+d00775920ff18d63232da77cb2a6e48b210c8825d46586e7ba701d5df6e7250c  two-users.der
+9d5d8192e40aa753865f22c338f861713de21286f4a9b463a24c3c7ea3814a35  two-users.ed25519
+7cf2e8553909c8021a923b68c0096664873cd019a0f678ba810d7b6a9d2da413  untrusted.der
+b216fdd3a0b7f06c25444ed44f80a5b9f8b35c3004420d60454b3a2284d17376  untrusted.ed25519
+716304a6697b3eb331193833b3c86c56ee9b06e18eb7eecad09f6ee092109aea  zwsp-pct.der
+18990d6c479a3ead21119b035c3031ce2d3c96af461be6fae0dd128b61ccac53  zwsp-pct.ed25519

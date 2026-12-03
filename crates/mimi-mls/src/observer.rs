@@ -367,6 +367,12 @@ pub enum ObserverError {
     /// (see [`Observer::enforce_did_webvh`]). The group state is unchanged.
     #[error("refused by the did_webvh rules")]
     DidWebvh(#[source] crate::didwebvh::DidWebvhError),
+    /// An `x509` credential in a leaf does not decode, its end entity's key
+    /// is not the leaf's `signature_key` (RFC 9420 §5.3), or it is not a
+    /// valid successor (§5.3.1; decision mimid-1wgh.192). The group state
+    /// is unchanged. Chains are not validated: the Observer has no anchors.
+    #[error("an x509 credential is invalid")]
+    X509(#[source] crate::x509::X509Error),
 }
 
 impl From<SharedError> for ObserverError {
@@ -401,6 +407,7 @@ impl From<SharedError> for ObserverError {
             SharedError::LeafComponentNotListed(component_id) => {
                 Self::LeafComponentNotListed(component_id)
             }
+            SharedError::X509(error) => Self::X509(error),
         }
     }
 }

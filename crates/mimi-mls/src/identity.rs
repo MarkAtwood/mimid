@@ -4,8 +4,8 @@ use openmls::component::{ComponentId, ComponentsList};
 use openmls::grease::random_grease_value;
 use openmls::prelude::{
     AppDataDictionary, AppDataDictionaryExtension, BasicCredential, Capabilities, Ciphersuite,
-    CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions, KeyPackage, LeafNode,
-    OpenMlsProvider, OpenMlsRand, ProposalType, UnknownExtension,
+    Credential, CredentialType, CredentialWithKey, Extension, ExtensionType, Extensions,
+    KeyPackage, LeafNode, OpenMlsProvider, OpenMlsRand, ProposalType, UnknownExtension,
 };
 use openmls::storage::StorageProvider;
 use openmls_basic_credential::{SignatureKeyPair, StorageId};
@@ -16,6 +16,7 @@ use mls_didwebvh::{CodePoints, DidWebvhCredential, VerifiedLog};
 
 use crate::didwebvh::{DidWebvhError, openmls_credential};
 use crate::store::Provider;
+use crate::x509::{self, TrustStore, X509Credential};
 use crate::{Error, Store};
 
 /// RFC 9420 suite 1, the only suite mimid supports (decision mimid-1wgh.23).
@@ -100,6 +101,12 @@ pub struct Identity {
     /// The code points under which a BasicCredential identity supports
     /// `did_webvh` without holding it (decision mimid-1wgh.4.81.23).
     did_webvh_support: Option<CodePoints>,
+    /// The anchors and intermediates other members' `x509` credentials
+    /// are validated against; with them, every leaf lists `x509`.
+    x509_trust: Option<TrustStore>,
+    /// The `x509` credential, when this identity uses one instead of its
+    /// BasicCredential (RFC 9420 §5.3).
+    x509: Option<X509Credential>,
 }
 
 /// An identity's `did_webvh` credential: the code points it is carried
@@ -255,7 +262,90 @@ impl Identity {
             extra_components,
             did_webvh: None,
             did_webvh_support: None,
+            x509_trust: None,
+            x509: None,
         }
+    }
+
+    /// Has this identity support the `x509` credential of RFC 9420 §5.3,
+    /// validating other members' chains against `trust`: every leaf it
+    /// builds from now on lists `x509` in its capabilities, and
+    /// [`Member::x509_members`](crate::member::Member::x509_members) can
+    /// report on them. Without a store the identity does not list `x509`,
+    /// since it could not honour it (bead mimid-7yn7.4.1.3).
+    ///
+    /// The setting is not stored: the caller sets it again after
+    /// [`Identity::load`].
+    pub fn support_x509(&mut self, trust: TrustStore) {
+        self.x509_trust = Some(trust);
+    }
+
+    /// The trust store set by [`Identity::support_x509`].
+    pub fn x509_trust(&self) -> Option<&TrustStore> {
+        self.x509_trust.as_ref()
+    }
+
+    /// Switches this identity to the `x509` credential `credential` (RFC
+    /// 9420 §5.3). From then on every leaf it builds carries it, and
+    /// [`Identity::identity`] becomes the user URI it presents.
+    ///
+    /// The end entity's key must be this identity's signature key, and the
+    /// chain must validate against the store of [`Identity::support_x509`]
+    /// at `now`, seconds since the UNIX epoch, and name a user. A leaf
+    /// cannot change credential type in a group it is already in (decision
+    /// mimid-1wgh.192), so the switch suits an identity before its first
+    /// KeyPackage and group. The credential is not stored: the caller keeps
+    /// it and sets it again after [`Identity::load`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::X509`] if the identity has no trust store
+    /// ([`x509::X509Error::TrustStore`]), holds a `did_webvh` credential
+    /// ([`x509::X509Error::NotASuccessor`]), or the end entity is not
+    /// bound to this identity's key; with [`x509::X509Error::Chain`] if the
+    /// chain does not validate or names no user.
+    pub fn set_x509_credential(
+        &mut self,
+        credential: X509Credential,
+        now: u64,
+    ) -> Result<(), Error> {
+        let trust = self
+            .x509_trust
+            .as_ref()
+            .ok_or(Error::X509(x509::X509Error::TrustStore("no trust store")))?;
+        if self.did_webvh.is_some() {
+            return Err(Error::X509(x509::X509Error::NotASuccessor));
+        }
+        credential
+            .check_binding(self.signer.public())
+            .map_err(Error::X509)?;
+        credential
+            .validate(trust, now)
+            .map_err(|problem| Error::X509(x509::X509Error::Chain(problem)))?;
+        let user = credential
+            .user_uri()
+            .ok_or(Error::X509(x509::X509Error::Chain(
+                x509::ChainProblem::NoUserUri,
+            )))?;
+        self.credential_with_key = CredentialWithKey {
+            credential: Credential::new(CredentialType::X509, credential.content()),
+            signature_key: self.signer.to_public_vec().into(),
+        };
+        self.identity = user.into_bytes();
+        self.x509 = Some(credential);
+        Ok(())
+    }
+
+    /// This identity's `x509` credential.
+    pub fn x509_credential(&self) -> Option<&X509Credential> {
+        self.x509.as_ref()
+    }
+
+    /// Test only: makes every leaf this identity builds carry `credential`,
+    /// unchecked, as a hostile client's would.
+    #[cfg(test)]
+    pub(crate) fn set_credential_unchecked(&mut self, credential: Credential) {
+        self.credential_with_key.credential = credential;
     }
 
     /// Switches this identity to the `did_webvh` credential `credential`,
@@ -282,6 +372,11 @@ impl Identity {
         code_points: CodePoints,
         credential: DidWebvhCredential,
     ) -> Result<(), Error> {
+        // A leaf cannot change between x509 and another type (decision
+        // mimid-1wgh.192).
+        if self.x509.is_some() {
+            return Err(Error::DidWebvh(DidWebvhError::NotASuccessor));
+        }
         let log = mls_didwebvh::verify_credential(&credential)
             .map_err(|e| Error::DidWebvh(DidWebvhError::Log(e)))?;
         if !log.authorizes(self.signer.public()) {
@@ -469,7 +564,12 @@ impl Identity {
         // must be listed in the capabilities, so the GREASE extension type
         // put into the KeyPackage (RFC 9420 §13.5) is listed there too.
         let grease_extension = random_grease_value(rand);
-        let capabilities = leaf_capabilities(rand, grease_extension, self.did_webvh_code_points());
+        let capabilities = leaf_capabilities(
+            rand,
+            grease_extension,
+            self.did_webvh_code_points(),
+            self.x509_trust.is_some(),
+        );
         let leaf_extensions = leaf_extensions(rand, &self.leaf_components())?;
 
         let mut key_package_extensions = Vec::with_capacity(2);
@@ -530,12 +630,21 @@ fn read_signature_key_pair<S: StorageProvider>(
 /// listing it, support for the record, is the record component in the
 /// leaf's `app_components` instead of an extension type here (decision
 /// mimid-1wgh.4.81.33).
+///
+/// An identity with a [`TrustStore`] (`x509`) also lists `x509` (RFC 9420
+/// §5.3). One without lists it not: it has no anchors to validate a
+/// member's chain against, and advertising support it cannot honour is a
+/// claim the group acts on (bead mimid-7yn7.4.1.3).
 pub(crate) fn leaf_capabilities(
     rand: &impl OpenMlsRand,
     grease_extension: u16,
     did_webvh: Option<CodePoints>,
+    x509: bool,
 ) -> Capabilities {
     let mut credentials = vec![CredentialType::Basic];
+    if x509 {
+        credentials.push(CredentialType::X509);
+    }
     let extensions = vec![
         ExtensionType::AppDataDictionary,
         // mls-extensions-11 §7.1.3: a group may only require a wire

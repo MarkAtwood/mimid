@@ -25,13 +25,22 @@
 //!
 //! # Limitations
 //!
-//! - BasicCredential (decision mimid-1wgh.16) and the `did_webvh`
-//!   credential of draft-atwood-mls-didwebvh-credential-00 are supported.
+//! - BasicCredential (decision mimid-1wgh.16), the `did_webvh`
+//!   credential of draft-atwood-mls-didwebvh-credential-00 and the `x509`
+//!   credential of RFC 9420 §5.3 ([`x509`]) are supported.
 //!   With BasicCredential nothing binds the identity to the signature key,
 //!   so a malicious or impersonated provider can substitute keys
 //!   undetected. With `did_webvh` it cannot authorize a key without one of
 //!   the user's update keys; the draft's own gaps (first contact, custody,
-//!   stale logs) remain.
+//!   stale logs) remain. With `x509` it cannot without the CA, but nothing
+//!   is revoked (decision mimid-1wgh.188), and another member's chain that
+//!   does not validate is only reported (decision mimid-1wgh.190).
+//! - `x509` (see [`x509`]): an identity lists it only with a
+//!   [`x509::TrustStore`] ([`Identity::support_x509`]). The member's user
+//!   is the one MIMI user URI among its end entity's URI SANs (decision mimid-1wgh.187, INVENTED,
+//!   NOT FROM SPEC). A leaf may not change to or from `x509` (decision
+//!   mimid-1wgh.192). An [`observer::Observer`] checks the binding of an
+//!   `x509` leaf to its key, not its chain.
 //! - `did_webvh` (see [`didwebvh`]): only identities that hold such a
 //!   credential, or BasicCredential identities that
 //!   [`Identity::support_did_webvh`] (decision mimid-1wgh.4.81.23), list it
@@ -141,6 +150,9 @@ pub mod member;
 pub mod observer;
 mod store;
 pub mod wire;
+pub mod x509;
+#[cfg(test)]
+mod x509_tests;
 
 pub use identity::{Identity, KeyPackageKind};
 pub use mls_didwebvh;
@@ -194,4 +206,10 @@ pub enum Error {
     /// (draft-atwood-mls-didwebvh-credential-00).
     #[error("the did_webvh credential is unusable")]
     DidWebvh(#[source] didwebvh::DidWebvhError),
+    /// An `x509` credential does not bind the identity's key (RFC 9420
+    /// §5.3) or does not validate against the identity's trust store
+    /// ([`x509::X509Error::Chain`]), or the identity has no
+    /// [`x509::TrustStore`] to check other members' with.
+    #[error("the x509 credential is unusable")]
+    X509(#[source] x509::X509Error),
 }
