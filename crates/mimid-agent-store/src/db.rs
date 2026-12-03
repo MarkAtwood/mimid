@@ -23,8 +23,9 @@
 //! its acknowledgement commit together. A store starts from an empty
 //! database; there is no conversion from the `chat.json` mimid-agent-jmap
 //! kept before the store (Mark, §7.10) or from the `chat.sqlite` of schema
-//! version 2, and a database of another schema version is refused, not
-//! converted.
+//! version 2. A database of the version before this one is brought up to
+//! date when only tables were added ([`SCHEMA_VERSION`]); one of any other
+//! version is refused, not converted.
 //!
 //! # Limitations
 //!
@@ -53,7 +54,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::record::{Ban, Key, Message, Person, ReadPosition, Room, Tombstone};
+use crate::record::{Ban, Client, Key, Message, Person, ReadPosition, Room, Tombstone};
 use crate::retry::PendingAttachment;
 use crate::state::State;
 
@@ -93,8 +94,12 @@ pub enum FileError {
     Acknowledge(#[source] mimid_agent_core::AgentError),
 }
 
-/// The schema this version reads and writes. A database of another
-/// version is refused (§7.10: no conversions). Version 12 adds the
+/// The schema this version reads and writes. A database of version 12
+/// is brought to it by adding the empty `clients` table; one of any
+/// other version is refused (§7.10: no conversions). Version 13 adds the `clients` table
+/// of [`crate::record::Client`] records, and the
+/// [`crate::record::NoticeKind::NewDevice`] notice (bead
+/// mimid-7n7n.10.5). Version 12 adds the
 /// `hiddenRoom` tombstone of a one-to-one room hidden without leaving
 /// (bead mimid-2vcw). Version 11 sets each
 /// room's `direct` from its room-policy-04 §5 `fixed_membership` policy
@@ -114,7 +119,18 @@ pub enum FileError {
 /// version in its `schema_version` table; version 2 (bead mimid-1vul.11),
 /// in `chat.sqlite` under `user_version`, names every participant, sender,
 /// banned user and banner by URI; version 1 also allowed an unknown one.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
+
+/// What brings a database of version 12 to [`SCHEMA_VERSION`]: the
+/// `clients` table, empty. Every record of version 12 reads as it is in
+/// version 13, which only adds a record type and a notice kind, so
+/// nothing is rewritten; the first sync then records every device it
+/// finds as first seen, with no new-device notice
+/// (docs/design/identity-trust.md §5.4).
+const MIGRATE_FROM_12: &str = "
+CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
+UPDATE schema_version SET version = 13 WHERE part = 'store';
+";
 
 /// The store's row in `schema_version`.
 const SCHEMA_PART: &str = "store";
@@ -134,6 +150,7 @@ const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
 CREATE TABLE rooms (key TEXT PRIMARY KEY NOT NULL, uri TEXT NOT NULL, record TEXT NOT NULL);
 CREATE TABLE people (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
+CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
 CREATE TABLE messages (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
                        seq INTEGER NOT NULL, record TEXT NOT NULL);
 CREATE TABLE bans (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL, record TEXT NOT NULL);
@@ -144,10 +161,11 @@ CREATE TABLE tombstones (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
 ";
 
 /// The tables, each with the columns beside `key` and `record`.
-const TABLES: [(&str, &[&str]); 8] = [
+const TABLES: [(&str, &[&str]); 9] = [
     ("meta", &[]),
     ("rooms", &["uri"]),
     ("people", &["user"]),
+    ("clients", &["user"]),
     ("messages", &["room", "seq"]),
     ("bans", &["room"]),
     ("read_positions", &["room"]),
@@ -207,6 +225,9 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
     }
     for p in state.people.values() {
         put("people", p.key.clone(), vec![text(&p.user)], json(p)?);
+    }
+    for c in state.clients.values() {
+        put("clients", c.key.clone(), vec![text(&c.user)], json(c)?);
     }
     for m in state.messages.values() {
         let seq = i64::try_from(m.seq).map_err(|_| malformed("a sequence number past i64"))?;
@@ -335,10 +356,14 @@ impl Database {
                 tx.commit().map_err(database)?;
             }
             Some(SCHEMA_VERSION) => drop(tx),
+            Some(12) => {
+                tx.execute_batch(MIGRATE_FROM_12).map_err(database)?;
+                tx.commit().map_err(database)?;
+            }
             Some(other) => {
                 return Err(malformed(format!(
                     "schema version {other}; this agent reads only version \
-                     {SCHEMA_VERSION} and does not convert a store"
+                     {SCHEMA_VERSION}, and converts only one of version 12"
                 )));
             }
         }
@@ -427,6 +452,7 @@ impl Database {
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;
+        state.clients = keyed::<Client>(&rows["clients"], "clients", |r| &r.key)?;
         state.messages = keyed::<Message>(&rows["messages"], "messages", |r| &r.key)?;
         state.bans = keyed::<Ban>(&rows["bans"], "bans", |r| &r.key)?;
         state.read_positions =

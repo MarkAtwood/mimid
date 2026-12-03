@@ -222,12 +222,24 @@ impl LeafCache {
     }
 
     /// Replaces the `x509` checks of `room`'s entry, if it is `member`'s
-    /// current epoch's.
-    pub fn set_x509(&mut self, room: &str, member: &Member, x509: BTreeMap<u32, LeafCheck>) {
-        if let Some(entry) = self.rooms.get_mut(room)
-            && entry.current(member)
-        {
-            entry.x509 = Arc::new(x509);
+    /// current epoch's. Whether the room's checks may differ from those
+    /// last read: they changed, or no current entry held them, so the
+    /// next read checks afresh.
+    pub fn set_x509(
+        &mut self,
+        room: &str,
+        member: &Member,
+        x509: BTreeMap<u32, LeafCheck>,
+    ) -> bool {
+        match self.rooms.get_mut(room) {
+            Some(entry) if entry.current(member) => {
+                if *entry.x509 == x509 {
+                    return false;
+                }
+                entry.x509 = Arc::new(x509);
+                true
+            }
+            _ => true,
         }
     }
 

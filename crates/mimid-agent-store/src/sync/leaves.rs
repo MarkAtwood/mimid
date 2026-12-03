@@ -5,8 +5,12 @@
 //! A room's leaves change only with its epoch: every Add, Update, Remove
 //! and external join is a Commit, and a Commit starts a new epoch (RFC
 //! 9420 §12.4). So the leaves read at one epoch are the room's leaves for
-//! as long as the agent's group is at that epoch, and a cached entry is
-//! right exactly while its epoch is the group's. Reading a room's leaves
+//! as long as the agent's group is at that epoch. Their bindings
+//! ([`RoomClient::binding`]) can change without a Commit, when a pin is
+//! accepted or an `x509` check comes out otherwise, which
+//! [`Agent::binding_generation`] counts. So a cached entry is right
+//! exactly while its epoch is the group's and its generation the
+//! agent's (bead mimid-7n7n.10.5). Reading a room's leaves
 //! decodes each of its `did_webvh` credentials, each with a log of up to
 //! a mebibyte (mimi-mls `Member::leaves`), and both passes run under the
 //! agent, so the cache is what keeps a Commit in one room from costing a
@@ -47,10 +51,15 @@ use crate::store::Store;
 /// devices each) with room to spare, at a few hundred octets a leaf.
 pub const MAX_CACHED_LEAVES: usize = 1 << 17;
 
+/// What an entry is right for: the room's epoch and the agent's binding
+/// generation.
+type ReadAt = (u64, u64);
+
 /// Each room's leaves at the epoch they were read.
 #[derive(Debug, Default)]
 pub(crate) struct LeafCache {
-    rooms: BTreeMap<String, (u64, Arc<[RoomClient]>)>,
+    /// Room URI to when its leaves were read, and the leaves.
+    rooms: BTreeMap<String, (ReadAt, Arc<[RoomClient]>)>,
     /// The leaves in `rooms`, summed.
     held: usize,
     /// How many leaves have been read from the agent, for a test.
@@ -64,7 +73,7 @@ impl LeafCache {
         }
     }
 
-    fn insert(&mut self, room: String, epoch: u64, leaves: Arc<[RoomClient]>) {
+    fn insert(&mut self, room: String, epoch: ReadAt, leaves: Arc<[RoomClient]>) {
         self.remove(&room);
         if self.held + leaves.len() <= MAX_CACHED_LEAVES {
             self.held += leaves.len();
@@ -75,8 +84,9 @@ impl LeafCache {
 
 impl Store {
     /// The leaves of each room the agent is in and that is not deleted
-    /// here, each room's as of its epoch now; see the module.
-    pub(crate) fn room_leaves(&self, agent: &Agent) -> Vec<Arc<[RoomClient]>> {
+    /// here, each room's as of its epoch now, with the room's URI; see the
+    /// module.
+    pub(crate) fn room_leaves(&self, agent: &Agent) -> Vec<(String, Arc<[RoomClient]>)> {
         let rooms: Vec<String> = agent
             .rooms()
             .into_iter()
@@ -87,14 +97,16 @@ impl Store {
         let mut cache = self.leaf_cache();
         let mut walked = BTreeSet::new();
         let mut found = Vec::with_capacity(rooms.len());
+        let generation = agent.binding_generation();
         for uri in rooms {
             let Ok(epoch) = agent.epoch(&uri) else {
                 continue;
             };
+            let epoch = (epoch, generation);
             if let Some((cached, leaves)) = cache.rooms.get(&uri)
                 && *cached == epoch
             {
-                found.push(Arc::clone(leaves));
+                found.push((uri.clone(), Arc::clone(leaves)));
                 walked.insert(uri);
                 continue;
             }
@@ -103,7 +115,7 @@ impl Store {
             };
             cache.read += u64::try_from(leaves.len()).unwrap_or(u64::MAX);
             let leaves: Arc<[RoomClient]> = leaves.into();
-            found.push(Arc::clone(&leaves));
+            found.push((uri.clone(), Arc::clone(&leaves)));
             cache.insert(uri.clone(), epoch, leaves);
             walked.insert(uri);
         }

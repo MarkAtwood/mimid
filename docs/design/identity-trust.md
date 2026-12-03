@@ -386,7 +386,7 @@ INVENTED, NOT FROM SPEC, all of them.
 | `key` | `clientId` (§3.2) |
 | `user` | normalized user URI the leaf presents; this user's own devices too |
 | `signatureKey` | the key's octets, hex |
-| `fingerprint` | the 30 digits of §3.2 |
+| `fingerprint` | the 30 digits of §3.2; absent for a key §3.2 refuses (empty, or over its length limit) |
 | `binding` | §2.1, as of the last refresh |
 | `firstSeen` | when the store first saw the key, ms |
 | `lastSeen` | when a refresh last found it a leaf of a shared room, ms |
@@ -398,6 +398,10 @@ needs the history. They go with `forget_person` (action.rs:1798-1799)
 for that user. The user's own devices are Client records too:
 `refresh_clients` skips the user (sync.rs:1214-1220), and a provider can
 mint a leaf for its own user as easily as for anyone (mimid-7n7n.8 §2b).
+
+Built (bead mimid-7n7n.10.5) without `verifiedAt`, which step 5 adds
+with the verify actions; a Client is deleted with its person by
+`State::remove_person`.
 
 **Person** (record.rs:696-754) gains `verifiedScid` and `verifiedAt`.
 
@@ -461,11 +465,15 @@ shared room when an epoch moves. It also upserts each Client (binding,
   octets of SHA-256 over "mimid new-device notice", the room, the user
   and the `clientId`, each followed by a NUL (notice.rs:26-47's
   pattern);
-- for the user's own new device, the same notice, worded as "a new
-  device of yours" with the hint to `forget-device` it if it is not;
-- a did:webvh device that the pinned SCID's log authorizes gets no
-  notice: the user's own controller added it, and the comparison code
-  already covers it;
+- for the user's own new device, the same notice, whatever its
+  binding, did:webvh included (decision mimid-1wgh.209), worded "a new
+  device was added to your identity; if this wasn't you, your identity
+  key may be compromised", with the hint to `forget-device` it;
+- a contact's did:webvh device that the pinned SCID's log authorizes
+  gets no notice: the contact's own controller added it, and the
+  comparison code already covers it. One that breaks the pin
+  (`didWebvhChanged`) gets the identity notice, not this one;
+- this device's own key never gets one;
 - the first devices seen for a person (no Client record yet) get no
   notice: there is nothing to differ from.
 
@@ -475,6 +483,14 @@ mimid agent, not from {name}: {name} has a device not seen before
 them. If {name} did not just add one, verify it: /msg mimid identity
 {name}." The x509 certificate notice text (notice.rs:137-148) gains the
 device fingerprint and the certificate hash it already carries.
+
+Built (bead mimid-7n7n.10.5): the notices go to each room where the key
+is a leaf, through the store's existing notice path, until bead
+mimid-7n7n.28 moves every agent notice to the local mimid chat
+(decision mimid-1wgh.202). A Client's binding can change with no
+Commit, when a pin is accepted or an `x509` check comes out otherwise;
+`Agent::binding_generation` counts those, and the store's leaf cache and
+its refresh gate are keyed by it as well as by the epochs.
 
 Since bead mimid-7n7n.24 this walk reads again only the leaves of the
 rooms whose epoch moved; the others come from a cache keyed by room and
@@ -488,9 +504,11 @@ read the same cached leaves, and could upsert only the moved rooms'.
   `verifiedScid` moves is `PersonChanged`, as today. Notices are
   `MessageAdded`, as today.
 - Schema version 13 (crates/mimid-agent-store/src/db.rs:117): the
-  `clients` table and the new fields. By the store's rule a database of
-  version 12 is refused, not converted (db.rs:96-97), so existing agents
-  start a new store, as at every version since 3.
+  `clients` table and the new fields. Built (bead mimid-7n7n.10.5) with
+  a conversion from version 12, the first since version 3: it only adds
+  the empty table, so existing agents keep their store, and their first
+  sync records every device as first seen, with no notice. Any older
+  version is still refused.
 - The verification records are local to this device, like blocks and
   display names (record.rs:742-748): verifying on the laptop does not
   verify on the phone. That is mimid-7n7n.23's question, not this one's.
@@ -632,13 +650,17 @@ where there is an encoding, a PROVENANCE file.
    user has no did:webvh is weaker than a two-sided code: it verifies
    their SCID, not that they see yours. It may be better to show nothing
    and say why.
-3. **New-device notice for did:webvh.** This note suppresses it for a
-   device the pinned log authorizes. A user who wants every device change
-   announced (WhatsApp's per-device model) would want it on.
+3. **New-device notice for did:webvh.** Settled (decision
+   mimid-1wgh.209, Mark's Q3 C): suppressed for a contact's device the
+   pinned log authorizes; the owner is always told of a new device of
+   their own, did:webvh included. Built by bead mimid-7n7n.10.5.
 4. **Notices per room.** A new device joins every room by external
    Commit (decision mimid-1wgh.61), so a contact in ten shared rooms
    gives ten notices. The alternative, one notice in the direct room, is
-   invisible to a user who has no direct room with them.
+   invisible to a user who has no direct room with them. Settled by
+   decision mimid-1wgh.202: agent notices go to a local-only mimid chat;
+   until bead mimid-7n7n.28 builds it, the new-device notice goes to
+   each room where the key is a leaf.
 5. **The IRC tag's name.** Vendor tags are `<domain>/<name>`; mimid has no
    domain of its own to vendor under. Until one is chosen, the text prefix
    alone.

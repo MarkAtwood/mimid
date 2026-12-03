@@ -7,9 +7,11 @@
 //! second device, and her first device's Commit, which changes the
 //! did_webvh record, removes that device and erin's plain client
 //! (mls-extensions-11 §4.7; decision mimid-1wgh.4.81.37). bob's JMAP Chat
-//! then holds exactly one notice naming erin, also when the agent delivers
-//! the event again after a crash and a restart, and the hub still lists
-//! erin as a participant.
+//! then holds exactly one removal notice naming erin, also when the agent
+//! delivers the event again after a crash and a restart, and the hub
+//! still lists erin as a participant. Beside it is the one new-device
+//! notice the plain client's join brought: a second BasicCredential
+//! device of erin's (decision mimid-1wgh.209).
 //!
 //! The second test puts stock mls-rs (pinned rev, decision
 //! mimid-1wgh.4.13) in the plain client's place, with the
@@ -705,6 +707,34 @@ async fn hosted(dir: &Path) -> Hosted {
     }
 }
 
+/// Whether `message` is the agent's new-device notice
+/// (mimid-agent-store `notice::new_device_notice`).
+fn is_new_device_notice(message: &Value) -> bool {
+    message["body"]
+        .as_str()
+        .is_some_and(|body| body.contains("has a device not seen before"))
+}
+
+/// Of `messages`, all but the new-device notice.
+fn removal_notices(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .filter(|m| !is_new_device_notice(m))
+        .cloned()
+        .collect()
+}
+
+/// Asserts that `messages`, the room's before the revocation, are one
+/// new-device notice naming erin, from the account, and nothing else.
+fn new_device_notice(messages: &[Value]) {
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(is_new_device_notice(&messages[0]), "{messages:?}");
+    assert_eq!(messages[0]["senderId"], "bob", "from the account");
+    let body = messages[0]["body"].as_str().unwrap();
+    assert!(body.contains(ERIN), "{body}");
+    assert!(!body.contains(ALICE), "{body}");
+}
+
 /// How many of `agent`'s clients in `room` are erin's.
 fn erin_clients(agent: &Agent, room: &str) -> usize {
     agent
@@ -741,10 +771,7 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
     bob.sync_to_epoch(&room, epoch + 1).await;
     assert_eq!(erin_clients(&*bob.chat.agent().lock().await, &room), 2);
     poll_to_epoch(&mut a1, &server, &room, epoch + 1).await;
-    assert!(
-        bob.messages(&room).await.is_empty(),
-        "no notice before the revocation"
-    );
+    new_device_notice(&bob.messages(&room).await);
     // bob's agent stops here; it reads the revocation below.
     drop(bob);
 
@@ -796,6 +823,7 @@ async fn a_revocation_that_removes_a_client_without_app_data_update_posts_one_no
     let bob = Bob::open(&server, dir.path()).await;
     bob.sync().await;
     let notice = |messages: &[Value]| {
+        let messages = removal_notices(messages);
         assert_eq!(messages.len(), 1, "{messages:?}");
         let notice = &messages[0];
         assert_eq!(notice["senderId"], "bob", "from the account");
@@ -1151,10 +1179,7 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
         group.epoch_authenticator().unwrap().as_bytes(),
         "a1 and mls-rs disagree"
     );
-    assert!(
-        bob.messages(&room).await.is_empty(),
-        "no notice before the revocation"
-    );
+    new_device_notice(&bob.messages(&room).await);
 
     // alice's controller revokes a2. a1's Commit changes the record and
     // removes a2 (the rules) and the mls-rs client (no AppDataUpdate).
@@ -1178,6 +1203,7 @@ async fn a_revocation_removes_an_mls_rs_client_through_a_hub_and_posts_one_notic
     bob.sync_to_epoch(&room, revoked).await;
     assert_eq!(erin_clients(&*bob.chat.agent().lock().await, &room), 1);
     let notice = |messages: &[Value]| {
+        let messages = removal_notices(messages);
         assert_eq!(messages.len(), 1, "{messages:?}");
         let body = messages[0]["body"].as_str().unwrap().to_owned();
         assert_eq!(messages[0]["senderId"], "bob", "from the account");

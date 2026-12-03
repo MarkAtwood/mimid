@@ -919,6 +919,8 @@ pub struct Agent {
     /// which a received message's sender binding is read (module
     /// [`crate::binding`]). In memory only.
     leaf_cache: LeafCache,
+    /// [`Agent::binding_generation`]. In memory only.
+    binding_generation: u64,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1069,6 +1071,7 @@ impl Agent {
             fail_credential_commits: false,
             x509_checked_at: 0,
             leaf_cache: LeafCache::default(),
+            binding_generation: 0,
         };
         agent.load_members();
         agent.save_hello()?;
@@ -1333,6 +1336,7 @@ impl Agent {
             }
         }
         self.state.forget_presented_scid(&contact);
+        self.binding_generation += 1;
         self.save()?;
         tracing::info!(
             name: "did_webvh_identity_accepted",
@@ -1575,6 +1579,18 @@ impl Agent {
             .collect())
     }
 
+    /// A number that moves whenever the binding of a leaf
+    /// ([`RoomClient::binding`]) may have changed without its room's epoch
+    /// moving: a contact pinned or a pin accepted
+    /// ([`Agent::accept_identity`]), or an `x509` check that came out
+    /// otherwise than the last (module [`crate::binding`]). A caller that
+    /// keeps [`Agent::clients`] per room and epoch, as mimid-agent-store
+    /// does, keys it by this as well. In memory only: it starts at 0 when
+    /// the agent is opened.
+    pub fn binding_generation(&self) -> u64 {
+        self.binding_generation
+    }
+
     /// The signature key and binding of leaf `leaf` of `room` now
     /// (docs/design/identity-trust.md §4.1), or `None` if the room has no
     /// such leaf.
@@ -1701,7 +1717,9 @@ impl Agent {
         for (room, member) in &self.members {
             let checks = crate::x509::check_leaves(member, &self.identity, now);
             events.extend(crate::x509::certificate_events(room, &checks));
-            self.leaf_cache.set_x509(room, member, checks);
+            if self.leaf_cache.set_x509(room, member, checks) {
+                self.binding_generation += 1;
+            }
         }
         events
     }
@@ -1718,15 +1736,20 @@ impl Agent {
         };
         let me = normalized_uri(&self.me);
         let mut events = crate::x509::certificate_events(room, &leaves.x509);
+        // The users pinned here for the first time, with their SCIDs.
+        let mut new_pins: Vec<(String, String)> = Vec::new();
         for leaf in leaves.leaves.iter() {
             let user_uri = String::from_utf8_lossy(&leaf.identity);
             let user = normalized_uri(&user_uri);
             if user_uri.is_empty() || user == me {
                 continue;
             }
-            if let Pin::Changed { pinned, presented } =
-                check_pin(&mut self.state.pinned_scids, &user, leaf.scid.as_deref())
-            {
+            let had_pin = self.state.pinned_scids.contains_key(user.as_ref());
+            let pin = check_pin(&mut self.state.pinned_scids, &user, leaf.scid.as_deref());
+            if !had_pin && let Some(scid) = self.state.pinned_scids.get(user.as_ref()) {
+                new_pins.push((user.clone().into_owned(), scid.clone()));
+            }
+            if let Pin::Changed { pinned, presented } = pin {
                 // What Agent::accept_identity may re-pin to
                 // (docs/design/identity-trust.md §4.2).
                 if let Some(scid) = &presented {
@@ -1745,7 +1768,32 @@ impl Agent {
                 });
             }
         }
+        // A new pin breaks the binding of a leaf of that user with
+        // another SCID, or none, in another room whose epoch did not move.
+        if new_pins
+            .iter()
+            .any(|(user, scid)| self.pin_rebinds_elsewhere(room, user, scid))
+        {
+            self.binding_generation += 1;
+        }
         events
+    }
+
+    /// Whether pinning `user` (normalized) to `scid` changes the binding
+    /// of a leaf of theirs in a room other than `room`: one presents
+    /// another SCID or none, or a room's leaves at its current epoch are
+    /// not in the cache to tell.
+    fn pin_rebinds_elsewhere(&self, room: &str, user: &str, scid: &str) -> bool {
+        self.members
+            .iter()
+            .filter(|(other, _)| other.as_str() != room)
+            .any(|(other, member)| match self.leaf_cache.get(other, member) {
+                Some(entry) => entry.leaves.iter().any(|leaf| {
+                    leaf.scid.as_deref() != Some(scid)
+                        && normalized_uri(&String::from_utf8_lossy(&leaf.identity)) == user
+                }),
+                None => true,
+            })
     }
 
     /// The user's URI.

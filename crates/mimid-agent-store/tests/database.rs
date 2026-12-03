@@ -1,7 +1,8 @@
 //! The store's SQLite database (docs/design/agent-frontends.md §7.10):
 //! every record reads back as it was written, including users and rooms
 //! that are not known and tombstones; a save writes only what changed; a
-//! database of another user or another schema version is refused.
+//! database of version 12 is brought to version 13, and one of another
+//! user or any other schema version is refused.
 //!
 //! Oracle: the records written. The database is the store's own format,
 //! with no outside source; what it must do is give back what it was given.
@@ -15,8 +16,8 @@ use mimid_agent_store::State;
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::db::{Database, SCHEMA_VERSION};
 use mimid_agent_store::record::{
-    Attachment, Ban, Deletion, Message, NoticeKind, Octets, Participant, Person, ReadPosition,
-    Reply, Revision, Room, RoomStatus, Sender, SubjectSet, Tombstone,
+    Attachment, Ban, Client, Deletion, Message, NoticeKind, Octets, Participant, Person,
+    ReadPosition, Reply, Revision, Room, RoomStatus, Sender, SubjectSet, Tombstone,
 };
 use serde_json::json;
 
@@ -118,6 +119,22 @@ fn state() -> State {
         first_seen: 1_700_000_000_000,
         ext: BTreeMap::new(),
     });
+    state.clients.insert(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        Client {
+            key: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            user: ALICE.to_owned(),
+            signature_key: "00ff".to_owned(),
+            fingerprint: Some("0".repeat(30)),
+            binding: serde_json::from_value(json!({"kind": "x509Unverified",
+                                                   "certificate": "ab", "expired": true,
+                                                   "problem": "p"}))
+            .unwrap(),
+            first_seen: 1_700_000_000_000,
+            last_seen: 1_700_000_000_100,
+            ext: BTreeMap::from([("irc".to_owned(), json!({"n": 1}))]),
+        },
+    );
     let mut first = message("M1", "R1", 1, Sender::User(ALICE.to_owned()), 1);
     first.expiry = mimid_agent_store::record::MessageExpiry {
         sender_expires_at: Some(1_800_000_000_000),
@@ -169,7 +186,14 @@ fn state() -> State {
         user: ALICE.to_owned(),
         epoch: 7,
     });
-    for m in [first, unknown, gone_room, notice] {
+    let mut device = message("M5", "R1", 5, Sender::Agent, 5);
+    device.mimi_id = None;
+    device.notice = Some(NoticeKind::NewDevice {
+        user: ALICE.to_owned(),
+        client: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        fingerprint: Some("0".repeat(30)),
+    });
+    for m in [first, unknown, gone_room, notice, device] {
         state.insert_message(m);
     }
     state.bans.insert(
@@ -256,9 +280,9 @@ fn a_save_writes_only_what_changed() {
     let mut state = state();
     let mut db = database(&dir);
     let first = db.save(&state).unwrap();
-    // meta (4), one room, one person, four messages, one ban, one read
-    // position, one pending attachment, two tombstones.
-    assert_eq!(first, 15);
+    // meta (4), one room, one person, one client, five messages, one
+    // ban, one read position, one pending attachment, two tombstones.
+    assert_eq!(first, 17);
     assert_eq!(db.save(&state).unwrap(), 0, "nothing changed");
 
     state.messages.get_mut("M2").unwrap().body = "changed".to_owned();
@@ -355,8 +379,9 @@ fn another_users_store_and_another_schema_are_refused() {
     let connection = rusqlite::Connection::open(&path).unwrap();
     assert_eq!(version(&connection), SCHEMA_VERSION);
     drop(connection);
-    // An older store (§7.10: none is converted) and a newer one.
-    for other in [SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+    // An older store than version 12 (§7.10: none is converted) and a
+    // newer one.
+    for other in [SCHEMA_VERSION - 2, SCHEMA_VERSION + 1] {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute(
@@ -372,6 +397,71 @@ fn another_users_store_and_another_schema_are_refused() {
             other => panic!("not refused: {other:?}"),
         }
     }
+}
+
+/// Version 12's tables, as its `db.rs` made them, written here by hand:
+/// a store saved by the version before the `clients` table.
+const SCHEMA_12: &str = "
+CREATE TABLE schema_version (part TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL);
+INSERT INTO schema_version (part, version) VALUES ('store', 12);
+CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+CREATE TABLE rooms (key TEXT PRIMARY KEY NOT NULL, uri TEXT NOT NULL, record TEXT NOT NULL);
+CREATE TABLE people (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
+CREATE TABLE messages (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
+                       seq INTEGER NOT NULL, record TEXT NOT NULL);
+CREATE TABLE bans (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL, record TEXT NOT NULL);
+CREATE TABLE read_positions (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
+                             record TEXT NOT NULL);
+CREATE TABLE pending_attachments (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+CREATE TABLE tombstones (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
+INSERT INTO meta (key, record) VALUES ('user', '\"mimi://a.example/u/bob\"');
+INSERT INTO meta (key, record) VALUES ('nextSeq', '3');
+INSERT INTO people (key, user, record) VALUES ('P1', 'mimi://a.example/u/alice',
+  '{\"key\":\"P1\",\"user\":\"mimi://a.example/u/alice\",\"clients\":1,\"firstSeen\":5}');
+";
+
+/// Bead mimid-7n7n.10.5: a store of version 12 opens, is brought to
+/// version 13 with an empty `clients` table, reads back its records,
+/// and saves Client records from then on.
+#[test]
+fn a_version_12_store_opens_and_gains_the_clients_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chat.sqlite");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute_batch(SCHEMA_12).unwrap();
+    drop(connection);
+
+    let mut db = Database::open(&path).unwrap();
+    let mut read = db.load(BOB).unwrap().expect("the old store");
+    assert_eq!(read.next_seq, 3);
+    let alice = &read.people["P1"];
+    assert_eq!((alice.user.as_str(), alice.clients), (ALICE, Some(1)));
+    assert!(read.clients.is_empty());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE part = 'store'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 13);
+    drop(connection);
+
+    let client = state().clients.into_values().next().unwrap();
+    read.clients.insert(client.key.clone(), client);
+    // The client row, and the two meta rows the hand-written store
+    // leaves out (`ext`, `tombstoneGeneration`).
+    assert_eq!(db.save(&read).unwrap(), 3);
+    drop(db);
+    // Opened again it is version 13 already, and reads the client back.
+    let again = database_at(&path).load(BOB).unwrap().unwrap();
+    assert_eq!(again, read);
+}
+
+fn database_at(path: &std::path::Path) -> Database {
+    Database::open(path).unwrap()
 }
 
 #[test]

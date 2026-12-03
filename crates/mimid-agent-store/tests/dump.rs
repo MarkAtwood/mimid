@@ -76,6 +76,7 @@ fn every_table_is_listed_with_its_rows_and_whether_it_needs_a_file() {
         "meta",
         "rooms",
         "people",
+        "clients",
         "messages",
         "bans",
         "read_positions",

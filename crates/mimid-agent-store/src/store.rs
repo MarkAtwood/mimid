@@ -99,9 +99,11 @@ pub struct Store {
     /// [`Store::open_database`] keeps the records.
     database: PathBuf,
     state: Mutex<State>,
-    /// Each active room's epoch when the people's DIDs were last set from
-    /// its leaves; a change of any sets them again.
-    pub(crate) did_epochs: Mutex<BTreeMap<String, u64>>,
+    /// Each active room's epoch, and the agent's binding generation
+    /// (`Agent::binding_generation`), when the people's DIDs and the
+    /// Client records were last set from the leaves; a change of any sets
+    /// them again.
+    pub(crate) did_epochs: Mutex<(BTreeMap<String, u64>, u64)>,
     /// Each active room's leaves at the epoch they were read
     /// ([`crate::sync::leaves`]).
     pub(crate) leaf_cache: Mutex<crate::sync::leaves::LeafCache>,
@@ -183,7 +185,7 @@ impl Store {
             user,
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
-            did_epochs: Mutex::new(BTreeMap::new()),
+            did_epochs: Mutex::new((BTreeMap::new(), 0)),
             leaf_cache: Mutex::new(crate::sync::leaves::LeafCache::default()),
             keys: Mutex::new(ulid::Generator::new()),
             file: Mutex::new(None),
