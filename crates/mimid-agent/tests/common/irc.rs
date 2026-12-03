@@ -172,10 +172,17 @@ impl Irc {
     /// hangs the test, and the line below says what is waiting; a
     /// deadline could not tell that apart from a loaded machine, and
     /// guessing one is what `calls_across_two_providers` kept failing on
-    /// (bead mimid-67e0).
+    /// (bead mimid-67e0). The hang is bounded by the CI job's time limit
+    /// (decision of 2026-11-29 on bead mimid-67e0); the line shows with
+    /// `--nocapture`, since libtest holds a test's output until it ends.
     pub async fn next(&mut self) -> Option<Msg> {
+        self.next_for("a line from the server").await
+    }
+
+    /// [`Irc::next`], naming `what` in the line printed while waiting.
+    async fn next_for(&mut self, what: &str) -> Option<Msg> {
         eprintln!(
-            "waiting for a line from the server; {} seen, last {:?}",
+            "waiting for {what}; {} seen, last {:?}",
             self.seen.len(),
             self.seen.last().map(|m| m.command.clone())
         );
@@ -214,7 +221,7 @@ impl Irc {
     /// Reads lines until one satisfies `want`, and returns it.
     pub async fn until(&mut self, what: &str, want: impl Fn(&Msg) -> bool) -> Msg {
         loop {
-            match self.next().await {
+            match self.next_for(what).await {
                 Some(msg) if want(&msg) => return msg,
                 Some(_) => {}
                 None => panic!("closed before {what}; seen {:#?}", self.seen),
@@ -232,9 +239,13 @@ impl Irc {
     pub async fn sync(&mut self) -> Vec<Msg> {
         let token = format!("sync-{}", self.seen.len());
         self.send(&format!("PING :{token}")).await;
+        let what = format!("the PONG to {token}");
         let mut before = Vec::new();
         loop {
-            let msg = self.line().await;
+            let msg = self
+                .next_for(&what)
+                .await
+                .unwrap_or_else(|| panic!("closed before {what}"));
             if msg.command == "PONG" && msg.text() == token {
                 return before;
             }
@@ -244,7 +255,7 @@ impl Irc {
 
     /// Whether the server closes the connection, reading what comes first.
     pub async fn closes(&mut self) -> bool {
-        while self.next().await.is_some() {}
+        while self.next_for("the end of the connection").await.is_some() {}
         true
     }
 

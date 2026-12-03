@@ -134,6 +134,15 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     alice.store.tell_reachability(true).await;
     irc.until("the live notice", |m| service_notice(m, reachable))
         .await;
+    // Ended at the server before the next notice is stored. Dropping the
+    // connection closes the socket only once its reader task is
+    // cancelled, and the session is open until it reads that close; a
+    // session still open when the notice comes shows it live and moves
+    // this login's mark past it, so the next session had nothing to show
+    // and the wait for it hung (bead mimid-7n7n.36). The server closes
+    // after QUIT only once its session loop has ended.
+    irc.send("QUIT").await;
+    assert!(irc.closes().await);
     drop(irc);
 
     // The same login again: nothing it was shown, only what came since.
