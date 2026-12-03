@@ -239,9 +239,10 @@ the group must list 0xF023 in its own `app_components`
 (mls-extensions-11 §5). Every device joins the self room by external
 Commit, never by Welcome (§4.2), so its KeyPackages need not list it,
 and peers in other rooms do not learn that the device supports a self
-room. Whether OpenMLS lets an external join give its LeafNode different
-capabilities from the KeyPackages' is checked in step 1 of the build
-plan (§11 item 1).
+room. mimi-mls gives the creator's and an external joiner's leaf a
+per-group list (`Member::create_with_leaf_components`,
+`Member::join_external_with_leaf_components`), and OpenMLS keeps it
+through later Commits and Update proposals (§11 item 1).
 
 A device takes a room for its self room only if all of these hold:
 
@@ -712,20 +713,29 @@ never reach logs; these are personal data of the same kind).
 
 ## 11. Uncertainties
 
-1. **OpenMLS and per-group leaf capabilities.** §3.4 wants the LeafNode
-   of the self room alone to list 0xF023. Whether OpenMLS's external
-   join lets the joiner's LeafNode capabilities differ from its
-   KeyPackages' is not checked. If it cannot, every KeyPackage lists
-   0xF023, and peers learn the device is a mimid self-room client.
-   A first look, not the check: mimi-mls's external join already hands
-   OpenMLS a `LeafNodeParameters` of its own
-   (crates/mimi-mls/src/member.rs, the `leaf_node_parameters` call),
-   built from the identity-wide `leaf_components()`. Open: room creation,
-   and whether a later self-update or credential update keeps a
-   per-group list. Step 1 of the build plan settles it.
-2. **The hub's clock.** §5.1 assumes `accepted_at` does not go
-   backwards across a server clock step. If it can, two operations a
-   step apart may order wrongly. MessageId tie-breaks do not help there.
+1. **OpenMLS and per-group leaf capabilities.** Settled: possible
+   without an OpenMLS change (bead mimid-7n7n.23.1). mimi-mls's
+   `Member::create_with_leaf_components` and
+   `Member::join_external_with_leaf_components` list extra components in
+   that group's leaf only, beside the identity-wide
+   `leaf_components()`. Later leaves keep the list because OpenMLS 0.9.2
+   (the patched rev in Cargo.toml) builds a member's UpdatePath leaf and its Update
+   proposal leaf from the current leaf's capabilities and extensions
+   whenever `LeafNodeParameters` leaves them unset
+   (`compute_path.rs`, `LeafNode::update`), and mimi-mls sets only the
+   credential there. crates/mimi-mls/tests/member_group_leaf_components.rs
+   shows creation, an external join, an empty Commit, an Update proposal
+   another device commits, and a Commit carrying a newer `did_webvh`
+   credential all keeping 0xF023, with neither kind of KeyPackage
+   listing it; crates/mimid-server/tests/hub_unknown_component.rs shows
+   the hub hosting such a room and accepting the external join. A device
+   added by Welcome would still need 0xF023 in its KeyPackage, which is
+   why §4.2 joins by external Commit only.
+2. **The hub's clock.** `accepted_at` can go backwards: the hub stamps
+   each event with `SystemTime::now()` and does not clamp it to the
+   room's previous event (bead mimid-7n7n.35). Until that is fixed, two
+   operations a clock step apart may order wrongly, and MessageId
+   tie-breaks do not help there.
 3. **Read sharing by default.** Settled: off by default (decision
    mimid-1wgh.226; §7.2).
 4. **"Receiving client" in content-10 §4.1.** Settled: read on any of

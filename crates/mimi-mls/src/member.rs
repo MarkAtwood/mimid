@@ -693,6 +693,36 @@ impl Member {
         Self::create_requiring(identity, group_id, external_senders, components, &[])
     }
 
+    /// As [`Member::create`], with `leaf_components` listed in this group's
+    /// own leaf beside the identity's (mls-extensions-11 §5): a component
+    /// that this group's `app_components` requires and that the identity's
+    /// KeyPackages leave out, so that peers in other groups do not learn of
+    /// it (docs/design/self-room.md §3.4). Later Commits and Update
+    /// proposals keep the leaf's list (OpenMLS reuses the leaf's
+    /// extensions unless given new ones).
+    ///
+    /// # Errors
+    ///
+    /// As [`Member::create`], and [`MemberError::Identity`] if an id in
+    /// `leaf_components` is one [`Identity::generate_with_components`]
+    /// refuses.
+    pub fn create_with_leaf_components(
+        identity: &Identity,
+        group_id: &[u8],
+        external_senders: &[ExternalSender],
+        components: &[(ComponentId, Vec<u8>)],
+        leaf_components: &[ComponentId],
+    ) -> Result<Self, MemberError> {
+        Self::create_inner(
+            identity,
+            group_id,
+            external_senders,
+            components,
+            &[],
+            leaf_components,
+        )
+    }
+
     /// As [`Member::create`], with `required_wire_formats` in the
     /// GroupContext (mls-extensions-11 §7.1.3): the non-default wire
     /// formats every member of the group must support.
@@ -710,6 +740,26 @@ impl Member {
         external_senders: &[ExternalSender],
         components: &[(ComponentId, Vec<u8>)],
         required_wire_formats: &[u16],
+    ) -> Result<Self, MemberError> {
+        Self::create_inner(
+            identity,
+            group_id,
+            external_senders,
+            components,
+            required_wire_formats,
+            &[],
+        )
+    }
+
+    /// [`Member::create_requiring`], with `leaf_components` as for
+    /// [`Member::create_with_leaf_components`].
+    fn create_inner(
+        identity: &Identity,
+        group_id: &[u8],
+        external_senders: &[ExternalSender],
+        components: &[(ComponentId, Vec<u8>)],
+        required_wire_formats: &[u16],
+        leaf_components: &[ComponentId],
     ) -> Result<Self, MemberError> {
         let provider = &identity.provider();
         let rand = provider.rand();
@@ -785,8 +835,11 @@ impl Member {
         // mls-extensions-11 §5: the lists are decoded strictly (decision
         // mimid-1wgh.4.45), and our own leaf must meet them before anything
         // is stored (decision mimid-1wgh.4.57).
+        let leaf_components = identity
+            .group_leaf_components(leaf_components)
+            .map_err(MemberError::Identity)?;
         let leaf_extensions =
-            leaf_extensions(rand, &identity.leaf_components()).map_err(MemberError::Identity)?;
+            leaf_extensions(rand, &leaf_components).map_err(MemberError::Identity)?;
         check_leaf(&leaf_extensions, &required_lists(&extensions)?)?;
 
         let group = MlsGroup::builder()
@@ -1183,6 +1236,38 @@ impl Member {
         group_info: &[u8],
         ratchet_tree: Option<&[u8]>,
         app_updates: &[AppDataUpdate],
+        apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<ExternalJoin, MemberError>
+    where
+        E: Into<ErrorSource>,
+    {
+        Self::join_external_with_leaf_components(
+            identity,
+            group_info,
+            ratchet_tree,
+            app_updates,
+            &[],
+            apply,
+        )
+    }
+
+    /// As [`Member::join_external_with`], with `leaf_components` listed in
+    /// the new leaf beside the identity's, as for
+    /// [`Member::create_with_leaf_components`]. An external joiner's leaf
+    /// comes from no KeyPackage (RFC 9420 §12.4.3.2), so the identity's
+    /// KeyPackages need not list them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Member::join_external_with`], and [`MemberError::Identity`] if
+    /// an id in `leaf_components` is one
+    /// [`Identity::generate_with_components`] refuses.
+    pub fn join_external_with_leaf_components<E>(
+        identity: &Identity,
+        group_info: &[u8],
+        ratchet_tree: Option<&[u8]>,
+        app_updates: &[AppDataUpdate],
+        leaf_components: &[ComponentId],
         mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<ExternalJoin, MemberError>
     where
@@ -1282,8 +1367,11 @@ impl Member {
         // checked here. The Commit
         // holds only ExternalInit and possibly a Remove, so the GroupContext
         // extensions it leads to are these (decision mimid-1wgh.4.49).
+        let leaf_components = identity
+            .group_leaf_components(leaf_components)
+            .map_err(MemberError::Identity)?;
         let leaf_extensions =
-            leaf_extensions(rand, &identity.leaf_components()).map_err(MemberError::Identity)?;
+            leaf_extensions(rand, &leaf_components).map_err(MemberError::Identity)?;
         check_leaf(&leaf_extensions, &required)?;
         let leaf = LeafNodeParameters::builder()
             .with_capabilities(leaf_capabilities(

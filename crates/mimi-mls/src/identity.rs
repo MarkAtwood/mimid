@@ -181,17 +181,7 @@ impl Identity {
         store: Store,
         extra_components: &[ComponentId],
     ) -> Result<Self, Error> {
-        let mut seen = Vec::with_capacity(extra_components.len());
-        for &id in extra_components {
-            if [APP_COMPONENTS, SAFE_AAD].contains(&id)
-                || COMPONENT_GREASE.contains(&id)
-                || built_in_components().contains(&id)
-                || seen.contains(&id)
-            {
-                return Err(Error::InvalidExtraComponent(id));
-            }
-            seen.push(id);
-        }
+        let seen = checked_extra_components(extra_components)?;
         let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm())
             .map_err(|e| Error::KeyGeneration(e.into()))?;
         signer
@@ -489,6 +479,29 @@ impl Identity {
         components
     }
 
+    /// [`Identity::leaf_components`] and `group_components`, the components
+    /// one group's leaf lists beyond those of every leaf: a component
+    /// required by that group's GroupContext alone, kept out of the
+    /// KeyPackages that peers in other groups see (docs/design/self-room.md
+    /// §3.4). One the identity already lists is not repeated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidExtraComponent`] for an id
+    /// [`Identity::generate_with_components`] would refuse.
+    pub(crate) fn group_leaf_components(
+        &self,
+        group_components: &[ComponentId],
+    ) -> Result<Vec<ComponentId>, Error> {
+        let mut components = self.leaf_components();
+        for id in checked_extra_components(group_components)? {
+            if !components.contains(&id) {
+                components.push(id);
+            }
+        }
+        Ok(components)
+    }
+
     /// The BasicCredential identity bytes, or for a `did_webvh` identity
     /// the SCID as ASCII bytes.
     pub fn identity(&self) -> &[u8] {
@@ -617,6 +630,28 @@ impl Identity {
             .tls_serialize_detached()
             .map_err(|e| Error::Encode(e.into()))
     }
+}
+
+/// `extra_components` if none is app_components or safe_aad (implied,
+/// mls-extensions-11 §5), a GREASE value, a built-in, or a duplicate
+/// (decision mimid-krmn.12).
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidExtraComponent`] naming the first that is.
+fn checked_extra_components(extra_components: &[ComponentId]) -> Result<Vec<ComponentId>, Error> {
+    let mut seen = Vec::with_capacity(extra_components.len());
+    for &id in extra_components {
+        if [APP_COMPONENTS, SAFE_AAD].contains(&id)
+            || COMPONENT_GREASE.contains(&id)
+            || built_in_components().contains(&id)
+            || seen.contains(&id)
+        {
+            return Err(Error::InvalidExtraComponent(id));
+        }
+        seen.push(id);
+    }
+    Ok(seen)
 }
 
 /// Reads the signature key pair stored under `storage_id`, keeping storage
