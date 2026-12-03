@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.23",
+  "title": "A user's own devices do not share user-level state: blocks, contact names, read positions",
+  "description": "Found reading Signal and WhatsApp (mimid-7n7n.8). Each device runs its own agent and store, and user-level choices stay on the device that made them: Person.blocked is 'Local and one-sided' (mimid-agent-store record.rs:737-750), so a block set on the laptop still lets that person's messages into the phone's store; Person.display_name is 'set locally' (record.rs:701); read positions are per device (action.rs:1810 set_read_position), so a burn-on-read or read-relative expiry message read on one device stays on the others until read there (expiry.rs:15-22; mimi-content-10 §4.1 says 'the receiving client', so per device is the literal reading). WhatsApp syncs this state E2EE across a user's devices as app-state patches (whatsmeow appstate/keys.go: mute, pin, archive, star, contact, markChatAsRead, deleteMessageForMe, critical_block); Signal does it with sync messages and its storage service. MIMI defines no channel for it. Question for a decision: does mimid sync any user-level state across a user's devices (e.g. over an MLS group of the user's own clients), which items, and is 'read on any device' a reading of content-10 §4.1 worth a decision bead? Until then, document the per-device behaviour where each field is described. History on new devices stays decided (mimid-1wgh.19).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:13:52.067655233Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:13:52.067655233Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:13:52.164939999Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
