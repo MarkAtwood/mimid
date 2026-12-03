@@ -3,11 +3,13 @@
   "title": "AGENTS.md crate map: mention mimid-agent-store's shared service command module",
   "description": "mimid-7n7n.31 moved the mimid service command parser and the front-end-neutral handlers into mimid-agent-store (src/service.rs, service/identity.rs) behind a Caller trait that IRC and JMAP implement. The AGENTS.md crate map's mimid-agent-store row doesn't say so. Ask Mark before editing AGENTS.md.",
   "notes": "Mark 2026-12-03: approved (A) adding to the mimid-agent-store row, after 'the agent's notices': 'the service commands both front ends take (service: the parser and the handlers IRC's *mimid and the JMAP system Chat share; decision mimid-1wgh.220)'. Commit after the *mimid rename merges.",
-  "status": "open",
+  "status": "closed",
   "priority": 4,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T17:37:06.306742624Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T18:50:28.206151122Z"
+  "updated_at": "2026-12-03T19:34:07.136496355Z",
+  "closed_at": "2026-12-03T19:34:07.136496355Z",
+  "close_reason": "Done: AGENTS.md crate map, mimid-agent-store row (Mark's OK 2026-12-03)."
 }
