@@ -4,15 +4,15 @@
 //!
 //! - The Session's chat capability names `systemChatId` once there is a
 //!   system Chat, and its `state` moves with it.
-//! - On IRC its notices are NOTICEs from `mimid!mimid@<server>` to the
+//! - On IRC its notices are NOTICEs from `*mimid!mimid@<server>` to the
 //!   user's nick: live, and at connect those stored since the login's
 //!   last session, each login (credential) keeping its own mark.
-//! - `CHATHISTORY` with target `mimid` returns them, and `TARGETS` lists
-//!   `mimid`.
+//! - `CHATHISTORY` with target `*mimid` returns them, and `TARGETS` lists
+//!   `*mimid`.
 //!
 //! Oracles: the notice texts are `mimid_agent_store::reachability`'s; the
 //! source, target and batch forms are written out by hand from the bead
-//! (`mimid!mimid@<server>`, the user's nick) and
+//! (`*mimid!mimid@<server>`, the user's nick) and
 //! ~/PROJECT/IETF/specs/ircv3-chathistory.md.
 
 #![forbid(unsafe_code)]
@@ -37,13 +37,13 @@ fn with_irc(dir: &std::path::Path, server: &common::Server) -> mimid_agent::Conf
 
 /// Whether `m` is a NOTICE of the service holding `text`.
 fn service_notice(m: &Msg, text: &str) -> bool {
-    m.command == "NOTICE" && m.source.starts_with("mimid!mimid@") && m.text().contains(text)
+    m.command == "NOTICE" && m.source.starts_with("*mimid!mimid@") && m.text().contains(text)
 }
 
 /// The service's NOTICEs among `seen`, by text.
 fn service_texts(seen: &[Msg]) -> Vec<String> {
     seen.iter()
-        .filter(|m| m.command == "NOTICE" && m.source.starts_with("mimid!mimid@"))
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!mimid@"))
         .map(|m| m.text().to_owned())
         .collect()
 }
@@ -103,7 +103,8 @@ async fn the_session_names_the_system_chat() {
 /// connected is a NOTICE from the service at the next connect; a login
 /// back again is shown only what came since its last session, another
 /// login everything; a notice stored while connected comes live; and
-/// CHATHISTORY with target `mimid` returns them, TARGETS listing it.
+/// CHATHISTORY with target `*mimid` returns them, TARGETS listing it
+/// (decision mimid-1wgh.224).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     let dir = tempfile::tempdir().unwrap();
@@ -157,14 +158,14 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
         "all three, oldest first"
     );
 
-    // CHATHISTORY with target mimid: the same three, in a batch.
-    phone.send("CHATHISTORY LATEST mimid * 10").await;
+    // CHATHISTORY with target *mimid: the same three, in a batch.
+    phone.send("CHATHISTORY LATEST *mimid * 10").await;
     let open = phone
         .until("the chathistory batch", |m| {
             m.command == "BATCH" && m.params.get(1).map(String::as_str) == Some("chathistory")
         })
         .await;
-    assert_eq!(open.params[2], "mimid", "{}", open.raw);
+    assert_eq!(open.params[2], "*mimid", "{}", open.raw);
     let id = open.params[0].strip_prefix('+').unwrap().to_owned();
     let mut inside = Vec::new();
     loop {
@@ -186,11 +187,11 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
         .send("CHATHISTORY TARGETS timestamp=2000-01-01T00:00:00.000Z timestamp=2100-01-01T00:00:00.000Z 10")
         .await;
     let target = phone
-        .until("the mimid target", |m| {
+        .until("the *mimid target", |m| {
             m.command == "CHATHISTORY" && m.params.first().map(String::as_str) == Some("TARGETS")
         })
         .await;
-    assert_eq!(target.params[1], "mimid", "{}", target.raw);
+    assert_eq!(target.params[1], "*mimid", "{}", target.raw);
 
     drop(phone);
     alice.stop().await;
@@ -262,7 +263,7 @@ async fn a_request_in_the_system_chat_is_answered_there_and_shown_on_irc() {
         "{}",
         asked.raw
     );
-    assert_eq!(asked.params[0], "mimid", "{}", asked.raw);
+    assert_eq!(asked.params[0], "*mimid", "{}", asked.raw);
     irc.until("the answer", |m| service_notice(m, "you are mimi://"))
         .await;
 

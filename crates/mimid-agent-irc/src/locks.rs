@@ -179,7 +179,7 @@ mod tests {
         }
     }
 
-    /// Bead mimid-1wgh.201: `/msg mimid rooms` and the front end's part
+    /// Bead mimid-1wgh.201: `/msg *mimid rooms` and the front end's part
     /// of a save, run together, both finish. Before the fix `rooms` took
     /// the names and then the state, and the save the state and then the
     /// names; [`Forced`] makes each hold its first lock while the other

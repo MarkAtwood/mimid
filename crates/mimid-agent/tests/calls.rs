@@ -266,7 +266,7 @@ async fn calls_both_ways(alice: &mut Side, bob: &mut Side) {
     alice
         .irc
         .send(&format!(
-            "PRIVMSG mimid :call {CHANNEL} {URL} {DESCRIPTION}"
+            "PRIVMSG *mimid :call {CHANNEL} {URL} {DESCRIPTION}"
         ))
         .await;
     let mask = alice.mask;
@@ -343,13 +343,13 @@ async fn calls_both_ways(alice: &mut Side, bob: &mut Side) {
     alice
         .irc
         .send(&format!(
-            "PRIVMSG mimid :call {CHANNEL} http://example.com/x"
+            "PRIVMSG *mimid :call {CHANNEL} http://example.com/x"
         ))
         .await;
     let notice = alice
         .irc
         .until("the service's answer", |m| {
-            m.command == "NOTICE" && m.source.starts_with("mimid!")
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
         })
         .await;
     assert!(notice.text().contains("not sent"), "{}", notice.raw);

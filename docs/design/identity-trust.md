@@ -477,9 +477,9 @@ a local Chat that is never an MLS room and from which nothing is sent,
 made at the first such notice (draft-atwood-jmap-chat-00 §The System
 Chat). JMAP shows it as the account's system Chat (`systemChatId`, a
 direct Chat whose contact is the server, `identity` the provider URI,
-decision mimid-1wgh.216); IRC as NOTICEs from the `mimid` service
+decision mimid-1wgh.216); IRC as NOTICEs from the `*mimid` service
 nick, replayed at connect for what a login has not been shown, and as
-`CHATHISTORY` target `mimid` (decision mimid-1wgh.217). Notices
+`CHATHISTORY` target `*mimid` (decisions mimid-1wgh.217, mimid-1wgh.224). Notices
 already stored in rooms stay there (3A); the user may destroy the
 Chat, and the next notice makes a new one (4A).
 
@@ -536,7 +536,7 @@ shared room when an epoch moves. It also upserts each Client (binding,
 Text (INVENTED, English only as the others): "Security notice from your
 mimid agent, not from {name}: {name} has a device not seen before
 (fingerprint {first group} ...). Their provider can add devices for
-them. If {name} did not just add one, verify it: /msg mimid identity
+them. If {name} did not just add one, verify it: /msg *mimid identity
 {name}." The x509 certificate notice text (notice.rs:137-148) gains the
 device fingerprint and the certificate hash it already carries.
 
@@ -614,7 +614,7 @@ Without spec changes (built by bead mimid-7n7n.10.8):
   `identity <user>` for every identity notice, `accept <user> <scid>`
   or `accept <user> basic` for an identity change, and `devices <user>`
   for a new device, whose store text names the IRC line. The store's
-  texts are unchanged, as IRC's `/msg mimid` lines are added in IRC's
+  texts are unchanged, as IRC's `/msg *mimid` lines are added in IRC's
   renderer. The Client changes on the feed are skipped by
   the JMAP projection until step 8 gives them somewhere to go.
 

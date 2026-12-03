@@ -211,7 +211,7 @@ async fn basic_credentials_log_in_and_only_basic_is_challenged_back() {
 /// Oracle: docs/design/frontend-auth.md §3.6 and decision mimid-1wgh.126:
 /// a JMAP client lists, adds and revokes credentials, the new secret comes
 /// back once and works, and a revoked one stops working. This is the third
-/// place §3.6 requires, beside the CLI and `/msg mimid`.
+/// place §3.6 requires, beside the CLI and `/msg *mimid`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_passwords_are_listed_added_and_revoked_over_jmap() {
     let dir = tempfile::tempdir().unwrap();

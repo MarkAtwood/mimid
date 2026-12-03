@@ -69,21 +69,21 @@ pub(crate) fn notice_hint(kind: &NoticeKind, nick: &str) -> Option<String> {
             presented: Some(scid),
             ..
         } => Some(format!(
-            "To accept it unverified: /msg mimid accept {nick} {}  To compare codes, which \
-             accepts it once they match: /msg mimid identity {nick}",
+            "To accept it unverified: /msg *mimid accept {nick} {}  To compare codes, which \
+             accepts it once they match: /msg *mimid identity {nick}",
             one_line_data(scid)
         )),
         NoticeKind::IdentityChanged {
             presented: None, ..
         } => Some(format!(
-            "To see their devices: /msg mimid identity {nick}  To accept this anyway: /msg \
-             mimid accept {nick} basic"
+            "To see their devices: /msg *mimid identity {nick}  To accept this anyway: /msg \
+             *mimid accept {nick} basic"
         )),
         NoticeKind::IdentityAccepted { scid: Some(_), .. } => {
-            Some(format!("To compare the code: /msg mimid identity {nick}"))
+            Some(format!("To compare the code: /msg *mimid identity {nick}"))
         }
         NoticeKind::IdentityAccepted { scid: None, .. } => Some(format!(
-            "To verify each device by its fingerprint: /msg mimid devices {nick}"
+            "To verify each device by its fingerprint: /msg *mimid devices {nick}"
         )),
         _ => None,
     }
@@ -148,8 +148,8 @@ mod tests {
         }))
         .unwrap();
         let hint = notice_hint(&changed, "bob-a").unwrap();
-        assert!(hint.contains("/msg mimid accept bob-a QmNew"), "{hint}");
-        assert!(hint.contains("/msg mimid identity bob-a"), "{hint}");
+        assert!(hint.contains("/msg *mimid accept bob-a QmNew"), "{hint}");
+        assert!(hint.contains("/msg *mimid identity bob-a"), "{hint}");
         let to_basic: NoticeKind = serde_json::from_value(serde_json::json!({
             "identityChanged": {"user": BOB, "pinned": SCID, "presented": null}
         }))
@@ -157,12 +157,12 @@ mod tests {
         assert!(
             notice_hint(&to_basic, "bob-a")
                 .unwrap()
-                .contains("/msg mimid accept bob-a basic")
+                .contains("/msg *mimid accept bob-a basic")
         );
     }
 
     /// Bead mimid-7n7n.33: the JMAP rendering names the system Chat's
-    /// line; IRC keeps `/msg mimid`, with the nick, for every identity
+    /// line; IRC keeps `/msg *mimid`, with the nick, for every identity
     /// notice it adds a line to.
     #[test]
     fn identity_notices_keep_the_msg_line_on_irc() {
@@ -175,7 +175,7 @@ mod tests {
         for kind in kinds {
             let kind: NoticeKind = serde_json::from_value(kind).unwrap();
             let hint = notice_hint(&kind, "bob-a").unwrap();
-            assert!(hint.contains("/msg mimid "), "{kind:?}: {hint}");
+            assert!(hint.contains("/msg *mimid "), "{kind:?}: {hint}");
             assert!(hint.contains(" bob-a"), "{kind:?}: {hint}");
             assert!(!hint.contains("system Chat"), "{kind:?}: {hint}");
         }

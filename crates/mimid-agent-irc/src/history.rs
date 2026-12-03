@@ -23,9 +23,9 @@
 //!   `msgid` and, with server-time, `time`. With `draft/event-playback`
 //!   each message's reactions follow it as TAGMSG lines.
 //! - Errors are `FAIL CHATHISTORY INVALID_PARAMS` or `INVALID_TARGET`.
-//! - The target `mimid`, the service nick, is the system Chat: its
+//! - The target `*mimid`, the service nick, is the system Chat: its
 //!   notices, as NOTICEs from the service (`crate::system`; bead
-//!   mimid-7n7n.28; decision mimid-1wgh.217). `TARGETS` lists it while it
+//!   mimid-7n7n.28; decisions mimid-1wgh.217, mimid-1wgh.224). `TARGETS` lists it while it
 //!   holds one. An account-level notice stored in a room before the
 //!   system Chat existed is a line of that room (Mark, 2026-12-03, 3A).
 //!
@@ -144,7 +144,7 @@ impl Session {
             return;
         }
         let target = line.params[1].clone();
-        let system = crate::names::fold(&target) == SERVICE_NICK;
+        let system = crate::names::is_service_nick(&target);
         let room = if system {
             self.shared.store.system_chat().map(|c| c.key)
         } else {

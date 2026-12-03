@@ -153,7 +153,7 @@
 //!   `Consent/set` (mimid-agent-jmap's `consent` module, bead
 //!   mimid-1wgh.93), each turned into the live stream's Consent
 //!   operations to the server, and from
-//!   IRC with `/msg mimid allow <nick>`. The agent's EventSource does
+//!   IRC with `/msg *mimid allow <nick>`. The agent's EventSource does
 //!   not push the Consent type: consent is the provider's, so the agent
 //!   has no local record to compare, and Mark decided on 2026-11-22
 //!   (bead mimid-1wgh.95) not to keep one: a client re-reads instead,
@@ -179,7 +179,7 @@
 //!   default, and IRC only: the HTTP endpoint keeps its credential,
 //!   because with no `Authorization` header a request would be
 //!   authorized by where it comes from, and a page in a browser on the
-//!   owner's laptop comes from the laptop. `/msg mimid tailnet` lists
+//!   owner's laptop comes from the laptop. `/msg *mimid tailnet` lists
 //!   the nodes let in with their open sessions, and `tailnet deny
 //!   <node>` refuses one here and closes what it has open; the real
 //!   revocation is removing the node in the tailnet, which ends its
@@ -218,7 +218,7 @@
 //!   capability `tag:reviewcommit.com,2026:mimid:app-passwords`
 //!   (INVENTED, NOT FROM SPEC; the [`app_password`] module, decision
 //!   mimid-1wgh.126), let a JMAP client list, add and revoke credentials,
-//!   as the CLI and `/msg mimid passwords` do. `createdBy` is plain
+//!   as the CLI and `/msg *mimid passwords` do. `createdBy` is plain
 //!   `jmap`, without the credential that asked (bead mimid-e13m.17).
 //! - An allowed origin gets the same access as any holder of the token;
 //!   the token, not the origin, is what authorizes. A page from an allowed

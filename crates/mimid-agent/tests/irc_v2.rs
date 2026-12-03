@@ -1216,7 +1216,7 @@ async fn call_without_a_url_says_irc_cannot_host_one() {
     let alice = Running::start(&config).await;
     let mut irc = register(&alice, &CAPS).await;
 
-    irc.send("PRIVMSG mimid :call #planning").await;
+    irc.send("PRIVMSG *mimid :call #planning").await;
     let answer = irc
         .until("the service's answer", |m| {
             m.command == "NOTICE" && m.text().contains("usage: call")
@@ -1488,12 +1488,12 @@ async fn the_service_answers_its_own_rfc_verbs() {
 
     // SQUERY reaches the service: the same handler `MIMID` and a
     // PRIVMSG to the nick reach, so it answers in a NOTICE from it.
-    a.send("SQUERY mimid :help").await;
+    a.send("SQUERY *mimid :help").await;
     let replies = a.sync().await;
     assert!(
         replies
             .iter()
-            .any(|m| m.command == "NOTICE" && m.source.starts_with("mimid!")),
+            .any(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!")),
         "{replies:#?}"
     );
 
@@ -1507,7 +1507,7 @@ async fn the_service_answers_its_own_rfc_verbs() {
     );
 
     // Not enough parameters, with no text to deliver.
-    a.send("SQUERY mimid").await;
+    a.send("SQUERY *mimid").await;
     let replies = a.sync().await;
     assert!(replies.iter().any(|m| m.command == "461"), "{replies:#?}");
 
@@ -1519,7 +1519,7 @@ async fn the_service_answers_its_own_rfc_verbs() {
         .iter()
         .find(|m| m.command == "234")
         .unwrap_or_else(|| panic!("{replies:#?}"));
-    assert_eq!(listed.params[1], "mimid", "{listed:#?}");
+    assert_eq!(listed.params[1], "*mimid", "{listed:#?}");
     let end = replies
         .iter()
         .find(|m| m.command == "235")
@@ -1534,10 +1534,10 @@ async fn the_service_answers_its_own_rfc_verbs() {
 
     // WHOIS says it is a bot, and WHO gives the flag. WHO named the
     // service and answered nothing at all before.
-    a.send("WHOIS mimid").await;
+    a.send("WHOIS *mimid").await;
     let replies = a.sync().await;
     assert!(replies.iter().any(|m| m.command == "335"), "{replies:#?}");
-    a.send("WHO mimid").await;
+    a.send("WHO *mimid").await;
     let replies = a.sync().await;
     let who = replies
         .iter()
@@ -1578,7 +1578,7 @@ async fn trace_names_this_connection_and_the_service() {
         .find(|m| m.command == "207")
         .unwrap_or_else(|| panic!("{replies:#?}"));
     assert_eq!(service.params[1], "Service", "{service:#?}");
-    assert_eq!(service.params[3], "mimid", "{service:#?}");
+    assert_eq!(service.params[3], "*mimid", "{service:#?}");
     assert!(
         replies.iter().any(|m| m.command == "262"),
         "TRACE ends: {replies:#?}"
@@ -1768,7 +1768,7 @@ async fn time_and_info_answer_for_this_agent() {
         "it says what it is: {info:#?}"
     );
     assert!(
-        info.iter().any(|t| t.contains("mimid help")),
+        info.iter().any(|t| t.contains("/msg *mimid help")),
         "it points at the service: {info:#?}"
     );
     assert!(
@@ -1879,7 +1879,7 @@ async fn the_service_answers_ctcp() {
 
     // CLIENTINFO names what it answers, and every token it names is
     // answered below, which is the point of the single list.
-    a.send("PRIVMSG mimid :\x01CLIENTINFO\x01").await;
+    a.send("PRIVMSG *mimid :\x01CLIENTINFO\x01").await;
     let replies = a.sync().await;
     let info = replies
         .iter()
@@ -1896,7 +1896,7 @@ async fn the_service_answers_ctcp() {
     assert!(tokens.contains(&"VERSION".to_owned()), "{tokens:?}");
 
     for token in &tokens {
-        a.send(&format!("PRIVMSG mimid :\x01{token}\x01")).await;
+        a.send(&format!("PRIVMSG *mimid :\x01{token}\x01")).await;
         let replies = a.sync().await;
         assert!(
             replies
@@ -1906,7 +1906,7 @@ async fn the_service_answers_ctcp() {
         );
         // And CLIENTINFO describes each one it names, so the advertised
         // list and the descriptions cannot drift apart.
-        a.send(&format!("PRIVMSG mimid :\x01CLIENTINFO {token}\x01"))
+        a.send(&format!("PRIVMSG *mimid :\x01CLIENTINFO {token}\x01"))
             .await;
         let replies = a.sync().await;
         let help = replies
@@ -1923,7 +1923,7 @@ async fn the_service_answers_ctcp() {
     // draft-oakley-irc-ctcp-02 §4's "produce no response" and for the
     // reason decision mimid-cr4a gives: a client cannot otherwise tell
     // "not answered" from "wedged".
-    a.send("PRIVMSG mimid :\x01NOSUCHVERB with params\x01")
+    a.send("PRIVMSG *mimid :\x01NOSUCHVERB with params\x01")
         .await;
     let replies = a.sync().await;
     let failed = replies
@@ -1935,7 +1935,8 @@ async fn the_service_answers_ctcp() {
         "the failed query comes back in the reply: {failed:#?}"
     );
     // CLIENTINFO for something it does not answer fails the same way.
-    a.send("PRIVMSG mimid :\x01CLIENTINFO NOSUCHVERB\x01").await;
+    a.send("PRIVMSG *mimid :\x01CLIENTINFO NOSUCHVERB\x01")
+        .await;
     let replies = a.sync().await;
     assert!(
         replies
@@ -1946,7 +1947,7 @@ async fn the_service_answers_ctcp() {
 
     // A long query cannot stretch the reply: it comes back cut.
     let long = "Z".repeat(400);
-    a.send(&format!("PRIVMSG mimid :\x01{long}\x01")).await;
+    a.send(&format!("PRIVMSG *mimid :\x01{long}\x01")).await;
     let replies = a.sync().await;
     let cut = replies
         .iter()
@@ -1957,16 +1958,16 @@ async fn the_service_answers_ctcp() {
     // A reply never answers a reply: the same body as a NOTICE, which
     // is what a reply arrives as, is not answered at all. Without this
     // two of these services would answer each other forever.
-    a.send("PRIVMSG mimid :\x01TIME\x01").await;
+    a.send("PRIVMSG *mimid :\x01TIME\x01").await;
     assert!(!a.sync().await.is_empty(), "a query is answered");
-    a.send("NOTICE mimid :\x01NOSUCHVERB\x01").await;
+    a.send("NOTICE *mimid :\x01NOSUCHVERB\x01").await;
     assert!(
         a.sync().await.is_empty(),
         "a NOTICE to the service is never answered"
     );
 
     // PING echoes exactly, which is what makes it a round trip.
-    a.send("PRIVMSG mimid :\x01PING 1473523796 918320\x01")
+    a.send("PRIVMSG *mimid :\x01PING 1473523796 918320\x01")
         .await;
     let replies = a.sync().await;
     let pong = replies
@@ -1980,7 +1981,7 @@ async fn the_service_answers_ctcp() {
 
     // A lower-case verb is the same query (§2), and the final delimiter
     // is optional on what arrives.
-    a.send("PRIVMSG mimid :\x01version").await;
+    a.send("PRIVMSG *mimid :\x01version").await;
     let replies = a.sync().await;
     assert!(
         replies
@@ -1993,7 +1994,7 @@ async fn the_service_answers_ctcp() {
     // service answers both anyway (Mark 2026-11-29): a nick whose
     // purpose is to be asked should answer when asked.
     for obsolete in ["FINGER", "USERINFO"] {
-        a.send(&format!("PRIVMSG mimid :\x01{obsolete}\x01")).await;
+        a.send(&format!("PRIVMSG *mimid :\x01{obsolete}\x01")).await;
         let replies = a.sync().await;
         assert!(
             replies
@@ -2008,7 +2009,7 @@ async fn the_service_answers_ctcp() {
     // land in a room and this nick is not one. The same query to a
     // channel or a contact is taken and becomes an attachment, which
     // a_clients_dcc_send_becomes_an_attachment covers.
-    a.send("PRIVMSG mimid :\x01DCC SEND x 1 2\x01").await;
+    a.send("PRIVMSG *mimid :\x01DCC SEND x 1 2\x01").await;
     let replies = a.sync().await;
     assert!(
         replies
@@ -2033,7 +2034,7 @@ async fn the_service_answers_ctcp() {
             .filter(|m| m.command == "NOTICE" && m.text().contains("was not sent"))
             .collect();
         assert_eq!(told.len(), 1, "{query}: {said:#?}");
-        assert!(told[0].source.starts_with("mimid!"), "{}", told[0].raw);
+        assert!(told[0].source.starts_with("*mimid!"), "{}", told[0].raw);
         assert!(
             told[0].text().contains(query.split(' ').next().unwrap()),
             "it names the query: {}",
@@ -2138,7 +2139,7 @@ async fn the_service_offers_an_attachment_over_dcc() {
             break msg;
         }
         assert!(
-            !(msg.command == "NOTICE" && msg.source.starts_with("mimid!")),
+            !(msg.command == "NOTICE" && msg.source.starts_with("*mimid!")),
             "the service answered instead of offering: {msg:#?}"
         );
     };
@@ -2202,7 +2203,7 @@ async fn a_clients_dcc_send_becomes_an_attachment() {
     .await;
     let said = a
         .until("the service's word on the transfer", |m| {
-            m.command == "NOTICE" && m.source.starts_with("mimid!")
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
         })
         .await;
     assert!(
@@ -2233,7 +2234,7 @@ async fn a_clients_dcc_send_becomes_an_attachment() {
         .await;
     let said = a
         .until("a refusal", |m| {
-            m.command == "NOTICE" && m.source.starts_with("mimid!")
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
         })
         .await;
     assert!(said.text().contains("not taken"), "{said:#?}");

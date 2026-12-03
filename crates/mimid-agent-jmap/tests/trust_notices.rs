@@ -416,7 +416,7 @@ async fn a_verification_and_a_new_device_are_notices_naming_the_system_chat_line
     assert_eq!(new.len(), 1, "{new:#?}");
     assert!(bob.notices(&room, &text).await.is_empty());
     assert!(
-        text.contains(&format!("/msg mimid identity {ALICE}")),
+        text.contains(&format!("/msg *mimid identity {ALICE}")),
         "{text}"
     );
     assert_notice(

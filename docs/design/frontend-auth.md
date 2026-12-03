@@ -441,9 +441,9 @@ Three places, one set of operations (all INVENTED, NOT FROM SPEC):
 
 | Operation | CLI | IRC | JMAP |
 |---|---|---|---|
-| List | `mimid-agent <config> app-password list` | `/msg mimid passwords` | `AppPassword/get` |
-| Add | `mimid-agent <config> app-password add <name>` | `/msg mimid password add <name>` | `AppPassword/set` create; the response carries the secret once |
-| Revoke | `mimid-agent <config> app-password revoke <name>` | `/msg mimid password revoke <name>` | `AppPassword/set` destroy |
+| List | `mimid-agent <config> app-password list` | `/msg *mimid passwords` | `AppPassword/get` |
+| Add | `mimid-agent <config> app-password add <name>` | `/msg *mimid password add <name>` | `AppPassword/set` create; the response carries the secret once |
+| Revoke | `mimid-agent <config> app-password revoke <name>` | `/msg *mimid password revoke <name>` | `AppPassword/set` destroy |
 | Replace the token | `mimid-agent <config> app-password rotate-token` | none | none |
 
 - A listing shows name, kind, created, last used (time, front end,
@@ -765,8 +765,8 @@ name. So JMAP keeps its token, and Matrix uses tailnet identity only at
 credential. Every `recheck_s` seconds (INVENTED: 300) the agent asks
 WhoIs again for each such connection and closes it if the node no
 longer matches (removed from the tailnet, key expired, tag removed).
-`/msg mimid tailnet` lists the matched nodes with their open sessions;
-`/msg mimid tailnet deny <node>` adds a node to a deny list kept in the
+`/msg *mimid tailnet` lists the matched nodes with their open sessions;
+`/msg *mimid tailnet deny <node>` adds a node to a deny list kept in the
 agent's database, closes its sessions and deletes its Matrix devices
 (INVENTED). The real revocation is removing the node in the tailnet
 admin console.
@@ -1009,7 +1009,7 @@ listen_tls = "100.64.1.2:8448"
 `mimid-agent <config> setup <client> <device>` (INVENTED) makes an app
 password named `<device>` and prints what that client needs, with a QR
 code in the terminal where the client or the phone's camera can use
-one. `/msg mimid setup <client> <device>` does the same over IRC, as
+one. `/msg *mimid setup <client> <device>` does the same over IRC, as
 NOTICE lines (no QR). `<client>` is one of the names below, or
 `generic`, which prints host, ports, username and password for every
 front end that is on.
@@ -1306,14 +1306,14 @@ its work was measured against, as step 8's row records.
 | 2 | **CLI and revocation.** `mimid-agent <config> app-password list/add/revoke/rotate-token`; the `data_version` watch; closing IRC connections and EventSource streams of a revoked credential. | 400 to 600 | IRC v2 |
 | 3 | **TLS core.** `[tls]` with `source = "files"` and `"tailscale"`, `listen_tls` for IRC, certificate swap without dropping connections, the Host check taking `[tls] names`, refusal to start without TLS on a non-loopback address (S1). agent.md and AGENTS.md change with it. | 600 to 900 | IRC v2 |
 | 4 | **IRC SASL.** `sasl=PLAIN` in CAP, AUTHENTICATE PLAIN (pipelined, as Goguma sends it), `soju.im/account-required` and ISUPPORT `draft/ACCOUNTREQUIRED`, `FAIL * ACCOUNT_REQUIRED`, PASS kept, PASS and SASL together accepted, 903/904/905/906/907/908, the rate limiter and connection caps of §7 as a shared module. irc-lessons.md updated (S3). | 500 to 700 | IRC v2 |
-| 5 | **Management in IRC and setup output.** `/msg mimid passwords`, `password add` (decision A5), `password revoke`; `mimid-agent <config> setup <client> <device>` printing the per-client text and a terminal QR code (§6). | 400 to 600 | IRC v2 |
+| 5 | **Management in IRC and setup output.** `/msg *mimid passwords`, `password add` (decision A5), `password revoke`; `mimid-agent <config> setup <client> <device>` printing the per-client text and a terminal QR code (§6). | 400 to 600 | IRC v2 |
 | 6 | **JMAP over the network.** `listen_tls` for HTTP, Basic beside Bearer, the `…:mimid:app-passwords` capability with `AppPassword/get` and `/set`. | 400 to 600 | Matrix (it shares the HTTPS listener) |
 | 7 | **Matrix login.** `/login` (GET and POST, `m.login.password`), per-device access tokens, `/logout`, `/logout/all`, `/devices` and `DELETE /devices/{id}` (with the UIA answer of §4.3), `/whoami`, soft logout never, hard logout on revoke, `.well-known/matrix/client`. | 600 to 900 | Matrix |
 | 8 | **ACME DNS-01.** `source = "acme"` with acme-dns and hook; account key and order state in the state directory; renewal. RFC 2136 was dropped (see rank 2), so this came in under the estimate. | 800 to 1,200 | none; after IRC v2 |
 | 9 | **Local CA.** `source = "local-ca"`, the name-constrained CA, leaf renewal, the setup page serving the CA for iOS and Android with fingerprints (§6.6). | 500 to 800 | none |
 | 10 | **XMPP SASL.** SASL1 SCRAM-SHA-256 and PLAIN; SASL2 with SCRAM-SHA-256; FAST tokens; `tls-exporter` and -PLUS with XEP-0440. | 900 to 1,300 | XMPP |
 | 11 | **IRC SCRAM-SHA-256** (decision A3: with step 4, before IRC v2). | 150 to 250 | IRC v2 |
-| 12 | **Tailnet identity.** LocalAPI client (`whois`, `status`) over the Unix socket, the `[tailnet]` table and matching rules with the three exclusions, the hooks in IRC (no `account-required` for matched peers), XMPP (the fixed SCRAM word) and Matrix `/login` (tokens bound to the node), the recheck timer, `/msg mimid tailnet` and `deny`, setup output. | 600 to 900 | none, but best with IRC v2 for Goguma; needs steps 1 and 3 |
+| 12 | **Tailnet identity.** LocalAPI client (`whois`, `status`) over the Unix socket, the `[tailnet]` table and matching rules with the three exclusions, the hooks in IRC (no `account-required` for matched peers), XMPP (the fixed SCRAM word) and Matrix `/login` (tokens bound to the node), the recheck timer, `/msg *mimid tailnet` and `deny`, setup output. | 600 to 900 | none, but best with IRC v2 for Goguma; needs steps 1 and 3 |
 
 ## 10. Decisions (Mark, 2026-11-21)
 

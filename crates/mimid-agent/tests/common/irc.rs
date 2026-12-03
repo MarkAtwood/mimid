@@ -374,7 +374,7 @@ pub async fn invite_names(
     // The room's channel name: INVITE to #bside, and JOIN #bside accepts.
     host_and_invite(&mut bob, &alice, "#bside").await;
     assert_eq!(invited(&mut alice, &bob).await, "#bside");
-    alice.irc.send("PRIVMSG mimid :invites").await;
+    alice.irc.send("PRIVMSG *mimid :invites").await;
     let listed = alice.irc.until_command("NOTICE").await;
     assert!(
         listed.text().contains("JOIN #bside or JOIN &invite-"),

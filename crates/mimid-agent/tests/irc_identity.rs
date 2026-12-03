@@ -96,11 +96,11 @@ async fn room_with_bob(agent: &mut Agent, name: &str, bob: &common::Running) -> 
 
 /// What the service said in answer to `command`.
 async fn ask(irc: &mut Irc, command: &str) -> Vec<String> {
-    irc.send(&format!("PRIVMSG mimid :{command}")).await;
+    irc.send(&format!("PRIVMSG *mimid :{command}")).await;
     irc.sync()
         .await
         .into_iter()
-        .filter(|m| m.command == "NOTICE" && m.source.starts_with("mimid!"))
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
         .map(|m| m.text().to_owned())
         .collect()
 }
@@ -224,7 +224,7 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     );
     // The identity notice names the command that acts on it.
     let names_accept =
-        |m: &Msg| m.command == "NOTICE" && m.text().contains("/msg mimid accept alice-a basic");
+        |m: &Msg| m.command == "NOTICE" && m.text().contains("/msg *mimid accept alice-a basic");
     if !irc.seen.iter().any(names_accept) {
         irc.until("the identity notice's accept line", names_accept)
             .await;
@@ -369,7 +369,7 @@ async fn a_new_device_in_several_shared_rooms_is_one_service_notice() {
     assert_eq!(shown.len(), 1, "{shown:#?}");
     assert_eq!(shown[0].params[0], nick, "to the user: {}", shown[0].raw);
     assert!(
-        shown[0].source.starts_with("mimid!mimid@"),
+        shown[0].source.starts_with("*mimid!mimid@"),
         "from the service: {}",
         shown[0].raw
     );

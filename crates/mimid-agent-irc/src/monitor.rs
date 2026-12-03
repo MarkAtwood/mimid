@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use crate::conn::Session;
 use crate::line::{Line, MAX_LINE, Out, echoed, pack};
-use crate::names::{SERVICE_NICK, fold, is_nick};
+use crate::names::{fold, is_service_nick, is_target_nick};
 
 /// The most targets one connection's monitor list holds, which 005's
 /// `MONITOR` token advertises and 734 `ERR_MONLISTFULL` names.
@@ -67,7 +67,7 @@ pub(crate) enum Targets {
 /// Split on `,` (ircv3-monitor.md:70, `target[,target2]*`); an empty
 /// entry is dropped, and a parameter left with none is [`Targets::Empty`]
 /// for the caller to answer 461. Every entry must satisfy
-/// [`is_nick`], the daemon's determination the spec asks for
+/// [`is_target_nick`], the daemon's determination the spec asks for
 /// (:67-68): a target that is not a nick refuses the whole command
 /// ([`Targets::NotANick`]), which is also what disallows the `nick!user@host`
 /// subscription the spec rules out to keep a user from being followed
@@ -80,7 +80,7 @@ pub(crate) fn targets(param: &str) -> Targets {
         if target.is_empty() {
             continue;
         }
-        if !is_nick(target) {
+        if !is_target_nick(target) {
             return Targets::NotANick(target.to_owned());
         }
         if !nicks.iter().any(|n| fold(n) == fold(target)) {
@@ -356,13 +356,10 @@ impl Session {
     /// `ison` does for the same reason (`crate::command`).
     fn verdict(&self, nick: &str) -> Option<String> {
         let folded = fold(nick);
-        if folded == fold(SERVICE_NICK) {
+        if is_service_nick(nick) {
             // The service has no `Identity`: its hostmask is built from
-            // the nick and the server name, as USERHOST builds it.
-            return Some(format!(
-                "{SERVICE_NICK}!{SERVICE_NICK}@{}",
-                self.shared.server
-            ));
+            // the server name, as USERHOST builds it.
+            return Some(self.service_mask());
         }
         let me = self.me();
         if folded == fold(&me.nick) {
@@ -525,7 +522,7 @@ mod tests {
 
     /// Oracle: ircv3-monitor.md:67-68 ("'target' MUST be a valid nick as
     /// determined by the IRC daemon") and :38-42 (no subscription to a
-    /// hostmask), against `names::is_nick`. A junk entry that can never
+    /// hostmask), against `names::is_target_nick`. A junk entry that can never
     /// come online must not take a slot a real nick could have.
     #[test]
     fn a_target_that_is_no_nick_here_is_not_monitored() {
@@ -550,6 +547,16 @@ mod tests {
                 Targets::NotANick(target.to_owned()),
                 "{target:?}"
             );
+        }
+        // Decision mimid-1wgh.224: the service nick is the one target
+        // with a `*`, under any case; no other name with one is.
+        assert_eq!(targets("*mimid"), Targets::Nicks(vec!["*mimid".to_owned()]));
+        assert_eq!(
+            targets("bob-a,*MIMID,*mimid"),
+            Targets::Nicks(vec!["bob-a".to_owned(), "*MIMID".to_owned()])
+        );
+        for bad in ["foo*bar", "*", "**mimid", "*mimid2", "mimid*"] {
+            assert_eq!(targets(bad), Targets::NotANick(bad.to_owned()), "{bad}");
         }
         // A parameter that was supplied and holds no target at all.
         assert_eq!(targets(""), Targets::Empty);

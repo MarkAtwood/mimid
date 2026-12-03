@@ -1,6 +1,6 @@
 //! The system Chat's commands (bead mimid-7n7n.31): a Message the owner
 //! creates in the system Chat is a request to the agent, read and run by
-//! the commands the IRC `mimid` service takes
+//! the commands the IRC `*mimid` service takes
 //! ([`mimid_agent_store::service`]), and its answer is one notice in the
 //! system Chat. draft-atwood-jmap-chat-00 §The System Chat: the server
 //! "MAY accept `Message/set` create in the system Chat from the owner,
@@ -68,7 +68,7 @@ const HELP_HERE: &[&str] = &[
 const NO_PASSWORD_ADD: &str = "password add is not taken here: its answer would carry the \
      password, and an answer is a stored notice, read by every client of your account and \
      shown again on IRC. Make an app password with your client's AppPassword/set, or \
-     `mimid-agent <config> app-password add`, or /msg mimid password add from IRC; each \
+     `mimid-agent <config> app-password add`, or /msg *mimid password add from IRC; each \
      shows it once and keeps no copy.";
 
 /// The system Chat as the commands' [`Caller`]: it collects the answer.
@@ -154,7 +154,7 @@ pub(crate) async fn answer(
         chat.say(&format!(
             "{word} is a command of the IRC front end: it names a room by its IRC channel, a \
              message by its IRC msgid, or asks about the IRC connection. Your client does it \
-             with the room's Chat; or /msg mimid {word} from IRC."
+             with the room's Chat; or /msg *mimid {word} from IRC."
         ));
         return chat.lines;
     }

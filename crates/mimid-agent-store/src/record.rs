@@ -669,7 +669,7 @@ impl NoticeKind {
     /// and not about one room (bead mimid-7n7n.28; decision
     /// mimid-1wgh.202, Mark's B). Such a notice is stored once, in the
     /// [`SystemChat`], keyed without a room; IRC shows it as a NOTICE
-    /// from the `mimid` service nick. INVENTED, NOT FROM SPEC.
+    /// from the `*mimid` service nick. INVENTED, NOT FROM SPEC.
     ///
     /// Room-level: a removal from this room
     /// ([`NoticeKind::RemovedWithoutAppDataUpdate`]), this room's

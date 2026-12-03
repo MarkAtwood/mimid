@@ -36,7 +36,7 @@
 //! when it is back ([`reachability`]). Where each kind of notice goes is
 //! [`notice`]'s: the notices about the account go into the system Chat
 //! ([`record::SystemChat`]), a local Chat that is never an MLS room and
-//! from which nothing is sent (bead mimid-7n7n.28). The `mimid` service
+//! from which nothing is sent (bead mimid-7n7n.28). The `*mimid` service
 //! commands, which IRC takes from its service nick and JMAP from a
 //! Message the owner writes in the system Chat, are parsed and, where
 //! they mean the same on both, run by [`service`] (bead mimid-7n7n.31).

@@ -212,10 +212,12 @@ write made keeps its JMAP id as its key.
   refused, since an answer is a stored notice that every client reads,
   a push carries and IRC replays; AppPassword/set and the CLI make one
   (decision mimid-1wgh.221). IRC shows
-  its notices as NOTICEs from the `mimid` service nick to the user's
+  its notices as NOTICEs from the `*mimid` service nick to the user's
   nick, live and, at connect, those a login has not been shown, and as
-  the `CHATHISTORY` target `mimid` (decision mimid-1wgh.217); a request
-  written over JMAP shows there as the user's PRIVMSG to `mimid`. The user
+  the `CHATHISTORY` and `TARGETS` target `*mimid` (decisions
+  mimid-1wgh.217, mimid-1wgh.224); a request written over JMAP shows
+  there as the user's PRIVMSG to `*mimid`. The JMAP system Chat's
+  contact is unchanged. The user
   may destroy it over JMAP; the next notice makes a new one under new
   keys. Account-level notices stored in rooms before it existed stay
   there (Mark, 2026-12-03, 3A).
@@ -1085,7 +1087,7 @@ src/command.rs   the v1 commands
 src/history.rs   draft/chathistory, served from the store (§7.33)
 src/markread.rs  draft/read-marker over the read positions (§7.34)
 src/render.rs    store records and changes to IRC lines
-src/service.rs   the `mimid` service nick
+src/service.rs   the `*mimid` service nick
 src/webpush.rs   soju.im/webpush (§7.35)
 ```
 
@@ -1153,8 +1155,20 @@ never change, so logs and scripts keep working.
     `mimi://evil.example/u/bob` (question 3).
   - On a remaining collision, or past NICKLEN, cut and append `-` and 4
     base32 characters of SHA-256 of the URI.
+  - The service nick is `*mimid` (decision mimid-1wgh.224), after ZNC's
+    `*status`. RFC 2812 §2.3.1 allows no `*` in a nick and neither do
+    the rules above, so no person's nick, made here or read back from a
+    record, can equal it, and the name says it is the agent. `*mimid`
+    is the one name with a `*` that a target may be (PRIVMSG, NOTICE,
+    SQUERY, WHOIS, WHO, MONITOR, CHATHISTORY, TARGETS); any other is
+    refused like an unknown nick. `mimid` is not reserved: it is an
+    ordinary nick a person may hold, and while no one holds it a message
+    to it is 401 ERR_NOSUCHNICK, as WHOIS and MONITOR treat it as any
+    unknown nick. `WHO *mimid` is the exact nick, not a mask. `fold`
+    leaves `*` alone, so the casemapping needs nothing more.
 - **Hostmask**: `<nick>!<local>@<domain>`, the provider domain from the
-  URI. It is stable, truthful and needs no cloak. WHOIS 311 carries the
+  URI. The service's is `*mimid!mimid@<server>`, its user part without
+  the `*`, as ZNC's is `*status!znc@znc.in`. It is stable, truthful and needs no cloak. WHOIS 311 carries the
   full URI as the real name, and 320 the did:webvh DID if there is one.
   The domain is shown with every character outside `[A-Za-z0-9.-]` as
   `_`: `mimi://<domain>/u/<local>` admits any non-empty domain, a user
@@ -1204,7 +1218,7 @@ never change, so logs and scripts keep working.
 | Moderating role | `@` for a participant whose role holds any of canKick, canRemoveParticipant, canBan, canUnban or canChangeUserRole (room-policy-04 §8.1.2, §8.1.3), whatever it is named; a role named "admin" without them is not `@`. No voice. `PREFIX=(o)@`. `MODE #c +o nick` and `-o` are `Store::change_members` to a role that shows as asked: for `+o` one holding a moderation capability, for `-o` one holding canSendMessage and none; never role 0 or 1; among several, the one named "admin" or "member", then the lowest index. JMAP's `updateMemberRoles` chooses the same way. No such role: 696 ERR_INVALIDMODEPARAM saying what the room lacks, and nothing is sent. A room whose roles carry no capabilities goes by the names. Decision mimid-1wgh.203 part 3; bug mimid-7n7n.29. |
 | Role without canSendMessage | A PRIVMSG or DCC SEND to the room is answered at once with 404 `Cannot send to channel: your role in this room may not send messages (canSendMessage)`, from the room record (`Room::may_send`), and nothing is queued (decision mimid-1wgh.203 item 4). |
 | Bans | `MODE #c b` lists the room's banned users as 367 `nick!*@domain`, then 368. `MODE #c +b nick` (or `nick!*@*`) is `Store::ban`, `-b` is `unban`. Other masks are refused with a NOTICE and change nothing. |
-| Kick | `KICK #c nick :reason` removes the user (`Store::change_members`, `Agent::remove`; room-policy-04 §8.1.2 `canRemoveParticipant`): off the participant list, their clients out, in one Commit, so only a new invite brings them back, as an IRC user expects of KICK. The reason is not sent; MIMI carries none (§7.16). `/msg mimid remove #c nick` does the same, and `/msg mimid kick #c nick` is the MIMI kick, `Store::kick` (`canKick`: the user's clients leave; they stay a participant). Decision mimid-1wgh.182. |
+| Kick | `KICK #c nick :reason` removes the user (`Store::change_members`, `Agent::remove`; room-policy-04 §8.1.2 `canRemoveParticipant`): off the participant list, their clients out, in one Commit, so only a new invite brings them back, as an IRC user expects of KICK. The reason is not sent; MIMI carries none (§7.16). `/msg *mimid remove #c nick` does the same, and `/msg *mimid kick #c nick` is the MIMI kick, `Store::kick` (`canKick`: the user's clients leave; they stay a participant). Decision mimid-1wgh.182. |
 | Channel modes | `CHANMODES=b,,,nt`; 324 answers `+nt`, which is true: only members send, and the room policy says who sets the topic (§7.14). No 329 (§7.15). 004 lists the same modes. |
 | Message | PRIVMSG from the sender's hostmask, with `time` (`accepted_at`) and `msgid` (`senderMsgId`). A body with newlines, or longer than one line, is split on line breaks and UTF-8 boundaries; only the first line carries `msgid`. |
 | Own message sent elsewhere (JMAP, another IRC connection) | PRIVMSG from the user's own hostmask. Whether every client shows those well without echo-message is *unverified*. |
@@ -1212,7 +1226,7 @@ never change, so logs and scripts keep working.
 | Edit | A new PRIVMSG from the original sender, text `(edited) <new text>`, with its own msgid and `+draft/reply` naming the first version. |
 | Retraction | NOTICE to the channel from the server: `<nick> retracted a message`. With message-tags, `+draft/reply` names it. The text is not repeated. |
 | Reactions | TAGMSG from the reacting user with `+draft/react` and `+draft/reply`, without message-tags an ACTION line; a client's `+draft/react` TAGMSG reacts (§7.27). |
-| Notices | A notice about the room: NOTICE to the channel from the server name, with the store's notice text. IRC has a system sender, so the JMAP rule that the account sends them (sync.rs:446-452) does not apply. A notice of the system Chat (about the account, the agent or a person): NOTICE from `mimid!mimid@<server>` to the user's nick, live, at connect for what this login has not been shown, and from `CHATHISTORY` target `mimid` (bead mimid-7n7n.28; decision mimid-1wgh.217). |
+| Notices | A notice about the room: NOTICE to the channel from the server name, with the store's notice text. IRC has a system sender, so the JMAP rule that the account sends them (sync.rs:446-452) does not apply. A notice of the system Chat (about the account, the agent or a person): NOTICE from `*mimid!mimid@<server>` to the user's nick, live, at connect for what this login has not been shown, and from `CHATHISTORY` target `*mimid` (bead mimid-7n7n.28; decisions mimid-1wgh.217, mimid-1wgh.224). |
 | Attachments | One NOTICE line per attachment from the sender: file name, size, media type and an agent URL (question 4). Without the HTTP endpoint, no URL. |
 | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel name the room will have, read from the Welcome before joining (§7.13). JOIN of that name accepts it (`Agent::join` through the store); the client then gets JOIN of the same name. Only when the Welcome cannot be read is it `&invite-<number>`, whose JOIN is answered with JOIN and PART of it before the room's JOIN. The `&` channel never exists. |
 | Invite someone | `INVITE <nick> #c` is `Store::invite`. A user URI or `user@domain` (for `mimi://domain/u/user`, §7.15) in place of the nick is also taken, since a user never seen has no nick. |
@@ -1378,13 +1392,15 @@ From docs/irc-lessons.md "Must do":
   know gets 421; a verb it knows and cannot apply gets the numeric that
   says so, by class below.
 - **Flood control**: none on loopback.
-- **The `mimid` service nick** (INVENTED, NOT FROM SPEC): the system
+- **The `*mimid` service nick** (INVENTED, NOT FROM SPEC; `mimid` until
+  decision mimid-1wgh.224, which made it `*mimid!mimid@<server>` with no
+  alias; "Names" above says why): the system
   Chat's notices come from it (bead mimid-7n7n.28, Mark's 1A); and what
   IRC has no command for, among them `allow <nick|uri|user@domain>`,
   `deny <nick|uri|user@domain>` (§7.5), `invites`, `report #c <msgid>...
   [reason]` and `help`; the full list is the table in
   crates/mimid-agent-store/src/service.rs, which says which of them the
-  JMAP system Chat takes as well (bead mimid-7n7n.31), and `/msg mimid
+  JMAP system Chat takes as well (bead mimid-7n7n.31), and `/msg *mimid
   help`. The parser and the handlers of the commands both front ends
   take live there; IRC keeps the rest. The
   `join <number>`, `create <name>` and `leave #c` that this bullet listed
@@ -1420,7 +1436,7 @@ Each verb gets a row here as it lands. Class 1 so far:
 | `LUSERS` | 251 RPL_LUSERCLIENT, 252 RPL_LUSEROP, 253 RPL_LUSERUNKNOWN, 254 RPL_LUSERCHANNELS, 255 RPL_LUSERME, 265 RPL_LOCALUSERS, 266 RPL_GLOBALUSERS | One user, invisible (mimid answers `221 +i`), on zero *other* servers; zero operators, since OPER is 491; the connections admitted and not logged in; the channels this connection shows, a one-to-one room being a query and not a channel; and the user's clients, which is the multi-device fact IRC has nowhere else, with the most seen at one time since the daemon started. Not the user's MLS devices and not their JMAP clients: the plaintext layer knows the first not at all and counts the second nowhere. |
 | `LINKS` | one 364 RPL_LINKS, then 365 RPL_ENDOFLINKS | This server alone: `<server1>` and `<server2>` both this server, hopcount 0, the server info WHOIS 312 sends. Modern lets a server omit any server on the network, itself included, so one self-entry is the true answer for a network of one and the way a client learns there is none. Not the provider and not a peer: they are not IRC servers, and listing them would describe mimid's topology to anything that asks. |
 
-| `WHOWAS` | 314 RPL_WHOWASUSER, 312 RPL_WHOISSERVER, then 369 RPL_ENDOFWHOWAS; 406 ERR_WASNOSUCHNICK then 369 for a nick this run has not given; a single 431 ERR_NONICKNAMEGIVEN with no nick at all | Which MIMI user a nick stands for and since when this run has had it, in 314's parameters and 312's server info. 314 is what WHOIS 311 says of the same user, down to the user URI as the realname, so the two verbs cannot disagree. Not which user a nick used to stand for: see "When a nick was given" in §4 "Names". Modern calls WHOWAS a question about "a nickname which no longer exists", and a mimid nick never stops existing, so answering for a live nick is mimid's own deviation and the only version of the verb with something true to say. The `mimid` service nick is 406, since it stands for no user and must not be shown as one. One nick is read, Modern's `<nick>`, not RFC 2812's comma list, and `<count>` is accepted and not read, there being at most one entry per nick. |
+| `WHOWAS` | 314 RPL_WHOWASUSER, 312 RPL_WHOISSERVER, then 369 RPL_ENDOFWHOWAS; 406 ERR_WASNOSUCHNICK then 369 for a nick this run has not given; a single 431 ERR_NONICKNAMEGIVEN with no nick at all | Which MIMI user a nick stands for and since when this run has had it, in 314's parameters and 312's server info. 314 is what WHOIS 311 says of the same user, down to the user URI as the realname, so the two verbs cannot disagree. Not which user a nick used to stand for: see "When a nick was given" in §4 "Names". Modern calls WHOWAS a question about "a nickname which no longer exists", and a mimid nick never stops existing, so answering for a live nick is mimid's own deviation and the only version of the verb with something true to say. The `*mimid` service nick is 406, since it stands for no user and must not be shown as one. One nick is read, Modern's `<nick>`, not RFC 2812's comma list, and `<count>` is accepted and not read, there being at most one entry per nick. |
 
 | `MONITOR` | 730 RPL_MONONLINE, 731 RPL_MONOFFLINE, 732 RPL_MONLIST, 733 RPL_ENDOFMONLIST, 734 ERR_MONLISTFULL; 461 for a missing or empty target list, `FAIL MONITOR INVALID_PARAMS` for a modifier the spec does not define, a parameter too many or a target that is no nick here | Whether a nick's user has a client in the MLS group of a room this user shares: reachability, which is a fact mimid holds, and not availability, which MIMI defines nowhere. 730 carries the hostmask, which the spec allows and its Errata says implementations send. Not presence, not reading, not being at the device; and no count, only the yes or no. A participant whose devices the service's `kick` removed is reported offline while `NAMES` still lists them, which is the two verbs answering two questions. Nothing is fresher than the last sync. The list is per connection, never persisted, and bounded by 100 (§7.39). |
 
@@ -1533,8 +1549,9 @@ These override anything in §4 that disagrees.
    boundary. A message's text is shown; its attachments are not. (For IRC v2 and the other front ends the store
    now makes attachment links, §7.30.)
 5. **Invites and consent from IRC: yes.** A pending invite shows as an
-   INVITE line and JOIN accepts it; `/msg mimid allow <nick>` and
-   `/msg mimid deny <nick>` set consent.
+   INVITE line and JOIN accepts it; `/msg *mimid allow <nick>` and
+   `/msg *mimid deny <nick>` set consent. The service nick was `mimid`
+   until decision mimid-1wgh.224.
 6. **No history in v1.** No replay on connect and no chathistory; the IRC
    client sees what arrives while it is connected.
 
@@ -1719,7 +1736,7 @@ Added on 2026-11-20:
       before the room's `JOIN #<channel>`, so the client closes the
       window it opened. `JOIN &invite-<n>` also accepts an invite shown
       under a channel name, answered the same way.
-    - `/msg mimid invites` lists both forms: `JOIN #<channel> or JOIN
+    - `/msg *mimid invites` lists both forms: `JOIN #<channel> or JOIN
       &invite-<n> to accept`, or only `&invite-<n>` in the fallback.
     - Names held for an accepted invite are given up when the room
       arrives; if it never does, the name stays held until the daemon
@@ -1945,7 +1962,7 @@ Added on 2026-11-20:
     (`receivedAt`, §7.18), is deleted by the same path as §7.20,
     notices included; the sender's time still applies, and whichever comes
     first wins. It is set by `Chat/set` create or update of a room-bound
-    Chat (null or 0 clears it), and from IRC by `/msg mimid expire #c
+    Chat (null or 0 clears it), and from IRC by `/msg *mimid expire #c
     <duration>` (`90s`, `30m`, `12h`, `7d`, `2w`, at most a year; `off`
     clears it; without a duration it is shown). A change made from one
     front end shows in the other (the Chat's `messageExpirySeconds`).
@@ -1991,7 +2008,7 @@ Added on 2026-11-20:
       IRC plays nothing back (§7.6).
     - **Sending.** JMAP: `burnOnRead` and `expiresAfterReadSeconds` on
       `Message/set` create (an `expiresAfterReadSeconds` of more than a
-      year, which receivers would discard, is `invalidProperties`). IRC: `/msg mimid burn #c <text>` sends a
+      year, which receivers would discard, is `invalidProperties`). IRC: `/msg *mimid burn #c <text>` sends a
       burn-on-read message; IRC has no way to send delete-after-read or a
       sender's time.
     - Tests: mimid-agent-store `tests/expiry.rs`
@@ -2064,7 +2081,7 @@ Added on 2026-11-20:
       it; a call that is no link reads `call: <description> (not a web
       link: <url>)`. Control characters in either become spaces. IRC
       clients make links of URLs themselves; the front end cannot stop
-      that for the text form. Sending: `/msg mimid call #channel <url>
+      that for the text form. Sending: `/msg *mimid call #channel <url>
       [<description>]`, the URL `https` or `wss`.
     - **Store.** `Store::send_call` sends one call with optional text and
       expiry (`Agent::send_session_link`), checks the URL and description

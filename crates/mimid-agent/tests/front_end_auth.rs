@@ -688,12 +688,12 @@ async fn sasl_numerics_and_account_required() {
     alice.stop().await;
 }
 
-/// The NOTICEs the `mimid` service sends until a PING round trip.
+/// The NOTICEs the `*mimid` service sends until a PING round trip.
 async fn service_lines(irc: &mut Irc) -> Vec<String> {
     irc.sync()
         .await
         .into_iter()
-        .filter(|m| m.command == "NOTICE" && m.source.starts_with("mimid!"))
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
         .map(|m| m.text().to_owned())
         .collect()
 }
@@ -710,7 +710,7 @@ async fn app_passwords_from_irc() {
     let addr = alice.irc.unwrap();
     let (mut irc, _) = Irc::register(addr, &alice.token(), "alice", &[]).await;
 
-    irc.send("PRIVMSG mimid :password add tablet").await;
+    irc.send("PRIVMSG *mimid :password add tablet").await;
     let said = service_lines(&mut irc).await;
     let shown = said
         .iter()
@@ -720,7 +720,7 @@ async fn app_passwords_from_irc() {
     assert!(said.iter().any(|l| l.contains("log")), "{said:?}");
     assert!(pass_works(addr, &shown).await);
 
-    irc.send("PRIVMSG mimid :passwords").await;
+    irc.send("PRIVMSG *mimid :passwords").await;
     let listed = service_lines(&mut irc).await;
     assert!(
         listed
@@ -738,7 +738,7 @@ async fn app_passwords_from_irc() {
     assert!(!listed.iter().any(|l| l.contains(&shown)), "{listed:?}");
 
     let (mut tablet, _) = Irc::register(addr, &shown, "alice", &[]).await;
-    irc.send("PRIVMSG mimid :password revoke tablet").await;
+    irc.send("PRIVMSG *mimid :password revoke tablet").await;
     assert!(
         service_lines(&mut irc)
             .await
@@ -753,14 +753,15 @@ async fn app_passwords_from_irc() {
             .contains("credential revoked")
     );
     assert!(!pass_works(addr, &shown).await);
-    irc.send("PRIVMSG mimid :password revoke agent-token").await;
+    irc.send("PRIVMSG *mimid :password revoke agent-token")
+        .await;
     assert!(
         service_lines(&mut irc)
             .await
             .iter()
             .any(|l| l.contains("cannot be revoked"))
     );
-    irc.send("PRIVMSG mimid :password add Bad Name").await;
+    irc.send("PRIVMSG *mimid :password add Bad Name").await;
     assert!(
         service_lines(&mut irc)
             .await

@@ -213,7 +213,7 @@ async fn no_token_reaches_the_log() {
     let (mut irc, _) = Irc::register(irc_addr, &token, "alice", &[]).await;
     irc.send("JOIN #canary").await;
     irc.until_command("366").await;
-    irc.send(&format!("PRIVMSG mimid :allow {token}")).await;
+    irc.send(&format!("PRIVMSG *mimid :allow {token}")).await;
     irc.until_command("NOTICE").await;
     // The token mistyped as OPER's password: the verb is refused without
     // reading a parameter, so the log has the verb and not the token

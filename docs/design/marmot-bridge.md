@@ -299,7 +299,7 @@ What differs from a dedicated bridge:
 | Nostr identity | a key made for the bridge | a key made for the bridge, in the person's own wn-agent; its profile name says whose bridge it is ("alice's bridge", set with `account_publish_profile` on first start) |
 | Who runs it | an operator, for any room that invites and links it | the person, for themselves |
 | Which rooms can be linked | any room where the bridge user is a participant | only rooms where the person's own role has `canChangeOtherPolicyAttribute` (the linking capability, decision 3): "their own rooms" in policy terms |
-| Who asks on the MIMI side (§4.2 step 1) | any participant whose role has the linking capability | the person only, with `!bridge link` from one of their own clients, or `/msg mimid bridge link <room>` over the IRC front end |
+| Who asks on the MIMI side (§4.2 step 1) | any participant whose role has the linking capability | the person only, with `!bridge link` from one of their own clients, or `/msg *mimid bridge link <room>` over the IRC front end |
 | Marmot side (§4.2 step 2) | a Marmot admin confirms the code | the same: a Marmot admin confirms the code. The person alone cannot link a group they do not administer |
 | `bot_policy` entry | listed, with the `homepage` convention (§3.1) | not listed: the person is not a bot, and an entry would mark their own account as one |
 | Copies on MIMI | sent by the bridge user, with the prefix and `mimid-on-behalf-of` (§3.2) | sent by the person, with the same prefix and `mimid-on-behalf-of` |
@@ -648,7 +648,7 @@ own agent either way.
 
 - **MIMI:** a member whose role has `canAddParticipant` invites the
   bridge user. The bridge's agent joins by its `invites` setting:
-  `from-allowed` with the users the operator allowed (`/msg mimid allow
+  `from-allowed` with the users the operator allowed (`/msg *mimid allow
   <user>` over the IRC front end), or `any`. Joining a room does not
   link it. (In personal mode the person is already in the room.)
 - **Marmot:** a Marmot admin adds the bridge's npub. wn-agent accepts by
@@ -687,7 +687,7 @@ a group to at most one room (INVENTED limit; it keeps the id map and
 the notices simple).
 
 **From the operator.** The bridge's agent can run the IRC front end
-for its operator. `/msg mimid bridge` commands (INVENTED, documented
+for its operator. `/msg *mimid bridge` commands (INVENTED, documented
 with the crate) list links and invites, set wn-agent's allowlist and
 invite policy, and unlink. The operator cannot link a pair alone: the
 two admin steps above are required. The operator can always unlink,
@@ -952,7 +952,7 @@ shape. The bridge uses that in three ways:
    remains the identity, as NIP-05 says. Since the bridge asks by name,
    it learns a key only for names it already has, the MIMI room's
    participants; it cannot list a domain.
-3. **Inviting by name**, for the operator: `/msg mimid bridge invite
+3. **Inviting by name**, for the operator: `/msg *mimid bridge invite
    <group> alice@a.example` resolves the key and asks wn-agent to add
    it, if the bridge is a Marmot admin of that group. Low value; maybe
    never.
@@ -1009,8 +1009,8 @@ publish.
   The user's JMAP client talks to their agent, not to the server, so
   mimid-agent passes these two methods through: its JMAP front end
   forwards calls naming this capability to the provider unchanged, and
-  its IRC front end has `/msg mimid nostr show`, `/msg mimid nostr set
-  <proof>` and `/msg mimid nostr clear`.
+  its IRC front end has `/msg *mimid nostr show`, `/msg *mimid nostr set
+  <proof>` and `/msg *mimid nostr clear`.
 - **The operator, over the local control listener.**
   `GET`, `PUT` and `DELETE /local/v1/users/{user}/nostr`, and
   `mimid admin <config> nostr <userUri>`, `nostr-set <userUri> <hex>

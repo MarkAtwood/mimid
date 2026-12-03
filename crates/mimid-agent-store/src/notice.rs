@@ -43,7 +43,7 @@
 //! which `Store::store_account_notice` makes if there is none. The system
 //! Chat is never an MLS room and nothing in it is sent. JMAP shows it as
 //! the account's system Chat (`systemChatId`), IRC as NOTICEs from the
-//! `mimid` service nick. Account-level notices stored in rooms before it
+//! `*mimid` service nick. Account-level notices stored in rooms before it
 //! existed stay there (Mark, 2026-12-03, 3A).
 //!
 //! # Limitations
@@ -213,14 +213,14 @@ pub fn new_device_notice(name: &str, fingerprint: Option<&str>, own: bool) -> St
         format!(
             "Security notice from your mimid agent: a new device was added to your identity \
              ({device}). If this wasn't you, your identity key may be compromised: find the \
-             device with /msg mimid devices and remove it with forget-device."
+             device with /msg *mimid devices and remove it with forget-device."
         )
     } else {
         format!(
             "Security notice from your mimid agent, not from {name}: {name} has a device not \
              seen before ({device}). Their provider can add devices for them. If {name} did \
              not just add one, verify it with {name} in person or by a call you trust: /msg \
-             mimid identity {name}."
+             *mimid identity {name}."
         )
     }
 }
@@ -804,7 +804,7 @@ mod tests {
         );
         assert!(text.contains("(fingerprint 98765 ...)"), "{text}");
         assert!(text.contains("Their provider can add devices"), "{text}");
-        assert!(text.contains("/msg mimid identity Alice"), "{text}");
+        assert!(text.contains("/msg *mimid identity Alice"), "{text}");
         let own = new_device_notice("Zed", Some(digits), true);
         assert!(
             own.contains("a new device was added to your identity (fingerprint 98765 ...)"),

@@ -5,7 +5,7 @@
 //! [`Store::tell_reachability`] stores the notice that tells them: one
 //! account-level agent notice ([`crate::notice`] "Where a notice goes";
 //! bead mimid-7n7n.28), in the system Chat, which IRC shows as a NOTICE
-//! from the `mimid` service nick and JMAP as a Message of the account's
+//! from the `*mimid` service nick and JMAP as a Message of the account's
 //! system Chat (`systemChatId`). Not in the user's self room:
 //! reachability is a fact about this device, and must not reach the
 //! user's other devices (decision mimid-1wgh.202).

@@ -462,6 +462,7 @@ async fn registration_queries_and_refusals() {
     irc.send("NOTICE #nowhere :hi").await;
     irc.send("NOTICE").await;
     irc.send("NOTICE bob-a").await;
+    irc.send("NOTICE *mimid :help").await;
     irc.send("NOTICE mimid :help").await;
     let answers = irc.sync().await;
     assert!(answers.is_empty(), "{answers:#?}");
@@ -477,7 +478,7 @@ async fn registration_queries_and_refusals() {
     irc.send("WHO nobody-x").await;
     irc.send("WHOIS nobody-x").await;
     irc.send(&format!("WHOIS {ALICE_NICK}")).await;
-    irc.send("WHOIS mimid").await;
+    irc.send("WHOIS *mimid").await;
     let answers = irc.sync().await;
     let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
     // alice's WHOIS now carries a 320 between 312 and 330: her DID, or
@@ -519,8 +520,8 @@ async fn registration_queries_and_refusals() {
     irc.send("WHOWAS ALICE-A").await;
     irc.send("WHOWAS nobody-x").await;
     // The service is not a MIMI user, and one nick is read, not a list.
-    irc.send("WHOWAS mimid").await;
-    irc.send(&format!("WHOWAS {ALICE_NICK},mimid")).await;
+    irc.send("WHOWAS *mimid").await;
+    irc.send(&format!("WHOWAS {ALICE_NICK},*mimid")).await;
     let answers = irc.sync().await;
     let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
     assert_eq!(
@@ -556,7 +557,7 @@ async fn registration_queries_and_refusals() {
         answers[7].params,
         [ALICE_NICK, "nobody-x", "There was no such nickname"]
     );
-    assert_eq!(answers[11].params[1], format!("{ALICE_NICK},mimid"));
+    assert_eq!(answers[11].params[1], format!("{ALICE_NICK},*mimid"));
 
     // JOIN of a name that is no room hosts one (§7.1).
     irc.send("JOIN #lobby").await;
@@ -640,13 +641,13 @@ async fn registration_queries_and_refusals() {
         ]
     );
     // The service answers from its own nick.
-    irc.send("PRIVMSG mimid :help").await;
+    irc.send("PRIVMSG *mimid :help").await;
     let answers = irc.sync().await;
     assert!(!answers.is_empty());
     for m in &answers {
         assert_eq!(
             (m.source.as_str(), m.command.as_str()),
-            (format!("mimid!mimid@{SERVER}").as_str(), "NOTICE")
+            (format!("*mimid!mimid@{SERVER}").as_str(), "NOTICE")
         );
     }
     // The help says what user@domain stands for (§7.15).
@@ -657,10 +658,11 @@ async fn registration_queries_and_refusals() {
         "{answers:#?}"
     );
     // ISON and USERHOST.
-    irc.send(&format!("ISON {ALICE_NICK} MIMID nobody-x")).await;
+    irc.send(&format!("ISON {ALICE_NICK} *MIMID mimid nobody-x"))
+        .await;
     irc.send(&format!("USERHOST {ALICE_NICK}")).await;
     let answers = irc.sync().await;
-    assert_eq!(answers[0].text(), format!("{ALICE_NICK} mimid"));
+    assert_eq!(answers[0].text(), format!("{ALICE_NICK} *mimid"));
     assert_eq!(answers[1].text(), format!("{ALICE_NICK}=+alice@a.example"));
 
     // QUIT: ERROR first, then the end.
@@ -947,7 +949,7 @@ async fn invites_and_consent_from_irc() {
     host_and_invite(&mut a, &format!("INVITE {BOB} #one")).await;
     let pending = invited(&mut b).await;
     assert_eq!(pending, "#one");
-    b.send("PRIVMSG mimid :invites").await;
+    b.send("PRIVMSG *mimid :invites").await;
     let listed = b.until_command("NOTICE").await;
     assert!(
         listed.text().contains("JOIN #one or JOIN &invite-"),
@@ -964,9 +966,9 @@ async fn invites_and_consent_from_irc() {
 
     // allow, by user@domain (§7.15): the next invite is joined without
     // asking. The domain's case does not matter; the user part's is kept.
-    b.send("PRIVMSG mimid :allow alice@A.Example").await;
+    b.send("PRIVMSG *mimid :allow alice@A.Example").await;
     let allowed = b.until_command("NOTICE").await;
-    assert_eq!(allowed.source, format!("mimid!mimid@{SERVER}"));
+    assert_eq!(allowed.source, format!("*mimid!mimid@{SERVER}"));
     assert!(
         allowed.text().starts_with(&format!("allowed {ALICE}")),
         "{}",
@@ -980,7 +982,7 @@ async fn invites_and_consent_from_irc() {
 
     // deny (by URI): consent is revoked, so alice can no longer fetch
     // bob's KeyPackages to invite him.
-    b.send(&format!("PRIVMSG mimid :deny {ALICE}")).await;
+    b.send(&format!("PRIVMSG *mimid :deny {ALICE}")).await;
     let denied = b.until_command("NOTICE").await;
     assert!(
         denied.text().starts_with(&format!("denied {ALICE}")),
@@ -1003,7 +1005,7 @@ async fn invites_and_consent_from_irc() {
     // devices and forget-device (bead mimid-e64f.23): bob's one device is
     // this one, and it cannot be forgotten from itself; an unknown id is
     // refused too.
-    b.send("PRIVMSG mimid :devices").await;
+    b.send("PRIVMSG *mimid :devices").await;
     let devices = b.until_command("NOTICE").await;
     assert!(
         devices.text().starts_with("device ") && devices.text().ends_with(" (this device)"),
@@ -1012,7 +1014,7 @@ async fn invites_and_consent_from_irc() {
     );
     let id = devices.text().split(' ').nth(1).unwrap().to_owned();
     for target in [id.as_str(), "nope"] {
-        b.send(&format!("PRIVMSG mimid :forget-device {target}"))
+        b.send(&format!("PRIVMSG *mimid :forget-device {target}"))
             .await;
         let refused = b.until_command("NOTICE").await;
         assert!(
@@ -1485,7 +1487,7 @@ async fn until_gone(store: &Store, body: &str) {
 /// The service's next NOTICE to the user.
 async fn service_says(irc: &mut Irc) -> String {
     irc.until("the service's NOTICE", |m| {
-        m.command == "NOTICE" && m.source.starts_with("mimid!")
+        m.command == "NOTICE" && m.source.starts_with("*mimid!")
     })
     .await
     .text()
@@ -1987,7 +1989,7 @@ async fn list_and_who_take_their_parameters() {
         .map(|m| m.params[5].as_str())
         .collect();
     nicks.sort_unstable();
-    assert_eq!(nicks, [ALICE_NICK, "bob-far", "mimid"], "{said:#?}");
+    assert_eq!(nicks, ["*mimid", ALICE_NICK, "bob-far"], "{said:#?}");
     assert_eq!(numerics(&said, "315").len(), 1, "{said:#?}");
 
     // A mask over nicks, and one that matches nobody.
@@ -1995,7 +1997,8 @@ async fn list_and_who_take_their_parameters() {
         ("WHO bob*", vec!["bob-far"]),
         ("WHO *-far", vec!["bob-far"]),
         ("WHO ali*", vec![ALICE_NICK]),
-        ("WHO mim?d", vec!["mimid"]),
+        ("WHO ?mim?d", vec!["*mimid"]),
+        ("WHO mim?d", vec![]),
         ("WHO ?ob-far", vec!["bob-far"]),
         ("WHO zoe*", vec![]),
     ] {
@@ -2609,7 +2612,76 @@ async fn operator_verbs_are_refused_with_their_own_numerics() {
     alice.stop().await;
 }
 
-/// Mark 2026-11-22: the service's commands reach it both as `/msg mimid
+/// Decision mimid-1wgh.224: the service is `*mimid!mimid@<server>`, and
+/// `mimid` is a nick like any other, so a message to it is 401 while no
+/// one holds it. A clean break: no alias, and WHOIS and MONITOR treat
+/// `mimid` as they treat any unknown nick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_service_is_star_mimid_and_mimid_is_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let addr = alice.irc.unwrap();
+    let token = alice.token();
+    let (mut a, _) = Irc::register(addr, &token, ALICE_NICK, &ALL_CAPS).await;
+
+    a.send("PRIVMSG *mimid :help").await;
+    let answers = a.sync().await;
+    assert!(!answers.is_empty());
+    for m in &answers {
+        assert_eq!(
+            (m.source.as_str(), m.command.as_str()),
+            (format!("*mimid!mimid@{SERVER}").as_str(), "NOTICE"),
+            "{}",
+            m.raw
+        );
+    }
+    assert_eq!(answers[0].text(), "mimid service commands:", "{answers:#?}");
+
+    a.send("PRIVMSG mimid :help").await;
+    let answers = a.sync().await;
+    let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
+    assert_eq!(codes, ["401"], "{answers:#?}");
+    assert_eq!(answers[0].params[1], "mimid");
+
+    a.send("WHOIS mimid").await;
+    let answers = a.sync().await;
+    let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
+    assert_eq!(codes, ["401", "318"], "{answers:#?}");
+    a.send("WHOIS *mimid").await;
+    let answers = a.sync().await;
+    let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
+    assert_eq!(codes, ["311", "312", "335", "318"], "{answers:#?}");
+    assert_eq!(answers[0].params[1..4], ["*mimid", "mimid", SERVER]);
+
+    // WHO of the exact nick is the service alone, with the bot flag,
+    // and not a mask that also matches a person ending in `mimid`.
+    a.send("WHO *mimid").await;
+    let answers = a.sync().await;
+    let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
+    assert_eq!(codes, ["352", "315"], "{answers:#?}");
+    assert_eq!(
+        answers[0].params[2..7],
+        ["mimid", SERVER, SERVER, "*mimid", "HB"]
+    );
+
+    a.send("MONITOR + mimid,*mimid").await;
+    let answers = a.sync().await;
+    let online: Vec<&Msg> = numerics(&answers, "730");
+    let offline: Vec<&Msg> = numerics(&answers, "731");
+    assert_eq!(online.len(), 1, "{answers:#?}");
+    assert_eq!(online[0].text(), format!("*mimid!mimid@{SERVER}"));
+    assert_eq!(offline.len(), 1, "{answers:#?}");
+    assert_eq!(offline[0].text(), "mimid");
+
+    a.send("ISON *mimid mimid").await;
+    let answers = a.sync().await;
+    assert_eq!(answers[0].text(), "*mimid", "{answers:#?}");
+
+    alice.stop().await;
+}
+
+/// Mark 2026-11-22: the service's commands reach it both as `/msg *mimid
 /// <command>` and as the raw `MIMID <command>` verb, and the new
 /// commands answer. The service nick stays the documented path, so both
 /// must give the same answer for the same command.
@@ -2623,7 +2695,7 @@ async fn the_service_answers_the_nick_and_the_raw_verb() {
     let (mut a, _) = Irc::register(addr, &token, ALICE_NICK, &ALL_CAPS).await;
 
     // The same command, both ways, gives the same first line.
-    a.send("PRIVMSG mimid :version").await;
+    a.send("PRIVMSG *mimid :version").await;
     let by_nick = service_says(&mut a).await;
     a.send("MIMID version").await;
     let by_verb = service_says(&mut a).await;
@@ -2717,9 +2789,9 @@ async fn the_service_answers_the_nick_and_the_raw_verb() {
 }
 
 /// Disappearing messages from IRC (docs/design/agent-frontends.md §7.21,
-/// §7.22): `/msg mimid burn` sends a burn-on-read message, which bob's
+/// §7.22): `/msg *mimid burn` sends a burn-on-read message, which bob's
 /// daemon deletes once his IRC client got it, alice's copy staying; a
-/// message with no rule stays; `/msg mimid expire` sets bob's local
+/// message with no rule stays; `/msg *mimid expire` sets bob's local
 /// policy for the room, which deletes his copies only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn burn_and_expire_from_irc() {
@@ -2740,7 +2812,7 @@ async fn burn_and_expire_from_irc() {
     };
     a.send("PRIVMSG #lobby :stays").await;
     b.until("a plain line", shown("stays")).await;
-    a.send("PRIVMSG mimid :burn #lobby  secret  words").await;
+    a.send("PRIVMSG *mimid :burn #lobby  secret  words").await;
     b.until("the burn line", shown("secret  words")).await;
     until_gone(&bob.store, "secret  words").await;
     // The sender's record is written when its send is answered, which on
@@ -2755,9 +2827,9 @@ async fn burn_and_expire_from_irc() {
         "the sender's copy stays"
     );
     assert!(holds(&bob.store, "stays"));
-    a.send("PRIVMSG mimid :burn #nowhere x").await;
+    a.send("PRIVMSG *mimid :burn #nowhere x").await;
     assert!(service_says(&mut a).await.contains("no such channel"));
-    a.send("PRIVMSG mimid :burn #lobby").await;
+    a.send("PRIVMSG *mimid :burn #lobby").await;
     assert!(service_says(&mut a).await.starts_with("usage"));
 
     let room = bob
@@ -2766,11 +2838,11 @@ async fn burn_and_expire_from_irc() {
         .room_of_uri(&alice.store.state().rooms.values().next().unwrap().uri)
         .cloned()
         .unwrap();
-    b.send("PRIVMSG mimid :expire #lobby").await;
+    b.send("PRIVMSG *mimid :expire #lobby").await;
     assert_eq!(service_says(&mut b).await, "#lobby: messages are kept");
-    b.send("PRIVMSG mimid :expire #lobby soon").await;
+    b.send("PRIVMSG *mimid :expire #lobby soon").await;
     assert!(service_says(&mut b).await.contains("is no duration"));
-    b.send("PRIVMSG mimid :expire #lobby 2s").await;
+    b.send("PRIVMSG *mimid :expire #lobby 2s").await;
     assert!(
         service_says(&mut b)
             .await
@@ -2786,7 +2858,7 @@ async fn burn_and_expire_from_irc() {
     b.until("the short-lived line", shown("short-lived")).await;
     until_gone(&bob.store, "short-lived").await;
     assert!(holds(&alice.store, "short-lived") && holds(&alice.store, "stays"));
-    b.send("PRIVMSG mimid :expire #lobby off").await;
+    b.send("PRIVMSG *mimid :expire #lobby off").await;
     assert_eq!(service_says(&mut b).await, "#lobby: messages are kept");
     assert_eq!(bob.store.state().rooms[&room].message_expiry_seconds, None);
 
@@ -2962,7 +3034,7 @@ async fn admin_answers_with_the_agents_own_facts() {
         "ADMIN MIMID.INVALID",
         "ADMIN :",
         &format!("ADMIN {ALICE_NICK}"),
-        "ADMIN mimid",
+        "ADMIN *mimid",
     ] {
         irc.send(line).await;
         let answer = irc.sync().await;
@@ -3278,20 +3350,20 @@ async fn monitor_answers_the_list_and_its_bound() {
 
     // The user's own nick and the service are reachable; a nick this run
     // has not given is not. 730 carries the hostmask, 731 the bare nick.
-    irc.send(&format!("MONITOR + {ALICE_NICK},mimid,nobody-x"))
+    irc.send(&format!("MONITOR + {ALICE_NICK},*mimid,nobody-x"))
         .await;
     let answers = irc.sync().await;
     let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
     assert_eq!(codes, ["730", "731"], "{answers:#?}");
     assert_eq!(
         answers[0].params,
-        [ALICE_NICK, &format!("{ALICE_MASK},mimid!mimid@{SERVER}")]
+        [ALICE_NICK, &format!("{ALICE_MASK},*mimid!mimid@{SERVER}")]
     );
     assert_eq!(answers[1].params, [ALICE_NICK, "nobody-x"]);
 
     // Already monitored: not added again, and not reported again
     // (ircv3-monitor.md:72-73), under either spelling.
-    irc.send(&format!("MONITOR + {},MIMID", ALICE_NICK.to_uppercase()))
+    irc.send(&format!("MONITOR + {},*MIMID", ALICE_NICK.to_uppercase()))
         .await;
     assert!(irc.sync().await.is_empty());
 
@@ -3303,7 +3375,7 @@ async fn monitor_answers_the_list_and_its_bound() {
     assert_eq!(codes, ["732", "733"], "{answers:#?}");
     assert_eq!(
         answers[0].params,
-        [ALICE_NICK, &format!("{ALICE_NICK},mimid,nobody-x")]
+        [ALICE_NICK, &format!("*mimid,{ALICE_NICK},nobody-x")]
     );
     assert_eq!(answers[1].params, [ALICE_NICK, "End of MONITOR list"]);
 
@@ -3320,7 +3392,7 @@ async fn monitor_answers_the_list_and_its_bound() {
     let answers = irc.sync().await;
     assert_eq!(
         answers[0].params,
-        [ALICE_NICK, &format!("{ALICE_NICK},mimid")]
+        [ALICE_NICK, &format!("*mimid,{ALICE_NICK}")]
     );
 
     // `C` answers nothing, and then L is 733 alone: there is no target
@@ -3351,6 +3423,8 @@ async fn monitor_answers_the_list_and_its_bound() {
             "Target is not a nick here",
         ),
         ("MONITOR + 9bob", "9bob", "Target is not a nick here"),
+        // Decision mimid-1wgh.224: `*mimid` is the one name with a `*`.
+        ("MONITOR + foo*bar", "foo*bar", "Target is not a nick here"),
     ] {
         irc.send(sent).await;
         let answers = irc.sync().await;
@@ -3497,7 +3571,7 @@ async fn monitor_reports_reachability_not_participation() {
     assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
 
     // The kick removes his devices and leaves him a participant.
-    a.send(&format!("PRIVMSG mimid :kick #lobby {BOB_NICK}"))
+    a.send(&format!("PRIVMSG *mimid :kick #lobby {BOB_NICK}"))
         .await;
     let offline = a.until_command("731").await;
     assert_eq!(offline.params, [ALICE_NICK, BOB_NICK]);
@@ -3642,7 +3716,7 @@ async fn service_remove_matches_kick_and_refusals() {
         .await;
     assert!(refused.text().contains(ALICE_NICK), "{}", refused.raw);
     for command in ["remove", "kick"] {
-        b.send(&format!("PRIVMSG mimid :{command} #lobby {ALICE_NICK}"))
+        b.send(&format!("PRIVMSG *mimid :{command} #lobby {ALICE_NICK}"))
             .await;
         let said = service_says(&mut b).await;
         assert!(said.contains("failed"), "{command}: {said}");
@@ -3664,15 +3738,15 @@ async fn service_remove_matches_kick_and_refusals() {
     let m = a.until_command("461").await;
     assert_eq!(m.params[1], "KICK");
     for command in ["remove", "kick"] {
-        a.send(&format!("PRIVMSG mimid :{command} #nowhere {BOB_NICK}"))
+        a.send(&format!("PRIVMSG *mimid :{command} #nowhere {BOB_NICK}"))
             .await;
         let said = service_says(&mut a).await;
         assert!(said.contains("no such channel"), "{command}: {said}");
-        a.send(&format!("PRIVMSG mimid :{command} #lobby nobody-here"))
+        a.send(&format!("PRIVMSG *mimid :{command} #lobby nobody-here"))
             .await;
         let said = service_says(&mut a).await;
         assert!(said.contains("is no nick here"), "{command}: {said}");
-        a.send(&format!("PRIVMSG mimid :{command} #lobby")).await;
+        a.send(&format!("PRIVMSG *mimid :{command} #lobby")).await;
         let said = service_says(&mut a).await;
         assert!(said.starts_with(&format!("usage: {command} ")), "{said}");
     }
@@ -3680,7 +3754,7 @@ async fn service_remove_matches_kick_and_refusals() {
     assert!(names.iter().any(|n| n == BOB_NICK), "{names:?}");
 
     // alice, the room's admin, removes bob through the service: as KICK.
-    a.send(&format!("PRIVMSG mimid :remove #lobby {BOB_NICK} spam"))
+    a.send(&format!("PRIVMSG *mimid :remove #lobby {BOB_NICK} spam"))
         .await;
     let said = service_says(&mut a).await;
     assert!(said.contains("removed"), "{said}");

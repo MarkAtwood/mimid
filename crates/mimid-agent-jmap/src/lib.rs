@@ -205,7 +205,7 @@
 //!   write in the system Chat, whose commands do it (bead mimid-7n7n.33):
 //!   `identity <user>`, and the `accept` or `devices` line where one
 //!   applies, the user as `name@domain` where that stands for the URI.
-//!   IRC names its `/msg mimid` lines instead. A Message does not say
+//!   IRC names its `/msg *mimid` lines instead. A Message does not say
 //!   how far its sender's device is trusted, and devices are not shown:
 //!   that needs jmap-chat-spec text (bead mimid-7n7n.10.9). INVENTED,
 //!   NOT FROM SPEC: the paragraph.

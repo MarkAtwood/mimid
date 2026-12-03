@@ -80,7 +80,10 @@ use mimid_agent_store::record::Key;
 
 use crate::conn::{Session, VERSION, one_line};
 use crate::line::{Line, Out, echoed};
-use crate::names::{Held, SERVICE_NICK, fold, is_channel_name, parse_user_address, parse_user_uri};
+use crate::names::{
+    Held, SERVICE_NICK, SERVICE_USER, fold, is_channel_name, is_service_nick, parse_user_address,
+    parse_user_uri,
+};
 use crate::render::server_time;
 
 /// The message a line replies to: `+draft/reply`, or `+reply`, which
@@ -650,7 +653,7 @@ impl Session {
             "WEBPUSH" => self.webpush(line),
             // Mark 2026-11-22: the service's commands as a raw verb too,
             // for `/quote MIMID <command>` and for scripts, dispatching
-            // to the same handler as `/msg mimid <command>`. The service
+            // to the same handler as `/msg *mimid <command>`. The service
             // nick stays the documented path, since its NOTICE replies
             // land in a query window a client renders and logs, which
             // `password add` depends on (it shows a secret once).
@@ -674,8 +677,8 @@ impl Session {
             // The only difference is that the recipient MUST be a
             // service. This is the only way for a text message to be
             // delivered to a service." mimid has one service, the
-            // `mimid` nick, so this is the RFC's own verb for the
-            // surface that `PRIVMSG mimid` and the `MIMID` verb already
+            // `*mimid` nick, so this is the RFC's own verb for the
+            // surface that `PRIVMSG *mimid` and the `MIMID` verb already
             // carry, and it dispatches to the same handler.
             "SQUERY" => {
                 let (Some(target), Some(text)) = (line.param(0), line.param(1)) else {
@@ -706,7 +709,7 @@ impl Session {
             "SERVLIST" => {
                 let mask = line.param(0).unwrap_or("*");
                 let kind = line.param(1).unwrap_or("0");
-                if (mask == "*" || fold(mask) == SERVICE_NICK) && kind == "0" {
+                if (mask == "*" || is_service_nick(mask)) && kind == "0" {
                     let server = self.shared.server.clone();
                     self.numeric(
                         "234",
@@ -882,10 +885,10 @@ impl Session {
                 let lines = [
                     format!("mimid {VERSION}: an agent for IETF MIMI over MLS, not an IRC network."),
                     "Channels are MIMI rooms and nicks are the identities in them.".to_owned(),
-                    "Only this user connects here, from as many clients as they like. Every                      other nick is a contact this agent renders, and cannot connect."
+                    "Only this user connects here, from as many clients as they like. Every other nick is a contact this agent renders, and cannot connect."
                         .to_owned(),
                     format!(
-                        "What IRC has no verb for is at the {SERVICE_NICK} nick:                          /msg {SERVICE_NICK} help"
+                        "What IRC has no verb for is at the {SERVICE_NICK} nick: /msg {SERVICE_NICK} help"
                     ),
                 ];
                 for text in &lines {
@@ -905,7 +908,7 @@ impl Session {
             // explains, and nothing else would lead someone who typed
             // /help to a service surface of twenty-odd commands they
             // had no way to discover. The text is `crate::service`'s
-            // HELP, so `/help` and `/msg mimid help` cannot drift.
+            // HELP, so `/help` and `/msg *mimid help` cannot drift.
             "HELP" => {
                 let subject = line.param(0).unwrap_or("").to_owned();
                 let whole = subject.is_empty() || subject.eq_ignore_ascii_case(SERVICE_NICK);
@@ -1337,7 +1340,7 @@ impl Session {
                         let answer = self.service_ctcp(ctcp);
                         let me = self.me();
                         let out = Out::new(
-                            &format!("{SERVICE_NICK}!{SERVICE_NICK}@{}", self.shared.server),
+                            &self.service_mask(),
                             "NOTICE",
                             vec![me.nick, format!("\x01{answer}\x01")],
                         );
@@ -1903,20 +1906,7 @@ impl Session {
             self.who_reply(&channel, &who, op);
         }
         if mask_matches(mask, SERVICE_NICK) {
-            let server = self.shared.server.clone();
-            let flags = format!("H{}", crate::names::BOT_MODE);
-            self.numeric(
-                "352",
-                &[
-                    "*",
-                    SERVICE_NICK,
-                    &server,
-                    &server,
-                    SERVICE_NICK,
-                    &flags,
-                    "0 the mimid service",
-                ],
-            );
+            self.who_service();
         }
     }
 
@@ -1950,7 +1940,7 @@ impl Session {
     /// as its only user mode, so every user is invisible and the visible
     /// set is exactly the members of the channels this connection shows.
     /// The service is in no channel and is listed anyway when the mask
-    /// matches its nick, since an exact `WHO mimid` already answers.
+    /// matches its nick, since an exact `WHO *mimid` already answers.
     ///
     /// Bounded by [`MAX_WHO_MATCHES`], because a mask walks every
     /// channel at once where a channel's own WHO is bounded by that one
@@ -1964,6 +1954,12 @@ impl Session {
                     self.who_reply(&shown.channel, who, *op);
                 }
             }
+        } else if is_service_nick(&mask) {
+            // The service's nick has a `*` in it (decision
+            // mimid-1wgh.224), so it is taken as the exact nick it is
+            // before it could be read as a mask, which would also list
+            // every person whose nick ends in `mimid`.
+            self.who_service();
         } else if mask.contains(['*', '?']) {
             self.who_matching(&mask);
         } else {
@@ -1972,32 +1968,34 @@ impl Session {
                     let who = self.shared.names().identity(&uri);
                     self.who_reply("*", &who, false);
                 }
-                // The service answered nothing here before, so `WHO
-                // mimid` was a 315 and no reply at all. ircv3-bot-mode.md
-                // puts the `BOT` token's character in a bot's flags
-                // "alongside H|G", which is what the reply is for: a
-                // client that asks who this nick is learns it is a bot
-                // rather than a user who happens never to speak first.
-                Who::Service => {
-                    let server = self.shared.server.clone();
-                    let flags = format!("H{}", crate::names::BOT_MODE);
-                    self.numeric(
-                        "352",
-                        &[
-                            "*",
-                            SERVICE_NICK,
-                            &server,
-                            &server,
-                            SERVICE_NICK,
-                            &flags,
-                            "0 the mimid service",
-                        ],
-                    );
-                }
+                Who::Service => self.who_service(),
                 Who::Unknown => {}
             }
         }
         self.numeric("315", &[&mask, "End of /WHO list"]);
+    }
+
+    /// The service's 352. The service answered nothing here once, so
+    /// `WHO` of its nick was a 315 and no reply at all.
+    /// ircv3-bot-mode.md puts the `BOT` token's character in a bot's
+    /// flags "alongside H|G", which is what the reply is for: a client
+    /// that asks who this nick is learns it is a bot rather than a user
+    /// who happens never to speak first.
+    fn who_service(&mut self) {
+        let server = self.shared.server.clone();
+        let flags = format!("H{}", crate::names::BOT_MODE);
+        self.numeric(
+            "352",
+            &[
+                "*",
+                SERVICE_USER,
+                &server,
+                &server,
+                SERVICE_NICK,
+                &flags,
+                "0 the mimid service",
+            ],
+        );
     }
 
     /// Tells the user that their CTCP to `target` was not sent
@@ -2186,10 +2184,10 @@ impl Session {
                     "311",
                     &[
                         SERVICE_NICK,
-                        SERVICE_NICK,
+                        SERVICE_USER,
                         &server,
                         "*",
-                        "the mimid service: /msg mimid help",
+                        "the mimid service: /msg *mimid help",
                     ],
                 );
                 self.numeric("312", &[SERVICE_NICK, &server, "mimid-agent"]);
@@ -2827,7 +2825,7 @@ impl Session {
                 }
                 Who::Service => {
                     replies.push(format!(
-                        "{SERVICE_NICK}=+{SERVICE_NICK}@{}",
+                        "{SERVICE_NICK}=+{SERVICE_USER}@{}",
                         self.shared.server
                     ));
                 }
@@ -3022,7 +3020,7 @@ impl Session {
         let server = &self.shared.server;
         target == "*"
             || target.eq_ignore_ascii_case(server)
-            || fold(target) == SERVICE_NICK
+            || is_service_nick(target)
             || fold(target) == fold(&self.me().nick)
             || self.shared.names().user_of(target).is_some()
     }

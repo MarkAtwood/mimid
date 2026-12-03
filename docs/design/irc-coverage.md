@@ -200,7 +200,7 @@ and says nothing about declining to relay.
 
 | Piece | Provenance | How it works |
 |---|---|---|
-| the agent offers an attachment | `ircdocs-dcc.md` "DCC SEND" | `/msg mimid dcc <channel> <msgid> [<n>]` listens on loopback and sends `DCC SEND <name> <host> <port>`; the bytes are read from the blob store only when the client accepts |
+| the agent offers an attachment | `ircdocs-dcc.md` "DCC SEND" | `/msg *mimid dcc <channel> <msgid> [<n>]` listens on loopback and sends `DCC SEND <name> <host> <port>`; the bytes are read from the blob store only when the client accepts |
 | a client offers a file | the same | `DCC SEND` to a channel or contact becomes an attachment; the address must be this connection's own peer or loopback, so nothing dials an address a message named |
 | the size bound | `blobs::MAX_ATTACHMENT_LEN` | the blob's size on disk is checked, not the sender's claim; an inbound transfer is read to `limit + 1` octets and refused past it |
 | `XDCC LIST`/`INFO`/`SEND` | practice, in no registry | a room's attachments as a numbered pack list, per connection, newest first, bounded |
@@ -224,7 +224,7 @@ notified as an empty value (decision `mimid-1wgh.171`).
 
 ## The service nick
 
-What IRC has no verb for reaches `/msg mimid` (epic `mimid-1wgh.138`):
+What IRC has no verb for reaches `/msg *mimid` (epic `mimid-1wgh.138`):
 `accept`, `allow`, `deny`, `burn`, `call`, `dcc`, `devices`, `expire`,
 `forget-device`, `help`, `identity`, `invites`, `link`, `password`,
 `passwords`, `report`, `rooms`, `sync`, `tailnet`, `unverify`, `verify`,
