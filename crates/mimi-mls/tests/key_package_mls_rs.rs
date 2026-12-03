@@ -200,8 +200,9 @@ fn check_common(kind: KeyPackageKind) -> (KeyPackage, mls_rs::group::Member) {
 
 /// mls-extensions-11 §4.6 and §5: the LeafNode's app_data_dictionary holds
 /// an app_components entry listing mimid's built-in components,
-/// last_resort_key_package, frank_aad and the MIMI components 0x0021 to
-/// 0x0029, and a GREASE id (decision mimid-krmn.12); a safe_aad entry
+/// last_resort_key_package, frank_aad, the MIMI components 0x0021 to
+/// 0x0029 and mimid's call_room 0xf022 (decision mimid-1wgh.205), and a
+/// GREASE id (decision mimid-krmn.12); a safe_aad entry
 /// listing the supported Safe AAD components, frank_aad (protocol-07
 /// §5.4.1, decision mimid-1wgh.4.52), and a GREASE id (decision
 /// mimid-1wgh.4.45); and one GREASE component with empty data. The three
@@ -216,20 +217,20 @@ fn check_leaf_app_data_dictionary(leaf_extensions: &ExtensionList) {
     // app_components (0x0001) and safe_aad (0x0002) are not listed: their
     // support is implied (mls-extensions-11 §5; decision
     // mimid-krmn.6).
-    assert_eq!(data.len(), 40, "leaf dictionary: {data:02x?}");
-    let listed_grease = u16::from_be_bytes([data[27], data[28]]);
-    let safe_aad_grease = u16::from_be_bytes([data[35], data[36]]);
-    let component_grease = u16::from_be_bytes([data[37], data[38]]);
+    assert_eq!(data.len(), 42, "leaf dictionary: {data:02x?}");
+    let listed_grease = u16::from_be_bytes([data[29], data[30]]);
+    let safe_aad_grease = u16::from_be_bytes([data[37], data[38]]);
+    let component_grease = u16::from_be_bytes([data[39], data[40]]);
     assert!(is_component_grease(listed_grease), "{listed_grease:#06x}");
     // mls-extensions-11 §5.2: one GREASE id across all three places.
     assert_eq!(safe_aad_grease, listed_grease, "safe_aad GREASE");
     assert_eq!(component_grease, listed_grease, "dictionary GREASE");
     let [g_hi, g_lo] = listed_grease.to_be_bytes();
     let expected = [
-        0x27, // component_data<V>: 39 bytes follow
+        0x29, // component_data<V>: 41 bytes follow
         0x00, 0x01, // ComponentData.component_id = app_components
-        0x19, // ComponentData.data<V>: 25 bytes (a ComponentsList)
-        0x18, //   ComponentsList.component_ids<V>: 24 bytes
+        0x1b, // ComponentData.data<V>: 27 bytes (a ComponentsList)
+        0x1a, //   ComponentsList.component_ids<V>: 26 bytes
         0x00, 0x04, //   ComponentID = last_resort_key_package
         0x00, 0x20, //   ComponentID = frank_aad (protocol-07 §10.1)
         0x00, 0x21, //   ComponentID = franking_agent (protocol-07 §10)
@@ -241,6 +242,7 @@ fn check_leaf_app_data_dictionary(leaf_extensions: &ExtensionList) {
         0x00, 0x27, //   ComponentID = base_room_policy
         0x00, 0x28, //   ComponentID = status_notification_policy
         0x00, 0x29, //   ComponentID = join_link_policy
+        0xf0, 0x22, //   ComponentID = call_room (decision mimid-1wgh.205)
         g_hi, g_lo, //   ComponentID = GREASE
         0x00, 0x02, // ComponentData.component_id = safe_aad
         0x05, // ComponentData.data<V>: 5 bytes (a ComponentsList)
@@ -406,20 +408,20 @@ fn declared_extra_components_are_listed_in_the_leaf() {
         .get(APP_DATA_DICTIONARY)
         .expect("LeafNode app_data_dictionary")
         .extension_data;
-    assert_eq!(data.len(), 44, "leaf dictionary: {data:02x?}");
-    let listed_grease = u16::from_be_bytes([data[31], data[32]]);
-    let safe_aad_grease = u16::from_be_bytes([data[39], data[40]]);
-    let component_grease = u16::from_be_bytes([data[41], data[42]]);
+    assert_eq!(data.len(), 46, "leaf dictionary: {data:02x?}");
+    let listed_grease = u16::from_be_bytes([data[33], data[34]]);
+    let safe_aad_grease = u16::from_be_bytes([data[41], data[42]]);
+    let component_grease = u16::from_be_bytes([data[43], data[44]]);
     assert!(is_component_grease(listed_grease), "{listed_grease:#06x}");
     // mls-extensions-11 §5.2: one GREASE id across all three places.
     assert_eq!(safe_aad_grease, listed_grease, "safe_aad GREASE");
     assert_eq!(component_grease, listed_grease, "dictionary GREASE");
     let [g_hi, g_lo] = listed_grease.to_be_bytes();
     let expected = [
-        0x2b, // component_data<V>: 43 bytes follow
+        0x2d, // component_data<V>: 45 bytes follow
         0x00, 0x01, // ComponentData.component_id = app_components
-        0x1d, // ComponentData.data<V>: 29 bytes (a ComponentsList)
-        0x1c, //   ComponentsList.component_ids<V>: 28 bytes
+        0x1f, // ComponentData.data<V>: 31 bytes (a ComponentsList)
+        0x1e, //   ComponentsList.component_ids<V>: 30 bytes
         0x00, 0x04, //   ComponentID = last_resort_key_package
         0x00, 0x20, //   ComponentID = frank_aad
         0x00, 0x21, //   ComponentID = franking_agent
@@ -431,6 +433,7 @@ fn declared_extra_components_are_listed_in_the_leaf() {
         0x00, 0x27, //   ComponentID = base_room_policy
         0x00, 0x28, //   ComponentID = status_notification_policy
         0x00, 0x29, //   ComponentID = join_link_policy
+        0xf0, 0x22, //   ComponentID = call_room
         0x01, 0x00, //   ComponentID = declared extra 0x0100
         0x80, 0x01, //   ComponentID = declared extra 0x8001
         g_hi, g_lo, //   ComponentID = GREASE

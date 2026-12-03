@@ -103,6 +103,7 @@ fn state() -> State {
         message_expiry_seconds: Some(86_400),
         direct: true,
         parent: None,
+        call: false,
         ext: BTreeMap::from([("jmap".to_owned(), json!({"members": [], "unreadCount": 3}))]),
     });
     state.insert_person(Person {

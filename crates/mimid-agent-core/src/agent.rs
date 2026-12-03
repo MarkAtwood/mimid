@@ -22,7 +22,7 @@ use mimi_mls::wire::{
 };
 use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{
-    FRANK_AAD, FRANKING_AGENT, MEDIA_KEYS, PARTICIPANT_LIST, ROOM_METADATA,
+    CALL_ROOM, FRANK_AAD, FRANKING_AGENT, MEDIA_KEYS, PARTICIPANT_LIST, ROOM_METADATA,
 };
 use mimi_protocol::{
     AbuseReport, AbuseType, AbusiveMessage, ClientKeyMaterial, FanoutEvent, FanoutMessage, Frank,
@@ -171,7 +171,17 @@ pub struct HostOptions {
     /// parent room", and a hub that does not host the parent cannot check
     /// the subset rule, so mimid's refuses to host the room at all.
     /// Not with `open`, which has no room policy to put it in.
+    ///
+    /// A parent-dependent room is not thereby a call: that is what
+    /// [`HostOptions::call`] says.
     pub parent: Option<String>,
+    /// A call's own room: the room carries the `call_room` component
+    /// (`mimi_protocol::component_id::CALL_ROOM`, INVENTED, NOT FROM
+    /// SPEC; decision mimid-1wgh.205), which is how an invitee tells a
+    /// call from any other parent-dependent room
+    /// ([`InviteDetails::call`], [`Agent::is_call_room`]). Only with
+    /// [`HostOptions::parent`]: a call belongs to a chat.
+    pub call: bool,
 }
 
 impl HostOptions {
@@ -185,16 +195,28 @@ impl HostOptions {
             roles: None,
             direct: false,
             parent: None,
+            call: false,
         }
     }
 
     /// A parent-dependent room ([`HostOptions::parent`]) named `name`,
-    /// whose parent is the room `parent`: a call room over a chat, for
-    /// instance. Otherwise as [`HostOptions::named`].
+    /// whose parent is the room `parent`: a sub-room of a chat. Not a
+    /// call; [`HostOptions::call_in`] makes those. Otherwise as
+    /// [`HostOptions::named`].
     pub fn child_of(parent: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             parent: Some(parent.into()),
             ..Self::named(name)
+        }
+    }
+
+    /// A call's own room ([`HostOptions::call`]) under the chat
+    /// `parent`, unnamed: a [`HostOptions::child_of`] room that carries
+    /// the call marker.
+    pub fn call_in(parent: impl Into<String>) -> Self {
+        Self {
+            call: true,
+            ..Self::child_of(parent, "")
         }
     }
 
@@ -281,13 +303,20 @@ pub struct InviteDetails {
     /// [`Agent::parent_room`] reads after joining.
     ///
     /// A call's own room is such a room, with the chat it belongs to as
-    /// its parent ([`HostOptions::child_of`]), which is how a caller
-    /// tells an invite to a call from an invite to a chat WITHOUT
-    /// joining it (bead mimid-1wgh.130). An embedder that holds its own
-    /// call state decides what to do with that; mimid's store joins
-    /// such an invite whatever its invite policy says, when the parent
-    /// is a room this user is in.
+    /// its parent ([`HostOptions::call_in`]), so a caller can tell an
+    /// invite to a call from an invite to a chat WITHOUT joining it
+    /// (bead mimid-1wgh.130). Any other sub-room has a parent too;
+    /// [`InviteDetails::call`] is what tells a call apart (bead
+    /// mimid-7n7n.12).
     pub parent: Option<String>,
+    /// Whether the room is a call's own room: its GroupContext carries
+    /// the `call_room` component (INVENTED, NOT FROM SPEC; decision
+    /// mimid-1wgh.205), as [`HostOptions::call`] rooms do. An embedder
+    /// that holds its own call state decides what to do with that;
+    /// mimid's store joins such an invite whatever its invite policy
+    /// says, when its parent is a room this user is in (bead
+    /// mimid-7n7n.12).
+    pub call: bool,
 }
 
 /// A decrypted application message.
@@ -1774,6 +1803,11 @@ impl Agent {
                 "a one-to-one room has a room policy; it cannot be open".to_owned(),
             ));
         }
+        if options.call && options.parent.is_none() {
+            return Err(AgentError::Invalid(
+                "a call's room is a parent-dependent room; it needs a parent".to_owned(),
+            ));
+        }
         if let Some(parent) = &options.parent {
             if options.open {
                 return Err(AgentError::Invalid(
@@ -1862,6 +1896,16 @@ impl Agent {
                 (BASE_ROOM_POLICY, encode(&base_policy(options)?)?),
             ]
         };
+        // decision mimid-1wgh.205: the call marker, empty, set once here.
+        // A GroupContext component must be required (mls-extensions-11
+        // §5), so it joins app_components too. 0xF022 sorts after every
+        // other id here, so it goes last.
+        if options.call {
+            components.push((CALL_ROOM, Vec::new()));
+            if let Some((_, list)) = components.iter_mut().find(|(id, _)| *id == APP_COMPONENTS) {
+                *list = add_component_id(list, CALL_ROOM)?;
+            }
+        }
         if options.metadata {
             let metadata = room_metadata(&room, &options.name)?;
             let at = components
@@ -2128,6 +2172,7 @@ impl Agent {
             .iter()
             .find(|i| i.number == number)
             .and_then(|i| i.room.as_deref());
+        let call = details.group.components.contains_key(&CALL_ROOM);
         Ok(InviteDetails {
             inviter: String::from_utf8_lossy(&details.sender).into_owned(),
             room: room_of_group(
@@ -2139,6 +2184,7 @@ impl Agent {
                 .and_then(|data| RoomMetaData::tls_deserialize_exact(data).ok())
                 .map(|metadata| metadata.room_name.as_str().to_owned()),
             parent,
+            call,
         })
     }
 
@@ -3717,8 +3763,8 @@ impl Agent {
     /// for any other room, one without a `base_room_policy`, or one whose
     /// policy does not decode.
     ///
-    /// A call room made by [`HostOptions::child_of`] names the chat it
-    /// belongs to here, which is how a front end tells the two apart.
+    /// A call room made by [`HostOptions::call_in`] names the chat it
+    /// belongs to here; [`Agent::is_call_room`] is what says it is a call.
     ///
     /// # Errors
     ///
@@ -3729,6 +3775,18 @@ impl Agent {
                 .then(|| base.parent_room.first().map(|uri| uri.as_str().to_owned()))
                 .flatten()
         }))
+    }
+
+    /// Whether `room` is a call's own room: its GroupContext carries the
+    /// `call_room` component ([`HostOptions::call`]; INVENTED, NOT FROM
+    /// SPEC, decision mimid-1wgh.205). A parent-dependent room without it
+    /// is an ordinary room (bead mimid-7n7n.12).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn is_call_room(&self, room: &str) -> Result<bool, AgentError> {
+        Ok(self.member(room)?.component(CALL_ROOM).is_some())
     }
 
     /// The `base_room_policy` of an active room, `None` if it has none or

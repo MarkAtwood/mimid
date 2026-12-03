@@ -68,6 +68,9 @@
 //!   SPEC (decision mimid-1wgh.60): unfranked messages in a report's
 //!   `abuse_extensions`. Only a mimid hub reads it; nothing in it can be
 //!   verified.
+//! - [`component_id::CALL_ROOM`] (0xF022), which marks a call's own room,
+//!   is INVENTED, NOT FROM SPEC (decision mimid-1wgh.205). Only mimid's
+//!   agents set or read it; a hub carries it unread.
 //! - MLS structures come from [`mimi_mls::wire`], which cannot decode a
 //!   SemiPrivateMessage. A [`HandshakeBundle`] or [`FanoutMessage`] whose
 //!   handshake is a SemiPrivateMessage, which §5.3 and §5.5 allow, is
@@ -268,6 +271,20 @@ pub mod component_id {
     /// and two implementations keying a call together must agree on it
     /// out of band.
     pub const MEDIA_KEYS: u16 = 0xf021;
+    /// `call_room`, a GroupContext component whose presence marks a
+    /// room-policy-04 §5 parent-dependent room as a call's own room. Its
+    /// data is empty. The creator sets it in the first GroupContext
+    /// (mls-extensions-11 §4.6) and nobody changes it.
+    ///
+    /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.205): a provisional
+    /// value in the private-use range 0x8000 to 0xFFFF of
+    /// mls-extensions-11 §7.5. §5 makes a call one kind of
+    /// parent-dependent room, and nothing in protocol-07 or room-policy-04
+    /// tells a call from any other (draft-atwood-mimi-calls, "Learning
+    /// That a Call Exists"). A GroupContext component is required of
+    /// every member (mls-extensions-11 §5), so a client that does not
+    /// list this one cannot join a call room.
+    pub const CALL_ROOM: u16 = 0xf022;
 }
 
 /// End-to-end protocol selector (protocol-07 §5).

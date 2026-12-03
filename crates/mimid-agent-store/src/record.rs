@@ -158,10 +158,17 @@ pub struct Room {
     /// room (room-policy-04 §5 `parent_room`; `Agent::parent_room`), read
     /// from the room's policy when the record is made. A call made by
     /// [`crate::Store::start_call`] is such a room, with the chat it was
-    /// started from as its parent, which is how a front end tells a call
-    /// from a chat.
+    /// started from as its parent; so is any other sub-room, which
+    /// [`Room::call`] tells apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// A call's own room, as [`crate::Store::start_call`] makes them: the
+    /// room carries the call marker (`Agent::is_call_room`; INVENTED, NOT
+    /// FROM SPEC, decision mimid-1wgh.205), read when the record is made.
+    /// This, not [`Room::parent`], is how a front end tells a call from a
+    /// chat (bead mimid-7n7n.12).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call: bool,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
@@ -904,16 +911,16 @@ pub struct Invite {
     /// from the Welcome before joining (`Agent::invite_details`).
     ///
     /// A call's own room is such a room, with the chat it belongs to as
-    /// its parent ([`Store::start_call`](crate::Store::start_call)).
-    /// `None` for an ordinary room, and for an invite whose Welcome
-    /// could not be read.
+    /// its parent ([`Store::start_call`](crate::Store::start_call)), and
+    /// so is any other sub-room. `None` for a room with no parent, and
+    /// for an invite whose Welcome could not be read.
     ///
-    /// [`crate::Store::sync`] joins an invite whose parent is a room
-    /// this user is in whatever the invite policy says (decision on bead
-    /// mimid-1wgh.114.16), so in practice a PENDING invite's parent is
-    /// `None`: a call's is joined before it is shown. It is not `None`
-    /// for a call room whose parent this agent is not in, which is the
-    /// case the policy still decides.
+    /// [`crate::Store::sync`] joins an invite to a CALL whose parent is a
+    /// room this user is in whatever the invite policy says (decision on
+    /// bead mimid-1wgh.114.16), so a call's invite is joined before it
+    /// is shown. Any other sub-room's invite waits under the policy (bead
+    /// mimid-7n7n.12), and so does a call's whose parent this agent is
+    /// not in.
     pub parent: Option<String>,
     /// The invite policy refused it.
     pub refused: bool,

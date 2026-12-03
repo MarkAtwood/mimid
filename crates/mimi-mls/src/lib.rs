@@ -94,8 +94,9 @@
 //!   (bead mimid-1wgh.4.73). Last-resort KeyPackages are never deleted.
 //! - The `app_components` list in each LeafNode names mimid's built-in
 //!   components, `last_resort_key_package` (0x0004), protocol-07's
-//!   `frank_aad` (0x0020) and the MIMI components 0x0021 to 0x0029, plus
-//!   any extra components the application declared with
+//!   `frank_aad` (0x0020), the MIMI components 0x0021 to 0x0029 and
+//!   mimid's own `call_room` (0xF022, INVENTED, NOT FROM SPEC; decision
+//!   mimid-1wgh.205), plus any extra components the application declared with
 //!   [`Identity::generate_with_components`] (decisions mimid-1wgh.4.52,
 //!   mimid-krmn.12), never `app_components` or
 //!   `safe_aad` themselves, whose support is implied (mls-extensions-11 §5; decision mimid-krmn.6). The `safe_aad` list

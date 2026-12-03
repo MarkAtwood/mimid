@@ -707,6 +707,7 @@ mod tests {
             message_expiry_seconds: None,
             direct: false,
             parent: None,
+            call: false,
             ext: Ext::new(),
         }
     }

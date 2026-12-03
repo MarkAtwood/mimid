@@ -3291,8 +3291,22 @@ mimid-1wgh.113.
   and a hub that does not host the parent cannot check the subset rule.
   An open room cannot be one: it has no `base_room_policy` to say it in
   (decision mimid-1wgh.52).
+- **The marker.** A parent-dependent room is not thereby a call: §5 names
+  a call as one example, and a channel under a space or a private thread
+  is another. A call's room also carries `call_room`, an empty
+  GroupContext component under private-use id 0xF022 (INVENTED, NOT FROM
+  SPEC; decision mimid-1wgh.205, open for Mark), set once at creation by
+  `HostOptions::call` / `HostOptions::call_in`. Being a GroupContext
+  component it is required of every member (mls-extensions-11 §5), so
+  every mimid leaf lists it, and a client that does not cannot join a
+  call room. A hub carries it unread. Only a room with the marker is a
+  call: shown as a VTCCall and not a Chat, given no IRC channel, and
+  joined from its parent past the invite policy. Any other
+  parent-dependent room is an ordinary room (Mark 2026-12-02, bead
+  mimid-7n7n.12).
 - **The convenience.** `Store::start_call(key, parent, among)` hosts such
-  a room under the chat `parent` and invites the others. `among` is
+  a room, with the marker, under the chat `parent` and invites the
+  others. `among` is
   `None` for everyone in the chat, which §5 allows as mimid reads it
   (decision mimid-1wgh.110: a subset, not a strict one), or a subset of
   the chat's participants. It is written over the primitive, not beside
@@ -3314,7 +3328,10 @@ mimid-1wgh.113.
   the database.
 - **The record.** `Room::parent` holds the parent's URI, read from the
   room's policy when the record is made (`Agent::parent_room`), as
-  `Room::direct` is. That is how a front end tells a call from a chat.
+  `Room::direct` is. `Room::call` says the room carries the marker
+  (`Agent::is_call_room`), and that is how a front end tells a call from
+  a chat. A record made before the marker existed has `call` false, so
+  a call room recorded then shows as an ordinary room.
 - **At the hub.** A parent-dependent room is hosted only if its parent is
   a room of this hub and its participants are a subset of the parent's,
   and a Commit that would take them outside is refused. When a user
