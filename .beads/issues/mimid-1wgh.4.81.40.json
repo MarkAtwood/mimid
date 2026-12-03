@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.4.81.40",
+  "title": "Verify did:webvh logs incrementally from a cached verified prefix",
+  "description": "did:webvh logs are append-only, and every check re-verifies the whole log (up to 1 MiB of JSON; mimi-mls didwebvh.rs:919-942, mls-didwebvh log verification), several times per leaf per room (mimid-7n7n.24). Cache the verified state keyed by (DID, entry count, hash of the last verified entry); on a longer log whose prefix matches, verify only the new entries; on a mismatch, full verification (a rewritten prefix is itself a finding). Mark 2026-12-02 (bd memory: caching immutable/append-only state). Exact invalidation, no TTL. Regression test: a log extended by one entry verifies only that entry; a log with a modified earlier entry is fully re-verified and refused. Coordinate with mimid-7n7n.24 (per-room leaf summary cache by (room, epoch)).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:27:20.504977812Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:27:20.504977812Z",
+  "labels": [
+    "feature"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.4.81.40",
+      "depends_on_id": "mimid-1wgh.4.81",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:27:20.752275072Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
