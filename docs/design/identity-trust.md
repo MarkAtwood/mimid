@@ -339,9 +339,11 @@ The pins stay in agent-core (state.rs:262-266): the invite check
 under the agent's lock, and they are draft-atwood-mls-didwebvh-credential-01
 §Reference Identifiers state, not plaintext.
 
-`State` gains `presented_scids: BTreeMap<String, String>`, the latest
-SCID that failed the pin per contact, written by `check_contacts` and by
-the invite refusal. INVENTED, NOT FROM SPEC. Without it a refused invite
+`State` gains `presented_scids`, the latest SCID that failed the pin
+per contact, written by `check_contacts` and by the invite refusal. It
+is a list, oldest first, of at most `MAX_PRESENTED_SCIDS` (256)
+contacts, past which the oldest goes; a BasicCredential presents no
+SCID, so a refused BasicCredential KeyPackage records nothing. INVENTED, NOT FROM SPEC. Without it a refused invite
 (agent.rs:2047-2050) leaves nothing to compute the new code from, since
 the contact has no leaf in any room this agent shares.
 
@@ -361,6 +363,11 @@ FROM SPEC:
   (decision mimid-1wgh.4.81.21).
 - After it, the next `check_contacts` raises no IdentityChanged for that
   SCID, and `invite` of that user goes through.
+- It returns `IdentityAccepted` (user, previous pin, accepted SCID or
+  none, `is_downgrade`), which is what the front ends warn from. It
+  emits no `Event` and writes nothing to the journal: step 5's store
+  action calls it and writes the IdentityAccepted notice from the
+  answer (bead mimid-7n7n.10.4).
 
 Accept is the SILC "Yes" (mimid-7n7n.3 §2a) and Signal's and WhatsApp's
 default path (mimid-7n7n.9 notes). It records that the user said yes,
@@ -639,7 +646,9 @@ where there is an encoding, a PROVENANCE file.
    that wants "this device is verified now" reads the Client record by
    `senderClient`.
 7. **Downgrade accept.** `accept <user> basic` could be refused outright
-   instead, leaving forget-person as the only way out.
+   instead, leaving forget-person as the only way out. Settled: allowed
+   with a warning (decision mimid-1wgh.210), built as
+   `Agent::accept_identity(user, None)` (bead mimid-7n7n.10.4).
 8. **purple-mimi.md §8.12** shows device fingerprints as "the first 8
    octets in hex, INVENTED". If this note's fingerprint is accepted, that
    note should change to it; this commit does not edit it.

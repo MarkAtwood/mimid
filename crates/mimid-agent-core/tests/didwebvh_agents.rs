@@ -591,9 +591,131 @@ async fn a_received_message_carries_its_sender_key_and_binding() {
     assert_eq!(
         got.sender_binding,
         Some(SenderBinding::DidWebvhChanged {
-            scid: Some(other_scid),
+            scid: Some(other_scid.clone()),
             pinned: scid.clone(),
         })
     );
     assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
+    // The join's check of the room's leaves kept what a3 presented, for
+    // an accept (docs/design/identity-trust.md §4.2).
+    assert_eq!(bob.presented_scid(ALICE), Some(other_scid.as_str()));
+}
+
+/// docs/design/identity-trust.md §4.2-4.3, decision mimid-1wgh.210 (bead
+/// mimid-7n7n.10.4): bob pins alice's SCID through a1; a2, a device of
+/// alice's under another log and so another SCID, is refused at invite as
+/// before, and bob's agent keeps the SCID a2 presented, across a restart.
+/// An accept of an SCID nobody presented is refused; an accept of the
+/// presented one re-pins, and a2 can then be added. A BasicCredential
+/// device of alice's is refused against the new pin, and the downgrade,
+/// accept with no SCID, removes the pin so it can be added. Each pin
+/// survives a restart of bob's agent.
+#[tokio::test]
+async fn a_changed_identity_is_accepted_only_as_presented_and_the_downgrade_removes_the_pin() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut a1 = agent(&server, ALICE, dir.path(), "a1", DidWebvhConfig::default()).await;
+    let mut bob = agent(&server, BOB, dir.path(), "bob", DidWebvhConfig::default()).await;
+    let controller = Controller::create(&[key(&a1)]);
+    let scid = controller.log.verified().scid().to_owned();
+    a1.use_did_webvh_credential(controller.log.credential().unwrap())
+        .await
+        .unwrap();
+    a1.publish_key_packages(1).await.unwrap();
+    bob.publish_key_packages(1).await.unwrap();
+    let one = bob.host_room(&HostOptions::named("one")).await.unwrap();
+    bob.invite(&one, ALICE).await.unwrap();
+    assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
+    assert_eq!(bob.presented_scid(ALICE), None);
+
+    // a2: alice under another log, so another SCID.
+    let mut a2 = agent(&server, ALICE, dir.path(), "a2", DidWebvhConfig::default()).await;
+    let rotated = Controller::create(&[key(&a2)]);
+    let new_scid = rotated.log.verified().scid().to_owned();
+    assert_ne!(new_scid, scid);
+    a2.use_did_webvh_credential(rotated.log.credential().unwrap())
+        .await
+        .unwrap();
+    a2.publish_key_packages(1).await.unwrap();
+    let two = bob.host_room(&HostOptions::named("two")).await.unwrap();
+    let refused = bob.invite(&two, ALICE).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("pinned")),
+        "{refused:?}"
+    );
+    assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
+    assert_eq!(bob.presented_scid(ALICE), Some(new_scid.as_str()));
+
+    // The presented SCID is kept across a restart.
+    drop(bob);
+    let mut bob = agent(&server, BOB, dir.path(), "bob", DidWebvhConfig::default()).await;
+    assert_eq!(bob.presented_scid(ALICE), Some(new_scid.as_str()));
+
+    // An SCID nobody presented cannot be pinned.
+    let unseen = "QmUnseenUnseenUnseenUnseenUnseenUnseenUnseen00";
+    let refused = bob.accept_identity(ALICE, Some(unseen));
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("presented")),
+        "{refused:?}"
+    );
+    assert_eq!(bob.pinned_scid(ALICE), Some(scid.as_str()));
+
+    // The presented one can, and a2 can then be added.
+    let accepted = bob.accept_identity(ALICE, Some(&new_scid)).unwrap();
+    assert_eq!(accepted.previous.as_deref(), Some(scid.as_str()));
+    assert_eq!(accepted.accepted.as_deref(), Some(new_scid.as_str()));
+    assert!(!accepted.is_downgrade());
+    assert_eq!(bob.pinned_scid(ALICE), Some(new_scid.as_str()));
+    assert_eq!(bob.presented_scid(ALICE), None);
+    // The refused invite used a2's KeyPackage.
+    a2.publish_key_packages(1).await.unwrap();
+    bob.invite(&two, ALICE).await.unwrap();
+    assert_eq!(bob.participants(&two).unwrap(), [BOB, ALICE]);
+
+    // The new pin is kept across a restart.
+    drop(bob);
+    let mut bob = agent(&server, BOB, dir.path(), "bob", DidWebvhConfig::default()).await;
+    assert_eq!(bob.pinned_scid(ALICE), Some(new_scid.as_str()));
+
+    // A BasicCredential device of alice's is refused against it.
+    let mut basic = agent(
+        &server,
+        ALICE,
+        dir.path(),
+        "basic",
+        DidWebvhConfig::default(),
+    )
+    .await;
+    basic.publish_key_packages(1).await.unwrap();
+    let three = bob.host_room(&HostOptions::named("three")).await.unwrap();
+    let refused = bob.invite(&three, ALICE).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("pinned")),
+        "{refused:?}"
+    );
+    // A BasicCredential presents no SCID to keep.
+    assert_eq!(bob.presented_scid(ALICE), None);
+
+    // The downgrade: the pin goes, and the BasicCredential device can be
+    // added.
+    let accepted = bob.accept_identity(ALICE, None).unwrap();
+    assert_eq!(accepted.previous.as_deref(), Some(new_scid.as_str()));
+    assert_eq!(accepted.accepted, None);
+    assert!(accepted.is_downgrade());
+    assert_eq!(bob.pinned_scid(ALICE), None);
+    basic.publish_key_packages(1).await.unwrap();
+    bob.invite(&three, ALICE).await.unwrap();
+    assert_eq!(bob.participants(&three).unwrap(), [BOB, ALICE]);
+
+    // A downgrade with no pin is refused: there is nothing to accept.
+    let refused = bob.accept_identity(ALICE, None);
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
+        "{refused:?}"
+    );
+
+    // The removed pin stays removed across a restart.
+    drop(bob);
+    let bob = agent(&server, BOB, dir.path(), "bob", DidWebvhConfig::default()).await;
+    assert_eq!(bob.pinned_scid(ALICE), None);
 }
