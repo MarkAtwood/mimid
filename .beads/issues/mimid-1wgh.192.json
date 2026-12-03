@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.192",
+  "title": "Decision: an X.509 leaf's successor presents the same URI SANs, and no leaf switches to or from X.509",
+  "description": "RFC 9420 §5.3.1: when a member's credential is replaced (Update proposal, UpdatePath leaf), 'the AS MUST also verify that the set of presented identifiers in the new credential is valid as a successor to the set of presented identifiers in the old credential, according to the application's policy'. mimid has no policy for X.509; decisions mimid-1wgh.187-.190 do not give one. Readings: (a) no successor check; (b) the new end entity's URI SANs equal the old one's as a set (decision mimid-1wgh.187 makes the URI SAN the presented identifier), and a leaf may not change between x509 and another credential type, as decision mimid-1wgh.4.81.15 does for did_webvh; (c) as (b) but allowing a switch from basic to x509 when the URI SAN equals the basic identity. CHOSEN for now (b), the conservative reading: an invalid successor is an invalid leaf and the Commit or proposal is refused (it is a MUST, unlike a chain that fails, decision mimid-1wgh.190). Cost: a device that obtains a certificate must rejoin its rooms to use it. Code: crates/mimi-mls/src/x509.rs check_successor, called from member.rs check_staged_leaves and check_proposal_leaf. Open for Mark.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T01:25:29.412638459Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T01:25:29.412638459Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.192",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T01:25:29.613021679Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
