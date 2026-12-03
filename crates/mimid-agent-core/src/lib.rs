@@ -56,8 +56,10 @@
 //! `mimid.sqlite` ([`DATABASE_FILE`], mode 0600): OpenMLS's store with the
 //! identity's private keys and the groups, the agent's state (rooms,
 //! pending invites, held messages, the stream's Message position, the digests of
-//! sent messages, the device's `did_webvh` credential if it has one and
-//! the SCIDs pinned for contacts), and the delivery journal. OpenMLS
+//! sent messages, the device's `did_webvh` credential if it has one, the
+//! SCIDs pinned for contacts, and what it read of the provider's last
+//! hello, from which it opens when the provider is out of reach), and the
+//! delivery journal. OpenMLS
 //! writes through the agent's connection with no transaction of its own,
 //! so [`Agent::receive`] handles each server Message in one transaction:
 //! the secrets it consumes and its events in the journal commit together
@@ -74,6 +76,11 @@
 //!
 //! # Limitations
 //!
+//! - An agent opened with its provider out of reach (bead mimid-7n7n.18)
+//!   is read-only until it reaches it: a message is queued, but every
+//!   Commit, proposal, join, room, invite and KeyPackage is refused
+//!   ([`AgentError::NotReached`]), and a did:webvh credential taken at
+//!   such a start is offered to no room. A first start needs the provider.
 //! - With a BasicCredential the identity is the user URI, so the devices
 //!   of one user present the same identity: mimid members accept that,
 //!   but mls-rs refuses two leaves with the same identity (the
@@ -186,6 +193,7 @@ pub mod didwebvh;
 mod error;
 pub mod frank;
 pub mod groups;
+mod hello;
 mod journal;
 pub mod latency;
 mod lock;

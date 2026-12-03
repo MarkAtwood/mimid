@@ -14,8 +14,10 @@
 //!   nothing either way: the provider answered, or was not asked.
 //! - The user is told when that differs from what they were last told,
 //!   and only then: however many syncs fail in a row, one notice. At
-//!   start the provider counts as reachable, since the agent could not
-//!   have opened without it.
+//!   start the provider counts as reachable, as the user last knew it:
+//!   an agent that opened from its saved hello with the provider out of
+//!   reach (bead mimid-7n7n.18) tells them at its first sync, which
+//!   fails.
 //! - An unreachable notice comes no sooner than
 //!   [`REACHABILITY_NOTICE_INTERVAL`] after the last one, so a provider
 //!   that comes and goes says so once per interval; one that stays away
@@ -68,7 +70,8 @@ impl Default for Reachability {
 }
 
 impl Reachability {
-    /// The provider reachable, as it is when the agent has opened.
+    /// The provider reachable, as the user last knew it (module
+    /// documentation).
     #[must_use]
     pub fn new() -> Self {
         Self {

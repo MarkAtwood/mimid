@@ -43,6 +43,7 @@ use mimid_live::{AckResult, Op, code};
 use crate::AgentError;
 use crate::agent::ReportOutcome;
 use crate::backoff::Backoff;
+use crate::hello::SavedHello;
 use crate::stream::{Stream, method_error};
 
 /// The `privateMetadata` namespace in which a device records that the
@@ -171,7 +172,7 @@ fn signature_key_octets(what: &str, encoded: &[u8]) -> Result<Vec<u8>, AgentErro
 
 /// The hub's ExternalSender from its TLS encoding, as `ProviderHello`
 /// carries it.
-fn parse_hub_sender_bytes(bytes: &[u8]) -> Result<HubSender, String> {
+pub(crate) fn parse_hub_sender_bytes(bytes: &[u8]) -> Result<HubSender, String> {
     let mut reader = bytes;
     let key = VLBytes::tls_deserialize(&mut reader)
         .map_err(|e| format!("hubSender signature key: {e:?}"))?;
@@ -238,7 +239,6 @@ impl Sent {
 pub(crate) struct Provider {
     handle: ProviderHandle,
     sent: Sent,
-    hub_sender: HubSender,
 }
 
 /// The requests to the agent's provider that change no MLS state, no
@@ -271,7 +271,7 @@ struct HandleInner {
 impl std::fmt::Debug for ProviderHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderHandle")
-            .field("user_uri", &self.inner.stream.hello.user_uri)
+            .field("user_uri", &self.inner.stream.hello().user_uri)
             .finish_non_exhaustive()
     }
 }
@@ -448,7 +448,7 @@ impl ProviderHandle {
     /// and the errors of reaching the server, and its refusal.
     pub async fn fetch_attachment(&self, room: &str, url: &str) -> Result<Vec<u8>, AgentError> {
         const WHAT: &str = "FetchAsset";
-        if !self.stream().hello.fetches_assets {
+        if !self.stream().hello().fetches_assets {
             return Err(AgentError::Invalid(
                 "the server does not fetch attachments".to_owned(),
             ));
@@ -505,7 +505,7 @@ impl ProviderHandle {
     /// and the errors of reaching the server, and its refusal.
     pub async fn upload(&self, bytes: Vec<u8>) -> Result<String, AgentError> {
         const WHAT: &str = "upload";
-        if !self.stream().hello.stores_assets {
+        if !self.stream().hello().stores_assets {
             return Err(AgentError::Invalid(
                 "the server does not store attachments".to_owned(),
             ));
@@ -552,7 +552,7 @@ impl ProviderHandle {
                 attachment.content_type.clone(),
                 attachment.filename.clone(),
                 String::new(),
-                crate::asset::expiry(uploaded_at, self.stream().hello.asset_lifetime),
+                crate::asset::expiry(uploaded_at, self.stream().hello().asset_lifetime),
             ),
         })
     }
@@ -695,9 +695,26 @@ impl Provider {
     /// Opens the live stream to the server at `server_url` with `token`.
     pub async fn open(server_url: &str, token: &str) -> Result<Self, AgentError> {
         let stream = Stream::open(server_url, token).await?;
-        let hub_sender = parse_hub_sender_bytes(&stream.hello.hub_sender)
-            .map_err(|detail| malformed("ProviderHello", detail))?;
-        Ok(Self {
+        if let Err(detail) = parse_hub_sender_bytes(&stream.hello().hub_sender) {
+            stream.close().await;
+            return Err(malformed("ProviderHello", detail));
+        }
+        Ok(Self::over(stream))
+    }
+
+    /// The provider client of an agent that starts with its provider out
+    /// of reach, from the hello it saved (bead mimid-7n7n.18;
+    /// [`Stream::offline`]): no connection yet, and every call tries to
+    /// open one.
+    pub fn offline(server_url: &str, token: &str, saved: &SavedHello) -> Result<Self, AgentError> {
+        let hello = saved.to_hello();
+        parse_hub_sender_bytes(&hello.hub_sender)
+            .map_err(|detail| malformed("the saved ProviderHello", detail))?;
+        Ok(Self::over(Stream::offline(server_url, token, hello)?))
+    }
+
+    fn over(stream: Stream) -> Self {
+        Self {
             handle: ProviderHandle {
                 inner: Arc::new(HandleInner {
                     stream,
@@ -705,8 +722,20 @@ impl Provider {
                 }),
             },
             sent: Sent::default(),
-            hub_sender,
-        })
+        }
+    }
+
+    /// Whether the provider has been reached since the agent opened
+    /// ([`Stream::reached`]): not yet when it opened from its saved hello
+    /// and no connection has been opened since.
+    pub fn reached(&self) -> bool {
+        self.stream().reached()
+    }
+
+    /// What the agent keeps of the provider's hello, as it is now, for
+    /// the server at `server_url` ([`crate::hello`]).
+    pub fn saved_hello(&self, server_url: &str) -> SavedHello {
+        SavedHello::of(server_url, &self.stream().hello())
     }
 
     /// The requests that need no agent ([`ProviderHandle`]), over the
@@ -725,15 +754,16 @@ impl Provider {
         self.stream().wake()
     }
 
-    /// The hub's ExternalSender.
-    pub fn hub_sender(&self) -> &HubSender {
-        &self.hub_sender
+    /// The hub's ExternalSender, as the provider's last hello states it.
+    pub fn hub_sender(&self) -> Result<HubSender, AgentError> {
+        parse_hub_sender_bytes(&self.stream().hello().hub_sender)
+            .map_err(|detail| malformed("ProviderHello", detail))
     }
 
     /// The account owner the provider names: `userUri` of
     /// `ProviderHello`.
-    pub fn user_uri(&self) -> &str {
-        &self.stream().hello.user_uri
+    pub fn user_uri(&self) -> String {
+        self.stream().hello().user_uri
     }
 
     /// Closes the stream and waits for its tasks ([`Stream::close`]).
@@ -742,19 +772,19 @@ impl Provider {
     }
 
     /// `roomIdPrefix`.
-    pub fn room_id_prefix(&self) -> &str {
-        &self.stream().hello.room_id_prefix
+    pub fn room_id_prefix(&self) -> String {
+        self.stream().hello().room_id_prefix
     }
 
     /// `credentialTypes`: the credential types the provider accepts in a
     /// KeyPackage, or `None` if its hello did not say.
-    pub fn credential_types(&self) -> Option<&[u16]> {
-        self.stream().hello.credential_types.as_deref()
+    pub fn credential_types(&self) -> Option<Vec<u16>> {
+        self.stream().hello().credential_types
     }
 
     /// Whether the account can record accepted rooms.
     pub fn chat_metadata(&self) -> bool {
-        self.stream().hello.accepted_rooms
+        self.stream().hello().accepted_rooms
     }
 
     /// The digests of the MLSMessages this agent sent, most recent last,

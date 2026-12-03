@@ -69,6 +69,33 @@ pub enum AgentError {
         /// The user URI the provider named.
         provider: String,
     },
+    /// The provider could not be reached at start (`cause`), and the agent
+    /// cannot open from a saved hello (`reason`): a first start has none,
+    /// and one of another server URL, user, live stream version or format
+    /// is not used (bead mimid-7n7n.18; module `hello`). Starting again
+    /// once the provider can be reached does.
+    #[error("{cause}; the agent cannot start without its provider: {reason}")]
+    CannotStartOffline {
+        /// Why the provider could not be reached.
+        cause: Box<AgentError>,
+        /// Why the saved hello is not used.
+        reason: String,
+    },
+    /// The agent opened from its saved hello with its provider out of
+    /// reach, has not reached it since, and `what` needs it: a Commit, a
+    /// proposal or a join built on a group state that may be behind its
+    /// hub, or a request the provider must answer first (bead
+    /// mimid-7n7n.18; [`crate::Agent::provider_reached`]). Nothing was
+    /// done. A message is not refused this way: it is queued
+    /// ([`AgentError::Queued`]).
+    #[error(
+        "{what} needs the provider, which has not been reached since the agent started \
+         without it"
+    )]
+    NotReached {
+        /// What was asked for.
+        what: String,
+    },
     /// The provider's hello lists the credential types it accepts in a
     /// KeyPackage (`credentialTypes` of `ProviderHello`), and this
     /// identity's is not one of them, so the agent publishes no
