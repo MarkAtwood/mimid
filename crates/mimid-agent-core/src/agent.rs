@@ -232,6 +232,31 @@ impl HostOptions {
     }
 }
 
+/// What [`Agent::accept_identity`] changed: enough for a front end to
+/// say so, and to warn on a downgrade (decision mimid-1wgh.210).
+/// INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IdentityAccepted {
+    /// The contact's user URI, as the caller gave it.
+    pub user: String,
+    /// The SCID the contact was pinned to before, if any.
+    pub previous: Option<String>,
+    /// The SCID the contact is pinned to now; `None` after a downgrade,
+    /// which removed the pin.
+    pub accepted: Option<String>,
+}
+
+impl IdentityAccepted {
+    /// Whether the accept removed a pin instead of moving it: a
+    /// BasicCredential device of the contact's is no longer refused or
+    /// reported, which is the provider impersonation the pin guards
+    /// against (decision mimid-1wgh.4.81.21). A front end warns of it.
+    pub fn is_downgrade(&self) -> bool {
+        self.accepted.is_none()
+    }
+}
+
 /// A room this agent knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomInfo {
@@ -1240,6 +1265,101 @@ impl Agent {
             .map(String::as_str)
     }
 
+    /// The SCID `user` last presented against its pin, in a room or in a
+    /// refused invite, and not accepted yet: what
+    /// [`Agent::accept_identity`] can re-pin to
+    /// (docs/design/identity-trust.md §4.2).
+    pub fn presented_scid(&self, user: &str) -> Option<&str> {
+        self.state.presented_scid(normalized_uri(user).as_ref())
+    }
+
+    /// Accepts a changed `did_webvh` identity for contact `user`
+    /// (docs/design/identity-trust.md §4.3; decision mimid-1wgh.210).
+    /// INVENTED, NOT FROM SPEC: draft-atwood-mls-didwebvh-credential-01
+    /// §Reference Identifiers says to alert the user to a change, not how
+    /// the user answers.
+    ///
+    /// - `Some(scid)` pins `user` to `scid`, which must be the SCID
+    ///   [`Agent::presented_scid`] names for `user` or one a leaf of
+    ///   `user`'s presents in a room this agent is in, so no one can pin
+    ///   an SCID nobody presented.
+    /// - `None` is the downgrade: the pin is removed, so a BasicCredential
+    ///   device of `user`'s can be added and its leaves are no longer
+    ///   reported as a change. That is the provider impersonation the pin
+    ///   guards against (decision mimid-1wgh.4.81.21); the caller warns
+    ///   the user, and [`IdentityAccepted::is_downgrade`] says when to.
+    ///
+    /// The SCID kept as presented is forgotten, and the state is saved.
+    /// It records that the user said yes, not that anyone compared
+    /// anything.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Invalid`] for an SCID `user` has not presented, for
+    /// a downgrade of a user with no pin, or for the agent's own user;
+    /// a database error if the state cannot be saved.
+    pub fn accept_identity(
+        &mut self,
+        user: &str,
+        presented: Option<&str>,
+    ) -> Result<IdentityAccepted, AgentError> {
+        let contact = normalized_uri(user).into_owned();
+        if contact == normalized_uri(&self.me) {
+            return Err(AgentError::Invalid(
+                "the agent's own identity is not a contact's to accept".to_owned(),
+            ));
+        }
+        let previous = self.state.pinned_scids.get(&contact).cloned();
+        match presented {
+            Some(scid) => {
+                if self.state.presented_scid(&contact) != Some(scid)
+                    && !self.a_leaf_presents(&contact, scid)
+                {
+                    return Err(AgentError::Invalid(format!(
+                        "{user} has not presented SCID {scid}"
+                    )));
+                }
+                self.state
+                    .pinned_scids
+                    .insert(contact.clone(), scid.to_owned());
+            }
+            None => {
+                if previous.is_none() {
+                    return Err(AgentError::Invalid(format!(
+                        "{user} is not pinned to an SCID"
+                    )));
+                }
+                self.state.pinned_scids.remove(&contact);
+            }
+        }
+        self.state.forget_presented_scid(&contact);
+        self.save()?;
+        tracing::info!(
+            name: "did_webvh_identity_accepted",
+            downgrade = presented.is_none(),
+            "a contact's changed identity was accepted"
+        );
+        Ok(IdentityAccepted {
+            user: user.to_owned(),
+            previous,
+            accepted: presented.map(str::to_owned),
+        })
+    }
+
+    /// Whether a leaf of `user` (a normalized user URI) presents `scid`
+    /// in a room this agent is in now.
+    fn a_leaf_presents(&mut self, user: &str, scid: &str) -> bool {
+        let rooms: Vec<String> = self.members.keys().cloned().collect();
+        rooms.iter().any(|room| {
+            self.room_leaves(room).is_some_and(|leaves| {
+                leaves.leaves.iter().any(|leaf| {
+                    leaf.scid.as_deref() == Some(scid)
+                        && normalized_uri(&String::from_utf8_lossy(&leaf.identity)) == user
+                })
+            })
+        })
+    }
+
     /// Takes `credential`, a `did_webvh` credential from the user's
     /// controller (draft-atwood-mls-didwebvh-credential-01), and offers it
     /// to every active room. This is the one check-and-apply path for a
@@ -1607,6 +1727,11 @@ impl Agent {
             if let Pin::Changed { pinned, presented } =
                 check_pin(&mut self.state.pinned_scids, &user, leaf.scid.as_deref())
             {
+                // What Agent::accept_identity may re-pin to
+                // (docs/design/identity-trust.md §4.2).
+                if let Some(scid) = &presented {
+                    self.state.record_presented_scid(&user, scid);
+                }
                 tracing::warn!(
                     name: "did_webvh_scid_changed",
                     leaf = leaf.leaf,
@@ -2260,6 +2385,21 @@ impl Agent {
                     &normalized_uri(identity),
                     did_webvh.as_ref().map(|log| log.scid()),
                 ) {
+                    // Kept for Agent::accept_identity: the contact has no
+                    // leaf in a room this agent shares to read it from
+                    // again (docs/design/identity-trust.md §4.2). The
+                    // refusal stands if it cannot be kept.
+                    if let Some(scid) = &presented {
+                        self.state
+                            .record_presented_scid(&normalized_uri(identity), scid);
+                        if let Err(e) = self.save() {
+                            tracing::warn!(
+                                name: "presented_scid_not_saved",
+                                error = %e,
+                                "the SCID a refused KeyPackage presented was not saved"
+                            );
+                        }
+                    }
                     return Err(AgentError::Invalid(format!(
                         "{identity} is pinned to SCID {pinned}, and a KeyPackage presents {}",
                         presented.as_deref().unwrap_or("a BasicCredential")

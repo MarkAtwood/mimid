@@ -264,6 +264,14 @@ pub(crate) struct State {
     /// Identifiers; decision mimid-1wgh.4.81.21).
     #[serde(default)]
     pub pinned_scids: BTreeMap<String, String>,
+    /// Per contact, the latest SCID it presented that did not match its
+    /// pin, oldest first, at most [`MAX_PRESENTED_SCIDS`]: what
+    /// [`crate::Agent::accept_identity`] may re-pin to
+    /// (docs/design/identity-trust.md §4.2; decision mimid-1wgh.210).
+    /// INVENTED, NOT FROM SPEC. Read and written through
+    /// [`State::presented_scid`] and [`State::record_presented_scid`].
+    #[serde(default)]
+    pub presented_scids: Vec<PresentedScid>,
     /// Rooms this device left or was removed from, whose record of the
     /// user's acceptance the next [`crate::Agent::join_own_rooms`] removes
     /// (decision mimid-1wgh.63 item 6).
@@ -295,6 +303,21 @@ pub(crate) struct State {
     /// replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_hello: Option<serde_json::Value>,
+}
+
+/// The most contacts [`State::presented_scids`] keeps an SCID for; past
+/// it the oldest entry goes, so a contact whose change was seen long ago
+/// is accepted again only after it presents its SCID again.
+pub(crate) const MAX_PRESENTED_SCIDS: usize = 256;
+
+/// An SCID a contact presented against its pin (field
+/// [`State::presented_scids`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PresentedScid {
+    /// The contact's normalized user URI.
+    pub user: String,
+    /// The SCID it presented.
+    pub scid: String,
 }
 
 /// A room's lost messages (decision mimid-1wgh.83): the hub acceptance
@@ -334,6 +357,38 @@ impl State {
             && self.invites.is_empty()
             && self.held.is_empty()
             && self.awaiting_tree.is_empty()
+    }
+
+    /// The SCID `user` (a normalized user URI) last presented against its
+    /// pin, if it is kept ([`State::presented_scids`]).
+    pub fn presented_scid(&self, user: &str) -> Option<&str> {
+        self.presented_scids
+            .iter()
+            .find(|presented| presented.user == user)
+            .map(|presented| presented.scid.as_str())
+    }
+
+    /// Records that `user` (a normalized user URI) presented `scid`
+    /// against its pin, replacing what it presented before, and keeps the
+    /// newest [`MAX_PRESENTED_SCIDS`].
+    pub fn record_presented_scid(&mut self, user: &str, scid: &str) {
+        self.presented_scids
+            .retain(|presented| presented.user != user);
+        self.presented_scids.push(PresentedScid {
+            user: user.to_owned(),
+            scid: scid.to_owned(),
+        });
+        let excess = self
+            .presented_scids
+            .len()
+            .saturating_sub(MAX_PRESENTED_SCIDS);
+        self.presented_scids.drain(..excess);
+    }
+
+    /// Forgets what `user` (a normalized user URI) presented.
+    pub fn forget_presented_scid(&mut self, user: &str) {
+        self.presented_scids
+            .retain(|presented| presented.user != user);
     }
 
     /// Whether the Message `id` of Chat `chat` is in [`State::handled`].
@@ -549,6 +604,7 @@ impl StateDir {
             next_invite: 1,
             did_webvh_credential: None,
             pinned_scids: BTreeMap::new(),
+            presented_scids: Vec::new(),
             withdrawn: Vec::new(),
             unbind: Vec::new(),
             last_seen: BTreeMap::new(),
@@ -955,6 +1011,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "own_ids": state.own_ids.len(),
         "consumed_welcomes": state.consumed_welcomes.len(),
         "pinned_scids": state.pinned_scids,
+        "presented_scids": state.presented_scids,
         "withdrawn": state.withdrawn,
         "unbind": state.unbind,
         "next_invite": state.next_invite,
@@ -1095,6 +1152,35 @@ mod tests {
             )
             .unwrap();
         assert!(!is_saved(connection, &mine));
+    }
+
+    /// [`State::presented_scids`] keeps one SCID per contact, the
+    /// latest, and no more than [`MAX_PRESENTED_SCIDS`] contacts: past it
+    /// the oldest goes (bead mimid-7n7n.10.4).
+    #[test]
+    fn presented_scids_keep_the_latest_per_contact_and_the_newest_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let (_, mut state) = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        let user = |n: usize| format!("mimi://a.example/u/c{n}");
+        state.record_presented_scid(&user(0), "first");
+        state.record_presented_scid(&user(0), "second");
+        assert_eq!(state.presented_scid(&user(0)), Some("second"));
+        assert_eq!(state.presented_scids.len(), 1);
+        for n in 1..=MAX_PRESENTED_SCIDS {
+            state.record_presented_scid(&user(n), "scid");
+        }
+        assert_eq!(state.presented_scids.len(), MAX_PRESENTED_SCIDS);
+        assert_eq!(state.presented_scid(&user(0)), None, "the oldest went");
+        assert_eq!(state.presented_scid(&user(1)), Some("scid"));
+        assert_eq!(
+            state.presented_scid(&user(MAX_PRESENTED_SCIDS)),
+            Some("scid")
+        );
+        state.forget_presented_scid(&user(1));
+        assert_eq!(state.presented_scid(&user(1)), None);
     }
 
     #[test]

@@ -123,7 +123,10 @@
 //!   BasicCredential agent supports `did_webvh` rooms by default (decision
 //!   mimid-1wgh.4.81.23). Contacts are pinned by SCID per agent; a change
 //!   is reported as [`Event::IdentityChanged`] for a room the agent is in,
-//!   and refused when the agent itself adds the contact.
+//!   and refused when the agent itself adds the contact, until the user
+//!   accepts it with [`Agent::accept_identity`]. The accept is not
+//!   journaled: the caller has its answer, and no other consumer learns
+//!   of it (decision mimid-1wgh.210).
 //! - RFC 9420 §5.3 `x509`: see [`x509`]. Only with anchors
 //!   ([`Agent::support_x509`]); another member's certificate that does not
 //!   validate is reported as [`Event::CertificateUnverified`] for a room
@@ -212,9 +215,9 @@ pub mod x509;
 pub use agent::FailPoint;
 pub use agent::{
     Agent, AgentConfig, ContentOptions, Device, DidWebvhApplied, Event, ForgottenDevice,
-    HostOptions, InviteDetails, MAX_NOTE_LEN, MAX_REACTION_LEN, MAX_REPORTED_MESSAGES,
-    MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined, PendingInvite, ReceivedMessage,
-    ReportOutcome, ReportedMessage, RoomInfo, Sent, UploadedAttachment,
+    HostOptions, IdentityAccepted, InviteDetails, MAX_NOTE_LEN, MAX_REACTION_LEN,
+    MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined, PendingInvite,
+    ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent, UploadedAttachment,
 };
 pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
