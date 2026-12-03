@@ -11,6 +11,9 @@
   "updated_at": "2026-12-03T20:02:35.626180819Z",
   "closed_at": "2026-12-03T20:02:35.626180819Z",
   "close_reason": "Chosen in self-room step 3 (mimid-7n7n.23.3); invented values in a phase-1 plan Mark approved 2026-12-03, not individually reviewed.",
+  "labels": [
+    "human"
+  ],
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.241",
