@@ -428,8 +428,6 @@ pub struct Observer {
     /// The code points under which the draft-atwood-mls-didwebvh-credential-00
     /// rules are enforced, once [`Observer::enforce_did_webvh`] is called.
     did_webvh: Option<mls_didwebvh::CodePoints>,
-    /// Verified `did_webvh` logs.
-    did_cache: crate::didwebvh::LogCache,
 }
 
 impl Observer {
@@ -515,7 +513,6 @@ impl Observer {
                 pending_commit: None,
                 committer: None,
                 did_webvh: None,
-                did_cache: crate::didwebvh::LogCache::default(),
             },
         })
     }
@@ -544,7 +541,7 @@ impl Observer {
             .collect();
         crate::didwebvh::check_join(
             code_points,
-            &mut self.did_cache,
+            crate::didwebvh::shared(),
             self.group.group_context().extensions(),
             leaves,
         )
@@ -626,7 +623,7 @@ impl Observer {
                 if let Some(code_points) = self.did_webvh {
                     crate::didwebvh::check_staged(
                         code_points,
-                        &mut self.did_cache,
+                        crate::didwebvh::shared(),
                         &staged,
                         &self.group,
                         member_leaf(&sender),
@@ -1064,7 +1061,7 @@ impl Observer {
     ) -> Result<(), ObserverError> {
         match self.did_webvh {
             Some(code_points) => {
-                crate::didwebvh::check_proposal(code_points, &mut self.did_cache, proposal)
+                crate::didwebvh::check_proposal(code_points, crate::didwebvh::shared(), proposal)
                     .map_err(ObserverError::DidWebvh)
             }
             None => Ok(()),
