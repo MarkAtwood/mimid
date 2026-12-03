@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.15",
+  "title": "Front-end contract: one rule for carrying reachability over a non-JMAP protocol",
+  "description": "Found reading SIMPLE (mimid-7n7n.4). The rule that reachability is not presence lives per front end: the JMAP draft's MUST NOT (draft-atwood-jmap-chat-00 §ChatContact, line 541) binds JMAP clients only; IRC's mapping to MONITOR 730/731 was settled for IRC alone (decision mimid-1wgh.146, agent-frontends.md §7.39, crates/mimid-agent-irc/src/monitor.rs:5-16); crates/mimid-agent-jmap/src/lib.rs:285-290 repeats the caveat. A third front end (SIMPLE's PIDF basic, XMPP presence) would re-derive it. State once in docs/design/agent-frontends.md what a front end may do with Person::clients: carry it only as a yes/no on a verb whose spec meaning is ability to receive (RFC 3863 §4.1.4 basic open/closed fits; IRC 730 'online' is the weaker fit), never fill availability, note, activity or idle fields from it, never pass the count, and document the client-rendering limitation in the crate's Limitations. Design-note work only; no code.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:06:00.726054285Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:06:00.726054285Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.15",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:06:03.220228689Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

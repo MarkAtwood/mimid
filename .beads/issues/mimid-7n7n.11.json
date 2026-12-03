@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.11",
+  "title": "Contacts' device keys are invisible: nothing to compare when told to verify",
+  "description": "Found reading SILC (mimid-7n7n.3). SILC shows every user's public-key fingerprint and babbleprint in WHOIS (libpurple ops.c:1292-1293, 1366-1367) and in the verify prompt. mimid's IRC identity command shows only the DID, or for a BasicCredential user 'their provider vouches for this name, nothing more' (mimid-agent-irc service.rs:258-316); devices lists only the user's own (service.rs:524-540). The identity notice says 'verify by other means' (notice.rs:164-180) and the certificate notice omits the certificate hash it carries (notice.rs certificate_notice; NoticeKind::CertificateUnverified has it), so there is nothing to read out to the contact. A new device of a BasicCredential contact appears silently. Consider: list a contact's clients with a short fingerprint of each leaf's signature key in IRC identity and on JMAP ChatContact, and put the hash in the certificate notice text. Overlaps mimid-7n7n.8 (safety numbers); settle the comparison-string format there.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T03:04:56.609421078Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T03:04:56.609421078Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.11",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-03T03:04:58.843007284Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
