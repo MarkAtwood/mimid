@@ -1,0 +1,2 @@
+{"id":"01a23cd6-5ea5-7361-a0d6-7043ed08eb98","issue_id":"mimid-1wgh.219","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-03T16:56:51.621222879Z"}
+{"id":"01a23cf5-d46f-7c66-8af6-aa049a52f40f","issue_id":"mimid-1wgh.219","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark 2026-12-02 (bead mimid-7n7n.25): cache immutable state, bound it; CAPACITY = 1024 LRU in mimid-agent-core fingerprint::cache.","created_at":"2026-12-03T17:31:13.391813533Z"}
