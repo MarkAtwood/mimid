@@ -35,6 +35,10 @@
 //!   one lost is seen at the next sync, which the stream's reconnection
 //!   delay wakes.
 //! - The state is in memory: a restart starts again from reachable.
+//! - A notice is keyed by its millisecond and its ordinal in the store's
+//!   run (decision mimid-1wgh.223): a wall clock set back onto the
+//!   millisecond of an earlier run's notice of the same ordinal and
+//!   state stores none.
 //! - The texts are English only.
 
 use std::time::{Duration, Instant};
@@ -111,11 +115,13 @@ impl Reachability {
 }
 
 /// The reference octets of the reachability notice made at `at`
-/// (milliseconds): the first 10 octets of SHA-256 over a label,
-/// `reachable` or `unreachable`, and the time, each ended by a NUL.
-/// INVENTED, NOT FROM SPEC.
+/// (milliseconds) as the `ordinal`th of its store's run (from 0): the
+/// first 10 octets of SHA-256 over a label, `reachable` or
+/// `unreachable`, the time and the ordinal, each ended by a NUL. The
+/// ordinal tells apart transitions in one millisecond, the time those of
+/// different runs. INVENTED, NOT FROM SPEC; decision mimid-1wgh.223.
 #[must_use]
-pub fn reachability_notice_ref(reachable: bool, at: u64) -> MessageRef {
+pub fn reachability_notice_ref(reachable: bool, at: u64, ordinal: u64) -> MessageRef {
     let mut hash = Sha256::new();
     for part in [
         "mimid provider-reachability notice",
@@ -125,6 +131,7 @@ pub fn reachability_notice_ref(reachable: bool, at: u64) -> MessageRef {
             "unreachable"
         },
         &at.to_string(),
+        &ordinal.to_string(),
     ] {
         hash.update(part.as_bytes());
         hash.update([0]);
@@ -154,7 +161,17 @@ impl Store {
     /// saves (module documentation). A failed save is logged; the record
     /// stays, and the next save writes it.
     pub async fn tell_reachability(&self, reachable: bool) {
-        let at = now_ms();
+        self.tell_reachability_at(reachable, now_ms()).await;
+    }
+
+    /// [`Store::tell_reachability`] for a transition observed at `at`
+    /// (milliseconds), which keys the notice with its ordinal
+    /// ([`reachability_notice_ref`]): each call is one more notice, even
+    /// in the same millisecond (bead mimid-7n7n.32).
+    pub async fn tell_reachability_at(&self, reachable: bool, at: u64) {
+        let ordinal = self
+            .reachability_notices
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let kind = if reachable {
             NoticeKind::ProviderReachable
         } else {
@@ -164,7 +181,7 @@ impl Store {
         let told = self.store_account_notice(
             None,
             "",
-            reachability_notice_ref(reachable, at),
+            reachability_notice_ref(reachable, at, ordinal),
             kind,
             &mut changes,
             |_| reachability_notice(reachable).to_owned(),
@@ -237,15 +254,21 @@ mod tests {
     }
 
     // Oracle: Python, hashlib.sha256(b"mimid provider-reachability
-    // notice\0unreachable\01700000100123\0").digest()[:10].hex().
+    // notice\0unreachable\01700000100123\00\0").digest()[:10].hex(), and
+    // the same with ordinal 1.
     #[test]
-    fn notices_are_keyed_by_state_and_time() {
-        let key = reachability_notice_ref(false, 1_700_000_100_123);
+    fn notices_are_keyed_by_state_time_and_ordinal() {
+        let key = reachability_notice_ref(false, 1_700_000_100_123, 0);
         assert_eq!(hex(&key), ORACLE);
-        assert_ne!(reachability_notice_ref(true, 1_700_000_100_123), key);
+        assert_eq!(
+            hex(&reachability_notice_ref(false, 1_700_000_100_123, 1)),
+            ORACLE_NEXT
+        );
+        assert_ne!(reachability_notice_ref(true, 1_700_000_100_123, 0), key);
     }
 
-    const ORACLE: &str = "e0e77d55f77edfa3626f";
+    const ORACLE: &str = "8421f8275aec021b1f27";
+    const ORACLE_NEXT: &str = "3169cdb97c0968e13636";
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

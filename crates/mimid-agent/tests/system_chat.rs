@@ -58,13 +58,6 @@ fn nick_of(burst: &[Msg]) -> String {
         .clone()
 }
 
-/// A new reachability notice in `alice`'s store, a millisecond after the
-/// last, since those are keyed by their millisecond.
-async fn notice(alice: &Running, reachable: bool) {
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    alice.store.tell_reachability(reachable).await;
-}
-
 /// `systemChatId` and `state` of the Session as a client fetches it now.
 async fn session(alice: &Running) -> (Option<String>, String) {
     let client = Client::connect(&alice.base(), alice.token().trim()).await;
@@ -85,7 +78,7 @@ async fn the_session_names_the_system_chat() {
     let (none, before) = session(&alice).await;
     assert_eq!(none, None, "no system Chat before a notice");
 
-    notice(&alice, false).await;
+    alice.store.tell_reachability(false).await;
     let (id, after) = session(&alice).await;
     let id = id.expect("a systemChatId");
     assert_eq!(Some(id.clone()), alice.store.system_chat().map(|c| c.key));
@@ -98,7 +91,7 @@ async fn the_session_names_the_system_chat() {
     assert_eq!(answer["destroyed"][0], id.as_str(), "{answer}");
     let (gone, _) = session(&alice).await;
     assert_eq!(gone, None);
-    notice(&alice, true).await;
+    alice.store.tell_reachability(true).await;
     let (again, _) = session(&alice).await;
     assert!(again.is_some_and(|again| again != id), "a new id");
 
@@ -124,7 +117,7 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
 
     // Stored with no client connected: shown at connect, after the burst,
     // to the user's nick, from the service, with its time.
-    notice(&alice, false).await;
+    alice.store.tell_reachability(false).await;
     let (mut irc, burst) = Irc::register(addr, token, "first", &CAPS).await;
     let nick = nick_of(&burst);
     let replayed = irc
@@ -137,13 +130,13 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
     assert_eq!(service_texts(&irc.seen), [unreachable], "once");
 
     // Stored while connected: live.
-    notice(&alice, true).await;
+    alice.store.tell_reachability(true).await;
     irc.until("the live notice", |m| service_notice(m, reachable))
         .await;
     drop(irc);
 
     // The same login again: nothing it was shown, only what came since.
-    notice(&alice, false).await;
+    alice.store.tell_reachability(false).await;
     let (mut irc, _) = Irc::register(addr, token, "again", &CAPS).await;
     irc.until("the notice since", |m| service_notice(m, unreachable))
         .await;
@@ -228,7 +221,7 @@ async fn a_request_in_the_system_chat_is_answered_there_and_shown_on_irc() {
     let token = alice.token();
     let (mut irc, burst) = Irc::register(alice.irc.unwrap(), token.trim(), "irc", &CAPS).await;
     let nick = nick_of(&burst);
-    notice(&alice, false).await;
+    alice.store.tell_reachability(false).await;
     irc.until("the notice", |m| {
         service_notice(m, reachability_notice(false))
     })
@@ -289,7 +282,7 @@ async fn no_password_is_shown_or_kept_in_the_system_chat() {
     let alice = Running::start(&with_irc(dir.path(), &server)).await;
     let (_, password) = alice.store_credentials().add("laptop", "cli").unwrap();
     let secret = password.shown().to_owned();
-    notice(&alice, false).await;
+    alice.store.tell_reachability(false).await;
 
     let client = alice.client().await;
     let chat = alice.store.system_chat().unwrap().key;

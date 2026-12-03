@@ -75,6 +75,9 @@ use mimid_agent_store::record::{self, Sender};
 use mimid_agent_store::{Change, State, Store};
 use serde_json::{Map, Value, json};
 
+use mimid_agent_store::service::one_line_data;
+
+use crate::command::address_of;
 use crate::edits::retraction_patch;
 use crate::persist::JmapExt;
 use crate::render::Render;
@@ -300,65 +303,70 @@ fn body_json(message: &record::Message) -> Value {
 }
 
 /// What a JMAP client is told after the store's text of an identity
-/// notice (docs/design/identity-trust.md §6.2). JMAP Chat has no property
-/// or method yet to compare a code, verify or accept (bead
-/// mimid-7n7n.10.9, gated on spec text), so the paragraph says this app
-/// cannot, and names the line that does it at the user's mimid agent
-/// from IRC. It names the contact by user URI, which the IRC service
-/// commands take as well as a nick; this front end knows no nicks. A
+/// notice (docs/design/identity-trust.md §6.2): the line that acts on it,
+/// to write in the system Chat, which runs the `mimid` service's commands
+/// (bead mimid-7n7n.31). IRC names its own `/msg mimid` lines instead
+/// (mimid-agent-irc `identity::notice_hint`; bead mimid-7n7n.33). The
+/// contact is named as the commands here take them, `name@domain` where
+/// that stands for the user URI, else the URI
+/// ([`crate::command::address_of`]), each value as one line of data. A
 /// notice of no other kind gets none. INVENTED, NOT FROM SPEC: the texts.
 fn notice_hint(kind: &record::NoticeKind) -> Option<String> {
     use record::NoticeKind;
-    const IRC: &str = "Your mimid agent can, from IRC:";
+    const HERE: &str = "write in the system Chat:";
+    let who = |user: &str| one_line_data(&address_of(user));
     Some(match kind {
         NoticeKind::IdentityChanged {
             user,
             presented: Some(scid),
             ..
         } => format!(
-            "This app cannot compare codes or accept an identity yet. {IRC} to compare the \
-             comparison code with them, /msg mimid identity {user} ; to accept the new \
-             identity unverified, /msg mimid accept {user} {scid}"
+            "To compare the comparison code with them, {HERE} identity {who} ; to accept the \
+             new identity unverified, {HERE} accept {who} {scid}",
+            who = who(user),
+            scid = one_line_data(scid)
         ),
         NoticeKind::IdentityChanged {
             user,
             presented: None,
             ..
         } => format!(
-            "This app cannot verify devices or accept an identity yet. {IRC} to see their \
-             devices and fingerprints, /msg mimid identity {user} ; to accept them without \
-             did:webvh, which warns first, /msg mimid accept {user} basic"
+            "To see their devices and fingerprints, {HERE} identity {who} ; to accept them \
+             without did:webvh, which warns first, {HERE} accept {who} basic",
+            who = who(user)
         ),
         NoticeKind::CertificateUnverified { user, .. } if !user.is_empty() => format!(
-            "This app cannot verify devices yet. {IRC} to see the device's fingerprint and \
-             verify it, /msg mimid identity {user}"
+            "To see the device's fingerprint and verify it, {HERE} identity {}",
+            who(user)
         ),
-        NoticeKind::CertificateUnverified { .. } => format!(
-            "This app cannot verify devices yet. {IRC} /msg mimid identity <user> lists a \
-             contact's devices with their fingerprints."
+        NoticeKind::CertificateUnverified { .. } => {
+            format!("To list a contact's devices with their fingerprints, {HERE} identity <user>")
+        }
+        // The store's text names the IRC line, the user's own (`devices`)
+        // or the contact's (`identity`); `devices <user>` serves both
+        // here: the user's own devices with the id that forget-device
+        // takes, a contact's with the line that verifies each.
+        NoticeKind::NewDevice { user, .. } => format!(
+            "The line above is for IRC. To see the devices and their fingerprints, {HERE} \
+             devices {}",
+            who(user)
         ),
-        // The store's text names the IRC lines already, the user's own
-        // (`devices`) or the contact's (`identity`).
-        NoticeKind::NewDevice { .. } => "This app cannot verify or remove devices yet. The \
-                                         /msg mimid lines above are for your mimid agent, \
-                                         from IRC."
-            .to_owned(),
         NoticeKind::IdentityAccepted {
             user,
             scid: Some(_),
             ..
         } => format!(
-            "This app cannot compare codes yet. {IRC} to compare the comparison code with \
-             them, /msg mimid identity {user}"
+            "To compare the comparison code with them, {HERE} identity {}",
+            who(user)
         ),
         NoticeKind::IdentityAccepted {
             user, scid: None, ..
         } => format!(
-            "This app cannot verify devices yet. {IRC} to see each device's fingerprint and \
-             verify it, /msg mimid identity {user}"
+            "To see each device's fingerprint and verify it, {HERE} identity {}",
+            who(user)
         ),
         NoticeKind::VerificationChanged { user, .. } => {
-            format!("This app does not show what is verified yet. {IRC} /msg mimid identity {user}")
+            format!("To see what is verified, {HERE} identity {}", who(user))
         }
         // The removal, lost-messages and reachability notices, and any
         // later kind (NoticeKind is #[non_exhaustive]).
@@ -934,6 +942,8 @@ mod tests {
     use super::message_content;
 
     const ALICE: &str = "mimi://a.example/u/alice";
+    /// [`ALICE`] as the system Chat's commands take her.
+    const ADDRESS: &str = "alice@a.example";
     const SCID: &str = "QmPinnedScid";
     const NEW_SCID: &str = "QmPresentedScid";
     const FINGERPRINT: &str = "123456789012345678901234567890";
@@ -979,13 +989,15 @@ mod tests {
         message_content(record)["body"].as_str().unwrap().to_owned()
     }
 
-    /// Each identity notice's body is the store's text, unchanged, then
-    /// one paragraph saying this app cannot act on it yet and naming
-    /// the IRC line that does, with the contact's user URI: the
-    /// expectations are written out here from identity-trust.md §6.1's
-    /// command table, not taken from the code under test.
+    /// Regression test for bead mimid-7n7n.33: each identity notice's
+    /// body is the store's text, unchanged, then one paragraph naming the
+    /// line to write in the system Chat, which takes the service's
+    /// commands (bead mimid-7n7n.31), with the contact as `name@domain`,
+    /// and no IRC `/msg mimid` line. The expectations are written out
+    /// here from mimid-agent-store's service command table, not taken
+    /// from the code under test.
     #[test]
-    fn an_identity_notice_names_what_to_verify_and_the_irc_line_that_does() {
+    fn an_identity_notice_names_the_line_to_write_in_the_system_chat() {
         let cases = [
             (
                 notice::identity_notice(ALICE, SCID, Some(NEW_SCID)),
@@ -995,8 +1007,8 @@ mod tests {
                     presented: Some(NEW_SCID.into()),
                 },
                 vec![
-                    format!("/msg mimid identity {ALICE}"),
-                    format!("/msg mimid accept {ALICE} {NEW_SCID}"),
+                    format!("identity {ADDRESS}"),
+                    format!("accept {ADDRESS} {NEW_SCID}"),
                 ],
             ),
             (
@@ -1007,8 +1019,8 @@ mod tests {
                     presented: None,
                 },
                 vec![
-                    format!("/msg mimid identity {ALICE}"),
-                    format!("/msg mimid accept {ALICE} basic"),
+                    format!("identity {ADDRESS}"),
+                    format!("accept {ADDRESS} basic"),
                 ],
             ),
             (
@@ -1019,7 +1031,7 @@ mod tests {
                     expired: true,
                     problem: String::new(),
                 },
-                vec![format!("/msg mimid identity {ALICE}")],
+                vec![format!("identity {ADDRESS}")],
             ),
             (
                 notice::new_device_notice(ALICE, Some(FINGERPRINT), false),
@@ -1028,10 +1040,7 @@ mod tests {
                     client: "C1".into(),
                     fingerprint: Some(FINGERPRINT.into()),
                 },
-                vec![
-                    format!("/msg mimid identity {ALICE}"),
-                    "from IRC".to_owned(),
-                ],
+                vec![format!("devices {ADDRESS}")],
             ),
             (
                 notice::new_device_notice(ALICE, Some(FINGERPRINT), true),
@@ -1040,7 +1049,17 @@ mod tests {
                     client: "C1".into(),
                     fingerprint: Some(FINGERPRINT.into()),
                 },
-                vec!["/msg mimid devices".to_owned(), "from IRC".to_owned()],
+                vec![format!("devices {ADDRESS}")],
+            ),
+            (
+                notice::certificate_notice("a member", false, "bad", "ab12", None),
+                NoticeKind::CertificateUnverified {
+                    user: String::new(),
+                    certificate: "ab12".into(),
+                    expired: false,
+                    problem: "bad".into(),
+                },
+                vec!["identity <user>".to_owned()],
             ),
             (
                 notice::identity_accepted_notice(ALICE, Some(NEW_SCID)),
@@ -1049,7 +1068,7 @@ mod tests {
                     previous: Some(SCID.into()),
                     scid: Some(NEW_SCID.into()),
                 },
-                vec![format!("/msg mimid identity {ALICE}")],
+                vec![format!("identity {ADDRESS}")],
             ),
             (
                 notice::identity_accepted_notice(ALICE, None),
@@ -1058,10 +1077,7 @@ mod tests {
                     previous: Some(SCID.into()),
                     scid: None,
                 },
-                vec![
-                    "Security warning".to_owned(),
-                    format!("/msg mimid identity {ALICE}"),
-                ],
+                vec![format!("identity {ADDRESS}")],
             ),
             (
                 notice::verification_notice(ALICE, Some("12345"), true),
@@ -1070,7 +1086,7 @@ mod tests {
                     client: Some("C1".into()),
                     verified: true,
                 },
-                vec![format!("/msg mimid identity {ALICE}")],
+                vec![format!("identity {ADDRESS}")],
             ),
             (
                 notice::verification_notice(ALICE, None, false),
@@ -1079,7 +1095,7 @@ mod tests {
                     client: None,
                     verified: false,
                 },
-                vec![format!("/msg mimid identity {ALICE}")],
+                vec![format!("identity {ADDRESS}")],
             ),
         ];
         for (text, kind, wanted) in cases {
@@ -1088,10 +1104,15 @@ mod tests {
                 .split_once("\n\n")
                 .unwrap_or_else(|| panic!("no paragraph for {kind:?}: {shown}"));
             assert_eq!(first, text, "the store's text, unchanged");
-            assert!(hint.starts_with("This app "), "{kind:?}: {hint}");
+            if let NoticeKind::IdentityAccepted { scid: None, .. } = kind {
+                assert!(first.contains("Security warning"), "{first}");
+            }
             assert!(!hint.contains('\n'), "one paragraph: {hint}");
+            assert!(hint.contains("system Chat"), "{kind:?}: {hint}");
+            assert!(!hint.contains("/msg"), "{kind:?} names IRC's line: {hint}");
             for part in wanted {
-                assert!(shown.contains(&part), "{kind:?} lacks {part:?}: {shown}");
+                let line = format!("write in the system Chat: {part}");
+                assert!(hint.contains(&line), "{kind:?} lacks {line:?}: {hint}");
             }
         }
     }
