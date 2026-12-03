@@ -545,6 +545,15 @@ thread hand-off for every event, and vendoring.
 
 ## 3. Decisions (Mark, 2026-11-22)
 
+> **Superseded in part, 2026-12-02 (decision mimid-1wgh.200).** After the
+> 2026-11-29 drop of this design (epic mimid-s4oy), purple-mimi returns in
+> another shape: a plain-C plugin that is a client of a running
+> mimid-agent over the front-end protocol (decision mimid-1wgh.173,
+> agent-frontend-protocol.md), CBOR over a Unix socket. P1 (embedded
+> core), P3 (C glue over a Rust C ABI) and P6 (state lock and takeover)
+> no longer apply; the libpurple glue of §8 still does. §5 and §6
+> describe the embedded design and are kept as its record.
+
 P1 to P7 are recorded on bead mimid-s4oy.2 and PQ1 to PQ12 on
 mimid-s4oy.3, both closed with them. P1 to P7 replaced the seven open
 questions of step 2; PQ1 to PQ12 the twelve of the design, and each but

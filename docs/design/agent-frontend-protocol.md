@@ -27,6 +27,10 @@ What it is for:
   (epic mimid-wmdj, decision mimid-1wgh.164) is the next one and is
   large. IRC is 13,090 lines and the JMAP bridge 7,742 inside the
   daemon already.
+- **A libpurple plugin can be plain C.** purple-mimi returns as a
+  client of this protocol (decision mimid-1wgh.200), so the wire needs a
+  C-friendly CBOR profile: length-prefixed frames, definite lengths,
+  text keys, no tags or floats. To be written into §4 with the build.
 - **A front end that crashes does not take the MLS state with it.**
   This is a consequence and not the reason. The reason it is not the
   reason is in §2.

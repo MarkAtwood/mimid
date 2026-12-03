@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.200",
+  "title": "Decision: purple-mimi returns as a thin C client of the running agent, over the front-end protocol (CBOR over a Unix socket)",
+  "description": "Mark, 2026-12-02: 'run the agent, and then a protocol between the agent and purple'; CBOR.\n\nSUPERSEDES: purple-mimi decision P1 (2026-11-22, the plugin embeds mimid-agent-core through a Rust C ABI and is itself an MLS device; docs/design/purple-mimi.md §3) and P3/P6 with it. REOPENS the 2026-11-29 drop of purple-mimi (epic mimid-s4oy, closed: 'reach mimid over a protocol they already speak'): the plugin is not a MIMI-native client; it is one more front end of the agent, like IRC.\n\nSHAPE: mimid-agent runs and holds keys, MLS state, store and outbox. purple-mimi is plain C (libpurple 2 and 3 glue as purple-mimi.md §8 designs), connects to the agent's Unix socket (0600, state directory; decision mimid-1wgh.173, docs/design/agent-frontend-protocol.md §4), subscribes to the change feed from a sequence number (TooOld -\u003e reload), and sends the user's actions. Driven from GLib's main loop (GIOChannel), no threads.\n\nWIRE: the front-end protocol of mimid-1wgh.173 / mimid-wmdj.1, CBOR, with a C-FRIENDLY PROFILE to be written into agent-frontend-protocol.md: 4-byte big-endian length prefix then one CBOR map; definite lengths only; text keys; no tags, no floats, no indefinite items; named size limits. Decodable with libcbor (packaged everywhere) or vendored TinyCBOR.\n\nWHY: one protocol with several clients (IRC out of process, XMPP, purple) instead of a third protocol with one client; removes the Rust C ABI, the Windows Rust build and the state-lock takeover (P6); no key material in Pidgin's process (purple-mimi.md §12.1).\n\nCOST: Pidgin needs a running mimid-agent; a Pidgin is a view of the agent's device, not a device of its own; the front-end protocol (mimid-wmdj.1) must be built before the plugin.\n\nINVENTED, NOT FROM SPEC: the protocol and its CBOR profile.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-03T05:14:25.680145651Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-03T05:14:26.060854192Z",
+  "closed_at": "2026-12-03T05:14:26.060854192Z",
+  "close_reason": "Decided by Mark 2026-12-02.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.200",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-03T05:14:25.770619048Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
