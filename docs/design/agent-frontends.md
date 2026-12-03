@@ -3171,9 +3171,9 @@ Added on 2026-11-20:
       `avatarBlobId` are MLS group state the agent does not set, so
       accepting them would show this client what no other member of the
       room can see. A Message's `mentions`, `broadcastMentions`,
-      `threadRootId` without a `replyTo`, `topicId`, `subject` and
-      `metadata` have no MIMI form here; `topicId` is still rendered
-      from a received message's record. `actions` and `bodyType` are
+      `threadRootId` without a `replyTo`, `subject` and `metadata`
+      have no MIMI form here. (`topicId` was refused too until bead
+      mimid-7n7n.14: it is now sent as given, decision mimid-1wgh.212.) `actions` and `bodyType` are
       implemented for one value each, a call and `text/plain`, and
       refused away from it by a check on the value rather than by the
       sweep.

@@ -341,6 +341,7 @@ struct Editable {
     first: mimi_content::MessageId,
     expiry: MessageExpiry,
     in_reply_to: Option<mimi_content::MessageId>,
+    topic_id: Option<String>,
     extensions: BTreeMap<mimi_content::ExtensionKey, mimi_content::RawValue>,
 }
 
@@ -362,10 +363,36 @@ pub struct SendOptions {
     /// (mimi-content-10 §4.1: a reply "SHOULD refer to the most current
     /// version at the time the reply is sent").
     pub in_reply_to_version: Option<crate::convert::MessageRef>,
+    /// The topic it is sent in, as mimi-content-10 `topicId` (§4.1,
+    /// §5.11), kept in the record ([`Message::topic_id`]). By default a
+    /// reply's topic is its target's.
+    pub topic: Topic,
     /// Extensions beside `senderUri` and `roomUri` (mimi-content-10
     /// §4.3), such as a bridge's [`crate::record::ON_BEHALF_OF_KEY`];
     /// keys 1 and 2 are refused by the encoder. The record keeps them.
     pub extensions: BTreeMap<mimi_content::ExtensionKey, mimi_content::RawValue>,
+}
+
+/// The topic a message is sent in ([`SendOptions::topic`]): its
+/// mimi-content-10 `topicId` (§4.1: "a logical grouping of messages
+/// which all share the same value"; §5.11). Whether a reply inherits its
+/// target's topic is decision mimid-1wgh.212: here it does unless the
+/// caller says otherwise, since a front end with no topics (IRC) cannot
+/// name one; the JMAP front end, whose draft says a reply inherits none,
+/// always names one or none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Topic {
+    /// The topic of the message it replies to
+    /// ([`SendOptions::in_reply_to`]), if that one has one; none for a
+    /// message that replies to nothing.
+    #[default]
+    OfReply,
+    /// No topic, even for a reply.
+    Absent,
+    /// This topic: a `topicId` for which [`crate::convert::check_topic_id`]
+    /// holds, as UTF-8.
+    Id(String),
 }
 
 /// What a call is started with ([`Store::start_call_with`]).
@@ -424,6 +451,27 @@ impl Store {
                 mimi_content::MessageId(id.0),
             )),
             None => Err(ActionError::NotReferable(target.to_owned())),
+        }
+    }
+
+    /// The topic a message sent with `options` goes in ([`Topic`]):
+    /// for [`Topic::OfReply`], the kept topic of the message it replies
+    /// to, which [`Store::reply_to`] has already found in the room.
+    fn sent_topic(&self, options: &SendOptions) -> Result<Option<String>, ActionError> {
+        match &options.topic {
+            Topic::OfReply => Ok(options.in_reply_to.as_ref().and_then(|target| {
+                self.state()
+                    .messages
+                    .get(target)
+                    .and_then(|message| message.topic_id.clone())
+            })),
+            Topic::Absent => Ok(None),
+            Topic::Id(topic) if crate::convert::check_topic_id(topic) => Ok(Some(topic.clone())),
+            Topic::Id(_) => Err(AgentError::Invalid(format!(
+                "a topicId is 1 to {} octets",
+                crate::convert::MAX_TOPIC_ID_LEN
+            ))
+            .into()),
         }
     }
 
@@ -1186,16 +1234,19 @@ impl Store {
     }
 
     /// [`Store::send`] with `options`: an expiry as for
-    /// [`Store::send_with`], and the message it replies to, sent as
+    /// [`Store::send_with`], the message it replies to, sent as
     /// `inReplyTo` and kept in the record ([`Message::in_reply_to`],
-    /// [`Message::in_reply_to_id`]).
+    /// [`Message::in_reply_to_id`]), and its topic ([`Topic`]), sent as
+    /// `topicId` and kept as [`Message::topic_id`].
     ///
     /// # Errors
     ///
     /// Those of [`Store::send_with`]; [`ActionError::NoSuchMessage`] for a
-    /// reply to a message the store does not hold, and
+    /// reply to a message the store does not hold,
     /// [`ActionError::NotReferable`] for one to a notice or to a message
-    /// of another room. Nothing is then sent.
+    /// of another room, and [`ActionError::Agent`] with
+    /// `AgentError::Invalid` for a [`Topic::Id`] that
+    /// [`crate::convert::check_topic_id`] refuses. Nothing is then sent.
     #[tracing::instrument(
         level = "debug",
         name = "store_send",
@@ -1224,6 +1275,7 @@ impl Store {
             }
             None => None,
         };
+        let topic = self.sent_topic(options)?;
         let (outgoing, attachments) = self.read_files(files)?;
         // Uploaded before the agent is locked, through the connection for
         // attachments, so that an upload keeps no other send or sync
@@ -1244,6 +1296,7 @@ impl Store {
         let mut agent = self.agent.lock().await;
         let mut content = crate::expiry::content_options(&expiry);
         content.in_reply_to = reply.as_ref().map(|(_, id)| *id);
+        content.topic_id = topic.clone().map(String::into_bytes).unwrap_or_default();
         content.extensions.extend(
             options
                 .extensions
@@ -1284,7 +1337,7 @@ impl Store {
             body_type: BodyType::Plain,
             in_reply_to: reply.as_ref().map(|(r, _)| r.clone()),
             in_reply_to_id: reply.map(|(_, id)| Octets(id.0)),
-            topic_id: None,
+            topic_id: topic,
             attachments,
             extensions,
             reactions: Vec::new(),
@@ -1468,6 +1521,7 @@ impl Store {
             in_reply_to: message
                 .in_reply_to_id
                 .map(|id| mimi_content::MessageId(id.0)),
+            topic_id: message.topic_id.clone(),
             extensions: crate::content::sent_extensions(&message.extensions),
         })
     }
@@ -1496,13 +1550,15 @@ impl Store {
             first,
             expiry,
             in_reply_to,
+            topic_id,
             extensions,
         } = self.editable(key)?;
-        // The edit carries the message's expiry, inReplyTo and
+        // The edit carries the message's expiry, inReplyTo, topicId and
         // extensions, which it cannot change (mimi-content-10 §9.3; docs/design/agent-frontends.md
         // §7.20).
         let mut options = crate::expiry::content_options(&expiry);
         options.in_reply_to = in_reply_to;
+        options.topic_id = topic_id.map(String::into_bytes).unwrap_or_default();
         options.extensions.extend(extensions);
         // Locked until the alias is in, as in Store::send.
         let mut agent = self.agent.lock().await;

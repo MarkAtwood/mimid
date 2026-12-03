@@ -1402,7 +1402,10 @@ impl Session {
         self.own_sends.insert(message_key.clone());
         let mut options = SendOptions::new();
         // +draft/reply names the msgid (senderMsgId) of a message of
-        // this room; one not stored here is sent as a plain message.
+        // this room; one not stored here is sent as a plain message. IRC
+        // has no topics: a reply stays in its target's MIMI topic (the
+        // default, Topic::OfReply; decision mimid-1wgh.212), and a plain
+        // line is in none.
         if let Some(msgid) = reply_tag(line)
             && let Some(target) = self.message_of_msgid(&key, msgid)
         {

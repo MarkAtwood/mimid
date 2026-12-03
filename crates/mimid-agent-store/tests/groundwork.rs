@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use mimi_content::MessageId;
 use mimid_agent_core::{Agent, AgentConfig, Event, HostOptions, ReceivedMessage};
-use mimid_agent_store::action::SendOptions;
+use mimid_agent_store::action::{SendOptions, Topic};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::record::{Octets, Reply};
 use mimid_agent_store::{InvitePolicy, Store};
@@ -265,6 +265,125 @@ async fn replies_are_sent_kept_and_edited_with_their_target() {
     reference.copy_from_slice(&content_id[1..11]);
     assert_eq!(other.in_reply_to, Some(Reply::Reference(Octets(reference))));
     assert_eq!(other.in_reply_to_id, Some(Octets(content_id)));
+}
+
+/// alice's `text` in `room` with mimi-content-10 `topicId` `topic`, built
+/// by hand: the plain agent has no option for one.
+async fn send_in_topic(alice: &mut Agent, room: &str, text: &str, topic: &[u8]) -> MessageId {
+    let content = mimi_content::MimiContent {
+        salt: [0x5a; 16],
+        replaces: None,
+        topic_id: topic.to_vec(),
+        expires: None,
+        in_reply_to: None,
+        mimi_extensions: mimi_content::Extensions {
+            sender_uri: Some(ALICE.to_owned()),
+            room_uri: Some(room.to_owned()),
+            other: BTreeMap::new(),
+        },
+        nested_part: mimi_content::NestedPart {
+            disposition: mimi_content::Disposition::RENDER,
+            language: String::new(),
+            part: mimi_content::Part::Single {
+                content_type: "text/plain;charset=utf-8".to_owned(),
+                content: text.as_bytes().to_vec(),
+            },
+        },
+    };
+    alice.send_content(room, &content).await.unwrap().message_id
+}
+
+/// Oracle: mimi-content-10 §4.1 (`topicId` {2}, a logical grouping),
+/// §5.11 (later messages carry the same `topicId` to stay in the topic),
+/// §9.3 (an edit changes only the NestedPart); decision mimid-1wgh.212
+/// (a reply inherits its target's topic unless the caller says
+/// otherwise). Regression test for bead mimid-7n7n.14: every message the
+/// store sent had no `topicId`, so a reply left its peer's topic.
+#[tokio::test]
+async fn a_reply_stays_in_its_targets_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, room_key, changes) = alice_and_bob(dir.path()).await;
+    let first = send_in_topic(&mut alice, &room, "in plans", b"plans").await;
+    until_store(&bob, &changes, |s| key_of(s, "in plans").is_some()).await;
+    let target = key_of(&bob, "in plans").unwrap();
+    assert_eq!(
+        bob.state().messages[&target].topic_id.as_deref(),
+        Some("plans")
+    );
+
+    // A reply with no topic named inherits the target's, on the wire and
+    // in the record.
+    let mut options = SendOptions::new();
+    options.in_reply_to = Some(target.clone());
+    let reply = bob
+        .send_message(bob.new_key(), &room_key, "agreed", &[], &options)
+        .await
+        .unwrap();
+    assert_eq!(reply.topic_id.as_deref(), Some("plans"));
+    let got = until_message(&mut alice, &changes, |m| {
+        m.text.as_deref() == Some("agreed")
+    })
+    .await;
+    assert_eq!(got.content.topic_id, b"plans");
+
+    // An edit of it keeps the topic.
+    bob.edit(&reply.key, "agreed, edited", BodyType::Plain)
+        .await
+        .unwrap();
+    let edit = until_message(&mut alice, &changes, |m| {
+        m.text.as_deref() == Some("agreed, edited")
+    })
+    .await;
+    assert!(edit.content.replaces.is_some());
+    assert_eq!(edit.content.topic_id, b"plans");
+
+    // A message replying to nothing has no topic.
+    let plain = bob
+        .send_message(bob.new_key(), &room_key, "aside", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    assert_eq!(plain.topic_id, None);
+    let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some("aside")).await;
+    assert!(got.content.topic_id.is_empty());
+
+    // A reply the caller takes out of the topic, and a message the
+    // caller puts in one.
+    let mut options = SendOptions::new();
+    options.in_reply_to = Some(target.clone());
+    options.topic = Topic::Absent;
+    let out = bob
+        .send_message(bob.new_key(), &room_key, "outside", &[], &options)
+        .await
+        .unwrap();
+    assert_eq!(out.topic_id, None);
+    let got = until_message(&mut alice, &changes, |m| {
+        m.text.as_deref() == Some("outside")
+    })
+    .await;
+    assert!(got.content.topic_id.is_empty());
+    assert_eq!(got.content.in_reply_to, Some(first));
+    let mut options = SendOptions::new();
+    options.topic = Topic::Id("lunch".to_owned());
+    let named = bob
+        .send_message(bob.new_key(), &room_key, "noon?", &[], &options)
+        .await
+        .unwrap();
+    assert_eq!(named.topic_id.as_deref(), Some("lunch"));
+    let got = until_message(&mut alice, &changes, |m| m.text.as_deref() == Some("noon?")).await;
+    assert_eq!(got.content.topic_id, b"lunch");
+
+    // A topic that would not map back to itself is refused, and nothing
+    // is sent or kept.
+    let before = bob.state().messages.len();
+    for bad in [String::new(), "a".repeat(256)] {
+        let mut options = SendOptions::new();
+        options.topic = Topic::Id(bad);
+        let refused = bob
+            .send_message(bob.new_key(), &room_key, "never", &[], &options)
+            .await;
+        assert!(refused.is_err(), "{refused:?}");
+    }
+    assert_eq!(bob.state().messages.len(), before);
 }
 
 /// The reactions of message `key` in `store`, added up.

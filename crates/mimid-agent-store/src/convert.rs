@@ -30,15 +30,31 @@ pub fn sender_msg_id(accepted_at: u64, id: &MessageId) -> String {
     Ulid::from_parts(accepted_at, u128::from_be_bytes(random)).to_string()
 }
 
+/// The longest `topicId` mapped, in octets: draft-atwood-jmap-chat-00
+/// §Message `topicId` ("MUST NOT exceed 255 bytes"), which
+/// draft-atwood-jmap-chat-mimi-00 §Topics carries over to MIMI's (decision
+/// mimid-1wgh.13.4). Sending holds to it too ([`check_topic_id`]), so a
+/// sent topic renders back as sent.
+pub const MAX_TOPIC_ID_LEN: usize = 255;
+
 /// The JMAP `topicId` of a MIMI `topicId` (draft-atwood-jmap-chat-mimi-00
 /// §Topics): the octets as UTF-8, or none when they are empty, not UTF-8,
-/// or over 255 octets.
+/// or over [`MAX_TOPIC_ID_LEN`] octets.
 #[must_use]
 pub fn topic_id(octets: &[u8]) -> Option<String> {
-    if octets.is_empty() || octets.len() > 255 {
+    if octets.is_empty() || octets.len() > MAX_TOPIC_ID_LEN {
         return None;
     }
     String::from_utf8(octets.to_vec()).ok()
+}
+
+/// Whether `topic` may be sent as a MIMI `topicId` (decision
+/// mimid-1wgh.212): not empty, which mimi-content-10 §4.1 reads as no
+/// topic, and at most [`MAX_TOPIC_ID_LEN`] octets, so that
+/// [`topic_id`] maps it back to itself.
+#[must_use]
+pub fn check_topic_id(topic: &str) -> bool {
+    !topic.is_empty() && topic.len() <= MAX_TOPIC_ID_LEN
 }
 
 /// An RFC 8620 §1.4 UTCDate for `ms` milliseconds since the UNIX epoch,
@@ -200,6 +216,14 @@ mod tests {
         assert_eq!(topic_id(&[0xff, 0xfe]), None);
         assert_eq!(topic_id(&[b'a'; 255]).map(|t| t.len()), Some(255));
         assert_eq!(topic_id(&[b'a'; 256]), None);
+        // What may be sent is what maps back to itself.
+        for sent in ["plans", "é", &"a".repeat(MAX_TOPIC_ID_LEN)] {
+            assert!(check_topic_id(sent));
+            assert_eq!(topic_id(sent.as_bytes()).as_deref(), Some(sent));
+        }
+        assert!(!check_topic_id(""));
+        assert!(!check_topic_id(&"a".repeat(MAX_TOPIC_ID_LEN + 1)));
+        assert!(!check_topic_id(&"é".repeat(128)));
     }
 
     #[test]

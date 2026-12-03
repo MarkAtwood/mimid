@@ -544,11 +544,15 @@ const REACTION_CONTENT_TYPE: &str = "text/plain;charset=utf-8";
 
 /// What a message to send carries besides its body
 /// ([`Agent::send_message_with`], [`Agent::send_edit_with`]): its
-/// mimi-content-10 §4.1 `expires` and `inReplyTo`, and extensions beside
-/// `senderUri` and `roomUri` (§4.3). The default carries none of them.
+/// mimi-content-10 §4.1 `topicId`, `expires` and `inReplyTo`, and
+/// extensions beside `senderUri` and `roomUri` (§4.3). The default
+/// carries none of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ContentOptions {
+    /// The message's `topicId` (mimi-content-10 §4.1, §5.11), empty for
+    /// none. An edit carries the one of the message it edits (§9.3).
+    pub topic_id: Vec<u8>,
     /// The message's `expires`.
     pub expires: Option<Expiration>,
     /// The message's `inReplyTo` (mimi-content-10 §4.1, §5.2): the
@@ -560,15 +564,16 @@ pub struct ContentOptions {
 }
 
 impl ContentOptions {
-    /// Neither `expires`, `inReplyTo` nor further extensions.
+    /// Neither `topicId`, `expires`, `inReplyTo` nor further extensions.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets `content`'s `expires` and `inReplyTo` and adds the
-    /// extensions.
+    /// Sets `content`'s `topicId`, `expires` and `inReplyTo` and adds
+    /// the extensions.
     fn apply(&self, content: &mut MimiContent) {
+        content.topic_id.clone_from(&self.topic_id);
         content.expires = self.expires;
         content.in_reply_to = self.in_reply_to;
         content

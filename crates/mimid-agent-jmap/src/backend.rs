@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::project::VTC;
-use mimid_agent_store::action::{MemberChanges, OutgoingFile, Role, SendOptions};
+use mimid_agent_store::action::{MemberChanges, OutgoingFile, Role, SendOptions, Topic};
 use mimid_agent_store::blobs::{BlobError, BlobQuota, BlobStore, MAX_ATTACHMENT_LEN};
 use mimid_agent_store::convert::parse_utc_date;
 use mimid_agent_store::record::{Call, MessageExpiry, RoomStatus};
@@ -625,6 +625,15 @@ impl AgentChat {
         }
         let expiry = requested_expiry(&message)?;
         if let Some(call) = requested_call(&message)? {
+            if message.topic_id.is_some() {
+                return Err(BackendSetError::SetError(Box::new(
+                    set_error(
+                        SetErrorType::Forbidden,
+                        "a call to join is not sent in a topic by this server",
+                    )
+                    .with_properties(["topicId"]),
+                )));
+            }
             if message.reply_to.is_some() {
                 return Err(BackendSetError::SetError(Box::new(
                     set_error(
@@ -665,6 +674,13 @@ impl AgentChat {
             }
             options.in_reply_to = Some(key(target));
         }
+        // §Message `topicId`: "a reply inherits neither topicId nor
+        // subject", so the store is told the topic, or none (decision
+        // mimid-1wgh.212).
+        options.topic = match &message.topic_id {
+            Some(topic) => Topic::Id(topic.clone()),
+            None => Topic::Absent,
+        };
         let sent = self
             .store
             .send_message(
