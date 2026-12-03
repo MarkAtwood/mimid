@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.212",
   "title": "A sent reply's topicId: inherited by the store, never by JMAP",
   "description": "mimi-content-10 §4.1 (topicId {2}: a logical grouping; empty is none) and §5.11 ('Subsequent messages may include the same topicId') say nothing on whether a reply carries the topicId of the message it replies to. draft-atwood-jmap-chat-00 §Message topicId does: 'a reply inherits neither topicId nor subject from the Message it replies to, and servers MUST NOT set topicId on the sender's behalf.' Readings: (a) the store never inherits, each front end sets the topic itself; (b) the store inherits by default, a front end can say none or name one; (c) inherit always. CHOSEN (b): SendOptions.topic is Topic::OfReply by default (the replied-to message's topicId, none for a message that replies to nothing), Topic::Absent, or Topic::Id. Why: a front end whose protocol has no topic (IRC's +draft/reply, a plain line has none) cannot name one, and a reply that leaves its peer's topic lands outside the conversation on every topic-aware client; JMAP has topicId as a first-class property, so the JMAP front end passes the client's value exactly (Topic::Id when present, Topic::Absent when not), as its draft requires. An edit carries the topicId of the message it edits (mimi-content-10 §9.3: the sender MUST NOT change any portion but the NestedPart). An outgoing topicId is non-empty UTF-8 of at most 255 octets, the bound decision mimid-1wgh.13.4 (J5) puts on the JMAP mapping, so the record renders back as sent. Bead mimid-7n7n.14.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T07:09:09.912311397Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T07:09:09.912311397Z",
+  "updated_at": "2026-12-03T07:09:13.060802005Z",
+  "closed_at": "2026-12-03T07:09:13.060802005Z",
+  "close_reason": "Decided per mimid-7n7n.14 brief (Mark 2026-12-02: reply inherits topicId by default) and draft-atwood-jmap-chat-00 §Message topicId for JMAP",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.212",
