@@ -10,9 +10,6 @@
   "created_at": "2026-11-25T20:12:54.352261107Z",
   "created_by": "Mark Atwood",
   "updated_at": "2026-11-25T23:05:14.848565079Z",
-  "labels": [
-    "human"
-  ],
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.37.113",
