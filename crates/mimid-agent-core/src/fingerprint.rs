@@ -27,10 +27,13 @@
 //! - [`client_id`]: a record key for a device, not something people
 //!   compare.
 //!
-//! Each function is pure and depends only on its arguments, so a cache
-//! keyed by exactly those arguments (bead mimid-7n7n.25) can wrap
-//! [`user_half`] and [`device_fingerprint`]; [`comparison_code`] only
-//! orders two halves and costs nothing.
+//! Each half is a pure function of the octets it hashes, so
+//! [`user_half`] and [`device_fingerprint`] keep the halves they compute
+//! in one process-wide cache keyed by exactly those octets (version,
+//! `key`, normalized `id`), bounded by [`cache::CAPACITY`] entries and
+//! never invalidated (bead mimid-7n7n.25, decision mimid-1wgh.219).
+//! Every caller, the store, IRC and JMAP alike, shares it.
+//! [`comparison_code`] only orders two halves and costs nothing.
 //!
 //! The fixtures are `tests/fixtures/fingerprint/`: a Python oracle that
 //! first reproduces libsignal's version-1 vector, then prints mimid's.
@@ -43,14 +46,23 @@
 //!   the same digits only if it follows decision mimid-1wgh.206; until
 //!   it is written into draft-atwood-mls-didwebvh-credential (bead
 //!   mimid-7n7n.10.10) nothing else defines it.
-//! - Each half costs [`ITERATIONS`] SHA-512 computations; nothing is
-//!   cached here.
+//! - A half not in the cache costs [`ITERATIONS`] SHA-512 computations;
+//!   one in it costs a lock and a map lookup. [`cache`] has the cache's
+//!   own limitations.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::uri::normalized_uri;
+
+pub mod cache;
+
+use cache::{HalfCache, Inputs};
+
+/// The process-wide cache [`cached_half`] reads and fills.
+static CACHE: LazyLock<HalfCache> = LazyLock::new(|| HalfCache::new(cache::CAPACITY));
 
 /// SHA-512 rounds per half: Signal's value (libsignal fingerprint.rs
 /// `fingerprint_test_v1`; NumericFingerprintGenerator.java, "5200 > 112
@@ -239,7 +251,7 @@ pub fn user_half(scid: &str, user_uri: &str) -> Result<Half, FingerprintError> {
         return Err(FingerprintError::ScidAlphabet);
     }
     let uri = checked_uri(user_uri)?;
-    Ok(signal_half(USER_VERSION, scid.as_bytes(), uri.as_bytes()))
+    Ok(cached_half(USER_VERSION, scid.as_bytes(), uri.as_bytes()))
 }
 
 /// The comparison code of two halves (from [`user_half`]): the lesser
@@ -268,7 +280,7 @@ pub fn comparison_code(a: &Half, b: &Half) -> ComparisonCode {
 pub fn device_fingerprint(signature_key: &[u8], user_uri: &str) -> Result<Half, FingerprintError> {
     let key = tls_encoded_key(signature_key)?;
     let uri = checked_uri(user_uri)?;
-    Ok(signal_half(DEVICE_VERSION, &key, uri.as_bytes()))
+    Ok(cached_half(DEVICE_VERSION, &key, uri.as_bytes()))
 }
 
 /// A device's record key: the first 16 octets of
@@ -285,10 +297,26 @@ pub fn client_id(signature_key: &[u8]) -> ClientId {
     ClientId(base32_lower(&digest[..CLIENT_ID_OCTETS]))
 }
 
+/// [`signal_half`] through [`CACHE`], keyed by exactly its arguments.
+fn cached_half(version: [u8; 2], key: &[u8], id: &[u8]) -> Half {
+    CACHE.get_or_compute(Inputs::new(version, key, id), || {
+        signal_half(version, key, id)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many halves [`signal_half`] has computed on this thread: a
+    /// test's own count, whatever other tests do to [`CACHE`].
+    static COMPUTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// libsignal `Fingerprint::get_fingerprint` and `get_encoded_string` with
 /// the version as an argument: [`ITERATIONS`] rounds of SHA-512, then six
 /// five-octet big-endian chunks, each mod 100000.
 fn signal_half(version: [u8; 2], key: &[u8], id: &[u8]) -> Half {
+    #[cfg(test)]
+    COMPUTED.with(|n| n.set(n.get() + 1));
     let mut hash = Sha512::new()
         .chain_update(version)
         .chain_update(key)
@@ -630,6 +658,130 @@ mod tests {
             tls_encoded_key(&[1; MAX_SIGNATURE_KEY_LEN]).expect("key")[..2],
             [0x50, 0x00]
         );
+    }
+
+    fn computed() -> u64 {
+        COMPUTED.with(std::cell::Cell::get)
+    }
+
+    /// Through the process-wide cache: the second computation of a half
+    /// over the same inputs, and of a URI with the same normal form, is
+    /// a hit. The URI is this test's own, so no other test fills its
+    /// entry first.
+    #[test]
+    fn second_user_half_is_a_cache_hit() {
+        let scid = vector("scid_a");
+        let uri = "mimi://cache-hit.example/u/alice";
+        let before = computed();
+        let first = user_half(scid, uri).expect("half");
+        assert_eq!(computed(), before + 1, "first computation misses");
+        let second = user_half(scid, uri).expect("half");
+        assert_eq!(computed(), before + 1, "second computation hits");
+        assert_eq!(first, second);
+        let normal = user_half(scid, "MIMI://Cache-Hit.example/u/%61lice").expect("half");
+        assert_eq!(computed(), before + 1, "same normal form hits");
+        assert_eq!(normal, first);
+        assert_eq!(
+            first,
+            signal_half(USER_VERSION, scid.as_bytes(), uri.as_bytes())
+        );
+    }
+
+    #[test]
+    fn second_device_fingerprint_is_a_cache_hit() {
+        let ed = unhex("ed25519_key");
+        let uri = "mimi://cache-hit.example/u/device";
+        let before = computed();
+        let first = device_fingerprint(&ed, uri).expect("fp");
+        let second = device_fingerprint(&ed, uri).expect("fp");
+        assert_eq!(computed(), before + 1);
+        assert_eq!(first, second);
+        let key = tls_encoded_key(&ed).expect("key");
+        assert_eq!(first, signal_half(DEVICE_VERSION, &key, uri.as_bytes()));
+    }
+
+    /// Each field of the key changed alone misses, and every result,
+    /// hit or miss, is the uncached computation's, octet for octet.
+    #[test]
+    fn each_input_alone_misses_and_matches_uncached() {
+        let cache = HalfCache::new(cache::CAPACITY);
+        let scid = vector("scid_a").as_bytes();
+        let other_scid = vector("scid_b").as_bytes();
+        let uri = vector("uri_a").as_bytes();
+        let other_uri = vector("uri_b").as_bytes();
+        let cases: [([u8; 2], &[u8], &[u8]); 4] = [
+            (USER_VERSION, scid, uri),
+            (DEVICE_VERSION, scid, uri),
+            (USER_VERSION, other_scid, uri),
+            (USER_VERSION, scid, other_uri),
+        ];
+        for (i, (version, key, id)) in cases.into_iter().enumerate() {
+            let before = computed();
+            let half = cache.get_or_compute(Inputs::new(version, key, id), || {
+                signal_half(version, key, id)
+            });
+            assert_eq!(computed(), before + 1, "case {i} misses");
+            assert_eq!(cache.len(), i + 1);
+            let uncached = signal_half(version, key, id);
+            assert_eq!(half.digits().as_bytes(), uncached.digits().as_bytes());
+        }
+        for (version, key, id) in cases {
+            let before = computed();
+            let half = cache.get_or_compute(Inputs::new(version, key, id), || {
+                signal_half(version, key, id)
+            });
+            assert_eq!(computed(), before, "a repeat hits");
+            assert_eq!(half, signal_half(version, key, id));
+        }
+    }
+
+    /// The cache never holds more than [`cache::CAPACITY`] entries, and
+    /// evicts the least recently used.
+    #[test]
+    fn cache_is_bounded_least_recently_used_first() {
+        let cache = HalfCache::new(cache::CAPACITY);
+        let half = Half(*b"000000000000000000000000000000");
+        let inputs = |n: usize| Inputs::new(USER_VERSION, &n.to_be_bytes(), b"id");
+        for n in 0..cache::CAPACITY {
+            cache.get_or_compute(inputs(n), || half);
+        }
+        assert_eq!(cache.len(), cache::CAPACITY);
+        // Entry 0 used again, so entry 1 is now the least recently used.
+        cache.get_or_compute(inputs(0), || unreachable!("cached"));
+        cache.get_or_compute(inputs(cache::CAPACITY), || half);
+        assert_eq!(cache.len(), cache::CAPACITY);
+        assert!(cache.contains(&inputs(0)));
+        assert!(!cache.contains(&inputs(1)));
+        assert!(cache.contains(&inputs(2)));
+        assert!(cache.contains(&inputs(cache::CAPACITY)));
+        for n in cache::CAPACITY + 1..3 * cache::CAPACITY {
+            cache.get_or_compute(inputs(n), || half);
+        }
+        assert_eq!(cache.len(), cache::CAPACITY);
+        let empty = HalfCache::new(0);
+        empty.get_or_compute(inputs(0), || half);
+        assert_eq!(empty.len(), 0);
+    }
+
+    /// What a hit saves: `cargo test --release -p mimid-agent-core
+    /// cache_timing -- --ignored --nocapture`. Ignored, as timings are
+    /// not results.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn cache_timing() {
+        const HITS: u32 = 1000;
+        let scid = vector("scid_a");
+        let uri = "mimi://cache-timing.example/u/alice";
+        let start = std::time::Instant::now();
+        user_half(scid, uri).expect("half");
+        let miss = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..HITS {
+            user_half(scid, uri).expect("half");
+        }
+        let hit = start.elapsed() / HITS;
+        println!("miss {miss:?}, hit {hit:?}");
+        assert!(hit < miss);
     }
 
     /// RFC 4648 §10's base32 vectors, lowercased and unpadded.

@@ -22,8 +22,9 @@
 //! - The notices go to the rooms named in each action, not yet to the
 //!   local mimid chat of decision mimid-1wgh.202 (bead mimid-7n7n.28).
 //! - A comparison code costs two runs of
-//!   [`mimid_agent_core::fingerprint::ITERATIONS`] SHA-512 rounds, and
-//!   nothing is cached (bead mimid-7n7n.25).
+//!   [`mimid_agent_core::fingerprint::ITERATIONS`] SHA-512 rounds the
+//!   first time; mimid-agent-core caches each half by its inputs
+//!   (bead mimid-7n7n.25), so asking again costs two lookups.
 //!
 //! [`Message::sender_trust`]: crate::record::Message::sender_trust
 
