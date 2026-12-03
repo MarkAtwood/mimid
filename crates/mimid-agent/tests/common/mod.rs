@@ -529,6 +529,8 @@ pub struct Running {
     pub state_dir: PathBuf,
     /// The daemon's store.
     pub store: Arc<mimid_agent_store::Store>,
+    /// The daemon's credential table, the one its front ends check.
+    pub credentials: Arc<mimid_agent_store::credentials::Credentials>,
     /// The daemon's push subscriptions, with a front end that pushes.
     pub pushes: Option<Arc<mimid_agent_store::push::PushSubscriptions>>,
     stop: oneshot::Sender<()>,
@@ -546,6 +548,7 @@ impl Running {
         let https = daemon.https_addr();
         let ca_bootstrap = daemon.ca_bootstrap_addr();
         let store = Arc::clone(daemon.store());
+        let credentials = Arc::clone(daemon.credentials());
         let pushes = daemon.push_subscriptions().map(Arc::clone);
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(daemon.serve(async move {
@@ -560,6 +563,7 @@ impl Running {
             state_dir: config.state_dir.clone(),
             store,
             pushes,
+            credentials,
             stop,
             task,
         }

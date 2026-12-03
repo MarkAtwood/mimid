@@ -34,6 +34,12 @@
 //!   the daemon also runs on a timer), and [`Credentials::changes`] then
 //!   ticks, so sessions can look whether their credential is still
 //!   active ([`Credentials::is_active`]).
+//! - **WebSocket tickets** ([`tickets`]): a browser cannot set
+//!   `Authorization` on a WebSocket upgrade, so it trades a checked
+//!   [`Login`] for a short-lived single-use ticket
+//!   ([`Credentials::mint_ticket`]) and presents that on the upgrade
+//!   ([`Credentials::redeem_ticket`]). A ticket is minted only from a
+//!   `Login`, so it is this module's check carried one request further.
 //!
 //! Nothing here logs a secret, a verifier or a SCRAM message; the INFO
 //! events name the credential.
@@ -51,6 +57,7 @@
 
 pub mod limits;
 pub mod scram;
+pub mod tickets;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +68,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use scram::{ITERATIONS, SALT_LEN, ScramError, ServerFirst, Verifier};
+use tickets::{Ticket, TicketError};
 
 /// This part's row in `schema_version`.
 const SCHEMA_PART: &str = "credentials";
@@ -379,6 +387,8 @@ pub struct Credentials {
     /// Failed logins and unauthenticated connections (§7.1), shared by
     /// the front ends.
     limiter: std::sync::Arc<limits::Limiter>,
+    /// Outstanding WebSocket tickets ([`tickets`]).
+    tickets: tickets::Tickets,
 }
 
 impl std::fmt::Debug for Credentials {
@@ -509,6 +519,7 @@ impl Credentials {
             last_written: Mutex::new(HashMap::new()),
             changes: watch::Sender::new(0),
             limiter: std::sync::Arc::new(limits::Limiter::new()),
+            tickets: tickets::Tickets::new(),
         };
         credentials.reload()?;
         Ok(credentials)
@@ -978,6 +989,45 @@ impl Credentials {
         )
     }
 
+    /// A WebSocket ticket for `login`, which a credential check just
+    /// answered ([`tickets`]). `Login` cannot be built outside this crate,
+    /// so a ticket can only follow a check.
+    ///
+    /// # Errors
+    ///
+    /// [`TicketError::Revoked`] if the credential is no longer active,
+    /// [`TicketError::TooMany`] at [`tickets::MAX_TICKETS`] outstanding,
+    /// and [`TicketError::Random`].
+    pub fn mint_ticket(&self, login: &Login) -> Result<Ticket, TicketError> {
+        if !self.is_active(login.id) {
+            return Err(TicketError::Revoked);
+        }
+        self.tickets.mint(login)
+    }
+
+    /// The login that minted WebSocket ticket `presented`, if the ticket
+    /// is outstanding and unexpired and its credential is still unrevoked
+    /// (the table is read again first, so a revocation by the CLI counts
+    /// at once). The ticket is spent whatever the answer.
+    #[must_use]
+    pub fn redeem_ticket(&self, presented: &[u8]) -> Option<Login> {
+        let login = self.tickets.take(presented)?;
+        self.refresh_quietly();
+        if self.is_active(login.id) {
+            Some(login)
+        } else {
+            tracing::debug!(credential = %login.name, "WebSocket ticket of a revoked credential");
+            None
+        }
+    }
+
+    /// The outstanding WebSocket tickets, for a test that moves their
+    /// clock ([`tickets::Tickets::set_clock`]) or counts them.
+    #[must_use]
+    pub fn tickets(&self) -> &tickets::Tickets {
+        &self.tickets
+    }
+
     /// Notes a successful login with credential `id` by `by` (the front
     /// end and the peer's address): written at most once a
     /// [`LAST_USED_EVERY_MS`] per credential. A failure is logged.
@@ -1047,6 +1097,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let credentials = Credentials::open(&dir.path().join("state/mimid.sqlite")).unwrap();
         (dir, credentials)
+    }
+
+    /// Decision mimid-1wgh.195: a WebSocket ticket is bound to the
+    /// credential that minted it. Revoking the app password, from
+    /// another connection as the `app-password` CLI does, makes its
+    /// outstanding ticket fail at once rather than when it expires; the
+    /// agent token's ticket, minted alongside, is untouched.
+    #[test]
+    fn a_revoked_credentials_ticket_is_refused() {
+        let (dir, credentials) = open();
+        credentials
+            .set_agent_token(b"agent-token-0123456789")
+            .unwrap();
+        let cli = Credentials::open(&dir.path().join("state/mimid.sqlite")).unwrap();
+        let (_, password) = cli.add("phone", "cli").unwrap();
+        let phone = credentials
+            .check_bearer(password.shown().as_bytes())
+            .unwrap();
+        let token = credentials.check_bearer(b"agent-token-0123456789").unwrap();
+        let phone_ticket = credentials.mint_ticket(&phone).unwrap();
+        let token_ticket = credentials.mint_ticket(&token).unwrap();
+        cli.revoke("phone", "cli").unwrap();
+        assert_eq!(
+            credentials.redeem_ticket(phone_ticket.shown().as_bytes()),
+            None
+        );
+        assert_eq!(
+            credentials.redeem_ticket(token_ticket.shown().as_bytes()),
+            Some(token)
+        );
+        // And a revoked credential's Login mints nothing.
+        assert!(matches!(
+            credentials.mint_ticket(&phone),
+            Err(TicketError::Revoked)
+        ));
     }
 
     /// Oracle: docs/design/frontend-auth.md §3.2: 16 letters a to z, four

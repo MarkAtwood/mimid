@@ -543,6 +543,12 @@ impl Daemon {
         &self.store
     }
 
+    /// The credentials every front end checks logins against, with the
+    /// outstanding WebSocket tickets (a test moves their clock).
+    pub fn credentials(&self) -> &Arc<Credentials> {
+        &self.credentials
+    }
+
     /// The configuration reload, for a caller that asks for one on a
     /// signal (bead mimid-1wgh.140.10); `None` when the configuration
     /// came from code rather than a file and there is nothing to read

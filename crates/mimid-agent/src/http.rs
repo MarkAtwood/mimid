@@ -19,7 +19,10 @@
 //!   module);
 //! - `POST /mimid/do`: one local person driven directly -- join, talk,
 //!   kick, DM, listen -- for an operator or a test (INVENTED, NOT FROM
-//!   SPEC; see the `drive` module).
+//!   SPEC; see the `drive` module);
+//! - `POST /mimid/ws-ticket`: a single-use ticket for opening `/jmap/ws`
+//!   from a browser (INVENTED, NOT FROM SPEC; decision mimid-1wgh.195;
+//!   [`post_ws_ticket`]).
 //!
 //! With `[jmap] enabled = false` there is no JMAP account: every route but
 //! the did:webvh log and the state answer `404` with an RFC 7807 body,
@@ -62,6 +65,20 @@
 //!    attachment link (`GET /attachment/...`) is authorized by its own
 //!    MAC instead, which its route checks
 //!    (`mimid_agent_store::links::AttachmentLinks::check`).
+//!
+//!    The WebSocket upgrade (`GET /jmap/ws`) with no `Authorization`
+//!    header at all may instead carry a ticket, `?ticket=<ticket>`, which
+//!    is how a browser opens it: its WebSocket API cannot set headers
+//!    (bug mimid-1wgh.186; decision mimid-1wgh.195). A ticket comes from
+//!    `POST /mimid/ws-ticket`, which this same check guards, so it is the
+//!    credential check carried one request further and not a second way
+//!    in (`mimid_agent_store::credentials::tickets`). The upgrade must
+//!    then come from an `Origin` in `allowed_origins`, since a browser
+//!    always sends one on a WebSocket and CORS does not apply to it; with
+//!    none, or another, it is `403` before the ticket is looked at, so a
+//!    refused page spends no ticket. Then the ticket is redeemed: good
+//!    once, within its lifetime, while its credential is unrevoked, or it
+//!    is the same `401` as a wrong credential, counted the same way.
 //!
 //!    On either listener a failed credential is counted against its
 //!    source address and the `401` is delayed by what the shared limiter
@@ -271,6 +288,22 @@ const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
 
 /// RFC 7807 §4.2: with type `about:blank`, the title is the status phrase.
 const UNAUTHORIZED_BODY: &str = r#"{"type":"about:blank","title":"Unauthorized","status":401}"#;
+
+/// RFC 7807 body of a ticket upgrade refused for its `Origin`.
+const FORBIDDEN_BODY: &str = r#"{"type":"about:blank","title":"Forbidden","status":403}"#;
+
+/// The path that mints WebSocket tickets. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.195): under `/mimid/`, with the agent's other
+/// routes of its own, because `/jmap/` is where RFC 8620's and RFC
+/// 8887's URLs live and a later JMAP document could name a path there.
+pub const WS_TICKET_PATH: &str = "/mimid/ws-ticket";
+
+/// The query parameter of `/jmap/ws` that carries a ticket. INVENTED, NOT
+/// FROM SPEC (decision mimid-1wgh.195).
+pub const WS_TICKET_PARAM: &str = "ticket";
+
+/// The WebSocket path, the one a ticket opens.
+const WS_PATH: &str = "/jmap/ws";
 
 /// RFC 7807 body of the Host check's refusal.
 const MISDIRECTED_BODY: &str =
@@ -583,7 +616,7 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         .route("/.well-known/jmap", get(get_session))
         .route("/jmap/api", post(post_api))
         .route("/jmap/eventsource", get(get_eventsource))
-        .route("/jmap/ws", get(get_websocket))
+        .route(WS_PATH, get(get_websocket))
         // The upload reads its body itself, capped at MAX_SIZE_UPLOAD;
         // DefaultBodyLimit applies only to extractors such as Bytes.
         .route("/jmap/upload/{accountId}/", post(upload))
@@ -608,6 +641,9 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         .route(crate::control::SYNC_PATH, post(crate::control::post_sync))
         // Driving one local person directly (bead mimid-1wgh.176).
         .route(crate::drive::DRIVE_PATH, post(crate::drive::post_do))
+        // INVENTED, NOT FROM SPEC (decision mimid-1wgh.195): a browser's
+        // ticket for the WebSocket.
+        .route(WS_TICKET_PATH, post(post_ws_ticket))
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
         .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
         .with_state(Arc::clone(&endpoint));
@@ -662,11 +698,27 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
     let presented = if link || ca {
         None
     } else {
-        credential(request.headers())
+        credential(request.headers()).or_else(|| ws_ticket(&request))
     };
-    let login = presented
-        .as_ref()
-        .and_then(|presented| endpoint.credentials.check_bearer(presented.secret()));
+    // Decision mimid-1wgh.195: a ticket is a browser's, so it must come
+    // from an allowed page. Refused before the ticket is looked at, so a
+    // page that may not use it cannot spend it either.
+    if matches!(presented, Some(Presented::Ticket(_))) && origin.is_none() {
+        tracing::debug!("agent WebSocket ticket refused: Origin is not allowed");
+        let mut response = problem_response(StatusCode::FORBIDDEN, FORBIDDEN_BODY);
+        if !endpoint.allowed_origins.is_empty() {
+            response
+                .headers_mut()
+                .append(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        return response;
+    }
+    let login = presented.as_ref().and_then(|presented| match presented {
+        Presented::Ticket(ticket) => endpoint.credentials.redeem_ticket(ticket),
+        Presented::Bearer(secret) | Presented::Basic(secret) => {
+            endpoint.credentials.check_bearer(secret)
+        }
+    });
     if let Some(login) = &login {
         login_succeeded(&endpoint, login, presented.as_ref(), peer);
     }
@@ -812,14 +864,18 @@ enum Presented {
     /// username is ignored (§3.5): the agent serves one user, so the
     /// secret alone picks the credential.
     Basic(Vec<u8>),
+    /// `?ticket=<ticket>` on the WebSocket upgrade, for a browser
+    /// (decision mimid-1wgh.195). Not a credential: what a credential
+    /// check minted (`mimid_agent_store::credentials::tickets`).
+    Ticket(Vec<u8>),
 }
 
 impl Presented {
-    /// The secret itself, to check against the credential table.
+    /// The secret itself, as presented.
+    #[cfg(test)]
     fn secret(&self) -> &[u8] {
         match self {
-            Self::Bearer(secret) => secret,
-            Self::Basic(secret) => secret,
+            Self::Bearer(secret) | Self::Basic(secret) | Self::Ticket(secret) => secret,
         }
     }
 
@@ -828,8 +884,36 @@ impl Presented {
         match self {
             Self::Bearer(_) => "bearer",
             Self::Basic(_) => "basic",
+            Self::Ticket(_) => "ticket",
         }
     }
+}
+
+/// The ticket a `GET /jmap/ws` with no `Authorization` header carries in
+/// its query (decision mimid-1wgh.195), as given: its alphabet is
+/// base64url, which a query does not escape, so nothing is decoded. Its
+/// one `ticket` parameter; none for two, which a browser never sends.
+fn ws_ticket(request: &Request) -> Option<Presented> {
+    if request.method() != Method::GET
+        || request.uri().path() != WS_PATH
+        || request.headers().contains_key(header::AUTHORIZATION)
+    {
+        return None;
+    }
+    ticket_param(request.uri().query()?).map(|ticket| Presented::Ticket(ticket.to_vec()))
+}
+
+/// The value of `query`'s one [`WS_TICKET_PARAM`] parameter.
+fn ticket_param(query: &str) -> Option<&[u8]> {
+    let mut values = query.split('&').filter_map(|pair| {
+        pair.strip_prefix(WS_TICKET_PARAM)
+            .and_then(|rest| rest.strip_prefix('='))
+    });
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value.as_bytes())
 }
 
 /// The credential in the request's one `Authorization` header, under
@@ -926,10 +1010,12 @@ async fn login_failed(
     peer: Option<SocketAddr>,
 ) {
     let mechanism = presented.map_or("none", Presented::mechanism);
-    let reason = if presented.is_none() {
-        "no-credential"
-    } else {
-        "no-such-credential"
+    let reason = match presented {
+        None => "no-credential",
+        // Unknown, spent, expired, or its credential revoked: one reason,
+        // as a wrong secret is one.
+        Some(Presented::Ticket(_)) => "no-such-ticket",
+        Some(_) => "no-such-credential",
     };
     let Some(peer) = peer else {
         tracing::debug!(mechanism, reason, "JMAP login failed");
@@ -958,6 +1044,63 @@ async fn login_failed(
     }
     if !failure.delay.is_zero() {
         tokio::time::sleep(failure.delay).await;
+    }
+}
+
+/// `POST /mimid/ws-ticket` (INVENTED, NOT FROM SPEC; decision
+/// mimid-1wgh.195): a ticket for opening `/jmap/ws` from a browser,
+/// minted for the credential [`guard`] just checked. `200` with
+/// `{"ticket": <ticket>, "expiresInSeconds": <lifetime>}` and no caching;
+/// `429` when too many are outstanding; `404` with JMAP off, since the
+/// socket is JMAP's.
+///
+/// `POST`, because each call makes a new one, and so a browser asks it
+/// through the same CORS preflight as the API.
+async fn post_ws_ticket(
+    State(endpoint): State<Arc<Endpoint>>,
+    login: Option<axum::Extension<Login>>,
+) -> Response {
+    use mimid_agent_store::credentials::tickets::{TICKET_LIFETIME, TicketError};
+    if endpoint.jmap.is_none() {
+        return jmap_off();
+    }
+    // The guard put it there: this route is not one it lets through
+    // without a credential.
+    let Some(axum::Extension(login)) = login else {
+        return problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
+    };
+    match endpoint.credentials.mint_ticket(&login) {
+        Ok(ticket) => {
+            tracing::debug!(credential = %login.name, "WebSocket ticket minted");
+            let mut response = Json(json!({
+                "ticket": ticket.shown(),
+                "expiresInSeconds": TICKET_LIFETIME.as_secs(),
+            }))
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(TicketError::TooMany) => {
+            tracing::debug!("WebSocket ticket refused: too many outstanding");
+            problem_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"type":"about:blank","title":"Too Many Requests","status":429}"#,
+            )
+        }
+        Err(TicketError::Revoked) => problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY),
+        Err(error) => {
+            tracing::error!(
+                name: "agent_ws_ticket_failed",
+                error = &error as &dyn std::error::Error,
+                "no WebSocket ticket could be minted"
+            );
+            problem_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                r#"{"type":"about:blank","title":"Internal Server Error","status":500}"#,
+            )
+        }
     }
 }
 
@@ -1414,12 +1557,14 @@ impl Params {
 /// A call signal is the case that forced it (bead mimid-1wgh.100,
 /// mimid-1wgh.114.8).
 ///
-/// The bearer credential was checked by the layer over every route
+/// The credential was checked by the layer over every route
 /// (docs/design/frontend-auth.md §3) before the upgrade, so the socket
 /// is authenticated from its first frame and carries the account the
-/// credential named. RFC 8887 §4 also allows a token in the
-/// subprotocol; the agent does not take one, because its credential is
-/// already on the request that upgrades.
+/// credential named. A non-browser client sends it in `Authorization`; a
+/// browser, which cannot, sends a ticket in the query and its `Origin`,
+/// both checked by [`guard`] (decision mimid-1wgh.195). RFC 8887 §4 also
+/// allows a token in the subprotocol; the agent does not take one, so no
+/// credential travels in a header that proxies log as routine.
 async fn get_websocket(
     State(endpoint): State<Arc<Endpoint>>,
     upgrade: axum::extract::WebSocketUpgrade,
@@ -1844,6 +1989,43 @@ mod tests {
         assert!(host_allowed(&HeaderMap::new(), &uri, 8484, &[]));
         let uri = "http://evil.example:8484/jmap/api".parse().unwrap();
         assert!(!host_allowed(&HeaderMap::new(), &uri, 8484, &[]));
+    }
+
+    /// Decision mimid-1wgh.195: the ticket is the one `ticket` parameter,
+    /// read only on `GET /jmap/ws` and only with no `Authorization`
+    /// header, so a header client's request is exactly what it was.
+    #[test]
+    fn a_ticket_is_read_from_the_websocket_query_only() {
+        let read = |method: Method, uri: &str, authorization: Option<&str>| {
+            let mut request = Request::builder().method(method).uri(uri);
+            if let Some(value) = authorization {
+                request = request.header(header::AUTHORIZATION, value);
+            }
+            ws_ticket(&request.body(Body::empty()).unwrap())
+                .map(|presented| (presented.mechanism(), presented.secret().to_vec()))
+        };
+        assert_eq!(
+            read(Method::GET, "/jmap/ws?ticket=abc", None),
+            Some(("ticket", b"abc".to_vec()))
+        );
+        assert_eq!(
+            read(Method::GET, "/jmap/ws?x=1&ticket=abc&y=2", None),
+            Some(("ticket", b"abc".to_vec()))
+        );
+        for (method, uri, authorization) in [
+            (Method::GET, "/jmap/ws", None),
+            (Method::GET, "/jmap/ws?", None),
+            (Method::GET, "/jmap/ws?tickets=abc", None),
+            (Method::GET, "/jmap/ws?ticket=a&ticket=b", None),
+            // Elsewhere a ticket is nothing.
+            (Method::GET, "/jmap/eventsource?ticket=abc", None),
+            (Method::GET, "/.well-known/jmap?ticket=abc", None),
+            (Method::POST, "/jmap/ws?ticket=abc", None),
+            // A header client is checked by its header alone.
+            (Method::GET, "/jmap/ws?ticket=abc", Some("Bearer x")),
+        ] {
+            assert_eq!(read(method, uri, authorization), None, "{uri}");
+        }
     }
 
     #[test]

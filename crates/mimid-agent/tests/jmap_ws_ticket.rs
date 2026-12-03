@@ -1,0 +1,370 @@
+//! The JMAP WebSocket opened as a browser opens it (bug mimid-1wgh.186;
+//! decision mimid-1wgh.195; docs/design/frontend-auth.md §4.2).
+//!
+//! A browser's WebSocket API cannot set `Authorization`, so before this a
+//! browser could not open `/jmap/ws` at all, and a call signal reaches a
+//! client no other way. The browser now asks `POST /mimid/ws-ticket` for
+//! a ticket over its ordinary authenticated HTTP, and puts it in the
+//! upgrade's query: `GET /jmap/ws?ticket=<ticket>`, with its own
+//! `Origin`, which must be in `allowed_origins`.
+//!
+//! Oracles: decision mimid-1wgh.195 (one use, short life, bound to the
+//! credential that minted it, `Origin` checked); RFC 6455 §4.1 (a browser
+//! always sends `Origin` on the upgrade, and no `Authorization`);
+//! draft-atwood-jmap-vtc-wss-00 §`VTCStreamEnable` and §`VTCCallSignal`.
+//!
+//! Offline: daemons and a test provider in this process.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{ALICE, BOB, Running, config, server};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+/// The page's origin, as `allowed_origins` names it.
+const APP: &str = "http://app.example:3000";
+
+/// The ticket endpoint. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.195).
+const TICKET_PATH: &str = "/mimid/ws-ticket";
+
+type Stream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// `user`'s configuration with the VTC surface on and the page's origin
+/// allowed.
+fn browser_config(
+    server: &common::Server,
+    user: &'static str,
+    dir: &std::path::Path,
+    invites: &str,
+) -> mimid_agent::Config {
+    let mut config = config(server, user, dir, invites);
+    config.jmap.vtc = true;
+    config.allowed_origins = vec![APP.to_owned()];
+    config
+}
+
+/// `POST /mimid/ws-ticket` with `authorization` (none if `None`) and the
+/// page's `Origin`: the status and the body.
+async fn ask_ticket(daemon: &Running, authorization: Option<&str>) -> (u16, Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{}{TICKET_PATH}", daemon.base()))
+        .header("Origin", APP);
+    if let Some(authorization) = authorization {
+        request = request.header("Authorization", authorization);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let body = response.bytes().await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
+}
+
+/// A ticket minted with the agent token.
+async fn ticket(daemon: &Running) -> String {
+    let (status, body) = ask_ticket(daemon, Some(&format!("Bearer {}", daemon.token()))).await;
+    assert_eq!(status, 200, "{body}");
+    body["ticket"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no ticket in {body}"))
+        .to_owned()
+}
+
+/// The upgrade a browser sends for `new WebSocket(url, ["jmap"])` from
+/// `origin` (none if `None`): `Sec-WebSocket-Protocol: jmap`, never an
+/// `Authorization` header, `query` after `/jmap/ws`. The open socket, or
+/// the refusal's status.
+async fn open(daemon: &Running, query: &str, origin: Option<&str>) -> Result<Stream, u16> {
+    let url = daemon.base().replacen("http://", "ws://", 1) + "/jmap/ws" + query;
+    let mut request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", daemon.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap");
+    if let Some(origin) = origin {
+        request = request.header("Origin", origin);
+    }
+    match tokio_tungstenite::connect_async(request.body(()).unwrap()).await {
+        Ok((socket, response)) => {
+            assert_eq!(response.status(), 101);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("sec-websocket-protocol")
+                    .map(|v| v.to_str().unwrap()),
+                Some("jmap"),
+                "RFC 8887 §4: the agent must select the jmap subprotocol"
+            );
+            Ok(socket)
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(other) => panic!("the upgrade failed below HTTP: {other}"),
+    }
+}
+
+/// The next `@type` `want` frame on `socket` whose `participantId` is
+/// `from`. Other frames are skipped. No deadline: a frame that never
+/// comes hangs the test and names what it was waiting for.
+async fn until_signal(socket: &mut Stream) -> Value {
+    eprintln!("waiting for a VTCCallSignal frame");
+    loop {
+        let frame = socket.next().await.expect("the socket closed").unwrap();
+        let Message::Text(text) = frame else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_ne!(
+            value["@type"],
+            json!("RequestError"),
+            "the socket refused a frame: {value}"
+        );
+        if value["@type"] == json!("VTCCallSignal") {
+            return value;
+        }
+    }
+}
+
+/// The regression test of bug mimid-1wgh.186: a browser opens the socket
+/// with a ticket and no `Authorization` header, sends `VTCStreamEnable`,
+/// and receives the `VTCCallSignal` of an offer in its call. Before the
+/// fix there was no way to: the upgrade answered `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_browser_opens_the_socket_with_a_ticket_and_receives_a_call_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&browser_config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let bob = Running::start(&browser_config(&server, BOB, dir.path(), "any")).await;
+    let a = alice.client().await;
+    let b = bob.client().await;
+    let vtc = mimid_agent_jmap::vtc::CAPABILITY;
+
+    // A chat, bob joining at his next sync, and alice's call in it.
+    let mut b_chats = b.events().await;
+    let contact = a.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let chat = a
+        .create(
+            "Chat",
+            json!({"kind": "group", "name": "calls", "memberIds": [contact]}),
+        )
+        .await;
+    let chat_a = chat["id"].as_str().unwrap().to_owned();
+    b_chats.until_changed("Chat").await;
+    let created = a
+        .call_using(
+            &[vtc],
+            "VTCCall/set",
+            json!({"create": {"k": {
+                "callType": "room",
+                "mediaTypes": ["audio"],
+                "chatId": chat_a,
+            }}}),
+        )
+        .await;
+    let call_a = created["created"]["k"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the call was not made: {created}"))
+        .to_owned();
+
+    // bob's page: a ticket over authenticated HTTP, then the socket as a
+    // browser opens it.
+    let ticket = ticket(&bob).await;
+    let mut socket = open(&bob, &format!("?ticket={ticket}"), Some(APP))
+        .await
+        .unwrap_or_else(|status| panic!("the browser's upgrade was refused: {status}"));
+    socket
+        .send(Message::Text(
+            json!({"@type": "VTCStreamEnable"}).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+    const OFFER: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n";
+    let answer = a
+        .call_using(
+            &[vtc],
+            "VTCCall/signal",
+            json!({"callId": call_a, "signal": "offer", "sdp": OFFER}),
+        )
+        .await;
+    assert!(answer.get("type").is_none(), "{answer}");
+    let got = until_signal(&mut socket).await;
+    assert_eq!(got["signal"], json!("offer"), "{got}");
+    assert_eq!(got["sdp"], json!(OFFER), "{got}");
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Every way a ticket upgrade is refused (decision mimid-1wgh.195), each
+/// showing a wrong identity rejected (AGENTS.md "Security invariants").
+/// One daemon; no call is needed to be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_upgrade_is_refused_unless_everything_holds() {
+    use mimid_agent_store::credentials::tickets::{TICKET_LEN, TICKET_LIFETIME};
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&browser_config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+    // No ticket, and no Authorization: 401, as before.
+    assert_eq!(open(&alice, "", Some(APP)).await.err(), Some(401));
+    assert_eq!(open(&alice, "?ticket=", Some(APP)).await.err(), Some(401));
+
+    // A ticket nobody minted, of the right form: 401, and counted against
+    // the source like a wrong password (credentials::limits). A login
+    // first, which makes the limiter forget the two failures above; then
+    // `first` false says it counted the forged ticket.
+    ticket(&alice).await;
+    let forged = "A".repeat(TICKET_LEN);
+    assert_eq!(
+        open(&alice, &format!("?ticket={forged}"), Some(APP))
+            .await
+            .err(),
+        Some(401)
+    );
+    assert!(
+        !alice.credentials.limiter().failed(loopback).first,
+        "a wrong ticket must count as a failed login"
+    );
+
+    // A good ticket opens it once; the second use is refused.
+    let once = ticket(&alice).await;
+    let socket = open(&alice, &format!("?ticket={once}"), Some(APP))
+        .await
+        .unwrap();
+    drop(socket);
+    assert_eq!(
+        open(&alice, &format!("?ticket={once}"), Some(APP))
+            .await
+            .err(),
+        Some(401),
+        "a ticket must be good once"
+    );
+
+    // A ticket one character off: 401, and the real one still works.
+    let real = ticket(&alice).await;
+    let mut wrong = real.clone().into_bytes();
+    wrong[0] = if wrong[0] == b'A' { b'B' } else { b'A' };
+    let wrong = String::from_utf8(wrong).unwrap();
+    assert_eq!(
+        open(&alice, &format!("?ticket={wrong}"), Some(APP))
+            .await
+            .err(),
+        Some(401)
+    );
+
+    // From an Origin not in allowed_origins, or with none: 403, and the
+    // ticket is not spent, so the right page can still use it.
+    for origin in [Some("http://evil.example"), Some("null"), None] {
+        assert_eq!(
+            open(&alice, &format!("?ticket={real}"), origin).await.err(),
+            Some(403),
+            "{origin:?}"
+        );
+    }
+    open(&alice, &format!("?ticket={real}"), Some(APP))
+        .await
+        .unwrap();
+
+    // Expired: the daemon's ticket clock is moved past the lifetime, no
+    // sleeping. The clock is put back after.
+    let start = Instant::now();
+    let offset = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&offset);
+    alice.credentials.tickets().set_clock(Arc::new(move || {
+        start + Duration::from_secs(read.load(Ordering::SeqCst))
+    }));
+    let stale = ticket(&alice).await;
+    offset.store(TICKET_LIFETIME.as_secs(), Ordering::SeqCst);
+    assert_eq!(
+        open(&alice, &format!("?ticket={stale}"), Some(APP))
+            .await
+            .err(),
+        Some(401),
+        "an expired ticket must be refused"
+    );
+    alice
+        .credentials
+        .tickets()
+        .set_clock(Arc::new(Instant::now));
+
+    // Minting needs a credential: none, a wrong one.
+    assert_eq!(ask_ticket(&alice, None).await.0, 401);
+    assert_eq!(
+        ask_ticket(&alice, Some(&format!("Bearer {}x", alice.token())))
+            .await
+            .0,
+        401
+    );
+
+    // An app password's ticket, the password revoked by the CLI before
+    // the ticket is used: refused at once, not when the ticket expires.
+    let (_, password) = alice.store_credentials().add("browser", "cli").unwrap();
+    let (status, body) = ask_ticket(&alice, Some(&format!("Bearer {}", password.shown()))).await;
+    assert_eq!(status, 200, "{body}");
+    let revoked = body["ticket"].as_str().unwrap().to_owned();
+    alice.store_credentials().revoke("browser", "cli").unwrap();
+    assert_eq!(
+        open(&alice, &format!("?ticket={revoked}"), Some(APP))
+            .await
+            .err(),
+        Some(401),
+        "a revoked credential's ticket must be refused"
+    );
+
+    // The header path is unchanged for a client that can send one: no
+    // Origin, no ticket.
+    let url = alice.base().replacen("http://", "ws://", 1) + "/jmap/ws";
+    let request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header("Host", alice.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap")
+        .header("Authorization", format!("Bearer {}", alice.token()))
+        .body(())
+        .unwrap();
+    tokio_tungstenite::connect_async(request).await.unwrap();
+
+    alice.stop().await;
+}
+
+/// Without `allowed_origins` no page may use a ticket at all: the agent
+/// has said no browser is welcome, so every ticket upgrade is `403`.
+#[tokio::test]
+async fn with_no_allowed_origins_a_ticket_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let ticket = ticket(&alice).await;
+    assert_eq!(
+        open(&alice, &format!("?ticket={ticket}"), Some(APP))
+            .await
+            .err(),
+        Some(403)
+    );
+    alice.stop().await;
+}

@@ -476,7 +476,8 @@ Revoking a credential:
   gets `401 M_UNKNOWN_TOKEN` without `soft_logout` (§4.3);
 - deletes its XMPP FAST tokens;
 - drops it from the Bearer cache, so the next JMAP request gets 401 and
-  any open EventSource stream for it is closed.
+  any open EventSource stream for it is closed;
+- makes its outstanding WebSocket tickets fail when presented (§4.2).
 
 Every connection and session therefore records which credential opened
 it. That id is the one new thing each front end has to carry.
@@ -493,6 +494,10 @@ of the password:
 Both are 32 random octets, stored as SHA-256 (random and long, so a
 plain hash is enough), and tied to the credential that minted them.
 Their lifetimes are in §4.
+
+A third is not a login token: the JMAP WebSocket ticket a browser
+trades its credential for, good once within 30 seconds, built the same
+way and in memory only (§4.2).
 
 ## 4. Per protocol
 
@@ -561,6 +566,33 @@ credential on the wire, and SASL SCRAM-SHA-256 is what avoids that.
 - The EventSource and blob download URLs take the same header; an
   EventSource from a browser cannot set headers, which is the CORS
   question already settled for loopback and unchanged here.
+- The WebSocket (`GET /jmap/ws`, RFC 8887) takes the same header, and a
+  browser, whose WebSocket API cannot set one, a ticket instead (bug
+  mimid-1wgh.186; decision mimid-1wgh.195; *INVENTED*, RFC 8887 §4.1
+  has no browser path). The page asks `POST /mimid/ws-ticket` with its
+  credential, as any request, and gets the members `ticket` and
+  `expiresInSeconds` (30); it then opens `/jmap/ws?ticket=<ticket>`.
+  The ticket is 32 octets from the OS RNG as unpadded base64url (43
+  characters, nothing to escape in a query), good for 30 seconds
+  (`TICKET_LIFETIME`) and once, at most 64 outstanding
+  (`MAX_TICKETS`; minting past that is `429`, never an eviction), kept
+  only as SHA-256 in memory, and bound to the credential that minted
+  it: revoking that credential makes its outstanding tickets fail at
+  once, not when they expire (mimid-agent-store's
+  `credentials::tickets`). The ticket is read only on `/jmap/ws`, only
+  with no `Authorization` header, so a header client is untouched.
+  The upgrade must carry an `Origin` in `allowed_origins`, since a
+  browser always sends one on a WebSocket and CORS does not apply;
+  with another or none it is `403` before the ticket is looked at, so
+  a refused page spends no ticket, and with `allowed_origins` empty no
+  ticket opens anything. A ticket unknown, spent, expired or of a
+  revoked credential is the same `401` as a wrong secret, counted and
+  slowed the same way (§7.1). Authorization stays in one place: a
+  ticket is only ever minted from a `Login` the credential check
+  answered, so it is that check carried one request further and not a
+  second credential. Not a subprotocol token, which would put the
+  long-lived secret in a header proxies log; not cookies, refused for
+  CORS (the agent's `http` module).
 - No OAuth. JMAP Chat clients that only do OAuth (jmap-chat-js's
   `GetToken` is shaped for it) can be given an app password as the
   token.
@@ -1182,7 +1214,8 @@ text (people paste passwords there), the SASL payload, or an
 `Authorization` header. The existing canary test
 (crates/mimid-agent/tests/no_token_in_logs.rs) gains an app password,
 a SCRAM exchange, an HTTP Basic login, a Matrix login and a FAST token,
-each checked absent from captured output at TRACE.
+each checked absent from captured output at TRACE. A WebSocket ticket
+(§4.2), used and then refused as spent, is checked the same way.
 
 ## 8. Threat model
 
