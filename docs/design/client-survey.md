@@ -33,7 +33,6 @@ commits:
 |---|---|
 | Goguma (codeberg emersion/goguma) | 0.9.1+1365, `5aa7baa` |
 | soju (codeberg emersion/soju) | `de8690c` |
-| Palaver capability spec, znc-palaver (github cocodelabs) | `57b5927`; znc-palaver 1.2.2 `917f970` |
 | irssi | `43f1727` |
 | WeeChat | `30e63f1` (after 4.10.4) |
 | HexChat | `b544ac3` (repository archived) |
@@ -139,8 +138,8 @@ have a TLS listener (`listen_tls`). There are two ways a phone can use it.
      come with those front ends (epics mimid-wmdj, mimid-rvqk).
   3. Push to wake the app, through whatever relay the app's vendor
      runs (§1.2). Built for Goguma: `soju.im/webpush`, encrypted so the
-     relay sees no text (step 4 in §2). Still missing: Palaver's relay
-     (step 8) and the relays of the front ends not yet built.
+     relay sees no text (step 4 in §2). Still missing: the relays of the
+     front ends not yet built.
 
 A tunnel is the shape the agent recommends: the user runs WireGuard or
 Tailscale on host and phone, and binds `listen_tls` to the tunnel
@@ -162,7 +161,6 @@ APNs or FCM credentials. What the relay sees differs a lot:
 | Conversations (Play) | p2.siacs.eu, reached by XMPP s2s | Sender and a count | Any server that can do s2s (unverified for dialback-only peers) |
 | Monal | eu.prod.push.monal-im.org, by s2s | Same | Same, unverified |
 | Delta Chat | notifications.delta.chat | An opaque token, encrypted to the notifier | Chatmail relays; a non-relay sender unverified (no check found in `chatmaild/notifier.py`) |
-| Palaver | api.palaverapp.com | Message text unless preview is off | The server holding the token |
 | Zulip | Zulip's push bouncer | Encrypted payloads from server 12 on | Registered servers only |
 | Mattermost | TPNS or HPNS | Message preview unless set to ids only | TPNS free, HPNS licensed |
 
@@ -171,7 +169,7 @@ Mattermost, Rocket.Chat, Tinode) needs the vendor's consent to register
 a server that is not theirs, a terms of service question before it is a
 code question. For mimid's privacy story the relay must never see
 message text: Goguma's Web Push is the best case, Matrix with
-`event_id_only` is next, Palaver with previews on is the worst.
+`event_id_only` is next.
 
 ### 1.3 What the store lacked, and where each was closed
 
@@ -202,13 +200,20 @@ families named are why each took the shape it did.
 | Client | Platform | Caps it asks for (from source) | Needs for a decent experience | Push | Auth and TLS | Reach |
 |---|---|---|---|---|---|---|
 | Goguma | Android, iOS, Linux | batch, echo-message, labeled-response, message-tags, server-time, sasl, draft/chathistory, draft/event-playback, draft/read-marker, draft/message-redaction, draft/metadata-2, draft/pre-away, soju.im/bouncer-networks(-notify), soju.im/no-implicit-names, soju.im/webpush, and more (`lib/client.dart:100-131`); ISUPPORT `soju.im/FILEHOST`, `VAPID` | Nothing is required. Without bouncer-networks it is a plain IRC client (`client_controller.dart:514-524`); without chathistory there is no backlog on reconnect, Android falls back to a persistent service, and iOS has no background sync (`client_controller.dart:156-175,1242`) | soju.im/webpush only (§1.2) | **The password field shows only if the server offers SASL PLAIN** (`page/connect.dart:223,255,365`). PASS is in the code but the UI never sets it. TLS by default; a self-signed certificate can be accepted and pinned (`connect.dart:401-414`) | Play 10K+; iOS 10 ratings; Codeberg 159 stars |
-| Palaver | iOS, closed | `palaverapp.com`, server-time, sasl, multi-prefix (capability spec README); ircv3.net lists more | Push needs the `palaverapp.com` cap and the PALAVER command set | The server POSTs JSON to api.palaverapp.com with the app's bearer token (znc-palaver `palaver.cpp:803-848`) | SASL; mechanisms unknown | **Possibly gone**: the iTunes lookup for id 538073623 returned no result in three stores, the store page 404s and palaverapp.com has an expired certificate. Last version seen 2.10.3, 2024. Unverified |
 | irssi | terminal | message-tags, sasl, server-time, extended-join, and older caps (`src/irc/core/irc-servers.h:18-30`) | Works today | none | PASS or SASL (PLAIN, EXTERNAL, SCRAM) | 3.2K stars |
 | WeeChat | terminal | batch, echo-message, message-tags, server-time, draft/multiline, account-tag, and others (`src/plugins/irc/irc-command.h:49-52`) | Works today | none (its phone app uses WeeChat's own relay protocol) | PASS or SASL | 3.4K stars |
 | HexChat | desktop | server-time, account-tag, and older caps; no message-tags (`src/common/inbound.c:1731-1757`) | Works today | none | PASS or SASL | 3.2K stars, archived |
 | Textual | macOS | v8 branch: chathistory, read-marker, redaction, react, multiline, soju caps; v7 per ircv3.net: sasl, batch, echo-message, server-time | Works today | none | PASS or SASL | 1.9K stars |
 | Halloy | desktop | batch, draft/chathistory, labeled-response, echo-message, draft/read-marker, draft/multiline, soju.im/bouncer-networks, draft/react, draft/reply, draft/message-redaction (`data/src/capabilities.rs:420-520`) | Works today; chathistory and read-marker make it much better | none | PASS or SASL; an option to accept invalid certificates | 4.6K stars |
 | The Lounge | web, self-hosted | its own set plus znc.in/playback (`server/models/network.ts:323-327`) | Works today | Its own Web Push from its own server; nothing needed from mimid | PASS or SASL | 6.4K stars |
+
+Palaver (iOS, closed) is no longer in the table: it is no longer sold.
+The iTunes lookup for id 538073623 returned no result on 2026-11-21 and
+again on 2026-12-02 (US and German stores), the US store page answers
+404, and palaverapp.com's certificate has expired; the last version
+seen was 2.10.3, of 2024 (bead mimid-am5b). Its push relay
+(api.palaverapp.com, which received message text unless previews were
+off) and its step in the list below went with it.
 
 The ircv3.net client table disagrees with the source in places (irssi
 echo-message, Halloy chathistory); the table above follows the source.
@@ -231,7 +236,6 @@ One front end serves both phones.
 | 5 | `draft/read-marker` over the store's read positions | 150 to 250 |
 | 6 | `+draft/reply`, `+draft/react` and `draft/message-redaction` both ways, once the store has replies and reactions (§1.3) | 300 to 500 |
 | 7 | `soju.im/FILEHOST` upload, mapped to MIMI attachments, and download URLs (§1.3) | 500 to 800 |
-| 8 | Palaver: the `palaverapp.com` cap, per-device preferences, mention matching, the POST with `private: true` forced so no text leaves; plus `znc.in/playback`. Only if Palaver is still sold | 400 to 600 |
 
 Do not advertise `soju.im/bouncer-networks`: MIMI has one "network".
 Edits have no IRCv3 form that I found; keep the `(edited)` line.
@@ -632,8 +636,9 @@ mimid-qqtk (store groundwork).
 - **S3. SASL in the IRC front end: yes.** Offer SASL PLAIN, carrying the
   agent token, and keep PASS. Update docs/irc-lessons.md to match.
 - **S4. Push through vendor relays: on by default, minimal payloads.**
-  Matrix pushes `event_id_only`, Palaver `private`, Goguma encrypted Web
-  Push. The docs say what each relay sees. Each front end has its own
+  Matrix pushes `event_id_only`, Goguma encrypted Web Push. (Palaver
+  `private` was dropped with Palaver, 2026-12-02, bead mimid-am5b.)
+  The docs say what each relay sees. Each front end has its own
   off switch.
 - **S5. Both second front ends:** Matrix first (without Element X at
   first), then XMPP.
@@ -652,8 +657,10 @@ mimid-qqtk (store groundwork).
 
 ## 11. Uncertainties
 
-- Palaver's status: the store lookup and page were empty on
-  2026-11-21, which could be a regional or API artefact.
+- ~~Palaver's status.~~ Settled 2026-12-02 (bead mimid-am5b): the
+  lookup was empty again in the US and German stores, the US store page
+  answers 404 and the site's certificate has expired, so it is treated
+  as no longer sold and dropped from §2. Not checked on a device.
 - Whether pushgarden.emersion.fr, p2.siacs.eu, Monal's app server,
   matrix.org's gateway and notifications.delta.chat accept senders they
   have not seen; none was tested.
