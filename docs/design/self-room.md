@@ -155,6 +155,8 @@ entries in the participant list than that value" (room-policy-04 §5).
 
 ### 3.2 `fixed_membership`: no
 
+Decision mimid-1wgh.230 records §3.1 to §3.3.
+
 room-policy-04 §5 says "Only a single fixed-membership room can exist
 for any unique set of participants." A fixed-membership self room would
 take the only fixed-membership room the set {user} may have. That room
@@ -217,7 +219,8 @@ struct {
 ```
 
 Component id **0xF023**, `MIMID_SELF_ROOM`, in the private-use range
-0x8000 to 0xFFFF. It is clear of mimid's other private-use ids: 0xF013
+0x8000 to 0xFFFF (decision mimid-1wgh.229, which also records the four
+conditions below). It is clear of mimid's other private-use ids: 0xF013
 (`did_webvh_heads`, crates/mls-didwebvh/src/config.rs:44-51), 0xF020
 (`unverified_abusive_messages`) and 0xF021 (`media_keys`)
 (crates/mimi-protocol/src/lib.rs:252-270). Nothing outside mimid needs
@@ -306,9 +309,9 @@ its join epoch. That is MLS's forward secrecy, and decision
 mimid-1wgh.19 keeps it. So it needs the current state sent to it.
 
 When a device sees a leaf of its own user added to the self room, it
-waits a random delay up to `SNAPSHOT_JITTER` (INVENTED, 30 s), then
-sends a full snapshot unless a snapshot sent after that join has already
-arrived from another device. Two snapshots do no harm: merging is
+waits a random delay up to `SNAPSHOT_JITTER` (INVENTED, 30 s; decision
+mimid-1wgh.234), then sends a full snapshot unless a snapshot sent after
+that join has already arrived from another device. Two snapshots do no harm: merging is
 idempotent.
 
 A snapshot is not history. It carries the current value of each shared
@@ -330,6 +333,9 @@ with one difference covered in §5.4.
 ## 5. Conflict resolution
 
 ### 5.1 The clock: the hub's accepted timestamp
+
+Decision mimid-1wgh.232 records §5.1 to §5.3 and the choice of room in
+§4.3.
 
 Every operation travels as an application message in the self room. The
 hub stamps each one with its `accepted_at` (mimi-content-10 §3.4: "The
@@ -403,14 +409,15 @@ store does today, and a burn-on-read message cannot be unread anyway.
 
 Tombstones are kept. Their number is bounded by the number of users the
 user ever blocked or named, plus one read register per room, and each is
-small. `MAX_SELF_STATE_ENTRIES` (INVENTED, 100 000) caps the total; past
-it, the oldest tombstones go first.
+small. `MAX_SELF_STATE_ENTRIES` (INVENTED, 100 000; decision
+mimid-1wgh.233) caps the total; past it, the oldest tombstones go
+first.
 
 A device rejoining after a gap longer than `messageRetention` (§4.5)
 may still hold entries whose tombstones were dropped elsewhere. It
 discards its own entries older than `TOMBSTONE_HORIZON` (INVENTED,
-`messageRetention` plus 7 days) instead of sending them, and takes the
-next snapshot. Without that rule, a forgotten contact could come back
+`messageRetention` plus 7 days; decision mimid-1wgh.233) instead of
+sending them, and takes the next snapshot. Without that rule, a forgotten contact could come back
 from an old laptop.
 
 ### 5.5 Unknown entries
@@ -464,7 +471,7 @@ part (§4.4):
 - language empty;
 - `contentType` `application/vnd.mimid.self-state+cbor`, a proprietary
   media type, as §7.2 allows for same-vendor clients (INVENTED, NOT FROM
-  SPEC; not registered);
+  SPEC; not registered; decision mimid-1wgh.231);
 - `expires` null, `inReplyTo` null, no topic.
 
 Using the mimi-content container gives each operation a MessageId
@@ -472,7 +479,8 @@ Using the mimi-content container gives each operation a MessageId
 `send_content` path (crates/mimid-agent-core/src/agent.rs:3383) and the
 outbox unchanged.
 
-The payload, in CDDL. All INVENTED, NOT FROM SPEC:
+The payload, in CDDL. All INVENTED, NOT FROM SPEC (decision
+mimid-1wgh.231):
 
 ```cddl
 SelfState = [
@@ -505,7 +513,8 @@ goes in as many messages as it needs, and each one merges on its own.
 
 Decoding follows AGENTS.md: deterministic CBOR as mimi-content-10 §6.1
 requires, no trailing bytes, user and room URIs parsed as URIs, and named
-limits enforced at parse time. The limits below are all INVENTED:
+limits enforced at parse time. The limits below are all INVENTED
+(decision mimid-1wgh.231):
 `MAX_SELF_STATE_MESSAGE_BYTES` (256 KiB), `MAX_OPS_PER_MESSAGE` (1024),
 `MAX_DISPLAY_NAME_BYTES` (256), and `MAX_SELF_STATE_ENTRIES` (§5.4). A message that
 fails to decode is dropped whole, logged by kind and not by content, and
@@ -557,12 +566,14 @@ default, so a user who does nothing keeps today's exposure. For a user
 who turns it on, the build plan has these mitigations:
 
 - **Coalesce.** Read operations wait `READ_SYNC_DELAY` (INVENTED, 120
-  s) after the last read and go as one message covering every room
-  read. Blocks and names go at once: they are rare and the user expects
+  s; decision mimid-1wgh.235) after the last read and go as one
+  message covering every room read. Blocks and names go at once: they are rare and the user expects
   them to take effect.
 - **Pad.** Every self-state message is padded to a fixed size bucket,
   so a read of one room and of ten look alike. MLS PrivateMessage has a
   padding field (RFC 9420 §6.3.1), and mimid configures none today.
+  The bucket size, `SELF_STATE_PAD_BUCKET`, is not settled: decision
+  mimid-1wgh.236, open for Mark.
 - **On only when asked.** A daemon option (INVENTED, `[self_room]
   share_reads`, default false; decision mimid-1wgh.226) makes this device
   send and apply read operations. Blocks and names sync whatever it
@@ -618,6 +629,9 @@ check will have to.
 
 ## 9. Migration
 
+Decision mimid-1wgh.238 records this section's rules, and decision
+mimid-1wgh.237 the switch.
+
 Existing devices each hold their own state. A device that joins or
 creates its first self room sends a snapshot of what it holds, but only
 the positive entries: blocks that are `true`, contacts that exist (with
@@ -636,6 +650,7 @@ their carrying message. The result:
 
 Until the build is switched on (`[self_room] enabled`, INVENTED,
 default false until the plan's last step), nothing changes for anyone.
+Its default after that step is open for Mark (decision mimid-1wgh.237).
 
 ## 10. Test plan
 
