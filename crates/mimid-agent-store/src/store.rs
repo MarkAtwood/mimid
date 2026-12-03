@@ -102,6 +102,9 @@ pub struct Store {
     /// Each active room's epoch when the people's DIDs were last set from
     /// its leaves; a change of any sets them again.
     pub(crate) did_epochs: Mutex<BTreeMap<String, u64>>,
+    /// Each active room's leaves at the epoch they were read
+    /// ([`crate::sync::leaves`]).
+    pub(crate) leaf_cache: Mutex<crate::sync::leaves::LeafCache>,
     keys: Mutex<ulid::Generator>,
     /// The database, once opened.
     file: Mutex<Option<Database>>,
@@ -181,6 +184,7 @@ impl Store {
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
             did_epochs: Mutex::new(BTreeMap::new()),
+            leaf_cache: Mutex::new(crate::sync::leaves::LeafCache::default()),
             keys: Mutex::new(ulid::Generator::new()),
             file: Mutex::new(None),
             save_lock: AsyncMutex::new(()),

@@ -457,3 +457,58 @@ fn another_member_commits_a_revocation_sent_as_an_update_proposal() {
     let head = heads.get(alice.log.verified().scid()).expect("alice");
     assert_eq!(head.version_id(), alice.log.verified().head_version_id());
 }
+
+/// `Member::leaves` agrees with the accessors it stands in for, for logs
+/// of one entry (alice's d1, bob's) and of two (alice's d2), where the
+/// SCID comes from the first entry and the DID from the last (bead
+/// mimid-7n7n.24).
+///
+/// Oracle: the controllers' verified logs (SCID, head DID) and each
+/// device's signature key; the logs name no user URI, so the identity
+/// is empty as `Member::members` says.
+#[test]
+fn leaves_agree_with_the_logs_and_the_single_accessors() {
+    let Room {
+        alice,
+        alice_d1,
+        alice_d2,
+        bob_d1,
+        b1,
+        ..
+    } = room();
+    let alice_ids = (
+        Some(alice.log.verified().scid().to_owned()),
+        Some(alice.log.verified().head_did().to_owned()),
+    );
+    let leaves = b1.leaves(&bob_d1);
+    let mut by_key: Vec<_> = leaves
+        .iter()
+        .map(|l| (l.signature_key.clone(), (l.scid.clone(), l.did.clone())))
+        .collect();
+    by_key.sort();
+    let bob_scid = b1
+        .did_webvh_members(&bob_d1)
+        .into_iter()
+        .find(|(leaf, _)| *leaf == b1.own_leaf_index())
+        .map(|(_, scid)| scid);
+    let bob_did = b1
+        .did_webvh_member_dids(&bob_d1)
+        .into_iter()
+        .find(|(leaf, _)| *leaf == b1.own_leaf_index())
+        .map(|(_, did)| did);
+    let mut expected = vec![
+        (alice_d1.signature_public_key().to_vec(), alice_ids.clone()),
+        (alice_d2.signature_public_key().to_vec(), alice_ids),
+        (bob_d1.signature_public_key().to_vec(), (bob_scid, bob_did)),
+    ];
+    expected.sort();
+    assert_eq!(by_key, expected);
+    assert!(leaves.iter().all(|l| l.scid.is_some() && l.did.is_some()));
+    assert_eq!(
+        leaves
+            .iter()
+            .map(|l| (l.leaf, l.identity.clone()))
+            .collect::<Vec<_>>(),
+        b1.members()
+    );
+}

@@ -197,6 +197,26 @@ pub struct X509Member {
     pub problem: Option<ChainProblem>,
 }
 
+/// One current member as [`Member::leaves`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Leaf {
+    /// The leaf index.
+    pub leaf: u32,
+    /// The member identity, as [`Member::members`] gives it.
+    pub identity: Vec<u8>,
+    /// The leaf's SignaturePublicKey octets, as
+    /// [`Member::member_signature_keys`] gives them.
+    pub signature_key: Vec<u8>,
+    /// The SCID of a `did_webvh` leaf, as [`Member::did_webvh_members`]
+    /// gives it; `None` for another credential, or for an identity that
+    /// does not use `did_webvh`.
+    pub scid: Option<String>,
+    /// The DID of a `did_webvh` leaf, as [`Member::did_webvh_member_dids`]
+    /// gives it; `None` where `scid` is.
+    pub did: Option<String>,
+}
+
 /// An external sender for the GroupContext `external_senders` extension
 /// (RFC 9420 §12.1.8.1), with a BasicCredential.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2205,6 +2225,44 @@ impl Member {
             .filter_map(|member| {
                 didwebvh::did_of(code_points, &member.credential)
                     .map(|did| (member.index.u32(), did))
+            })
+            .collect()
+    }
+
+    /// Every current member with what [`Member::members`],
+    /// [`Member::member_signature_keys`], [`Member::did_webvh_members`] and
+    /// [`Member::did_webvh_member_dids`] each say of it, in leaf order,
+    /// reading each `did_webvh` credential once where those would read it
+    /// three times (bead mimid-7n7n.24).
+    pub fn leaves(&self, identity: &Identity) -> Vec<Leaf> {
+        let wanted = identity.did_webvh_code_points();
+        self.group
+            .members()
+            .map(|member| {
+                let index = member.index.u32();
+                let signature_key = member.signature_key.clone();
+                // One decode when the identity and the member read the
+                // credential under the same code points, as they do
+                // unless the identity changed after this member was made.
+                if let Some(code_points) = wanted
+                    && self.code_points == wanted
+                    && let Some(read) = didwebvh::identifiers_of(code_points, &member.credential)
+                {
+                    return Leaf {
+                        leaf: index,
+                        identity: read.user.map(String::into_bytes).unwrap_or_default(),
+                        signature_key,
+                        scid: read.scid,
+                        did: read.did,
+                    };
+                }
+                Leaf {
+                    leaf: index,
+                    identity: member_identity(self.code_points, &member.credential),
+                    signature_key,
+                    scid: wanted.and_then(|cp| didwebvh::scid_of(cp, &member.credential)),
+                    did: wanted.and_then(|cp| didwebvh::did_of(cp, &member.credential)),
+                }
             })
             .collect()
     }
