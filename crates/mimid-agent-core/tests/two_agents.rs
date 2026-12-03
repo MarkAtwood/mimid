@@ -544,6 +544,7 @@ async fn a_room_without_metadata_and_a_lone_leave() {
             direct: false,
             parent: None,
             call: false,
+            self_room: false,
         })
         .await
         .unwrap();
@@ -583,6 +584,7 @@ async fn a_welcome_without_room_metadata_joins_by_the_chats_room_id() {
             direct: false,
             parent: None,
             call: false,
+            self_room: false,
         })
         .await
         .unwrap();

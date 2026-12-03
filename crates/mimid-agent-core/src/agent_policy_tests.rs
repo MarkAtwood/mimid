@@ -1,5 +1,6 @@
 //! The default room policy of [`Agent::host_room`] (decision
-//! mimid-1wgh.56) under the hub's own authorization
+//! mimid-1wgh.56), and the self room's (decision mimid-1wgh.230), under
+//! the hub's own authorization
 //! (`mimid_server::hub::policy`, the hub's single authorization point).
 //!
 //! The room is the one `host_room` makes: the `roles_list` and the
@@ -33,6 +34,7 @@ use mimid_server::hub::policy::{
 
 use super::{
     ADMIN_ROLE, ROLE, default_base_policy, default_roles, participant_list, room_metadata,
+    self_base_policy, self_roles,
 };
 
 const ALICE: &[u8] = b"mimi://a.example/u/alice";
@@ -394,4 +396,164 @@ fn the_creator_can_rename_the_room_and_a_member_cannot() {
         Err(denied)
     );
     authorize_commit(&room, &commit_by(L_BOB, vec![rename(&room, "Lunch")])).unwrap();
+}
+
+// --- The self room (HostOptions::self_room; decision mimid-1wgh.230) ---
+
+/// alice's self room as `host_room` makes it, with two of her devices in
+/// it (leaves 0 and 1).
+fn self_room(roles: RoleData, base: BaseRoomPolicy) -> RoomState {
+    let roles = RoleData::tls_deserialize_exact(roles.tls_serialize_detached().unwrap()).unwrap();
+    let base =
+        BaseRoomPolicy::tls_deserialize_exact(base.tls_serialize_detached().unwrap()).unwrap();
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    RoomState {
+        room_id: ROOM.to_owned(),
+        roles,
+        preauth: PreAuthData::default(),
+        base,
+        participants: ParticipantListData::tls_deserialize_exact(
+            participant_list(alice, ROLE).unwrap(),
+        )
+        .unwrap(),
+        members: BTreeMap::from([(0, ALICE.to_vec()), (1, ALICE.to_vec())]),
+        room_metadata: None,
+        open: false,
+    }
+}
+
+/// A Commit by alice's first device that adds bob in role 2: his list
+/// entry and his client, as [`Agent::invite`] would.
+///
+/// [`Agent::invite`]: super::Agent::invite
+fn add_bob() -> Commit {
+    let update = ParticipantListUpdate {
+        changed_role_participants: vec![],
+        removed_indices: vec![],
+        added_participants: vec![UserRolePair {
+            user: BOB.to_vec(),
+            role_index: ROLE,
+        }],
+    };
+    commit_by(
+        0,
+        vec![
+            ProposalKind::AppDataUpdate {
+                component_id: PARTICIPANT_LIST,
+                op: AppDataOp::Update(update.tls_serialize_detached().unwrap()),
+            },
+            ProposalKind::Add { user: BOB.to_vec() },
+        ],
+    )
+}
+
+/// `self_roles` with role 2 given canAddParticipant and the (0, [2])
+/// transition §8.1.1 asks of it, so that only max_users stands in the way.
+fn self_roles_that_could_add() -> RoleData {
+    let mut roles = self_roles();
+    let own = roles
+        .roles
+        .iter_mut()
+        .find(|role| role.role_index == ROLE)
+        .unwrap();
+    own.role_capabilities.push(Capability::CAN_ADD_PARTICIPANT);
+    own.authorized_role_changes
+        .push(mimi_room_policy::SingleSourceRoleChangeTargets {
+            from_role_index: 0,
+            target_role_indexes: vec![ROLE],
+        });
+    roles
+}
+
+/// The self room's policy is self-room.md §3.3's: one role besides
+/// "banned", named "self", with the four capabilities and no transitions;
+/// not fixed-membership, several devices, max_users 1.
+#[test]
+fn the_self_room_policy_is_section_3_3s() {
+    let room = self_room(self_roles(), self_base_policy());
+    let names: Vec<(u32, &str)> = room
+        .roles
+        .roles
+        .iter()
+        .map(|r| (r.role_index, r.role_name.as_str()))
+        .collect();
+    assert_eq!(names, [(1, "banned"), (2, "self")]);
+    assert_eq!(
+        room.roles.roles[1].role_capabilities,
+        [
+            Capability::CAN_ADD_OWN_CLIENT,
+            Capability::CAN_REMOVE_OWN_CLIENT,
+            Capability::CAN_SEND_MESSAGE,
+            Capability::CAN_RECEIVE_MESSAGE,
+        ]
+    );
+    assert!(
+        room.roles
+            .roles
+            .iter()
+            .all(|r| r.authorized_role_changes.is_empty())
+    );
+    assert!(room.roles.roles[0].role_capabilities.is_empty());
+    assert!(!bool::from(room.base.fixed_membership));
+    assert!(bool::from(room.base.multi_device));
+    assert_eq!(room.base.max_users, Some(1));
+    assert_eq!(room.base.max_clients, None);
+    assert_eq!(room.participants.participants[0].role_index, 2);
+}
+
+/// room-policy-04 §5 max_users: "the room MUST NOT have more non-banned
+/// entries in the participant list than that value". With max_users 1 the
+/// hub refuses a second user even from a role that may add one; with no
+/// max_users the same Commit passes, so max_users is what refuses it.
+#[test]
+fn the_hub_refuses_a_second_user_in_a_self_room() {
+    let room = self_room(self_roles_that_could_add(), self_base_policy());
+    assert_eq!(
+        authorize_commit(&room, &add_bob()),
+        Err(Denied::TooManyUsers {
+            maximum: 1,
+            actual: 2
+        })
+    );
+    let unlimited = BaseRoomPolicy {
+        max_users: None,
+        ..self_base_policy()
+    };
+    let room = self_room(self_roles_that_could_add(), unlimited);
+    authorize_commit(&room, &add_bob()).unwrap();
+}
+
+/// The self room as built refuses bob on §8.1.1 already: role 2 has no
+/// canAddParticipant.
+#[test]
+fn the_self_role_cannot_add_a_participant() {
+    let room = self_room(self_roles(), self_base_policy());
+    let refused = authorize_commit(&room, &add_bob());
+    assert!(
+        matches!(
+            &refused,
+            Err(Denied::Membership { reason, .. })
+                if *reason == missing(2, Capability::CAN_ADD_PARTICIPANT)
+        ),
+        "{refused:?}"
+    );
+}
+
+/// §8.1.1 canAddOwnClient: another device of alice's joins by external
+/// Commit, as each of her devices does (self-room.md §4.2).
+#[test]
+fn an_own_device_joins_the_self_room() {
+    let room = self_room(self_roles(), self_base_policy());
+    let join = Commit {
+        committer: Committer::External {
+            user: ALICE.to_vec(),
+        },
+        path_identity_changed: false,
+        proposals: vec![Proposal {
+            kind: ProposalKind::ExternalInit,
+            origin: Origin::Inline,
+        }],
+        did_webvh_required_removes: BTreeSet::new(),
+    };
+    authorize_commit(&room, &join).unwrap();
 }

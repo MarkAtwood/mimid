@@ -173,7 +173,8 @@ anyway:
 - `max_users` 1;
 - no role holds `canAddParticipant`, `canOpenJoin`,
   `canJoinIfPreauthorized`, `canUseJoinCode`, `canRemoveSelf` or any
-  role-change capability.
+  role-change capability (room-policy-04 §8.1.3: `canChangeUserRole`,
+  `canChangeOwnRole`, `canBan`, `canUnban`; decision mimid-1wgh.243).
 
 ### 3.3 Policy
 
