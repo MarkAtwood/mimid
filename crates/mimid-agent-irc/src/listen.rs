@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use mimid_agent_store::{Change, Frontend, Store};
 use tokio::net::TcpListener;
@@ -14,6 +14,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
 use crate::conn::{Shared, run, stopped};
+use crate::locks::{Locks, StoreLocks};
 use crate::names::Names;
 use crate::{IrcError, IrcOptions, WebPushError};
 use mimid_agent_store::credentials::Credentials;
@@ -37,7 +38,8 @@ impl std::fmt::Debug for IrcFrontEnd {
 
 /// The front end's part of each save: names for the people and rooms the
 /// save's changes name, kept in their records' `ext["irc"]`, and for the
-/// pending invites ([`crate::names`]). It takes the state lock, then the names'.
+/// pending invites ([`crate::names`]). It takes the state lock, then the
+/// names' ([`crate::locks`] has the order).
 struct IrcExt {
     names: Arc<Mutex<Names>>,
 }
@@ -49,37 +51,48 @@ impl Frontend for IrcExt {
         changes: &'a [Change],
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            let mut state = store.state();
-            let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-            for change in changes {
-                match change {
-                    Change::PersonAdded(key) | Change::PersonChanged(key) => {
-                        if let Some(person) = state.people.get_mut(key) {
-                            names.note_person(person);
-                        }
-                    }
-                    Change::RoomAdded(key) | Change::RoomChanged(key) | Change::RoomLeft(key) => {
-                        names.note_room(&mut state, key);
-                    }
-                    Change::RoomForgotten { key, .. } => names.forget_room(key),
-                    Change::InvitePending(number) => {
-                        if let Some(invite) = state.invites.iter().find(|i| i.number == *number) {
-                            names.invite_channel(invite);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // After the rooms: a room joined from an invite in this sync
-            // takes the name its invite held before the invite is
-            // forgotten (§7.13).
-            for change in changes {
-                if let Change::InviteGone(number) = change {
-                    names.forget_invite(*number);
-                }
-            }
+            note_changes(
+                &StoreLocks {
+                    store,
+                    names: &self.names,
+                },
+                changes,
+            );
             Ok(())
         })
+    }
+}
+
+/// Names the people, rooms and pending invites `changes` name: the
+/// front end's part of a save ([`IrcExt`]).
+pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
+    let mut state = locks.state();
+    let mut names = locks.names();
+    for change in changes {
+        match change {
+            Change::PersonAdded(key) | Change::PersonChanged(key) => {
+                if let Some(person) = state.people.get_mut(key) {
+                    names.note_person(person);
+                }
+            }
+            Change::RoomAdded(key) | Change::RoomChanged(key) | Change::RoomLeft(key) => {
+                names.note_room(&mut state, key);
+            }
+            Change::RoomForgotten { key, .. } => names.forget_room(key),
+            Change::InvitePending(number) => {
+                if let Some(invite) = state.invites.iter().find(|i| i.number == *number) {
+                    names.invite_channel(invite);
+                }
+            }
+            _ => {}
+        }
+    }
+    // After the rooms: a room joined from an invite in this sync takes
+    // the name its invite held before the invite is forgotten (§7.13).
+    for change in changes {
+        if let Change::InviteGone(number) = change {
+            names.forget_invite(*number);
+        }
     }
 }
 
