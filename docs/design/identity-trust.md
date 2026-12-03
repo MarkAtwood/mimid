@@ -543,19 +543,20 @@ Service commands (crates/mimid-agent-irc/src/service.rs, the table at
 | `identity <user>` | as today (service.rs:257-322), plus: the trust summary; for did:webvh the comparison code (or the contact's half) and whether it was verified, when; for every other contact the line "no per-user identity to verify: each device below is vouched for only by {provider / its certificate}"; then each device: fingerprint, credential, trust, first seen |
 | `identity <yourself>` | today it says "you" (service.rs:270-273); it also shows your own half when you have did:webvh, so a contact can compare it |
 | `devices` | as today (service.rs:524-540), plus each device's 30-digit fingerprint |
-| `verify <user>` | verify_person; answers with the code that was verified |
-| `verify <user> <digits>` | verify_client for the device whose fingerprint starts with `<digits>` |
+| `verify <user> code <check>` | verify_person; answers with the code that was verified. `<check>` is the first group of the contact's own half, printed by `identity` in the line to type; the code is computed again and nothing is verified unless it matches, so only digits the user was shown can be confirmed (`verify <user>` alone says to compare first) |
+| `verify <user> <digits>` | verify_client for the device whose fingerprint starts with `<digits>`, at least one group; an ambiguous prefix is refused |
 | `unverify <user> [<digits>]` | the reverse |
-| `accept <user> <scid>` | accept_identity; the IdentityChanged notice text names this exact line |
-| `accept <user> basic` | the downgrade, spelled out |
+| `accept <user> <scid>` | accept_identity; on IRC the IdentityChanged notice gains a line naming this exact command |
+| `accept <user> basic` | the downgrade, spelled out: a warning only; `accept <user> basic confirm` does it |
 
 Messages: a message whose `senderTrust` is `changed`,
 `certificateUnverified` or `unverified` gets a text prefix,
-`[unverified device] ` or `[changed identity] `, on its first line, the
+`[unverified device] `, `[changed identity] ` or `[certificate
+unverified] `, on its first line, the
 way `via_text` already rewrites text it must flag (render.rs:239-246),
 because a stock client shows nothing else. With message-tags, every
-received message also carries a client-only-looking vendor tag with the
-trust value (name open, Uncertainties). Notices stay server NOTICEs
+received message also carries the server tag `reviewcommit.com/trust`
+with the trust value (Uncertainties 5). Notices stay server NOTICEs
 (render.rs:856-868).
 
 ### 6.2 JMAP
@@ -682,8 +683,9 @@ where there is an encoding, a PROVENANCE file.
    until bead mimid-7n7n.28 builds it, the new-device notice goes to
    each room where the key is a leaf.
 5. **The IRC tag's name.** Vendor tags are `<domain>/<name>`; mimid has no
-   domain of its own to vendor under. Until one is chosen, the text prefix
-   alone.
+   domain of its own to vendor under. Settled (Mark's Q5 on bead
+   mimid-7n7n.10): `reviewcommit.com/trust`, a server tag (no `+`), its
+   values the record's serialized names. Built by bead mimid-7n7n.10.7.
 6. **Snapshot vs live trust on messages.** Settled (decision
    mimid-1wgh.208, Mark's Q4 A): snapshot, built by bead
    mimid-7n7n.10.6. A client that wants "this device is verified now"

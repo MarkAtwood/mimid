@@ -19,6 +19,9 @@ getrandom = "=0.3.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 # AUTHENTICATE payloads (sasl.rs); the version mimid uses.
 base64 = "=0.22.1"
+# The comparison code check and device fingerprints of the identity
+# commands (identity.rs); the binding a device record holds.
+mimid-agent-core = { path = "../mimid-agent-core" }
 mimid-agent-store = { path = "../mimid-agent-store" }
 # Names kept in a record's ext["irc"].
 serde_json.workspace = true

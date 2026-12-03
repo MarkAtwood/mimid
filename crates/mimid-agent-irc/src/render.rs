@@ -18,7 +18,8 @@
 //! | Retraction | NOTICE from the server: `<nick> retracted a message` |
 //! | Reaction (§7.27) | TAGMSG from the reacting user, `+draft/react` and `+draft/reply`; without message-tags an ACTION `reacted <reaction> to <nick>` |
 //! | Reaction taken back | TAGMSG with `+draft/unreact`; without message-tags an ACTION `took back <reaction> from <nick>` |
-//! | Notice of the agent's | NOTICE from the server, with the notice's text |
+//! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`) |
+//! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
 //!
 //! A front end is told of its own writes too: the user's own message comes
@@ -45,7 +46,7 @@ use std::sync::Arc;
 
 use mimid_agent_store::Change;
 use mimid_agent_store::record::{
-    Invite, Key, Message, OnBehalfOf, Reply, Room, RoomStatus, Sender,
+    Invite, Key, Message, NoticeKind, OnBehalfOf, Reply, Room, RoomStatus, Sender,
 };
 
 use crate::conn::{ChannelView, Session, ShownMessage, one_line};
@@ -873,6 +874,14 @@ impl Session {
         every: &[(String, String)],
     ) -> Vec<Out> {
         let mut tags = vec![("msgid".to_owned(), m.record.sender_msg_id.clone())];
+        // A server tag, so before the client-only one: "Any server-sent
+        // tags attached to messages MUST be included before client-only
+        // tags" (~/PROJECT/IETF/specs/ircv3-message-tags.md).
+        if m.sender.is_some()
+            && let Some(value) = m.record.sender_trust.and_then(crate::identity::trust_value)
+        {
+            tags.push((crate::identity::TRUST_TAG.to_owned(), value));
+        }
         if let Some(reply) = &m.reply_to {
             tags.push(("+draft/reply".to_owned(), reply.clone()));
         }
@@ -896,6 +905,9 @@ impl Session {
                 from_sender.extend(account_tag(sender, self.caps.account_tag));
                 let every: &[(String, String)] = &from_sender;
                 let mut tags = Some(tags);
+                // The mark goes on the message's first line, whichever
+                // that is (docs/design/identity-trust.md §6.1).
+                let mut prefix = crate::identity::trust_prefix(m.record.sender_trust);
                 if !m.record.body.is_empty() {
                     let body = match &m.reply_nick {
                         Some(nick) => reply_text(nick, &m.record.body),
@@ -910,7 +922,7 @@ impl Session {
                         "PRIVMSG",
                         &m.target,
                         &body,
-                        "",
+                        std::mem::take(&mut prefix),
                         tags.take().unwrap_or_default(),
                         every,
                         time,
@@ -924,7 +936,7 @@ impl Session {
                         "PRIVMSG",
                         &m.target,
                         &format!("/me {}", call.text()),
-                        "",
+                        std::mem::take(&mut prefix),
                         tags.take().unwrap_or_default(),
                         every,
                         time,
@@ -933,16 +945,25 @@ impl Session {
             }
             None => {
                 let server = self.shared.server.clone();
-                lines.extend(self.text_lines(
-                    &server,
-                    "NOTICE",
-                    &m.target,
-                    &m.record.body,
-                    "",
-                    tags,
-                    every,
-                    time,
-                ));
+                // An identity notice names the service command that acts
+                // on it, which only this front end knows (bead
+                // mimid-7n7n.10.7).
+                let hint = m.record.notice.as_ref().and_then(|kind| {
+                    let user = match kind {
+                        NoticeKind::IdentityChanged { user, .. }
+                        | NoticeKind::IdentityAccepted { user, .. } => user,
+                        _ => return None,
+                    };
+                    let nick = self.shared.names().nick(user);
+                    crate::identity::notice_hint(kind, &nick)
+                });
+                let body = match hint {
+                    Some(hint) => format!("{}\n{hint}", m.record.body),
+                    None => m.record.body.clone(),
+                };
+                lines.extend(
+                    self.text_lines(&server, "NOTICE", &m.target, &body, "", tags, every, time),
+                );
             }
         }
         lines

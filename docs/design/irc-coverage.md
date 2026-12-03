@@ -167,6 +167,7 @@ Questions about users and the server.
 | `+draft/reply`, `+reply` | `ircv3-client-tag-reply.md` | read on a PRIVMSG: `inReplyTo` naming that message's current version (mimi-content-10 §4.1) |
 | `+draft/react`, `+draft/unreact` | `ircv3-client-tag-react.md` | read on a TAGMSG: a reaction or its withdrawal (mimi-content-10 §5.3, §5.7) |
 | `+typing` | `ircv3-client-tag-typing.md` | not acted on, and `CLIENTTAGDENY` says so, so clients stop sending it |
+| `reviewcommit.com/trust` | `ircv3-message-tags.md` "Vendor-Specific"; not in the registry; Mark's Q5 on bead `mimid-7n7n.10` | sent on a received message's first line: its sender trust as stamped when it arrived (`changed`, `certificateUnverified`, `verified`, `unverified`, `pinned`, `certified`, `provider`; identity-trust.md §2.3, decision `mimid-1wgh.208`). A server tag, no `+`: the agent sets it |
 
 ## CTCP
 
@@ -224,10 +225,30 @@ notified as an empty value (decision `mimid-1wgh.171`).
 ## The service nick
 
 What IRC has no verb for reaches `/msg mimid` (epic `mimid-1wgh.138`):
-`allow`, `deny`, `burn`, `call`, `dcc`, `devices`, `expire`,
+`accept`, `allow`, `deny`, `burn`, `call`, `dcc`, `devices`, `expire`,
 `forget-device`, `help`, `identity`, `invites`, `link`, `password`,
-`passwords`, `report`, `rooms`, `sync`, `tailnet`, `version`, `whoami`,
-`xdcc`. The same commands are reachable as the raw verb `MIMID`.
+`passwords`, `report`, `rooms`, `sync`, `tailnet`, `unverify`, `verify`,
+`version`, `whoami`, `xdcc`. The same commands are reachable
+as the raw verb `MIMID`.
+
+The identity commands (`identity`, `devices`, `verify`, `unverify`,
+`accept`) are docs/design/identity-trust.md §6.1, built in the
+`identity` module, all of it INVENTED, NOT FROM SPEC:
+
+| Command | MIMI form |
+|---|---|
+| `identity <user>` | `Store::comparison_code`: the 60-digit code in three rows of four groups, or the contact's 30-digit half with decision `mimid-1wgh.207`'s label, or "no per-user identity to verify" for a BasicCredential or `x509` contact; then each Client record of theirs with its fingerprint, credential and trust now |
+| `devices [<user>]` | the user's own: `Store::devices`, with each key's device fingerprint; a contact's: their Client records |
+| `verify <user> code <check>` | `Store::verify_person` with the SCID the code is computed over now, only if `<check>`, the first group of the contact's own half, matches it: the line `identity` printed, so no form verifies digits the user was not shown |
+| `verify <user> <digits>` | `Store::verify_client` of the one device whose fingerprint starts with the digits, at least one group; an ambiguous prefix is refused |
+| `unverify <user> [<digits>]` | `Store::unverify_person`, `Store::unverify_client` |
+| `accept <user> <scid>` | `Store::accept_identity` to an SCID they presented; the identity-changed notice names this line |
+| `accept <user> basic [confirm]` | the downgrade (decision `mimid-1wgh.210`): a warning without `confirm`, `Store::accept_identity(user, None)` with it |
+
+A received message marked by its sender trust (`changed`,
+`certificateUnverified`, `unverified`) starts `[changed identity] `,
+`[certificate unverified] ` or `[unverified device] ` on its first line,
+after `/me` for an ACTION, because a stock client shows no tag.
 
 ## The MIMI mapping, in one place
 
