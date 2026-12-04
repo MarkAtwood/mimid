@@ -2302,10 +2302,11 @@ impl Store {
     /// read ([`Store::mark_read`]; docs/design/agent-frontends.md §7.22),
     /// which may delete some.
     ///
-    /// The read op for the user's other devices is built
-    /// ([`crate::self_state::queue::read_op`]) but not sent: read sharing
-    /// is off until `[self_room] share_reads` exists (decision
-    /// mimid-1wgh.226; plan step 9, bead mimid-7n7n.23.9).
+    /// With `[self_room] share_reads` ([`Store::set_share_reads`]), the
+    /// read op for the user's other devices
+    /// ([`crate::self_state::queue::read_op`]) is held and sent with the
+    /// other reads after `READ_SYNC_DELAY` ([`crate::self_state::read_timer`]);
+    /// without, nothing is sent (decision mimid-1wgh.226).
     pub fn set_read_position(
         &self,
         key: Key,
@@ -2353,7 +2354,7 @@ impl Store {
             self.mark_read(&key, when);
         }
         if let Some(read) = shared {
-            self.queue_read(read);
+            self.queue_read(&read);
         }
         position
     }

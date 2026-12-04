@@ -75,6 +75,19 @@ pub const FORBIDDEN_CAPABILITIES: [Capability; 9] = [
     Capability::CAN_UN_BAN,
 ];
 
+/// The padding block of every PrivateMessage this device sends into its
+/// self room, in octets (docs/design/self-room.md §7.2; INVENTED, NOT
+/// FROM SPEC: decision mimid-1wgh.236). Each one's encrypted content is
+/// padded with zero octets (RFC 9420 §6.3.1) to a multiple of it, so that
+/// a read of one room and a read of ten, a block and a rename, look alike
+/// on the wire. Messages into any other room are not padded.
+///
+/// RFC 9420 §15.1 asks that padding not take a message past a
+/// deployment's limit: the store cuts its self-state messages so that,
+/// padded, they stay under the provider's `maxMlsObjectSize`
+/// (`mimid_agent_store::self_state::snapshot::snapshot_budget`).
+pub const SELF_STATE_PAD_BUCKET: usize = 2048;
+
 /// Which condition of decision mimid-1wgh.229 a room fails, the first in
 /// the order of the module's list.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

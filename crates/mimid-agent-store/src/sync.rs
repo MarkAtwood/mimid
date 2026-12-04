@@ -472,6 +472,9 @@ impl Store {
             // room's outbox once the agent has read this delivery, so they
             // go in the room's epoch as this device now has it; what left
             // the queue is saved below (crate::self_state::queue).
+            // Held reads that are due join the queue first
+            // (crate::self_state::read_timer).
+            self.release_reads(&agent);
             self.send_self_state(&mut agent, &mut report).await;
             // A second self room folded into the kept one, and a snapshot
             // for a new leaf (crate::self_state::snapshot).

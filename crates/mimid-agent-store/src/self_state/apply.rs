@@ -56,9 +56,9 @@ use crate::store::Store;
 impl Store {
     /// Merges `ops`, one Ops message whose version is `version`, into the
     /// self-state table and applies what won to the records (module
-    /// documentation). Queues nothing. Every kind of op is applied, a read
-    /// op too: the receive path drops read ops while reads are not shared
-    /// ([`super::queue::READS_SHARED`]).
+    /// documentation). Queues nothing. A read op is merged, and applied
+    /// only with `[self_room] share_reads` ([`Store::share_reads`]); the
+    /// receive path drops it before the merge while reads are not shared.
     pub fn apply_self_state(&self, version: Version, ops: &[Op]) -> Merged {
         let merged = self.self_state().apply_ops(version, ops);
         self.apply_merged(&merged);
@@ -83,7 +83,10 @@ impl Store {
                     self.apply_contact(&contact.user, contact.name.clone());
                 }
                 Op::Contact(contact) => self.apply_forget(&contact.user),
-                Op::Read(read) => self.apply_read(read),
+                // Decisions mimid-1wgh.226, mimid-1wgh.254 item 1: with
+                // reads not shared, no read op is applied.
+                Op::Read(read) if self.share_reads() => self.apply_read(read),
+                Op::Read(_) => {}
                 Op::Unknown(_) => {}
             }
         }
@@ -95,7 +98,9 @@ impl Store {
     /// The read time the shared read mark of `room` carries, if the
     /// message `(accepted_at, message_id)` of that room is at or below
     /// it: a message that arrives so is read on arrival (§2.4; decision
-    /// mimid-1wgh.225).
+    /// mimid-1wgh.225). `None` with `[self_room] share_reads` off: a
+    /// mark merged while it was on reads nothing more (decision
+    /// mimid-1wgh.226).
     #[must_use]
     pub fn read_mark_covers(
         &self,
@@ -103,6 +108,9 @@ impl Store {
         accepted_at: u64,
         message_id: &mimi_content::MessageId,
     ) -> Option<u64> {
+        if !self.share_reads() {
+            return None;
+        }
         let table = self.self_state();
         let entry = table.get(&SelfStateKey::Read(normalized_uri(room).into_owned()))?;
         let Op::Read(mark) = &entry.entry else {

@@ -272,6 +272,8 @@ impl Daemon {
         let blobs =
             BlobStore::open(config.state_dir.join(BLOBS_DIR))?.with_quota(config.blob_quota());
         let store = Store::new(agent, config.invites.into()).with_blobs(blobs);
+        // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
+        store.set_share_reads(config.self_room.share_reads);
         // The records in the agent's own database, so a sync's records and
         // its acknowledgement commit together (bead mimid-1vul.10).
         store.open_database()?;

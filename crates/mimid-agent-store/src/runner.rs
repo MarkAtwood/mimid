@@ -15,7 +15,9 @@
 //!   snapshot that falls due before the next turn wakes it at its
 //!   deadline ([`Store::snapshot_wait`]; [`crate::self_state::snapshot`]),
 //!   unless sending into the self room is paused (decision
-//!   mimid-1wgh.249 A; [`crate::self_state::own_leaves`]). Between the
+//!   mimid-1wgh.249 A; [`crate::self_state::own_leaves`]), and so do
+//!   read positions held for the self room ([`Store::read_sync_wait`];
+//!   [`crate::self_state::read_timer`]). Between the
 //!   two hooks, when the provider has become unreachable or reachable
 //!   again by the sync's outcome, it tells the user with one notice
 //!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
@@ -487,10 +489,12 @@ async fn sync_loop(
         }
         store.top_up_key_packages(key_packages).await;
         // A self-room snapshot due sooner than the next turn is sent by
-        // the sync at its deadline (crate::self_state::snapshot).
-        let wait = store
-            .snapshot_wait()
-            .map_or(interval, |due| due.min(interval));
+        // the sync at its deadline (crate::self_state::snapshot), and so
+        // are held reads (crate::self_state::read_timer).
+        let wait = [store.snapshot_wait(), store.read_sync_wait()]
+            .into_iter()
+            .flatten()
+            .fold(interval, Duration::min);
         tokio::select! {
             () = stopped(&mut stop) => return,
             () = tokio::time::sleep(wait) => {}

@@ -12,10 +12,10 @@
 //!
 //! What the merge took is then applied to the records
 //! ([`super::apply`]), without queueing anything, so nothing received is
-//! sent back. While read positions are not shared
-//! ([`super::queue::READS_SHARED`], decision mimid-1wgh.226), read ops and
-//! snapshot read entries are left out before the merge: neither merged nor
-//! applied.
+//! sent back. While read positions are not shared (`[self_room]
+//! share_reads` off, [`crate::Store::share_reads`]; decision
+//! mimid-1wgh.226), read ops and snapshot read entries are left out
+//! before the merge: neither merged nor applied.
 //!
 //! A self-state body in any other room is not looked at here: it goes the
 //! record path as a message whose body the device cannot render, and
@@ -102,7 +102,8 @@ impl Store {
                 return true;
             }
         };
-        let shared = |op: &Op| super::queue::READS_SHARED || !matches!(op, Op::Read(_));
+        let reads = self.share_reads();
+        let shared = |op: &Op| reads || !matches!(op, Op::Read(_));
         let merged = match &decoded {
             SelfState::Ops(ops) => {
                 let ops: Vec<Op> = ops.iter().filter(|op| shared(op)).cloned().collect();
