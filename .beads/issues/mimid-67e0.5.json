@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.5",
+  "title": "mimid-server two-provider stream tests spend 20-60 s in teardown after their last assertion",
+  "description": "Seen 2026-12-04 by the catalogue gate agent: crates/mimid-server/tests/stream_two_providers.rs tests finish their steps in under a second, but the binary reports 20-60 s, all after the last assertion (two_providers_over_the_stream_only 18 s alone; load ~21). Find what teardown waits on (a server shutdown, a fanout task, a socket linger, a timeout-based wait) and make it wait on an event or end promptly.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T22:53:20.032213721Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T22:53:20.032213721Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.5",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-04T22:53:22.389557292Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
