@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.254",
+  "title": "Self-state read sharing: what off covers, coalescing, and per-group padding",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §2.4, §7.2; decisions mimid-1wgh.225, .226, .235, .236, .248; bead mimid-7n7n.23.9 (plan step 9). Readings the step-9 code makes where self-room.md and those decisions leave a choice. Chosen by the step-9 agent; NOT reviewed by Mark.\n\n1. WHAT \"OFF\" COVERS. With [self_room] share_reads false (the default): a read queues and sends nothing; a read op or snapshot read entry received is left out before the merge (as step 7 did); a read op handed to Store::apply_self_state directly is merged into the table but not applied; no snapshot this device sends carries a read entry, even one merged while the option was on; Store::read_mark_covers answers None, so a mark merged while it was on reads no later arrival. Alternative: leave marks already merged in force after the option is turned off. Rejected: \"off\" would then still delete messages on arrival, which is what .226 says the default does not do.\n\n2. WHERE THE SETTING LIVES. On the store (Store::set_share_reads), not the agent: the agent never sees a read; the daemon sets it from config at start. A change needs a restart, like [self_room] enabled.\n\n3. COALESCING. Held reads are kept per room (URI normalized), the latest read replacing an earlier one of the same room, with a deadline READ_SYNC_DELAY after the most recent read of any room (.235: \"after the last read\"), saved with the records as meta row pendingReads (no schema bump), so a restart neither loses nor resends them early. The first sync round past the deadline queues one Ops message holding every held read, cut further only past MAX_OPS_PER_MESSAGE rooms or snapshot_budget octets. The runner's sync loop wakes at the deadline (Store::read_sync_wait). A read held while the option is off or the device has no live self room is dropped at release. COST: a user who keeps reading never lets the deadline pass, so reads wait as long as the reading goes on; .235 accepts that by saying \"after the last read\". Alternative: a cap on the total wait. Not chosen.\n\n4. PADDING MECHANISM. OpenMLS 0.9.2 (the patched rev) pads per group, not per message: MlsGroupJoinConfig::padding_size makes PrivateMessageContent plus the AEAD tag a multiple of that many octets, with zero padding octets (RFC 9420 §6.3.1). That is exactly a bucket, so no workaround was needed. mimi-mls exposes it as Member::set_padding (MlsGroup::set_configuration, stored with the group state). The agent sets SELF_STATE_PAD_BUCKET on the self room's group, and 0 on every other group, inside Agent::send_content_with before each encryption (Agent::is_self_room decides; a no-op once set). Alternatives: set it once when the self room is made or joined (misses groups made before this version, and a room that stops passing recognition would stay padded); a per-message API (OpenMLS has none). Only PrivateMessages are padded: Commits and proposals go as PublicMessages under every mimid group's mixed wire format policy. The bucket covers the encrypted content; the clear header (group ID, epoch, encrypted sender data) is the same size for every message of one room. The constant lives in mimid_agent_core::self_room, beside recognition, since the agent applies it.\n\n5. maxMlsObjectSize (RFC 9420 §15.1 SHOULD). snapshot_budget now leaves SNAPSHOT_FRAMING_ALLOWANCE plus SELF_STATE_PAD_BUCKET under the provider's limit, so a snapshot or held-read message that padding would take past the limit is cut smaller instead. Under a provider limit of about 6 KiB the budget is at its floor (1) and a padded message can still exceed it; no provider here is that small. A single block or contact op is far below the budget and needs no cut.\n\nMeasured (crates/mimid-agent-store/tests/self_state_reads.rs): one-room read 106 octets of SelfState, ten-room read 1015 octets, a contact op; all three reach the hub as 2119-octet FanoutMessages. crates/mimi-mls/tests/member_padding.rs: with the bucket set, 10-octet and 1200-octet application data give equal ciphertexts, a multiple of 2048, which mls-rs decrypts.\n\nCode: crates/mimi-mls/src/member.rs (padding, set_padding); crates/mimid-agent-core/src/self_room.rs (SELF_STATE_PAD_BUCKET), agent.rs (send_content_with); crates/mimid-agent-store/src/self_state/{read_timer,queue,receive,apply,snapshot}.rs, runner.rs, sync.rs, state.rs, db.rs, store.rs; crates/mimid-agent/src/config.rs, daemon.rs.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T01:53:58.341517972Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T01:53:58.341517972Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.254",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T01:53:58.383136976Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
