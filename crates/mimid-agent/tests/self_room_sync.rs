@@ -23,12 +23,11 @@
 mod common;
 
 use std::path::Path;
-use std::time::Duration;
 
 use common::irc::Irc;
-use common::{ALICE, BOB, Running, Server, config_toml, server, until_store};
+use common::{ALICE, BOB, Outcome, Running, Server, config_toml, server, until_store};
 use mimid_agent::Config;
-use mimid_agent_core::{Agent, AgentConfig, Event};
+use mimid_agent_core::{Agent, AgentConfig, AgentError, Event};
 use mimid_agent_store::Store;
 use mimid_agent_store::self_state::codec::{Contact, Op, Version, VersionedEntry};
 use mimid_agent_store::self_state::merge::Key;
@@ -88,45 +87,93 @@ async fn accepted_rooms(server: &Server) -> Vec<String> {
         .collect()
 }
 
-/// Polls `check` every 50 ms until it holds: for what no change of a
-/// store's feed announces (a hidden room, a server record). Says what it
-/// waits for every 100 tries.
-async fn poll_until(what: &str, mut check: impl AsyncFnMut() -> bool) {
-    let mut tries = 0u32;
-    while !check().await {
-        if tries.is_multiple_of(100) {
-            eprintln!("waiting for {what}");
+/// Syncs each of `stores` by hand until `ready` holds: for what no
+/// change of a store's feed announces (a hidden room, a self-state
+/// version, a record on the server), the test's own sync does the work
+/// and then reads. Woken by the server and by what the stores write;
+/// not by a daemon's stream or `sync_wanted`, which its runner takes
+/// (bead mimid-67e0).
+async fn settle(
+    server: &Server,
+    what: &str,
+    stores: &[&Store],
+    mut ready: impl AsyncFnMut() -> bool,
+) {
+    let mut look = stores
+        .iter()
+        .fold(server.look(), |look, store| look.feed(store));
+    look.until(what, async || {
+        for store in stores {
+            store.sync().await.unwrap();
         }
-        tries += 1;
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if ready().await {
+            Outcome::Ready(())
+        } else {
+            Outcome::Waiting
+        }
+    })
+    .await;
+}
+
+/// Polls `agent` until a poll reads nothing: one change at the server can
+/// take several polls (a Commit, then what came after it), so a poll that
+/// read something is followed by another at once. Gives each event to
+/// `seen`.
+async fn drain(agent: &mut Agent, mut seen: impl FnMut(&mut Agent, Event)) {
+    loop {
+        let events = agent.poll().await.unwrap();
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            seen(agent, event);
+        }
+    }
+}
+
+/// What a refused send means for a wait to send: `epochTooOld` is the
+/// sender being behind the room (protocol-07 §5.4), which reading it
+/// cures; anything else decides that the send will not go.
+fn sent<T>(what: &str, outcome: Result<T, AgentError>) -> Outcome<()> {
+    match outcome {
+        Ok(_) => Outcome::Ready(()),
+        Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld" => Outcome::Waiting,
+        Err(error) => Outcome::Refuted(format!("{what}: {error}")),
     }
 }
 
 /// bob says `text` in `room`, once he has read the room up to now: a
 /// send in an epoch the room has left is refused, so he reads and tries
-/// again.
-async fn bob_says(bob: &mut Agent, room: &str, text: &str) {
-    for _ in 0..200 {
-        bob.poll().await.unwrap();
-        if bob.send_text(room, text).await.is_ok() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("bob could not say {text:?}");
+/// again, woken by the server or by his own stream.
+async fn bob_says(server: &Server, bob: &mut Agent, room: &str, text: &str) {
+    let wake = bob.stream_wake();
+    server
+        .look()
+        .wake(wake)
+        .until(&format!("bob to say {text:?}"), async || {
+            drain(bob, |_, _| {}).await;
+            sent(text, bob.send_text(room, text).await)
+        })
+        .await;
 }
 
-/// alice says `text` in `room` from the device of `store`, as bob does.
-async fn alice_says(store: &Store, room: &str, text: &str) {
-    for _ in 0..200 {
-        let sent = store.agent().lock().await.send_text(room, text).await;
-        if sent.is_ok() {
-            return;
-        }
-        store.sync().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("alice could not say {text:?}");
+/// alice says `text` in `room` from the device of `store`, as bob does,
+/// syncing the device by hand before each try.
+///
+/// Woken by the server and the store's feed, not by the daemon's stream,
+/// whose wake-ups its runner takes. A Commit whose `Deliver` reaches the
+/// daemon only after this sync looked is read by the runner, and this
+/// tries again at the next change at the server or on the feed; with
+/// none, it waits, and the bound is the CI job's.
+async fn alice_says(server: &Server, store: &Store, room: &str, text: &str) {
+    server
+        .look()
+        .feed(store)
+        .until(&format!("alice to say {text:?}"), async || {
+            store.sync().await.unwrap();
+            sent(text, store.agent().lock().await.send_text(room, text).await)
+        })
+        .await;
 }
 
 fn stored(store: &Store, text: &str) -> bool {
@@ -217,15 +264,18 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     // Device A makes the self room, and records it accepted.
     let a = Running::start(&device_config(&server, &dir.join("a"))).await;
     let mut self_room = None;
-    poll_until("A's self room", async || {
+    settle(&server, "A's self room", &[&a.store], async || {
         self_room = a.store.agent().lock().await.self_room();
         self_room.is_some()
     })
     .await;
     let self_room = self_room.unwrap();
-    poll_until("A's self room recorded accepted", async || {
-        accepted_rooms(&server).await.contains(&self_room)
-    })
+    settle(
+        &server,
+        "A's self room recorded accepted",
+        &[&a.store],
+        async || accepted_rooms(&server).await.contains(&self_room),
+    )
     .await;
 
     // A room of alice's with bob in it.
@@ -236,29 +286,46 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
         .unwrap()
         .uri;
     a.store.save().await.unwrap();
-    poll_until("bob in the room", async || {
-        for event in bob.poll().await.unwrap() {
-            if let Event::InviteArrived { number } = event {
-                bob.join(number).unwrap();
+    let wake = bob.stream_wake();
+    server
+        .look()
+        .wake(wake)
+        .until("bob in the room", async || {
+            drain(&mut bob, |bob, event| {
+                if let Event::InviteArrived { number } = event {
+                    bob.join(number).unwrap();
+                }
+            })
+            .await;
+            if bob.rooms().iter().any(|r| r.uri == talk) {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
             }
-        }
-        bob.rooms().iter().any(|r| r.uri == talk)
-    })
-    .await;
-    poll_until("the room recorded accepted", async || {
-        accepted_rooms(&server).await.contains(&talk)
-    })
+        })
+        .await;
+    settle(
+        &server,
+        "the room recorded accepted",
+        &[&a.store],
+        async || accepted_rooms(&server).await.contains(&talk),
+    )
     .await;
 
     // Device B finds both rooms and joins them.
     let b = Running::start(&device_config(&server, &dir.join("b"))).await;
-    poll_until("B in the self room and the room", async || {
-        b.store.agent().lock().await.self_room().as_ref() == Some(&self_room)
-            && b.store.self_room_live()
-            && b.store.state().room_of_uri(&talk).is_some()
-    })
+    settle(
+        &server,
+        "B in the self room and the room",
+        &[&b.store],
+        async || {
+            b.store.agent().lock().await.self_room().as_ref() == Some(&self_room)
+                && b.store.self_room_live()
+                && b.store.state().room_of_uri(&talk).is_some()
+        },
+    )
     .await;
-    bob_says(&mut bob, &talk, "before the block").await;
+    bob_says(&server, &mut bob, &talk, "before the block").await;
     until_store("B to store bob's first text", &b.store, |s| {
         stored(s, "before the block")
     })
@@ -275,8 +342,8 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     let client = b.client().await;
     let contact = jmap_contact_when(&client, &b.store, |c| c["blocked"] == true).await;
     assert_eq!(contact["blocked"], true, "{contact:#}");
-    bob_says(&mut bob, &talk, "while blocked").await;
-    alice_says(&a.store, &talk, "after bob's blocked text").await;
+    bob_says(&server, &mut bob, &talk, "while blocked").await;
+    alice_says(&server, &a.store, &talk, "after bob's blocked text").await;
     until_store("B to store A's text after it", &b.store, |s| {
         stored(s, "after bob's blocked text")
     })
@@ -294,7 +361,7 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
         person(s, BOB).is_some_and(|(_, _, blocked)| !blocked)
     })
     .await;
-    bob_says(&mut bob, &talk, "after the unblock").await;
+    bob_says(&server, &mut bob, &talk, "after the unblock").await;
     until_store("B to store bob's text after the unblock", &b.store, |s| {
         stored(s, "after the unblock")
     })
@@ -350,9 +417,12 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     assert!(b.store.state().self_state_queue.is_empty());
     let blocked = Key::Block(BOB.to_owned());
     let named = Key::Contact(BOB.to_owned());
-    poll_until("A to take the echo of its own forget", async || {
-        version(&a.store, &forgotten) == Some(forget)
-    })
+    settle(
+        &server,
+        "A to take the echo of its own forget",
+        &[&a.store],
+        async || version(&a.store, &forgotten) == Some(forget),
+    )
     .await;
     let on_a = [&blocked, &named, &forgotten].map(|key| version(&a.store, key));
     assert!(on_a.iter().all(Option::is_some), "{on_a:?}");
@@ -376,9 +446,12 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
         person(s, BOB).is_some_and(|(_, _, blocked)| blocked)
     })
     .await;
-    poll_until("A to take the echo of its block", async || {
-        version(&a.store, &blocked) > on_a[0]
-    })
+    settle(
+        &server,
+        "A to take the echo of its block",
+        &[&a.store],
+        async || version(&a.store, &blocked) > on_a[0],
+    )
     .await;
     let block = version(&a.store, &blocked);
     let renamed = version(&a.store, &named);
@@ -386,15 +459,18 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     a.store.save().await.unwrap();
     until_store("B to forget bob", &b.store, |s| person(s, BOB).is_none()).await;
     assert!(b.store.state().is_blocked(BOB), "B keeps the block");
-    poll_until("A to take the echo of its forget", async || {
-        version(&a.store, &named) > renamed
-    })
+    settle(
+        &server,
+        "A to take the echo of its forget",
+        &[&a.store],
+        async || version(&a.store, &named) > renamed,
+    )
     .await;
     assert_eq!(version(&a.store, &blocked), block, "no Block op went");
     assert_eq!(version(&b.store, &blocked), block, "none reached B");
     assert!(a.store.state().is_blocked(BOB), "A keeps the block");
-    bob_says(&mut bob, &talk, "after the forget").await;
-    alice_says(&a.store, &talk, "after bob's forgotten text").await;
+    bob_says(&server, &mut bob, &talk, "after the forget").await;
+    alice_says(&server, &a.store, &talk, "after bob's forgotten text").await;
     until_store("B to store A's text after it", &b.store, |s| {
         stored(s, "after bob's forgotten text")
     })

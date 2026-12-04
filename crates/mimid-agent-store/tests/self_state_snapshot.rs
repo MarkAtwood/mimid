@@ -180,45 +180,74 @@ async fn accepted_rooms(server: &Server) -> Vec<String> {
         .collect()
 }
 
-/// Syncs each of `stores` in turn, every 25 ms, until `done` holds; at
-/// most 2000 turns, then fails naming `what`.
-async fn settle(what: &str, stores: &[&Store], mut done: impl AsyncFnMut() -> bool) {
-    for turn in 0..2000u32 {
-        for store in stores {
-            store.sync().await.unwrap();
-        }
-        if done().await {
-            return;
-        }
-        if turn.is_multiple_of(100) {
-            eprintln!("waiting for {what}");
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("never: {what}");
+/// Syncs each of `stores` in turn until `ready` holds (bead mimid-67e0).
+///
+/// Woken by the server, by what any of `stores` wrote or wants synced
+/// ([`common::Changes::watch_all`]), and at the soonest snapshot one of
+/// them has due ([`common::next_due`]): a snapshot waits out its jitter
+/// with nothing else to announce that it is time. A sync's problems do
+/// not fail the wait: a device rejoining past a Commit it missed has
+/// some on the way.
+async fn settle(
+    server: &Server,
+    what: &str,
+    stores: &[&Store],
+    mut ready: impl AsyncFnMut() -> bool,
+) {
+    settle_or(server, what, stores, async || ready_or_wait(ready().await)).await;
 }
 
-/// Syncs each of `stores` in turn until `ready` holds, woken by the
-/// server or by what `stores[0]` wrote ([`common::Watch::again`]; bead
-/// mimid-67e0).
+/// [`settle`] with a step that can refute what is waited for
+/// ([`common::Outcome::Refuted`]), failing the test at once.
+async fn settle_or(
+    server: &Server,
+    what: &str,
+    stores: &[&Store],
+    step: impl AsyncFnMut() -> common::Outcome<()>,
+) {
+    settle_with(server, what, stores, false, step).await;
+}
+
+/// [`settle`], failing on any problem a sync reports.
 async fn settle_on(
     server: &Server,
     what: &str,
     stores: &[&Store],
     mut ready: impl AsyncFnMut() -> bool,
 ) {
-    let mut watch = server.changes.watch(stores[0]);
+    settle_with(server, what, stores, true, async || {
+        ready_or_wait(ready().await)
+    })
+    .await;
+}
+
+fn ready_or_wait(ready: bool) -> common::Outcome<()> {
+    if ready {
+        common::Outcome::Ready(())
+    } else {
+        common::Outcome::Waiting
+    }
+}
+
+async fn settle_with(
+    server: &Server,
+    what: &str,
+    stores: &[&Store],
+    strict: bool,
+    mut step: impl AsyncFnMut() -> common::Outcome<()>,
+) {
+    let mut watch = server.changes.watch_all(stores);
     watch
-        .until(what, async || {
+        .until_due(what, stores, async || {
             for store in stores {
                 let report = store.sync().await.unwrap();
-                assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+                assert!(
+                    !strict || report.problems.is_empty(),
+                    "{what}: {:?}",
+                    report.problems
+                );
             }
-            if ready().await {
-                common::Outcome::Ready(())
-            } else {
-                common::Outcome::Waiting
-            }
+            step().await
         })
         .await;
 }
@@ -299,13 +328,18 @@ fn now_ms() -> u64 {
 async fn first_device(server: &Server, dir: &Path, jitter: Duration) -> (Store, String) {
     let a = device(server, dir, "a", true, jitter).await;
     let mut room = None;
-    settle("A's self room, recorded accepted", &[&a], async || {
-        room = self_room(&a).await;
-        match &room {
-            Some(room) => accepted_rooms(server).await.contains(room),
-            None => false,
-        }
-    })
+    settle(
+        server,
+        "A's self room, recorded accepted",
+        &[&a],
+        async || {
+            room = self_room(&a).await;
+            match &room {
+                Some(room) => accepted_rooms(server).await.contains(room),
+                None => false,
+            }
+        },
+    )
     .await;
     (a, room.unwrap())
 }
@@ -326,7 +360,7 @@ async fn a_new_device_gets_the_table_of_one_online() {
     let dave = a.new_key();
     a.add_person(dave.clone(), DAVE, None);
     assert!(a.block_person(&dave, true));
-    settle("A's ops sent and merged", &[&a], async || {
+    settle(&server, "A's ops sent and merged", &[&a], async || {
         a.state().self_state_queue.is_empty()
             && a.self_state().get(&Key::Block(DAVE.to_owned())).is_some()
     })
@@ -353,8 +387,14 @@ async fn a_new_device_gets_the_table_of_one_online() {
 
     let c = device(&server, dir.path(), "c", true, Duration::from_millis(300)).await;
     *c.self_state() = SelfStateTable::from_stored([], Some(v(1, 1))).unwrap();
-    settle("C to hold A's table", &[&a, &c], async || {
-        self_room(&c).await.as_ref() == Some(&room) && table(&c) == want
+    settle_or(&server, "C to hold A's table", &[&a, &c], async || {
+        // Each message of the snapshot is part of A's table, so an entry
+        // of C's that A's lacks was not copied byte for byte.
+        let held = table(&c);
+        if let Some(stray) = held.iter().find(|e| !want.contains(e)) {
+            return common::Outcome::Refuted(format!("C holds {stray:?}, not A's"));
+        }
+        ready_or_wait(self_room(&c).await.as_ref() == Some(&room) && held == want)
     })
     .await;
     assert_eq!(c.self_state().watermark(), Some(v(2, 2)), "the greater");
@@ -385,7 +425,7 @@ async fn a_device_that_joins_while_the_others_are_away_gets_the_table_later() {
     let server = server(dir.path(), None).await;
     let (a, room) = first_device(&server, dir.path(), Duration::ZERO).await;
     a.add_person(a.new_key(), CAROL, Some("Carol".to_owned()));
-    settle("A's op sent and merged", &[&a], async || {
+    settle(&server, "A's op sent and merged", &[&a], async || {
         a.state().self_state_queue.is_empty()
             && a.self_state()
                 .get(&Key::Contact(CAROL.to_owned()))
@@ -397,10 +437,14 @@ async fn a_device_that_joins_while_the_others_are_away_gets_the_table_later() {
     drop(a);
 
     let c = device(&server, dir.path(), "c", true, Duration::ZERO).await;
-    settle("C in the self room", &[&c], async || {
+    settle(&server, "C in the self room", &[&c], async || {
         self_room(&c).await.as_ref() == Some(&room)
     })
     .await;
+    // A negative, so no event to wait for: with A away, no device can
+    // send C a snapshot, and a few syncs with nothing between them are
+    // where one would show if C made it up or took it from elsewhere.
+    // Counted, not timed; no sleep.
     for _ in 0..5 {
         c.sync().await.unwrap();
     }
@@ -408,7 +452,10 @@ async fn a_device_that_joins_while_the_others_are_away_gets_the_table_later() {
     assert_eq!(person(&c, CAROL), None);
 
     let a = device(&server, dir.path(), "a", true, Duration::ZERO).await;
-    settle("C to hold A's table", &[&a, &c], async || table(&c) == want).await;
+    settle(&server, "C to hold A's table", &[&a, &c], async || {
+        table(&c) == want
+    })
+    .await;
     assert_eq!(person(&c, CAROL), Some((Some("Carol".to_owned()), false)));
 }
 
@@ -436,22 +483,45 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
     b.add_person(b.new_key(), CAROL, Some("Carol".to_owned()));
     let kept = rooms.iter().min().unwrap().clone();
     let lost = rooms.iter().max().unwrap().clone();
+    // The device that made the kept room, which never has reason to leave
+    // it.
+    let keeper = if rooms[0] == kept { a } else { b };
 
-    settle(
+    settle_or(
+        &server,
         "both in the kept room only, with both changes",
         &[a, b],
         async || {
+            // Decision mimid-1wgh.232: a device in both rooms keeps the
+            // octet-smaller one, and the kept room's maker never leaves
+            // it; either broken, the devices fold the wrong way.
+            for store in [a, b] {
+                let held = self_rooms(store).await;
+                let chosen = self_room(store).await;
+                if held.contains(&lost) && held.contains(&kept) && chosen != Some(kept.clone()) {
+                    return common::Outcome::Refuted(format!(
+                        "a device in both rooms chose {chosen:?}, not {kept}"
+                    ));
+                }
+            }
+            let held = self_rooms(keeper).await;
+            if !held.contains(&kept) {
+                return common::Outcome::Refuted(format!(
+                    "the maker of {kept}, the octet-smaller room, left it for {held:?}"
+                ));
+            }
             let mut done = true;
             for store in [a, b] {
                 done &= self_rooms(store).await == [kept.clone()]
                     && person(store, DAVE) == Some((None, true))
                     && person(store, CAROL) == Some((Some("Carol".to_owned()), false));
             }
-            done && table(a) == table(b)
+            ready_or_wait(done && table(a) == table(b))
         },
     )
     .await;
     settle(
+        &server,
         "the other room's acceptance withdrawn",
         &[a, b],
         async || {
@@ -463,7 +533,7 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
     // What each sends now goes to the kept room and reaches the other.
     let carol_on_a = a.state().person_of_user(CAROL).cloned().unwrap();
     assert!(a.rename_person(&carol_on_a, Some("C.".to_owned())));
-    settle("B to take A's rename", &[a, b], async || {
+    settle(&server, "B to take A's rename", &[a, b], async || {
         person(b, CAROL) == Some((Some("C.".to_owned()), false))
     })
     .await;
@@ -482,9 +552,12 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
     let server = server(dir.path(), Some(retention_s)).await;
     let (a, room) = first_device(&server, dir.path(), Duration::ZERO).await;
     let laptop = device(&server, dir.path(), "laptop", true, Duration::ZERO).await;
-    settle("the laptop in the self room", &[&a, &laptop], async || {
-        self_room(&laptop).await.as_ref() == Some(&room)
-    })
+    settle(
+        &server,
+        "the laptop in the self room",
+        &[&a, &laptop],
+        async || self_room(&laptop).await.as_ref() == Some(&room),
+    )
     .await;
     // Both know carol, from long ago; only the laptop holds an old block
     // of erin's.
@@ -499,7 +572,7 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
     // While the laptop is away: a Commit it misses, deleted from the
     // server, then a forget of carol.
     let mut rekeyed = false;
-    settle("A's Commit in the self room", &[&a], async || {
+    settle(&server, "A's Commit in the self room", &[&a], async || {
         rekeyed = rekeyed || a.agent().lock().await.rekey(&room).await.is_ok();
         rekeyed
     })
@@ -515,7 +588,7 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
     .unwrap();
     let carol = a.state().person_of_user(CAROL).cloned().unwrap();
     a.forget_person(&carol).unwrap();
-    settle("A's forget sent and merged", &[&a], async || {
+    settle(&server, "A's forget sent and merged", &[&a], async || {
         a.self_state()
             .get(&Key::Contact(CAROL.to_owned()))
             .is_some_and(|e| e.accepted_at > old)
@@ -535,10 +608,20 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
             .get(&Key::Block(ERIN.to_owned()))
             .is_some()
     );
-    settle(
+    settle_or(
+        &server,
         "the laptop to rejoin and take the forget",
         &[&a, &laptop],
-        async || person(&laptop, CAROL).is_none() && !laptop.state().self_room_watch.awaiting,
+        async || {
+            // The laptop's block past the horizon spread, which is what
+            // dropping it was for.
+            if a.self_state().get(&Key::Block(ERIN.to_owned())).is_some() {
+                return common::Outcome::Refuted("erin's old block reached A".to_owned());
+            }
+            ready_or_wait(
+                person(&laptop, CAROL).is_none() && !laptop.state().self_room_watch.awaiting,
+            )
+        },
     )
     .await;
     assert_eq!(
@@ -550,6 +633,9 @@ async fn a_forgotten_contact_does_not_come_back_from_an_old_laptop_past_the_hori
         laptop.self_state().get(&Key::Contact(CAROL.to_owned())),
         Some(&forget)
     );
+    // A negative, so no event to wait for: the laptop dropped erin's
+    // block, and a few more rounds of both are where it would reach A if
+    // the laptop still sent it. Counted, not timed; no sleep.
     for _ in 0..5 {
         a.sync().await.unwrap();
         laptop.sync().await.unwrap();
@@ -572,7 +658,7 @@ async fn a_device_switched_back_on_takes_a_snapshot() {
     let server = server(dir.path(), None).await;
     let (a, room) = first_device(&server, dir.path(), Duration::ZERO).await;
     let b = device(&server, dir.path(), "b", true, Duration::ZERO).await;
-    settle("B in the self room", &[&a, &b], async || {
+    settle(&server, "B in the self room", &[&a, &b], async || {
         self_room(&b).await.as_ref() == Some(&room)
     })
     .await;
@@ -581,8 +667,11 @@ async fn a_device_switched_back_on_takes_a_snapshot() {
 
     let b = device(&server, dir.path(), "b", false, Duration::ZERO).await;
     a.add_person(a.new_key(), CAROL, Some("Carol".to_owned()));
-    settle("B to drop A's op", &[&a, &b], async || {
-        b.state().self_room_watch.missed
+    settle_or(&server, "B to drop A's op", &[&a, &b], async || {
+        if person(&b, CAROL).is_some() {
+            return common::Outcome::Refuted("B, switched off, took the op".to_owned());
+        }
+        ready_or_wait(b.state().self_room_watch.missed)
     })
     .await;
     assert_eq!(person(&b, CAROL), None);
@@ -590,7 +679,7 @@ async fn a_device_switched_back_on_takes_a_snapshot() {
     drop(b);
 
     let b = device(&server, dir.path(), "b", true, Duration::ZERO).await;
-    settle("B to take A's table", &[&a, &b], async || {
+    settle(&server, "B to take A's table", &[&a, &b], async || {
         person(&b, CAROL) == Some((Some("Carol".to_owned()), false))
     })
     .await;
