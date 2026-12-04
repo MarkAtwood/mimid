@@ -268,6 +268,56 @@ async fn received_ops_apply_to_the_records_and_are_not_queued() {
     assert_eq!(queued(&store), 0, "nothing received is queued");
 }
 
+/// Decision mimid-1wgh.251: a block survives forgetting the contact. A
+/// forget made here queues the Contact op alone, never a Block op; one
+/// received leaves the user blocked with no person record; only an
+/// unblock received afterwards lifts it.
+#[tokio::test]
+async fn a_block_survives_forgetting_the_contact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let store = open(&server, dir.path(), true).await;
+    assert!(store.self_room_live());
+
+    // Here: block, then forget.
+    let dave = store.new_key();
+    store.add_person(dave.clone(), DAVE, Some("Dave".to_owned()));
+    assert!(store.block_person(&dave, true));
+    store.save().await.unwrap();
+    let before = queued(&store);
+    let seq = store.last_seq();
+    store.forget_person(&dave).unwrap();
+    assert_eq!(queued(&store), before + 1, "the forget is one message");
+    assert_eq!(
+        queued_op(&store, before),
+        SelfState::Ops(vec![forget(DAVE)]),
+        "holding the Contact op alone"
+    );
+    assert_eq!(person(&store, DAVE), None, "no contact");
+    assert!(store.state().is_blocked(DAVE), "still blocked");
+    store.save().await.unwrap();
+    assert_eq!(
+        published_since(&store, seq),
+        [Change::PersonForgotten(dave)],
+        "front ends are told the contact is gone"
+    );
+
+    // Received: a block, then a forget.
+    assert_eq!(
+        applied(&store, v(1_000, 1), &[contact(CAROL, Some("C"))]),
+        1
+    );
+    assert_eq!(applied(&store, v(1_001, 1), &[block(CAROL, true)]), 1);
+    assert_eq!(applied(&store, v(1_002, 1), &[forget(CAROL)]), 1);
+    assert_eq!(person(&store, CAROL), None, "no contact");
+    assert!(store.state().is_blocked(CAROL), "still blocked");
+    // Then an unblock, which lifts it with no contact to carry it.
+    assert_eq!(applied(&store, v(1_003, 1), &[block(CAROL, false)]), 1);
+    assert!(!store.state().is_blocked(CAROL), "unblocked");
+    assert_eq!(person(&store, CAROL), None, "and still no contact");
+    assert_eq!(queued(&store), before + 1, "nothing received is queued");
+}
+
 /// §5.3: a user action queues one op per change; the sync sends them into
 /// the self room; their echoes come back as this device's own messages,
 /// record the hub's versions against the keys, and are not queued again.

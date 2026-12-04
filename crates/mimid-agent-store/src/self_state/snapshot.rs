@@ -19,8 +19,11 @@
 //!   deadline in [`SnapshotWatch::due`], and sends at the first sync round
 //!   past it; the runner wakes the sync loop then
 //!   ([`crate::runner`]). A snapshot from another device that arrives
-//!   after the Commit, in the same round or a later one, cancels it:
-//!   merging twice does no harm, but one is enough (§4.5).
+//!   after the Commit, in the same round or a later one, cancels it if
+//!   it held everything this device holds: merging twice does no harm,
+//!   but one is enough (§4.5). One that did not, such as the snapshot of
+//!   a device that just folded two self rooms, leaves it due (decision
+//!   mimid-1wgh.253).
 //! - **How.** The table's entries in key order, cut into messages of at
 //!   most [`super::codec::MAX_OPS_PER_MESSAGE`] entries and
 //!   [`snapshot_budget`] octets, sent into `Agent::self_room` through the
@@ -37,7 +40,10 @@
 //! `Agent::abandon_self_room` (`SetChatAccepted` false, `Unbind`, its
 //! group state deleted). A device that is only in the other room still
 //! joins the kept one, since it is an accepted Chat of the account, and
-//! then does the same.
+//! then does the same. An entry merged from a room other than the kept
+//! one afterwards, such as the echo of an op this device sent there
+//! before it joined the kept one, is sent on into the kept one by a
+//! snapshot ([`SnapshotWatch::forward`]; decision mimid-1wgh.253).
 //!
 //! A device that rejoined its self room after a gap past the provider's
 //! `messageRetention` (`Event::MessagesLost` for it) discards its entries
@@ -122,6 +128,13 @@ pub struct SnapshotWatch {
     /// snapshot when it is on again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missed: bool,
+    /// This device merged entries that came in a self room other than
+    /// the kept one (`Agent::self_room`), and sends a snapshot into the
+    /// kept one: the devices there cannot read the other room, and
+    /// another device's snapshot does not carry what came that way, so
+    /// none cancels it (bead mimid-7n7n.23.16; decision mimid-1wgh.253).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forward: bool,
 }
 
 /// The most octets of `SelfState` one snapshot message carries, given the
@@ -229,16 +242,35 @@ impl Store {
     }
 
     /// A snapshot message came in a self room, from another device if not
-    /// `own`: this device's own due snapshot is not needed now, and one it
-    /// waited for has come.
-    pub(crate) fn snapshot_arrived(&self, own: bool) {
+    /// `own`: one this device waited for has come, and if it `covers`
+    /// everything this device holds, this device's own due snapshot is not
+    /// needed now.
+    ///
+    /// One that does not cover it leaves this device's snapshot due: the
+    /// snapshot a device sends when it folds two self rooms is of its own
+    /// table, and that device, new in the kept room, cannot read what was
+    /// sent there before it joined (bead mimid-7n7n.23.16; decision
+    /// mimid-1wgh.253).
+    pub(crate) fn snapshot_arrived(&self, own: bool, covers: bool) {
         if own {
             return;
         }
-        self.snapshot_seen.store(true, Ordering::Relaxed);
         let mut state = self.state();
-        state.self_room_watch.due = None;
         state.self_room_watch.awaiting = false;
+        if covers {
+            self.snapshot_seen.store(true, Ordering::Relaxed);
+            state.self_room_watch.due = None;
+        }
+    }
+
+    /// Entries that came in self room `room` were merged: if `room` is not
+    /// the kept one, they are sent on into it by a snapshot
+    /// ([`SnapshotWatch::forward`]).
+    pub(crate) fn self_state_merged_in(&self, agent: &Agent, room: &str) {
+        if agent.self_room().as_deref() != Some(room) {
+            self.state().self_room_watch.forward = true;
+            self.want_sync();
+        }
     }
 
     /// A self-state message was dropped because `[self_room] enabled` is
@@ -297,6 +329,7 @@ impl Store {
             self.state().self_room_watch.due = None;
             return;
         }
+        self.forward_to_kept_room(agent, report).await;
         if new_leaf && !self.snapshot_seen.load(Ordering::Relaxed) {
             self.schedule_snapshot();
         }
@@ -350,6 +383,29 @@ impl Store {
         self.want_sync();
     }
 
+    /// Entries merged from a self room other than the kept one go into
+    /// the kept one by a snapshot ([`SnapshotWatch::forward`]): an op of
+    /// this device's sent into the other room before it joined the kept
+    /// one, whose echo came after the snapshot that folded the rooms, is
+    /// otherwise in no room the other devices read (bead
+    /// mimid-7n7n.23.16). Not while this device waits for a snapshot,
+    /// whose partial table would stand in for another's (module
+    /// documentation).
+    async fn forward_to_kept_room(&self, agent: &mut Agent, report: &mut SyncReport) {
+        {
+            let state = self.state();
+            if !state.self_room_watch.forward || state.self_room_watch.awaiting {
+                return;
+            }
+        }
+        let Some(room) = agent.self_room() else {
+            return;
+        };
+        if self.send_snapshot(agent, &room, report).await {
+            self.state().self_room_watch.forward = false;
+        }
+    }
+
     /// Two self rooms or more (§4.3): a snapshot into the kept one, then
     /// each other is left.
     async fn converge_self_rooms(&self, agent: &mut Agent, report: &mut SyncReport) {
@@ -363,6 +419,8 @@ impl Store {
         if !self.send_snapshot(agent, keep, report).await {
             return;
         }
+        // The snapshot carries whatever came in the other rooms so far.
+        self.state().self_room_watch.forward = false;
         for room in others {
             match agent.abandon_self_room(room).await {
                 Ok(true) => {
@@ -638,6 +696,7 @@ mod tests {
             due: Some(7),
             awaiting: true,
             missed: true,
+            forward: true,
         };
         let text = serde_json::to_string(&watch).unwrap();
         assert_eq!(serde_json::from_str::<SnapshotWatch>(&text).unwrap(), watch);

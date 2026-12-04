@@ -39,7 +39,8 @@ use mimid_agent_core::self_room::leaf_may_write;
 use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{Agent, ReceivedMessage};
 
-use super::codec::{Op, SELF_STATE_MEDIA_TYPE, SelfState, Snapshot, Version};
+use super::codec::{Op, SELF_STATE_MEDIA_TYPE, SelfState, Snapshot, Version, VersionedEntry};
+use super::merge::{Key, SelfStateTable};
 use crate::Store;
 
 impl Store {
@@ -115,13 +116,14 @@ impl Store {
             }
             SelfState::Snapshot(snapshot) => {
                 let mut table = self.self_state();
+                let entries: Vec<VersionedEntry> = snapshot
+                    .entries
+                    .iter()
+                    .filter(|entry| shared(&entry.entry))
+                    .cloned()
+                    .collect();
                 let merged = table.apply_snapshot(&Snapshot {
-                    entries: snapshot
-                        .entries
-                        .iter()
-                        .filter(|entry| shared(&entry.entry))
-                        .cloned()
-                        .collect(),
+                    entries: entries.clone(),
                     watermark: snapshot.watermark,
                 });
                 // Only a snapshot's last message carries the watermark,
@@ -131,11 +133,15 @@ impl Store {
                 if let Some(watermark) = snapshot.watermark {
                     table.adopt_watermark(watermark);
                 }
+                let covers = covers(&table, &entries);
                 drop(table);
-                self.snapshot_arrived(sent_here);
+                self.snapshot_arrived(sent_here, covers);
                 merged
             }
         };
+        if !merged.applied.is_empty() {
+            self.self_state_merged_in(agent, &message.room);
+        }
         self.apply_merged(&merged);
         tracing::debug!(
             name: "self_state_merged",
@@ -148,6 +154,21 @@ impl Store {
         );
         true
     }
+}
+
+/// Whether a snapshot message of `entries` held everything `table` holds
+/// once merged: every entry of the table, at the version it has here. A
+/// message of a snapshot of several does only if the rest held nothing
+/// this device has, which errs towards sending a snapshot of this
+/// device's own (bead mimid-7n7n.23.16; decision mimid-1wgh.253).
+fn covers(table: &SelfStateTable, entries: &[VersionedEntry]) -> bool {
+    let sent: std::collections::BTreeMap<Key, Version> = entries
+        .iter()
+        .map(|e| (Key::of(&e.entry), e.version()))
+        .collect();
+    table
+        .entries()
+        .all(|(key, held)| sent.get(key) == Some(&held.version()))
 }
 
 /// The octets of `part` if it is the one part of a self-state message:

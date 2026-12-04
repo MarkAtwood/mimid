@@ -346,6 +346,30 @@ fn queued_changes_and_lifted_bans_read_back_and_go() {
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
 
+/// Decision mimid-1wgh.251: the blocks of forgotten people read back as
+/// written, one meta row while there are any, and the row goes when they
+/// do.
+#[test]
+fn forgotten_blocks_read_back_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state();
+    let mut db = database(&dir);
+    db.save(&state).unwrap();
+    state
+        .forgotten_blocks
+        .insert("mimi://a.example/u/dave".to_owned());
+    assert_eq!(db.save(&state).unwrap(), 1, "one meta row");
+    drop(db);
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read, state);
+    assert!(read.is_blocked("mimi://a.example/u/dave"));
+    state.forgotten_blocks.clear();
+    assert_eq!(db.save(&state).unwrap(), 1, "the row goes");
+    drop(db);
+    assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
+}
+
 /// Bead mimid-7n7n.28, step 2: the system Chat reads back as written,
 /// with its notices and both its front-end extensions, as one meta row
 /// while there is one; deleting it takes the row and its notices, and

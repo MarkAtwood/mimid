@@ -229,6 +229,9 @@ const SYSTEM_CHAT: &str = "systemChat";
 /// [`State::self_state_queue`], written only when there are any (bead
 /// mimid-7n7n.23.7). A database without it has none.
 const SELF_STATE_QUEUE: &str = "selfStateQueue";
+/// [`State::forgotten_blocks`], written only when there are any
+/// (decision mimid-1wgh.251). A database without it has none.
+const FORGOTTEN_BLOCKS: &str = "forgottenBlocks";
 /// [`State::self_room_watch`], written only when it holds anything (bead
 /// mimid-7n7n.23.8). A database without it knows no self room's leaves.
 const SELF_ROOM_WATCH: &str = "selfRoomWatch";
@@ -297,6 +300,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             SELF_STATE_QUEUE.to_owned(),
             vec![],
             json(&state.self_state_queue)?,
+        );
+    }
+    if !state.forgotten_blocks.is_empty() {
+        put(
+            "meta",
+            FORGOTTEN_BLOCKS.to_owned(),
+            vec![],
+            json(&state.forgotten_blocks)?,
         );
     }
     if state.self_room_watch != crate::self_state::snapshot::SnapshotWatch::default() {
@@ -553,6 +564,9 @@ impl Database {
         }
         if let Some(row) = meta.get(SELF_STATE_QUEUE) {
             state.self_state_queue = from_json("meta", SELF_STATE_QUEUE, &row.record)?;
+        }
+        if let Some(row) = meta.get(FORGOTTEN_BLOCKS) {
+            state.forgotten_blocks = from_json("meta", FORGOTTEN_BLOCKS, &row.record)?;
         }
         if let Some(row) = meta.get(SELF_ROOM_WATCH) {
             state.self_room_watch = from_json("meta", SELF_ROOM_WATCH, &row.record)?;

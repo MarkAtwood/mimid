@@ -33,6 +33,20 @@ pub struct State {
     pub system_chat: Option<SystemChat>,
     /// People by key.
     pub people: BTreeMap<Key, Person>,
+    /// The users the user blocked and then forgot, as user URIs in
+    /// RFC 3986 normal form: a block outlives forgetting the contact,
+    /// and stays until an explicit unblock (decision mimid-1wgh.251).
+    ///
+    /// Not a [`Person`] record: a person record is a contact, and both
+    /// front ends show every one (the JMAP front end as a ChatContact,
+    /// the IRC front end as a nick's name and metadata), while the user
+    /// forgot this one. [`State::is_blocked`] reads it as it reads
+    /// [`Person::blocked`]. A person record made for the user again,
+    /// when they are next seen or added, takes the block from here
+    /// ([`State::take_forgotten_block`]); an unblock received from
+    /// another device with no record to carry it removes it here.
+    /// INVENTED, NOT FROM SPEC: decision mimid-1wgh.252.
+    pub forgotten_blocks: BTreeSet<String>,
     /// Devices by key, the user's own among them
     /// (docs/design/identity-trust.md §5.1).
     pub clients: BTreeMap<Key, Client>,
@@ -484,7 +498,9 @@ impl State {
     }
 
     /// Whether the user blocks `user`: a person record for them with
-    /// [`Person::blocked`] set (bead mimid-1wgh.155).
+    /// [`Person::blocked`] set (bead mimid-1wgh.155), or a block that
+    /// outlived forgetting them ([`State::forgotten_blocks`]; decision
+    /// mimid-1wgh.251).
     ///
     /// Compared in RFC 3986 normal form, as `crate::sync`'s
     /// `refresh_clients` compares a leaf's identity to a record, because
@@ -493,9 +509,19 @@ impl State {
     #[must_use]
     pub fn is_blocked(&self, user: &str) -> bool {
         let user = mimid_agent_core::uri::normalized_uri(user);
-        self.people.values().any(|person| {
-            person.blocked && mimid_agent_core::uri::normalized_uri(&person.user) == user
-        })
+        self.forgotten_blocks.contains(user.as_ref())
+            || self.people.values().any(|person| {
+                person.blocked && mimid_agent_core::uri::normalized_uri(&person.user) == user
+            })
+    }
+
+    /// Removes `user` from [`State::forgotten_blocks`], compared in RFC
+    /// 3986 normal form: whether the user had blocked and then forgotten
+    /// them, so that a person record made for them again is blocked
+    /// (decision mimid-1wgh.251).
+    pub fn take_forgotten_block(&mut self, user: &str) -> bool {
+        self.forgotten_blocks
+            .remove(mimid_agent_core::uri::normalized_uri(user).as_ref())
     }
 
     /// The URIs of the rooms deleted here whose tombstones are kept.

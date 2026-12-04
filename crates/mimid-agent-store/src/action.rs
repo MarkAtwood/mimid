@@ -2132,7 +2132,9 @@ impl Store {
     }
 
     /// Records a person for `user` under `key`, with `display_name`, the
-    /// user's local name for them, as first seen now. With a self room
+    /// user's local name for them, as first seen now: blocked if the user
+    /// blocked them and then forgot them, since a block outlives the
+    /// forget (decision mimid-1wgh.251). With a self room
     /// (docs/design/self-room.md §5.3), the contact and its name go to the
     /// user's other devices ([`crate::self_state::queue`]).
     pub fn add_person(&self, key: Key, user: &str, display_name: Option<String>) -> Person {
@@ -2154,6 +2156,10 @@ impl Store {
         display_name: Option<String>,
         blocked: bool,
     ) -> Person {
+        let mut state = self.state();
+        // A block that outlived a forget is the new record's (decision
+        // mimid-1wgh.251).
+        let blocked = state.take_forgotten_block(user) || blocked;
         let person = Person {
             key,
             user: user.to_owned(),
@@ -2167,7 +2173,8 @@ impl Store {
             verified_at: None,
             ext: BTreeMap::new(),
         };
-        self.state().insert_person(person.clone());
+        state.insert_person(person.clone());
+        drop(state);
         self.record([Change::PersonAdded(person.key.clone())]);
         person
     }
@@ -2241,11 +2248,18 @@ impl Store {
         Some((user, true))
     }
 
-    /// Forgets person `key` and their devices' records, their
+    /// Forgets person `key` and their devices' records, their name and
     /// verifications with them; the user gets a new record when next
     /// seen, and their devices are then first seen again. With a self
     /// room, the user's other devices forget the contact too
     /// (docs/design/self-room.md §5.2: the "absent" tombstone).
+    ///
+    /// A block is not forgotten (decision mimid-1wgh.251): a blocked
+    /// person's messages are still dropped, with no record to show
+    /// ([`crate::State::forgotten_blocks`]), and a record made for them
+    /// again is blocked, until an explicit unblock. Only the contact goes
+    /// to the other devices, which keep the block the same way; no Block
+    /// op is sent.
     pub fn forget_person(&self, key: &str) -> Option<Person> {
         let person = self.forget_person_here(key)?;
         self.queue_self_state(Op::Contact(Contact {
@@ -2256,7 +2270,8 @@ impl Store {
         Some(person)
     }
 
-    /// [`Store::forget_person`] on this device only.
+    /// [`Store::forget_person`] on this device only, the block kept as
+    /// there.
     pub(crate) fn forget_person_here(&self, key: &str) -> Option<Person> {
         let (person, clients) = {
             let mut state = self.state();
@@ -2268,7 +2283,11 @@ impl Store {
                 .filter(|c| c.user == user)
                 .map(|c| c.key.clone())
                 .collect();
-            (state.remove_person(key)?, clients)
+            let person = state.remove_person(key)?;
+            if person.blocked {
+                state.forgotten_blocks.insert(user);
+            }
+            (person, clients)
         };
         self.record(
             std::iter::once(Change::PersonForgotten(key.to_owned()))

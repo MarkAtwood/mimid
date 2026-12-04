@@ -28,7 +28,7 @@
 
 mod common;
 
-use common::{ALICE, BOB_B, Client, Running, config, two_providers};
+use common::{ALICE, BOB, BOB_B, Client, Running, config, server, two_providers};
 use serde_json::{Value, json};
 
 /// The Chat bound to `room` at `client`'s, once it is there.
@@ -162,4 +162,71 @@ async fn a_block_is_a_record_that_survives_a_restart() {
 
     again.stop().await;
     bob.stop().await;
+}
+
+/// Decision mimid-1wgh.251: forgetting a blocked person, which only the
+/// user's other devices do (through the self room; a client's
+/// `ChatContact/set` destroy is `forbidden`), forgets the contact and
+/// keeps the block. No ChatContact shows for the blocked user, after a
+/// restart too; one created for them again is blocked, although the
+/// create did not say so, because only an explicit unblock lifts a
+/// block; and an update to `blocked: false` is that unblock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forgetting_a_blocked_contact_keeps_the_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = server(dir.path(), &[ALICE, BOB]).await;
+    let alice_config = config(&a, ALICE, dir.path(), "any");
+    let alice = Running::start(&alice_config).await;
+    let ac = alice.client().await;
+
+    // `blocked` is set by update only (§ChatContact Methods).
+    let made = ac.create("ChatContact", json!({"identity": BOB})).await;
+    let bob_id = made["id"].as_str().unwrap().to_owned();
+    ac.call(
+        "ChatContact/set",
+        json!({"update": {&bob_id: {"blocked": true}}}),
+    )
+    .await;
+    common::until_store("the block", &alice.store, |s| s.state().is_blocked(BOB)).await;
+    alice.store.forget_person(&bob_id).expect("forgotten");
+    alice.store.save().await.unwrap();
+    assert!(alice.store.state().is_blocked(BOB), "the block stays");
+    common::until_probe("the ChatContact to go", &alice.store, || async {
+        let contacts = ac.get("ChatContact", None).await;
+        (!contacts.iter().any(|c| c["identity"] == json!(BOB))).then_some(())
+    })
+    .await;
+
+    // No ChatContact shows for him, after a restart too.
+    alice.stop().await;
+    let again = Running::start(&alice_config).await;
+    let ac = again.client().await;
+    let shown = ac.get("ChatContact", None).await;
+    assert!(
+        !shown.iter().any(|c| c["identity"] == json!(BOB)),
+        "no contact for the blocked user: {shown:#?}"
+    );
+    assert!(again.store.state().is_blocked(BOB), "the block survived");
+
+    // Created again, the contact is blocked.
+    let made = ac.create("ChatContact", json!({"identity": BOB})).await;
+    let bob_id = made["id"].as_str().unwrap().to_owned();
+    let back = common::until_probe("the contact made again, blocked", &again.store, || async {
+        ac.get("ChatContact", Some(vec![&bob_id]))
+            .await
+            .into_iter()
+            .find(|c| c["blocked"] == json!(true))
+    })
+    .await;
+    assert_eq!(back["identity"], json!(BOB), "{back:#?}");
+    assert!(again.store.state().is_blocked(BOB));
+
+    // Unblocking it is the explicit unblock.
+    ac.call(
+        "ChatContact/set",
+        json!({"update": {&bob_id: {"blocked": false}}}),
+    )
+    .await;
+    common::until_store("the unblock", &again.store, |s| !s.state().is_blocked(BOB)).await;
+    again.stop().await;
 }

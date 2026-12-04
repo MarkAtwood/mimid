@@ -1128,6 +1128,12 @@ pub struct Person {
     /// [`crate::self_state`]); each device drops that person's messages
     /// from when the block reaches it. Without it, the block stays on the
     /// device that set it.
+    ///
+    /// Forgetting the person ([`crate::Store::forget_person`]) does not
+    /// lift it (decision mimid-1wgh.251): the record goes, and the block
+    /// moves to [`crate::State::forgotten_blocks`], which is no contact
+    /// and which no front end shows. A record made for the user again
+    /// takes it back from there, blocked, until an explicit unblock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
     /// The did:webvh SCID whose comparison code the user compared with

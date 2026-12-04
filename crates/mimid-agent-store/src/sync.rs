@@ -886,7 +886,9 @@ impl Store {
         Some(key)
     }
 
-    /// The key of the person record of `user`, made if there is none.
+    /// The key of the person record of `user`, made if there is none,
+    /// blocked if the user blocked and then forgot them (decision
+    /// mimid-1wgh.251).
     pub(crate) fn person_for(
         &self,
         state: &mut State,
@@ -897,6 +899,7 @@ impl Store {
             return key.clone();
         }
         let key = self.mint();
+        let blocked = state.take_forgotten_block(user);
         state.insert_person(Person {
             key: key.clone(),
             user: user.to_owned(),
@@ -905,7 +908,7 @@ impl Store {
             did_changed_at: None,
             clients: None,
             first_seen: now_ms(),
-            blocked: false,
+            blocked,
             verified_scid: None,
             verified_at: None,
             ext: BTreeMap::new(),
