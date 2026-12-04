@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.327",
   "title": "Decision: closing a room does not remove the members who joined while it was open",
   "description": "PENDING Mark. room-policy-04 has no rule that removes participants when a roles_list or base_room_policy update changes; the participant list (protocol-07 §7.5) is unchanged by either. Readings: (a) members who joined by open join stay, in the role they joined with; closing stops new open joins only; (b) closing also offers to remove those who joined by open join (the agent would have to remember which those were). Proposed (a): it is the spec's behaviour, and removal is already canRemoveParticipant/canKick for whoever holds them. Making a room non-discoverable likewise withdraws nothing: other users' catalogues keep their sightings (decision row 9). Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.2.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T21:27:48.813008943Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T21:27:48.813008943Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T21:35:17.940381022Z",
+  "closed_at": "2026-12-04T21:35:17.940381022Z",
+  "close_reason": "Mark 2026-12-04: (a), members who joined by open join stay; closing stops new joins only.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.327",

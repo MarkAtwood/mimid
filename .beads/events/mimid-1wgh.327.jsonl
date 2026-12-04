@@ -1,2 +1,4 @@
 {"id":"01a242f4-cb52-734d-9a02-d061d528a2fe","issue_id":"mimid-1wgh.327","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-04T21:27:48.818218146Z"}
 {"id":"01a242f4-cb56-73f3-9d23-ea76ca888a3e","issue_id":"mimid-1wgh.327","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-04T21:27:48.822260454Z"}
+{"id":"01a242fb-a4a6-7293-ab70-6dca0bfab7d4","issue_id":"mimid-1wgh.327","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-04T21:35:17.670170168Z"}
+{"id":"01a242fb-a5b9-7c89-905f-169c5520e90c","issue_id":"mimid-1wgh.327","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Mark 2026-12-04: (a), members who joined by open join stay; closing stops new joins only.","created_at":"2026-12-04T21:35:17.945825368Z"}
