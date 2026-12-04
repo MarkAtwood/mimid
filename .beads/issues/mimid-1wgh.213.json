@@ -2,13 +2,14 @@
   "id": "mimid-1wgh.213",
   "title": "jmap-chat drafts: add an Implementation Status section (RFC 7942)",
   "description": "Mark 2026-12-02. Add an RFC 7942 'Implementation Status' section (to be removed before publication) to draft-atwood-jmap-chat-00 (and its companions where relevant: jmap-chat-did, jmap-vtc, jmap-chat-mimi) in ~/PROJECT/jmap-chat-spec, listing what mimid implements with tests, per feature: ChatContact.reachable (mimid c09cfa31 + crate-jmap 89e27f13), the system Chat (once mimid-7n7n.28 step 2 lands), deliveryState pending (mimid-7n7n.19, f8fe20de), identity verification properties (once mimid-7n7n.10.9 lands), VTC signalling and the demo client, the WebSocket ticket for browsers if the draft covers it. Each item: implemented / partly / not, with the test that shows it. Every write to jmap-chat-spec needs Mark's OK; draft the text and show him first. No mention of the MIMI WG process; this is for the JMAP side.",
+  "notes": "Mark 2026-12-04: organization 'Review Commit, LLC'; link https://github.com/MarkAtwood/mimid (public); mimid-demo gets an Apache-2.0 LICENSE; add a jmap-chat-push section marked partly (subscriptions tested, sending untested).",
   "status": "open",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T07:54:47.659377372Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T07:54:47.659377372Z",
+  "updated_at": "2026-12-04T16:14:49.506748055Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.213",
