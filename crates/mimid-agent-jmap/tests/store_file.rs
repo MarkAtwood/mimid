@@ -404,6 +404,74 @@ async fn a_restart_shows_every_object_as_it_was() {
     }
 }
 
+/// draft-atwood-jmap-chat-00 §Message `readDisposition`: "A client
+/// supplies it only in the same `Message/set` update that sets
+/// `readAt`", and §ReadDisposition: "Unrecognized values MUST be stored
+/// as-is". So one beside `readAt` is taken, an unrecognized one
+/// included, and comes back across a restart; one without `readAt` is
+/// `invalidProperties` naming it; and `readAt` alone stores
+/// `"displayed"`.
+#[tokio::test]
+async fn a_read_disposition_beside_read_at_is_stored_as_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (alice, bob, chat) = chat_of_two(&server, dir.path()).await;
+    send(&alice, &chat, "heard").await;
+    send(&alice, &chat, "seen").await;
+    bob.sync_until_body("heard").await.unwrap();
+    bob.sync_until_body("seen").await.unwrap();
+    let messages = bob.all("Message").await;
+    let id_of = |body: &str| {
+        messages.iter().find(|m| m["body"] == json!(body)).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (heard, seen) = (id_of("heard"), id_of("seen"));
+
+    let answer = bob
+        .call(
+            "Message/set",
+            json!({"update": {&heard: {"readDisposition": "voice-listened"}}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notUpdated"][&heard]["type"], "invalidProperties",
+        "{answer}"
+    );
+    assert_eq!(
+        answer["notUpdated"][&heard]["properties"],
+        json!(["readDisposition"]),
+        "{answer}"
+    );
+
+    bob.update(
+        "Message",
+        &heard,
+        json!({"readAt": "2026-12-04T10:00:00Z", "readDisposition": "voice-listened"}),
+    )
+    .await;
+    bob.update("Message", &seen, json!({"readAt": "2026-12-04T10:00:01Z"}))
+        .await;
+    let read = |all: Vec<Value>, id: &str| {
+        all.into_iter()
+            .find(|m| m["id"] == json!(id))
+            .unwrap_or_else(|| panic!("{id}"))
+    };
+    let all = bob.all("Message").await;
+    assert_eq!(
+        read(all.clone(), &heard)["readDisposition"],
+        json!("voice-listened")
+    );
+    assert_eq!(read(all, &seen)["readDisposition"], json!("displayed"));
+
+    drop(bob);
+    let bob = Client::open(&server, BOB, dir.path(), true).await;
+    let heard_again = read(bob.all("Message").await, &heard);
+    assert_eq!(heard_again["readDisposition"], json!("voice-listened"));
+    assert!(heard_again["readAt"].is_string(), "{heard_again}");
+}
+
 #[tokio::test]
 async fn a_message_destroyed_here_stays_destroyed_when_delivered_again() {
     let dir = tempfile::tempdir().unwrap();

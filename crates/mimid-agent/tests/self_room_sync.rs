@@ -633,7 +633,7 @@ async fn an_unblock_made_before_the_blocks_echo_lets_the_next_message_through() 
             .get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == talk.as_str())?;
+            .find(|c| common::bound_to(&store, c, talk.as_str()))?;
         let id = chat["id"].as_str()?.to_owned();
         client
             .messages(&id)

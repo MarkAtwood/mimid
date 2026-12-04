@@ -208,9 +208,11 @@ pub const CAPABILITIES: [&str; 4] = [
     crate::app_password::CAPABILITY,
 ];
 
-/// The `using` URIs this endpoint accepts: [`CAPABILITIES`], and the VTC
+/// The `using` URIs this endpoint accepts: [`CAPABILITIES`], the VTC
 /// one as well when `[jmap] vtc` turned that surface on (bead
-/// mimid-1wgh.114.2).
+/// mimid-1wgh.114.2), and the push one when `[jmap] webpush` gave the
+/// endpoint a subscription store (draft-atwood-jmap-chat-push-00
+/// §Capability).
 ///
 /// It has to be a list built at start rather than a constant, because a
 /// client naming a capability the endpoint does not serve must get RFC
@@ -219,10 +221,14 @@ pub const CAPABILITIES: [&str; 4] = [
 /// the capability is absent, where a method-level refusal would have the
 /// client guess whether it is policy or a missing feature.
 #[must_use]
-pub fn allowed_capabilities(vtc: bool) -> Vec<&'static str> {
+pub fn allowed_capabilities(vtc: bool, push: bool) -> Vec<&'static str> {
     let mut allowed = CAPABILITIES.to_vec();
     if vtc {
         allowed.push(mimid_agent_jmap::vtc::CAPABILITY);
+        allowed.push(mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY);
+    }
+    if push {
+        allowed.push(mimid_agent_jmap::push::CHAT_PUSH_CAPABILITY);
     }
     allowed
 }
@@ -567,7 +573,9 @@ pub(crate) fn account_id(user_uri: &str) -> Id {
 
 /// The Session (RFC 8620 §2) for `user_uri`'s account `account` on an
 /// endpoint at `base` (`http://<addr>`), and its `state`: the first 8
-/// octets of SHA-256 of the Session without `state`, in hex.
+/// octets of SHA-256 of the Session without `state`, in hex. `push` is
+/// whether the endpoint has a push subscription store
+/// (`AgentChat::enable_push`), and so serves `chatPush`.
 ///
 /// # Errors
 ///
@@ -578,6 +586,7 @@ pub(crate) fn session(
     user_uri: &str,
     account: &Id,
     vtc: Option<&mimid_agent_jmap::VtcOptions>,
+    push: bool,
 ) -> Result<(Value, String), serde_json::Error> {
     // ChatCapability is #[non_exhaustive]: built through serde (AGENTS.md),
     // which checks the fields. What mimid-agent-jmap accepts with a blob
@@ -660,9 +669,24 @@ pub(crate) fn session(
     if let Some(options) = vtc.filter(|options| options.enabled) {
         let capability = serde_json::to_value(mimid_agent_jmap::vtc::capability(options))?;
         session["capabilities"][mimid_agent_jmap::vtc::CAPABILITY] = json!({});
+        // draft-atwood-jmap-vtc-wss-00 §Capability: the socket takes
+        // VTCStreamEnable while the surface is on (`websocket`), and a
+        // server that does "MUST add" this, as `{}`.
+        session["capabilities"][mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY] = json!({});
         let id: &str = account;
         session["accounts"][id]["accountCapabilities"][mimid_agent_jmap::vtc::CAPABILITY] =
             capability;
+    }
+    // draft-atwood-jmap-chat-push-00 §Capability: `{}` at the session
+    // level and the account's limits below it, which bound what a
+    // `ChatPushConfig` may ask for. Without a subscription store
+    // `PushSubscription` is not served, so the capability is absent.
+    if push {
+        let capability = serde_json::to_value(mimid_agent_jmap::AgentChat::chat_push_capability())?;
+        let name = mimid_agent_jmap::push::CHAT_PUSH_CAPABILITY;
+        session["capabilities"][name] = json!({});
+        let id: &str = account;
+        session["accounts"][id]["accountCapabilities"][name] = capability;
     }
     let digest = Sha256::digest(serde_json::to_vec(&session)?);
     let state: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -1645,7 +1669,7 @@ async fn get_websocket(
 
 /// One JMAP WebSocket connection: the dispatcher behind
 /// [`jmap_websocket::server::Connection`], with the call-signal stream
-/// as its extension.
+/// as its extension while the VTC surface is on.
 async fn websocket(
     chat: Arc<AgentChat>,
     credentials: Arc<Credentials>,
@@ -1692,8 +1716,16 @@ async fn websocket(
         account,
         move || state.as_str().into(),
     ));
-    let connection = Connection::new(handler)
-        .with_extension(mimid_agent_jmap::call_signal_stream(Arc::clone(&chat)));
+    let mut connection = Connection::new(handler);
+    // The VTC stream only with the VTC surface on, when the Session names
+    // urn:ietf:params:jmap:vtc:websocket: jmap-websocket registers an
+    // extension "when the Session advertises the capability that defines
+    // the types". Off, VTCStreamEnable is a type nobody registered, a
+    // request-level error (decision mimid-1wgh.119).
+    if chat.vtc_options().enabled {
+        connection =
+            connection.with_extension(mimid_agent_jmap::call_signal_stream(Arc::clone(&chat)));
+    }
     if let Err(error) = connection.run(Box::pin(inbound), Box::pin(outbound)).await {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
@@ -2204,10 +2236,16 @@ mod tests {
 
         // Off, and off explicitly: both leave it out entirely.
         for options in [None, Some(mimid_agent_jmap::VtcOptions::default())] {
-            let (doc, _) = session(url, user, &account, options.as_ref()).unwrap();
+            let (doc, _) = session(url, user, &account, options.as_ref(), false).unwrap();
             assert!(
                 doc["capabilities"].get(vtc).is_none(),
                 "{options:?} must not advertise the capability"
+            );
+            assert!(
+                doc["capabilities"]
+                    .get(mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY)
+                    .is_none(),
+                "{options:?}"
             );
             assert!(
                 doc["accounts"][id]["accountCapabilities"]
@@ -2218,16 +2256,23 @@ mod tests {
         }
 
         let on = mimid_agent_jmap::VtcOptions::enabled();
-        let (doc, state) = session(url, user, &account, Some(&on)).unwrap();
+        let (doc, state) = session(url, user, &account, Some(&on), false).unwrap();
         // RFC 8620 §2: the server-level entry is the empty object when
         // every setting is per account.
         assert_eq!(doc["capabilities"][vtc], json!({}));
+        // draft-atwood-jmap-vtc-wss-00 §Capability: the socket takes
+        // VTCStreamEnable, so the Session names this, as `{}`.
+        assert_eq!(
+            doc["capabilities"][mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY],
+            json!({})
+        );
         let account_level = &doc["accounts"][id]["accountCapabilities"][vtc];
         assert_eq!(account_level["mayCreateCall"], json!(true));
         assert_eq!(account_level["supportsRoomCalls"], json!(true));
-        // The two that say mimid hosts and keys the call's own MIMI room.
+        // The one that says mimid hosts and keys the call's own MIMI
+        // room; jmap-vtc-00 defines no supportsMimiKeyedCalls.
         assert_eq!(account_level["supportsMimiCalls"], json!(true));
-        assert_eq!(account_level["supportsMimiKeyedCalls"], json!(true));
+        assert!(account_level.get("supportsMimiKeyedCalls").is_none());
         // Everything needing a media plane of the server's own is off,
         // because mimid has none (decision mimid-1wgh.38).
         for absent in [
@@ -2247,8 +2292,29 @@ mod tests {
         // The capability is inside the digest, so turning it on moves
         // the Session state and a client refetches.
         assert_eq!(doc["state"], json!(state));
-        let (_, off_state) = session(url, user, &account, None).unwrap();
+        let (_, off_state) = session(url, user, &account, None, false).unwrap();
         assert_ne!(state, off_state, "the state must move when it is on");
+    }
+
+    /// draft-atwood-jmap-chat-push-00 §Capability: with a subscription
+    /// store the Session names the capability, `{}` at the session level
+    /// and the limits per account, and a request may name it in `using`;
+    /// without one it is absent from both.
+    #[test]
+    fn the_push_capability_follows_the_subscription_store() {
+        let account = account_id("mimi://a.example/u/alice");
+        let user = "mimi://a.example/u/alice";
+        let push = mimid_agent_jmap::push::CHAT_PUSH_CAPABILITY;
+        let id = account.to_string();
+        let (on, _) = session("http://127.0.0.1:1", user, &account, None, true).unwrap();
+        assert_eq!(on["capabilities"][push], json!({}));
+        let limits = &on["accounts"][id.as_str()]["accountCapabilities"][push];
+        assert!(limits["maxSnippetBytes"].as_u64().is_some(), "{limits}");
+        assert!(allowed_capabilities(false, true).contains(&push));
+
+        let (off, _) = session("http://127.0.0.1:1", user, &account, None, false).unwrap();
+        assert!(off["capabilities"].get(push).is_none());
+        assert!(!allowed_capabilities(false, false).contains(&push));
     }
 
     #[test]
@@ -2261,6 +2327,7 @@ mod tests {
             "mimi://a.example/u/alice",
             &account,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(session["state"], json!(state));

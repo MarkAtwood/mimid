@@ -47,7 +47,7 @@ async fn chat_of(client: &Client, store: &mimid_agent_store::Store, room: &Value
             .get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == *room)
+            .find(|c| common::bound_to(store, c, room.as_str().unwrap()))
     })
     .await
 }
@@ -69,7 +69,8 @@ async fn a_direct_room_across_two_providers() {
     let chat = ac.get("Chat", Some(vec![&id])).await.remove(0);
     assert_eq!(chat["kind"], json!("direct"));
     assert_eq!(chat["contactId"], bob_contact);
-    let room = chat["roomId"].clone();
+    assert!(chat.get("roomId").is_none(), "{chat}");
+    let room = json!(common::room_of_chat(&alice.store, &id).unwrap());
     assert!(
         room.as_str().unwrap().starts_with("mimi://a.example/r/"),
         "{room}"

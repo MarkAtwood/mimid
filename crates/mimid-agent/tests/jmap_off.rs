@@ -130,7 +130,7 @@ async fn with_jmap_off_the_store_still_syncs_and_jmap_paths_are_404() {
         )
         .await;
     let chat = created["id"].as_str().unwrap().to_owned();
-    let room = created["roomId"].as_str().unwrap().to_owned();
+    let room = common::room_of_chat(&alice.store, &chat).unwrap();
     a.create(
         "Message",
         json!({"chatId": chat, "body": TEXT, "sentAt": "2026-11-20T12:00:00Z"}),

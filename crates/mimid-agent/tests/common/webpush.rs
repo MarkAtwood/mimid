@@ -136,6 +136,15 @@ impl ClientKeys {
         )
     }
 
+    /// The `keys` of an RFC 8620 §7.2 PushSubscription: `p256dh` and
+    /// `auth` in unpadded base64url (RFC 8291 §3.2).
+    pub fn jmap_keys(&self) -> serde_json::Value {
+        serde_json::json!({
+            "p256dh": URL_SAFE_NO_PAD.encode(self.public()),
+            "auth": URL_SAFE_NO_PAD.encode(self.auth),
+        })
+    }
+
     /// Decrypts an `aes128gcm` push body (RFC 8188 §2, RFC 8291 §3.4),
     /// checking as Goguma does that the record size is the body's length
     /// and the padding delimiter is 0x02.

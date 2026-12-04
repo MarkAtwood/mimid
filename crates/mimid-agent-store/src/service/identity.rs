@@ -254,7 +254,12 @@ pub fn identity_lines(
         if let Some(did) = &person.did {
             lines.push(format!("  did:webvh: {}", one_line_data(did)));
             lines.push(match person.did_changed_at {
-                Some(at) => format!("  that DID last changed at {}", server_time(at)),
+                // Set when the DID was first bound too (decision
+                // mimid-1wgh.289).
+                Some(at) => format!(
+                    "  that DID was bound or last changed at {}",
+                    server_time(at)
+                ),
                 None => "  that DID has not changed since first seen".to_owned(),
             });
         }

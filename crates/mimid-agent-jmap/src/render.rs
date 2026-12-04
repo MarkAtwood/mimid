@@ -46,7 +46,6 @@ use mimid_agent_store::convert::utc_date;
 use mimid_agent_store::record::{self, Reply, RoomStatus, Sender};
 use serde_json::{Map, Value, json};
 
-use crate::backend::ROOM_ID;
 use crate::project::{message_content, shown_content};
 
 /// The Message property that carries a message's `mimid-on-behalf-of`
@@ -143,7 +142,7 @@ pub(crate) fn server_uri(user: &str) -> String {
 impl Render<'_> {
     /// The system Chat ([`record::SystemChat`]) as its Chat: a direct Chat
     /// whose `contactId` is its contact, created when the record was
-    /// made, with no `roomId`, for it is no room (draft-atwood-jmap-chat-00
+    /// made, bound to no room (draft-atwood-jmap-chat-00
     /// §The System Chat; bead mimid-7n7n.28).
     pub(crate) fn system_chat(
         &self,
@@ -264,9 +263,7 @@ impl Render<'_> {
     /// user's conversations, where it is not one (decision
     /// mimid-1wgh.120 as corrected by bead mimid-1wgh.121).
     ///
-    /// A Chat here is a projection of the record, not the room's message
-    /// container as it is at the provider
-    /// (draft-atwood-jmap-chat-mimi-00 §Chat.roomId), so leaving one out
+    /// A Chat here is a projection of the record, so leaving one out
     /// loses nothing: the store keeps the room, and the call is reached
     /// through the VTC surface.
     ///
@@ -370,7 +367,6 @@ impl Render<'_> {
             chat.members = Some(members);
         }
         chat.message_expiry_seconds = room.message_expiry_seconds;
-        chat.extra.insert(ROOM_ID.to_owned(), json!(room.uri));
         chat
     }
 
@@ -521,7 +517,6 @@ impl Render<'_> {
             chat.name.clone_from(&room.name);
         }
         chat.message_expiry_seconds = room.message_expiry_seconds;
-        chat.extra.insert(ROOM_ID.to_owned(), json!(room.uri));
         Ok(object(normal::<Chat>(
             serde_json::to_value(chat).map_err(|e| e.to_string())?,
         )?))
@@ -649,7 +644,6 @@ mod tests {
                 json!({"id": "R1", "kind": "group", "createdAt": "2026-11-20T01:45:00.087Z",
                 "unreadCount": 2, "pinnedMessageIds": [], "muted": false,
                 "receiveTypingIndicators": true, "name": "kept",
-                "roomId": "mimi://a.example/r/one",
                 "members": [{"id": "P1", "role": "admin", "joinedAt": "2026-11-20T01:45:00Z"},
                             {"id": "bob", "role": "member",
                              "joinedAt": "2026-11-20T01:45:00Z"}]}),
@@ -852,14 +846,7 @@ mod tests {
                 Ok(object),
                 "{type_name} {id}"
             );
-            for held in [
-                "body",
-                "identity",
-                "roomId",
-                "chatId",
-                "reason",
-                "displayName",
-            ] {
+            for held in ["body", "identity", "chatId", "reason", "displayName"] {
                 assert!(
                     !kept.contains_key(held),
                     "{type_name} {id} keeps {held} twice"
@@ -917,7 +904,7 @@ mod tests {
         let at = UTCDate::from("2026-11-21T00:00:00.000Z");
         let chat = serde_json::to_value(render.new_chat(&state.rooms["R2"], at)).unwrap();
         assert_eq!(chat["name"], json!("side"));
-        assert_eq!(chat["roomId"], json!("mimi://a.example/r/side"));
+        assert!(chat.get("roomId").is_none(), "{chat}");
         // The marked one is the call, under the same parent.
         assert!(Render::is_call_room(&state.rooms["R3"]));
         let vtc = render.new_call(&state.rooms["R3"]).expect("a VTCCall");
@@ -939,7 +926,7 @@ mod tests {
             chat,
             json!({"id": "R1", "kind": "group", "createdAt": at, "unreadCount": 0,
                    "pinnedMessageIds": [], "muted": false, "receiveTypingIndicators": true,
-                   "name": "kept", "roomId": "mimi://a.example/r/one",
+                   "name": "kept",
                    "activeCallId": null, "activeCallAccountId": null,
                    "members": [{"id": "P1", "role": "member", "joinedAt": at},
                                {"id": "bob", "role": "member", "joinedAt": at}]})

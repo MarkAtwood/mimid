@@ -38,11 +38,20 @@
 //!   deletion do not, which matches the draft: `ChatMessagePush` stands
 //!   in for the `StateChange` of new messages only, and every other
 //!   change is announced by an ordinary `StateChange`.
-//! - mimid sends no `StateChange` of its own on this path, so a client
-//!   whose `chatPush` excludes a message is not woken for it at all.
-//!   The draft has the server send a `StateChange` instead; the agent's
-//!   EventSource serves a connected client, but a sleeping phone is not
-//!   woken. Tracked on the bead.
+//! - A new message that a subscription's `ChatPushConfig`, a mute, a
+//!   block or its being the owner's own keeps out of a `ChatMessagePush`,
+//!   and one whose entry does not fit [`MAX_BODY_BYTES`] even without
+//!   its `bodySnippet`, is announced to that subscription by an RFC 8620
+//!   §7.1 `StateChange` for `Message` instead
+//!   (draft-atwood-jmap-chat-push-00 §`PushSubscription` Extension,
+//!   §Batching and Retry), when its `types` covers `Message`. Nothing
+//!   else pushes a `StateChange` over Web Push: not an edit, a
+//!   reaction, a deletion or another type's change, and nothing to a
+//!   subscription without `chatPush`. The agent's EventSource serves a
+//!   connected client.
+//! - `ChatMessagePush.state` is the account's `Message` state read after
+//!   the message was stored, as §ChatMessagePush requires; it may
+//!   already cover later changes, which the draft allows for.
 //! - The `unreadCount` badge is not filled. `owner_unread_count` exists
 //!   in crate-jmap and wants a ReadPosition projection this endpoint
 //!   does not keep yet (bead mimid-1wgh.11.11.1).
@@ -55,6 +64,7 @@ use std::sync::Arc;
 use jmap_chat_server::{OwnerFlags, PushItem, build_chat_message_push, fit_chat_message_push};
 use jmap_chat_types::{Chat, ChatContact, ChatPushConfig, Message};
 use jmap_server::{Id, JmapReads, State};
+use jmap_types::StateChange;
 use mimid_agent_store::Change;
 use mimid_agent_store::push_crypto::{self, ClientKeys, SecretKey};
 use mimid_telemetry::refusals::Refusal;
@@ -168,6 +178,24 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
     ) else {
         return;
     };
+    // §ChatMessagePush `state`: "The server MUST set this field to the
+    // post-delivery state", the account's Message state, read here,
+    // after the message was stored.
+    let state = match chat
+        .inner
+        .get_state::<Message>(chat.account_id(), chat.account_id())
+        .await
+    {
+        Ok(state) => state,
+        Err(error) => {
+            tracing::warn!(
+                name: "agent_jmap_push_state_unreadable",
+                error = &error as &dyn std::error::Error,
+                "the Message state a push carries could not be read; not pushing"
+            );
+            return;
+        }
+    };
     let caps = std::iter::once((chat.account_id().clone(), AgentChat::chat_push_capability()))
         .collect::<HashMap<_, _>>();
     // Both predicates are the deployment's to define
@@ -190,7 +218,13 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
         .await;
         match allowed {
             Ok(true) => {}
-            Ok(false) => continue,
+            // §`PushSubscription` Extension: the owner's own messages, and
+            // those "excluded by `ChatPushConfig`, mute, or block", are
+            // "still announced by a standard `StateChange`".
+            Ok(false) => {
+                state_change(chat, client, vapid, &subscription, &state).await;
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(
                     name: "agent_jmap_push_undecided",
@@ -202,7 +236,7 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
         }
         let built = build_chat_message_push(
             chat.account_id(),
-            State::from(message.id.as_ref()),
+            state.clone(),
             &config,
             &AgentChat::chat_push_capability(),
             owner,
@@ -219,8 +253,11 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
             .ok()
             .and_then(|value| value.as_str().map(str::to_owned))
             .unwrap_or_else(|| "normal".to_owned());
-        // A payload too large for the service is split rather than
-        // dropped; a `None` is an entry that cannot be made to fit.
+        // A payload too large for the service is split, and an entry
+        // still too large loses its `bodySnippet`; a `None` is an entry
+        // that does not fit even so, which §Batching and Retry answers
+        // with "a `StateChange` for the `Message` data type in place of
+        // a `ChatMessagePush` for that message".
         for part in fit_chat_message_push(built.payload, MAX_BODY_BYTES) {
             let Some(part) = part else {
                 // One line per window, however many messages arrive
@@ -229,9 +266,10 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
                     tracing::warn!(
                         name: "agent_jmap_push_too_large",
                         suppressed,
-                        "an entry does not fit a push body and was dropped"
+                        "an entry does not fit a push body; a StateChange goes in its place"
                     );
                 }
+                state_change(chat, client, vapid, &subscription, &state).await;
                 continue;
             };
             let Ok(body) = serde_json::to_vec(&part) else {
@@ -240,6 +278,33 @@ async fn deliver(chat: &Arc<AgentChat>, client: &reqwest::Client, vapid: &Secret
             send(chat, client, vapid, &subscription, &body, &urgency).await;
         }
     }
+}
+
+/// Sends `subscription` an RFC 8620 §7.1 `StateChange` naming this
+/// account's `Message` state, unless its `types` leaves `Message` out
+/// (RFC 8620 §7.2: "A list of data type names this subscription is
+/// interested in"; null is every type).
+async fn state_change(
+    chat: &Arc<AgentChat>,
+    client: &reqwest::Client,
+    vapid: &SecretKey,
+    subscription: &mimid_agent_store::push::Subscription,
+    state: &State,
+) {
+    if let Some(types) = subscription.ext.get("types").and_then(|t| t.as_array())
+        && !types.iter().any(|t| t.as_str() == Some("Message"))
+    {
+        return;
+    }
+    let changed = std::iter::once((
+        chat.account_id().clone(),
+        std::iter::once(("Message".to_owned(), state.clone())).collect(),
+    ))
+    .collect();
+    let Ok(body) = serde_json::to_vec(&StateChange::new(changed)) else {
+        return;
+    };
+    send(chat, client, vapid, subscription, &body, "normal").await;
 }
 
 /// One projected object of this account, or `None` if it is missing or
@@ -345,7 +410,7 @@ async fn send(
         .await;
     match sent {
         Ok(response) if response.status().is_success() => {
-            tracing::debug!(host = %host, "pushed a ChatMessagePush");
+            tracing::debug!(host = %host, "pushed to a subscription");
         }
         // RFC 8030 §7: the subscription is gone for good.
         Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {

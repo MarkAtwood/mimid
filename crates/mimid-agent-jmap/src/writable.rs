@@ -212,15 +212,14 @@ pub(crate) const CHAT: Writable = Writable {
 /// `invalidProperties` naming `actions`. Like `bodyType` that is a
 /// condition on the value, so it is not in the refused list below.
 ///
-/// `readDisposition` is kept rather than refused because a client does
-/// not write it: crate-jmap refuses one set without `readAt`, and
-/// inserts `displayed` into a patch that sets `readAt` without it
-/// (draft-atwood-jmap-chat-00 §Message `readDisposition`: "Absent ...
-/// defaults to displayed"). So the value this front end keeps is the
-/// one the specification derives, for a receipt it does not send at all
-/// (crate Limitations). A client that writes it directly is refused by
-/// `may_update_message`, which admits seven properties and this is not
-/// one.
+/// `readDisposition` is kept: a client supplies it beside `readAt`,
+/// any value, an unrecognized one stored as given
+/// (draft-atwood-jmap-chat-00 §Message `readDisposition`,
+/// §ReadDisposition: "Unrecognized values MUST be stored as-is").
+/// crate-jmap refuses one set without `readAt` with
+/// `invalidProperties`, and inserts `displayed` into a patch that sets
+/// `readAt` without it. It is stored for a receipt this front end does
+/// not send at all (crate Limitations).
 pub(crate) const MESSAGE: Writable = Writable {
     type_name: "Message",
     implemented: &[

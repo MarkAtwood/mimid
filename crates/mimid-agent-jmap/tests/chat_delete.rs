@@ -373,7 +373,7 @@ async fn a_destroyed_chat_takes_its_messages_bans_and_attachments() {
         )
         .await;
     let gone = gone_chat["id"].as_str().unwrap().to_owned();
-    let gone_room = gone_chat["roomId"].as_str().unwrap().to_owned();
+    let gone_room = bob.chat.room_of_chat(&Id::from(gone.as_str())).unwrap();
     alice
         .sync_until(false, async |c| c.all("Chat").await.len() == 2)
         .await;
@@ -381,7 +381,12 @@ async fn a_destroyed_chat_takes_its_messages_bans_and_attachments() {
         .all("Chat")
         .await
         .into_iter()
-        .find(|c| c["roomId"] == json!(gone_room))
+        .find(|c| {
+            alice
+                .chat
+                .chat_of_room(&gone_room)
+                .is_some_and(|id| c["id"] == json!(id.as_ref()))
+        })
         .unwrap()["id"]
         .as_str()
         .unwrap()
@@ -644,7 +649,11 @@ async fn a_destroyed_chat_takes_its_messages_bans_and_attachments() {
         .into_iter()
         .find(|c| c["id"] != json!(kept))
         .unwrap();
-    assert_eq!(again["roomId"], json!(gone_room));
+    assert_eq!(
+        bob.chat
+            .room_of_chat(&Id::from(again["id"].as_str().unwrap())),
+        Some(gone_room.clone())
+    );
     assert_ne!(again["id"], json!(gone));
     assert_eq!(bob.bodies().await, ["kept again", "kept text"]);
 }

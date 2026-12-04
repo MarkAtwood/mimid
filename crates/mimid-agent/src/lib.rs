@@ -162,16 +162,12 @@
 //! - The endpoint serves `Message/reportAbuse` (mimid-agent-jmap's
 //!   `report` module), a method no JMAP Chat draft defines (INVENTED, NOT
 //!   FROM SPEC), under the JMAP Chat capability.
-//! - Consent decisions are made with `Consent/get`, `Consent/query` and
-//!   `Consent/set` (mimid-agent-jmap's `consent` module, bead
-//!   mimid-1wgh.93), each turned into the live stream's Consent
-//!   operations to the server, and from
-//!   IRC with `/msg *mimid allow <nick>`. The agent's EventSource does
-//!   not push the Consent type: consent is the provider's, so the agent
-//!   has no local record to compare, and Mark decided on 2026-11-22
-//!   (bead mimid-1wgh.95) not to keep one: a client re-reads instead,
-//!   which `Consent/query` tells it to do by reporting
-//!   `canCalculateChanges` false. Which invites are joined is set by
+//! - Consent decisions are made in the system Chat with `allow <user>`
+//!   and `deny <user>`, from IRC with `/msg *mimid allow <nick>`, and
+//!   over the front-end socket, each turned into the live stream's
+//!   Consent operations to the server. JMAP has no Consent methods:
+//!   jmap-chat-spec ff79fbd cut them from draft-atwood-jmap-chat-mimi-00
+//!   (bead mimid-7n7n.39). Which invites are joined is set by
 //!   the `invites` setting: `from-allowed` (the default) joins only
 //!   invites from users allowed.
 //! - IRC's `REHASH` and SIGHUP read the configuration file again, and of its

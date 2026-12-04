@@ -19,7 +19,49 @@
 mod common;
 
 use common::{ALICE, BOB, Running, config, server};
-use serde_json::json;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+
+/// draft-atwood-jmap-vtc-wss-00 §Capability.
+const VTC_WEBSOCKET: &str = "urn:ietf:params:jmap:vtc:websocket";
+
+/// Opens `daemon`'s JMAP WebSocket with its bearer token, sends `frame`
+/// and returns the first frame the agent answers with.
+///
+/// The socket is the event: `next` is an await on the connection. No
+/// deadline, so an answer that never comes hangs the test.
+async fn first_answer(daemon: &Running, frame: &Value) -> Value {
+    let url = daemon.base().replacen("http://", "ws://", 1) + "/jmap/ws";
+    let request = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(&url)
+        .header(
+            "Host",
+            url.trim_start_matches("ws://").split('/').next().unwrap(),
+        )
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .header("Sec-WebSocket-Protocol", "jmap")
+        .header("Authorization", format!("Bearer {}", daemon.token()))
+        .body(())
+        .unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    eprintln!("waiting for the agent's answer on the socket");
+    loop {
+        if let Message::Text(text) = socket.next().await.expect("the socket closed").unwrap() {
+            return serde_json::from_str(&text).unwrap();
+        }
+    }
+}
 
 /// alice's configuration with the VTC surface on.
 fn with_vtc(dir: &std::path::Path, server: &common::Server) -> mimid_agent::Config {
@@ -85,6 +127,14 @@ async fn the_surface_is_off_by_default_and_its_capability_is_refused() {
     assert_eq!(response[0], json!("error"), "{answer}");
     assert_eq!(response[1]["type"], json!("unknownMethod"), "{answer}");
 
+    // The socket's VTC stream is the same surface: off, the Session does
+    // not name urn:ietf:params:jmap:vtc:websocket, and VTCStreamEnable is
+    // a message type nobody registered, a request-level error
+    // (draft-atwood-jmap-chat-wss-00 §Handling Unknown Message Types).
+    assert!(client.session["capabilities"].get(VTC_WEBSOCKET).is_none());
+    let refused = first_answer(&alice, &json!({"@type": "VTCStreamEnable"})).await;
+    assert_eq!(refused["@type"], json!("RequestError"), "{refused}");
+
     alice.stop().await;
 }
 
@@ -100,12 +150,15 @@ async fn the_switch_advertises_the_capability_and_reaches_the_methods() {
 
     let vtc = mimid_agent_jmap::vtc::CAPABILITY;
     assert_eq!(client.session["capabilities"][vtc], json!({}));
+    // draft-atwood-jmap-vtc-wss-00 §Capability: a server that takes
+    // VTCStreamEnable "MUST add" this one, as the empty object.
+    assert_eq!(client.session["capabilities"][VTC_WEBSOCKET], json!({}));
     let account = &client.session["accounts"][&client.account]["accountCapabilities"][vtc];
     assert_eq!(account["supportsRoomCalls"], json!(true));
-    // The two that say this agent hosts the call's own MIMI room and
-    // exports its per-epoch secret.
+    // The one that says this agent hosts the call's own MIMI room and
+    // exports its per-epoch secret; jmap-vtc-00 defines no other.
     assert_eq!(account["supportsMimiCalls"], json!(true));
-    assert_eq!(account["supportsMimiKeyedCalls"], json!(true));
+    assert!(account.get("supportsMimiKeyedCalls").is_none(), "{account}");
     assert_eq!(account["supportsRecording"], json!(false));
 
     // The methods are registered: an empty account has no calls, and

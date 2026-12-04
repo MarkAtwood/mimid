@@ -19,9 +19,12 @@
 //!
 //! # Mapping
 //!
-//! - **Chat**: one per MIMI room, kind `"group"`, with the room URI in
-//!   `roomId` (draft-atwood-jmap-chat-mimi-00 §Chat.roomId) and the room's
-//!   `room_name` as `name`. `Chat/set` create of a group Chat hosts a room
+//! - **Chat**: one per MIMI room, kind `"group"`, its id the key of the
+//!   room's record, which is how this front end records which room a
+//!   Chat is bound to (draft-atwood-jmap-chat-mimi-00 §Conventions and
+//!   Definitions leaves that to the converting party; there is no
+//!   `roomId`, which jmap-chat-spec ff79fbd cut; [`AgentChat::room_of_chat`]),
+//!   and the room's `room_name` as `name`. `Chat/set` create of a group Chat hosts a room
 //!   named by the Chat's `name` and invites the members of `memberIds`; if
 //!   an invite fails the room is left and the create fails. `addMembers`
 //!   invites, `removeMembers` of another member removes that user from
@@ -124,7 +127,8 @@
 //!   contact (its `displayName`, else its user URI), saying the identity
 //!   changed and should be verified; `did` changes to the new DID at the
 //!   same time, and `didChangedAt` is set (draft-atwood-jmap-chat-did-00
-//!   §DID changes; a first binding does not set it). The notice's `senderId` is the accountId (JMAP Chat has no
+//!   §DID changes, which counts a first binding as a change too;
+//!   decision mimid-1wgh.289). The notice's `senderId` is the accountId (JMAP Chat has no
 //!   system sender; the store keeps it as a notice of the agent's,
 //!   `mimid_agent_store::record::Sender::Agent`), and it is stored
 //!   once per room and change, however often the agent reports it.
@@ -151,8 +155,6 @@
 //!   first sync has counted (`mimid_agent_store::record::Person::clients`,
 //!   the count IRC's `MONITOR` reports as 730 and 731). It is set again
 //!   whenever a room's epoch moves. The count itself is not shown.
-//!   crate-jmap's ChatContact has no field for it, so it travels in the
-//!   type's `extra`.
 //! - **Removed for lacking AppDataUpdate** (bead mimid-4lp4.4): when a
 //!   Commit that changes the `did_webvh` record removes a client whose
 //!   app lacks AppDataUpdate (`Event::RemovedWithoutAppDataUpdate`;
@@ -202,8 +204,8 @@
 //!   direct Chat with it is `alreadyExists`, naming the system Chat; a
 //!   Message the owner creates in it is a command, the IRC service's,
 //!   kept as the owner's and answered by a notice after it, neither ever
-//!   sent (`command`; bead mimid-7n7n.31); a Message in it takes only `readAt`,
-//!   `privateMetadata` and `deletedAt`; its contact cannot be destroyed
+//!   sent (`command`; bead mimid-7n7n.31); a Message in it takes only `readAt`
+//!   (and `readDisposition`), `privateMetadata` and `deletedAt`; its contact cannot be destroyed
 //!   while it exists (decision mimid-1wgh.218). The owner may destroy
 //!   its notices and the Chat itself, with its contact; the next notice
 //!   makes a new one under a new id. Room notices (a removal, lost
@@ -233,11 +235,6 @@
 //!   SPEC) reports Messages to the room's hub through the agent, unfranked
 //!   ones as unverified.
 //! - **Disappearing messages** (docs/design/agent-frontends.md §7.20 to
-//! - **Consent**: `Consent/get`, `Consent/query` and `Consent/set`
-//!   ([`consent`]) let a client see who has asked to fetch the user's
-//!   KeyPackages and decide, which is what `invites = from-allowed`
-//!   needs. Consent is the provider's, so each call reaches the server
-//!   and nothing is cached here.
 //!   §7.23; [`mimid_agent_store::expiry`]): `Message/set` create takes
 //!   `senderExpiresAt` (sent as the MIMI `expires`, absolute, in whole
 //!   seconds; refused with `invalidProperties` when past or more than a
@@ -247,7 +244,9 @@
 //!   `destroyed` in `Message/changes`. A read is the owner's `readAt`, or
 //!   a `ReadPosition` at or past the Message. `messageExpirySeconds` on a
 //!   Chat is the room's local policy, kept in the store.
-//! - **Local objects**: ChatContact and ReadPosition writes, `readAt` and
+//! - **Local objects**: ChatContact and ReadPosition writes, `readAt`
+//!   (with a client's `readDisposition` beside it, any value, stored as
+//!   given; draft-atwood-jmap-chat-00 §ReadDisposition) and
 //!   `privateMetadata` on a Message, and destroying a Message change only
 //!   this account.
 //!
@@ -281,8 +280,9 @@
 //!   hides it instead of leaving (docs/design/agent-frontends.md
 //!   §7.29); destroy of any other fixed-membership Chat, and an update
 //!   taking the owner out of one's members, is `forbidden`.
-//! - On a room-bound Chat, `name`, `description` and `avatarBlobId` are
-//!   `forbidden` (§Chat.roomId). Roles map only to "admin" and "member",
+//! - On a Chat bound to a room, `name`, `description` and `avatarBlobId`
+//!   are `forbidden`: they are MLS group state the agent does not change.
+//!   Roles map only to "admin" and "member",
 //!   the room's roles of those names (draft-atwood-jmap-chat-mimi-00
 //!   §Moderation), or in a room without one so named its one moderating
 //!   role, or its one other role that may send (decision mimid-1wgh.203
@@ -301,10 +301,10 @@
 //!   receivers (an INVENTED extension, decision mimid-1wgh.84); other
 //!   implementations keep such a Message. The `Chat/set` update of
 //!   `messageExpirySeconds` is honoured only on a room-bound Chat.
-//! - Sending attachments needs a server that stores them (its Session's
-//!   mimi capability has `assetUrl`), and receiving them one that fetches
-//!   them (`assetDownloadUrl`; draft-atwood-jmap-chat-mimi-00
-//!   §Account-Level Capability Object); otherwise a create with
+//! - Sending attachments needs a server that stores them, and receiving
+//!   them one that fetches them, as its live stream hello says
+//!   (`stores_assets`, `fetches_assets`; docs/design/binary-live-stream.md);
+//!   otherwise a create with
 //!   attachments is refused with the agent's error, and a received
 //!   attachment is left out and reported.
 //! - A received attachment whose fetch fails for a reason that may pass
@@ -321,8 +321,7 @@
 //!   referenced ones have no quota (see [`BlobStore`]; decision
 //!   mimid-1wgh.68). Attachments are fetched one at a time while `sync`
 //!   holds the agent. Updating a
-//!   Message's `mentions`, `broadcastMentions` or `readDisposition` is
-//!   `forbidden`. See [`edits`] for the limits of edits
+//!   Message's `mentions` or `broadcastMentions` is `forbidden`. See [`edits`] for the limits of edits
 //!   and retractions.
 //! - Received messages from rooms without franking are reported
 //!   unverified, in a component only a mimid hub reads; see [`report`]
@@ -382,7 +381,6 @@
 
 mod backend;
 mod command;
-pub mod consent;
 mod convert;
 pub mod edits;
 pub mod moderate;

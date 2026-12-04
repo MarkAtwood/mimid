@@ -177,7 +177,7 @@ async fn two_agents_negotiate_a_call_and_export_the_same_media_secret() {
         assert_eq!(session["capabilities"][vtc()], json!({}), "{who}");
         let account = &session["accounts"][&client.account]["accountCapabilities"][vtc()];
         assert_eq!(account["supportsMimiCalls"], json!(true), "{who}");
-        assert_eq!(account["supportsMimiKeyedCalls"], json!(true), "{who}");
+        assert!(account.get("supportsMimiKeyedCalls").is_none(), "{who}");
         assert!(
             !account["iceServers"].as_array().unwrap().is_empty(),
             "{who} needs relays to gather candidates"
@@ -205,11 +205,14 @@ async fn two_agents_negotiate_a_call_and_export_the_same_media_secret() {
         )
         .await;
     let chat_a = chat["id"].as_str().unwrap().to_owned();
-    let chat_room = chat["roomId"].as_str().unwrap().to_owned();
+    let chat_room = common::room_of_chat(&alice.store, &chat_a).unwrap();
     b_chats.until_changed("Chat").await;
     let chats = b.get("Chat", None).await;
     assert_eq!(chats.len(), 1, "{chats:?}");
-    assert_eq!(chats[0]["roomId"], json!(chat_room));
+    assert!(
+        common::bound_to(&bob.store, &chats[0], &chat_room),
+        "{chats:?}"
+    );
     // The id bob's client already has for alice. `participantId` on a
     // signal is a JMAP Id, so it is this and not her user URI, and a
     // client correlates a signal to a chat member by it.

@@ -7,9 +7,9 @@
 //! in the same database the IRC front end's `soju.im/webpush` uses, so
 //! the test also checks the two front ends do not see each other's.
 //!
-//! What is deliberately NOT asserted here: that a `ChatMessagePush` is
-//! delivered. This is the subscription half of the bead; delivery is the
-//! other half and has no code yet.
+//! What is not asserted here: delivery. mimid-agent's
+//! tests/jmap_push.rs sends `ChatMessagePush` and `StateChange` to a
+//! fake push service through a daemon.
 
 #![forbid(unsafe_code)]
 

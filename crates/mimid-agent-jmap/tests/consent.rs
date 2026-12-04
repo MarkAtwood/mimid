@@ -1,24 +1,20 @@
-//! `Consent/get`, `/query` and `/set` on the agent's own JMAP endpoint
-//! (bead mimid-1wgh.93): the decision that lets an invite from someone
-//! new be joined, which until now only an IRC client could make.
+//! No `Consent/*` on the agent's own JMAP endpoint: jmap-chat-spec
+//! ff79fbd cut Consent, with the rest of the MIMI provider capability,
+//! from draft-atwood-jmap-chat-mimi-00, and neither it nor
+//! draft-atwood-jmap-chat-00 defines the methods now (bead
+//! mimid-7n7n.39).
 //!
-//! alice asks to fetch bob's KeyPackages; bob's JMAP Chat client sees the
-//! pending Consent record, grants it, and sees the grant. The point of
-//! the test is that a stock JMAP client can do this at all: with
-//! `invites = from-allowed`, the default, a user whose only client speaks
-//! JMAP could not act on such an invite before.
+//! alice asks to fetch bob's KeyPackages. bob's JMAP client finds no
+//! `Consent/get`, `Consent/query` or `Consent/set`: each is
+//! `unknownMethod` (RFC 8620 §3.6.2). The decision itself stays the
+//! store's, which reads the record from the provider and decides it
+//! (`Store::consents`, `Store::allow`), as the IRC service, the
+//! front-end socket and the system Chat's `allow` and `deny` commands
+//! do.
 //!
-//! Oracles:
-//!
-//! - The provider's own records: what bob's client reads through the
-//!   agent is what alice's agent put there by asking (`Consent/get` on
-//!   mimid-server, exercised independently by its own
-//!   `tests/jmap_consent.rs`), and the decision bob makes is visible to
-//!   alice's agent, which is a different agent over a different store.
-//! - The draft's SetError shapes for what must be refused: a patch
-//!   naming a property other than `decision`, a decision that is neither
-//!   `grant` nor `revoke`, an id that names no record, and a `create` or
-//!   `destroy`, which consent does not have.
+//! Oracle: the provider's own record, put there by alice's agent, read
+//! back through bob's store, and read again from the provider after
+//! bob's decision.
 
 #![forbid(unsafe_code)]
 
@@ -142,7 +138,8 @@ impl Client {
         Self { chat, dispatcher }
     }
 
-    async fn call(&self, method: &str, mut args: Value) -> Value {
+    /// One method call: the response's name and arguments.
+    async fn call(&self, method: &str, mut args: Value) -> (String, Value) {
         args["accountId"] = json!(self.chat.account_id().as_ref());
         let request: JmapRequest = serde_json::from_value(json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"],
@@ -157,13 +154,12 @@ impl Client {
         let [name, args, _] = &response["methodResponses"][0].as_array().unwrap()[..] else {
             panic!("{response}");
         };
-        assert_eq!(name.as_str().unwrap(), method, "{args}");
-        args.clone()
+        (name.as_str().unwrap().to_owned(), args.clone())
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_jmap_client_reads_and_decides_consent() {
+async fn consent_is_not_served_over_jmap_and_stays_the_stores() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
 
@@ -172,117 +168,31 @@ async fn a_jmap_client_reads_and_decides_consent() {
     alice.request_consent(BOB).await.unwrap();
 
     let bob = Client::new(&server, BOB, dir.path()).await;
-
-    // Consent/get with no ids lists them all.
-    let all = bob.call("Consent/get", json!({})).await;
-    let list = all["list"].as_array().expect("a list");
-    assert_eq!(list.len(), 1, "{all}");
-    let record = &list[0];
-    assert_eq!(record["requester"], json!(ALICE));
-    assert_eq!(record["target"], json!(BOB));
-    assert_eq!(record["requested"], json!(true));
-    assert_eq!(record["decision"], Value::Null, "undecided at first");
-    let id = record["id"].as_str().expect("an id").to_owned();
-
-    // Consent/query names the same record.
-    let queried = bob.call("Consent/query", json!({})).await;
-    assert_eq!(queried["ids"], json!([id]));
-    assert_eq!(queried["total"], json!(1));
-    assert_eq!(
-        queried["canCalculateChanges"],
-        json!(false),
-        "there is no stored state to compute changes from"
-    );
-
-    // Consent/get by id, and an id that names nothing.
-    let some = bob
-        .call("Consent/get", json!({"ids": [id.clone(), "nope"]}))
-        .await;
-    assert_eq!(some["list"].as_array().unwrap().len(), 1);
-    assert_eq!(some["notFound"], json!(["nope"]));
-
-    // The decision itself.
-    let set = bob
-        .call(
+    for (method, args) in [
+        ("Consent/get", json!({})),
+        ("Consent/query", json!({})),
+        (
             "Consent/set",
-            json!({"update": {id.clone(): {"decision": "grant"}}}),
-        )
-        .await;
+            json!({"update": {"x": {"decision": "grant"}}}),
+        ),
+    ] {
+        let (name, answer) = bob.call(method, args).await;
+        assert_eq!(name, "error", "{method}: {answer}");
+        assert_eq!(answer["type"], json!("unknownMethod"), "{method}: {answer}");
+    }
+
+    // The store still reads the record and decides it.
+    let store = bob.chat.store();
+    let records = store.consents().await.unwrap();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].requester, ALICE);
+    assert_eq!(records[0].decision, None, "undecided at first");
+    store.allow(ALICE).await.unwrap();
+    let decided = bob.chat.agent().lock().await.consents().await.unwrap();
     assert!(
-        set["updated"].get(&id).is_some(),
-        "the grant was applied: {set}"
+        decided
+            .iter()
+            .any(|r| r.requester == ALICE && r.decision.as_deref() == Some("grant")),
+        "{decided:?}"
     );
-    assert_eq!(set["notUpdated"], json!({}), "{set}");
-    assert_ne!(set["oldState"], set["newState"], "the state moved");
-
-    // And it is visible, through the provider, on the next read.
-    let after = bob.call("Consent/get", json!({"ids": [id.clone()]})).await;
-    assert_eq!(after["list"][0]["decision"], json!("grant"), "{after}");
-}
-
-/// The draft's SetErrors for what consent does not allow.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bad_consent_sets_are_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = server(dir.path(), &[ALICE, BOB]).await;
-    let mut alice = agent(&server, ALICE, dir.path()).await;
-    alice.request_consent(BOB).await.unwrap();
-    let bob = Client::new(&server, BOB, dir.path()).await;
-
-    let all = bob.call("Consent/get", json!({})).await;
-    let id = all["list"][0]["id"].as_str().unwrap().to_owned();
-
-    // An id that names no record.
-    let unknown = bob
-        .call(
-            "Consent/set",
-            json!({"update": {"nope": {"decision": "grant"}}}),
-        )
-        .await;
-    assert_eq!(unknown["notUpdated"]["nope"]["type"], json!("notFound"));
-
-    // A property other than decision.
-    let extra = bob
-        .call(
-            "Consent/set",
-            json!({"update": {id.clone(): {"target": "mimi://a.example/u/carol"}}}),
-        )
-        .await;
-    assert_eq!(
-        extra["notUpdated"][&id]["type"],
-        json!("invalidProperties"),
-        "{extra}"
-    );
-
-    // A decision that is neither grant nor revoke.
-    let nonsense = bob
-        .call(
-            "Consent/set",
-            json!({"update": {id.clone(): {"decision": "maybe"}}}),
-        )
-        .await;
-    assert_eq!(
-        nonsense["notUpdated"][&id]["type"],
-        json!("invalidProperties"),
-        "{nonsense}"
-    );
-
-    // Consent records are made by asking, not by a create, and cannot be
-    // destroyed.
-    let created = bob
-        .call(
-            "Consent/set",
-            json!({"create": {"c1": {"requester": ALICE, "target": BOB}}}),
-        )
-        .await;
-    assert_eq!(created["notCreated"]["c1"]["type"], json!("forbidden"));
-
-    let destroyed = bob
-        .call("Consent/set", json!({"destroy": [id.clone()]}))
-        .await;
-    assert_eq!(destroyed["notDestroyed"][&id]["type"], json!("forbidden"));
-
-    // None of that changed the record.
-    let after = bob.call("Consent/get", json!({"ids": [id]})).await;
-    assert_eq!(after["list"][0]["decision"], Value::Null, "{after}");
 }

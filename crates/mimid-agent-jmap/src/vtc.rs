@@ -98,6 +98,13 @@ pub fn demo_ice_servers() -> Vec<VtcIceServer> {
 /// from the Session when the surface is off (decision mimid-1wgh.119).
 pub const CAPABILITY: &str = jmap_vtc_types::JMAP_VTC_URI;
 
+/// The Session capability of the VTC stream on the JMAP WebSocket
+/// (draft-atwood-jmap-vtc-wss-00 §Capability): a server that takes
+/// `VTCStreamEnable` "MUST add" it, as `{}`. Present exactly when
+/// [`CAPABILITY`] is, because the stream ([`crate::call_signal_stream`])
+/// is part of the same surface.
+pub const WEBSOCKET_CAPABILITY: &str = jmap_vtc_types::JMAP_VTC_WEBSOCKET_URI;
+
 /// How the agent's VTC surface is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtcOptions {
@@ -177,18 +184,14 @@ pub fn capability(options: &VtcOptions) -> jmap_vtc_types::VtcCapability {
         "maxParticipantsPerCall": MAX_PARTICIPANTS,
         "maxConcurrentCalls": serde_json::Value::Null,
         "iceServers": options.ice_servers,
-        // The agent keys a call from the call room's MLS group and
-        // signals it through that room's messages, which is what
-        // supportsMimiCalls says (draft-atwood-jmap-vtc-00 §Capability).
+        // The agent gives each call a MIMI room of its own, signals it
+        // through that room's messages and exports the media keys from
+        // that room's MLS group (`VtcBackend::export_media_secret`),
+        // which is what supportsMimiCalls says
+        // (draft-atwood-jmap-vtc-00 §Account-Level Capability Object): a
+        // server advertising it offers `mimiRoomId`, VTCCall/signal and
+        // VTCCall/exportMediaSecret.
         "supportsMimiCalls": true,
-        // And it exports that room's per-epoch secret as input keying
-        // material, which is what supportsMimiKeyedCalls says
-        // (draft-atwood-jmap-vtc-00 §Account-Level Capability Object, the
-        // addition of jmap-chat-spec fb05ead). A server advertising
-        // false, or omitting it, offers neither VTCCall/signal nor
-        // VTCCall/exportMediaSecret; this agent offers both, over the
-        // call room's own MLS group (`VtcBackend::export_media_secret`).
-        "supportsMimiKeyedCalls": true,
     }))
     .expect("a VtcCapability of our own making")
 }
@@ -251,5 +254,8 @@ mod tests {
             cap.extra.get("supportsMimiCalls"),
             Some(&serde_json::Value::Bool(true))
         );
+        // draft-atwood-jmap-vtc-00 §Account-Level Capability Object has
+        // no supportsMimiKeyedCalls: supportsMimiCalls covers the keying.
+        assert!(cap.extra.get("supportsMimiKeyedCalls").is_none());
     }
 }

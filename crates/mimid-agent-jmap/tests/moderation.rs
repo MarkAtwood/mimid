@@ -230,12 +230,13 @@ impl Client {
     /// The Chat bound to `room`, read after a sync.
     async fn chat_of(&self, room: &str) -> Value {
         self.chat.sync().await.unwrap();
+        let id = self.chat.chat_of_room(room);
         let (_, answer) = self.call("Chat/get", json!({"ids": null})).await;
         answer["list"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["roomId"] == json!(room))
+            .find(|c| id.as_ref().is_some_and(|id| c["id"] == json!(id.as_ref())))
             .unwrap_or_else(|| panic!("no Chat for {room}: {answer}"))
             .clone()
     }
@@ -364,10 +365,7 @@ async fn an_admin_moderates_through_jmap_and_a_member_is_refused() {
         )
         .await;
     let chat_a = answer["created"]["k"]["id"].as_str().unwrap().to_owned();
-    let room = answer["created"]["k"]["roomId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let room = alice.chat.room_of_chat(&Id::from(chat_a.as_str())).unwrap();
     let (bob_id, carol_id) = (contacts[0].as_str(), contacts[1].as_str());
 
     // The room makes alice its admin; her Chat says so.

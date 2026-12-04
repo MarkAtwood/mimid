@@ -157,10 +157,6 @@ fn normalized(snapshot: &Snapshot, account: &str) -> Value {
     }
     for (id, chat) in &snapshot["Chat"] {
         names.insert(id.clone(), format!("chat {}", chat["name"]));
-        names.insert(
-            chat["roomId"].as_str().unwrap().to_owned(),
-            format!("room {}", chat["name"]),
-        );
     }
     let mut messages: Vec<&Value> = snapshot["Message"].values().collect();
     messages.sort_by_key(|m| m["sentAt"].as_str().unwrap().to_owned());

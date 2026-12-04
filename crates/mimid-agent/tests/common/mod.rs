@@ -64,6 +64,23 @@ pub fn logs() {
     });
 }
 
+/// The URI of the MIMI room the Chat `chat` of `store` is bound to, if
+/// any: the room the store keeps under the Chat's id. A Chat carries no
+/// `roomId` (jmap-chat-spec ff79fbd cut it), so this is how a test knows
+/// which room a Chat shows.
+pub fn room_of_chat(store: &mimid_agent_store::Store, chat: &str) -> Option<String> {
+    store.state().rooms.get(chat).map(|room| room.uri.clone())
+}
+
+/// Whether the JMAP Chat object `chat` is bound to the room `uri` in
+/// `store` ([`room_of_chat`]).
+pub fn bound_to(store: &mimid_agent_store::Store, chat: &Value, uri: &str) -> bool {
+    chat["id"]
+        .as_str()
+        .and_then(|id| room_of_chat(store, id))
+        .is_some_and(|room| room == uri)
+}
+
 /// Waits until `ready` holds of the store, woken by the change feed.
 ///
 /// `Store::subscribe` is a broadcast of the sequence number published at
