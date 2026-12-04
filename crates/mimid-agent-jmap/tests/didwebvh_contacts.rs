@@ -264,10 +264,10 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     let first_did = first_log.verified().head_did().to_owned();
     assert!(first_did.starts_with("did:webvh:"), "{first_did}");
     assert_eq!(bob.contact(ALICE).await["did"], json!(first_did));
-    // A first binding is a change: jmap-chat-did-00 §DID changes counts
-    // "a different `did`, or `did` added or removed".
-    let bound_at = bob.contact(ALICE).await["didChangedAt"].clone();
-    assert!(bound_at.is_string(), "{bound_at}");
+    // A first binding is not a change (jmap-chat-did-00 §DID changes;
+    // decision mimid-1wgh.289).
+    let bound = bob.contact(ALICE).await;
+    assert!(bound.get("didChangedAt").is_none(), "{bound}");
     assert!(
         bob.contact(CAROL).await.get("did").is_none(),
         "a BasicCredential contact has no did"
@@ -310,10 +310,8 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     // The contact's DID follows the change.
     let contact = bob.contact(ALICE).await;
     assert_eq!(contact["did"], json!(second_log.verified().head_did()));
-    // Replacing a bound DID sets didChangedAt again (§DID changes). RFC
-    // 3339 dates in one format and zone order as they compare.
-    let changed_at = contact["didChangedAt"].as_str().expect("didChangedAt");
-    assert!(changed_at >= bound_at.as_str().unwrap(), "{contact}");
+    // Replacing a bound DID sets didChangedAt (§DID changes).
+    assert!(contact["didChangedAt"].is_string(), "{contact}");
     assert!(bob.contact(CAROL).await.get("didChangedAt").is_none());
     assert!(bob.messages(&first_chat).await.is_empty());
 
@@ -346,6 +344,95 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     );
     bob.chat.sync().await.unwrap();
     assert_eq!(bob.messages(&system).await.len(), 1, "one notice");
+}
+
+/// draft-atwood-jmap-chat-did-00 §DID changes, as decision mimid-1wgh.289
+/// reads it: a DID bound to a contact who had one before, then lost it,
+/// is a change. alice's did:webvh device is removed from bob's room and a
+/// BasicCredential device of hers invites bob to another, which clears
+/// her `did` and sets `didChangedAt`; then a did:webvh device of hers
+/// invites bob to a third room, which binds a DID again and sets
+/// `didChangedAt` anew.
+///
+/// Oracle: the DID is the `id` this test's controller wrote
+/// (`VerifiedLog::head_did`); which devices are in which room is this
+/// test's own doing.
+#[tokio::test]
+async fn a_did_bound_again_after_it_was_cleared_sets_did_changed_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut bob_agent = agent(&server, BOB, dir.path(), "bob").await;
+    bob_agent.publish_key_packages(2).await.unwrap();
+    let chat = Arc::new(AgentChat::new(
+        bob_agent,
+        Id::from("bob"),
+        Options::default().with_invites(InvitePolicy::Any),
+    ));
+    let mut dispatcher = Dispatcher::new();
+    AgentChat::register(&chat, &mut dispatcher);
+    let bob = Bob {
+        chat,
+        dispatcher,
+        changes: server.changes.clone(),
+    };
+
+    // First binding: alice's did:webvh device in room one.
+    let mut first = agent(&server, ALICE, dir.path(), "alice-first").await;
+    let (first_log, _) = controller(0x11, &first);
+    first
+        .use_did_webvh_credential(first_log.credential().unwrap())
+        .await
+        .unwrap();
+    first.publish_key_packages(1).await.unwrap();
+    let one = {
+        let mut agent = bob.chat.agent().lock().await;
+        let room = agent.host_room(&HostOptions::named("one")).await.unwrap();
+        agent.invite(&room, ALICE).await.unwrap();
+        room
+    };
+    bob.chat.sync().await.unwrap();
+    let bound = bob.contact(ALICE).await;
+    assert_eq!(bound["did"], json!(first_log.verified().head_did()));
+    assert!(bound.get("didChangedAt").is_none(), "{bound}");
+
+    // Removed: alice leaves room one, and only a BasicCredential device
+    // of hers is in a room bob has (room two).
+    // bob's agent refuses to invite a BasicCredential device of a user
+    // pinned to a SCID, so alice's device hosts the room and invites bob.
+    bob.chat
+        .agent()
+        .lock()
+        .await
+        .remove(&one, ALICE)
+        .await
+        .unwrap();
+    let mut basic = agent(&server, ALICE, dir.path(), "alice-basic").await;
+    let two = basic.host_room(&HostOptions::named("two")).await.unwrap();
+    basic.invite(&two, BOB).await.unwrap();
+    bob.sync_until(|bob| bob.chat.chat_of_room(&two).is_some())
+        .await;
+    let cleared = bob.contact(ALICE).await;
+    assert!(cleared.get("did").is_none(), "{cleared}");
+    let cleared_at = cleared["didChangedAt"].clone();
+    assert!(cleared_at.is_string(), "{cleared}");
+
+    // Added again: a did:webvh device of alice's in room three. The
+    // millisecond clock must move on for the new time to differ.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let mut again = agent(&server, ALICE, dir.path(), "alice-again").await;
+    let (again_log, _) = controller(0x22, &again);
+    again
+        .use_did_webvh_credential(again_log.credential().unwrap())
+        .await
+        .unwrap();
+    let three = again.host_room(&HostOptions::named("three")).await.unwrap();
+    again.invite(&three, BOB).await.unwrap();
+    bob.sync_until(|bob| bob.chat.chat_of_room(&three).is_some())
+        .await;
+    let rebound = bob.contact(ALICE).await;
+    assert_eq!(rebound["did"], json!(again_log.verified().head_did()));
+    assert!(rebound["didChangedAt"].is_string(), "{rebound}");
+    assert_ne!(rebound["didChangedAt"], cleared_at, "{rebound}");
 }
 
 /// `ChatContact.reachable` (draft-atwood-jmap-chat-00 §ChatContact; bead

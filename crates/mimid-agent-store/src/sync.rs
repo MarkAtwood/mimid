@@ -1281,9 +1281,11 @@ impl Store {
     /// the SCID an [`Event::IdentityChanged`] reported) picks the DID with
     /// that SCID, so `did` changes when the identity notice goes out;
     /// otherwise the one the record has is kept, and failing that the
-    /// first in order. Every change of `did` sets `did_changed_at`, a
-    /// first binding included: draft-atwood-jmap-chat-did-00 §DID changes
-    /// counts "a different `did`, or `did` added or removed" (decision
+    /// first in order. Replacing or clearing a DID the record had sets
+    /// `did_changed_at`, and so does binding one to a person who had one
+    /// before (the record's `did_changed_at`, set when it was cleared,
+    /// says so); a person's first binding does not
+    /// (draft-atwood-jmap-chat-did-00 §DID changes; decision
     /// mimid-1wgh.289).
     pub(crate) fn refresh_dids(
         &self,
@@ -1347,7 +1349,11 @@ impl Store {
             if wanted == current {
                 continue;
             }
-            person.did_changed_at = Some(now_ms());
+            // A person without a DID who has a `did_changed_at` lost the
+            // one they had; a first binding leaves it absent.
+            if current.is_some() || person.did_changed_at.is_some() {
+                person.did_changed_at = Some(now_ms());
+            }
             person.did = wanted;
             changes.push(Change::PersonChanged(key));
         }
