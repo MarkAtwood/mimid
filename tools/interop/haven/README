@@ -117,6 +117,14 @@ Live run
   HAVEN=... DRIVER=$CARGO_TARGET_DIR/debug/mimid-haven-live \
      KP=$MIMID_HAVEN_VECTORS/haven_default_key_package.bin ./run.sh ./b4.sh
   # KEEP_LOG=<file> keeps the hub's log, which run.sh otherwise deletes.
+  # SKIP_4A=1 leaves step 4a out, so 4b's Add and Full GroupInfo seed the
+  # room. PASSTHROUGH=1 has socat forward TCP only, so mimid must present
+  # its own client certificate: run b4.sh under
+  #   ./run.sh bash -c 'C=$WORK/certs; CURL_OPTS="--cert $C/client.pem
+  #     --key $C/client-key.pem" MIMID_CLIENT_CERT=$C/client.pem
+  #     MIMID_CLIENT_KEY=$C/client-key.pem MIMID_PEER_ROOTS=$C/ca.pem exec ./b4.sh'
+  # Since Haven 1dc3c28 the daemon is mimihubd; up.sh writes the policy
+  # (operator_consent_test_users) that b4.sh's consent grants need.
   # b4.sh publishes Haven users' KeyPackages on the operator listener
   # (operator/keyMaterial); against a public hub set SEED_LANE and
   # SEED_CURL_OPTS to a lane and certificate of the hub's own provider.

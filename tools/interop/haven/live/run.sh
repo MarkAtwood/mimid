@@ -8,8 +8,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 HAVEN=${HAVEN:?set HAVEN to a checkout of github.com/havenmessenger/interop}
 CACHE=${XDG_CACHE_HOME:-$HOME/.cache}
 export CARGO_TARGET_DIR=${HAVEN_TARGET:-$CACHE/mimid-haven-target}
-cargo build --quiet --manifest-path "$HAVEN/Cargo.toml" -p mimi-hubd
-export HUBD="$CARGO_TARGET_DIR/debug/mimi-hubd"
+cargo build --quiet --manifest-path "$HAVEN/Cargo.toml" -p mimihubd
+# Haven renamed the daemon mimi-hubd -> mimihubd in 1dc3c28.
+export HUBD="$CARGO_TARGET_DIR/debug/mimihubd"
 export WORK
 mkdir -p "$CACHE"
 WORK=$(mktemp -d "$CACHE/mimid-haven-live.XXXXXX")

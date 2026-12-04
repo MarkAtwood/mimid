@@ -29,7 +29,7 @@ db() {
 u() { echo "mimi://$1/u/$2$RUN_TAG"; }
 ALICE=$(u "$OWN_DOMAIN" alice); CAROL=$(u "$OWN_DOMAIN" carol); DAVE=$(u "$OWN_DOMAIN" dave)
 ERIN=$(u "$OWN_DOMAIN" erin); FRANK=$(u "$OWN_DOMAIN" frank)
-BOB=$(u "$HAVEN_DOMAIN" bob); GRACE=$(u "$HAVEN_DOMAIN" grace); ROOM=mimi://$HAVEN_DOMAIN/r/live1$RUN_TAG
+BOB=$(u "$HAVEN_DOMAIN" bob); GRACE=$(u "$HAVEN_DOMAIN" grace); HEIDI=$(u "$HAVEN_DOMAIN" heidi); ROOM=mimi://$HAVEN_DOMAIN/r/live1$RUN_TAG
 echo "RUN haven=$HAVEN_DOMAIN own=$OWN_DOMAIN lane=$H room=$ROOM tag='$RUN_TAG' at $(date -u +%FT%TZ)"
 # mimi-hubd requires From on its JSON lane too, since d750a8d (DIV-16).
 st() { curl "${CURL_X[@]}" -sS -o "$WORK/resp.bin" -w '%{http_code}' -H "From: mimi@$OWN_DOMAIN" "$@"; }
@@ -45,27 +45,33 @@ body() { head -c 300 "$WORK/resp.bin" | tr -d '\0'; }
 op() { curl -sS -o "$WORK/resp.bin" -w '%{http_code}' "$@"; }
 echo "SETUP publish Haven-minted KeyPackage for $BOB: $(op -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$KP" "$ADMIN/mimi/v1/operator/keyMaterial?user=$(enc $BOB)") $(body)"
 echo "SETUP publish mimid-minted KeyPackage for $GRACE: $(op -X POST -H 'Content-Type: application/octet-stream' --data-binary @"$WORK/grace_kp.bin" "$ADMIN/mimi/v1/operator/keyMaterial?user=$(enc $GRACE)") $(body)"
-# HAVEN-ONLY: setup, sent as Haven itself (seed.pem names haven.localhost),
-# as Haven's examples/seed_table.sh does. protocol-07 §5.7 has the
-# target's provider send updateConsent to the requester's provider; here
-# the target, bob, is Haven's own user, so the grant is Haven's own
-# record and the draft says nothing of how it is made. mimi-hubd takes a
-# consent decision only from its user's own provider (137b791). At 989f899
-# this records nothing either (lib.rs process_update_consent takes only a
-# local requester), so 2a-2c answer noConsent; asked of Haven 2026-12-01
-# (bead mimid-1wgh.46.20.10). The 201 is Haven's answer to every entry.
-SEED_LANE=${SEED_LANE:-https://localhost:8443}
-read -r -a SEED_X <<<"${SEED_CURL_OPTS:---cert $WORK/certs/seed.pem --key $WORK/certs/seed-key.pem}"
-for target in "$BOB" "$GRACE"; do
-  echo "SETUP grant consent $target -> $ALICE (as $HAVEN_DOMAIN): $(curl "${SEED_X[@]}" -sS -o "$WORK/resp.bin" -w '%{http_code}' -H "From: mimi@$HAVEN_DOMAIN" -X POST -H 'content-type: application/json' -d "{\"operation\":2,\"requester_uri\":\"$ALICE\",\"target_uri\":\"$target\"}" "$SEED_LANE/mimi/v1/updateConsent") $(body)"
-done
+# HAVEN-ONLY: setup through Haven's operator listener. protocol-07 §5.7
+# has the target's provider send updateConsent to the requester's
+# provider; here the targets are Haven's own users, so the grant is
+# Haven's own record and the draft says nothing of how it is made.
+# mimihubd records it on POST /mimi/v1/operator/consent (ab00835), only
+# for the test users its policy lists (c8e5ff3; up.sh writes the policy),
+# and answers 204. Before that, b4.sh sent updateConsent as Haven itself,
+# which recorded nothing (bead mimid-1wgh.46.20.10). heidi has consent and
+# never any KeyPackage, for 2e. With SEED_LANE set (a public hub), the old
+# route is used.
+if [ -z "${SEED_LANE:-}" ]; then
+  for target in "$BOB" "$GRACE" "$HEIDI"; do
+    echo "SETUP grant consent $target -> $ALICE (operator listener): $(op -X POST -H 'Content-Type: application/json' -d "{\"operation\":2,\"requester_uri\":\"$ALICE\",\"target_uri\":\"$target\"}" "$ADMIN/mimi/v1/operator/consent") $(body)"
+  done
+else
+  read -r -a SEED_X <<<"${SEED_CURL_OPTS:-}"
+  for target in "$BOB" "$GRACE"; do
+    echo "SETUP grant consent $target -> $ALICE (as $HAVEN_DOMAIN): $(curl "${SEED_X[@]}" -sS -o "$WORK/resp.bin" -w '%{http_code}' -H "From: mimi@$HAVEN_DOMAIN" -X POST -H 'content-type: application/json' -d "{\"operation\":2,\"requester_uri\":\"$ALICE\",\"target_uri\":\"$target\"}" "$SEED_LANE/mimi/v1/updateConsent") $(body)"
+  done
+fi
 echo "SETUP addParticipant $ALICE to $ROOM: $(st -X POST "$ADMIN/mimi/v1/addParticipant?room=$(enc $ROOM)&member=$(enc $ALICE)") $(body)"
 if [ -n "${HUB_DB_CMD:-}" ]; then
   echo "SETUP enroll handle bob (no route; written to the hub's store): $(db "INSERT OR IGNORE INTO enrolled (username) VALUES ('bob$RUN_TAG')")"
 else
-  # HAVEN-ONLY: Haven's own CLI; protocol-07 §5.8 leaves how a provider
+  # HAVEN-ONLY: Haven's own CLI (mimihubd enroll); protocol-07 §5.8 leaves how a provider
   # decides what identifierQuery finds to the provider.
-  echo "SETUP enroll handle bob (mimi-hubd enroll): $(MIMI_DB_PATH="$WORK/hub.db" "$HUBD" enroll "bob$RUN_TAG" 2>&1)"
+  echo "SETUP enroll handle bob (mimihubd enroll): $(MIMI_DB_PATH="$WORK/hub.db" "$HUBD" enroll "bob$RUN_TAG" 2>&1)"
 fi
 "$DRIVER"; rc=$?
 mkdir -p "$OUT"

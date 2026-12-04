@@ -74,6 +74,8 @@ struct Names {
     bob: &'static str,
     /// A Haven user whose only KeyPackage was minted by mimid (b4.sh).
     grace: &'static str,
+    /// A Haven user with consent to alice and never any KeyPackage (b4.sh).
+    heidi: &'static str,
     /// The MLS group ID of mimid's copy of the room: its name.
     room_name: &'static str,
     /// A room hosted by Haven.
@@ -108,6 +110,7 @@ static N: std::sync::LazyLock<Names> = std::sync::LazyLock::new(|| {
         frank: user(own, "frank"),
         bob: user(haven, "bob"),
         grace: user(haven, "grace"),
+        heidi: user(haven, "heidi"),
         room_name,
         room: leak(format!("mimi://{haven}/r/{room_name}")),
         own_room: leak(format!("mimi://{own}/r/notify1{tag}")),
@@ -414,9 +417,20 @@ async fn key_material(
             }
             Err(e) => {
                 println!(
-                    "STEP {step}: 200 but mimid cannot decode: {e:?} body={}",
+                    "STEP {step}: 200 but the strict decoder refuses it: {e:?} body={}",
                     hex(&body)
-                )
+                );
+                // What mimid itself does as a requester (bead
+                // mimid-1wgh.46.1.7.1): the strict decoder above is the
+                // conformance check, this is the answer a user gets.
+                match KeyMaterialResponse::decode_for_requester(&body[..]) {
+                    Ok((r, divergence)) => println!(
+                        "  as a requester mimid reads: userStatus={:?} clients={} divergence={divergence:?}",
+                        r.user_status,
+                        r.clients.len()
+                    ),
+                    Err(e) => println!("  as a requester mimid refuses it too: {e:?}"),
+                }
             }
         },
         Err(e) => println!("STEP {step}: FAIL - {e:?}"),
@@ -581,6 +595,17 @@ async fn main() {
     )
     .await;
 
+    // 2e: heidi has consent to alice and has never had a KeyPackage:
+    // protocol-07 §5.2 keyMaterialExhausted, as Haven's grace on the 9th.
+    key_material(
+        &client,
+        &haven,
+        "2e keyMaterial heidi (consent, no KeyPackages)",
+        N.alice,
+        N.heidi,
+    )
+    .await;
+
     // 3. submitMessage (§5.4) from a participant, then from a non-participant.
     let submit = |sender: &str| {
         SubmitMessageRequest {
@@ -629,6 +654,12 @@ async fn main() {
     // verify_seed, "a participant the hub lists is not in its tree"): a
     // divergence from §7.5, reported to Haven 2026-12-01 (bead
     // mimid-1wgh.46.20.10).
+    // SKIP_4A=1 leaves 4a out, so 4b's Add and Full GroupInfo seed the
+    // room and 4a2 then adds dave to the tracked room: one run per seed.
+    let skip_4a = std::env::var_os("SKIP_4A").is_some();
+    if skip_4a {
+        println!("STEP 4a: skipped (SKIP_4A); 4b seeds the room");
+    }
     let bundle = group
         .commit(
             &alice,
@@ -638,7 +669,9 @@ async fn main() {
             to(list(&with(&listed, &[N.dave]))),
         )
         .expect("commit 4a");
-    if commit_at_haven(
+    if skip_4a {
+        group.clear_pending_commit(&alice).expect("clear");
+    } else if commit_at_haven(
         &client,
         &haven,
         "4a update: AppDataUpdate adds dave",
@@ -763,7 +796,9 @@ async fn main() {
     // dev1/hub-submit-framing (84cbde9) checks a message's framing from its
     // outer header and, in a tracked room, its group and epoch
     // (protocol-07 §5.4: epochTooOld for an earlier epoch, notAllowed for
-    // another group or a later one).
+    // another group or a later one). §5.4 defines epochTooOld without
+    // saying when a hub must send it; Haven since 765f9d4 accepts an
+    // earlier epoch, which its members can still read, so 3d takes either.
     let as_alice = |message: &[u8]| {
         SubmitMessageRequest {
             protocol: Protocol::Mls10,
@@ -790,7 +825,7 @@ async fn main() {
             submit_at_haven(
                 &client,
                 &haven,
-                "3d submitMessage, an earlier epoch (epochTooOld expected)",
+                "3d submitMessage, an earlier epoch (accepted or epochTooOld)",
                 as_alice(m),
             )
             .await

@@ -6,13 +6,25 @@
 set -euo pipefail
 C="$WORK/certs"
 ip link set lo up
-MIMI_PROVIDER_DOMAIN=haven.localhost MIMI_BIND_ADDR=127.0.0.1:8443 \
+# HAVEN-ONLY: the test users whose consent the operator may record on the
+# loopback listener (mimihubd policy operator_consent_test_users, since
+# c8e5ff3); protocol-07 has the user decide (§5.7).
+printf 'operator_consent_test_users = ["bob%s", "grace%s", "heidi%s"]\n' "${RUN_TAG:-}" "${RUN_TAG:-}" "${RUN_TAG:-}" >"$WORK/policy.toml"
+MIMI_POLICY="$WORK/policy.toml" MIMI_PROVIDER_DOMAIN=haven.localhost MIMI_BIND_ADDR=127.0.0.1:8443 \
 MIMI_DB_PATH="$WORK/hub.db" MIMI_SERVER_CERT="$C/hub.pem" MIMI_SERVER_KEY="$C/hub-key.pem" \
 MIMI_CLIENT_CA="$C/ca.pem" MIMI_ADMIN_BIND_ADDR=127.0.0.1:9090 "$HUBD" >"$WORK/hubd.log" 2>&1 &
 HUB=$!
+# PASSTHROUGH=1: socat forwards TCP only, so the hub's own certificate
+# reaches the caller and mimid must present its own client certificate
+# (driver MIMID_CLIENT_CERT; bead mimid-6x2f). Otherwise socat holds the
+# client certificate, as before.
+if [ -n "${PASSTHROUGH:-}" ]; then
+socat TCP-LISTEN:443,pf=ip6,ipv6only=0,reuseaddr,fork TCP:127.0.0.1:8443 2>"$WORK/socat.log" &
+else
 socat OPENSSL-LISTEN:443,pf=ip6,ipv6only=0,reuseaddr,fork,cert="$C/proxy.pem",key="$C/proxy-key.pem",verify=0 \
   OPENSSL:127.0.0.1:8443,cert="$C/client.pem",key="$C/client-key.pem",cafile="$C/ca.pem",verify=1,commonname=localhost,snihost=localhost \
   2>"$WORK/socat.log" &
+fi
 PROXY=$!
 trap 'kill $HUB $PROXY 2>/dev/null || true' EXIT
 for _ in $(seq 100); do
