@@ -238,6 +238,9 @@ const SELF_ROOM_WATCH: &str = "selfRoomWatch";
 /// [`State::pending_reads`], written only when it holds anything (bead
 /// mimid-7n7n.23.9). A database without it holds no reads.
 const PENDING_READS: &str = "pendingReads";
+/// [`State::self_room_migration`], written only when it holds anything
+/// (bead mimid-7n7n.23.11). A database without it has not migrated.
+const SELF_ROOM_MIGRATION: &str = "selfRoomMigration";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -327,6 +330,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             PENDING_READS.to_owned(),
             vec![],
             json(&state.pending_reads)?,
+        );
+    }
+    if state.self_room_migration != crate::self_state::migrate::Migration::default() {
+        put(
+            "meta",
+            SELF_ROOM_MIGRATION.to_owned(),
+            vec![],
+            json(&state.self_room_migration)?,
         );
     }
     for r in state.rooms.values() {
@@ -584,6 +595,9 @@ impl Database {
         }
         if let Some(row) = meta.get(PENDING_READS) {
             state.pending_reads = from_json("meta", PENDING_READS, &row.record)?;
+        }
+        if let Some(row) = meta.get(SELF_ROOM_MIGRATION) {
+            state.self_room_migration = from_json("meta", SELF_ROOM_MIGRATION, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

@@ -15,7 +15,10 @@
 //! joins, folds a second self room into the first, and has a device that
 //! rejoins or is switched back on take another's (§4.3, §4.5, §5.4).
 //! [`read_timer`] holds this device's reads and sends them together, and
-//! only with `[self_room] share_reads` (§7.2).
+//! only with `[self_room] share_reads` (§7.2). [`migrate`] sends what a
+//! device held before it had a self room into its first one, and tells
+//! the user of a contact name of theirs that another device's replaced
+//! (§9).
 //!
 //! # Limitations
 //!
@@ -25,6 +28,7 @@
 pub mod apply;
 pub mod codec;
 pub mod merge;
+pub mod migrate;
 pub mod own_leaves;
 pub mod queue;
 pub mod read_timer;

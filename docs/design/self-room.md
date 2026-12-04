@@ -917,7 +917,43 @@ their carrying message. The result:
 
 Until the build is switched on (`[self_room] enabled`, INVENTED,
 default false until the plan's last step), nothing changes for anyone.
-Its default after that step is open for Mark (decision mimid-1wgh.237).
+Mark chose (decision mimid-1wgh.237, A) that it defaults to true once
+step 12's acceptance passes; step 11 leaves it false.
+
+**Built** (bead mimid-7n7n.23.11; `mimid-agent-store`'s
+`self_state::migrate`). Decision mimid-1wgh.255 records the readings
+below, mimid-1wgh.256 the notice; neither is reviewed by Mark.
+
+- What goes: a `Block` true for every blocked person and for every user
+  whose block outlived a forget (`State::forgotten_blocks`, decision
+  mimid-1wgh.251), so a user blocked and then forgotten on one device is
+  blocked on all; a `Contact` present for each person record that has a
+  display name, with it; with `share_reads`, each room's furthest read.
+  A person record without a name is not sent: records are made for
+  every sender seen, and a nameless `Contact` from the last device would
+  erase the name another device gave.
+- When: at the first sync round with `[self_room] enabled` and a self
+  room, made, joined, or switched on in, right after the own-rooms pass
+  and before that round applies anything received. The ops are queued
+  then and sent in the same round; the queue and the "done" mark are
+  written by the round's one save, so a device migrates once.
+- Against snapshots (§4.5): regardless of them. The ops are read from
+  the records before anything from the self room is merged, so a
+  snapshot's tombstones cannot remove a positive entry before it is
+  sent, and their version is newer than any entry the snapshot holds,
+  so they win whichever the hub orders first. Waiting for a snapshot
+  first would lose exactly those entries, and wait for ever with no
+  other device online. They are Ops and answer or cancel no snapshot.
+  If the hub takes another device's snapshot first, its older entries
+  show here until this device's own echo comes.
+- The notice: account-level, in the system Chat (`NoticeKind::NameReplaced`).
+  A device keeps each name it migrated and its migration messages'
+  MessageIds until its own echo is merged; the first later contact
+  entry for that user from another device then decides, and the name is
+  dropped either way. A different name, while the record still shows the
+  migrated one, raises the notice. A name that only arrived, with no
+  name of this device's before it, raises none; a snapshot or a replay
+  carrying the winner again is stale in the merge and raises none.
 
 ## 10. Test plan
 

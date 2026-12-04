@@ -36,6 +36,11 @@
 //!   positions from the user's other devices were not kept, because the
 //!   self-state table holds the most it may and none of it can be evicted
 //!   ([`crate::self_state::apply`]; decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
+//! - The name-replaced notice: a contact name this device gave, and sent
+//!   when it first joined or made the self room, was replaced by the name
+//!   another of the user's devices gave the same contact; raised once,
+//!   on the device whose name lost ([`crate::self_state::migrate`];
+//!   decisions mimid-1wgh.238, mimid-1wgh.256).
 //!
 //! The notices that the provider cannot be reached, and that it is back,
 //! are [`crate::reachability`]'s: the sync loop makes them, not a journal
@@ -482,6 +487,37 @@ pub fn self_state_full_notice() -> String {
     )
 }
 
+/// The [`MessageRef`] of the notice that the name `replaced` this device
+/// gave contact `user` (normalized) was replaced by `by`: the first 10
+/// octets of SHA-256 over a label and the parts, each ended by a NUL.
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.256).
+#[must_use]
+pub fn name_replaced_notice_ref(user: &str, replaced: &str, by: &str) -> MessageRef {
+    hashed_ref(&["mimid name-replaced notice", user, replaced, by])
+}
+
+/// The text of the notice that the name `replaced` this device gave
+/// contact `user` was replaced by `by`, another device's name for them,
+/// when the user's devices first shared their contacts
+/// (docs/design/self-room.md §9; decision mimid-1wgh.256). Each name is
+/// quoted with its control characters as spaces; the contact is named by
+/// URI, since both names are theirs.
+#[must_use]
+pub fn name_replaced_notice(user: &str, replaced: &str, by: &str) -> String {
+    let quoted = |name: &str| -> String {
+        name.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    format!(
+        "Notice from your mimid agent: your devices named {user} differently. The name \
+         \"{}\" given on this device was replaced by \"{}\", the name another of your devices \
+         gave them, and every device now shows that one.",
+        quoted(replaced),
+        quoted(by)
+    )
+}
+
 /// How many characters of a message's text a change-refused notice
 /// quotes. INVENTED VALUE, NOT FROM SPEC.
 pub const NOTICE_EXCERPT_CHARS: usize = 40;
@@ -876,6 +912,33 @@ mod tests {
     // .digest()[:10].hex(); and b"mimid identity-changed notice\0
     // mimi://a.example/u/alice\0QmPinned\0basic\0" for the identity
     // notice.
+    #[test]
+    fn name_replaced_notices_are_keyed_by_contact_and_both_names() {
+        let bob = "mimi://a.example/u/bob";
+        let key = name_replaced_notice_ref(bob, "Robert", "Bobby");
+        assert_eq!(key, name_replaced_notice_ref(bob, "Robert", "Bobby"));
+        assert_ne!(key, name_replaced_notice_ref(bob, "Bobby", "Robert"));
+        assert_ne!(key, name_replaced_notice_ref(bob, "Robert", "Bob"));
+        assert_ne!(
+            key,
+            name_replaced_notice_ref("mimi://a.example/u/carol", "Robert", "Bobby")
+        );
+        // The NUL after each part keeps the parts apart.
+        assert_ne!(
+            name_replaced_notice_ref(bob, "ab", "c"),
+            name_replaced_notice_ref(bob, "a", "bc")
+        );
+        let text = name_replaced_notice(bob, "Rob\nert", "Bob\u{1b}by");
+        assert!(text.contains("\"Rob ert\""), "{text}");
+        assert!(text.contains("\"Bob by\""), "{text}");
+        assert!(text.contains(bob));
+        assert!(!text.chars().any(char::is_control));
+        assert!(
+            text.find("Rob ert").unwrap() < text.find("Bob by").unwrap(),
+            "which replaced which: {text}"
+        );
+    }
+
     #[test]
     fn new_device_and_identity_notices_are_keyed_without_a_room() {
         let alice = "mimi://a.example/u/alice";
