@@ -1,0 +1,654 @@
+//! What a front end asks of the store and of the credential table, as two
+//! traits ([`StoreApi`], [`Authenticator`]), so that one front end's code
+//! can serve from the agent's process, over a [`Store`] and its
+//! [`Credentials`], or from a process of its own, over the front-end
+//! socket (docs/design/agent-frontend-protocol.md §3, §5; bead
+//! mimid-wmdj.1, step 2).
+//!
+//! [`StoreApi`] is exactly the `Store` methods mimid-agent-irc calls,
+//! with the same names and arguments, and four more that replace its two
+//! reaches past the store: [`StoreApi::ping`] for the agent lock a `PING`
+//! waits on (decision mimid-1wgh.132), and [`StoreApi::blob_put`],
+//! [`StoreApi::blob_get`] and [`StoreApi::blob_info`] for the blob store.
+//! `Store::add_frontend` is not in it: registering a [`crate::Frontend`]
+//! is the in-process path, which keeps names in `ext` (step 5a).
+//!
+//! The rule for sync and async: what a front end can answer from the
+//! records it holds (a remote one from its mirror of them) is a plain
+//! method; what writes, needs the agent, or needs a key the agent alone
+//! holds is a boxed future, because over the socket it is a request.
+//! So `mark_read`, `set_message_expiry`, `set_read_position`,
+//! `attachment_link` and `did_of` (the user's own DID is no record) are
+//! async here though they are not on `Store`.
+//!
+//! [`Authenticator`] is what mimid-agent-irc asks of [`Credentials`]: the
+//! plain check, the two SCRAM steps, the revocation watch, the note of a
+//! use and the per-source limits. Making, listing and revoking app
+//! passwords are not in it: those are `*mimid` service commands, which
+//! over the socket run at the agent (decision mimid-1wgh.265, D5;
+//! [`crate::service::run_for_socket`]).
+//!
+//! # Limitations
+//!
+//! - mimid-agent-irc does not call these traits yet; it holds a `Store`
+//!   and `Credentials` (step 5b moves it). A test lists its calls and
+//!   requires each to be here or named as replaced (tests/frontend_api.rs).
+//! - [`Login`] can be built only by this crate (so a WebSocket ticket can
+//!   only follow a check, [`Credentials::mint_ticket`]); an
+//!   [`Authenticator`] over the socket needs a way to make one from the
+//!   agent's answer, which its step (4) decides.
+//! - [`ScramExchange`] carries an implementation's state as `dyn Any`:
+//!   an exchange started by one [`Authenticator`] and finished by
+//!   another is refused as malformed, not mistaken.
+
+use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, MutexGuard};
+use std::time::Duration;
+
+use mimid_agent_core::AbuseType;
+use tokio::sync::{broadcast, watch};
+
+use crate::action::{ActionError, MemberChanges, Outcome, OutgoingFile, Reported, SendOptions};
+use crate::blobs::{BlobError, BlobInfo};
+use crate::change::Change;
+use crate::credentials::limits::Limiter;
+use crate::credentials::scram::{ScramError, ServerFirst};
+use crate::credentials::{CredentialId, Credentials, Login};
+use crate::db::FileError;
+use crate::feed::TooOld;
+use crate::history::{Direction, Page, Point};
+use crate::record::{Ban, Call, Key, Message, MessageExpiry, ReadPosition, Room, SystemChat};
+use crate::state::State;
+use crate::store::{RecordCounts, Store};
+
+/// A boxed future, as [`crate::Frontend::before_save`] returns, so that
+/// [`StoreApi`] and [`Authenticator`] are object safe.
+pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Why a blob could not be read or kept through [`StoreApi`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BlobAccessError {
+    /// The agent keeps no attachment bytes: it has no blob store.
+    #[error("no blob store: this agent keeps no attachment bytes")]
+    NoBlobStore,
+    /// The blob store's own error.
+    #[error(transparent)]
+    Blob(#[from] BlobError),
+}
+
+/// The store as a front end uses it: [`Store`]'s methods of the same
+/// names, which the [`Store`] implementation calls (see the module
+/// documentation for which are async and why).
+pub trait StoreApi: Send + Sync {
+    /// [`Store::state`].
+    fn state(&self) -> MutexGuard<'_, State>;
+    /// [`Store::new_key`].
+    fn new_key(&self) -> Key;
+    /// [`Store::user`].
+    fn user(&self) -> &str;
+    /// [`Store::last_seq`].
+    fn last_seq(&self) -> u64;
+    /// [`Store::subscribe`].
+    fn subscribe(&self) -> broadcast::Receiver<u64>;
+    /// [`Store::changes_since`].
+    ///
+    /// # Errors
+    ///
+    /// [`TooOld`].
+    fn changes_since(&self, seq: u64) -> Result<Vec<(u64, Change)>, TooOld>;
+    /// [`Store::direct_room`].
+    fn direct_room(&self, user: &str) -> Option<Key>;
+    /// [`Store::system_chat`].
+    fn system_chat(&self) -> Option<SystemChat>;
+    /// [`Store::record_counts`].
+    fn record_counts(&self) -> RecordCounts;
+    /// [`Store::history`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::history`].
+    fn history(
+        &self,
+        room: &str,
+        point: &Point,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Page, ActionError>;
+    /// [`Store::did_of`].
+    fn did_of<'a>(&'a self, user: &'a str) -> ApiFuture<'a, Option<String>>;
+    /// [`Store::attachment_link`].
+    fn attachment_link<'a>(
+        &'a self,
+        message: &'a str,
+        blob_id: &'a str,
+        lifetime: Duration,
+    ) -> ApiFuture<'a, Option<String>>;
+    /// [`Store::save`].
+    fn save(&self) -> ApiFuture<'_, Result<(), FileError>>;
+    /// [`Store::mark_read`].
+    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, bool>;
+    /// [`Store::set_message_expiry`].
+    fn set_message_expiry<'a>(&'a self, key: &'a str, seconds: Option<u64>) -> ApiFuture<'a, bool>;
+    /// [`Store::set_read_position`].
+    fn set_read_position(
+        &self,
+        key: Key,
+        room: Key,
+        message: Option<Key>,
+        at: Option<u64>,
+    ) -> ApiFuture<'_, ReadPosition>;
+    /// [`Store::create_room`].
+    fn create_room<'a>(
+        &'a self,
+        key: Key,
+        name: &'a str,
+        invite: &'a [String],
+    ) -> ApiFuture<'a, Result<Room, ActionError>>;
+    /// [`Store::open_direct`].
+    fn open_direct<'a>(
+        &'a self,
+        key: Key,
+        user: &'a str,
+    ) -> ApiFuture<'a, Result<(Room, bool), ActionError>>;
+    /// [`Store::accept_invite`].
+    fn accept_invite(&self, number: u64) -> ApiFuture<'_, Result<String, ActionError>>;
+    /// [`Store::change_members`].
+    fn change_members<'a>(
+        &'a self,
+        key: &'a str,
+        changes: &'a MemberChanges,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::set_subject`].
+    fn set_subject<'a>(
+        &'a self,
+        key: &'a str,
+        subject: &'a str,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::leave`].
+    fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::kick`].
+    fn kick<'a>(
+        &'a self,
+        key: &'a str,
+        users: &'a [String],
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::ban`].
+    fn ban<'a>(
+        &'a self,
+        ban_key: Key,
+        key: &'a str,
+        user: &'a str,
+        reason: Option<String>,
+        expires_at: Option<u64>,
+    ) -> ApiFuture<'a, Result<(Ban, Outcome), ActionError>>;
+    /// [`Store::unban`].
+    fn unban<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<Option<(Ban, Outcome)>, ActionError>>;
+    /// [`Store::send_message`].
+    fn send_message<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [OutgoingFile],
+        options: &'a SendOptions,
+    ) -> ApiFuture<'a, Result<Message, ActionError>>;
+    /// [`Store::send_with`].
+    fn send_with<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [OutgoingFile],
+        expiry: MessageExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>>;
+    /// [`Store::send_call`].
+    fn send_call<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        call: &'a Call,
+        expiry: MessageExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>>;
+    /// [`Store::retract`].
+    fn retract<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>>;
+    /// [`Store::react`].
+    fn react<'a>(
+        &'a self,
+        key: Key,
+        message: &'a str,
+        version: Option<&'a crate::convert::MessageRef>,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>>;
+    /// [`Store::unreact`].
+    fn unreact<'a>(
+        &'a self,
+        message: &'a str,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>>;
+    /// [`Store::report`].
+    fn report<'a>(
+        &'a self,
+        keys: &'a [Key],
+        reason: AbuseType,
+        note: &'a str,
+    ) -> ApiFuture<'a, Result<Reported, ActionError>>;
+    /// Resolves once the agent's lock was free: what IRC's `PING` waits
+    /// for, so that a PONG says the next message could have been taken
+    /// (decision mimid-1wgh.132). Replaces `store.agent().lock()`.
+    fn ping(&self) -> ApiFuture<'_, ()>;
+    /// Keeps `content` as an unreferenced blob ([`crate::blobs::BlobStore::put`]).
+    fn blob_put<'a>(
+        &'a self,
+        content: &'a [u8],
+    ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>>;
+    /// Blob `id`'s content, checked against its id, or `None` if it is
+    /// not kept ([`crate::blobs::BlobStore::get`]).
+    fn blob_get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<Vec<u8>>, BlobAccessError>>;
+    /// Blob `id`'s size and digest as it is on disk, or `None` if it is
+    /// not kept ([`crate::blobs::BlobStore::info`]).
+    fn blob_info<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<BlobInfo>, BlobAccessError>>;
+}
+
+impl StoreApi for Store {
+    fn state(&self) -> MutexGuard<'_, State> {
+        Store::state(self)
+    }
+
+    fn new_key(&self) -> Key {
+        Store::new_key(self)
+    }
+
+    fn user(&self) -> &str {
+        Store::user(self)
+    }
+
+    fn last_seq(&self) -> u64 {
+        Store::last_seq(self)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<u64> {
+        Store::subscribe(self)
+    }
+
+    fn changes_since(&self, seq: u64) -> Result<Vec<(u64, Change)>, TooOld> {
+        Store::changes_since(self, seq)
+    }
+
+    fn direct_room(&self, user: &str) -> Option<Key> {
+        Store::direct_room(self, user)
+    }
+
+    fn system_chat(&self) -> Option<SystemChat> {
+        Store::system_chat(self)
+    }
+
+    fn record_counts(&self) -> RecordCounts {
+        Store::record_counts(self)
+    }
+
+    fn history(
+        &self,
+        room: &str,
+        point: &Point,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Page, ActionError> {
+        Store::history(self, room, point, direction, limit)
+    }
+
+    fn did_of<'a>(&'a self, user: &'a str) -> ApiFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(Store::did_of(self, user)))
+    }
+
+    fn attachment_link<'a>(
+        &'a self,
+        message: &'a str,
+        blob_id: &'a str,
+        lifetime: Duration,
+    ) -> ApiFuture<'a, Option<String>> {
+        Box::pin(std::future::ready(Store::attachment_link(
+            self, message, blob_id, lifetime,
+        )))
+    }
+
+    fn save(&self) -> ApiFuture<'_, Result<(), FileError>> {
+        Box::pin(Store::save(self))
+    }
+
+    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, bool> {
+        Box::pin(std::future::ready(Store::mark_read(self, key, at)))
+    }
+
+    fn set_message_expiry<'a>(&'a self, key: &'a str, seconds: Option<u64>) -> ApiFuture<'a, bool> {
+        Box::pin(std::future::ready(Store::set_message_expiry(
+            self, key, seconds,
+        )))
+    }
+
+    fn set_read_position(
+        &self,
+        key: Key,
+        room: Key,
+        message: Option<Key>,
+        at: Option<u64>,
+    ) -> ApiFuture<'_, ReadPosition> {
+        Box::pin(std::future::ready(Store::set_read_position(
+            self, key, room, message, at,
+        )))
+    }
+
+    fn create_room<'a>(
+        &'a self,
+        key: Key,
+        name: &'a str,
+        invite: &'a [String],
+    ) -> ApiFuture<'a, Result<Room, ActionError>> {
+        Box::pin(Store::create_room(self, key, name, invite))
+    }
+
+    fn open_direct<'a>(
+        &'a self,
+        key: Key,
+        user: &'a str,
+    ) -> ApiFuture<'a, Result<(Room, bool), ActionError>> {
+        Box::pin(Store::open_direct(self, key, user))
+    }
+
+    fn accept_invite(&self, number: u64) -> ApiFuture<'_, Result<String, ActionError>> {
+        Box::pin(Store::accept_invite(self, number))
+    }
+
+    fn change_members<'a>(
+        &'a self,
+        key: &'a str,
+        changes: &'a MemberChanges,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>> {
+        Box::pin(Store::change_members(self, key, changes))
+    }
+
+    fn set_subject<'a>(
+        &'a self,
+        key: &'a str,
+        subject: &'a str,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>> {
+        Box::pin(Store::set_subject(self, key, subject))
+    }
+
+    fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<Outcome, ActionError>> {
+        Box::pin(Store::leave(self, key))
+    }
+
+    fn kick<'a>(
+        &'a self,
+        key: &'a str,
+        users: &'a [String],
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>> {
+        Box::pin(Store::kick(self, key, users))
+    }
+
+    fn ban<'a>(
+        &'a self,
+        ban_key: Key,
+        key: &'a str,
+        user: &'a str,
+        reason: Option<String>,
+        expires_at: Option<u64>,
+    ) -> ApiFuture<'a, Result<(Ban, Outcome), ActionError>> {
+        Box::pin(Store::ban(self, ban_key, key, user, reason, expires_at))
+    }
+
+    fn unban<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<Option<(Ban, Outcome)>, ActionError>> {
+        Box::pin(Store::unban(self, key))
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [OutgoingFile],
+        options: &'a SendOptions,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(Store::send_message(self, key, room, text, files, options))
+    }
+
+    fn send_with<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [OutgoingFile],
+        expiry: MessageExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(Store::send_with(self, key, room, text, files, expiry))
+    }
+
+    fn send_call<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        call: &'a Call,
+        expiry: MessageExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(Store::send_call(self, key, room, text, call, expiry))
+    }
+
+    fn retract<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>> {
+        Box::pin(Store::retract(self, key))
+    }
+
+    fn react<'a>(
+        &'a self,
+        key: Key,
+        message: &'a str,
+        version: Option<&'a crate::convert::MessageRef>,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>> {
+        Box::pin(Store::react(self, key, message, version, reaction))
+    }
+
+    fn unreact<'a>(
+        &'a self,
+        message: &'a str,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, Outcome), ActionError>> {
+        Box::pin(Store::unreact(self, message, reaction))
+    }
+
+    fn report<'a>(
+        &'a self,
+        keys: &'a [Key],
+        reason: AbuseType,
+        note: &'a str,
+    ) -> ApiFuture<'a, Result<Reported, ActionError>> {
+        Box::pin(Store::report(self, keys, reason, note))
+    }
+
+    fn ping(&self) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            drop(self.agent().lock().await);
+        })
+    }
+
+    fn blob_put<'a>(
+        &'a self,
+        content: &'a [u8],
+    ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>> {
+        Box::pin(std::future::ready(
+            self.blobs()
+                .ok_or(BlobAccessError::NoBlobStore)
+                .and_then(|blobs| Ok(blobs.put(content)?)),
+        ))
+    }
+
+    fn blob_get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<Vec<u8>>, BlobAccessError>> {
+        Box::pin(std::future::ready(
+            self.blobs()
+                .ok_or(BlobAccessError::NoBlobStore)
+                .and_then(|blobs| Ok(blobs.get(id)?)),
+        ))
+    }
+
+    fn blob_info<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<BlobInfo>, BlobAccessError>> {
+        Box::pin(std::future::ready(
+            self.blobs()
+                .ok_or(BlobAccessError::NoBlobStore)
+                .and_then(|blobs| Ok(blobs.info(id)?)),
+        ))
+    }
+}
+
+/// A SCRAM-SHA-256 exchange between its two steps
+/// ([`Authenticator::scram_start`], [`Authenticator::scram_finish`]): the
+/// server's first message, and what the [`Authenticator`] that started
+/// it keeps until the client's final message. Its `Debug` output names
+/// neither.
+pub struct ScramExchange {
+    message: String,
+    state: Box<dyn Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for ScramExchange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScramExchange").finish_non_exhaustive()
+    }
+}
+
+impl ScramExchange {
+    /// An exchange whose server-first message is `message`, keeping
+    /// `state` for the [`Authenticator`] that made it.
+    pub fn new<T: Any + Send + Sync>(message: String, state: T) -> Self {
+        Self {
+            message,
+            state: Box::new(state),
+        }
+    }
+
+    /// The server's first message, to send to the client.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The state kept, if it is a `T`.
+    #[must_use]
+    pub fn state<T: Any>(&self) -> Option<&T> {
+        self.state.downcast_ref()
+    }
+}
+
+/// The credential checks a front end makes of its own users
+/// (docs/design/frontend-auth.md §3, §4.1): what mimid-agent-irc asks of
+/// [`Credentials`], which implements it.
+pub trait Authenticator: Send + Sync {
+    /// [`Credentials::check_plain`]: the unrevoked credential whose
+    /// secret `presented` is.
+    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>>;
+    /// [`Credentials::scram_start`].
+    ///
+    /// # Errors
+    ///
+    /// [`ScramError`] for a malformed first message or a channel-binding
+    /// request.
+    fn scram_start<'a>(
+        &'a self,
+        client_first: &'a [u8],
+    ) -> ApiFuture<'a, Result<ScramExchange, ScramError>>;
+    /// [`Credentials::scram_finish`]: the credential the proof matches,
+    /// and the server's final message.
+    ///
+    /// # Errors
+    ///
+    /// [`ScramError`]; [`ScramError::Malformed`] also for an exchange
+    /// this authenticator did not start.
+    fn scram_finish<'a>(
+        &'a self,
+        exchange: &'a ScramExchange,
+        client_final: &'a [u8],
+    ) -> ApiFuture<'a, Result<(Login, String), ScramError>>;
+    /// [`Credentials::changes`]: ticks when the set of unrevoked
+    /// credentials changes; a session then asks
+    /// [`Authenticator::is_active`] about its own.
+    fn changes(&self) -> watch::Receiver<u64>;
+    /// [`Credentials::is_active`].
+    fn is_active(&self, id: CredentialId) -> bool;
+    /// [`Credentials::note_used`].
+    fn note_used(&self, id: CredentialId, by: &str);
+    /// [`Credentials::limiter`]: the failed-login slowdown and the cap on
+    /// connections not logged in, per source.
+    fn limiter(&self) -> &Arc<Limiter>;
+}
+
+impl Authenticator for Credentials {
+    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>> {
+        Box::pin(std::future::ready(Credentials::check_plain(
+            self, presented,
+        )))
+    }
+
+    fn scram_start<'a>(
+        &'a self,
+        client_first: &'a [u8],
+    ) -> ApiFuture<'a, Result<ScramExchange, ScramError>> {
+        Box::pin(std::future::ready(
+            Credentials::scram_start(self, client_first)
+                .map(|first| ScramExchange::new(first.message().to_owned(), first)),
+        ))
+    }
+
+    fn scram_finish<'a>(
+        &'a self,
+        exchange: &'a ScramExchange,
+        client_final: &'a [u8],
+    ) -> ApiFuture<'a, Result<(Login, String), ScramError>> {
+        Box::pin(std::future::ready(match exchange.state::<ServerFirst>() {
+            Some(first) => Credentials::scram_finish(self, first, client_final),
+            None => Err(ScramError::Malformed),
+        }))
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        Credentials::changes(self)
+    }
+
+    fn is_active(&self, id: CredentialId) -> bool {
+        Credentials::is_active(self, id)
+    }
+
+    fn note_used(&self, id: CredentialId, by: &str) {
+        Credentials::note_used(self, id, by);
+    }
+
+    fn limiter(&self) -> &Arc<Limiter> {
+        Credentials::limiter(self)
+    }
+}

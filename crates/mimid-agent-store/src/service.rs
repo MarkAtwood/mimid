@@ -754,6 +754,146 @@ async fn sync<C: Caller + Send>(caller: &mut C) {
     }
 }
 
+/// The most lines [`run_for_socket`] answers; past it the answer ends
+/// with a line that says it was cut. INVENTED VALUE, NOT FROM SPEC
+/// (decision mimid-1wgh.265, D5): the system Chat's cap in
+/// mimid-agent-jmap, so no command's answer is cut on one and not the
+/// other.
+pub const MAX_SOCKET_ANSWER_LINES: usize = 512;
+
+/// How a front end over the agent's socket names a user in a usage line:
+/// it resolves its own handles (an IRC nick) to user URIs before it sends
+/// a command (D5), so the agent takes only these.
+pub const SOCKET_DIALECT: Dialect = Dialect {
+    user: "user URI or name@domain",
+    short: "user",
+};
+
+/// The front end of a command that came over the agent's socket
+/// (decision mimid-1wgh.265, D5): it collects the answer's lines. A user
+/// is named by URI or `name@domain` only, and a line to type back names
+/// one by URI: the front end translates its own handles both ways.
+struct SocketCaller {
+    store: Arc<Store>,
+    credentials: Option<Arc<Credentials>>,
+    label: String,
+    version: String,
+    lines: Vec<String>,
+    /// Whether lines past [`MAX_SOCKET_ANSWER_LINES`] were dropped.
+    cut: bool,
+}
+
+impl Caller for SocketCaller {
+    fn store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    fn credentials(&self) -> Option<Arc<Credentials>> {
+        self.credentials.clone()
+    }
+
+    fn say(&mut self, line: &str) {
+        if self.lines.len() < MAX_SOCKET_ANSWER_LINES {
+            self.lines.push(one_line_data(line));
+        } else {
+            self.cut = true;
+        }
+    }
+
+    fn user(&mut self, name: &str) -> Option<String> {
+        if let Some(uri) = parse_user_address(name) {
+            return Some(uri);
+        }
+        if parse_user_uri(name).is_some() {
+            return Some(name.to_owned());
+        }
+        self.say(&format!(
+            "{name:?} is no user; give the user URI (mimi://<domain>/u/<name>) or <name>@<domain>"
+        ));
+        None
+    }
+
+    fn handle(&self, user: &str) -> String {
+        user.to_owned()
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
+    fn credential_label(&self) -> String {
+        self.label.clone()
+    }
+}
+
+/// Runs `text`, a `*mimid` command a front end sent over the agent's
+/// socket, and returns the lines of its answer (decision
+/// mimid-1wgh.265, D5). `label` is who a credential made or revoked from
+/// here is recorded as made by (the front end, and its user's
+/// credential); `version` is the front end's name and version.
+///
+/// The front end answers `help` and the [`IRC_ONLY`] commands itself; if
+/// one comes anyway, `help` is answered with [`HELP`] and an IRC-only
+/// command with a line saying the front end answers it. `password add`
+/// is taken: its answer goes back to the one front end that asked and is
+/// stored nowhere, unlike the system Chat's (decision mimid-1wgh.221).
+pub async fn run_for_socket(
+    store: Arc<Store>,
+    credentials: Option<Arc<Credentials>>,
+    label: &str,
+    version: &str,
+    text: &str,
+) -> Vec<String> {
+    let mut caller = SocketCaller {
+        store,
+        credentials,
+        label: label.to_owned(),
+        version: version.to_owned(),
+        lines: Vec::new(),
+        cut: false,
+    };
+    if let Some(word) = irc_only(text) {
+        caller.say(&format!(
+            "{word} names an object of the front end's; the front end answers it, not the agent"
+        ));
+        return caller.lines;
+    }
+    match run(&mut caller, parse(text, &SOCKET_DIALECT)).await {
+        None => {}
+        Some(Command::Help) => {
+            for line in HELP {
+                caller.say(line);
+            }
+        }
+        Some(Command::PasswordAdd(name)) => match caller.credentials() {
+            Some(credentials) => {
+                let by = caller.credential_label();
+                match credentials.add(name, &by) {
+                    Ok((info, password)) => caller.say(&format!(
+                        "app password {} made; it is shown once: {}",
+                        info.name,
+                        password.shown()
+                    )),
+                    Err(error) => caller.say(&format!("password add failed: {error}")),
+                }
+            }
+            None => caller.say(NO_CREDENTIALS),
+        },
+        // Every other command run leaves is one of IRC_ONLY's, answered
+        // above; this is for one added there and not here.
+        Some(_) => caller.say(&format!(
+            "that command is the front end's to answer: {}",
+            IRC_ONLY.join(", ")
+        )),
+    }
+    if caller.cut {
+        caller
+            .lines
+            .push(format!("(cut at {MAX_SOCKET_ANSWER_LINES} lines)"));
+    }
+    caller.lines
+}
+
 /// The reference octets of a local record of the system Chat that no
 /// event made: the first 10 octets of SHA-256 over `label`, a NUL and
 /// `key`, which is a fresh store key, so no two collide. INVENTED, NOT

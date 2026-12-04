@@ -1344,18 +1344,23 @@ pub enum Tombstone {
 }
 
 /// A pending invite, as the agent holds it. Not saved: it is read from
-/// the agent at each sync.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the agent at each sync. Serialized only for a front end outside the
+/// agent's process ([`crate::projection`]; decision mimid-1wgh.261, D1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Invite {
     /// The agent's invite number.
     pub number: u64,
     /// The inviter's user URI, if the Welcome names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inviter: Option<String>,
     /// The room's URI, if the Welcome could be read
     /// (`Agent::invite_details`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub room: Option<String>,
     /// The room's name from the Welcome's room metadata, if it could be
     /// read and has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub room_name: Option<String>,
     /// The URI of the room's parent, if the invite is to a
     /// parent-dependent room (room-policy-04 §5 `parent_room`), read
@@ -1372,6 +1377,7 @@ pub struct Invite {
     /// is shown. Any other sub-room's invite waits under the policy (bead
     /// mimid-7n7n.12), and so does a call's whose parent this agent is
     /// not in.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     /// The invite policy refused it.
     pub refused: bool,
