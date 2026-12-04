@@ -1,2 +1,4 @@
 {"id":"01a2424c-ab8d-7358-b2d0-8e64629b8215","issue_id":"mimid-1wgh.287","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-04T18:24:10.637219792Z"}
 {"id":"01a2424c-ab91-7f24-bdbc-6837d736e899","issue_id":"mimid-1wgh.287","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-04T18:24:10.641993299Z"}
+{"id":"01a24285-194a-7e54-b316-79786b26bdfd","issue_id":"mimid-1wgh.287","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-04T19:25:48.746940671Z"}
+{"id":"01a24285-1a41-765b-b3bb-828da42de20f","issue_id":"mimid-1wgh.287","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Accepted by Mark 2026-12-04: TinyCBOR writes; a strict C reader mirrors mimid_live::cbor; the hostile sweep keeps them in step.","created_at":"2026-12-04T19:25:48.993418159Z"}
