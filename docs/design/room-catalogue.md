@@ -1046,9 +1046,33 @@ is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
 
 ## 11. Uncertainties
 
-1. **Does the user's provider bind a Chat for a room the account was
-   never in?** stream_two_providers.rs step 9 shows a rejoin of the
-   user's own room. Plan step 1 answers it.
+1. ~~Does the user's provider bind a Chat for a room the account was
+   never in?~~ Settled by plan step 1 (bead mimid-7n7n.41.1, test
+   `a_stranger_joins_an_open_room_through_her_own_provider` in
+   crates/mimid-server/tests/stream_two_providers.rs), with no code
+   change: yes. A user of b.example who was never invited asks her own
+   provider for the GroupInfo of a room hosted at a.example; b relays
+   the request to a's hub (protocol-07 §5.6 case (c)), which serves it
+   because role 0 holds `canOpenJoin`, and answers `notAuthorized` for
+   a room whose role 0 does not. Her external Commit, which adds her to
+   the participant list in role 0's target role, goes as an `Update` at
+   b with no Chat bound; on the hub's acceptance b binds and lists a
+   Chat for the room, and she and the room's host agree on the epoch,
+   the tree and the participant list and read each other's messages.
+   No Consent is asked: she adds only herself. `discoverable` changes
+   nothing about whether or what the hub serves; the GroupInfo carries
+   the `base_room_policy` as the creator set it. What the gate did not
+   cover is the agent, which has no entry point for this yet: step 6's
+   `Agent::join_open` has to pass the external Commit a participant-list
+   add (today `join_external` passes none) and skip the check that
+   another client of the user is already in the group
+   (`check_external_join`, decision mimid-1wgh.61 item 3), which is what
+   confines `join_external` to the user's own rooms. Past the hub's
+   acceptance, nothing is particular to an open join:
+   `joined_externally` makes the room active, the store mints a room
+   record for any room the agent is active in (`room_for`), so JMAP and
+   IRC show it like any joined room, and `record_acceptance` marks the
+   provider's Chat accepted so the user's other devices join it too.
 2. ~~Will an IRC client send `LIST #c` on its own?~~ Settled by Mark,
    Q2: no `LIST` looks anything up, so it does not matter.
 3. **Name squatting.** Up to `MAX_CATALOGUE_ROOMS` held channel names,
