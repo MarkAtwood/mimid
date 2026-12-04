@@ -2,12 +2,16 @@
   "id": "mimid-pdcx",
   "title": "Daemon stop waits out a long self-room send: 4106 add_person ops took minutes",
   "description": "Found under mimid-z4hm. crates/mimid-agent/tests/irc.rs a_connection_behind_the_feed_resyncs_from_the_records adds MAX_LOGGED_CHANGES+10 (4106) persons in one save. With [self_room] enabled on by default (9ffc6dbd) the daemon sent them to the self room at roughly 11 messages/s (one mls encrypt-and-send each, per the debug log), and Served::stop hung behind it past 150 s, deterministically, on main 239031e1. The test now turns the self room off. Open: whether ops should batch up to MAX_OPS_PER_MESSAGE per message here, and whether stop should wait for the whole outbox pass.",
-  "notes": "Raised to P2 2026-12-04: the self room is on by default, so a bulk contact import (e.g. JMAP ChatContact/set creating thousands) becomes one self-state message per op at ~11/s. Fix direction: coalesce the queue per sync round into Ops messages of up to MAX_OPS_PER_MESSAGE (keeping each op's last-intent semantics and the pending-key holds of decision .259), and decide whether stop() waits for the queue (it is persisted, so it need not).",
-  "status": "open",
+  "notes": "Raised to P2 2026-12-04: the self room is on by default, so a bulk contact import (e.g. JMAP ChatContact/set creating thousands) becomes one self-state message per op at ~11/s. Fix direction: coalesce the queue per sync round into Ops messages of up to MAX_OPS_PER_MESSAGE (keeping each op's last-intent semantics and the pending-key holds of decision .259), and decide whether stop() waits for the queue (it is persisted, so it need not).\nFixed: the self-state queue is coalesced per sync round (self_state::queue::coalesce: each key's last op, packed up to MAX_OPS_PER_MESSAGE and the snapshot budget; a migration message ends a run), and a sync stops sending it once the runner's stop signal is up (Store::stopping; the queue is saved and goes at the next start). Decision mimid-1wgh.260 (label human, not reviewed by Mark). Measured: 2058 add_person calls went as 2058 messages before, 3 after; block/rename/unblock in one round 3 messages before, 1 after; irc.rs a_connection_behind_the_feed_resyncs_from_the_records runs with the self room on and stops in about 1.3 s (it did not stop within 60 s before). two_self_rooms_made_at_once_converge_on_one_losing_no_op passed 20 of 20 runs.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T09:35:09.755957025Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T09:46:13.853952585Z"
+  "updated_at": "2026-12-04T10:13:04.110875826Z",
+  "started_at": "2026-12-04T09:46:42.681532586Z",
+  "closed_at": "2026-12-04T10:13:04.110875826Z",
+  "close_reason": "Fixed: queue coalesced per sync round; stop does not wait for it (decision mimid-1wgh.260)."
 }
