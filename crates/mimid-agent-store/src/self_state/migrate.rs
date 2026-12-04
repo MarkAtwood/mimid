@@ -41,7 +41,10 @@
 //! - If the hub accepts another device's snapshot before this device's
 //!   migration message, the snapshot's older entries are applied here
 //!   first and this device's own echo puts them back when it comes: for
-//!   that moment a migrated block may be lifted here.
+//!   that moment a migrated contact name may show the older entry. A
+//!   migrated block is not lifted so: an unblock is held while this
+//!   device's block has not come back ([`crate::State::block_pending`];
+//!   decision mimid-1wgh.258).
 //! - A migrated name that no other device's entry ever meets is kept; a
 //!   rename made on another device much later, while this device still
 //!   shows that name, then raises the notice.

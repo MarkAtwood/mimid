@@ -14,7 +14,12 @@
 //!   blocked already with the contact forgotten
 //!   ([`crate::State::forgotten_blocks`]), and an unblock for one lifts
 //!   that block. A block drops what that user sends from the point the
-//!   sync processes it (§5.3), as a block made here does.
+//!   sync processes it (§5.3), as a block made here does. An unblock is
+//!   not applied while this device's own block of that user has not come
+//!   back from the self room ([`crate::State::block_pending`]; decision
+//!   mimid-1wgh.258): the hub took the unblock first, so the block wins
+//!   the register when its echo is merged, and the user stays blocked
+//!   in between.
 //! - `contact/<user>` present: a person record with that display name,
 //!   made if there is none (blocked, if a block outlived a forget);
 //!   absent: the person record is forgotten, as [`Store::forget_person`]
@@ -41,6 +46,9 @@
 //!
 //! - Ops naming the user themself are not applied: a person record is a
 //!   contact, and the user is not a contact of their own.
+//! - An unblock held for a block that never comes back (the device left
+//!   the self room first) stays unapplied until the user unblocks that
+//!   person here (decision mimid-1wgh.258).
 //! - A forgotten person comes back as a new record when they are next seen
 //!   as a sender or participant, as after a forget made here, blocked if
 //!   they were blocked when forgotten (decision mimid-1wgh.251).
@@ -67,6 +75,7 @@ impl Store {
     pub fn apply_self_state(&self, version: Version, ops: &[Op]) -> Merged {
         let merged = self.self_state().apply_ops(version, ops);
         self.apply_merged(&merged);
+        self.state().blocks_echoed(&version.message_id);
         merged
     }
 
@@ -141,6 +150,17 @@ impl Store {
 
     fn apply_block(&self, user: &str, blocked: bool) {
         if self.is_me(user) {
+            return;
+        }
+        // This device's own block is on its way, newer in hub order than
+        // anything that arrives before its echo: an unblock merged now
+        // loses to it, and is not applied (decision mimid-1wgh.258).
+        if !blocked && self.state().block_pending(user) {
+            tracing::debug!(
+                name: "self_state_unblock_held",
+                "an unblock from another device was merged and not applied: \
+                 this device's block of that user has not come back yet"
+            );
             return;
         }
         let found = person_of(&self.state(), user);

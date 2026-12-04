@@ -241,6 +241,9 @@ const PENDING_READS: &str = "pendingReads";
 /// [`State::self_room_migration`], written only when it holds anything
 /// (bead mimid-7n7n.23.11). A database without it has not migrated.
 const SELF_ROOM_MIGRATION: &str = "selfRoomMigration";
+/// [`State::unechoed_blocks`], written only when there are any (decision
+/// mimid-1wgh.258). A database without it waits for no echo.
+const UNECHOED_BLOCKS: &str = "unechoedBlocks";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -338,6 +341,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             SELF_ROOM_MIGRATION.to_owned(),
             vec![],
             json(&state.self_room_migration)?,
+        );
+    }
+    if !state.unechoed_blocks.is_empty() {
+        put(
+            "meta",
+            UNECHOED_BLOCKS.to_owned(),
+            vec![],
+            json(&state.unechoed_blocks)?,
         );
     }
     for r in state.rooms.values() {
@@ -598,6 +609,9 @@ impl Database {
         }
         if let Some(row) = meta.get(SELF_ROOM_MIGRATION) {
             state.self_room_migration = from_json("meta", SELF_ROOM_MIGRATION, &row.record)?;
+        }
+        if let Some(row) = meta.get(UNECHOED_BLOCKS) {
+            state.unechoed_blocks = from_json("meta", UNECHOED_BLOCKS, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

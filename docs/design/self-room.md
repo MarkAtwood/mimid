@@ -945,7 +945,23 @@ below, mimid-1wgh.256 the notice; neither is reviewed by Mark.
   first would lose exactly those entries, and wait for ever with no
   other device online. They are Ops and answer or cancel no snapshot.
   If the hub takes another device's snapshot first, its older entries
-  show here until this device's own echo comes.
+  show here until this device's own echo comes, except an unblock
+  (next item).
+- A block not yet echoed holds (bead mimid-7n7n.23.18, decision
+  mimid-1wgh.258, not reviewed by Mark). While this device has a
+  `Block` true for a user in its queue, or sent and not yet back from
+  the self room, an entry from another device that would unblock that
+  user (an `Ops` unblock or a snapshot's tombstone) is merged into the
+  table but not applied: the record stays blocked and a message from
+  that user is dropped. The hub took that entry before this device's
+  block, so the block wins the register when its echo is merged, and
+  record and register agree again. This covers every queued block, not
+  only migration's: an ordinary block made just before another device's
+  older unblock arrives has the same window. The wait ends at the echo,
+  at the hub's refusal (`Event::Unsent`), or when the device itself
+  sends an unblock; a block whose echo never comes (the device left the
+  self room first) keeps holding that user's unblocks back until the
+  user unblocks them here.
 - The notice: account-level, in the system Chat (`NoticeKind::NameReplaced`).
   A device keeps each name it migrated and its migration messages'
   MessageIds until its own echo is merged; the first later contact
