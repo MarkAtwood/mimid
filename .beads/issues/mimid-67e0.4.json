@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.4",
+  "title": "Flaky: mimid-agent-store deletions_survive_a_restart_and_a_failed_save races on a message's expiry time",
+  "description": "Seen 2026-12-04 in the IRC-nicks agent's workspace run (failed once, passed 9/9 alone). The test races on a message's expiry time: a wall-clock deadline the test does not control. Find the wait or clock read, make the test set the expiry deterministically (test clock or a far deadline) or wait on the expiry event, per mimid-67e0's rules. Regression: reproduce under load first.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T19:06:02.813031203Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T19:06:02.813031203Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.4",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-04T19:06:02.891940754Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
