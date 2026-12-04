@@ -1,0 +1,12 @@
+{
+  "id": "mimid-pdcx",
+  "title": "Daemon stop waits out a long self-room send: 4106 add_person ops took minutes",
+  "description": "Found under mimid-z4hm. crates/mimid-agent/tests/irc.rs a_connection_behind_the_feed_resyncs_from_the_records adds MAX_LOGGED_CHANGES+10 (4106) persons in one save. With [self_room] enabled on by default (9ffc6dbd) the daemon sent them to the self room at roughly 11 messages/s (one mls encrypt-and-send each, per the debug log), and Served::stop hung behind it past 150 s, deterministically, on main 239031e1. The test now turns the self room off. Open: whether ops should batch up to MAX_OPS_PER_MESSAGE per message here, and whether stop should wait for the whole outbox pass.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T09:35:09.755957025Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T09:35:09.755957025Z"
+}
