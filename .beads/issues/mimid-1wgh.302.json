@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.302",
+  "title": "jmap-chat: a general ChatListing capability: group Chats the user is not in but could join",
+  "description": "Mark 2026-12-04 (room catalogue Q5). jmap-chat lists public Spaces the user is not in (Space/query + isPublic) but has nothing for joinable group Chats, which is what MIMI rooms, Matrix public rooms, XMPP public MUCs and Slack public channels are. Proposal text: docs/design/room-catalogue.md §6.2 (bead mimid-7n7n.41): a capability returning Chats the user is not in but could join, each with what is known (name, topic, member count band, open or invite-needed, where it was seen, when). Must follow jmap-chat-spec AGENTS.md 'Keep the Chat drafts general'. Writes to jmap-chat-spec need Mark's OK.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T20:50:12.163911013Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T20:50:12.163911013Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.302",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T20:50:12.808819263Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
