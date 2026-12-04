@@ -150,7 +150,10 @@ impl Store {
             return;
         }
         if !agent.self_room_enabled() {
-            self.state().self_state_queue.clear();
+            let mut state = self.state();
+            state.self_state_queue.clear();
+            // Nothing merged from the self room while off: no echo comes.
+            state.unechoed_blocks.clear();
             return;
         }
         let Some(room) = agent.self_room() else {
@@ -170,7 +173,7 @@ impl Store {
                 self.state().self_state_queue.remove(0);
                 continue;
             };
-            let content = match self_state_content(agent.user(), &room, body) {
+            let content = match self_state_content(agent.user(), &room, body.clone()) {
                 Ok(content) => content,
                 Err(error) => {
                     report
@@ -185,6 +188,9 @@ impl Store {
                     if next.migration {
                         self.migration_sent(&message_id);
                     }
+                    // Its blocks hold until it comes back (decision
+                    // mimid-1wgh.258).
+                    self.state().blocks_sent(&body, &message_id);
                 }
                 // protocol-07 §5.4: the room moved on since this device
                 // last read it. Encrypted again at the next sync, after

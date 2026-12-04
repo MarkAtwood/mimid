@@ -370,6 +370,31 @@ fn forgotten_blocks_read_back_and_go() {
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
 
+/// Decision mimid-1wgh.258: the blocks sent and not yet echoed read back
+/// as written, one meta row while there are any, and the row goes when
+/// they do; a block read back still holds.
+#[test]
+fn unechoed_blocks_read_back_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state();
+    let mut db = database(&dir);
+    db.save(&state).unwrap();
+    state
+        .unechoed_blocks
+        .insert("mimi://a.example/u/dave".to_owned(), "ab".repeat(32));
+    assert_eq!(db.save(&state).unwrap(), 1, "one meta row");
+    drop(db);
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(read, state);
+    assert!(read.block_pending("mimi://a.example/u/dave"));
+    assert!(!read.block_pending("mimi://a.example/u/erin"));
+    state.unechoed_blocks.clear();
+    assert_eq!(db.save(&state).unwrap(), 1, "the row goes");
+    drop(db);
+    assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
+}
+
 /// Bead mimid-7n7n.28, step 2: the system Chat reads back as written,
 /// with its notices and both its front-end extensions, as one meta row
 /// while there is one; deleting it takes the row and its notices, and
