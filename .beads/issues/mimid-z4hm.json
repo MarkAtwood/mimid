@@ -1,0 +1,12 @@
+{
+  "id": "mimid-z4hm",
+  "title": "Flaky: didwebvh_log a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file",
+  "description": "crates/mimid-agent/tests/didwebvh_log.rs. Seen 2026-12-04 while testing mimid-7n7n.38 (read-sync cap, unrelated: share_reads off by default). In the full workspace run (-j 6, loaded) it hung past 60 s until the 2400 s timeout. Run alone once it failed at line 185: assert_eq!(chats(\u0026c1, 1).await[0][\"roomId\"], json!(room)) got a different room URI (likely alice's self room, which [self_room] makes by default, listed as d1's one Chat before bob's group). Then passed 3/3 alone. chats(\u0026c1, 1) probably waits for a count of 1 that the self room can satisfy.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T08:32:39.279356299Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T08:32:39.279356299Z"
+}
