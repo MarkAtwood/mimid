@@ -225,6 +225,7 @@ pub fn allowed_capabilities(vtc: bool, push: bool) -> Vec<&'static str> {
     let mut allowed = CAPABILITIES.to_vec();
     if vtc {
         allowed.push(mimid_agent_jmap::vtc::CAPABILITY);
+        allowed.push(mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY);
     }
     if push {
         allowed.push(mimid_agent_jmap::push::CHAT_PUSH_CAPABILITY);
@@ -668,6 +669,10 @@ pub(crate) fn session(
     if let Some(options) = vtc.filter(|options| options.enabled) {
         let capability = serde_json::to_value(mimid_agent_jmap::vtc::capability(options))?;
         session["capabilities"][mimid_agent_jmap::vtc::CAPABILITY] = json!({});
+        // draft-atwood-jmap-vtc-wss-00 §Capability: the socket takes
+        // VTCStreamEnable while the surface is on (`websocket`), and a
+        // server that does "MUST add" this, as `{}`.
+        session["capabilities"][mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY] = json!({});
         let id: &str = account;
         session["accounts"][id]["accountCapabilities"][mimid_agent_jmap::vtc::CAPABILITY] =
             capability;
@@ -1664,7 +1669,7 @@ async fn get_websocket(
 
 /// One JMAP WebSocket connection: the dispatcher behind
 /// [`jmap_websocket::server::Connection`], with the call-signal stream
-/// as its extension.
+/// as its extension while the VTC surface is on.
 async fn websocket(
     chat: Arc<AgentChat>,
     credentials: Arc<Credentials>,
@@ -1711,8 +1716,16 @@ async fn websocket(
         account,
         move || state.as_str().into(),
     ));
-    let connection = Connection::new(handler)
-        .with_extension(mimid_agent_jmap::call_signal_stream(Arc::clone(&chat)));
+    let mut connection = Connection::new(handler);
+    // The VTC stream only with the VTC surface on, when the Session names
+    // urn:ietf:params:jmap:vtc:websocket: jmap-websocket registers an
+    // extension "when the Session advertises the capability that defines
+    // the types". Off, VTCStreamEnable is a type nobody registered, a
+    // request-level error (decision mimid-1wgh.119).
+    if chat.vtc_options().enabled {
+        connection =
+            connection.with_extension(mimid_agent_jmap::call_signal_stream(Arc::clone(&chat)));
+    }
     if let Err(error) = connection.run(Box::pin(inbound), Box::pin(outbound)).await {
         tracing::debug!(
             error = &error as &dyn std::error::Error,
@@ -2229,6 +2242,12 @@ mod tests {
                 "{options:?} must not advertise the capability"
             );
             assert!(
+                doc["capabilities"]
+                    .get(mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY)
+                    .is_none(),
+                "{options:?}"
+            );
+            assert!(
                 doc["accounts"][id]["accountCapabilities"]
                     .get(vtc)
                     .is_none(),
@@ -2241,6 +2260,12 @@ mod tests {
         // RFC 8620 §2: the server-level entry is the empty object when
         // every setting is per account.
         assert_eq!(doc["capabilities"][vtc], json!({}));
+        // draft-atwood-jmap-vtc-wss-00 §Capability: the socket takes
+        // VTCStreamEnable, so the Session names this, as `{}`.
+        assert_eq!(
+            doc["capabilities"][mimid_agent_jmap::vtc::WEBSOCKET_CAPABILITY],
+            json!({})
+        );
         let account_level = &doc["accounts"][id]["accountCapabilities"][vtc];
         assert_eq!(account_level["mayCreateCall"], json!(true));
         assert_eq!(account_level["supportsRoomCalls"], json!(true));

@@ -98,6 +98,13 @@ pub fn demo_ice_servers() -> Vec<VtcIceServer> {
 /// from the Session when the surface is off (decision mimid-1wgh.119).
 pub const CAPABILITY: &str = jmap_vtc_types::JMAP_VTC_URI;
 
+/// The Session capability of the VTC stream on the JMAP WebSocket
+/// (draft-atwood-jmap-vtc-wss-00 §Capability): a server that takes
+/// `VTCStreamEnable` "MUST add" it, as `{}`. Present exactly when
+/// [`CAPABILITY`] is, because the stream ([`crate::call_signal_stream`])
+/// is part of the same surface.
+pub const WEBSOCKET_CAPABILITY: &str = jmap_vtc_types::JMAP_VTC_WEBSOCKET_URI;
+
 /// How the agent's VTC surface is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VtcOptions {
