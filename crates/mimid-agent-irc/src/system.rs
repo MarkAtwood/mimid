@@ -11,33 +11,31 @@
 //!   server-time, its `time` (decision mimid-1wgh.217). A login is the
 //!   credential it used (`credential:<id>`, ids never reused) or, for a
 //!   connection let in by its tailnet node alone, that node
-//!   (`tailnet:<node>`). For each, the store keeps in its own
-//!   `ext["irc"]["systemShown"]` the highest [`Message::seq`] of a
-//!   notice of the system Chat that one of its sessions was shown, live
-//!   or at connect; a login never seen is shown every notice the system
-//!   Chat holds. INVENTED, NOT FROM SPEC.
+//!   (`tailnet:<node>`). For each, the name store
+//!   ([`crate::name_store`]: in process the store's own
+//!   `ext["irc"]["systemShown"]`, out of process a table of
+//!   `irc.sqlite`) keeps the highest [`Message::seq`] of a notice of the
+//!   system Chat that one of its sessions was shown, live or at connect;
+//!   a login never seen is shown every notice the system Chat holds.
+//!   INVENTED, NOT FROM SPEC.
 //! - `CHATHISTORY` with target `*mimid` reads the system Chat's history
 //!   as it would a query's ([`crate::history`]), and `TARGETS` lists
 //!   `*mimid` while it holds a notice.
 //!
 //! # Limitations
 //!
-//! - The marks are saved with the store's next save, so a crash before it
-//!   shows the same notices again at the next connect: each is shown at
-//!   least once, never lost.
+//! - In process the marks are saved with the store's next save, so a
+//!   crash before it shows the same notices again at the next connect:
+//!   each is shown at least once, never lost. Out of process each mark is
+//!   written when it moves.
 //! - A revoked credential's mark stays in the store: one small entry per
 //!   credential ever used.
 //! - A notice deleted from the system Chat over JMAP before a login's
 //!   next session is not shown to it.
 
 use mimid_agent_store::record::Message;
-use serde_json::{Map, Value, json};
 
 use crate::conn::Session;
-
-/// Where the marks are kept: `ext[EXT_KEY][SHOWN]` of the store.
-const EXT_KEY: &str = "irc";
-const SHOWN: &str = "systemShown";
 
 impl Session {
     /// The source of the service's lines: `*mimid!mimid@<server>`
@@ -66,15 +64,9 @@ impl Session {
         let Some(login) = self.system_login() else {
             return 0;
         };
-        self.shared
-            .store
-            .state()
-            .ext
-            .get(EXT_KEY)
-            .and_then(|irc| irc.get(SHOWN))
-            .and_then(|shown| shown.get(&login))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
+        // The state, then the names (crate::locks).
+        let state = self.shared.store.state();
+        self.shared.names().system_shown(&state, &login)
     }
 
     /// Notes that this login was shown the system notice of `seq`.
@@ -83,21 +75,9 @@ impl Session {
             return;
         };
         let mut state = self.shared.store.state();
-        let irc = state
-            .ext
-            .entry(EXT_KEY.to_owned())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if !irc.is_object() {
-            *irc = Value::Object(Map::new());
-        }
-        let shown = &mut irc[SHOWN];
-        if !shown.is_object() {
-            *shown = Value::Object(Map::new());
-        }
-        let before = shown.get(&login).and_then(Value::as_u64).unwrap_or(0);
-        if seq > before {
-            shown[login.as_str()] = json!(seq);
-        }
+        self.shared
+            .names()
+            .note_system_shown(&mut state, &login, seq);
     }
 
     /// Sends the notices of the system Chat stored since this login's

@@ -27,6 +27,9 @@ mimid-agent-store = { path = "../mimid-agent-store" }
 psl.workspace = true
 # Names kept in a record's ext["irc"].
 serde_json.workspace = true
+# The names of a front end out of process, in its own irc.sqlite
+# (names_db.rs); the version mimid-agent-store uses.
+rusqlite = "=0.37.0"
 # The 4-character suffix of a colliding nick or channel name.
 sha2.workspace = true
 thiserror.workspace = true
@@ -38,3 +41,8 @@ tracing.workspace = true
 # The msgid of an edit: a ULID like the store's senderMsgId; the version
 # mimid-agent-store uses.
 ulid = "=3.0.0"
+
+[dev-dependencies]
+# Temporary state directories for the name store tests; the version
+# mimid-agent-store uses.
+tempfile = "=3.23.0"

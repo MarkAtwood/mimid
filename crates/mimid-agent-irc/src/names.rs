@@ -1,6 +1,8 @@
 //! Nicks and channel names (docs/design/agent-frontends.md §4 "Names",
-//! §7.3): assigned once, kept in the record's `ext["irc"]`, and never
-//! moved to another person or room while it is shown.
+//! §7.3): assigned once, kept in the instance's name store
+//! ([`crate::name_store`]: in process the record's `ext["irc"]`, out of
+//! process the IRC process's own `irc.sqlite`), and never moved to
+//! another person or room while it is shown.
 //!
 //! - **Casemapping**: `CASEMAPPING=ascii`; [`fold`] folds exactly A-Z.
 //! - **Nicks**: from the user URI `mimi://<domain>/u/<local>`, never from
@@ -18,7 +20,8 @@
 //!   and so on.
 //! - **The suffix list** is the Public Suffix List the `psl` crate
 //!   compiles in, private section included, at the version the
-//!   workspace pins (2.1.259). A nick once given is kept in its record,
+//!   workspace pins (2.1.259). A nick once given is kept in the name
+//!   store,
 //!   so a later list changes only nicks given after the upgrade; so did
 //!   the change from `<local>-<label>` to this form, and the user's own
 //!   kept nick is read back too ([`Names::load`]).
@@ -96,10 +99,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::sync::Arc;
+
 use mimid_agent_store::State;
-use mimid_agent_store::record::{Ext, Invite, Key, Person, Room, RoomStatus};
-use serde_json::{Value, json};
+use mimid_agent_store::push::PushSubscriptions;
+use mimid_agent_store::record::{Invite, Key, Person, Room, RoomStatus};
 use sha2::{Digest, Sha256};
+
+use crate::name_store::{ExtNames, NameStore, NameStoreError, RoomName};
 
 /// The longest nick (`NICKLEN` in 005).
 pub const NICKLEN: usize = 30;
@@ -514,6 +521,8 @@ fn identity_with_nick(uri: &str, nick: String) -> Identity {
 #[derive(Debug)]
 pub struct Names {
     own: Identity,
+    /// Where the names are kept between runs.
+    kept: Box<dyn NameStore>,
     /// User URI to nick.
     nicks: BTreeMap<String, String>,
     /// Folded nick to user URI; the service nick maps to "".
@@ -570,7 +579,7 @@ struct Hold {
 /// (`Store::forget_person`), which is the record that carries it.
 pub const MAX_NICK_HISTORY: usize = 16;
 
-/// A nick a person held before the one they have ([`had`]).
+/// A nick a person held before the one they have ([`Names::had`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Had {
     /// The nick, as it was given.
@@ -605,9 +614,16 @@ pub enum Held {
 
 impl Names {
     /// The names of `own_uri`'s store, with the user's own nick and the
-    /// service nick reserved, before any other.
+    /// service nick reserved, before any other, kept in the records'
+    /// `ext["irc"]` ([`ExtNames`], the in-process default).
     #[must_use]
     pub fn new(own_uri: &str) -> Self {
+        Self::with_store(own_uri, Box::new(ExtNames::default()))
+    }
+
+    /// [`Names::new`], with the names kept in `store`.
+    #[must_use]
+    pub fn with_store(own_uri: &str, store: Box<dyn NameStore>) -> Self {
         // The rule for anyone (§7.3), with nothing taken yet; no nick made
         // here holds a `*`, so it is never the service nick. A nick kept
         // in the user's own record replaces it in `load`.
@@ -620,6 +636,7 @@ impl Names {
                 user,
                 host,
             },
+            kept: store,
             nicks: BTreeMap::new(),
             users: BTreeMap::new(),
             channels: BTreeMap::new(),
@@ -654,10 +671,10 @@ impl Names {
         &self.own
     }
 
-    /// Reads the names kept in `state`'s records, then gives every person
-    /// and every active room without one a name and writes it into the
-    /// record's `ext["irc"]`, in key order. A kept name that another took
-    /// first, or that is malformed, is given again.
+    /// Reads the names the store keeps for `state`'s records, then gives
+    /// every person and every active room without one a name and keeps
+    /// it, in key order. A kept name that another took first, or that is
+    /// malformed, is given again.
     pub fn load(&mut self, state: &mut State) {
         let seconds: BTreeSet<Key> = state
             .rooms
@@ -673,7 +690,7 @@ impl Names {
             .people
             .values()
             .find(|person| person.user == self.own.uri)
-            .and_then(|person| kept(&person.ext, "nick"))
+            .and_then(|person| self.kept.nick(person))
             .filter(|nick| is_nick(nick) && fold(nick) != fold(&self.own.nick));
         if let Some(nick) = own_kept
             && !self.users.contains_key(&fold(&nick))
@@ -686,7 +703,7 @@ impl Names {
             self.take_nick(&uri, nick);
         }
         for person in state.people.values_mut() {
-            if let Some(nick) = kept(&person.ext, "nick")
+            if let Some(nick) = self.kept.nick(person)
                 && is_nick(&nick)
                 && !self.users.contains_key(&fold(&nick))
                 && !self.nicks.contains_key(&person.user)
@@ -698,7 +715,7 @@ impl Names {
             if room.status != RoomStatus::Active || (room.direct && !seconds.contains(&room.key)) {
                 continue;
             }
-            if let Some(channel) = kept(&room.ext, "channel")
+            if let Some(channel) = self.kept.channel(room)
                 && is_channel_name(&channel)
                 && !self.rooms.contains_key(&fold(&channel))
             {
@@ -803,43 +820,28 @@ impl Names {
             .chain(std::iter::once((SERVICE_NICK, "")))
     }
 
-    /// Gives `person` its nick, if it has none, and keeps it in the
-    /// record's `ext["irc"]`.
+    /// Gives `person` its nick, if it has none, and keeps it in the name
+    /// store. A different nick kept for them goes to their history: it
+    /// meant this person until now, which is what a client looking at
+    /// older scrollback needs (bead mimid-1wgh.140.8). `Names::load` is
+    /// the only place a nick changes meaning, so this is the only place
+    /// an entry is made.
     pub fn note_person(&mut self, person: &mut Person) {
         let nick = self.nick(&person.user);
-        let held = kept(&person.ext, "nick");
-        if held.as_deref() == Some(nick.as_str()) {
+        if self.kept.nick(person).as_deref() == Some(nick.as_str()) {
             return;
         }
         let now = crate::render::now_ms();
-        let mut was = history(&person.ext);
-        // The nick this record held meant this person until now, which is
-        // what a client looking at older scrollback needs (bead
-        // mimid-1wgh.140.8). `Names::load` is the only place a nick
-        // changes meaning, so this is the only place an entry is made.
-        if let Some(had) = held {
-            was.push(json!({
-                "nick": had,
-                "from": kept_time(&person.ext, "since"),
-                "to": now,
-            }));
-            if let Some(over) = was.len().checked_sub(MAX_NICK_HISTORY) {
-                was.drain(..over);
-            }
-        }
-        let mut entry = json!({ "nick": nick, "since": now });
-        if !was.is_empty() {
-            entry["was"] = Value::Array(was);
-        }
-        person.ext.insert(EXT_KEY.to_owned(), entry);
+        let kept = self.kept.give_nick(person, &nick, now);
+        logged(kept, "nick");
     }
 
     /// Gives active `room` its channel name, if it has none, and keeps it
-    /// in the record's `ext["irc"]`; a room no longer active gives its
+    /// in the name store; a room no longer active gives its
     /// name up. A one-to-one room ([`Room::direct`]) is a private query,
     /// not a channel (docs/design/client-survey.md §10 S2): it gets no
     /// channel name, gives up any name held for it by its invite, and
-    /// keeps only when its query was closed ([`hidden_at`]).
+    /// keeps only when its query was closed ([`Names::hidden_at`]).
     ///
     /// A **call's own room** gets no channel either (bead
     /// mimid-1wgh.114.6). It is a room carrying the call marker
@@ -871,15 +873,14 @@ impl Names {
     fn note_room_as(&mut self, room: &mut Room, second: Option<&str>) {
         if room.status != RoomStatus::Active || is_call_room(room) {
             self.forget_room(&room.key);
-            room.ext.remove(EXT_KEY);
+            self.keep_room(room, None);
             return;
         }
         if let Some(peer) = second {
             let nick = self.nick(peer);
             let channel = self.channel_for(room, Some(&nick));
-            if kept(&room.ext, "channel").as_deref() != Some(channel.as_str()) {
-                room.ext
-                    .insert(EXT_KEY.to_owned(), json!({ "channel": channel }));
+            if self.kept.channel(room).as_deref() != Some(channel.as_str()) {
+                self.keep_room(room, Some(RoomName::Channel(channel)));
             }
             return;
         }
@@ -888,23 +889,87 @@ impl Names {
             if let Some(folded) = self.hold_of(&room.uri) {
                 self.held.remove(&folded);
             }
-            let hidden = hidden_at(room);
-            match hidden {
-                Some(at) => {
-                    room.ext
-                        .insert(EXT_KEY.to_owned(), json!({ "hiddenAt": at }));
-                }
-                None => {
-                    room.ext.remove(EXT_KEY);
-                }
-            }
+            let hidden = self.kept.hidden_at(room).map(RoomName::HiddenAt);
+            self.keep_room(room, hidden);
             return;
         }
         let channel = self.channel_for(room, None);
-        if kept(&room.ext, "channel").as_deref() != Some(channel.as_str()) {
-            room.ext
-                .insert(EXT_KEY.to_owned(), json!({ "channel": channel }));
+        if self.kept.channel(room).as_deref() != Some(channel.as_str()) {
+            self.keep_room(room, Some(RoomName::Channel(channel)));
         }
+    }
+
+    /// Keeps `name` in `room`'s slot of the name store, or empties it.
+    fn keep_room(&mut self, room: &mut Room, name: Option<RoomName>) {
+        let kept = self.kept.set_room(room, name);
+        logged(kept, "room");
+    }
+
+    /// When the user last closed the private query of one-to-one room
+    /// `room` (`PART <nick>`; bead mimid-2vcw, option B), in
+    /// milliseconds: the query is hidden until a message newer than
+    /// this. INVENTED, NOT FROM SPEC: the field.
+    #[must_use]
+    pub fn hidden_at(&self, room: &Room) -> Option<u64> {
+        self.kept.hidden_at(room)
+    }
+
+    /// Marks one-to-one room `room`'s query closed at `at`
+    /// ([`Names::hidden_at`]).
+    pub fn set_hidden_at(&mut self, room: &mut Room, at: u64) {
+        self.keep_room(room, Some(RoomName::HiddenAt(at)));
+    }
+
+    /// When `person` was given the nick they have, in milliseconds since
+    /// the epoch; `None` where it was kept before the time was.
+    #[must_use]
+    pub fn since(&self, person: &Person) -> Option<u64> {
+        self.kept.since(person)
+    }
+
+    /// The nicks `person` held before the one they have, newest first
+    /// (bead mimid-1wgh.140.8). An entry without a nick or a `to` is
+    /// skipped: another version of this front end wrote it.
+    #[must_use]
+    pub fn had(&self, person: &Person) -> Vec<Had> {
+        self.kept.had(person)
+    }
+
+    /// The highest `seq` of a system notice `login` was shown
+    /// (the system Chat; decision mimid-1wgh.217); 0 for a login never
+    /// seen.
+    #[must_use]
+    pub fn system_shown(&self, state: &State, login: &str) -> u64 {
+        self.kept.system_shown(state, login)
+    }
+
+    /// Notes that `login` was shown the system notice of `seq`.
+    pub fn note_system_shown(&mut self, state: &mut State, login: &str, seq: u64) {
+        let kept = self.kept.note_system_shown(state, login, seq);
+        logged(kept, "system notice mark");
+    }
+
+    /// The person whose record is `key` is forgotten: the store drops
+    /// their nick and its history. The nick stays theirs in memory for
+    /// the run, as every nick does.
+    pub fn person_forgotten(&mut self, key: &str) {
+        let kept = self.kept.forget_person(key);
+        logged(kept, "forgotten person");
+    }
+
+    /// Room `key`'s record is forgotten: its channel name is given up
+    /// and the store drops what it kept for it.
+    pub fn room_forgotten(&mut self, key: &str) {
+        self.forget_room(key);
+        let kept = self.kept.forget_room(key);
+        logged(kept, "forgotten room");
+    }
+
+    /// The Web Push subscriptions the name store keeps, if it keeps its
+    /// own ([`NameStore::push_subscriptions`]).
+    #[must_use]
+    pub fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
+        self.kept.push_subscriptions()
     }
 
     /// The channel name of `room`, given now if it has none: the one held
@@ -1081,24 +1146,6 @@ pub fn second_direct(state: &State, key: &str) -> Option<String> {
     (state.direct_room(peer).map(String::as_str) != Some(key)).then(|| peer.to_owned())
 }
 
-/// When the user last closed the private query of one-to-one room
-/// `room` (`PART <nick>`; bead mimid-2vcw, option B), in milliseconds: the
-/// query is hidden until a message newer than this. Kept in
-/// `ext["irc"]["hiddenAt"]`. INVENTED, NOT FROM SPEC: the field.
-#[must_use]
-pub fn hidden_at(room: &Room) -> Option<u64> {
-    room.ext
-        .get(EXT_KEY)
-        .and_then(|v| v.get("hiddenAt"))
-        .and_then(Value::as_u64)
-}
-
-/// Marks one-to-one room `room`'s query closed at `at` ([`hidden_at`]).
-pub fn set_hidden_at(room: &mut Room, at: u64) {
-    room.ext
-        .insert(EXT_KEY.to_owned(), json!({ "hiddenAt": at }));
-}
-
 /// Whether `room` is a call's own room: one carrying the call marker
 /// ([`Room::call`]; decision mimid-1wgh.205), as `Store::start_call`
 /// hosts under the chat the call was started from. Any other
@@ -1109,59 +1156,26 @@ fn is_call_room(room: &Room) -> bool {
     room.call
 }
 
-/// The text kept under `field` in `ext["irc"]`.
-/// When `field` of `ext["irc"]` says, in milliseconds since the epoch.
-fn kept_time(ext: &Ext, field: &str) -> Option<u64> {
-    ext.get(EXT_KEY)
-        .and_then(|v| v.get(field))
-        .and_then(Value::as_u64)
-}
-
-/// The history in `ext["irc"]["was"]`, oldest first, as it was written.
-fn history(ext: &Ext) -> Vec<Value> {
-    ext.get(EXT_KEY)
-        .and_then(|v| v.get("was"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// When `person` was given the nick they have, in milliseconds since the
-/// epoch; `None` where the record was written before it was kept.
-#[must_use]
-pub fn since(person: &Person) -> Option<u64> {
-    kept_time(&person.ext, "since")
-}
-
-/// The nicks `person` held before the one they have, newest first (bead
-/// mimid-1wgh.140.8). An entry without a nick or a `to` is skipped: the
-/// records are JSON and another version of this front end wrote them.
-#[must_use]
-pub fn had(person: &Person) -> Vec<Had> {
-    let mut had: Vec<Had> = history(&person.ext)
-        .iter()
-        .filter_map(|entry| {
-            Some(Had {
-                nick: entry.get("nick").and_then(Value::as_str)?.to_owned(),
-                from: entry.get("from").and_then(Value::as_u64),
-                to: entry.get("to").and_then(Value::as_u64)?,
-            })
-        })
-        .collect();
-    had.reverse();
-    had
-}
-
-fn kept(ext: &Ext, field: &str) -> Option<String> {
-    ext.get(EXT_KEY)
-        .and_then(|v| v.get(field))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+/// Logs a write the name store could not make (module
+/// [`crate::name_store`], "Limitations"): the name holds in memory for
+/// this run, and is written again when it is next noted.
+fn logged(kept: Result<(), NameStoreError>, what: &'static str) {
+    if let Err(error) = kept {
+        tracing::warn!(
+            name: "agent_irc_name_not_kept",
+            what,
+            error = &error as &dyn std::error::Error,
+            "the IRC name store could not keep a name"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::name_store::{history, kept};
 
     const ME: &str = "mimi://a.example/u/alice";
 
@@ -1385,8 +1399,8 @@ mod tests {
         names.note_person(&mut person);
         let nick = kept(&person.ext, "nick").expect("a nick");
         assert_ne!(nick, "carol-old", "the kept nick was not hers to keep");
-        assert!(since(&person).is_some(), "the new nick is dated");
-        let entries = had(&person);
+        assert!(names.since(&person).is_some(), "the new nick is dated");
+        let entries = names.had(&person);
         assert_eq!(entries.len(), 1, "{entries:#?}");
         assert_eq!(entries[0].nick, "carol-old");
         assert_eq!(entries[0].from, Some(1_000), "when it was given");
@@ -1409,7 +1423,7 @@ mod tests {
             );
             names.note_person(&mut person);
         }
-        let entries = had(&person);
+        let entries = names.had(&person);
         assert_eq!(entries.len(), MAX_NICK_HISTORY, "{}", entries.len());
         assert!(
             !entries.iter().any(|h| h.nick == "carol-old"),
@@ -1533,7 +1547,7 @@ mod tests {
         let dave = &state.people["P2"].ext["irc"];
         assert_eq!(dave["nick"], "dave-c-m6lw");
         assert!(dave["since"].is_u64(), "{dave}");
-        let had = had(&state.people["P2"]);
+        let had = names.had(&state.people["P2"]);
         assert_eq!(had.len(), 1, "{had:#?}");
         assert_eq!(had[0].nick, "alice-a-cr3p");
         assert_eq!(had[0].from, None, "his record had no start");

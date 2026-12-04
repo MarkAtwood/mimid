@@ -151,7 +151,24 @@ any room.
    assigns lazily, so it must cope with a room it has not named yet,
    keep nicks unique, and survive its own restart. It gets its own
    SQLite database with its own tables, and `ext["irc"]` is retired
-   with the in-process path.
+   with the in-process path. Built in bead mimid-wmdj.1.5: what IRC
+   keeps is behind the trait `NameStore`
+   (`crates/mimid-agent-irc/src/name_store.rs`), which covers nicks and
+   their history, channel names, closed queries, the system Chat's
+   `systemShown` marks, and the push subscriptions and VAPID key.
+   `ExtNames`, in process and the default, keeps them where they always
+   were: records' `ext["irc"]`, the store's `ext["irc"]` and the
+   agent's push tables. `DbNames` (`names_db.rs`) keeps them in
+   `irc.sqlite` in the IRC process's own state directory: part
+   `irc-names` of its `schema_version` table at version 1 (tables
+   `nicks`, `nick_history`, `channels`, `hidden`, `system_shown`; older
+   versions brought up by a list of migrations in one transaction, a
+   newer one refused), and part `push`, the same push tables
+   `PushSubscriptions` keeps in the agent's database, opened on this
+   file. Its rows are by record key, read whole at open and written
+   through. Both pass one test suite. Lazy assignment needs nothing new:
+   a record not yet named is named when it is first noted, as in
+   process.
 2. **Blob roots.** `named_blobs` is how the blob store learns which
    blobs a front end's `ext` still names, so that collection does not
    take an attachment a front end is showing. Out of process, either
@@ -650,10 +667,14 @@ lands.
   clients attachment links (`AttachmentLink`).
 - **Whether the JMAP bridge should move**, or whether a front end a
   stock client can replace is better left in the daemon.
-- **Whether two front ends may assign names at once.** One IRC process
-  owning its own names is simple; two processes serving the same user
-  over the same account is not, and nothing here says whether that is
-  allowed.
+- ~~Whether two front ends may assign names at once.~~ Settled by
+  decision mimid-1wgh.266 (D6): names belong to one instance. The agent
+  refuses a second connection with the same `instance` (§4.5); two
+  instances, or the in-process IRC beside one out of process, name
+  independently, each in its own store (§3.3 item 1). Bead
+  mimid-wmdj.1.5 built the stores and tests that what one keeps the
+  other neither reads nor overwrites; the IRC process's state lock,
+  which keeps one `irc.sqlite` to one process, is bead mimid-wmdj.1.7.
 - ~~What a front end does while the agent is down.~~ Settled by
   decision mimid-1wgh.267 (D7) and built in bead mimid-wmdj.1.4
   (§4.6; the details are decision mimid-1wgh.286): it keeps its users

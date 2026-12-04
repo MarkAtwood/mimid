@@ -815,8 +815,9 @@ step runs the full check list in AGENTS.md before its commit.
      the keepalive.
    - Names: the front end registers a `Frontend` whose `before_save`
      gives each person a nick and each active room a channel, kept in
-     `ext["irc"]` (`{"nick"}`, `{"channel"}`). The user's own nick is not
-     stored: it is reserved first and comes out the same every time. A
+     the name store (§4 "Names"; in process `ext["irc"]`, `{"nick"}`,
+     `{"channel"}`). The user's own nick is reserved first, and one kept
+     in their own person record is read back (decision mimid-1wgh.285). A
      user with no person record (an inviter, a user invited by URI) has a
      nick in memory until the record is made. A room no longer active
      gives its channel name up, so JOIN after PART of `#lobby` hosts a new
@@ -1155,8 +1156,16 @@ bouncer, and each sees every change.
 
 ### Names
 
-All names are assigned once, stored in the record's `ext["irc"]`, and
-never change, so logs and scripts keep working.
+All names are assigned once, kept in the front end's name store, and
+never change, so logs and scripts keep working. The store is the
+`NameStore` trait of `crates/mimid-agent-irc/src/name_store.rs` (bead
+mimid-wmdj.1.5): in process (`ExtNames`, the default) it is the
+record's `ext["irc"]`, the store's own `ext["irc"]["systemShown"]` and
+the agent's push tables, as before the trait; out of process
+(`names_db::DbNames`) it is the IRC process's own `irc.sqlite`, whose
+records come from the agent without `ext`. Names belong to one instance
+(decision mimid-1wgh.266): two instances name independently, each in
+its own store.
 
 - **Casemapping**: `CASEMAPPING=ascii`, folding exactly ASCII.
 - **Nicks**: from the user URI `mimi://<domain>/u/<local>`, never from a
@@ -1222,7 +1231,7 @@ never change, so logs and scripts keep working.
   labels agree, and so does a URI whose nick a kept record already
   claims, and the second is hashed again — so which user holds the nick depends
   on who arrived first, and that order can differ between runs, since a
-  kept `ext["irc"]["nick"]` is given again when it is malformed or was
+  kept nick is given again when it is malformed or was
   taken first. That reassignment happens only at startup, inside the
   load, before any connection exists. So the one case where a nick
   changes meaning is exactly the one an in-memory stamp cannot report:
@@ -2535,8 +2544,8 @@ Added on 2026-11-20:
       answers, the first one recorded, which is also the room a PRIVMSG
       to the nick writes in. Every other one is a channel, named after
       the nick (`#bob-b`, with the collision suffix if taken) or, if it
-      was joined by JOIN of its invite's name, that name; kept in
-      `ext["irc"]["channel"]` like any channel name, so a restart shows
+      was joined by JOIN of its invite's name, that name; kept in the
+      name store like any channel name, so a restart shows
       the same. Its JOIN is followed by a server NOTICE to the channel
       naming the hub of each room. PART of it tries to leave, which
       room-policy-04 §5 refuses. If the first room stops being active
@@ -2544,7 +2553,8 @@ Added on 2026-11-20:
       start. INVENTED, NOT FROM SPEC.
     - **Closing** (option B). `PART <nick>` hides the query: the room
       and the user's devices stay, nothing is sent, and the time is kept
-      in the room's `ext["irc"]["hiddenAt"]` (INVENTED, NOT FROM SPEC).
+      in the name store, in process the room's `ext["irc"]["hiddenAt"]`
+      (INVENTED, NOT FROM SPEC).
       chathistory `TARGETS` (§7.33) leaves a hidden query out until a
       message newer than that; live messages are shown as always, which
       is what "the next message brings it back" means on IRC. Goguma's
