@@ -9,7 +9,8 @@
 //! and merges them (§4.2, §6.3); [`apply`] applies what the merge took to
 //! the records, as the user's own action would, without sending it back
 //! (§5.3). [`queue`] takes this device's own changes to the self room
-//! (§5.3, §6.2).
+//! (§5.3, §6.2). [`own_leaves`] tells the user of a leaf of their own that
+//! may not write under did:webvh (§8.1).
 //!
 //! # Limitations
 //!
@@ -19,5 +20,6 @@
 pub mod apply;
 pub mod codec;
 pub mod merge;
+pub mod own_leaves;
 pub mod queue;
 pub mod receive;

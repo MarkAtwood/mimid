@@ -346,15 +346,18 @@ fn notice_hint(kind: &record::NoticeKind) -> Option<String> {
         NoticeKind::CertificateUnverified { .. } => {
             format!("To list a contact's devices with their fingerprints, {HERE} identity <user>")
         }
-        // The store's text names the IRC line, the user's own (`devices`)
+        // The store's text names the IRC line, the user's own (`devices`,
+        // for a new device of theirs and for one without their SCID)
         // or the contact's (`identity`); `devices <user>` serves both
         // here: the user's own devices with the id that forget-device
         // takes, a contact's with the line that verifies each.
-        NoticeKind::NewDevice { user, .. } => format!(
-            "The line above is for IRC. To see the devices and their fingerprints, {HERE} \
+        NoticeKind::NewDevice { user, .. } | NoticeKind::OwnIdentityChanged { user, .. } => {
+            format!(
+                "The line above is for IRC. To see the devices and their fingerprints, {HERE} \
              devices {}",
-            who(user)
-        ),
+                who(user)
+            )
+        }
         NoticeKind::IdentityAccepted {
             user,
             scid: Some(_),
@@ -1045,15 +1048,27 @@ mod tests {
                     user: ALICE.into(),
                     client: "C1".into(),
                     fingerprint: Some(FINGERPRINT.into()),
+                    devices: None,
                 },
                 vec![format!("devices {ADDRESS}")],
             ),
             (
-                notice::new_device_notice(ALICE, Some(FINGERPRINT), true),
+                notice::own_new_device_notice(Some(FINGERPRINT), 2),
                 NoticeKind::NewDevice {
                     user: ALICE.into(),
                     client: "C1".into(),
                     fingerprint: Some(FINGERPRINT.into()),
+                    devices: Some(2),
+                },
+                vec![format!("devices {ADDRESS}")],
+            ),
+            (
+                notice::own_identity_notice("QmOwn", None, Some(FINGERPRINT)),
+                NoticeKind::OwnIdentityChanged {
+                    user: ALICE.into(),
+                    client: "C1".into(),
+                    scid: "QmOwn".into(),
+                    presented: None,
                 },
                 vec![format!("devices {ADDRESS}")],
             ),

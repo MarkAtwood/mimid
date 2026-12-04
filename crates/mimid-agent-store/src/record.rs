@@ -602,6 +602,12 @@ pub enum NoticeKind {
         /// Its fingerprint ([`Client::fingerprint`]), if it has one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fingerprint: Option<String>,
+        /// For one of the user's own: how many devices of the user's are
+        /// leaves of the rooms this device is in, it and this device
+        /// included, when the notice was made (docs/design/self-room.md
+        /// §8.2; decision mimid-1wgh.249). `None` for a contact's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        devices: Option<u32>,
     },
     /// The user accepted a contact's changed did:webvh identity
     /// ([`crate::Store::accept_identity`]; docs/design/identity-trust.md
@@ -647,6 +653,24 @@ pub enum NoticeKind {
     /// Chat ([`crate::service`]; bead mimid-7n7n.31; decision
     /// mimid-1wgh.222). INVENTED, NOT FROM SPEC.
     CommandAnswer,
+    /// A leaf of the user's own in their self room does not carry this
+    /// device's did:webvh SCID, so its operations on the user's shared
+    /// state are ignored (docs/design/self-room.md §8.1; decision
+    /// mimid-1wgh.249): the downgrade notice of
+    /// [`NoticeKind::IdentityChanged`], for the user's own account.
+    /// INVENTED, NOT FROM SPEC.
+    #[serde(rename_all = "camelCase")]
+    OwnIdentityChanged {
+        /// The user's own URI, normalized.
+        user: String,
+        /// The device's [`Client`] key.
+        client: Key,
+        /// This device's SCID.
+        scid: String,
+        /// The SCID the leaf presents, or `None` for another credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presented: Option<String>,
+    },
     /// Self-state entries from the user's other devices were refused
     /// because the self-state table is full and none of it can be evicted
     /// ([`crate::self_state::apply`]; decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
@@ -699,6 +723,7 @@ impl NoticeKind {
             | Self::IdentityAccepted { .. }
             | Self::VerificationChanged { .. }
             | Self::CommandAnswer
+            | Self::OwnIdentityChanged { .. }
             | Self::SelfStateFull => true,
         }
     }

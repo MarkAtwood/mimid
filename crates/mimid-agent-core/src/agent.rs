@@ -4353,11 +4353,7 @@ impl Agent {
             None => member.leaves(&self.identity).into(),
         };
         let facts = crate::self_room::Facts::of(member, &leaves);
-        Ok(crate::self_room::recognize(
-            &facts,
-            self.me.as_bytes(),
-            self.did_webvh_scid(),
-        ))
+        Ok(crate::self_room::recognize(&facts, self.me.as_bytes()))
     }
 
     /// Whether `room` is this user's self room: [`Agent::self_room_check`]

@@ -15,20 +15,38 @@
 //!    `canOpenJoin`, `canJoinIfPreauthorized`, `canUseJoinCode`,
 //!    `canRemoveSelf` or a room-policy-04 §8.1.3 role change
 //!    (`canChangeUserRole`, `canChangeOwnRole`, `canBan`, `canUnban`);
-//! 4. every leaf's credential names the user, and, when this device has a
-//!    `did_webvh` credential, carries its SCID (self-room.md §8.1).
+//! 4. every leaf's credential names the user.
 //!
 //! User URIs are compared byte for byte, as MLS credentials and the
 //! participant list are everywhere ([`crate::uri::normalized_uri`];
-//! decision mimid-1wgh.243 item 4).
+//! decision mimid-1wgh.243 item 4). A leaf is compared by the user its
+//! credential names ([`Leaf::identity`]: a BasicCredential's identity, a
+//! `did_webvh` credential's user URI), not by its credential's bytes, so
+//! that per-device BasicCredential identities naming one user (bead
+//! mimid-4lp4.1) can pass (self-room.md §8.3).
+//!
+//! # Who may write
+//!
+//! Under did:webvh, self-room.md §8.1 also asks every leaf of the self
+//! room to carry this device's SCID. A leaf that does not (a
+//! BasicCredential leaf naming the user, or another SCID) does not make
+//! the room an ordinary one: its operations are ignored
+//! ([`leaf_may_write`]) and the user is told, while the room stays the
+//! self room, hidden from front ends, and keeps taking operations from
+//! the user's other leaves (decision mimid-1wgh.249, which reconciles
+//! self-room.md §8.1 with decision mimid-1wgh.243 item 5). With a
+//! BasicCredential every leaf that names the user may write.
 //!
 //! # Limitations
 //!
 //! - The check reads the room's state now. A room that passes may fail
 //!   later, when a leaf or a policy change breaks a condition; a caller
 //!   checks again at each epoch.
-//! - Condition 4 compares the identity a leaf's credential carries, not
-//!   the user a `did_webvh` leaf's DID document names (bead mimid-4lp4.1).
+//! - Under did:webvh a leaf without this device's SCID can still read
+//!   what this device sends to the self room while it is a leaf, as it
+//!   can read every other room the user is in; removing it is the
+//!   user's (`forget-device`), which its notice says (decision
+//!   mimid-1wgh.249).
 //!
 //! [`HostOptions::self_room`]: crate::HostOptions::self_room
 
@@ -38,6 +56,8 @@ use mimi_protocol::component_id::{MIMID_SELF_ROOM, PARTICIPANT_LIST};
 use mimi_protocol::{MimidSelfRoom, ParticipantListData};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{BaseRoomPolicy, Capability, RoleData};
+
+use crate::binding::SenderBinding;
 
 /// The capabilities no role of a self room may hold (condition 3;
 /// self-room.md §3.2): each would let the room gain a user, lose its one
@@ -86,8 +106,7 @@ pub enum NotSelfRoom {
         /// The capability.
         capability: Capability,
     },
-    /// Condition 4: a leaf's credential names another user, or, under
-    /// `did_webvh`, does not carry this device's SCID.
+    /// Condition 4: a leaf's credential names another user.
     #[error("leaf {0} is not this user's")]
     Leaf(u32),
 }
@@ -108,10 +127,8 @@ pub(crate) struct Facts<'a> {
 pub(crate) struct LeafFacts<'a> {
     /// The leaf index.
     pub leaf: u32,
-    /// The identity its credential carries.
-    pub identity: &'a [u8],
-    /// The SCID of a `did_webvh` leaf.
-    pub scid: Option<&'a str>,
+    /// The user its credential names ([`Leaf::identity`]).
+    pub user: &'a [u8],
 }
 
 impl<'a> Facts<'a> {
@@ -127,27 +144,21 @@ impl<'a> Facts<'a> {
                 .iter()
                 .map(|leaf| LeafFacts {
                     leaf: leaf.leaf,
-                    identity: &leaf.identity,
-                    scid: leaf.scid.as_deref(),
+                    user: &leaf.identity,
                 })
                 .collect(),
         }
     }
 }
 
-/// Whether the room `facts` describes is the self room of the user `me`,
-/// on a device whose `did_webvh` credential has SCID `own_scid` (`None`
-/// for a BasicCredential device): `Ok` if all four conditions of the
-/// module hold, else the first that fails.
+/// Whether the room `facts` describes is the self room of the user `me`:
+/// `Ok` if all four conditions of the module hold, else the first that
+/// fails.
 ///
 /// # Errors
 ///
 /// The [`NotSelfRoom`] condition the room fails.
-pub(crate) fn recognize(
-    facts: &Facts<'_>,
-    me: &[u8],
-    own_scid: Option<&str>,
-) -> Result<(), NotSelfRoom> {
+pub(crate) fn recognize(facts: &Facts<'_>, me: &[u8]) -> Result<(), NotSelfRoom> {
     // 1. The marker, in a version this device knows.
     let marker = facts
         .marker
@@ -192,15 +203,41 @@ pub(crate) fn recognize(
         }
     }
 
-    // 4. Every leaf is this user's, with this device's SCID under
-    // did:webvh (self-room.md §8.1).
-    for leaf in &facts.leaves {
-        let scid_ok = own_scid.is_none_or(|own| leaf.scid == Some(own));
-        if leaf.identity != me || !scid_ok {
-            return Err(NotSelfRoom::Leaf(leaf.leaf));
-        }
+    // 4. Every leaf names this user (self-room.md §8.3: the user, not the
+    // credential's bytes). §8.1's SCID rule is leaf_may_write's.
+    if let Some(leaf) = facts.leaves.iter().find(|leaf| leaf.user != me) {
+        return Err(NotSelfRoom::Leaf(leaf.leaf));
     }
     Ok(())
+}
+
+/// Whether a leaf of the user's own, bound as `binding`, may change the
+/// user's shared state through the self room, on a device whose
+/// `did_webvh` credential has SCID `own_scid` (`None` for a
+/// BasicCredential device): under did:webvh only a `did_webvh` leaf of
+/// that SCID may; with a BasicCredential any leaf naming the user may
+/// (self-room.md §6.3, §8.1; decision mimid-1wgh.249). An operation from
+/// a leaf that may not is dropped unmerged and changes nothing.
+///
+/// The caller has checked that the leaf names the user. `binding` is the
+/// leaf's [`SenderBinding`] as the agent computed it; for a message, the
+/// one its sender had when it was decrypted
+/// ([`crate::ReceivedMessage::sender_binding`]).
+#[must_use]
+pub fn leaf_may_write(own_scid: Option<&str>, binding: &SenderBinding) -> bool {
+    let Some(own) = own_scid else {
+        return true;
+    };
+    match binding {
+        SenderBinding::DidWebvh { scid, .. } => scid == own,
+        // The user's own leaves are never bound against a pin
+        // (crate::binding's Limitations), so this is not met for them;
+        // its SCID is read all the same.
+        SenderBinding::DidWebvhChanged {
+            scid: Some(scid), ..
+        } => scid == own,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -297,12 +334,8 @@ mod tests {
         list
     }
 
-    fn leaf<'a>(leaf: u32, identity: &'a [u8], scid: Option<&'a str>) -> LeafFacts<'a> {
-        LeafFacts {
-            leaf,
-            identity,
-            scid,
-        }
+    fn leaf(leaf: u32, user: &[u8]) -> LeafFacts<'_> {
+        LeafFacts { leaf, user }
     }
 
     /// A self room's data, owned, so a case can change one part.
@@ -321,11 +354,11 @@ mod tests {
                 participants: Some(participant_list(&[ME])),
                 base: Some(base_room_policy(Some(1))),
                 roles: Some(roles_list(&[])),
-                leaves: vec![leaf(0, ME, None), leaf(1, ME, None)],
+                leaves: vec![leaf(0, ME), leaf(1, ME)],
             }
         }
 
-        fn check(&self, own_scid: Option<&str>) -> Result<(), NotSelfRoom> {
+        fn check(&self) -> Result<(), NotSelfRoom> {
             let facts = Facts {
                 marker: self.marker.as_deref(),
                 participant_list: self.participants.as_deref(),
@@ -333,13 +366,13 @@ mod tests {
                 roles_list: self.roles.as_deref(),
                 leaves: self.leaves.clone(),
             };
-            recognize(&facts, ME, own_scid)
+            recognize(&facts, ME)
         }
     }
 
     #[test]
     fn a_self_room_is_recognized() {
-        assert_eq!(Room::self_room().check(None), Ok(()));
+        assert_eq!(Room::self_room().check(), Ok(()));
     }
 
     /// The fixtures are the bytes the agent itself writes, so the cases
@@ -377,16 +410,16 @@ mod tests {
     fn a_one_user_room_without_the_marker_is_not_the_self_room() {
         let mut room = Room::self_room();
         room.marker = None;
-        assert_eq!(room.check(None), Err(NotSelfRoom::NoMarker));
+        assert_eq!(room.check(), Err(NotSelfRoom::NoMarker));
     }
 
     #[test]
     fn a_marker_of_an_unknown_version_is_not_known() {
         let mut room = Room::self_room();
         room.marker = Some(vec![0x02]);
-        assert_eq!(room.check(None), Err(NotSelfRoom::UnknownVersion(2)));
+        assert_eq!(room.check(), Err(NotSelfRoom::UnknownVersion(2)));
         room.marker = Some(vec![0x00]);
-        assert_eq!(room.check(None), Err(NotSelfRoom::UnknownVersion(0)));
+        assert_eq!(room.check(), Err(NotSelfRoom::UnknownVersion(0)));
     }
 
     #[test]
@@ -394,7 +427,7 @@ mod tests {
         let mut room = Room::self_room();
         for data in [&[][..], &[0x01, 0x00]] {
             room.marker = Some(data.to_vec());
-            assert_eq!(room.check(None), Err(NotSelfRoom::NoMarker), "{data:02x?}");
+            assert_eq!(room.check(), Err(NotSelfRoom::NoMarker), "{data:02x?}");
         }
     }
 
@@ -404,29 +437,29 @@ mod tests {
     fn a_room_with_the_marker_and_a_second_participant_is_not_the_self_room() {
         let mut room = Room::self_room();
         room.participants = Some(participant_list(&[ME, OTHER]));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
         room.participants = Some(participant_list(&[OTHER, ME]));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
     }
 
     #[test]
     fn a_room_of_another_user_alone_is_not_this_users_self_room() {
         let mut room = Room::self_room();
         room.participants = Some(participant_list(&[OTHER]));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
     }
 
     #[test]
     fn an_empty_absent_or_malformed_participant_list_fails() {
         let mut room = Room::self_room();
         room.participants = Some(participant_list(&[]));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
         room.participants = None;
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
         let mut trailing = participant_list(&[ME]);
         trailing.push(0x00);
         room.participants = Some(trailing);
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
     }
 
     #[test]
@@ -434,7 +467,7 @@ mod tests {
         // decision mimid-1wgh.243 item 4: byte for byte.
         let mut room = Room::self_room();
         room.participants = Some(participant_list(&[b"MIMI://A.EXAMPLE/u/me"]));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Participants));
+        assert_eq!(room.check(), Err(NotSelfRoom::Participants));
     }
 
     // --- Condition 3 ---
@@ -444,14 +477,10 @@ mod tests {
         let mut room = Room::self_room();
         for max_users in [None, Some(0), Some(2)] {
             room.base = Some(base_room_policy(max_users));
-            assert_eq!(
-                room.check(None),
-                Err(NotSelfRoom::MaxUsers),
-                "{max_users:?}"
-            );
+            assert_eq!(room.check(), Err(NotSelfRoom::MaxUsers), "{max_users:?}");
         }
         room.base = None;
-        assert_eq!(room.check(None), Err(NotSelfRoom::MaxUsers));
+        assert_eq!(room.check(), Err(NotSelfRoom::MaxUsers));
     }
 
     #[test]
@@ -471,7 +500,7 @@ mod tests {
             let mut room = Room::self_room();
             room.roles = Some(roles_list(&[wire]));
             assert_eq!(
-                room.check(None),
+                room.check(),
                 Err(NotSelfRoom::Capability {
                     role_index: 2,
                     capability
@@ -490,7 +519,7 @@ mod tests {
         .concat();
         room.roles = Some([vec![u8::try_from(roles.len()).unwrap()], roles].concat());
         assert_eq!(
-            room.check(None),
+            room.check(),
             Err(NotSelfRoom::Capability {
                 role_index: 1,
                 capability: Capability::CAN_ADD_PARTICIPANT
@@ -505,14 +534,14 @@ mod tests {
             [0x00, 0x01], // canRemoveParticipant
             [0x01, 0x02], // canCopyMessage
         ]));
-        assert_eq!(room.check(None), Ok(()));
+        assert_eq!(room.check(), Ok(()));
     }
 
     #[test]
     fn an_absent_roles_list_fails() {
         let mut room = Room::self_room();
         room.roles = None;
-        assert_eq!(room.check(None), Err(NotSelfRoom::NoRoles));
+        assert_eq!(room.check(), Err(NotSelfRoom::NoRoles));
     }
 
     // --- Condition 4 ---
@@ -520,23 +549,64 @@ mod tests {
     #[test]
     fn a_leaf_naming_another_user_fails() {
         let mut room = Room::self_room();
-        room.leaves.push(leaf(2, OTHER, None));
-        assert_eq!(room.check(None), Err(NotSelfRoom::Leaf(2)));
+        room.leaves.push(leaf(2, OTHER));
+        assert_eq!(room.check(), Err(NotSelfRoom::Leaf(2)));
     }
 
     #[test]
-    fn under_did_webvh_every_leaf_carries_this_devices_scid() {
+    fn a_leaf_is_compared_by_the_user_it_names_byte_for_byte() {
+        // decision mimid-1wgh.243 item 4: no RFC 3986 normalization.
         let mut room = Room::self_room();
-        room.leaves = vec![leaf(0, ME, Some(SCID)), leaf(1, ME, Some(SCID))];
-        assert_eq!(room.check(Some(SCID)), Ok(()));
+        room.leaves.push(leaf(2, b"MIMI://A.EXAMPLE/u/me"));
+        assert_eq!(room.check(), Err(NotSelfRoom::Leaf(2)));
+    }
+
+    // --- Who may write (self-room.md §8.1; decision mimid-1wgh.249) ---
+
+    fn did_webvh(scid: &str) -> SenderBinding {
+        SenderBinding::DidWebvh {
+            scid: scid.to_owned(),
+            did: None,
+        }
+    }
+
+    #[test]
+    fn under_did_webvh_only_a_leaf_of_this_devices_scid_may_write() {
+        assert!(leaf_may_write(Some(SCID), &did_webvh(SCID)));
         // A BasicCredential leaf naming the user (self-room.md §8.1).
-        room.leaves.push(leaf(3, ME, None));
-        assert_eq!(room.check(Some(SCID)), Err(NotSelfRoom::Leaf(3)));
+        assert!(!leaf_may_write(Some(SCID), &SenderBinding::Basic));
         // Another SCID.
-        room.leaves.pop();
-        room.leaves.push(leaf(4, ME, Some("QmOtherScid")));
-        assert_eq!(room.check(Some(SCID)), Err(NotSelfRoom::Leaf(4)));
-        // A BasicCredential device does not ask for a SCID.
-        assert_eq!(room.check(None), Ok(()));
+        assert!(!leaf_may_write(Some(SCID), &did_webvh("QmOtherScid")));
+        assert!(!leaf_may_write(
+            Some(SCID),
+            &SenderBinding::DidWebvhChanged {
+                scid: None,
+                pinned: SCID.to_owned()
+            }
+        ));
+        assert!(!leaf_may_write(
+            Some(SCID),
+            &SenderBinding::DidWebvhChanged {
+                scid: Some("QmOtherScid".to_owned()),
+                pinned: SCID.to_owned()
+            }
+        ));
+        assert!(!leaf_may_write(
+            Some(SCID),
+            &SenderBinding::X509 {
+                certificate: "00".to_owned()
+            }
+        ));
+    }
+
+    #[test]
+    fn with_a_basic_credential_every_leaf_naming_the_user_may_write() {
+        for binding in [
+            SenderBinding::Basic,
+            did_webvh(SCID),
+            did_webvh("QmOtherScid"),
+        ] {
+            assert!(leaf_may_write(None, &binding), "{binding:?}");
+        }
     }
 }

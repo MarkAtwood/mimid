@@ -131,7 +131,8 @@ use crate::change::Change;
 use crate::convert::{MessageRef, message_ref, sender_msg_id, topic_id};
 use crate::notice::{
     certificate_notice, certificate_notice_ref, identity_notice, lost_notice, lost_notice_ref,
-    new_device_notice, new_device_notice_ref, notice_ref, removal_notice, removal_notice_ref,
+    new_device_notice, new_device_notice_ref, notice_ref, own_new_device_notice, removal_notice,
+    removal_notice_ref,
 };
 use crate::record::{
     Call, Client, Delivery, Key, Message, NoticeKind, Octets, Participant, Person, Reaction, Reply,
@@ -1002,8 +1003,8 @@ impl Store {
             // message ID, so it is not stored twice.
             // The self room's messages go to the self-state path, never
             // to a record (crate::self_state::receive).
-            Event::Message(message) | Event::Sent(message)
-                if self.take_self_room_message(agent, &message) => {}
+            Event::Message(message) if self.take_self_room_message(agent, &message, false) => {}
+            Event::Sent(message) if self.take_self_room_message(agent, &message, true) => {}
             Event::Message(message) => {
                 self.store_message(agent, *message, false, prefetched, report, changes)
                     .await;
@@ -1396,6 +1397,7 @@ impl Store {
             }
         }
         self.record_clients(agent, &leaves, changes);
+        self.check_self_room_leaves(agent, &leaves, changes);
     }
 
     /// Upserts a [`crate::record::Client`] for each key of `leaves` (the
@@ -1413,7 +1415,9 @@ impl Store {
     /// - for the user's own, whatever its binding, `did_webvh` included,
     ///   if the user had one before this pass: a provider can mint a
     ///   leaf for its own user as for anyone, and a controller key can
-    ///   be stolen;
+    ///   be stolen. It says how many devices of the user's are leaves
+    ///   of this pass's rooms, this device included
+    ///   (docs/design/self-room.md §8.2; decision mimid-1wgh.249);
     /// - never for this device's own key, nor for a person's first
     ///   devices, the ones seen in the pass that makes their first
     ///   record: there is nothing yet to differ from.
@@ -1492,6 +1496,10 @@ impl Store {
                 (key, digits)
             })
             .collect();
+        // How many devices the user has in this pass's rooms, this one
+        // included (docs/design/self-room.md §8.2).
+        let own_devices =
+            u32::try_from(seen.values().filter(|s| s.user == me).count()).unwrap_or(u32::MAX);
         let now = now_ms();
         let mut due: Vec<Due> = Vec::new();
         {
@@ -1555,6 +1563,7 @@ impl Store {
                 user: notice.user.clone(),
                 client: notice.client,
                 fingerprint: notice.fingerprint.clone(),
+                devices: notice.own.then_some(own_devices),
             };
             // The user's own notice names no one, so it makes no person
             // record of the user.
@@ -1566,7 +1575,13 @@ impl Store {
                 reference,
                 kind,
                 changes,
-                |name| new_device_notice(name, fingerprint.as_deref(), own),
+                |name| {
+                    if own {
+                        own_new_device_notice(fingerprint.as_deref(), own_devices)
+                    } else {
+                        new_device_notice(name, fingerprint.as_deref(), false)
+                    }
+                },
             );
         }
     }

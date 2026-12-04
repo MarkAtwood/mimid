@@ -28,10 +28,15 @@
 //!   depend on order (§4.3, §5; decision mimid-1wgh.246). Folding the
 //!   other room into the picked one is plan step 8 (bead
 //!   mimid-7n7n.23.8).
-//! - The sender's leaf is judged as recognition judged the room's leaves
-//!   at its current epoch, not at the epoch the message was sent in.
+//! - Whether the room is a self room is judged at its current epoch, not
+//!   at the epoch the message was sent in. Whether its sender may write
+//!   (under did:webvh, its leaf carries this device's SCID:
+//!   `mimid_agent_core::self_room::leaf_may_write`; self-room.md §8.1,
+//!   decision mimid-1wgh.249) is judged by the sender's binding when the
+//!   message was decrypted.
 
 use mimi_content::Part;
+use mimid_agent_core::self_room::leaf_may_write;
 use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{Agent, ReceivedMessage};
 
@@ -43,8 +48,14 @@ impl Store {
     /// returns whether it did: then the caller makes no record of it. A
     /// self-state body from the user is merged into the self-state table
     /// and applied to the records when the agent has `[self_room]
-    /// enabled`; anything else is dropped.
-    pub(crate) fn take_self_room_message(&self, agent: &Agent, message: &ReceivedMessage) -> bool {
+    /// enabled`, if its leaf may write; anything else is dropped.
+    /// `sent_here`: this device sent it (`Event::Sent`).
+    pub(crate) fn take_self_room_message(
+        &self,
+        agent: &Agent,
+        message: &ReceivedMessage,
+        sent_here: bool,
+    ) -> bool {
         if !agent.is_self_room(&message.room).unwrap_or(false) {
             return false;
         }
@@ -53,6 +64,19 @@ impl Store {
         // authenticated.
         if normalized_uri(&message.sender) != normalized_uri(&self.user) {
             dropped("sender_not_user");
+            return true;
+        }
+        // §8.1: under did:webvh, only from a leaf of this device's SCID
+        // (decision mimid-1wgh.249). This device's own leaf is one. A
+        // received message with no binding (journaled before bindings
+        // were kept) is not taken under did:webvh: fail closed.
+        let may_write = sent_here
+            || match &message.sender_binding {
+                Some(binding) => leaf_may_write(agent.did_webvh_scid(), binding),
+                None => agent.did_webvh_scid().is_none(),
+            };
+        if !may_write {
+            dropped("leaf_may_not_write");
             return true;
         }
         if !agent.self_room_enabled() {

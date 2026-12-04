@@ -255,11 +255,13 @@ A device takes a room for its self room only if all of these hold:
 1. the GroupContext has `MIMID_SELF_ROOM` with a version it knows;
 2. the participant list is exactly one entry, its own user URI;
 3. `max_users` is 1 and no role holds a capability of the list in §3.2;
-4. every leaf's credential names its own user (and, under did:webvh,
-   carries its own SCID: §8.1).
+4. every leaf's credential names its own user.
 
 A room that fails any of these is an ordinary room, or no room at all.
 An operation found anywhere other than the self room is ignored (§6.3).
+Under did:webvh a leaf must also carry the device's own SCID to write,
+but a leaf that does not leaves the room the self room (§8.1; decision
+mimid-1wgh.249).
 
 ## 4. Lifecycle
 
@@ -611,8 +613,9 @@ to send it is step 8's.
 
 ### 6.3 Where operations are accepted
 
-Only from the room §3.4 recognizes, and only from a leaf that passes
-§3.4 item 4. The same body in any other room is an ordinary message
+Only from the room §3.4 recognizes, only from a leaf that names the
+user, and under did:webvh only from a leaf that carries this device's
+SCID (§8.1). The same body in any other room is an ordinary message
 whose body this device cannot render, and the store skips it as it
 skips any message with neither text nor attachments
 (crates/mimid-agent-jmap/src/lib.rs:255-259). A peer who sends one in a
@@ -683,10 +686,28 @@ rules). In the self room, a device requires every leaf to present a
 did_webvh credential with its own SCID
 (`Agent::did_webvh_scid`, crates/mimid-agent-core/src/agent.rs:1077-1079).
 A leaf that does not (a BasicCredential leaf naming the user, or another
-SCID) makes the room fail §3.4 item 4 while it is there. Operations from
-it are ignored, and the device raises the downgrade notice it already
-raises for a contact (crates/mimid-agent-store/src/notice.rs:164-181),
-naming the user's own account.
+SCID) may not write: operations from it are ignored, and the device
+raises the downgrade notice it already raises for a contact, naming the
+user's own account.
+
+Built (bead mimid-7n7n.23.10; decision mimid-1wgh.249, which reconciles
+this section with decision mimid-1wgh.243 item 5). Such a leaf does not
+make the room fail §3.4: the room stays the self room, hidden, and keeps
+taking operations from the user's other leaves. Had it failed §3.4, the
+room would have become an ordinary room while the leaf was there: the
+store would have made a Room record of it, which front ends show and
+which stays after the leaf leaves, and this device's next clean pass
+would have made a second self room (§4.1), all at the provider's word.
+`mimid_agent_core::self_room::leaf_may_write` is the rule, applied to
+the sender's binding when the message was decrypted
+(crates/mimid-agent-store/src/self_state/receive.rs). The notice is its
+own kind, `NoticeKind::OwnIdentityChanged`, once per device and SCID, in
+the system Chat (crates/mimid-agent-store/src/self_state/own_leaves.rs),
+so that front ends do not offer to accept the user's own identity as
+they do a contact's. Cost: while such a leaf is in the room it can read
+what this device sends there, as it can read every other room the user
+is in; removing it is the user's, with `forget-device`, which the notice
+names.
 
 The `did_webvh_heads` group rules (bead mimid-4lp4.3) apply to the self
 room as to any room. A device whose key the user's DID log revokes is
@@ -709,12 +730,26 @@ its own user joins the self room, with the device count, which a
 device the user did not add makes stand out. That notice serves both
 credentials; under did:webvh it is informational.
 
+Built (bead mimid-7n7n.23.10; decision mimid-1wgh.249) as the
+identity-trust new-device notice (`NoticeKind::NewDevice`, decision
+mimid-1wgh.209), which every new device of the user's own already
+raises, once per device, in whichever of the user's rooms it is first
+seen. For the user's own it now carries `devices`, how many devices of
+the user's are leaves of the rooms this device is in, this one
+included, and its text ends with the count.
+
 ### 8.3 Per-device BasicCredential identities
 
 Bead mimid-4lp4.1 (open, deferred) would give each device a distinct
 BasicCredential identity that still names its user. §3.4 item 4 then
 compares the user a leaf names, not the raw identity, as every other
 check will have to.
+
+Built (bead mimid-7n7n.23.10): recognition compares the user a leaf's
+credential names (`mimi_mls::member::Leaf::identity`, a did_webvh
+leaf's user URI or a BasicCredential's identity), byte for byte
+(decision mimid-1wgh.243 item 4). Until mimid-4lp4.1 says how a
+per-device identity names its user, that is the identity itself.
 
 ## 9. Migration
 

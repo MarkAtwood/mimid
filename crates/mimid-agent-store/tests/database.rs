@@ -197,6 +197,7 @@ fn state() -> State {
         user: ALICE.to_owned(),
         client: "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
         fingerprint: Some("0".repeat(30)),
+        devices: Some(2),
     });
     for m in [first, unknown, gone_room, notice, device] {
         state.insert_message(m);
