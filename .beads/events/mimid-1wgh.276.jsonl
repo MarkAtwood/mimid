@@ -1,3 +1,5 @@
 {"id":"01a24208-be12-7588-9c47-d688cd1d5a81","issue_id":"mimid-1wgh.276","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-04T17:09:58.930363253Z"}
 {"id":"01a24208-be16-778f-8c41-f4c99cb24ee6","issue_id":"mimid-1wgh.276","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-04T17:09:58.934495894Z"}
 {"id":"01a24208-be1a-7a16-be1a-8b985f9a9c80","issue_id":"mimid-1wgh.276","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: agent","created_at":"2026-12-04T17:09:58.938661553Z"}
+{"id":"01a242ec-4928-7b59-8524-292db70bfa86","issue_id":"mimid-1wgh.276","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-04T21:18:31.208744553Z"}
+{"id":"01a242ec-49fa-7c69-affa-e5de4dbdab97","issue_id":"mimid-1wgh.276","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Reviewed and accepted by Mark 2026-12-04.","created_at":"2026-12-04T21:18:31.418814038Z"}
