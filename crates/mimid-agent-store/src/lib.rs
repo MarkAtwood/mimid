@@ -101,6 +101,7 @@
 pub mod action;
 pub mod api;
 pub mod blobs;
+pub mod catalogue;
 mod change;
 pub mod content;
 pub mod convert;
