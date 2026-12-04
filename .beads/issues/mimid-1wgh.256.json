@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.256",
+  "title": "Self room migration: the name-replaced notice, where it goes and how it fires once",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §9; decision mimid-1wgh.238 (\"the device whose name lost raises one notice, once, saying which name replaced which\"); decision mimid-1wgh.202 (where a notice goes); bead mimid-7n7n.23.11. Chosen by the step-11 agent; NOT reviewed by Mark.\n\n1. WHERE. Account-level, in the system Chat (NoticeKind::NameReplaced, is_account_level true), keyed without a room. Readings: (a) in a room shared with that contact; rejected: a contact's name is the same in every room, there may be no such room, and the self room is hidden from every front end. (b) the system Chat. CHOSEN, as the other notices about a person (.202 B). IRC shows it as a NOTICE from *mimid.\n\n2. WHO IS THE LOSER, AND HOW A DEVICE KNOWS. A device that migrated a named contact keeps that name (State::self_room_migration.names) and the MessageIds of its migration messages until each name's echo comes. Its own echo, merged, marks the name as answered. The first later contact entry for that user from another message decides: if it is present with a different name, and this device's record still shows the migrated name (the user did not rename it here meanwhile), this device's name lost and the notice is raised; in every case the name is then dropped, so the notice is raised at most once per contact. An entry merged before this device's own echo is older than it in hub order and loses to it; it raises nothing.\n\n3. ONCE, AND REPLAYS. The name is dropped from the meta row selfRoomMigration in the same save that stores the notice and acknowledges the delivery: a delivery replayed after a crash before that save raises it again, once; after it, the name is gone. The notice's key is SHA-256 over a label, the user (normalized), the old and the new name, so the same event stored twice is stored once (notice_stored). A snapshot or resync carrying the winning entry again is stale in the merge and is not applied.\n\n4. NOT RAISED for a name that only arrived (a contact this device had no name for, or first learned from a snapshot): no migrated name exists for it. Not for a forget (Contact absent) or a name cleared on another device: the name is dropped silently.\n\nCOST. A device whose migrated name never meets another device's entry keeps it; a rename made on another device much later, while this device still shows the migrated name, then raises the notice, naming that rename as the replacement. The detection misses a loss decided before this device's own echo is merged (a later version accepted earlier in hub order).\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T02:16:16.318934507Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T02:16:16.318934507Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.256",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T02:16:16.393960016Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
