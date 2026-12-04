@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.282",
   "title": "ChatContact trust summary with no device listed: rule 3 only for a verified contact, rule 5 needs a device",
   "description": "draft-atwood-jmap-chat-00 §ChatContact `trust` (jmap-chat-spec 026bcc0) gives the contact's summary as the first of six rules over its devices' Trust values. Two of them are ambiguous when the contact has no device listed now (all left, or none seen yet while a code exists):\n\n- rule 3, \"`verified` when every device is `verified`\": vacuously true for an empty `devices`;\n- rule 5, \"`providerVouched` when the contact's provider ... vouches for the contact's devices and the owner has compared nothing\": vacuously true too.\n\nReadings:\n(a) vacuous truth: an empty `devices` is `verified` by rule 3 whatever the owner did;\n(b) neither rule applies to an empty `devices`;\n(c) rule 3 applies to an empty `devices` only when the owner verified the contact (`verified` true); rule 5 needs at least one device.\n\nCHOSEN (c). Why: crate-jmap 81464b8e's reference `MemoryBackend` (`apply_contact_verification`) recomputes the summary on every ChatContact update, mimid's projection writes included, as `all devices verified \u0026\u0026 (devices non-empty || contact verified)`; any other reading for rule 3 would have the projection and the backend overwrite each other. For rule 5 the backend keeps the stored value, so mimid chooses: a provider vouching for no device vouches for nothing, and rule 6 (`unverified`) says that. A contact the owner verified by code whose devices all left stays `verified`, which is what the code covers (\"now or later\").\n\nBuilt in mimid-agent-jmap `trust::summary` (bead mimid-7n7n.10.9), with a unit test per rule.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T17:16:37.850578924Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T17:16:37.850578924Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T21:19:59.917481702Z",
+  "closed_at": "2026-12-04T21:19:59.917481702Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.282",
