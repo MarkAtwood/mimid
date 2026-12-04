@@ -320,6 +320,18 @@ impl IrcFrontEnd {
         self.tls.as_ref().map(|(_, addr, _)| *addr)
     }
 
+    /// The connection to the agent of a front end made by
+    /// [`IrcFrontEnd::connect`], for the requests a program around it
+    /// sends itself (the `mimid-irc` program's `PeerIdentify`, decision
+    /// mimid-1wgh.270); `None` in the agent's process.
+    #[must_use]
+    pub fn agent_client(&self) -> Option<Client> {
+        match &self.shared.agent {
+            Agent::Remote(client) => Some(client.clone()),
+            Agent::InProcess { .. } => None,
+        }
+    }
+
     /// Switches on soju.im/webpush (docs/design/client-survey.md §10 S4;
     /// docs/design/agent-frontends.md §7.35) over `subscriptions`: in
     /// process the push tables of the agent's database, and for an

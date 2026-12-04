@@ -3,7 +3,9 @@
 //! and `Credentials`, and outside it over mimid-frontend-client against
 //! the same kind of daemon's front-end socket, its names in its own
 //! `irc.sqlite`. The same IRC scenario is run on both, and the client
-//! must see the same lines. Then, on the remote path only, what an IRC
+//! must see the same lines; and a third time through the `mimid-irc`
+//! program itself (bead mimid-wmdj.1.7), started from its own
+//! configuration file. Then, on the remote path only, what an IRC
 //! user sees while the agent is down (decisions mimid-1wgh.267 and
 //! mimid-1wgh.301), and the requests the protocol does not carry
 //! (decision mimid-1wgh.286).
@@ -51,8 +53,8 @@ const AGENT_GONE: &str = "mimid: the agent is not running";
 const AGENT_BACK: &str = "mimid: the agent is back";
 
 /// alice's daemon with `[irc]` in its process. Web Push off: the remote
-/// front end here is not given a push store (that is bead
-/// mimid-wmdj.1.7's program), and push adds a capability and `VAPID`.
+/// front end here is not given a push store, the program's is switched
+/// off ([`program_config`]), and push adds a capability and `VAPID`.
 fn in_process(server: &common::Server, dir: &Path) -> Config {
     let mut config = config(server, ALICE, dir, "never");
     config.irc = Some(IrcSetting {
@@ -187,10 +189,31 @@ async fn scenario(addr: SocketAddr, token: &str) -> Vec<Msg> {
     irc.seen.clone()
 }
 
-/// The same scenario in process and through the front-end socket gives
-/// the client the same lines.
+/// `mimid-irc`'s configuration file for `config`'s daemon, under `dir`,
+/// presenting the agent token: no Web Push, as [`in_process`] has it.
+fn program_config(config: &Config, dir: &Path) -> mimid_irc::config::Config {
+    let path = dir.join("mimid-irc.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "state_dir = \"{}\"\nsocket = \"{}\"\ncredential_file = \"{}\"\n\
+             [irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"{SERVER}\"\nwebpush = false\n",
+            dir.join("mimid-irc-state").display(),
+            config.state_dir.join(flow::SOCKET_NAME).display(),
+            config
+                .state_dir
+                .join(mimid_agent::token::TOKEN_FILE)
+                .display(),
+        ),
+    )
+    .unwrap();
+    mimid_irc::config::Config::load(&path).unwrap()
+}
+
+/// The same scenario in process, through the front-end socket and
+/// through the `mimid-irc` program gives the client the same lines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_client_sees_the_same_lines_in_and_out_of_process() {
+async fn the_client_sees_the_same_lines_in_and_out_of_process_and_through_mimid_irc() {
     let inside = {
         let dir = tempfile::tempdir().unwrap();
         let server = server(dir.path(), &[ALICE]).await;
@@ -227,7 +250,24 @@ async fn the_client_sees_the_same_lines_in_and_out_of_process() {
         alice.stop().await;
         lines
     };
-    let (inside, outside) = (shown(&inside), shown(&outside));
+    let program = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let started = mimid_irc::Program::start(&program_config(&config, dir.path()))
+            .await
+            .unwrap();
+        let addr = started.irc_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(started.serve(stopped));
+        let lines = scenario(addr, &alice.token()).await;
+        stop.send_replace(true);
+        task.await.unwrap();
+        alice.stop().await;
+        lines
+    };
+    let (inside, outside, program) = (shown(&inside), shown(&outside), shown(&program));
     assert!(
         inside.iter().any(|l| l.contains("JOIN")) && inside.len() > 20,
         "the scenario ran: {inside:#?}"
@@ -235,6 +275,10 @@ async fn the_client_sees_the_same_lines_in_and_out_of_process() {
     assert_eq!(
         inside, outside,
         "the client saw different lines in process and out of it"
+    );
+    assert_eq!(
+        inside, program,
+        "the client saw different lines in process and through mimid-irc"
     );
 }
 

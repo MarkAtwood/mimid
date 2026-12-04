@@ -140,7 +140,7 @@ The JMAP Chat front end. On by default.
 
 `listen` itself stays loopback only, because it is plaintext; `listen_tls` is how a client on another device reaches the endpoint. Its Session is its own: `apiUrl`, `uploadUrl`, `downloadUrl`, `eventSourceUrl` and the WebSocket URL all name the first `[tls] names` entry over `https:` (`wss:` for the socket), so a client is given URLs it can reach and whose certificate matches. With no configured name the address itself is used. One certificate serves every front end, each on its own port; there is no HTTP/2.
 
-With `[jmap] enabled = false` and no `[irc]`, the agent would serve nothing, and the configuration is refused.
+With `[jmap] enabled = false`, no `[irc]` and no `[frontend_socket]`, the agent would serve nothing, and the configuration is refused.
 
 #### `[jmap] vtc`: calls, and why it is off
 
@@ -185,6 +185,18 @@ Failed logins are never locked out, but after 5 failures from one address in 10 
 - `/msg *mimid devices` lists your own devices with their fingerprints, for a contact to compare.
 
 A message from a device that contradicts something starts with a mark: `[changed identity] ` (it breaks the identity pinned for its sender), `[certificate unverified] ` (its x509 chain does not validate) or `[unverified device] ` (you verified this person, and not this device). A client with `message-tags` also gets every received message's trust as the tag `reviewcommit.com/trust` (`changed`, `certificateUnverified`, `verified`, `unverified`, `pinned`, `certified` or `provider`). Both are what the message arrived with: verifying later does not change lines already shown, or history fetched again.
+
+### `[frontend_socket]`
+
+The front-end socket: the protocol between the agent and a front end that runs as its own program, such as [`mimid-irc`](#irc-out-of-the-agents-process-mimid-irc) (docs/design/agent-frontend-protocol.md). **Off by default.**
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Serve the protocol on the Unix socket `<state_dir>/frontend.sock`. |
+
+The socket is mode 0600 in a state directory the agent requires to be 0700, and a connection is let in only from a process of the agent's own uid that presents a credential in its hello: the agent token or an app password, checked and slowed on failure as every other login is. At most 8 front ends are connected at once, each must say its hello within 10 seconds, and each names an `instance`: a second connection with an instance already connected is refused. A socket left at the path by a killed agent is replaced at start; any other kind of file there stops the agent. The path, `state_dir` included, must fit in 107 octets (103 on macOS).
+
+The front end gets the records without anything another front end keeps in them, never sees the user's self room, and sends every write and every credential check to the agent. With `[tailnet] identity = true` it can ask the agent who a peer is (`PeerIdentify`), so the rules below apply to it too.
 
 ### `[tailnet]`
 
@@ -388,7 +400,60 @@ For the two loopback providers in [operating.md](operating.md#example-two-federa
 
 - **JMAP Chat**: the Session is at `http://127.0.0.1:<port>/.well-known/jmap`, with `Authorization: Bearer <credential>` or `Authorization: Basic <base64(any-username:credential)>`, where the credential is the agent token or an app password. With Basic the username is ignored: the agent serves one user, so the secret alone picks the credential, and that is what a "username and password" client (Pidgin-shaped, purple-mimi) needs. A `401` offers `Basic` back only to a request that used it, so a browser that sent a bearer token is not given its own login box. The request's `Host` must be `127.0.0.1:<port>`, `[::1]:<port>` or `localhost:<port>`; any other gets `421`. This blocks DNS rebinding.
 - **JMAP Chat over TLS**, with `[jmap] listen_tls`: the Session is at `https://<name>:<port>/.well-known/jmap`, where `<name>` is a `[tls] names` entry. The Host check takes those names and the listener's own address at that port, and the loopback names too; anything else is `421`. Failed credentials are slowed per source address exactly as IRC's are (see `[irc]` below).
-- **IRC**: connect to the `[irc]` `listen` address, or with TLS to `listen_tls`, and send a credential with SASL or `PASS`. With `[tailnet] identity = true`, a connection from a tailnet node the agent recognises needs no credential at all (see `[tailnet]`).
+- **IRC**: connect to the `[irc]` `listen` address, or with TLS to `listen_tls`, and send a credential with SASL or `PASS`. With `[tailnet] identity = true`, a connection from a tailnet node the agent recognises needs no credential at all (see `[tailnet]`). The same holds for a `mimid-irc` program's listeners (below).
+
+## IRC out of the agent's process: `mimid-irc`
+
+`mimid-irc` is the IRC front end as a program of its own. It serves IRC exactly as `[irc]` does, every line the same, but it reaches the agent over the front-end socket instead of running inside it. The agent's in-process `[irc]` stays the default; run `mimid-irc` when you want IRC restarted, upgraded or supervised apart from the agent, or a second IRC server with names of its own.
+
+```sh
+mimid-irc <mimid-irc.toml>
+```
+
+The agent needs `[frontend_socket] enabled = true`, and must be running when `mimid-irc` starts. After that the agent may stop and start again: IRC clients stay connected, are told `mimid: the agent is not running ...` and then `mimid: the agent is back`, read what the server last had, and have every write refused, not queued, in between. `mimid-irc` connects again after 1 second, doubling the wait to 30.
+
+Its configuration file is its own, TOML, with unknown keys refused:
+
+```toml
+state_dir = "/home/alice/.local/state/mimid-irc"
+socket = "/home/alice/.local/state/mimid-agent/frontend.sock"
+credential_file = "/home/alice/.local/state/mimid-agent/agent-token"
+instance = "mimid-irc"
+
+[irc]
+listen = "127.0.0.1:6667"
+listen_tls = "100.64.1.2:6697"
+server_name = "mimid.invalid"
+webpush = true
+
+[tls]
+cert = "/etc/ssl/chat/fullchain.pem"
+key = "/etc/ssl/chat/key.pem"
+
+[tailnet]
+identity = false
+recheck_s = 300
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `state_dir` | path | required | Its own state directory, made 0700; one open to group or others is refused. It holds `lock` and `irc.sqlite`. |
+| `socket` | path | required | The agent's front-end socket, `<agent state_dir>/frontend.sock`. |
+| `credential_file` | path | required | A file holding the credential `mimid-irc` presents to the agent: the agent token (the agent's own `agent-token` file, as above) or an app password. It must not be readable by group or others. It is read once, at start: after a token rotation or a revoked password, start `mimid-irc` again. |
+| `instance` | string, 1 to 64 octets | `"mimid-irc"` | The name `mimid-irc` gives the agent. The agent lets one connection of each instance in; a second `mimid-irc` with the same instance is refused (`busy`) after trying again for 7 seconds, which also covers a restart that reaches the agent before it has seen the old connection go. |
+| `[irc]` | table | the defaults | The keys and defaults of the agent's own [`[irc]`](#irc), so the table can be moved from one file to the other as it is. With `webpush`, the subscriptions and the VAPID key are kept in `irc.sqlite`, not in the agent's database: a phone registered with one IRC server is pushed by that one. |
+| `[tls]` | table | none | `cert` and `key`, PEM files: the certificate of `listen_tls`, needed by it. The agent's own `[tls]` (Tailscale, ACME or local CA) is not shared. |
+| `[tailnet]` | table | off | `identity` (default `false`): ask the agent who a peer is before any credential; the agent's `[tailnet]` decides, so it must be on there too. `recheck_s` (default 300, at least 10): how often an open session's node is asked about again. `tailnet deny` is refused from `mimid-irc`: deny a node from the agent's own `[irc]`, or remove it in the tailnet, and its `mimid-irc` sessions end at the next recheck. |
+
+Clients log in with the agent token or an app password, exactly as with `[irc]`: `mimid-irc` holds no credential table and asks the agent to check each one, so failed logins are slowed per source by the agent.
+
+`REHASH` (and SIGHUP) reads `mimid-irc`'s own file, never the agent's. Every setting in it was taken at start, so a change to any is named as needing a restart; what is put in use is the TLS certificate, read again from the `[tls]` files. A file that does not parse is `irc_config_reload_refused` (WARN), rate limited like the agent's own. SIGINT and SIGTERM stop it. The log is as the agent's (`RUST_LOG`, `MIMID_LOG_FORMAT`); there is no `[telemetry]`.
+
+`irc.sqlite` holds the nicks and their history, the channel names, closed queries, which system notices each login was shown, and the Web Push subscriptions with their VAPID key. Back it up with `mimid-irc` stopped. A second `mimid-irc` on the same `state_dir` refuses to start ("the state directory is in use by another mimid-irc"), as a second agent does on the agent's.
+
+**Running several.** The agent's in-process `[irc]` and any number of `mimid-irc` programs may run against one agent at once, each with its own `state_dir` and `instance`. They name people and rooms independently, each in its own store: the same room can be `#lobby` on one and `#lobby-x7q2` on another if their names were given in a different order, a query closed on one stays open on the other, and each shows the system notices its own logins have not seen. Give each its own `listen` port.
+
+What `mimid-irc` cannot do that `[irc]` can: send a call (`*mimid call`; send it from a JMAP client of the agent), show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list.
 
 ## Goguma
 
@@ -432,6 +497,7 @@ Everything is under `state_dir`:
 - `mimid.sqlite-wal` and `mimid.sqlite-shm` (mode 0600, SQLite's own): the database runs in a write-ahead log, so these sit beside it. A commit is written to the log first and copied into the database at a checkpoint SQLite schedules, which is also why a deleted message's text can stay on disk for a while after it is gone from the chat: it leaves the files at that checkpoint, and at the latest when the agent stops cleanly. Copy or back up the three together, with the agent stopped. A log left behind by a killed agent is recovered at the next start.
 - `agent-token` (mode 0600): the token for local clients.
 - `blobs/`: attachments, in plaintext.
+- `frontend.sock` (mode 0600), with `[frontend_socket]`: the front-end socket, removed when the agent stops.
 - `lock` (mode 0600, never deleted): while the agent runs it holds an exclusive lock on this file, so a second agent on the same directory (another `mimid-agent`, or purple-mimi pointed at it) refuses to start with "the state directory is in use by another agent" instead of corrupting the MLS state. Do not delete it while the agent runs.
 
 The agent also refuses to start when `token_file` holds another user's token: the server's Session names the token's user, and it must be `user_uri`.

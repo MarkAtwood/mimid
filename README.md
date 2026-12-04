@@ -76,6 +76,7 @@ Each crate documents its own limitations in the `# Limitations` section of its r
 | `mimid-agent-jmap` | JMAP Chat over `mimid-agent-core`: the user's rooms as Chats and Messages |
 | `mimid-agent-irc` | The IRC front end over `mimid-agent-store`: an IRC server, with no IRC library, giving each room a channel and each person a nick |
 | `mimid-agent` | The `mimid-agent` daemon: builds the plaintext store and runs the front ends over it, JMAP Chat (`[jmap]`) and IRC (`[irc]`), on loopback by default and, with `listen_tls`, over TLS on any address |
+| `mimid-irc` | The `mimid-irc` program: the IRC front end outside the agent's process, over its front-end socket, with its own configuration, state directory and certificate ([docs/agent.md](docs/agent.md#irc-out-of-the-agents-process-mimid-irc)) |
 
 The `mimi-*` crates, `mls-didwebvh` and `mimid-live` are synchronous and do no I/O. The admin CLI is `mimid admin` ([docs/operating.md](docs/operating.md#the-admin-commands)). mimid ships no UI of its own.
 

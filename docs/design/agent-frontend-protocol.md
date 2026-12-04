@@ -655,7 +655,26 @@ since superseded by decision mimid-1wgh.177).
    when the agent cannot do a request, and how IRC answers what the
    protocol does not carry (a call, the user's own DID), is decision
    mimid-1wgh.301; a test runs one scenario on both paths and requires
-   the same lines. The `mimid-irc` program is bead mimid-wmdj.1.7.
+   the same lines. Then the program (bead mimid-wmdj.1.7; decision
+   mimid-1wgh.303): `mimid-irc`, the crate `crates/mimid-irc` (a crate
+   and not a bin of mimid-agent-irc, so the library the agent links
+   gains none of a program's dependencies). It has its own TOML file
+   (`state_dir`, `socket`, `credential_file`, `instance`, and `[irc]`
+   with the agent's own `[irc]` keys, `[tls]` `cert` and `key`,
+   `[tailnet]`), its own state directory under its own state lock
+   holding `irc.sqlite`, its own certificate files, and presents the
+   agent token or an app password in its hello. `REHASH` and SIGHUP
+   read its own file only and put in use only the certificate;
+   tailnet identity is the agent's answer to `PeerIdentify`, and
+   `tailnet deny` is refused there; Web Push is in `irc.sqlite`. A
+   restart that reaches the agent before it has seen the old
+   connection end is answered `busy`, so the program tries again three
+   times over 7 s. The agent's in-process `[irc]` stays the default,
+   and may run beside any number of `mimid-irc`s. The scenario test
+   runs a third time through the program and requires the same lines
+   again (`crates/mimid-agent/tests/irc_two_paths.rs`);
+   `crates/mimid-agent/tests/irc_program.rs` and
+   `crates/mimid-irc/tests/binary.rs` test the rest.
 5. **XMPP is born out of process** and never has an in-process path.
 6. **JMAP follows, or does not.** It is the one front end a user can
    replace with a stock client, so leaving it in the daemon costs
@@ -689,8 +708,11 @@ lands.
   instances, or the in-process IRC beside one out of process, name
   independently, each in its own store (§3.3 item 1). Bead
   mimid-wmdj.1.5 built the stores and tests that what one keeps the
-  other neither reads nor overwrites; the IRC process's state lock,
-  which keeps one `irc.sqlite` to one process, is bead mimid-wmdj.1.7.
+  other neither reads nor overwrites. Bead mimid-wmdj.1.7 built the
+  IRC process's state lock, which keeps one `irc.sqlite` to one
+  process, and tests the agent's `[irc]` and two `mimid-irc`s naming
+  one room differently and keeping their own system notice marks,
+  against one agent at once.
 - ~~What a front end does while the agent is down.~~ Settled by
   decision mimid-1wgh.267 (D7) and built in bead mimid-wmdj.1.4
   (§4.6; the details are decision mimid-1wgh.286): it keeps its users

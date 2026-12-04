@@ -504,3 +504,7 @@ There is no JMAP endpoint on the server any more: `/.well-known/jmap` and `/jmap
 On `local_listen`, loopback only: `/local/v1/...`, the routes `mimid admin` uses.
 
 One provider sends another at most 4 MiB in a request or response body. See "Limits" in the [README](../README.md) for what that means for room size.
+
+## The user's side: `mimid-agent` and `mimid-irc`
+
+The server serves no user's plaintext. Each user runs `mimid-agent` on their own device, which serves JMAP Chat and, with `[irc]`, IRC (see [agent.md](agent.md)). The agent's IRC server can also run as a program of its own, `mimid-irc <mimid-irc.toml>`, beside the agent and with the same user's account: the agent turns on `[frontend_socket]`, and `mimid-irc` connects to `<agent state_dir>/frontend.sock` with the agent token or an app password, keeps its names and Web Push subscriptions in its own `state_dir`, and serves IRC from its own listeners and certificate files. Nothing changes on the server for either. The configuration, running more than one, and what `REHASH` reads are in [agent.md](agent.md#irc-out-of-the-agents-process-mimid-irc).
