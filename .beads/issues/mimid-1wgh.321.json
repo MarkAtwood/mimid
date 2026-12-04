@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.321",
+  "title": "Decision: the open-join role 0 entry is canOpenJoin with (0 -\u003e [member role])",
+  "description": "INVENTED, NOT FROM SPEC. room-policy-04 §8.1.1 canOpenJoin on role 0 needs an authorized_role_changes entry from 0. mimid's open-join room gives role 0 canOpenJoin only and the entry (0 -\u003e [2]), the member role of default_roles, so an outsider joins as a member and nothing more. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:45.121746673Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:45.651334597Z",
+  "closed_at": "2026-12-04T21:27:45.651334597Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.321",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:45.234687711Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

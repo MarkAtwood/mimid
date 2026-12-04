@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.304",
+  "title": "Decision: the room catalogue recognizes only the MIMI room URI in message text",
+  "description": "INVENTED, NOT FROM SPEC. room-policy-04 §6.2 join_link is opaque and no draft defines a join link, so the only room reference with a defined form is the protocol-07 §2.1 room URI mimi://\u003chost\u003e/r/\u003croom-id\u003e. Readings: (a) recognize only that, query and fragment dropped; (b) also im: URIs (mimi-content-10 §3.2 allows the scheme, but no draft gives it a room form) or https pages that might describe a room. Chosen (a): scheme and host compared and kept in lowercase, no userinfo or port, ASCII host, path /r/ and one non-empty pchar segment kept as written, ends at whitespace or \u003c\u003e()[]{}\"' or backtick, trailing .,;:!? dropped, must pass IdentifierUri::new. A URI naming the message's own room is not a sighting. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §3.2.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:28.724989039Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:29.333385024Z",
+  "closed_at": "2026-12-04T21:27:29.333385024Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.304",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:28.850923926Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.319",
+  "title": "Decision: the room catalogue's service commands are catalogue, lookup, join, forget-room and create",
+  "description": "INVENTED, NOT FROM SPEC. In crates/mimid-agent-store's shared service module, so IRC's *mimid and the JMAP system Chat both take them: 'catalogue [\u003ctext\u003e]', 'lookup \u003c#channel|room URI|n\u003e [again]', 'join \u003c...\u003e', 'forget-room \u003c...\u003e', 'create \u003c#name\u003e [discoverable] [open] [public]' (public = both), and 'rooms' gains the catalogue count. n is the number catalogue printed, for JMAP. The access-change command is decision-pending separately. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:43.125415459Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:43.782843912Z",
+  "closed_at": "2026-12-04T21:27:43.782843912Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.319",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:43.251202374Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

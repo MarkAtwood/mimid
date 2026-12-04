@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.317",
+  "title": "Decision: IRC catalogue rooms hold channel names, and JOIN of one joins the room at once",
+  "description": "INVENTED, NOT FROM SPEC. A catalogue room not joined holds a channel name as a pending invite does (Held, agent-frontends.md §7.13), kept in ext[\"irc\"]; JOIN of that name joins the room by external Commit at once, with no confirmation step, as IRC's JOIN does (Mark 2026-12-04, Q3). JOIN of an unknown name still hosts a new room. Cost: whoever posts links can take channel names, and a mistaken join is visible to the room's members. A refusal is 473 ERR_INVITEONLYCHAN with the hub's reason. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1, §11.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:41.496762266Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:42.072640591Z",
+  "closed_at": "2026-12-04T21:27:42.072640591Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.317",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:41.64854712Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

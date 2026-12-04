@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.2",
+  "title": "Catalogue step 2: recognize room URIs in message text",
+  "description": "Plan step 2 (§3.2). Scope: pure room_uris(text, own_room) -\u003e Vec\u003cString\u003e and the text/uri-list reading, with MAX_ROOM_URI_LEN and MAX_ROOM_URIS_PER_MESSAGE; uses mimi_protocol::IdentifierUri. Decisions mimid-1wgh.304, .305, .306, .307. Files: new crates/mimid-agent-store/src/catalogue/scan.rs (+ mod.rs). Tests: note §8 Recognizer.\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:30:34.060950185Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:30:34.060950185Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.2",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:30:35.526133415Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

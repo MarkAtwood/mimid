@@ -1,0 +1,70 @@
+{
+  "id": "mimid-7n7n.41.8",
+  "title": "Catalogue step 8: change an existing room's discoverable and open join",
+  "description": "Plan step 8 (§7.2; Mark Q7). Scope: Agent::set_room_access(room, discoverable: Option\u003cbool\u003e, open_join: Option\u003cbool\u003e): AppDataUpdate of base_room_policy and/or roles_list (role 0 only) in one Commit with no participant list change (room-policy-04 §3), the role checked first against canChangeRoomMembershipStyle and canChangeRoleDefinitions (§8.6); every member's agent emits RoomAccessChanged { room, discoverable, open_join, by } on any change; Room::discoverable and Room::open_join kept at sync; the catalogue's Member sighting and details row at the change; Store::set_room_access. Members who joined while open stay. Decisions mimid-1wgh.325, .326, .327, .328 (open, pending Mark: this step waits on them). Files: crates/mimid-agent-core/src/agent.rs, journal.rs; crates/mimid-agent-store/src/sync.rs, action.rs, record.rs, change.rs, catalogue/mod.rs. Tests: note §8 Agent and protocol, Access.\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:30:55.659403843Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:30:55.659403843Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:30:57.002638179Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-7n7n.41.3",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:30:57.426017428Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-7n7n.41.7",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:30:57.847631253Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-1wgh.325",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:30:59.653721415Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-1wgh.326",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:01.074584924Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-1wgh.327",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:02.59380907Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.8",
+      "depends_on_id": "mimid-1wgh.328",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:04.162046546Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

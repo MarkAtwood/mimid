@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.7",
+  "title": "Catalogue step 7: create a discoverable or open-join room",
+  "description": "Plan step 7 (§7.1). Scope: HostOptions::discoverable, HostOptions::open_join, the base policy and the role 0 entry (decision mimid-1wgh.321), the refusals with direct, self_room, call and open; Store::create_room_with options. Decision mimid-1wgh.320. Files: crates/mimid-agent-core/src/agent.rs; crates/mimid-agent-store/src/action.rs. Tests: byte-commented hex of BaseRoomPolicy and the role 0 entry; the hub accepts the room; with steps 5 and 6, a second user looks it up and joins.\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:30:52.300785739Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:30:52.300785739Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.7",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:30:54.029825099Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

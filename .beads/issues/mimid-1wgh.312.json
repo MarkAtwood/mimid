@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.312",
+  "title": "Decision: the room catalogue is strictly append-only; deleting a message does not remove its sightings",
+  "description": "mimi-content-10 §4.1: expires is a hint that the message 'should be locally deleted and disregarded'; §5.6 a delete is the author's retraction. Readings: (a) a message's deletion (retraction, expiry under the sender's time or the room's policy, burn-on-read, delete after read, local delete) deletes the sightings it made in the same transaction; (b) the catalogue is strictly append-only and the sightings stay. Chosen (b) by Mark 2026-12-04 (Q4), reversing the note's first proposal (a). Why not the §4.1 'disregarded' reading: the sighting is the user's record that the room exists, kept as a declined invite is; a sighting holds the room URI, who sent it, when, and the deleted message's key, not its text. Cost: a retracted, expired or burned message leaves a lasting trace in the catalogue that the room was linked, by whom and when, which its sender may have relied on disappearing. Stated in room-catalogue.md §3.2 and §5.4 and, when built, where agent-frontends.md §7.20-§7.22 describe disappearing messages. Only the bound (§4.4) and forget-room remove sightings. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:36.754197511Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:37.475002683Z",
+  "closed_at": "2026-12-04T21:27:37.475002683Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.312",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:36.873634805Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

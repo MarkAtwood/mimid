@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.325",
+  "title": "Decision: discoverable changes need canChangeRoomMembershipStyle, open_join canChangeRoleDefinitions",
+  "description": "PENDING Mark. room-policy-04 §5 puts discoverable in base_room_policy; §3 says a roles_list update (RoleUpdate) replaces the role list and needs authorization; §8.6 canChangeRoomMembershipStyle 'modify the base room membership style' and canChangeRoleDefinitions 'changes to the definitions of the Roles component'. Decisions mimid-1wgh.6.43 (any base_room_policy update needs canChangeRoomMembershipStyle) and mimid-1wgh.6.2 (roles_list needs canChangeRoleDefinitions) already fix the hub's check. Readings: (a) changing discoverable needs canChangeRoomMembershipStyle and changing open join (role 0's canOpenJoin) needs canChangeRoleDefinitions, each from its component; (b) one capability for both, as one 'room access' setting. Proposed (a): it is what the hub enforces already, so (b) would only be refused there. The agent checks the user's role before building the Commit (as set_room_subject does) and answers NotPermitted naming the capability. In mimid's default roles both are the admin's (role 3), which the creator holds; a member cannot change either. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.2.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:48.197380398Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:48.197380398Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.325",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:48.30840555Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

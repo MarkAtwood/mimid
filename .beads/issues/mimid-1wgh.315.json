@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.315",
+  "title": "Decision: IRC LIST marks catalogue rooms [not joined; \u003chow\u003e \u003cdate\u003e(; private)] with count 0 when unknown",
+  "description": "INVENTED, NOT FROM SPEC. RPL_LIST (322) has no field for it. A catalogue room not joined is listed '\u003cchannel\u003e \u003ccount\u003e :[not joined; \u003chow\u003e \u003cdate\u003e; private] \u003ctopic\u003e': \u003chow\u003e from the latest sighting (link from \u003cnick\u003e, invite from \u003cnick\u003e declined, invite lapsed, was in it, later listed by \u003cdomain\u003e), \u003cdate\u003e YYYY-MM-DD, '; private' when the latest details row says discoverable is false (Mark 2026-12-04, Q8), \u003ccount\u003e the details' user count or 0 when none is known. The topic is the subject, else the description, else '(no details; /msg *mimid lookup \u003cchannel\u003e)', or '(closed as of \u003cdate\u003e)' after a refusal. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:39.599317596Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:40.181205174Z",
+  "closed_at": "2026-12-04T21:27:40.181205174Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.315",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:39.72217653Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

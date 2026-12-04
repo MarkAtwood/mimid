@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.309",
+  "title": "Decision: MAX_CATALOGUE_ROOMS is 1024, evicting the oldest last_met room the user is not in",
+  "description": "INVENTED, NOT FROM SPEC. Past 1024 catalogue rooms the room with the oldest last_met that the user is not in is deleted with its sightings and details; a room the user is in is never evicted. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §4.4.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:33.507610106Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:34.445759398Z",
+  "closed_at": "2026-12-04T21:27:34.445759398Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.309",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:33.63366718Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

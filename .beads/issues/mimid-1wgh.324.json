@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.324",
+  "title": "Decision: a non-discoverable room the user was given a link to is listed, marked private",
+  "description": "Modern IRC LIST returns 'all visible channels (those not hidden by the secret channel mode rules)'; room-policy-04 §5 says a non-discoverable room is joined by being added or by 'a joining link'. Readings: (a) list a linked room in LIST even when discoverable is false; (b) list it only in *mimid catalogue. Chosen (a) by Mark 2026-12-04 (Q8), marked '; private' (decision for the marker): the list is this user's memory, not the network's directory, and the link was the way in. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:47.554711274Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:48.021693936Z",
+  "closed_at": "2026-12-04T21:27:48.021693936Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.324",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:47.652347882Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

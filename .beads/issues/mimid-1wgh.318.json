@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.318",
+  "title": "Decision: IRC +s is not discoverable and +i is role 0 without canOpenJoin; MODE sets them",
+  "description": "INVENTED, NOT FROM SPEC. RPL_CHANNELMODEIS (324) shows +s when base_room_policy.discoverable is false and +i when role 0 lacks canOpenJoin (Modern IRC Secret and Invite-Only Channel Modes); CHANMODES gains i and s in type D. MODE #c -s/+s sets discoverable true/false and -i/+i opens/closes open join (Mark 2026-12-04, Q7), as one Commit for one MODE line; a user whose role lacks the capability gets 482 ERR_CHANOPRIVSNEEDED. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1, §7.2.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:42.328115306Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:42.858752155Z",
+  "closed_at": "2026-12-04T21:27:42.858752155Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.318",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:42.455226585Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

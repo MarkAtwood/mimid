@@ -1,0 +1,38 @@
+{
+  "id": "mimid-7n7n.41.6",
+  "title": "Catalogue step 6: join a catalogue room by external Commit",
+  "description": "Plan step 6. Scope: Agent::join_open(room): GroupInfo by step 5's function, the target role by decision mimid-1wgh.322, external Commit with the participant-list add, through the outbox as join_external does; Store::join_catalogue_room(uri). No confirmation step (decision mimid-1wgh.317). Files: crates/mimid-agent-core/src/agent.rs, outbox.rs; crates/mimid-agent-store/src/action.rs. Tests: the join end to end across two providers; a room that refuses.\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:30:46.920193036Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:30:46.920193036Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.6",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:30:47.56198038Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.6",
+      "depends_on_id": "mimid-7n7n.41.1",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:30:48.198292349Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.6",
+      "depends_on_id": "mimid-7n7n.41.5",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:30:50.846333391Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

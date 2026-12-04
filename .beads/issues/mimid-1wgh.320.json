@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.320",
+  "title": "Decision: discoverable and open_join are two room flags; front ends may offer 'public' for both",
+  "description": "room-policy-04 keeps them apart: §5 base_room_policy.discoverable and §8.1.1 canOpenJoin on role 0. Readings: (a) one 'public' flag; (b) two flags, all four combinations possible. Chosen (b) by Mark 2026-12-04 (Q6): HostOptions::discoverable and HostOptions::open_join, and a front end may offer a 'public' shortcut that sets both. Refused with direct, self_room, call and open (an open room has no policy). Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:44.17770182Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:44.860571215Z",
+  "closed_at": "2026-12-04T21:27:44.860571215Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.320",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:44.314930102Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.316",
+  "title": "Decision: MAX_LIST_CATALOGUE is 200 per LIST",
+  "description": "INVENTED, NOT FROM SPEC. A bare IRC LIST shows at most 200 catalogue rooms after the joined channels, newest last_met first. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §6.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:40.546354094Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:41.191324727Z",
+  "closed_at": "2026-12-04T21:27:41.191324727Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.316",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:40.692175673Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

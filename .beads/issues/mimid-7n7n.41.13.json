@@ -1,0 +1,46 @@
+{
+  "id": "mimid-7n7n.41.13",
+  "title": "Catalogue step 13: docs for the room catalogue and room access",
+  "description": "Plan step 13. Scope: room-catalogue.md status line and §11 as each item is settled; agent-frontends.md mapping rows (LIST, JOIN, MODE, service) and, in §7.20 to §7.22 where disappearing messages are described, a pointer to room-catalogue.md §3.2: a retracted, expired or burned message leaves its catalogue sightings (decision mimid-1wgh.312); docs/design/irc-coverage.md's LIST and MODE rows; the evidence line of mimid-1wgh.37.124 ('mimid now has a catalogue and open join, and still nothing to discover with'). Step 11 is not waited for; its own docs go with it.\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:31:22.76054073Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:31:22.76054073Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.13",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:31:23.158560061Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.13",
+      "depends_on_id": "mimid-7n7n.41.9",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:23.622865937Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.13",
+      "depends_on_id": "mimid-7n7n.41.10",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:24.190136955Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41.13",
+      "depends_on_id": "mimid-7n7n.41.12",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:31:26.35493397Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

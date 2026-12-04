@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.310",
+  "title": "Decision: MAX_DETAILS_PER_ROOM is 1, the latest epoch",
+  "description": "INVENTED, NOT FROM SPEC. A details row is immutable per (room URI, epoch); only the latest is kept, because keeping older ones would keep a history of a room's membership the user did not ask for. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §4.2.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:34.711895584Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:35.315389094Z",
+  "closed_at": "2026-12-04T21:27:35.315389094Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.310",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:34.823479101Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

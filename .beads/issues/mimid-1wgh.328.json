@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.328",
+  "title": "Decision: how a room's access change reaches every member's agent and front end",
+  "description": "PENDING Mark. INVENTED, NOT FROM SPEC. Every member's agent reads base_room_policy.discoverable and role 0's canOpenJoin from the GroupContext after each Commit; a change, by anyone, is a new journal Event::RoomAccessChanged { room, discoverable, open_join, by } (by = the committer, the authenticated MLS sender). The store keeps Room::discoverable and Room::open_join on the room record. The catalogue gets a Member sighting when a room the user is in becomes discoverable (§3.1) and a Member details row at the new epoch on any change. IRC sends ':\u003ccommitter nick\u003e MODE #c \u003c+s|-s\u003e\u003c+i|-i\u003e' to the channel. The service command 'access \u003c#channel|n\u003e [discoverable|private] [open|invite] [public]' changes it from either front end; without words it is shown. JMAP: the Chat property waits for jmap-chat (mimid-1wgh.302); until then the system Chat command. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.2.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:49.141055932Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:49.141055932Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.328",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:49.243669095Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

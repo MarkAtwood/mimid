@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.314",
+  "title": "Decision: a room is looked up only on the user's explicit request of that one room",
+  "description": "INVENTED, NOT FROM SPEC; from the client-behaviours idea E14 (mimid-1wgh.37.119) and room-policy-04 §6.3. A protocol-07 §5.6 GroupInfo request for a catalogue room is sent only on an explicit request naming one room: *mimid lookup, the JMAP system Chat's lookup, the front-end protocol's LookupRoom, or a join. Never on receipt, on any listing (IRC LIST with no, one or several channels), on a timer or to refresh. A room whose last details row says it is not open, or that refused a look-up, is looked up again only with 'again'. Mark 2026-12-04 (Q2) settled that LIST #one-channel does not look up. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §5.1.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:38.64821583Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:39.275417197Z",
+  "closed_at": "2026-12-04T21:27:39.275417197Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.314",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:38.786078253Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

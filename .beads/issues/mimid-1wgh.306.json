@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.306",
+  "title": "Decision: MAX_ROOM_URI_LEN is 512 octets",
+  "description": "INVENTED, NOT FROM SPEC. No draft bounds a room URI's length. A recognized room URI longer than 512 octets is not a sighting. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §3.2, §10.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:27:30.497395493Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:27:31.120556869Z",
+  "closed_at": "2026-12-04T21:27:31.120556869Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the room-catalogue plan (bead mimid-7n7n.41 notes, Q1-Q8).",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.306",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:27:30.624909625Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

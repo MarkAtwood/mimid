@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.1",
+  "title": "Catalogue step 1 (GATE): join an open room hosted elsewhere through the agent's own provider",
+  "description": "Plan step 1. Scope: tests only, plus the smallest fix they prove needed. Show that a user of provider B, not in a room hosted at A whose role 0 holds canOpenJoin, can fetch its GroupInfo over B's live stream (FetchGroupInfo; fetch_core relays any room, bead mimid-1wgh.12.46), join by external Commit that adds them to the participant list in the target role (Member::join_external_with, bead mimid-1wgh.4.80), and that B binds a Chat for the room on the hub's acceptance, as stream_two_providers.rs step 9 shows for a rejoin. Also show the hub serves a GroupInfo for a room with discoverable true and that discoverable changes nothing it serves. Files: crates/mimid-server/tests (new open_join.rs or in stream_two_providers.rs). Outcome can change the plan: if B does not bind a Chat for a room the account was never invited to, that is a server bead first (note §11 item 1).\nDesign: docs/design/room-catalogue.md (§ numbers below are the note's); plan in mimid-7n7n.41's design field.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:30:29.227530911Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:30:29.227530911Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.1",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:30:31.06438255Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
