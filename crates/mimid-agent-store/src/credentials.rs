@@ -194,6 +194,13 @@ pub struct CredentialInfo {
 }
 
 /// A successful login: which credential.
+///
+/// Made in two places only: by this module's checks, against the table
+/// this process holds; and by [`Login::from_agent`], from the agent's
+/// answer to a front end outside its process, which holds no table
+/// (decision mimid-1wgh.284). Only the first can mint a WebSocket ticket
+/// ([`Credentials::mint_ticket`]): a ticket stays this process's check
+/// carried one request further, never a front end's word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Login {
@@ -201,6 +208,42 @@ pub struct Login {
     pub id: CredentialId,
     /// The credential's name.
     pub name: String,
+    /// Whether the agent checked it over the front-end socket, rather
+    /// than this process against its own table.
+    from_agent: bool,
+}
+
+impl Login {
+    /// A login the table in this process checked.
+    pub(crate) fn checked(id: CredentialId, name: String) -> Self {
+        Self {
+            id,
+            name,
+            from_agent: false,
+        }
+    }
+
+    /// The login the agent answered a front end's `Login` or
+    /// `ScramFinish` with (docs/design/agent-frontend-protocol.md §4.4,
+    /// `Credential`), for an [`crate::api::Authenticator`] over the
+    /// front-end socket (decision mimid-1wgh.284). It names the
+    /// credential so the front end can end its sessions when the agent
+    /// pushes its revocation; [`Credentials::mint_ticket`] refuses it.
+    #[must_use]
+    pub fn from_agent(id: CredentialId, name: String) -> Self {
+        Self {
+            id,
+            name,
+            from_agent: true,
+        }
+    }
+
+    /// Whether this login came from the agent's answer over the
+    /// front-end socket ([`Login::from_agent`]).
+    #[must_use]
+    pub fn is_from_agent(&self) -> bool {
+        self.from_agent
+    }
 }
 
 /// A new app password, in the form it is shown: four groups of four
@@ -908,10 +951,7 @@ impl Credentials {
                 && row.verifier.has_stored_key(derived.stored_key())
                 && found.is_none()
             {
-                found = Some(Login {
-                    id: row.info.id,
-                    name: row.info.name.clone(),
-                });
+                found = Some(Login::checked(row.info.id, row.info.name.clone()));
             }
         }
         found
@@ -979,10 +1019,7 @@ impl Credentials {
             client_final,
             loaded.active().map(|row| {
                 (
-                    Login {
-                        id: row.info.id,
-                        name: row.info.name.clone(),
-                    },
+                    Login::checked(row.info.id, row.info.name.clone()),
                     &row.verifier,
                 )
             }),
@@ -990,15 +1027,21 @@ impl Credentials {
     }
 
     /// A WebSocket ticket for `login`, which a credential check just
-    /// answered ([`tickets`]). `Login` cannot be built outside this crate,
-    /// so a ticket can only follow a check.
+    /// answered ([`tickets`]). Outside this crate a `Login` can be made
+    /// only from the agent's answer over the front-end socket
+    /// ([`Login::from_agent`]), which this refuses, so a ticket can only
+    /// follow a check of this table (decision mimid-1wgh.284).
     ///
     /// # Errors
     ///
+    /// [`TicketError::NotChecked`] for a [`Login::from_agent`],
     /// [`TicketError::Revoked`] if the credential is no longer active,
     /// [`TicketError::TooMany`] at [`tickets::MAX_TICKETS`] outstanding,
     /// and [`TicketError::Random`].
     pub fn mint_ticket(&self, login: &Login) -> Result<Ticket, TicketError> {
+        if login.is_from_agent() {
+            return Err(TicketError::NotChecked);
+        }
         if !self.is_active(login.id) {
             return Err(TicketError::Revoked);
         }
@@ -1132,6 +1175,28 @@ mod tests {
             credentials.mint_ticket(&phone),
             Err(TicketError::Revoked)
         ));
+    }
+
+    /// Decision mimid-1wgh.284: a Login made from the agent's answer over
+    /// the front-end socket names an active credential of this very
+    /// table, and still mints no ticket; the same credential checked
+    /// here does.
+    #[test]
+    fn a_login_from_the_agents_answer_mints_no_ticket() {
+        let (_dir, credentials) = open();
+        let id = credentials
+            .set_agent_token(b"agent-token-0123456789")
+            .unwrap();
+        let checked = credentials.check_bearer(b"agent-token-0123456789").unwrap();
+        assert!(!checked.is_from_agent());
+        let told = Login::from_agent(id, checked.name.clone());
+        assert!(told.is_from_agent());
+        assert!(credentials.is_active(told.id));
+        assert!(matches!(
+            credentials.mint_ticket(&told),
+            Err(TicketError::NotChecked)
+        ));
+        assert!(credentials.mint_ticket(&checked).is_ok());
     }
 
     /// Oracle: docs/design/frontend-auth.md §3.2: 16 letters a to z, four

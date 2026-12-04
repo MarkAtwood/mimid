@@ -101,6 +101,11 @@ pub enum TicketError {
     /// The OS RNG failed.
     #[error("the OS random number generator failed")]
     Random,
+    /// The login is the agent's answer to a front end outside its
+    /// process ([`Login::from_agent`]), not a check of this process's
+    /// table (decision mimid-1wgh.284).
+    #[error("the login was not checked by this process's credential table")]
+    NotChecked,
 }
 
 /// One outstanding ticket: who minted it, until when.
@@ -211,10 +216,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn login(id: i64) -> Login {
-        Login {
-            id: CredentialId(id),
-            name: format!("c{id}"),
-        }
+        Login::checked(CredentialId(id), format!("c{id}"))
     }
 
     /// Tickets on a clock the test moves, in seconds after now.

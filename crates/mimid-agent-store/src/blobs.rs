@@ -136,6 +136,15 @@ impl BlobId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The id of the content whose SHA-256 is `sha256`, made as the
+    /// store makes it: so that a front end outside the agent's process
+    /// (mimid-frontend-client) can check the id the agent names against
+    /// the digest it gives, rather than take the text on trust.
+    #[must_use]
+    pub fn of_digest(sha256: &[u8; 32]) -> Self {
+        Self(blob_id(sha256))
+    }
 }
 
 impl AsRef<str> for BlobId {

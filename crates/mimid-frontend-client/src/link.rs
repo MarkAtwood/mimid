@@ -1,0 +1,464 @@
+//! One connection to the agent's socket: the hello, a reader and a writer
+//! task, and requests matched to their answers by `id`
+//! (docs/design/agent-frontend-protocol.md §4.1).
+//!
+//! The reader routes every frame as it comes: `Changed` and
+//! `CredentialRevoked` to the channels [`Pushed`] holds, everything with
+//! an `id` to the request that sent it. At most
+//! [`flow::MAX_OUTSTANDING`] requests are outstanding at once: one more
+//! waits for a place rather than being refused by the agent. When the
+//! connection ends, every request still waiting is answered
+//! [`RemoteError::Lost`], and any request after it [`RemoteError::AgentDown`].
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use mimid_agent_store::api::RemoteError;
+use mimid_frontend::{
+    AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, Op, Payload,
+    Record, Request, Secret, VERSION, flow, frame,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::ConnectError;
+
+/// How many frames the writer holds before a request waits for it.
+/// INVENTED, NOT FROM SPEC: the outstanding requests and a few more.
+const WRITE_QUEUE: usize = flow::MAX_OUTSTANDING * 2;
+
+/// How many octets the reader asks the socket for at once.
+const READ_CHUNK: usize = 64 * 1024;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Resolves once `flag` is true, or its sender is gone. The guard
+/// `wait_for` returns is dropped here, so a caller's future stays `Send`.
+pub(crate) async fn until_set(flag: &mut watch::Receiver<bool>) {
+    let _ = flag.wait_for(|set| *set).await;
+}
+
+/// The requests waiting for their answers, by id; `None` once the
+/// connection has ended, so no request can wait on it after that.
+type Pending = Mutex<Option<HashMap<u64, mpsc::UnboundedSender<AgentMessage>>>>;
+
+/// What the agent pushes with no `id`, in the order it came.
+pub(crate) struct Pushed {
+    /// `Changed` frames.
+    pub(crate) changes: mpsc::UnboundedReceiver<Changed>,
+    /// The ids of `CredentialRevoked` frames.
+    pub(crate) revoked: mpsc::UnboundedReceiver<i64>,
+}
+
+/// One connection, past its hello.
+pub(crate) struct Link {
+    frames: mpsc::Sender<Vec<u8>>,
+    pending: Arc<Pending>,
+    next_id: AtomicU64,
+    slots: Arc<Semaphore>,
+    closed: watch::Receiver<bool>,
+    closer: Arc<watch::Sender<bool>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Which connection of this client this is, from 1: a SCRAM exchange
+    /// started on one is no exchange on the next.
+    pub(crate) generation: u64,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A request sent and not yet wholly answered.
+pub(crate) struct Call {
+    pending: Arc<Pending>,
+    id: u64,
+    rx: mpsc::UnboundedReceiver<AgentMessage>,
+    permit: Option<OwnedSemaphorePermit>,
+    /// Whether the id stays registered when this is dropped: a live
+    /// `Subscribe`, whose `TooOld` may come at any time.
+    keep: bool,
+}
+
+impl Call {
+    /// The next frame for this request; [`RemoteError::Lost`] if the
+    /// connection ended first.
+    pub(crate) async fn next(&mut self) -> Result<AgentMessage, RemoteError> {
+        self.rx.recv().await.ok_or(RemoteError::Lost)
+    }
+
+    /// Keeps the id registered for frames to come, and gives back its
+    /// place among the outstanding requests: the agent no longer counts
+    /// a `Subscribe` once it has answered it.
+    pub(crate) fn keep(&mut self) {
+        self.keep = true;
+        self.permit = None;
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if !self.keep
+            && let Some(pending) = lock(&self.pending).as_mut()
+        {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+/// The `Error` frame `error` as a refusal.
+pub(crate) fn refusal(error: &ErrorMessage) -> RemoteError {
+    RemoteError::Refused {
+        code: error.code.name().to_owned(),
+        text: error
+            .text
+            .clone()
+            .unwrap_or_else(|| error.code.name().to_owned()),
+    }
+}
+
+/// Ends the connection: no request waits on it after this.
+fn end(pending: &Pending, closer: &watch::Sender<bool>) {
+    lock(pending).take();
+    closer.send_replace(true);
+}
+
+async fn read_frames(
+    mut read: OwnedReadHalf,
+    pending: Arc<Pending>,
+    closer: Arc<watch::Sender<bool>>,
+    mut hello: Option<oneshot::Sender<AgentMessage>>,
+    changes: mpsc::UnboundedSender<Changed>,
+    revoked: mpsc::UnboundedSender<i64>,
+) {
+    let mut reader = frame::Reader::new();
+    let mut buffer = vec![0u8; READ_CHUNK];
+    'read: loop {
+        loop {
+            let body = match reader.next_frame() {
+                Ok(Some(body)) => body,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "frontend_client_bad_frame",
+                        error = &error as &dyn std::error::Error,
+                        "the agent sent a frame that cannot be read; the connection is dropped"
+                    );
+                    break 'read;
+                }
+            };
+            let message = match AgentMessage::decode(&body) {
+                Ok(message) => message,
+                Err(error) => {
+                    tracing::warn!(
+                        name: "frontend_client_bad_frame",
+                        error = &error as &dyn std::error::Error,
+                        "the agent sent a message this client does not read; the connection is dropped"
+                    );
+                    break 'read;
+                }
+            };
+            route(message, &pending, &mut hello, &changes, &revoked);
+        }
+        let want = reader.wanted().min(READ_CHUNK);
+        match read.read(&mut buffer[..want]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => reader.push(&buffer[..n]),
+        }
+    }
+    end(&pending, &closer);
+}
+
+fn route(
+    message: AgentMessage,
+    pending: &Pending,
+    hello: &mut Option<oneshot::Sender<AgentMessage>>,
+    changes: &mpsc::UnboundedSender<Changed>,
+    revoked: &mpsc::UnboundedSender<i64>,
+) {
+    let id = match &message {
+        AgentMessage::Hello(_) | AgentMessage::Error(ErrorMessage { id: None, .. }) => {
+            match hello.take() {
+                Some(tx) => {
+                    let _ = tx.send(message);
+                }
+                None => tracing::debug!(?message, "a frame without an id after the hello"),
+            }
+            return;
+        }
+        AgentMessage::Changed(_) => {
+            if let AgentMessage::Changed(changed) = message {
+                let _ = changes.send(changed);
+            }
+            return;
+        }
+        AgentMessage::CredentialRevoked(r) => {
+            let _ = revoked.send(r.credential);
+            return;
+        }
+        AgentMessage::Records(r) => r.id,
+        AgentMessage::Loaded(l) => l.id,
+        AgentMessage::TooOld(t) => t.id,
+        AgentMessage::Answer(a) => a.id,
+        AgentMessage::Error(ErrorMessage { id: Some(id), .. }) => *id,
+        _ => {
+            tracing::debug!("a message of a kind this client does not take");
+            return;
+        }
+    };
+    let tx = lock(pending).as_ref().and_then(|p| p.get(&id).cloned());
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(message);
+        }
+        None => tracing::debug!(id, "an answer to no request outstanding"),
+    }
+}
+
+async fn write_frames(
+    mut write: OwnedWriteHalf,
+    mut frames: mpsc::Receiver<Vec<u8>>,
+    pending: Arc<Pending>,
+    closer: Arc<watch::Sender<bool>>,
+) {
+    let mut closed = closer.subscribe();
+    loop {
+        tokio::select! {
+            frame = frames.recv() => {
+                let Some(frame) = frame else { break };
+                if write.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            () = until_set(&mut closed) => break,
+        }
+    }
+    let _ = write.shutdown().await;
+    end(&pending, &closer);
+}
+
+impl Link {
+    /// Connects to the socket at `path` and says `FrontEndHello`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError`]: the socket, the agent's refusal of the hello, or
+    /// an answer that is no hello.
+    pub(crate) async fn open(
+        path: &Path,
+        front_end: &str,
+        instance: &str,
+        credential: &Secret,
+        generation: u64,
+    ) -> Result<(Self, AgentHello, Pushed), ConnectError> {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|source| ConnectError::Socket {
+                path: path.to_owned(),
+                source,
+            })?;
+        let (read, write) = stream.into_split();
+        let pending: Arc<Pending> = Arc::new(Mutex::new(Some(HashMap::new())));
+        let (closer, closed) = watch::channel(false);
+        let closer = Arc::new(closer);
+        let (hello_tx, hello_rx) = oneshot::channel();
+        let (changes_tx, changes) = mpsc::unbounded_channel();
+        let (revoked_tx, revoked) = mpsc::unbounded_channel();
+        let (frames, frames_rx) = mpsc::channel(WRITE_QUEUE);
+        let reader = tokio::spawn(read_frames(
+            read,
+            Arc::clone(&pending),
+            Arc::clone(&closer),
+            Some(hello_tx),
+            changes_tx,
+            revoked_tx,
+        ));
+        let writer = tokio::spawn(write_frames(
+            write,
+            frames_rx,
+            Arc::clone(&pending),
+            Arc::clone(&closer),
+        ));
+        let link = Self {
+            frames,
+            pending,
+            next_id: AtomicU64::new(1),
+            slots: Arc::new(Semaphore::new(flow::MAX_OUTSTANDING)),
+            closed,
+            closer,
+            tasks: Mutex::new(vec![reader, writer]),
+            generation,
+        };
+        let hello = FrontEndMessage::Hello(FrontEndHello {
+            v: VERSION,
+            front_end: front_end.to_owned(),
+            instance: instance.to_owned(),
+            credential: credential.clone(),
+            extra: Vec::new(),
+        });
+        let frame = hello
+            .to_frame()
+            .map_err(|e| ConnectError::Protocol(e.to_string()))?;
+        if link.frames.send(frame).await.is_err() {
+            return Err(ConnectError::Protocol(
+                "the connection closed before the hello".to_owned(),
+            ));
+        }
+        let answer = hello_rx.await.map_err(|_| {
+            ConnectError::Protocol("the agent closed the connection unanswered".to_owned())
+        })?;
+        match answer {
+            AgentMessage::Hello(hello) => Ok((link, hello, Pushed { changes, revoked })),
+            AgentMessage::Error(error) => Err(ConnectError::Refused {
+                code: error.code.name().to_owned(),
+                text: error.text,
+            }),
+            other => Err(ConnectError::Protocol(format!(
+                "the agent answered the hello with {other:?}"
+            ))),
+        }
+    }
+
+    /// Whether the connection has ended.
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// Resolves once the connection has ended.
+    pub(crate) async fn wait_closed(&self) {
+        let mut closed = self.closed.clone();
+        until_set(&mut closed).await;
+    }
+
+    /// Ends the connection now.
+    pub(crate) fn close(&self) {
+        end(&self.pending, &self.closer);
+        for task in lock(&self.tasks).drain(..) {
+            task.abort();
+        }
+    }
+
+    /// Sends `op` as a request and returns it, to read its frames.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError::AgentDown`] if the connection has ended, so nothing
+    /// was sent; [`RemoteError::Refused`] with `tooLarge` for a request
+    /// that does not fit in a frame.
+    pub(crate) async fn start(&self, op: Op) -> Result<Call, RemoteError> {
+        let permit = tokio::select! {
+            permit = Arc::clone(&self.slots).acquire_owned() => {
+                permit.map_err(|_| RemoteError::AgentDown)?
+            }
+            () = self.wait_closed() => return Err(RemoteError::AgentDown),
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = FrontEndMessage::Request(Request {
+            id,
+            op,
+            extra: Vec::new(),
+        })
+        .to_frame()
+        .map_err(|e| RemoteError::Refused {
+            code: "tooLarge".to_owned(),
+            text: e.to_string(),
+        })?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        {
+            let mut pending = lock(&self.pending);
+            let Some(pending) = pending.as_mut() else {
+                return Err(RemoteError::AgentDown);
+            };
+            pending.insert(id, tx);
+        }
+        let call = Call {
+            pending: Arc::clone(&self.pending),
+            id,
+            rx,
+            permit: Some(permit),
+            keep: false,
+        };
+        if self.frames.send(frame).await.is_err() {
+            return Err(RemoteError::AgentDown);
+        }
+        Ok(call)
+    }
+
+    /// `op`'s answer: its result, or the agent's refusal.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Link::start`], [`RemoteError::Lost`], the agent's
+    /// refusal, and [`RemoteError::BadAnswer`] for a frame that answers
+    /// no request of this kind.
+    pub(crate) async fn request(&self, op: Op) -> Result<Option<Payload>, RemoteError> {
+        let mut call = self.start(op).await?;
+        match call.next().await? {
+            AgentMessage::Answer(answer) => Ok(answer.result),
+            AgentMessage::Error(error) => Err(refusal(&error)),
+            other => Err(RemoteError::BadAnswer(format!(
+                "{other:?} answers no request of this kind"
+            ))),
+        }
+    }
+
+    /// `Load`: the records, and the sequence number they were read at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`].
+    pub(crate) async fn load(&self) -> Result<(Vec<Record>, u64), RemoteError> {
+        let mut call = self.start(Op::Load).await?;
+        let mut records = Vec::new();
+        loop {
+            match call.next().await? {
+                AgentMessage::Records(r) => records.extend(r.records),
+                AgentMessage::Loaded(l) => return Ok((records, l.seq)),
+                AgentMessage::Error(error) => return Err(refusal(&error)),
+                other => {
+                    return Err(RemoteError::BadAnswer(format!(
+                        "{other:?} in answer to Load"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// `Subscribe` from `from`: the live subscription, whose next frame is
+    /// a `TooOld` if the agent ever sends one, or `None` if the feed
+    /// cannot serve `from`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Link::request`].
+    pub(crate) async fn subscribe(&self, from: u64) -> Result<Option<Call>, RemoteError> {
+        let mut call = self.start(Op::Subscribe { from }).await?;
+        match call.next().await? {
+            AgentMessage::Answer(_) => {
+                call.keep();
+                Ok(Some(call))
+            }
+            AgentMessage::TooOld(_) => Ok(None),
+            AgentMessage::Error(error) => Err(refusal(&error)),
+            other => Err(RemoteError::BadAnswer(format!(
+                "{other:?} in answer to Subscribe"
+            ))),
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

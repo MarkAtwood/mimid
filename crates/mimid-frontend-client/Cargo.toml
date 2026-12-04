@@ -1,0 +1,34 @@
+[package]
+name = "mimid-frontend-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A front end's side of the protocol between the mimid agent and an out-of-process front end: a mirror of the records and the store's API over the agent's socket"
+
+# No crate-jmap and no IRC code: a front end depends on this crate, not
+# the other way. It links mimid-agent-store for the record types, the
+# StoreApi and Authenticator traits and the history page, and so links
+# the MLS stack's code, but it opens no agent state: no database, no
+# blob store, no key.
+[dependencies]
+# SignalKind, AbuseType and ReportOutcome, which mimid-agent-store's
+# change, report and trait types name.
+mimid-agent-core = { path = "../mimid-agent-core" }
+mimid-agent-store = { path = "../mimid-agent-store" }
+mimid-frontend = { path = "../mimid-frontend" }
+# Record images are typed back through their serde JSON form (decision
+# mimid-1wgh.261).
+serde.workspace = true
+serde_json.workspace = true
+# A blob read or kept over the socket is checked against its id.
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true
+# Store keys, made here as Store::new_key makes them; the version
+# mimid-agent-store uses.
+ulid = "=3.0.0"
+
+[dev-dependencies]
+tokio.workspace = true

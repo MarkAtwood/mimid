@@ -881,15 +881,26 @@ impl Store {
     /// accessor (bead mimid-1wgh.138.6), so they are not here.
     #[must_use]
     pub fn record_counts(&self) -> RecordCounts {
-        let state = self.state();
-        let mut counts = RecordCounts {
+        let mut counts = RecordCounts::of(&self.state(), 0);
+        counts.change_feed_at = self.last_seq();
+        counts
+    }
+}
+
+impl RecordCounts {
+    /// The counts of the records in `state`, the change feed standing at
+    /// `change_feed_at`: [`Store::record_counts`] over any copy of the
+    /// records, such as a front end's mirror of them.
+    #[must_use]
+    pub fn of(state: &State, change_feed_at: u64) -> Self {
+        let mut counts = Self {
             rooms_active: 0,
             rooms_leaving: 0,
             rooms_left: 0,
             messages: state.messages.len(),
             people: state.people.len(),
             invites_pending: state.invites.len(),
-            change_feed_at: 0,
+            change_feed_at,
         };
         for room in state.rooms.values() {
             match room.status {
@@ -898,8 +909,6 @@ impl Store {
                 RoomStatus::Left => counts.rooms_left += 1,
             }
         }
-        drop(state);
-        counts.change_feed_at = self.last_seq();
         counts
     }
 }

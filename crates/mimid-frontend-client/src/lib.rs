@@ -1,0 +1,656 @@
+//! A front end's side of the protocol between the mimid agent and a
+//! front end that runs as its own program
+//! (docs/design/agent-frontend-protocol.md; decision mimid-1wgh.173;
+//! bead mimid-wmdj.1.4): a connection to the agent's Unix socket, a
+//! mirror of the records, and mimid-agent-store's [`StoreApi`] and
+//! [`Authenticator`] over it, so that a front end's code reads as it does
+//! inside the agent's process.
+//!
+//! [`StoreApi`]: mimid_agent_store::api::StoreApi
+//! [`Authenticator`]: mimid_agent_store::api::Authenticator
+//!
+//! # What it does
+//!
+//! [`Client::connect`] connects to the socket, says `FrontEndHello` with
+//! the front end's credential (the agent token or an app password,
+//! decision mimid-1wgh.264), loads the records into the mirror (`Load`),
+//! and follows the change feed from the number the load gave
+//! (`Subscribe`). Each record arrives as the image of its serde JSON form
+//! and is typed back with mimid-agent-store's own record types (decision
+//! mimid-1wgh.261, D1), so the mirror is a
+//! [`mimid_agent_store::State`] holding what the agent's holds, less
+//! `ext`, the user's self room and what is no record (the agent's
+//! indexes of its own sync, its tombstones, its queues).
+//!
+//! What a front end reads (the state, history, the change feed, the
+//! counts) is answered from the mirror; what writes or needs the agent is
+//! a request, matched to its answer by id, at most
+//! [`mimid_frontend::flow::MAX_OUTSTANDING`] outstanding (one more waits
+//! for a place).
+//!
+//! The mirror's changes are published to the front end under the client's
+//! own sequence numbers ([`StoreApi::subscribe`],
+//! [`StoreApi::changes_since`]), after [`ChangeHook::on_changes`] has seen
+//! them: that hook is what replaces the in-process
+//! [`mimid_agent_store::Frontend::before_save`], a front end's chance to
+//! name what it has not named before any of its users is shown it. It
+//! keeps its names in its own database, not in the records (note §3.3
+//! item 1).
+//!
+//! [`StoreApi::subscribe`]: mimid_agent_store::api::StoreApi::subscribe
+//! [`StoreApi::changes_since`]: mimid_agent_store::api::StoreApi::changes_since
+//!
+//! # When the agent is down
+//!
+//! Decision mimid-1wgh.267 (D7), as built:
+//!
+//! - The front end keeps its users connected: nothing here ends it.
+//! - Reads are served from the mirror as it was last.
+//! - Every write is refused at once with one fixed text,
+//!   [`mimid_agent_store::api::AGENT_DOWN`], as
+//!   [`mimid_agent_store::api::RemoteError::AgentDown`]. Nothing is
+//!   queued: the agent's outbox stays the only queue. A write whose
+//!   connection ends after it was sent and before its answer is
+//!   [`mimid_agent_store::api::RemoteError::Lost`]: it may have been done.
+//! - `ping` answers at once, so a front end's keepalive does not drop its
+//!   users for the agent's absence.
+//! - The client connects again after [`RECONNECT_MIN`], doubling the wait
+//!   after each failure up to [`RECONNECT_MAX`], and back to the least
+//!   once a connection is made.
+//! - On the agent's same run (`boot`) it resumes the feed where the mirror
+//!   stands; on a new run, or if the feed no longer reaches back, it loads
+//!   the mirror anew. A reload leaves a gap in the client's own numbers,
+//!   so a subscriber that read before it gets
+//!   [`mimid_agent_store::TooOld`] and shows what it shows again, and
+//!   [`ChangeHook::on_reload`] runs first.
+//!
+//! [`Client::status`] says which, for a front end that tells its users.
+//!
+//! # Limitations
+//!
+//! - The first connection must succeed: [`Client::connect`] fails rather
+//!   than waiting for an agent that is not there.
+//! - The user's own DID is no record, so [`StoreApi::did_of`] answers it
+//!   `None`; other users' come from their person records
+//!   (decision mimid-1wgh.286).
+//! - `send_call` has no request in the protocol; it is refused with
+//!   [`mimid_agent_store::api::RemoteError::NotOverTheSocket`]. The
+//!   `*mimid call` command, which is what sends one, runs at the agent
+//!   through `Service` (decision mimid-1wgh.265).
+//! - A record an action's answer carries is put in the mirror only if
+//!   none of its key is there (so the front end finds what it made at
+//!   once); a record already there is left for the change feed, which
+//!   may bring it a little later than the answer.
+//! - `Load`, every reload, and a removal in a batch of changes rebuild the
+//!   mirror's indexes over every record.
+//! - Revocations are told for the credentials the agent checked on the
+//!   current connection; after a reconnection, a credential checked on
+//!   an earlier one is not watched by the agent until it is checked
+//!   again (decision mimid-1wgh.286).
+//! - The per-source limiter of failed logins is the agent's: the trait's
+//!   `check_plain` and `scram_start` give it no source, and count against
+//!   the socket's own; [`Client::check_plain_from`] and
+//!   [`Client::scram_start_from`] name one. [`Authenticator::limiter`] is
+//!   a limiter of this process, for the front end's own count of
+//!   connections not logged in.
+//!
+//! [`StoreApi::did_of`]: mimid_agent_store::api::StoreApi::did_of
+//! [`Authenticator::limiter`]: mimid_agent_store::api::Authenticator::limiter
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod link;
+mod mirror;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use mimid_agent_store::api::{ApiFuture, RemoteError};
+use mimid_agent_store::credentials::limits::Limiter;
+use mimid_agent_store::{Boot, Change, State};
+use mimid_frontend::{AgentHello, AgentMessage, Op, Payload, Secret};
+use tokio::sync::{broadcast, watch};
+
+use crate::link::{Call, Link, Pushed};
+use crate::mirror::LocalFeed;
+
+/// How long the client waits before it connects again after the
+/// connection to the agent ended (decision mimid-1wgh.267, D7). INVENTED,
+/// NOT FROM SPEC.
+pub const RECONNECT_MIN: Duration = Duration::from_secs(1);
+
+/// The longest the client waits between two attempts to connect: the
+/// wait doubles from [`RECONNECT_MIN`] after each failure and stops here
+/// (decision mimid-1wgh.267, D7). INVENTED, NOT FROM SPEC.
+pub const RECONNECT_MAX: Duration = Duration::from_secs(30);
+
+/// How many times one connection loads the records again when the
+/// `Subscribe` after a `Load` is answered `TooOld` (the feed moved more
+/// than its log keeps while the load was read), before it gives the
+/// connection up and connects again later. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.286).
+pub const MAX_RELOADS: usize = 3;
+
+/// The most `Changed` frames applied to the mirror as one batch, so one
+/// call of [`ChangeHook::on_changes`] and one wake of the subscribers.
+/// INVENTED, NOT FROM SPEC.
+pub const MAX_BATCH: usize = 256;
+
+/// Where the agent is and who the front end is.
+#[derive(Debug, Clone)]
+pub struct Config {
+    socket: PathBuf,
+    front_end: String,
+    instance: String,
+    credential: Secret,
+}
+
+impl Config {
+    /// The agent's socket at `socket` (`<state_dir>/frontend.sock`,
+    /// [`mimid_frontend::flow::SOCKET_NAME`]), for a front end of kind
+    /// `front_end` (`irc`, `xmpp`) named `instance`, one connection per
+    /// instance (decision mimid-1wgh.266), presenting `credential`: the
+    /// agent token or an app password (decision mimid-1wgh.264). Its
+    /// `Debug` output does not show the credential.
+    #[must_use]
+    pub fn new(
+        socket: impl Into<PathBuf>,
+        front_end: impl Into<String>,
+        instance: impl Into<String>,
+        credential: Vec<u8>,
+    ) -> Self {
+        Self {
+            socket: socket.into(),
+            front_end: front_end.into(),
+            instance: instance.into(),
+            credential: Secret::new(credential),
+        }
+    }
+
+    /// The socket's path.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+/// Whether the client is connected to the agent ([`Client::status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Status {
+    /// Connected, the mirror loaded and following the feed of the agent's
+    /// run `boot`.
+    Up {
+        /// The agent's boot id (decision mimid-1wgh.263).
+        boot: Boot,
+    },
+    /// Not connected: reads come from the mirror as it was last, writes
+    /// are refused (D7).
+    Down,
+}
+
+/// Why [`Client::connect`] failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConnectError {
+    /// The socket could not be connected to: no agent, or no socket.
+    #[error("cannot connect to the agent's socket {}: {source}", path.display())]
+    Socket {
+        /// The socket's path.
+        path: PathBuf,
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The agent refused the hello: `unauthorized` for a wrong
+    /// credential, `busy` for an instance connected already,
+    /// `unsupportedVersion`, `rateLimited`.
+    #[error("the agent refused the hello: {code}{}", text.as_deref().map(|t| format!(": {t}")).unwrap_or_default())]
+    Refused {
+        /// The error code's wire name.
+        code: String,
+        /// The agent's text.
+        text: Option<String>,
+    },
+    /// The agent at the socket serves another user than the mirror's.
+    #[error("the agent's socket serves {got}, not {expected}")]
+    WrongUser {
+        /// The mirror's user.
+        expected: String,
+        /// The hello's.
+        got: String,
+    },
+    /// The agent answered outside the protocol.
+    #[error("the agent did not follow the protocol: {0}")]
+    Protocol(String),
+    /// The load or the subscription failed.
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
+}
+
+/// What a front end runs as the mirror changes: the out-of-process
+/// counterpart of [`mimid_agent_store::Frontend::before_save`]. Its
+/// future runs before the subscribers are woken, so a front end can name
+/// a new room or person in its own database before any user of its is
+/// shown it.
+pub trait ChangeHook: Send + Sync {
+    /// The mirror has applied `changes`, a batch of the feed in order;
+    /// the records are in [`Client`]'s state as they are now.
+    fn on_changes<'a>(&'a self, client: &'a Client, changes: &'a [Change]) -> ApiFuture<'a, ()>;
+
+    /// The mirror was loaded anew (the first load, a new run of the
+    /// agent, or a feed that no longer reached back): any record may have
+    /// come, gone or changed, and no change says which. None by default.
+    fn on_reload<'a>(&'a self, client: &'a Client) -> ApiFuture<'a, ()> {
+        let _ = client;
+        Box::pin(std::future::ready(()))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What every [`Client`] handle and the connection task share.
+struct Shared {
+    config: Config,
+    user: String,
+    state: Mutex<State>,
+    feed: Mutex<LocalFeed>,
+    ticks: broadcast::Sender<u64>,
+    /// The connection, while there is one.
+    link: Mutex<Option<Arc<Link>>>,
+    status: watch::Sender<Status>,
+    keys: Mutex<ulid::Generator>,
+    hook: Option<Arc<dyn ChangeHook>>,
+    /// The credentials the agent said were revoked.
+    revoked: Mutex<BTreeSet<i64>>,
+    credential_changes: watch::Sender<u64>,
+    limiter: Arc<Limiter>,
+    /// The agent's run and the feed number the mirror stands at.
+    at: Mutex<Option<(Boot, u64)>>,
+    /// Whether the mirror was loaded once: a later load is a reload.
+    loaded: AtomicBool,
+    generation: AtomicU64,
+    stop: watch::Sender<bool>,
+}
+
+impl Shared {
+    fn link(&self) -> Option<Arc<Link>> {
+        lock(&self.link)
+            .as_ref()
+            .filter(|link| !link.is_closed())
+            .cloned()
+    }
+}
+
+/// Stops the connection task when the last [`Client`] a caller holds is
+/// dropped.
+struct Owner {
+    shared: Arc<Shared>,
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.shared.stop.send_replace(true);
+        if let Some(link) = lock(&self.shared.link).take() {
+            link.close();
+        }
+    }
+}
+
+/// A front end's connection to the agent: the mirror, and
+/// [`mimid_agent_store::api::StoreApi`] and
+/// [`mimid_agent_store::api::Authenticator`] over the socket. Cheap to
+/// clone; the connection ends when the last clone is dropped.
+#[derive(Clone)]
+pub struct Client {
+    shared: Arc<Shared>,
+    /// `None` in the handle the connection task gives the hook, which
+    /// must not keep the connection open by itself.
+    _owner: Option<Arc<Owner>>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("user", &self.shared.user)
+            .field("status", &*self.shared.status.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+/// One connection past its hello, the mirror following its feed.
+struct Session {
+    link: Arc<Link>,
+    pushed: Pushed,
+    subscription: Call,
+    boot: Boot,
+}
+
+impl Client {
+    /// Connects to the agent, loads the mirror and follows the feed; then
+    /// keeps doing so, reconnecting as D7 has it, until the last clone is
+    /// dropped. `hook` sees every change, and every reload, before the
+    /// subscribers do.
+    ///
+    /// # Errors
+    ///
+    /// [`ConnectError`] if the first connection, its hello, load or
+    /// subscription fails.
+    pub async fn connect(
+        config: Config,
+        hook: Option<Arc<dyn ChangeHook>>,
+    ) -> Result<Self, ConnectError> {
+        let (link, hello, pushed) = Link::open(
+            &config.socket,
+            &config.front_end,
+            &config.instance,
+            &config.credential,
+            1,
+        )
+        .await?;
+        let (ticks, _) = broadcast::channel(16);
+        let (status, _) = watch::channel(Status::Down);
+        let (credential_changes, _) = watch::channel(0);
+        let (stop, _) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            config,
+            user: hello.user.clone(),
+            state: Mutex::new(State::new(hello.user.clone())),
+            feed: Mutex::default(),
+            ticks,
+            link: Mutex::new(None),
+            status,
+            keys: Mutex::new(ulid::Generator::new()),
+            hook,
+            revoked: Mutex::default(),
+            credential_changes,
+            limiter: Arc::new(Limiter::new()),
+            at: Mutex::new(None),
+            loaded: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            stop,
+        });
+        let session = begin(&shared, link, &hello, pushed).await?;
+        tracing::info!(
+            name: "frontend_client_connected",
+            front_end = %shared.config.front_end,
+            instance = %shared.config.instance,
+            "connected to the agent's front-end socket"
+        );
+        tokio::spawn(run(Arc::clone(&shared), session));
+        Ok(Self {
+            _owner: Some(Arc::new(Owner {
+                shared: Arc::clone(&shared),
+            })),
+            shared,
+        })
+    }
+
+    /// Whether the client is connected; it changes as the connection
+    /// comes and goes, for a front end that tells its users (D7).
+    #[must_use]
+    pub fn status(&self) -> watch::Receiver<Status> {
+        self.shared.status.subscribe()
+    }
+
+    /// The agent's run the mirror follows, or `None` while down.
+    #[must_use]
+    pub fn boot(&self) -> Option<Boot> {
+        match *self.shared.status.borrow() {
+            Status::Up { boot } => Some(boot),
+            Status::Down => None,
+        }
+    }
+
+    /// Sends `op` and returns its answer's result as it came: for the
+    /// requests [`mimid_agent_store::api::StoreApi`] has no method for
+    /// (`ForgetRoom`, `Edit`, `Consents` and the rest of the note's
+    /// §4.3), read with [`mimid_frontend::result`].
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`]: [`RemoteError::AgentDown`] at once while down
+    /// (D7), the agent's refusal, or the connection lost.
+    pub async fn request(&self, op: Op) -> Result<Option<Payload>, RemoteError> {
+        let link = self.shared.link().ok_or(RemoteError::AgentDown)?;
+        link.request(op).await
+    }
+
+    fn hook_handle(shared: &Arc<Shared>) -> Self {
+        Self {
+            shared: Arc::clone(shared),
+            _owner: None,
+        }
+    }
+}
+
+/// After the hello: resumes the feed where the mirror stands if the agent
+/// is on the same run, and otherwise loads the mirror anew.
+async fn begin(
+    shared: &Arc<Shared>,
+    link: Link,
+    hello: &AgentHello,
+    mut pushed: Pushed,
+) -> Result<Session, ConnectError> {
+    if hello.user != shared.user {
+        return Err(ConnectError::WrongUser {
+            expected: shared.user.clone(),
+            got: hello.user.clone(),
+        });
+    }
+    let link = Arc::new(link);
+    *lock(&shared.link) = Some(Arc::clone(&link));
+    let saved = *lock(&shared.at);
+    let resumed = match saved {
+        Some((boot, seq)) if boot == hello.boot => link.subscribe(seq).await?,
+        _ => None,
+    };
+    let subscription = match resumed {
+        Some(call) => {
+            tracing::debug!("resumed the agent's feed where the mirror stood");
+            call
+        }
+        None => reload(shared, &link, hello.boot, &mut pushed).await?,
+    };
+    shared.status.send_replace(Status::Up { boot: hello.boot });
+    Ok(Session {
+        link,
+        pushed,
+        subscription,
+        boot: hello.boot,
+    })
+}
+
+/// Loads the mirror anew on `link` and subscribes from the number the
+/// load gave.
+async fn reload(
+    shared: &Arc<Shared>,
+    link: &Link,
+    boot: Boot,
+    pushed: &mut Pushed,
+) -> Result<Call, RemoteError> {
+    for _ in 0..MAX_RELOADS {
+        // What the agent sent before it said TooOld is older than what
+        // the load reads.
+        while pushed.changes.try_recv().is_ok() {}
+        let (records, seq) = link.load().await?;
+        let count = records.len();
+        let (state, unreadable) = mirror::load(&shared.user, &records);
+        if unreadable > 0 {
+            tracing::warn!(
+                name: "frontend_client_record_unreadable",
+                unreadable,
+                "records the agent sent are not this build's and are left out of the mirror"
+            );
+        }
+        *lock(&shared.state) = state;
+        *lock(&shared.at) = Some((boot, seq));
+        let last = if shared.loaded.swap(true, Ordering::SeqCst) {
+            lock(&shared.feed).gap()
+        } else {
+            lock(&shared.feed).last()
+        };
+        let Some(subscription) = link.subscribe(seq).await? else {
+            continue;
+        };
+        tracing::info!(
+            name: "frontend_client_loaded",
+            records = count,
+            "the mirror of the agent's records was loaded"
+        );
+        if let Some(hook) = &shared.hook {
+            hook.on_reload(&Client::hook_handle(shared)).await;
+        }
+        let _ = shared.ticks.send(last);
+        return Ok(subscription);
+    }
+    Err(RemoteError::BadAnswer(format!(
+        "the feed moved past {MAX_RELOADS} loads in a row"
+    )))
+}
+
+/// Applies `first` and the `Changed` frames queued behind it, up to
+/// [`MAX_BATCH`], then runs the hook and wakes the subscribers.
+async fn apply_batch(
+    shared: &Arc<Shared>,
+    first: mimid_frontend::Changed,
+    queued: &mut tokio::sync::mpsc::UnboundedReceiver<mimid_frontend::Changed>,
+) {
+    let mut batch = vec![first];
+    while batch.len() < MAX_BATCH {
+        match queued.try_recv() {
+            Ok(changed) => batch.push(changed),
+            Err(_) => break,
+        }
+    }
+    let changes: Vec<Change> = {
+        let mut state = lock(&shared.state);
+        let mut reindex = false;
+        let mut changes = Vec::with_capacity(batch.len());
+        for changed in &batch {
+            reindex |= mirror::apply(&mut state, changed);
+            changes.extend(mirror::store_change(&changed.change));
+        }
+        if reindex {
+            state.reindex();
+        }
+        changes
+    };
+    if let Some(last) = batch.last()
+        && let Some((_, seq)) = lock(&shared.at).as_mut()
+    {
+        *seq = last.seq;
+    }
+    if let Some(hook) = &shared.hook {
+        hook.on_changes(&Client::hook_handle(shared), &changes)
+            .await;
+    }
+    let last = lock(&shared.feed).publish(changes);
+    if let Some(last) = last {
+        let _ = shared.ticks.send(last);
+    }
+}
+
+/// Follows `session` until its connection ends or the client stops.
+async fn serve(shared: &Arc<Shared>, session: &mut Session, stop: &mut watch::Receiver<bool>) {
+    loop {
+        tokio::select! {
+            biased;
+            () = link::until_set(stop) => return,
+            changed = session.pushed.changes.recv() => match changed {
+                Some(first) => apply_batch(shared, first, &mut session.pushed.changes).await,
+                None => return,
+            },
+            revoked = session.pushed.revoked.recv() => match revoked {
+                Some(id) => {
+                    lock(&shared.revoked).insert(id);
+                    shared.credential_changes.send_modify(|n| *n += 1);
+                }
+                None => return,
+            },
+            message = session.subscription.next() => match message {
+                Ok(AgentMessage::TooOld(_)) => {
+                    tracing::info!(
+                        name: "frontend_client_too_old",
+                        "the agent's feed went past the mirror; loading it again"
+                    );
+                    match reload(shared, &session.link, session.boot, &mut session.pushed).await {
+                        Ok(subscription) => session.subscription = subscription,
+                        Err(error) => {
+                            tracing::warn!(
+                                name: "frontend_client_reload_failed",
+                                error = &error as &dyn std::error::Error,
+                                "the mirror could not be loaded again; reconnecting"
+                            );
+                            return;
+                        }
+                    }
+                }
+                Ok(other) => tracing::debug!(?other, "a frame for the subscription that is not TooOld"),
+                Err(_) => return,
+            },
+        }
+    }
+}
+
+/// Connects again: a new connection, its hello and [`begin`].
+async fn reconnect(shared: &Arc<Shared>) -> Result<Session, ConnectError> {
+    let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let config = &shared.config;
+    let (link, hello, pushed) = Link::open(
+        &config.socket,
+        &config.front_end,
+        &config.instance,
+        &config.credential,
+        generation,
+    )
+    .await?;
+    begin(shared, link, &hello, pushed).await
+}
+
+/// The connection task: serves a session, and when it ends connects
+/// again with backoff (D7), until the client stops.
+async fn run(shared: Arc<Shared>, mut session: Session) {
+    let mut stop = shared.stop.subscribe();
+    loop {
+        serve(&shared, &mut session, &mut stop).await;
+        session.link.close();
+        lock(&shared.link).take();
+        shared.status.send_replace(Status::Down);
+        if *stop.borrow() {
+            return;
+        }
+        tracing::warn!(
+            name: "frontend_client_down",
+            "the connection to the agent ended: reads come from the mirror and writes are refused until it is back"
+        );
+        let mut wait = RECONNECT_MIN;
+        session = loop {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = link::until_set(&mut stop) => return,
+            }
+            match reconnect(&shared).await {
+                Ok(session) => break session,
+                Err(error) => {
+                    lock(&shared.link).take();
+                    tracing::debug!(
+                        error = &error as &dyn std::error::Error,
+                        "the agent cannot be reached yet"
+                    );
+                }
+            }
+            wait = (wait * 2).min(RECONNECT_MAX);
+        };
+        tracing::info!(
+            name: "frontend_client_up",
+            "connected to the agent's front-end socket again"
+        );
+    }
+}
