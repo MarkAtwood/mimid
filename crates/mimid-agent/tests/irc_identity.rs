@@ -151,14 +151,14 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     // One-sided: alice's half, the label, the line to type.
     let half = user_half(&scid, ALICE).unwrap();
     let check = half.first_group().to_owned();
-    let said = ask(&mut irc, "identity alice-a").await;
+    let said = ask(&mut irc, "identity alice-a-cr3p").await;
     let text = said.join("\n");
     assert!(said.contains(&format!("    {half}")), "{text}");
     assert!(
         text.contains(&format!("Verifies {ALICE} only. {ALICE} can't verify you")),
         "{text}"
     );
-    let line = format!("verify alice-a code {check}");
+    let line = format!("verify alice-a-cr3p code {check}");
     assert!(text.contains(&line), "{text}");
     let alice_print = device_fingerprint(a1.signature_public_key(), ALICE).unwrap();
     assert!(
@@ -167,10 +167,10 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     );
 
     // Nothing verifies digits not shown: no check, or another one.
-    let said = ask(&mut irc, "verify alice-a").await;
+    let said = ask(&mut irc, "verify alice-a-cr3p").await;
     assert!(said[0].starts_with("compare first"), "{said:?}");
     let wrong = if check == "00000" { "11111" } else { "00000" };
-    let said = ask(&mut irc, &format!("verify alice-a code {wrong}")).await;
+    let said = ask(&mut irc, &format!("verify alice-a-cr3p code {wrong}")).await;
     assert!(said[0].contains("Nothing was verified"), "{said:?}");
     let verified = |store: &mimid_agent_store::Store| {
         store
@@ -185,7 +185,7 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     // The line identity printed.
     let said = ask(&mut irc, &line).await;
     assert!(
-        said[0].starts_with(&format!("verified alice-a's identity (SCID {scid})")),
+        said[0].starts_with(&format!("verified alice-a-cr3p's identity (SCID {scid})")),
         "{said:?}"
     );
     assert_eq!(
@@ -223,24 +223,25 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
         Some("changed")
     );
     // The identity notice names the command that acts on it.
-    let names_accept =
-        |m: &Msg| m.command == "NOTICE" && m.text().contains("/msg *mimid accept alice-a basic");
+    let names_accept = |m: &Msg| {
+        m.command == "NOTICE" && m.text().contains("/msg *mimid accept alice-a-cr3p basic")
+    };
     if !irc.seen.iter().any(names_accept) {
         irc.until("the identity notice's accept line", names_accept)
             .await;
     }
 
     // The downgrade warns first and does nothing until confirmed.
-    let said = ask(&mut irc, "accept alice-a basic").await;
+    let said = ask(&mut irc, "accept alice-a-cr3p basic").await;
     assert!(said[0].starts_with("WARNING"), "{said:?}");
-    assert_eq!(said[2], "To go ahead: accept alice-a basic confirm");
+    assert_eq!(said[2], "To go ahead: accept alice-a-cr3p basic confirm");
     assert!(
         bob.store.comparison_code(ALICE).await.is_ok(),
         "still pinned"
     );
-    let said = ask(&mut irc, "accept alice-a basic confirm").await;
+    let said = ask(&mut irc, "accept alice-a-cr3p basic confirm").await;
     assert!(
-        said[0].starts_with("accepted alice-a without a did:webvh identity"),
+        said[0].starts_with("accepted alice-a-cr3p without a did:webvh identity"),
         "{said:?}"
     );
 
@@ -253,23 +254,23 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
     })
     .await;
     let basic_print = device_fingerprint(basic.signature_public_key(), ALICE).unwrap();
-    let said = ask(&mut irc, "devices alice-a").await;
+    let said = ask(&mut irc, "devices alice-a-cr3p").await;
     let text = said.join("\n");
     assert!(text.contains(&basic_print.to_string()), "{text}");
-    let said = ask(&mut irc, "verify alice-a 1234").await;
+    let said = ask(&mut irc, "verify alice-a-cr3p 1234").await;
     assert!(
         said[0].starts_with("give at least the first 5 digits"),
         "{said:?}"
     );
     let said = ask(
         &mut irc,
-        &format!("verify alice-a {}", basic_print.first_group()),
+        &format!("verify alice-a-cr3p {}", basic_print.first_group()),
     )
     .await;
     assert_eq!(
         said,
         [format!(
-            "verified the device of alice-a with fingerprint {basic_print}"
+            "verified the device of alice-a-cr3p with fingerprint {basic_print}"
         )]
     );
     basic.send_text(&two, "basic again").await.unwrap();

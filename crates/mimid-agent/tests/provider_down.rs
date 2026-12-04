@@ -41,7 +41,7 @@ const SENT_AT: &str = "2026-12-02T12:00:00Z";
 
 /// alice's IRC hostmask (`<local>-<label>`, docs/design/agent-frontends.md
 /// §7.3).
-const ALICE_MASK: &str = "alice-a!alice@a.example";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
 
 /// The caps the IRC client asks for; `echo-message` is what shows the
 /// client its own message once it is sent.

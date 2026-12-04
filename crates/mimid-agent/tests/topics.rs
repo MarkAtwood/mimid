@@ -23,8 +23,8 @@ use mimid_agent_store::Store;
 use mimid_agent_store::record::Message;
 use serde_json::{Value, json};
 
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const BOB_MASK: &str = "bob-a!bob@a.example";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
 
 /// The caps a full client asks for.
 const ALL_CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];

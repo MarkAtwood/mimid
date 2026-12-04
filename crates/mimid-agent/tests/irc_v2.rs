@@ -21,10 +21,10 @@ use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
 
 /// alice's and bob's nicks and hostmasks (§7.3).
-const ALICE_NICK: &str = "alice-a";
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const BOB_NICK: &str = "bob-a";
-const BOB_MASK: &str = "bob-a!bob@a.example";
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const BOB_NICK: &str = "bob-a-s5ov";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
 
 /// The caps every test asks for.
 const CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];
@@ -270,8 +270,8 @@ async fn a_query_from_a_stranger_waits_as_an_invite() {
 }
 
 /// bob on b.example's nick and hostmask (§7.3: the label is `b`).
-const BOB_B_NICK: &str = "bob-b";
-const BOB_B_MASK: &str = "bob-b!bob@b.example";
+const BOB_B_NICK: &str = "bob-b-2ugo";
+const BOB_B_MASK: &str = "bob-b-2ugo!bob@b.example";
 
 /// Oracles: as [`private_queries_are_one_to_one_rooms`] and
 /// [`chathistory_pages_channels_and_queries`], across two providers

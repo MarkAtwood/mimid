@@ -25,7 +25,7 @@ use mimid_agent::config::IrcSetting;
 use mimid_agent_store::InvitePolicy;
 
 /// alice's nick: `<local>-<label>` (§7.3).
-const ALICE_NICK: &str = "alice-a";
+const ALICE_NICK: &str = "alice-a-cr3p";
 
 /// The `[irc]` table every daemon here runs with. In the file, not set
 /// after parsing, so the settings in use are the file's and a `REHASH`

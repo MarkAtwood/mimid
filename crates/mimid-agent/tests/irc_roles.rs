@@ -20,10 +20,10 @@ use mimid_agent_core::HostOptions;
 use mimid_agent_store::Store;
 use serde_json::{Value, json};
 
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const ALICE_NICK: &str = "alice-a";
-const BOB_MASK: &str = "bob-a!bob@a.example";
-const BOB_NICK: &str = "bob-a";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const ALICE_NICK: &str = "alice-a-cr3p";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
+const BOB_NICK: &str = "bob-a-s5ov";
 
 const BANNED: u32 = 1;
 /// "member": the role the agent gives the users it adds

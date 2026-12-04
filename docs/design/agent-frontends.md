@@ -1163,14 +1163,34 @@ never change, so logs and scripts keep working.
   display name, so a peer cannot pick its own nick or claim another
   user's. Characters are `[A-Za-z0-9_-]`, not starting with a digit or
   `-`; anything else becomes `_`. `NICKLEN=30`.
-  - The user's own nick is its local part. It is reserved first, so no
-    remote user can take it (tailircd's shadowing, irc-lessons.md).
-  - A user on the user's own provider gets the bare local part.
-  - A user on another provider gets `<local>-<label>`, where the label is
-    the first DNS label of the domain: `bob-evil` for
-    `mimi://evil.example/u/bob` (question 3).
-  - On a remaining collision, or past NICKLEN, cut and append `-` and 4
-    base32 characters of SHA-256 of the URI.
+  - Every user, the user themself included, gets
+    `<local>-<label>-<hash>` (question 3; decision mimid-1wgh.285). The
+    label is the DNS label just left of the domain's public suffix under
+    the Public Suffix List, private section included, in lowercase:
+    `bob-example-zhft` for `mimi://foo.example.com/u/bob`,
+    `jane-example-jspj` for `mimi://example.co.uk/u/jane`, and
+    `bob-mark-t4qg` for `mimi://mark.github.io/u/bob`. Where no label is
+    left of a suffix the label is the first one: a domain that is itself
+    a public suffix (`co.uk` gives `co`), a single label, an IPv4
+    literal (`192`) or a bracketed IPv6 literal (the whole bracket, its
+    characters made `_`). A `:<port>` and a trailing `.` are not looked
+    up. A top-level domain the list does not know is a one-label suffix
+    by the list's default rule, so `a.example` gives `a`. The hash is
+    `-` and 4 base32 characters of SHA-256 of the URI, always present.
+    The list is the one the `psl` crate embeds, pinned exactly in the
+    workspace (2.1.259); a later list changes only nicks given after
+    the upgrade, since a nick already given is kept.
+  - Past NICKLEN the local part is cut first, then the label, each to
+    no fewer than one character, and never the hash. A `_` put in
+    front of a local part starting with a digit or `-` counts as part of
+    the local part.
+  - The user's own nick is reserved first, so no remote user can take
+    it (tailircd's shadowing, irc-lessons.md). A nick kept in the user's
+    own person record replaces the one made at startup, so the user's
+    nick, like everyone's, survives a change of the rule.
+  - Two URIs whose nicks still collide, which takes their hashes
+    colliding or a kept nick, are told apart by hashing the later URI
+    again with `#1`, `#2` and so on.
   - The service nick is `*mimid` (decision mimid-1wgh.224), after ZNC's
     `*status`. RFC 2812 §2.3.1 allows no `*` in a nick and neither do
     the rules above, so no person's nick, made here or read back from a
@@ -1197,9 +1217,10 @@ never change, so logs and scripts keep working.
   given, and WHOWAS answers with it. Within one run nothing is ever
   taken back: a nick is bound to a user in one function and never
   unbound, so there is at most one entry per nick and the time is a
-  "known here since". The derivation is not injective — two URIs with
-  the same local part and the same first DNS label want the same nick,
-  and the second is suffixed — so which user holds the bare nick depends
+  "known here since". The derivation is not injective — two URIs whose
+  20-bit hashes collide want the same nick if their local parts and
+  labels agree, and so does a URI whose nick a kept record already
+  claims, and the second is hashed again — so which user holds the nick depends
   on who arrived first, and that order can differ between runs, since a
   kept `ext["irc"]["nick"]` is given again when it is malformed or was
   taken first. That reassignment happens only at startup, inside the
@@ -1560,6 +1581,9 @@ These override anything in §4 that disagrees.
    `direct` flag is §7.29; IRC v2's queries are §7.32.)
 3. **Every nick carries its provider.** `<local>-<label>` for everyone,
    the user's own provider included. A nick never moves between people.
+   (The label became the registrable one and a hash was added on
+   2026-12-04: `<local>-<label>-<hash>`, decision mimid-1wgh.285, §4
+   "Names".)
 4. **No attachments in v1.** Neither links nor a placeholder line are
    required; no `/irc/blob` route and no new authorization at the agent
    boundary. A message's text is shown; its attachments are not. (For IRC v2 and the other front ends the store
