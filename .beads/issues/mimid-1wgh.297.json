@@ -2,14 +2,14 @@
   "id": "mimid-1wgh.297",
   "title": "jmap-chat: abuse reporting in the core draft",
   "description": "New core Message/reportAbuse; draft-atwood-jmap-chat-mimi-00 §Reporting Abuse becomes the MIMI binding. Slack, Discord, Matrix (/rooms/{id}/report) and XMPP (XEP-0377) all report messages to moderators or operators; today only the MIMI companion defines a report method. Define a scheme-neutral method (messageIds, reason, note; accepted/refused) with MIMI mapping it to AbuseReport and franks.\n\nFrom mimid-1wgh.280 (jmap-chat 'will it fit' reading against Slack/Discord, Matrix, XMPP), ranked change 7. Writes to jmap-chat-spec need Mark's OK.",
-  "notes": "Mark 2026-12-04: APPROVED (A): scheme-neutral core Message/reportAbuse (messageIds, reason, note; accepted/refused); jmap-chat-mimi-00 §Reporting Abuse becomes the MIMI binding (AbuseReport, franks). mimid implements the core method over its MIMI mapping (clears report.rs's INVENTED label, see mimid-7n7n.42). Spec, crate-jmap and mimid writes approved (push needs its own OK).",
+  "notes": "Mark 2026-12-04: APPROVED (A): scheme-neutral core Message/reportAbuse (messageIds, reason, note; accepted/refused); jmap-chat-mimi-00 §Reporting Abuse becomes the MIMI binding (AbuseReport, franks). mimid implements the core method over its MIMI mapping (clears report.rs's INVENTED label, see mimid-7n7n.42). Spec, crate-jmap and mimid writes approved (push needs its own OK).\nSpec written 2026-12-04: jmap-chat-spec commit c4e592c. Core Message/reportAbuse: messageIds, reason (spam/abuse per XEP-0377, base:detail), note; response status accepted/refused (+refused:detail). mimi-00 is the binding: one sender, reason carried in AbuseReport note (MIMI assigns no AbuseType), optional reasonCode kept, refused:notAllowed / refused:unverifiedMessage, HTTP status renamed hubStatus. Remaining: crate-jmap method types; mimid report.rs moves from reasonCode/responseCode/status to reason/status/hubStatus and drops the INVENTED label (mimid-7n7n.42); impl-status lines in both drafts then go to Yes. Not pushed.",
   "status": "open",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T19:30:51.977424268Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T20:59:01.487665663Z",
+  "updated_at": "2026-12-04T21:39:13.974870636Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.297",
