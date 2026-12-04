@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.252",
   "title": "How a block that outlived a forget is kept, revived and lifted",
   "description": "INVENTED, NOT FROM SPEC. Readings the build of decision mimid-1wgh.251 (bead mimid-7n7n.23.13) makes where .251 leaves a choice. Chosen by the build agent; NOT reviewed by Mark. docs/design/self-room.md §2.1, §5.3.\n\n1. REPRESENTATION. Not a blocked-only Person stub but State::forgotten_blocks, a set of normalized user URIs, saved as the meta row forgottenBlocks (no schema bump, as selfStateQueue). Alternative: keep the Person with a hidden/stub flag. Rejected: every front-end path that reads state.people (JMAP persist and projection, IRC names, METADATA, WHOWAS, MONITOR, counts) would need a filter, and a missed one shows the forgotten contact. With the set, no front end sees anything; State::is_blocked reads both.\n\n2. REVIVAL. A Person made for the user again takes the block from the set and is blocked: Store::person_for (seen as a sender or participant; a blocked sender's message is dropped before it, so a message alone does not revive) and Store::add_person_here (add_person, and a received Contact present). The new record has a new key (JMAP ids are not reused).\n\n3. JMAP CREATE DOES NOT UNBLOCK. ChatContact/create for a user in the set makes a blocked record; the backend no longer calls block_person(false) after a create (only on update, or a create that blocks), and the projection writes blocked=true back. Alternative: the create's default blocked=false unblocks. Rejected: .251 says only an explicit unblock lifts a block. (ChatContact/set destroy is forbidden by crate-jmap, so on JMAP a forget only arrives from another device.)\n\n4. UNBLOCK WITH NO RECORD. A received Block{false} for a user with no Person removes them from the set. A received Block{true} for a user already in the set makes no Person (before, a block with no record always made a visible one, .248 item 5; that rule still holds for a user not blocked here). Locally, unblocking a forgotten user means adding them again (they come back blocked) and unblocking that record; there is no unblock-by-URI API.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T00:27:25.436411649Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T00:27:25.436411649Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T07:37:07.846967212Z",
+  "closed_at": "2026-12-04T07:37:07.846967212Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.252",

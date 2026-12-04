@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.242",
   "title": "Self-state merge: readings .232/.233/.239 leave open (ties, unknown keys, full table, watermark scope)",
   "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §5.2-§5.5; decisions mimid-1wgh.232, .233, .239; built in self-room step 4 (mimid-7n7n.23.4), crates/mimid-agent-store/src/self_state/merge.rs. Chosen by the step-4 agent; NOT reviewed by Mark.\n\nTHE QUESTION. .232/.233/.239 leave these open for a merge that must converge whatever the arrival order:\n(1) Two ops for one key in one Ops message share a version. Which wins?\n(2) Two entries for one key with the same version but different values (only possible within one message, or from a faulty device). Which wins?\n(3) Two read marks for the same message with different read_at.\n(4) Unknown ops (§5.5): what is their key?\n(5) Does the .239 watermark guard every key, or only keys that can hold tombstones?\n(6) Past MAX_SELF_STATE_ENTRIES with no tombstone left to evict (every entry live: blocks, contacts, reads, unknowns)?\n(7) Does the merge adopt a received snapshot's watermark (.241)?\n(8) What happens to the watermark on the TOMBSTONE_HORIZON discard of a rejoin?\n(9) Are room URIs normalized for the read/ key?\n\nCHOSEN.\n(1) The last op in the message, as the sender applied them; an Ops message is cut to its last op per key before merging.\n(2) Each register keeps the maximum of a total order: (version, value), value ordered true over false, present over absent, then name. So any order of arrival gives one winner.\n(3) Read register order: (read message accepted_at, MessageId, earliest read_at, op version). Earliest read_at because the first read starts the burn-on-read clock (.225).\n(4) Their exact bytes, with the newest version that carried them. Never evicted.\n(5) Only block/ and contact/ keys. Only tombstones are evicted, and only those keys hold tombstones, so on read/ and unknown keys the watermark could only drop real data.\n(6) The new key is refused and counted (Merged::refused_full); existing state is kept. The other reading, evicting live entries, loses a block a user set.\n(7) No, not in step 4. Adopting W while chunks of the same snapshot or late ops are still arriving drops live entries at or below W for keys this device has no entry for, so order would matter. Step 8 decides when it is safe (for example after the whole snapshot is applied).\n(8) It is cleared. The rejoining device discards live entries older than the horizon too and takes them back from the next snapshot; a kept watermark would make it ignore exactly those. Up-to-date devices do not send an older true over a tombstone they hold, so the snapshot does not resurrect.\n(9) Yes, with normalized_uri, as rooms are looked up (decision mimid-1wgh.52).",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T20:48:43.552765635Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-03T20:48:43.552765635Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T07:37:06.537983269Z",
+  "closed_at": "2026-12-04T07:37:06.537983269Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.242",

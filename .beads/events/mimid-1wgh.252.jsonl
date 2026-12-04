@@ -1,2 +1,4 @@
 {"id":"01a23e72-dfff-7600-bf89-1effc25f077c","issue_id":"mimid-1wgh.252","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-04T00:27:25.567416842Z"}
 {"id":"01a23e72-e196-746e-9cb4-88778afb1ee5","issue_id":"mimid-1wgh.252","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-04T00:27:25.974292273Z"}
+{"id":"01a23ffc-4752-71d5-b763-96a0e9c2b96c","issue_id":"mimid-1wgh.252","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-04T07:37:07.666120903Z"}
+{"id":"01a23ffc-480b-712f-9620-6840e1aa8e44","issue_id":"mimid-1wgh.252","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Reviewed and accepted by Mark 2026-12-04.","created_at":"2026-12-04T07:37:07.851078453Z"}
