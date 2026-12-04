@@ -2386,6 +2386,7 @@ impl Agent {
                 status: RoomStatus::Active,
                 out_of_sync: None,
                 joined_epoch: None,
+                left_self_room: false,
             },
         );
         self.save()?;
@@ -2723,6 +2724,7 @@ impl Agent {
                 status: RoomStatus::Active,
                 out_of_sync: None,
                 joined_epoch: Some(epoch),
+                left_self_room: false,
             },
         );
         let (replay, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.state.held)
@@ -3354,6 +3356,7 @@ impl Agent {
                 status: RoomStatus::Active,
                 out_of_sync: None,
                 joined_epoch: Some(epoch),
+                left_self_room: false,
             },
         );
         let held_key = format!("group:{group_id}");
@@ -4378,6 +4381,19 @@ impl Agent {
         Ok(self.self_room_check(room)?.is_ok())
     }
 
+    /// Whether `room` is a self room of this user's that this device left
+    /// for the kept one ([`Agent::abandon_self_room`]) and has not been
+    /// in since. [`Agent::is_self_room`] reads the group state, which
+    /// leaving deleted, so it cannot say; events of the room from before
+    /// it was left can still be delivered after (bead mimid-z4hm).
+    #[must_use]
+    pub fn left_self_room(&self, room: &str) -> bool {
+        self.state
+            .rooms
+            .get(room)
+            .is_some_and(|r| r.status == RoomStatus::Left && r.left_self_room)
+    }
+
     /// Every room this device is active in that is its user's self room
     /// ([`Agent::is_self_room`]), in octet order of their URIs. More than
     /// one is two devices that each made one (docs/design/self-room.md
@@ -4443,6 +4459,9 @@ impl Agent {
         }
         self.in_transaction(|agent| {
             agent.finish_leaving(room);
+            if let Some(r) = agent.state.rooms.get_mut(room) {
+                r.left_self_room = true;
+            }
             if !agent.state.unbind.iter().any(|r| r == room) {
                 agent.state.unbind.push(room.to_owned());
             }

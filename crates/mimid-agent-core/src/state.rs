@@ -108,6 +108,13 @@ pub(crate) struct Room {
     /// was set for one.
     #[serde(default)]
     pub joined_epoch: Option<u64>,
+    /// A self room of this user's that this device left for the kept
+    /// one ([`crate::Agent::abandon_self_room`]). Its group state is
+    /// gone, so [`crate::Agent::is_self_room`] can no longer recognize
+    /// it, but events of it the journal still holds are of a self room
+    /// all the same ([`crate::Agent::left_self_room`]; bead mimid-z4hm).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_self_room: bool,
 }
 
 /// A Welcome waiting for [`crate::Agent::join`].
@@ -936,6 +943,7 @@ pub fn mark_out_of_sync(
         status: RoomStatus::Active,
         out_of_sync: None,
         joined_epoch: None,
+        left_self_room: false,
     });
     held.out_of_sync = Some((epoch, reason.to_owned()));
     serde_json::to_string(&state)
@@ -1061,6 +1069,7 @@ mod tests {
                     status: RoomStatus::Active,
                     out_of_sync,
                     joined_epoch: None,
+                    left_self_room: false,
                 },
             );
         }
