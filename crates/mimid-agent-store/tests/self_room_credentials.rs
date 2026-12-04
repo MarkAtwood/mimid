@@ -5,7 +5,10 @@
 //! - did:webvh: a BasicCredential leaf naming the user in the self room
 //!   has its operations ignored, while a leaf of the user's own SCID's
 //!   are merged; the room stays the self room; the user is told once, in
-//!   the system Chat, however often the leaves are read again.
+//!   the system Chat, however often the leaves are read again. While the
+//!   leaf is there the user's own devices send nothing into the room
+//!   (decision mimid-1wgh.249 A; bead mimid-7n7n.23.14), and what they
+//!   held goes once it is forgotten.
 //! - BasicCredential: each new own device raises one notice, with the
 //!   device count, and a replay of the same leaves raises no second.
 //!
@@ -312,10 +315,16 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     })
     .await;
 
-    // B, a device of alice's SCID, then adds dave.
+    // B, a device of alice's SCID, then adds dave. It holds the op while
+    // the ghost is a leaf (decision mimid-1wgh.249 A), and sends it once
+    // A has forgotten the ghost.
     let b = store_of(b);
     until_store(&b, &changes, |s| s.self_room_live()).await;
     b.add_person("b-dave".to_owned(), DAVE, Some("Dave".to_owned()));
+    b.sync().await.unwrap();
+    assert_eq!(b.state().self_state_queue.len(), 1, "held while paused");
+    let ghost_signature = ghost.agent().lock().await.signature_public_key().to_vec();
+    forget(&a, &ghost_signature).await;
     until_store(&b, &changes, |s| {
         s.state().self_state_queue.is_empty() && has_contact_register(s, DAVE)
     })
@@ -348,6 +357,113 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
     let a = store_of(again);
     a.sync().await.unwrap();
     assert_eq!(notices(&a, own_identity).len(), 1, "after a restart");
+}
+
+/// Has `store` forget alice's device whose signature key is `key`
+/// (`Store::forget_device`), which removes its leaf from the self room.
+async fn forget(store: &Store, key: &[u8]) {
+    let id = {
+        let mut agent = store.agent().lock().await;
+        agent
+            .devices()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.signature_key == key)
+            .expect("the device is listed")
+            .id
+    };
+    let forgotten = store.forget_device(&id).await.unwrap();
+    assert!(forgotten.failed.is_empty(), "{forgotten:?}");
+    assert!(!forgotten.removed_from.is_empty(), "{forgotten:?}");
+}
+
+/// self-room.md §8.1 (decision mimid-1wgh.249 A): while a leaf without
+/// alice's SCID is in the self room, device A sends nothing there: a
+/// block stays queued, a snapshot for the new leaf stays due without
+/// waking the sync loop, and the notice says syncing is paused. Once A
+/// forgets the device, the queued ops go and device B applies them.
+///
+/// Oracles: what is queued is what the test did on A; that the queue
+/// still holds it after sync rounds is the send not having happened (a
+/// sent op leaves the queue, `self_state::queue`), and likewise a sent
+/// snapshot clears `due`; B's records change only by ops that reached
+/// the hub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn did_webvh_a_basic_leaf_in_the_self_room_pauses_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let changes = server.changes.clone();
+    let mut a = device(&server, dir, "a").await;
+    let mut b = device(&server, dir, "b").await;
+    let log = log(&[&a, &b]);
+    for d in [&mut a, &mut b] {
+        d.use_did_webvh_credential(log.credential().unwrap())
+            .await
+            .unwrap();
+    }
+    let room = make_self_room(&mut a).await;
+    join_self_room(&mut b, &room, &changes).await;
+    let a = store_of(a);
+    a.set_snapshot_jitter(std::time::Duration::ZERO);
+    let b = store_of(b);
+    until_store(&a, &changes, |s| leaves(s, &room) == 2).await;
+    until_store(&b, &changes, |s| s.self_room_live()).await;
+
+    // Not paused, A's op goes, and gives a snapshot something to carry.
+    a.add_person("a-carol".to_owned(), CAROL, Some("Carol".to_owned()));
+    until_store(&a, &changes, |s| {
+        s.state().self_state_queue.is_empty() && has_contact_register(s, CAROL)
+    })
+    .await;
+
+    let mut ghost = device(&server, dir, "ghost").await;
+    join_self_room(&mut ghost, &room, &changes).await;
+    let ghost_signature = ghost.signature_public_key().to_vec();
+    until_store(&a, &changes, |s| leaves(s, &room) == 3).await;
+    // The round that saw the new leaf made a snapshot due at once.
+    a.sync().await.unwrap();
+    assert!(
+        a.state().self_room_watch.due.is_some(),
+        "the snapshot for the new leaf was sent"
+    );
+    assert_eq!(a.snapshot_wait(), None, "a paused snapshot wakes no sync");
+
+    let dave = "a-dave".to_owned();
+    a.add_person(dave.clone(), DAVE, None);
+    assert!(a.block_person(&dave, true));
+    a.sync().await.unwrap();
+    a.sync().await.unwrap();
+    assert_eq!(a.state().self_state_queue.len(), 2, "held while paused");
+    assert!(a.state().self_room_watch.due.is_some(), "still due");
+
+    let reported = notices(&a, own_identity);
+    assert_eq!(reported.len(), 1, "{reported:#?}");
+    assert!(
+        reported[0]
+            .1
+            .contains("Syncing to your account's other devices is paused"),
+        "{}",
+        reported[0].1
+    );
+
+    // Forgotten, the ghost's leaf leaves, and what A held goes.
+    forget(&a, &ghost_signature).await;
+    until_store(&a, &changes, |s| {
+        leaves(s, &room) == 2
+            && s.state().self_state_queue.is_empty()
+            && s.state().self_room_watch.due.is_none()
+    })
+    .await;
+    until_store(&b, &changes, |s| {
+        let state = s.state();
+        state
+            .person_of_user(DAVE)
+            .and_then(|key| state.people.get(key))
+            .is_some_and(|person| person.blocked)
+    })
+    .await;
 }
 
 /// self-room.md §8.2, §10 (BasicCredential: a new leaf in the self room
