@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.39",
+  "title": "mimid behind the jmap-chat drafts: readDisposition, intent, Chat.roomId and Consent/*, supportsMimiKeyedCalls, vtc:websocket capability, stale rustdoc",
+  "description": "Found drafting the RFC 7942 Implementation Status (bead mimid-1wgh.213; scratchpad impl-status-draft.md, at mimid 39466a8a, crate-jmap e6324db8). Each is mimid lagging the current ~/PROJECT/jmap-chat-spec drafts: (1) a client-supplied readDisposition is refused, the draft allows it alongside readAt; (2) intent is not stored though the draft says MUST NOT reject; the crate-jmap rev has no intent field (needs a crate-jmap write, Mark's OK); (3) Chat.roomId is still sent and Consent/* still served, both cut from the drafts in ff79fbd; rustdoc cites removed sections; (4) supportsMimiKeyedCalls still sent, no longer defined by jmap-vtc; (5) urn:ietf:params:jmap:vtc:websocket not advertised though jmap-vtc-wss MUSTs it for a server taking VTCStreamEnable; (6) stale rustdoc: mimid-agent-jmap lib.rs on reachable, push.rs on delivery; (7) didChangedAt not set on a first did binding, which jmap-chat-did counts as a change (mimid's test asserts the opposite). Split per item when it is next; each fix starts with a failing test.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T07:53:05.935863409Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T07:53:05.935863409Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.39",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-04T07:53:06.232654981Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
