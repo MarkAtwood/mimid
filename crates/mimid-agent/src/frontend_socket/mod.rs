@@ -1,0 +1,499 @@
+//! The front-end socket (docs/design/agent-frontend-protocol.md §4;
+//! decision mimid-1wgh.173; bead mimid-wmdj.1.3): the agent's side of the
+//! protocol between it and a front end that runs as its own program,
+//! served on the Unix socket `<state_dir>/frontend.sock` with
+//! `[frontend_socket] enabled`, off by default. The messages and their
+//! codec are mimid-frontend's; this module binds the socket, admits
+//! connections and answers them from the daemon's [`Store`] and
+//! [`Credentials`].
+//!
+//! # Starting and stopping
+//!
+//! [`FrontendSocket::bind`] runs in [`crate::Daemon::start`] after
+//! `Agent::open` has taken the state directory's lock, so the path is
+//! this daemon's to replace: a second daemon on the same directory is
+//! stopped by the lock before it looks at the path (note §6 item 1).
+//! It then:
+//!
+//! 1. refuses a path of [`SUN_PATH_MAX`] octets or more, which a
+//!    `sockaddr_un` cannot hold with its terminating NUL, rather than
+//!    letting it be cut;
+//! 2. requires the state directory to be mode 0700;
+//! 3. removes a socket left at the path, or at [`TEMP_NAME`] beside it,
+//!    by a daemon that was killed, and refuses any other kind of file
+//!    there (a regular file, a directory, a symbolic link);
+//! 4. binds the socket at [`TEMP_NAME`], sets it to mode 0600 and only
+//!    then renames it to its path, so the path never names a socket of
+//!    any other mode. The plan said to bind under a restrictive umask;
+//!    the umask is the process's, so changing it while other threads make
+//!    files and directories would give theirs the wrong mode too, and
+//!    the workspace has no safe call for it. The rename gives the same
+//!    guarantee for this socket alone (decision mimid-1wgh.273);
+//! 5. reads the agent's uid from the socket it just made.
+//!
+//! The socket is removed when the [`FrontendSocket`] is dropped, which
+//! [`FrontendSocket::serve`] does when the daemon stops, if the path
+//! still names the socket this daemon bound.
+//!
+//! # Admitting a connection
+//!
+//! Authorization at this boundary happens in one place,
+//! `connection::admit`, in this order (decision mimid-1wgh.264, which
+//! amends D4 of the plan):
+//!
+//! 1. the peer's uid, as the kernel gives it (`SO_PEERCRED`, through
+//!    tokio's `UnixStream::peer_cred`), must be the agent's
+//!    ([`peer_allowed`]); otherwise the connection is closed unanswered;
+//! 2. at most [`flow::MAX_CONNECTIONS`] connections are open at once; one
+//!    past it is answered `rateLimited` and closed;
+//! 3. the first frame must be `FrontEndHello` and arrive within
+//!    [`flow::HELLO_TIMEOUT`]; a later version is answered
+//!    `unsupportedVersion`;
+//! 4. the hello's `credential`, the agent token or an app password, is
+//!    checked by the credential table ([`Credentials::check_bearer`]),
+//!    the one check every other listener of the agent makes. A missing,
+//!    empty or wrong one is answered `unauthorized` after the delay the
+//!    per-source limiter gives, the socket counting as one loopback
+//!    source ([`SOCKET_SOURCE`]; decision mimid-1wgh.274);
+//! 5. an `instance` with a connection open already is answered `busy`
+//!    (decision mimid-1wgh.266).
+//!
+//! The socket's mode and the state directory's are not the whole of the
+//! authorization, but the first of it: another user cannot reach the
+//! socket at all.
+//!
+//! # Serving
+//!
+//! After `AgentHello` (`boot` from [`Store::boot`], decision
+//! mimid-1wgh.263) every frame is a request, answered in any order, at
+//! most [`flow::MAX_OUTSTANDING`] outstanding; one past it is answered
+//! `rateLimited` at once. What each request maps to is `request`'s
+//! table. Records go out through mimid-agent-store's `projection`: the
+//! serde JSON form without `ext`, written as CBOR (decision
+//! mimid-1wgh.261), and nothing of the user's self room in any frame.
+//! A connection whose hello credential is revoked is sent
+//! `CredentialRevoked` and closed; any other credential it was told of
+//! (by `Login` or `ScramFinish`) is sent `CredentialRevoked` and the
+//! connection stays.
+//!
+//! # Limitations
+//!
+//! - Unix only, as the whole workspace is (mimid-agent-core uses
+//!   `std::os::unix` throughout); the setting has no meaning elsewhere.
+//! - No `Account` record is sent: mimid-agent-store's projection has
+//!   none, and the user's URI is in `AgentHello`.
+//! - A record whose image does not fit in one frame, or that is no image
+//!   (a float), is left out of `Load` and its `Changed` is not sent; each
+//!   is logged as `frontend_record_too_large` (decision mimid-1wgh.275).
+//!   No record the store makes comes near [`mimid_frontend::MAX_FRAME_LEN`].
+//! - `BlobGet` reads the whole blob for each chunk, and a `BlobPut` is
+//!   held in memory until its last chunk, at most
+//!   [`crate::MAX_SIZE_UPLOAD`] octets in [`crate::MAX_CONCURRENT_UPLOAD`]
+//!   uploads per connection.
+//! - A front end's requests are not cancelled when it closes: one
+//!   already handed to the store runs to its end.
+
+mod connection;
+mod request;
+
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use mimid_agent_store::Store;
+use mimid_agent_store::credentials::Credentials;
+use mimid_frontend::flow;
+use tokio::net::UnixListener;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinSet;
+
+use crate::http::stopped;
+use crate::tailnet::Tailnet;
+
+/// The most octets of a Unix socket's path, its terminating NUL
+/// included: `sun_path` of `sockaddr_un`, 108 on Linux and 104 on macOS
+/// and the BSDs. A path of this many octets or more is refused.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const SUN_PATH_MAX: usize = 108;
+
+/// The most octets of a Unix socket's path, its terminating NUL
+/// included: `sun_path` of `sockaddr_un`, 108 on Linux and 104 on macOS
+/// and the BSDs. A path of this many octets or more is refused.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const SUN_PATH_MAX: usize = 104;
+
+/// The name the socket is bound at before it is made 0600 and renamed to
+/// [`flow::SOCKET_NAME`]: shorter than that name, so a path that fits
+/// fits here too. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273).
+pub const TEMP_NAME: &str = "frontend.tmp";
+
+/// The source the per-source limiter counts a failed hello credential
+/// against: the socket is reached from this machine only, so it is one
+/// loopback source, with the loopback threshold. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.274).
+pub const SOCKET_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+/// How long the accept loop waits after `accept` fails (out of file
+/// descriptors, say) before it tries again, so it does not spin.
+/// INVENTED, NOT FROM SPEC.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
+/// Why the front-end socket could not be set up.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SocketError {
+    /// The socket's path does not fit in a `sockaddr_un`.
+    #[error(
+        "the front-end socket path {} is {len} octets; a Unix socket path must be shorter than \
+         {max} octets here, so use a shorter state_dir",
+        path.display()
+    )]
+    PathTooLong {
+        /// The socket's path.
+        path: PathBuf,
+        /// Its length in octets.
+        len: usize,
+        /// [`SUN_PATH_MAX`].
+        max: usize,
+    },
+    /// The state directory is not mode 0700.
+    #[error(
+        "the state directory {} is mode {mode:04o}; the front-end socket needs it to be 0700",
+        path.display()
+    )]
+    StateDirMode {
+        /// The state directory.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// Something other than a socket is at the socket's path.
+    #[error("{} is a {kind}, not a socket; the agent does not remove it", path.display())]
+    NotASocket {
+        /// The path.
+        path: PathBuf,
+        /// What is there.
+        kind: &'static str,
+    },
+    /// A file operation failed.
+    #[error("cannot {what} {}", path.display())]
+    Io {
+        /// What was being done.
+        what: &'static str,
+        /// The path.
+        path: PathBuf,
+        /// The I/O error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// What every connection shares.
+pub(crate) struct Shared {
+    pub(crate) store: Arc<Store>,
+    pub(crate) credentials: Arc<Credentials>,
+    pub(crate) tailnet: Option<Arc<Tailnet>>,
+    /// The `instance` of every connection past its hello (decision
+    /// mimid-1wgh.266).
+    pub(crate) instances: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// The bound front-end socket, until [`FrontendSocket::serve`] runs it.
+pub struct FrontendSocket {
+    listener: UnixListener,
+    path: PathBuf,
+    /// The device and inode of the socket bound, so that only it is
+    /// removed.
+    inode: (u64, u64),
+    /// The agent's uid: the owner of the socket it made.
+    uid: u32,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for FrontendSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrontendSocket")
+            .field("path", &self.path)
+            .field("uid", &self.uid)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a peer whose uid the kernel gave as `peer` may connect to an
+/// agent running as `agent`: only the same uid, and never a peer whose
+/// uid could not be read.
+#[must_use]
+pub fn peer_allowed(peer: Option<u32>, agent: u32) -> bool {
+    peer == Some(agent)
+}
+
+/// The kind of file `metadata` describes, for [`SocketError::NotASocket`].
+fn kind_of(metadata: &std::fs::Metadata) -> &'static str {
+    let kind = metadata.file_type();
+    if kind.is_dir() {
+        "directory"
+    } else if kind.is_symlink() {
+        "symbolic link"
+    } else if kind.is_file() {
+        "regular file"
+    } else {
+        "special file"
+    }
+}
+
+/// Removes a socket at `path`, and refuses any other kind of file there.
+fn clear(path: &Path) -> Result<(), SocketError> {
+    let io = |what, source| SocketError::Io {
+        what,
+        path: path.to_owned(),
+        source,
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io("inspect", error)),
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // The state lock is held, so no other agent serves it: a
+            // socket left by a daemon that was killed (note §6 item 1).
+            tracing::info!(
+                name: "frontend_socket_stale_removed",
+                path = %path.display(),
+                "a socket left at the front-end socket's path is removed"
+            );
+            std::fs::remove_file(path).map_err(|e| io("remove", e))
+        }
+        Ok(metadata) => Err(SocketError::NotASocket {
+            path: path.to_owned(),
+            kind: kind_of(&metadata),
+        }),
+    }
+}
+
+/// `path`'s length checked against [`SUN_PATH_MAX`].
+fn check_length(path: &Path) -> Result<(), SocketError> {
+    let len = path.as_os_str().len();
+    if len >= SUN_PATH_MAX {
+        return Err(SocketError::PathTooLong {
+            path: path.to_owned(),
+            len,
+            max: SUN_PATH_MAX,
+        });
+    }
+    Ok(())
+}
+
+impl FrontendSocket {
+    /// Binds `<state_dir>/frontend.sock` (see the module documentation
+    /// for the checks and their order), to serve `store` with
+    /// `credentials` checking every credential presented and `tailnet`
+    /// answering `PeerIdentify`. The caller holds the state directory's
+    /// lock.
+    ///
+    /// # Errors
+    ///
+    /// [`SocketError`]; nothing is left at the path on an error.
+    pub fn bind(
+        state_dir: &Path,
+        store: Arc<Store>,
+        credentials: Arc<Credentials>,
+        tailnet: Option<Arc<Tailnet>>,
+    ) -> Result<Self, SocketError> {
+        let path = state_dir.join(flow::SOCKET_NAME);
+        let temp = state_dir.join(TEMP_NAME);
+        check_length(&path)?;
+        let io = |what, path: &Path, source| SocketError::Io {
+            what,
+            path: path.to_owned(),
+            source,
+        };
+        let mode = std::fs::metadata(state_dir)
+            .map_err(|e| io("inspect", state_dir, e))?
+            .permissions()
+            .mode()
+            & 0o7777;
+        if mode != 0o700 {
+            return Err(SocketError::StateDirMode {
+                path: state_dir.to_owned(),
+                mode,
+            });
+        }
+        clear(&path)?;
+        clear(&temp)?;
+        let listener =
+            std::os::unix::net::UnixListener::bind(&temp).map_err(|e| io("bind", &temp, e))?;
+        let made = (|| {
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| io("set the mode of", &temp, e))?;
+            std::fs::rename(&temp, &path).map_err(|e| io("rename", &temp, e))?;
+            let metadata = std::fs::symlink_metadata(&path).map_err(|e| io("inspect", &path, e))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| io("configure", &path, e))?;
+            Ok::<_, SocketError>(metadata)
+        })();
+        let metadata = match made {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+        };
+        let inode = (metadata.dev(), metadata.ino());
+        let listener = match UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(io("listen on", &path, error));
+            }
+        };
+        Ok(Self {
+            listener,
+            path,
+            inode,
+            uid: metadata.uid(),
+            shared: Arc::new(Shared {
+                store,
+                credentials,
+                tailnet,
+                instances: std::sync::Mutex::default(),
+            }),
+        })
+    }
+
+    /// The socket's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Accepts and serves connections until `stop` is raised, then waits
+    /// for the open ones to end and removes the socket.
+    pub async fn serve(self, mut stop: watch::Receiver<bool>) {
+        tracing::info!(
+            name: "frontend_socket_listening",
+            path = %self.path.display(),
+            "the front-end socket is listening"
+        );
+        let permits = Arc::new(Semaphore::new(flow::MAX_CONNECTIONS));
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                () = stopped(&mut stop) => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        let peer = stream.peer_cred().ok().map(|cred| cred.uid());
+                        connections.spawn(connection::admit(
+                            stream,
+                            peer,
+                            self.uid,
+                            Arc::clone(&permits),
+                            Arc::clone(&self.shared),
+                            stop.clone(),
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            name: "frontend_socket_accept_failed",
+                            error = &error as &dyn std::error::Error,
+                            "the front-end socket could not accept a connection"
+                        );
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                    }
+                },
+            }
+        }
+        while connections.join_next().await.is_some() {}
+        tracing::info!(
+            name: "frontend_socket_stopped",
+            path = %self.path.display(),
+            "the front-end socket stopped"
+        );
+    }
+}
+
+impl Drop for FrontendSocket {
+    /// Removes the socket, if its path still names the one bound.
+    fn drop(&mut self) {
+        let ours = std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == self.inode);
+        if ours && let Err(error) = std::fs::remove_file(&self.path) {
+            tracing::warn!(
+                name: "frontend_socket_not_removed",
+                path = %self.path.display(),
+                error = &error as &dyn std::error::Error,
+                "the front-end socket could not be removed"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Oracle: the kernel's `SO_PEERCRED` uid against the agent's, the
+    /// check a test cannot drive end to end without a second user: the
+    /// same uid passes, any other and an unreadable one do not.
+    #[test]
+    fn only_the_agents_own_uid_is_allowed() {
+        assert!(peer_allowed(Some(1000), 1000));
+        assert!(!peer_allowed(Some(1001), 1000));
+        assert!(!peer_allowed(Some(0), 1000), "not even root");
+        assert!(!peer_allowed(None, 1000));
+    }
+
+    /// A path of `SUN_PATH_MAX - 1` octets binds, and one of
+    /// `SUN_PATH_MAX` is refused by the check before any bind (the
+    /// kernel's own limit is the oracle for the first).
+    #[test]
+    fn the_longest_path_that_fits_binds_and_one_more_octet_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().as_os_str().len() + 1;
+        assert!(
+            base + 2 < SUN_PATH_MAX,
+            "the temporary directory is too deep"
+        );
+        let fits = dir.path().join("x".repeat(SUN_PATH_MAX - 1 - base));
+        assert_eq!(fits.as_os_str().len(), SUN_PATH_MAX - 1);
+        check_length(&fits).unwrap();
+        std::os::unix::net::UnixListener::bind(&fits).unwrap();
+        let long = dir.path().join("x".repeat(SUN_PATH_MAX - base));
+        match check_length(&long) {
+            Err(SocketError::PathTooLong { len, max, .. }) => {
+                assert_eq!((len, max), (SUN_PATH_MAX, SUN_PATH_MAX));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_socket_is_cleared_and_anything_else_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        clear(&socket).unwrap();
+        assert!(!socket.exists());
+        clear(&socket).unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(matches!(
+            clear(&file),
+            Err(SocketError::NotASocket {
+                kind: "regular file",
+                ..
+            })
+        ));
+        let link = dir.path().join("l");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(matches!(
+            clear(&link),
+            Err(SocketError::NotASocket {
+                kind: "symbolic link",
+                ..
+            })
+        ));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+}

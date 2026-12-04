@@ -488,7 +488,60 @@ peer the password rules apply to. For the other Store actions,
 
 A `value` follows decision mimid-1wgh.261's rule: the CBOR image of the
 serde JSON form of what the method returns. Its members are step 2's to
-pin, with its own fixtures, as a record's are.
+pin, with its own fixtures, as a record's are. Where mimid-agent-core
+gives no serde form (`Consents`, `Devices`, `ForgetDevice`, `Report`'s
+outcome), the members are those of decision mimid-1wgh.276, and a
+device's signature key is lowercase hex, since an image holds no byte
+string.
+
+### 4.5 The agent's side
+
+Built in mimid-agent's `frontend_socket` module (bead mimid-wmdj.1.3),
+behind `[frontend_socket] enabled`, off by default (decision
+mimid-1wgh.277).
+
+**Start.** After `Agent::open` has taken the state lock, the agent
+refuses a socket path of `sun_path`'s size or more (108 octets on
+Linux, 104 on macOS and the BSDs, the NUL counted) with an error that
+names the path and says to shorten `state_dir`; requires the state
+directory to be mode 0700; removes a socket at `frontend.sock` or at
+`frontend.tmp`, and refuses any other kind of file at either; binds at
+`frontend.tmp`, makes it 0600 and renames it to `frontend.sock`, so the
+path never names a socket of a wider mode, without touching the
+process's umask (decision mimid-1wgh.273). The socket is removed when
+the daemon stops, if the path still names it.
+
+**Accept**, in this order, all in one place
+(`frontend_socket::connection::admit`):
+
+1. the peer's uid from the kernel (`SO_PEERCRED`) equals the agent's,
+   which is the owner of the socket it made; otherwise the connection
+   is closed unanswered;
+2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
+   `rateLimited` and closed;
+3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s);
+4. its `credential` passes `Credentials::check_bearer`; a wrong,
+   empty or missing one is `unauthorized`, after the delay the
+   per-source limiter gives, the socket counting as the loopback source
+   127.0.0.1 (decision mimid-1wgh.274);
+5. its `instance` has no connection open, or it is `busy`.
+
+**Serve.** A request past `MAX_OUTSTANDING` is answered `rateLimited`
+and the connection stays; an id that is outstanding already closes it
+(decision mimid-1wgh.275). `Load` reads the feed's number, then the
+records through mimid-agent-store's `projection`; `Subscribe` resumes
+with the hello's boot and answers `TooOld` for a number this run never
+gave, and pushes `TooOld` to a subscriber that falls behind the log,
+after which the front end may load and subscribe again on the same
+connection. A record that does not fit in a frame is left out and
+logged. A request that names the user's self room, or a record of it,
+is `notFound` like an unknown key (decision mimid-1wgh.276). `Login`
+and the SCRAM steps are checked by the credential table with the
+front end's `source` given to the limiter; the credentials a
+connection was told of are pushed as `CredentialRevoked` when revoked,
+and the revocation of the hello's own closes the connection (decision
+mimid-1wgh.274). Every Store action is followed by a save, as the
+in-process front ends do.
 
 ## 5. Order of work
 
@@ -526,15 +579,19 @@ lands.
 ## 6. Uncertainties
 
 - ~~The transport is not chosen.~~ Settled on 2026-11-29: a Unix domain
-  socket under the state directory (§4). What is still unsettled is what
-  the agent does when the socket's path is already there -- a stale file
-  from a killed daemon, or a daemon that is still running -- which is
-  the state lock's question in another place, and the lock is the
-  answer: take it first, then the socket is this daemon's to replace.
-- **Whether blob roots need a request at all** (§3.3 item 2). If
-  attachment links are enough, one message disappears from the
-  protocol; this has not been checked against what the IRC front end
-  does with `named_blobs` today.
+  socket under the state directory (§4). ~~What the agent does when the
+  socket's path is already there.~~ Settled in bead mimid-wmdj.1.3
+  (§4.5): the state lock is taken first, so a daemon that is still
+  running stops the second one before it looks at the path; a socket
+  left there is a killed daemon's and is replaced; any other kind of
+  file is the user's and the agent refuses to start.
+- ~~Whether blob roots need a request at all~~ (§3.3 item 2). Settled
+  by decision mimid-1wgh.268 and built in bead mimid-wmdj.1.3: no
+  request. The IRC front end names no blobs (only the JMAP front end
+  implements `named_blobs`, and it stays in process), so collection
+  looks at the agent's own records; a front end out of process moves
+  blob content with `BlobPut`, `BlobGet` and `BlobInfo` and hands its
+  clients attachment links (`AttachmentLink`).
 - **Whether the JMAP bridge should move**, or whether a front end a
   stock client can replace is better left in the daemon.
 - **Whether two front ends may assign names at once.** One IRC process

@@ -34,6 +34,8 @@ mimid-agent-irc = { path = "../mimid-agent-irc" }
 mimid-agent-jmap = { path = "../mimid-agent-jmap" }
 # The plaintext store the daemon builds first and its front ends share.
 mimid-agent-store = { path = "../mimid-agent-store" }
+# The front-end protocol served on `<state_dir>/frontend.sock` (bead mimid-wmdj.1.3).
+mimid-frontend = { path = "../mimid-frontend" }
 # The log format and the OpenTelemetry export, shared with mimid-server
 # (bead mimid-c90r): before it, the agent named its events for a reader
 # that could not show a name.

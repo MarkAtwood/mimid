@@ -41,6 +41,9 @@
 //! enabled = true                          # the default
 //! share_reads = false                     # the default; see below
 //!
+//! [frontend_socket]                       # optional; off by default
+//! enabled = true                          # <state_dir>/frontend.sock
+//!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
 //!
@@ -209,8 +212,17 @@
 //! listener (`listen`, for JMAP Chat) is unchanged and stays loopback
 //! only; off-loopback JMAP goes over `[jmap] listen_tls`, which is TLS.
 //!
-//! With `[jmap] enabled = false` and no `[irc]`, the daemon would serve
-//! nothing, and the configuration is refused.
+//! `[frontend_socket] enabled` serves the front-end protocol on the Unix
+//! socket `<state_dir>/frontend.sock`, for a front end that runs as its
+//! own program (docs/design/agent-frontend-protocol.md; the
+//! `frontend_socket` module). It is off by default. The socket is mode
+//! 0600 in the state directory, which must be 0700; a connection is
+//! taken only from a process of the agent's own user, and its hello must
+//! carry a credential, the local token or an app password (decision
+//! mimid-1wgh.264).
+//!
+//! With `[jmap] enabled = false`, no `[irc]` and no `[frontend_socket]`,
+//! the daemon would serve nothing, and the configuration is refused.
 //!
 //! Parsing is strict: unknown keys are rejected rather than ignored, in
 //! every table, and a top-level `listen` address that is not loopback is
@@ -340,6 +352,10 @@ pub struct Config {
     /// (decision mimid-1wgh.237).
     #[serde(default)]
     pub self_room: SelfRoomSetting,
+    /// The front-end socket (docs/design/agent-frontend-protocol.md §4);
+    /// off by default.
+    #[serde(default)]
+    pub frontend_socket: FrontendSocketSetting,
     /// Where to export spans, log records and metrics
     /// (`mimid_telemetry::TelemetryConfig`, the same table mimid-server
     /// takes); `None`, the default, exports nothing. The agent runs on
@@ -491,6 +507,18 @@ impl Default for SelfRoomSetting {
             share_reads: false,
         }
     }
+}
+
+/// The `[frontend_socket]` table (docs/design/agent-frontend-protocol.md
+/// §4; the `frontend_socket` module). INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.173).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontendSocketSetting {
+    /// Whether the daemon serves the front-end protocol on
+    /// `<state_dir>/frontend.sock`; false by default.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// The `[did_webvh]` table.
@@ -705,7 +733,7 @@ impl Config {
     /// `key_packages` outside its bounds, [`ConfigError::Origin`] for a bad
     /// `allowed_origins` entry, [`ConfigError::IrcServerName`] for a bad
     /// `[irc].server_name`, [`ConfigError::NothingServed`] with JMAP
-    /// off and no `[irc]`, [`ConfigError::NoTls`] for a `listen_tls`
+    /// off, no `[irc]` and no `[frontend_socket]`, [`ConfigError::NoTls`] for a `listen_tls`
     /// without `[tls]`, and [`ConfigError::JmapOff`] for
     /// `[jmap] listen_tls` with JMAP off.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
@@ -753,6 +781,7 @@ impl Config {
             tls,
             tailnet,
             self_room,
+            frontend_socket,
             telemetry,
             // Not a key of the file: two configurations of the same text
             // read from different paths have not changed.
@@ -793,6 +822,10 @@ impl Config {
             ("[tls]", tls == &running.tls),
             ("[tailnet]", tailnet == &running.tailnet),
             ("[self_room]", self_room == &running.self_room),
+            (
+                "[frontend_socket]",
+                frontend_socket == &running.frontend_socket,
+            ),
             ("[telemetry]", telemetry == &running.telemetry),
         ] {
             if !unchanged {
@@ -852,7 +885,7 @@ impl Config {
             if irc.listen_tls.is_some() && self.tls.is_none() {
                 return Err(ConfigError::NoTls("[irc] listen_tls"));
             }
-        } else if !self.jmap.enabled {
+        } else if !self.jmap.enabled && !self.frontend_socket.enabled {
             return Err(ConfigError::NothingServed);
         }
         if let Some(tls) = &self.tls {
@@ -862,10 +895,12 @@ impl Config {
         // docs/design/frontend-auth.md §4.6: identity applies to IRC
         // alone, so with no [irc] it would do nothing. Refusing says so
         // instead of leaving the operator to wonder.
-        if self.tailnet.identity && self.irc.is_none() {
+        // An IRC front end of its own process asks the same rules over
+        // the front-end socket (`PeerIdentify`; decision mimid-1wgh.270).
+        if self.tailnet.identity && self.irc.is_none() && !self.frontend_socket.enabled {
             return Err(ConfigError::Tailnet(
-                "[tailnet] identity = true needs [irc]: it applies to IRC alone, \
-                 because the HTTP endpoint keeps its credential",
+                "[tailnet] identity = true needs [irc] or [frontend_socket]: it applies to \
+                 IRC alone, because the HTTP endpoint keeps its credential",
             ));
         }
         Ok(())
@@ -1024,8 +1059,11 @@ pub enum ConfigError {
     /// JMAP is on and there is no `listen`.
     #[error("listen is required unless [jmap] enabled = false")]
     NoListen,
-    /// JMAP is off and there is no `[irc]`: the daemon would serve nothing.
-    #[error("[jmap] enabled = false with no [irc]: the agent would serve nothing")]
+    /// JMAP is off and there is no `[irc]` and no `[frontend_socket]`:
+    /// the daemon would serve nothing.
+    #[error(
+        "[jmap] enabled = false with no [irc] and no [frontend_socket]: the agent would serve nothing"
+    )]
     NothingServed,
     /// A TLS listener is configured without `[tls]` (client-survey.md
     /// decision S1).
@@ -1376,6 +1414,21 @@ mod tests {
             matches!(refused, Err(ConfigError::NothingServed)),
             "{refused:?}"
         );
+    }
+
+    /// The front-end socket is off by default, and with it on the daemon
+    /// serves something even with JMAP off and no `[irc]`.
+    #[test]
+    fn the_frontend_socket_is_off_by_default_and_counts_as_served() {
+        let base = config_with_listen("127.0.0.1:0");
+        assert!(!Config::parse(&base).unwrap().frontend_socket.enabled);
+        let on = Config::parse(&format!(
+            "{base}\n[jmap]\nenabled = false\n[frontend_socket]\nenabled = true\n"
+        ))
+        .unwrap();
+        assert!(on.frontend_socket.enabled);
+        let unknown = Config::parse(&format!("{base}\n[frontend_socket]\npath = \"/x\"\n"));
+        assert!(matches!(unknown, Err(ConfigError::Parse(_))), "{unknown:?}");
     }
 
     /// Decision mimid-1wgh.92: `[irc] listen` takes any address, the
