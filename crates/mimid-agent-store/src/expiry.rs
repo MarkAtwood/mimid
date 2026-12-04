@@ -25,6 +25,15 @@
 //!   mimid-1wgh.84), which only mimid honours. Both are honoured when
 //!   received; the earlier deadline wins.
 //!
+//!   "The receiving client" is read per device unless reads are shared:
+//!   with `[self_room] share_reads` on this device and another of the
+//!   user's, a read on either is a read on both, at the time it was made
+//!   there (decision mimid-1wgh.225; docs/design/self-room.md §2.4), and
+//!   a message that arrives already covered by such a read is read on
+//!   arrival ([`crate::self_state::apply`]; a burn-on-read one is never
+//!   stored). Off, which is the default (decision mimid-1wgh.226), a
+//!   message read on another device stays here until it is read here.
+//!
 //! The deletion ([`crate::Store::expire_due`]) is the local delete's
 //! ([`crate::State::delete_message`]): the record goes, with a tombstone
 //! of its versions that keeps a delivery of it again from storing it; its
@@ -49,6 +58,10 @@
 //!   to the blob store's quota, which evicts unreferenced blobs.
 //! - What a front end showed before the deletion stays on the user's
 //!   screen: an IRC client keeps its lines.
+//! - With `[self_room] share_reads` off on either device (the default),
+//!   a message read on one of the user's devices is not read on the
+//!   other: a view-once message read on the phone stays on the laptop
+//!   until it is read there.
 //! - Only mimid honours [`READ_EXPIRY_KEY`]; another implementation
 //!   keeps a message with both the sender's time and a read rule as if
 //!   it had no read rule.
@@ -416,8 +429,10 @@ impl Store {
     /// burn-on-read message is deleted at once, as [`Store::expire_due`]
     /// deletes, and one deleted some seconds after the read gets its
     /// deadline. What a front end counts as a read is its own
-    /// (docs/design/agent-frontends.md §7.22). The caller saves. Returns
-    /// whether anything changed.
+    /// (docs/design/agent-frontends.md §7.22); a read shared from another
+    /// of the user's devices comes here too, at that device's read time
+    /// (module documentation). The caller saves. Returns whether anything
+    /// changed.
     pub fn mark_read(&self, key: &str, at: u64) -> bool {
         let mut state = self.state();
         let Some(message) = state.messages.get_mut(key) else {
