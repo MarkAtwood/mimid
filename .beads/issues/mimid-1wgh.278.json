@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.278",
+  "title": "jmap-chat Implementation Status: add crate-jmap's reference chat server as a second, non-MIMI implementation",
+  "description": "Add a section entry for crate-jmap-chat-server (plain JMAP Chat, no MIMI) to each draft it implements, same format as mimid's (draft text in scratchpad impl-status-draft.md style): per feature yes/partly/no with the test that shows it, checked against crate-jmap's code and tests at its current rev. Writes to ~/PROJECT/jmap-chat-spec or crate-jmap each need Mark's OK. Context: Mark 2026-12-04 asked whether jmap-chat-spec is getting too MIMI-shaped; finding: the normative text names MLS/did:webvh only as examples, but the only implementation evidence is a MIMI bridge, additions are selected by mimid's needs, and the trust properties sit in the core object model.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T17:11:46.298466186Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T17:11:46.298466186Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.278",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T17:11:46.356715084Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

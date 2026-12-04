@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.273",
+  "title": "Front-end socket: bind at frontend.tmp, chmod 0600, rename to frontend.sock, instead of a process umask; uid from the socket's owner",
+  "description": "INVENTED, NOT FROM SPEC. Step 3 of bead mimid-wmdj.1 (bead mimid-wmdj.1.3); docs/design/agent-frontend-protocol.md §4, §6 item 1.\n\nQuestion: the plan (step 3) says \"bind under umask 0o177, then chmod 0600\". How is the front-end socket made so that its path never names a socket of a wider mode?\n\nReadings:\n(a) umask(0o177) around bind, then chmod 0600 (the plan's words).\n(b) Bind at a temporary name beside it, \u003cstate_dir\u003e/frontend.tmp, chmod 0600, then rename(2) it to \u003cstate_dir\u003e/frontend.sock.\n\nChosen: (b). Why: the umask is the process's, not the thread's. The daemon is multi-threaded (tokio), and the test binaries run several daemons in one process: while the umask is 0o177 any other thread's mkdir (BlobStore::open, a state dir made 0700) gets mode 0600 and becomes unusable, a race no test would show reliably. umask also needs unsafe or a new crate (rustix), and the workspace forbids unsafe. (b) touches only this socket: the path names the socket only once it is 0600, and the temporary name sits in the state directory, which must be 0700, so nobody else can reach it in between. frontend.tmp is shorter than frontend.sock, so a path that fits fits both. A socket left at either name (a killed daemon) is removed under the state lock; any other kind of file at either is refused (frontend_socket::clear).\n\nCost: one more name in the state directory, and a socket that a crash between bind and rename leaves at frontend.tmp (removed at the next start).\n\nAlso: the agent's uid, for the peer-uid check (D4), is read from the owner of the socket the agent just made, so no geteuid (unsafe, or a crate) is needed.\n\nCode: crates/mimid-agent/src/frontend_socket/mod.rs (FrontendSocket::bind).\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T17:09:58.440926368Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T17:09:58.440926368Z",
+  "labels": [
+    "human",
+    "agent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.273",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T17:09:58.506290483Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
