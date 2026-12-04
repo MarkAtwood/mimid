@@ -14,7 +14,7 @@ use crate::action::ForgottenRoom;
 use crate::blobs::BlobStore;
 use crate::change::Change;
 use crate::db::{Database, FileError};
-use crate::feed::{Feed, TooOld};
+use crate::feed::{Feed, Stale, TooOld};
 use crate::record::{Key, RoomStatus};
 use crate::state::State;
 use crate::sync::InvitePolicy;
@@ -192,6 +192,8 @@ pub struct Store {
     /// lock goes only when nothing here has the database open
     /// (docs/design/purple-mimi.md §6.2).
     state_lock: Arc<mimid_agent_core::StateLock>,
+    /// This run's boot id ([`Store::boot`]).
+    boot: crate::feed::Boot,
 }
 
 impl std::fmt::Debug for Store {
@@ -261,7 +263,19 @@ impl Store {
             silent_edits: std::sync::atomic::AtomicBool::new(true),
             stop: Mutex::new(None),
             links: OnceLock::new(),
+            boot: crate::feed::new_boot(),
         }
+    }
+
+    /// This run's boot id: [`crate::feed::BOOT_LEN`] random octets made
+    /// when the store was (decision mimid-1wgh.263, D3). The change
+    /// feed's sequence numbers start again at each start of the store,
+    /// so a number means nothing without the boot it was given in: a
+    /// subscriber keeps both, and one whose saved boot is not this
+    /// reloads what it shows ([`Store::resume`]).
+    #[must_use]
+    pub fn boot(&self) -> crate::feed::Boot {
+        self.boot
     }
 
     /// Whether [`Store::edit`] and [`Store::retract`] send with Room/send
@@ -533,6 +547,25 @@ impl Store {
     /// shows from the records, then goes on from [`Store::last_seq`].
     pub fn changes_since(&self, seq: u64) -> Result<Vec<(u64, Change)>, TooOld> {
         self.feed().since(seq)
+    }
+
+    /// [`Store::changes_since`] for a subscriber that applied up to `seq`
+    /// of the run whose boot id is `boot` ([`Store::boot`]). Without the
+    /// boot, a number from an earlier run is read as one of this run's:
+    /// it answers this run's changes after it, or nothing, as if the
+    /// subscriber were up to date (decision mimid-1wgh.263, D3).
+    ///
+    /// # Errors
+    ///
+    /// [`Stale::Restarted`] if `boot` is not this run's, and
+    /// [`Stale::TooOld`] as [`Store::changes_since`]: either way the
+    /// subscriber reloads what it shows from the records and goes on from
+    /// [`Store::last_seq`] under [`Store::boot`].
+    pub fn resume(&self, boot: &crate::feed::Boot, seq: u64) -> Result<Vec<(u64, Change)>, Stale> {
+        if *boot != self.boot {
+            return Err(Stale::Restarted);
+        }
+        Ok(self.changes_since(seq)?)
     }
 
     /// What [`Store::sync`] waits on besides its interval: the write

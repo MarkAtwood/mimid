@@ -41,6 +41,16 @@
 //! Message the owner writes in the system Chat, are parsed and, where
 //! they mean the same on both, run by [`service`] (bead mimid-7n7n.31).
 //!
+//! For a front end in a process of its own
+//! (docs/design/agent-frontend-protocol.md): what a front end calls is
+//! two traits, [`api::StoreApi`] and [`api::Authenticator`], which
+//! [`Store`] and [`credentials::Credentials`] implement; the records go
+//! out through [`projection`], without `ext` and without the self room;
+//! each start of the store has its own boot id ([`Store::boot`]), so a
+//! subscriber can tell a restart ([`Store::resume`]); and `*mimid`
+//! commands sent over the socket run through
+//! [`service::run_for_socket`].
+//!
 //! # Limitations
 //!
 //! - The change log is in memory and bounded ([`feed`]); a front end that
@@ -89,6 +99,7 @@
 #![forbid(unsafe_code)]
 
 pub mod action;
+pub mod api;
 pub mod blobs;
 mod change;
 pub mod content;
@@ -102,6 +113,7 @@ pub mod feed;
 pub mod history;
 pub mod links;
 pub mod notice;
+pub mod projection;
 pub mod push;
 pub mod push_crypto;
 pub mod queued;
@@ -120,7 +132,7 @@ pub use action::ActionError;
 pub use change::Change;
 pub use db::FileError;
 pub use expiry::ExpiryError;
-pub use feed::TooOld;
+pub use feed::{Boot, Stale, TooOld};
 pub use history::{Direction, Page, Point};
 pub use mimid_agent_core::AbuseType;
 /// The agent's latency instruments, which `STATS a` reports (bead

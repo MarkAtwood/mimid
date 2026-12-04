@@ -80,6 +80,21 @@ Smaller than the code it serves.
 | `action.rs` public functions | 48, of which the user's own actions are about 30 |
 | `ext["irc"]` call sites to move | 29, all inside `mimid-agent-irc` |
 | The front ends themselves | unchanged: they call a client instead of a `Store` |
+| What `mimid-agent-irc` calls on its `Store` | 32 methods, and `agent()` for `PING` and `blobs()` for DCC: `mimid_agent_store::api::StoreApi`, 36 methods with `ping`, `blob_put`, `blob_get`, `blob_info` in place of those two |
+| What it calls on its `Credentials` | 7 methods: `api::Authenticator` (`check_plain`, `scram_start`, `scram_finish`, `changes`, `is_active`, `note_used`, `limiter`); `add` is the `*mimid` service's |
+
+The two traits are in `mimid-agent-store` and `Store` and
+`Credentials` implement them (bead mimid-wmdj.1.2); a test reads
+`mimid-agent-irc`'s source and fails on a call either trait lacks.
+What a front end can answer from the records it holds stays a plain
+method; what writes, needs the agent or needs a key only the agent
+holds is a boxed future, because over the socket it is a request. A
+record goes out as its serde JSON form without `ext`, and nothing of
+the user's self room goes out at all, even if a record of it existed
+(`mimid_agent_store::projection`; decision mimid-1wgh.261). The
+`*mimid` commands a front end sends run at the agent through
+`service::run_for_socket`, which names users by URI or `name@domain`
+only (decision mimid-1wgh.265).
 
 ### 3.1 The change feed is already the subscription
 
@@ -88,12 +103,21 @@ This is the strongest sign the split is natural rather than forced.
 number; a subscriber keeps the last number it applied and reads what
 came after it with `Store::changes_since`; one that fell further behind
 than the bounded log gets `TooOld` and reloads what it shows. An
-out-of-process front end needs exactly that and nothing more. Sequence
-numbers start again at each start of the store, which the same `TooOld`
-path already covers.
+out-of-process front end needs that and one thing more.
+
+Sequence numbers start again at each start of the store, and `TooOld`
+does not cover that. A subscriber that saw up to N in the last run and asks for what
+came after N gets this run's changes after N, or nothing if this run
+has published N or fewer: either way it is wrong and is not told. So
+each start of the store makes a boot id, 16 random octets
+(`Store::boot`; decision mimid-1wgh.263), the hello answer carries it,
+and a subscriber keeps it with its number; one whose saved boot is not
+the agent's reloads. `Store::resume(boot, seq)` is `changes_since` with
+that check, answering `Stale::Restarted` or `Stale::TooOld`.
 
 So the subscription half of the protocol is: *subscribe from sequence
-N*, a stream of changes, and *too old, reload* as its own message.
+N of boot B*, a stream of changes, and *too old, reload* as its own
+message.
 
 ### 3.2 The request half
 
@@ -124,7 +148,10 @@ refusal.
 3. **Credentials.** The front end stops holding verifiers and asks the
    agent to check a presented secret. AGENTS.md already says the IRC
    front end must check a password only through the credential table the
-   daemon hands it; this is the same rule one step further out.
+   daemon hands it; this is the same rule one step further out. What
+   the front end asks is `api::Authenticator` (§3): the plain check,
+   the two SCRAM steps with the exchange's state kept by whoever
+   started it, the revocation watch and the per-source limits.
 4. **Tests.** 15 of the test files under `crates/mimid-agent/tests`
    reach into `alice.store` directly. They are the bill for this work,
    and §5 is how it is paid in instalments.

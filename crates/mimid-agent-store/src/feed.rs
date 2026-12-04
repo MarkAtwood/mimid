@@ -9,9 +9,15 @@
 //!
 //! # Limitations
 //!
-//! - The log is in memory and bounded ([`MAX_LOGGED_CHANGES`]); sequence
-//!   numbers start again at each start of the store. A subscriber that
-//!   fell further behind gets [`TooOld`] and reloads what it shows.
+//! - The log is in memory and bounded ([`MAX_LOGGED_CHANGES`]). A
+//!   subscriber that fell further behind gets [`TooOld`] and reloads
+//!   what it shows.
+//! - Sequence numbers start again at each start of the store, which
+//!   [`TooOld`] does not catch: a number from an earlier run is answered
+//!   with this run's changes after it, or with nothing. Each run has its
+//!   own boot id ([`crate::Store::boot`]); a subscriber keeps it with its
+//!   number and resumes through [`crate::Store::resume`], which answers
+//!   [`Stale::Restarted`] for another run's (decision mimid-1wgh.263).
 //! - A change is published at the save that follows it, whether or not
 //!   that save could write the database: the records in memory hold it
 //!   already, and the next save that succeeds writes it.
@@ -30,6 +36,40 @@ pub const MAX_LOGGED_CHANGES: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the change log no longer reaches back to change {0}")]
 pub struct TooOld(pub u64);
+
+/// The octets of a boot id ([`Boot`]). INVENTED VALUE, NOT FROM SPEC
+/// (decision mimid-1wgh.263, D3): as many as a random UUID carries and
+/// more, so two runs do not collide.
+pub const BOOT_LEN: usize = 16;
+
+/// A run of the store: [`BOOT_LEN`] random octets made at each start
+/// ([`crate::Store::boot`]).
+pub type Boot = [u8; BOOT_LEN];
+
+/// A new boot id from the OS RNG; if that fails, a ULID's octets (48
+/// bits of the time in milliseconds and 80 random bits), which still
+/// differ from any earlier run's.
+pub(crate) fn new_boot() -> Boot {
+    let mut boot = [0u8; BOOT_LEN];
+    if getrandom::fill(&mut boot).is_err() {
+        boot = ulid::Ulid::generate().to_bytes();
+    }
+    boot
+}
+
+/// Why [`crate::Store::resume`] cannot answer from the log: the
+/// subscriber reloads what it shows from the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Stale {
+    /// The boot id is not this run's: the store restarted since, and
+    /// the subscriber's sequence number is another run's.
+    #[error("the store restarted since: its change numbers began again")]
+    Restarted,
+    /// The log no longer reaches back that far.
+    #[error(transparent)]
+    TooOld(#[from] TooOld),
+}
 
 /// The changes not yet published, and the log of those that were.
 #[derive(Debug, Default)]
