@@ -116,13 +116,20 @@ async fn post_log(daemon: &Running, log: &DidLog) -> (u16, Value) {
     )
 }
 
-/// Waits until `client`'s account has `n` Chats; their ids.
+/// Waits until `client`'s account has `n` Chats of a room; those Chats.
 async fn chats(client: &Client, n: usize) -> Vec<Value> {
     // The daemon says when a Chat moves, so wait for that rather than
     // asking again on a timer.
     let mut events = client.events().await;
     loop {
-        let chats = client.get("Chat", None).await;
+        // Only Chats of a room: the system Chat, which a notice about the
+        // user's own devices in the self room makes, has no `roomId`.
+        let chats: Vec<Value> = client
+            .get("Chat", None)
+            .await
+            .into_iter()
+            .filter(|chat| chat["roomId"].is_string())
+            .collect();
         if chats.len() >= n {
             return chats;
         }
@@ -178,6 +185,15 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     assert_eq!(chats(&c1, 1).await[0]["roomId"], json!(room));
     let chat2 = chats(&c2, 1).await[0].clone();
     assert!(has_member(&chat2, &c2.account), "{chat2}");
+    // Both devices in alice's self room too ([self_room] is on by
+    // default), as d1 sees it: the revocation below removes d2 there as
+    // well (docs/design/self-room.md §8.1).
+    let self_room = common::until_probe("d1 to see d2 in the self room", &d1.store, || async {
+        let agent = d1.store.agent().lock().await;
+        let room = agent.self_room()?;
+        (agent.clients(&room).map_or(0, |c| c.len()) == 2).then_some(room)
+    })
+    .await;
 
     // The endpoint is behind the local token.
     let unauthorized = reqwest::Client::new()
@@ -198,8 +214,12 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     assert_eq!(answer["applied"], json!(true));
     assert_eq!(answer["unchanged"], json!(false));
     assert_eq!(answer["version"], json!(2));
-    assert_eq!(answer["rooms"], json!(1));
-    assert_eq!(answer["committed"], json!([room]));
+    assert_eq!(answer["rooms"], json!(2));
+    let mut committed: Vec<String> = serde_json::from_value(answer["committed"].clone()).unwrap();
+    committed.sort();
+    let mut both = vec![room.clone(), self_room];
+    both.sort();
+    assert_eq!(committed, both);
     assert_eq!(answer["proposed"], json!([]));
     assert_eq!(answer["failed"], json!([]));
 
@@ -207,7 +227,7 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     {
         let mut events = c2.events().await;
         loop {
-            let chat = c2.get("Chat", None).await[0].clone();
+            let chat = chats(&c2, 1).await[0].clone();
             if !has_member(&chat, &c2.account) {
                 break;
             }

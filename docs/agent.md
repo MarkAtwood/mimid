@@ -299,11 +299,11 @@ There is no revocation: a certificate expires rather than being revoked.
 
 ### `[self_room]`
 
-Shares what you set about people across your own devices: whom you block, and the names you give your contacts (docs/design/self-room.md). Each device that has it on makes or joins one private room on your server whose only members are your own devices, and tells the others in it, end-to-end encrypted, what you changed. A block set on the laptop then reaches the phone, which drops that person's messages from when the block arrives there; a contact renamed on one device is renamed on all. Your server sees that you have such a room, which of your devices are in it, and when each change is sent and how large it is, not what it says. Both keys are read at start; a change needs a restart.
+Shares what you set about people across your own devices: whom you block, and the names you give your contacts (docs/design/self-room.md). **On by default** (decision mimid-1wgh.237): with no `[self_room]` table, a device makes or joins the self room at its first sync, and migrates what it holds (below). Set `enabled = false` to keep blocks and names on each device alone. Each device that has it on makes or joins one private room on your server whose only members are your own devices, and tells the others in it, end-to-end encrypted, what you changed. A block set on the laptop then reaches the phone, which drops that person's messages from when the block arrives there; a contact renamed on one device is renamed on all. Your server sees that you have such a room, which of your devices are in it, and when each change is sent and how large it is, not what it says. Both keys are read at start; a change needs a restart.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `false` | Whether this device makes, joins and reads the self room. |
+| `enabled` | boolean | `true` | Whether this device makes, joins and reads the self room. |
 | `share_reads` | boolean | `false` | Whether this device also sends what you have read, and takes what you read on your other devices. Needs `enabled`. |
 
 **The self room is hidden.** Neither JMAP Chat nor IRC shows it: it is not a conversation. A block or a name that arrives from another device shows in both front ends as if you had made it here (a JMAP `ChatContact`'s `blocked` and `displayName`; on IRC, the nick's `display-name` metadata, and the blocked person's messages not arriving). Another vendor's client on the same account may list it as an empty conversation.

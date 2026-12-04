@@ -29,6 +29,11 @@ fn config(server: &Server, dir: &Path) -> Config {
 }
 
 /// The same, with `extra` appended.
+///
+/// With the self room off: these read a daemon that has joined nothing,
+/// or bob's one room, and the self room a daemon makes after its first
+/// sync (docs/design/self-room.md §4.1) would be one more group, there
+/// or not depending on when the dump ran.
 fn config_with(server: &Server, dir: &Path, extra: &str) -> Config {
     let token_file = dir.join("alice-server-token");
     std::fs::write(&token_file, format!("{}\n", server.tokens[ALICE])).unwrap();
@@ -42,6 +47,8 @@ fn config_with(server: &Server, dir: &Path, extra: &str) -> Config {
         sync_interval_ms = 100
         key_packages = 3
         {extra}
+        [self_room]
+        enabled = false
         "#,
         server.base,
         token_file.display(),

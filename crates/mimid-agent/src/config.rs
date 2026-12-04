@@ -37,8 +37,8 @@
 //! cert = "/etc/ssl/chat/fullchain.pem"
 //! key = "/etc/ssl/chat/key.pem"
 //!
-//! [self_room]                             # optional; off by default
-//! enabled = false                         # the default during the build
+//! [self_room]                             # optional
+//! enabled = true                          # the default
 //! share_reads = false                     # the default; see below
 //!
 //! [telemetry]                             # optional; nothing is exported without it
@@ -165,10 +165,13 @@
 //!
 //! `[self_room] enabled` has this device make, join and read the user's
 //! self room, in which the user's own devices share user-level state
-//! (docs/design/self-room.md; decision mimid-1wgh.237). It is false by
-//! default while the feature is built. Off, no self room is made or
-//! joined; one this device is already in stays hidden from every front
-//! end and its messages are dropped (decision mimid-1wgh.245). The
+//! (docs/design/self-room.md). It is true by default (decision
+//! mimid-1wgh.237): blocks and contact names follow the user across
+//! their devices with no setup, and the provider can tell that the
+//! account has a self room, though not what is in it. Off, no self
+//! room is made or joined; one this device is already in stays hidden
+//! from every front end and its messages are dropped (decision
+//! mimid-1wgh.245). The
 //! first time it is on and the device is in a self room, the device
 //! sends the blocks and contact names it already holds, and, with
 //! `share_reads`, its read positions; never an unblock or a forget
@@ -333,7 +336,7 @@ pub struct Config {
     /// off by default.
     #[serde(default)]
     pub tailnet: crate::tailnet::TailnetSetting,
-    /// The user's self room (docs/design/self-room.md); off by default
+    /// The user's self room (docs/design/self-room.md); on by default
     /// (decision mimid-1wgh.237).
     #[serde(default)]
     pub self_room: SelfRoomSetting,
@@ -454,13 +457,13 @@ fn is_irc_server_name(name: &str) -> bool {
 
 /// The `[self_room]` table (docs/design/self-room.md). INVENTED names
 /// (decision mimid-1wgh.237).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SelfRoomSetting {
     /// Whether this device makes, joins and reads the user's self room
-    /// (`mimid_agent_core::Agent::set_self_room_enabled`); false by
-    /// default.
-    #[serde(default)]
+    /// (`mimid_agent_core::Agent::set_self_room_enabled`); true by
+    /// default (decision mimid-1wgh.237).
+    #[serde(default = "SelfRoomSetting::enabled_by_default")]
     pub enabled: bool,
     /// Whether this device sends and takes read positions through the
     /// self room (`mimid_agent_store::Store::set_share_reads`); false by
@@ -471,6 +474,23 @@ pub struct SelfRoomSetting {
     /// about the last two minutes (docs/design/self-room.md §7.2).
     #[serde(default)]
     pub share_reads: bool,
+}
+
+impl SelfRoomSetting {
+    /// [`SelfRoomSetting::enabled`] when the file does not say.
+    fn enabled_by_default() -> bool {
+        true
+    }
+}
+
+/// With no `[self_room]` table: the self room on, reads not shared.
+impl Default for SelfRoomSetting {
+    fn default() -> Self {
+        Self {
+            enabled: Self::enabled_by_default(),
+            share_reads: false,
+        }
+    }
 }
 
 /// The `[did_webvh]` table.
@@ -1078,6 +1098,26 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// Decision mimid-1wgh.237: the self room is on unless the file
+    /// turns it off, with no `[self_room]` table or with one that does
+    /// not name `enabled`; and a change needs a restart.
+    #[test]
+    fn the_self_room_is_on_by_default() {
+        let base = config_with_listen("127.0.0.1:0");
+        let config = Config::parse(&base).unwrap();
+        assert!(config.self_room.enabled, "no table");
+        assert_eq!(config.self_room, SelfRoomSetting::default());
+        let named = Config::parse(&format!("{base}\n[self_room]\nshare_reads = true\n")).unwrap();
+        assert!(named.self_room.enabled, "a table without the key");
+        let off = Config::parse(&format!("{base}\n[self_room]\nenabled = false\n")).unwrap();
+        assert!(!off.self_room.enabled, "turned off");
+        assert_eq!(
+            off.changes_against(&config).needs_restart,
+            ["[self_room]"],
+            "read by the daemon at start only"
+        );
     }
 
     /// Decision mimid-1wgh.226: read sharing is off unless asked for,

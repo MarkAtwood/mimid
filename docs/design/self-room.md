@@ -3,7 +3,8 @@
 Design note, 2026-12-02, for bead mimid-7n7n.23. Mark approved building
 phase 1 (§2.1) on 2026-12-03, and it is built: plan steps 1 to 12 of the
 bead's design field, as beads mimid-7n7n.23.1 to mimid-7n7n.23.12, with
-the fixes .23.13 to .23.17; .23.18 is being built. Each section says what is built, in which
+the fixes .23.13 to .23.19. `[self_room] enabled` is on by default
+since step 12 (§9). Each section says what is built, in which
 bead, and where its readings are recorded. Phase 2 (§2.2) needs its own
 approval and is not built.
 
@@ -987,10 +988,12 @@ Until the build is switched on (`[self_room] enabled`, INVENTED,
 default false until the plan's last step), nothing changes for anyone.
 Mark chose (decision mimid-1wgh.237, A) that it defaults to true once
 step 12's acceptance passes; step 11 leaves it false. Step 12's
-acceptance ran (bead mimid-7n7n.23.12; §10.1), and the default changes
-in that bead's last commit, after beads mimid-7n7n.23.18 (decision
-mimid-1wgh.258) and mimid-7n7n.23.19 (decision mimid-1wgh.259) have
-landed.
+acceptance ran (bead mimid-7n7n.23.12; §10.1), and that bead's last
+commit, after beads mimid-7n7n.23.18 (decision mimid-1wgh.258) and
+mimid-7n7n.23.19 (decision mimid-1wgh.259), makes it true by default: a
+daemon with no `[self_room]` table makes or joins the self room at its
+first sync and migrates then. `enabled = false` keeps the per-device
+behaviour of §1.
 
 **Built** (bead mimid-7n7n.23.11, `068f6f67`; `mimid-agent-store`'s
 `self_state::migrate`). Decision mimid-1wgh.255 records the readings
@@ -1140,7 +1143,7 @@ Paths below are under crates/.
 | An op in an ordinary room | mimid-agent/tests/self_room.rs `the_self_room_is_hidden_and_takes_self_state_ops_only_there` |
 | No marker; marker and a second participant | mimid-agent-core/tests/self_room.rs `a_one_user_room_without_the_marker_is_not_the_self_room`; the second participant in the recognition unit tests (mimid-agent-core/src/self_room.rs `a_room_with_the_marker_and_a_second_participant_is_not_the_self_room`), since the hub refuses to make that room |
 | Migration: disjoint blocks | mimid-agent-store/tests/self_state_migrate.rs `disjoint_blocks_end_as_the_union` |
-| `enabled` false | the whole workspace suite, with false the default until bead mimid-7n7n.23.12's last commit; mimid-agent/tests/self_room.rs `with_the_self_room_off_one_already_joined_stays_hidden_and_its_ops_are_dropped`; self_state_migrate.rs `with_the_switch_off_nothing_migrates` |
+| `enabled` false | the whole workspace suite, with false the default until bead mimid-7n7n.23.12's last commit, and with true after it (two daemon tests changed: mimid-agent/tests/dump.rs turns the self room off, and didwebvh_log.rs reads only Chats of a room, since the self room's notices make the system Chat, and expects a revoked device removed from the self room as well as the shared room, §8.1); mimid-agent/tests/self_room.rs `with_the_self_room_off_one_already_joined_stays_hidden_and_its_ops_are_dropped`; self_state_migrate.rs `with_the_switch_off_nothing_migrates` |
 | Hub refuses a second user | mimid-agent-core/src/agent_policy_tests.rs `the_hub_refuses_a_second_user_in_a_self_room`; mimid-agent-core/tests/self_room.rs `the_hub_hosts_a_self_room_and_the_agent_recognizes_it` (the invite fails) |
 | Agent ignores a leaf §3.4 item 4 rejects | mimid-agent-core/src/self_room.rs `a_leaf_naming_another_user_fails` (the room is then no self room, and an op there is the ordinary-room case above); a leaf that names the user but may not write is the did:webvh row |
 | Logs | mimid-agent/tests/self_room_no_names_in_logs.rs `no_blocked_user_or_contact_name_reaches_the_log`: two daemons at TRACE, through migration, a name conflict and its notice, a snapshot, and a block, an add, a rename and a forget, with no blocked user URI and no name in the JSON log |
@@ -1207,9 +1210,9 @@ Not tested as the plan words it:
    fixed-membership either, or it will take §5's slot from another
    client's note-to-self. §3.2's reasoning holds only if nobody else
    takes the slot first. Open; no note-to-self room is built.
-10. **The default of `[self_room] enabled`.** Settled: true once step
-    12's acceptance passes (decision mimid-1wgh.237, Mark chose A); the
-    flip is bead mimid-7n7n.23.12's last commit (§9).
+10. **The default of `[self_room] enabled`.** Settled: true (decision
+    mimid-1wgh.237, Mark chose A), since bead mimid-7n7n.23.12's last
+    commit (§9).
 11. **Readings made while building.** Each step recorded the readings
     this note left open in a decision bead. Mark has settled
     mimid-1wgh.229 to .241, .243, .244, .249, .251 and .253. These are
