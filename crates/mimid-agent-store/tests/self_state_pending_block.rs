@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::record::Sender;
-use mimid_agent_store::self_state::codec::Op;
+use mimid_agent_store::self_state::codec::{Block, Contact, Op, Version};
 use mimid_agent_store::self_state::merge::Key;
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
@@ -277,7 +277,7 @@ async fn until_echoed(server: &Server, a: &Store) -> usize {
             if !a.state().is_blocked(BOB) {
                 return common::Outcome::Refuted("bob is unblocked on A".into());
             }
-            if block_register(a, BOB) == Some(true) && a.state().unechoed_blocks.is_empty() {
+            if block_register(a, BOB) == Some(true) && a.state().unechoed_ops.is_empty() {
                 common::Outcome::Ready(())
             } else {
                 common::Outcome::Waiting
@@ -417,4 +417,263 @@ async fn an_ordinary_block_holds_against_an_older_unblock_before_its_echo() {
     a.sync().await.unwrap();
     assert_eq!(block_register(&a, BOB), Some(true));
     assert!(a.state().is_blocked(BOB));
+}
+
+// Bead mimid-7n7n.23.19 (decision mimid-1wgh.259): the rule above for
+// every register. While this device has an op for a key queued or not
+// yet echoed, a merged entry for that key, this device's own older echo
+// among them, goes into the table and is not applied to the records.
+
+const CAROL: &str = "mimi://a.example/u/carol";
+
+/// Device A of alice's, in its self room, its migration sent.
+async fn a_in_its_self_room(server: &Server, dir: &Path) -> Store {
+    let a = device(server, dir, "a", true).await;
+    settle(server, "A in its self room, migrated", &a, async || {
+        let in_one = a.agent().lock().await.self_room().is_some();
+        if in_one
+            && a.self_room_live()
+            && a.state().self_room_migration.done
+            && a.state().self_state_queue.is_empty()
+        {
+            common::Outcome::Ready(())
+        } else {
+            common::Outcome::Waiting
+        }
+    })
+    .await;
+    a
+}
+
+/// Syncs A once, which sends what it queued, and waits, without syncing
+/// again, until alice's view of her self room at the server holds it:
+/// the next sync's delivery then carries its echo.
+async fn send_and_wait_at_server(server: &Server, a: &Store) {
+    let self_room = a.agent().lock().await.self_room().unwrap();
+    let before = sent_into(server, &self_room).await;
+    assert!(!a.state().self_state_queue.is_empty(), "something to send");
+    let report = a.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(a.state().self_state_queue.is_empty(), "sent");
+    let mut watch = server.changes.watch_server();
+    watch
+        .until("A's message at the server", async || {
+            if sent_into(server, &self_room).await > before {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+}
+
+/// The contact/ register of `user` in `store`'s table: present, and the
+/// name.
+fn contact_register(store: &Store, user: &str) -> Option<(bool, Option<String>)> {
+    let table = store.self_state();
+    match &table.get(&Key::Contact(user.to_owned()))?.entry {
+        Op::Contact(contact) => Some((contact.present, contact.name.clone())),
+        _ => None,
+    }
+}
+
+/// The display name of `store`'s person record of `user`; `None` with no
+/// record.
+fn shown_name(store: &Store, user: &str) -> Option<Option<String>> {
+    let state = store.state();
+    let key = state.person_of_user(user)?;
+    Some(state.people.get(key)?.display_name.clone())
+}
+
+/// Syncs A until `settled` holds and nothing of A's is queued, checking
+/// at every sync that `kept` holds.
+async fn until_settled(
+    server: &Server,
+    a: &Store,
+    what: &str,
+    settled: impl Fn(&Store) -> bool,
+    kept: impl Fn(&Store) -> Result<(), String>,
+) {
+    let mut watch = server.changes.watch(a);
+    watch
+        .until(what, async || {
+            let report = a.sync().await.unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            if let Err(why) = kept(a) {
+                return common::Outcome::Refuted(why);
+            }
+            if settled(a) && a.state().self_state_queue.is_empty() {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+}
+
+/// Two renames on A, the second made after the first was sent and
+/// before its echo: the sync that merges the first echo leaves the
+/// record at the second name, and it never shows the first again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_rename_holds_against_the_first_ones_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let a = a_in_its_self_room(&server, dir).await;
+    let key = a.add_person(a.new_key(), CAROL, None).key;
+    until_settled(
+        &server,
+        &a,
+        "A's add of carol echoed",
+        |a| contact_register(a, CAROL).is_some(),
+        |_| Ok(()),
+    )
+    .await;
+
+    assert!(a.rename_person(&key, Some("X".into())));
+    send_and_wait_at_server(&server, &a).await;
+    assert!(a.rename_person(&key, Some("Y".into())));
+    // Merges X's echo, then sends Y.
+    let report = a.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(
+        contact_register(&a, CAROL),
+        Some((true, Some("X".into()))),
+        "X's echo was merged"
+    );
+    assert_eq!(shown_name(&a, CAROL), Some(Some("Y".into())));
+
+    let y = |a: &Store| {
+        let shown = shown_name(a, CAROL);
+        if shown == Some(Some("Y".into())) {
+            Ok(())
+        } else {
+            Err(format!("carol shows {shown:?} after Y"))
+        }
+    };
+    until_settled(
+        &server,
+        &a,
+        "A's rename to Y echoed",
+        |a| contact_register(a, CAROL) == Some((true, Some("Y".into()))),
+        y,
+    )
+    .await;
+    a.sync().await.unwrap();
+    assert_eq!(shown_name(&a, CAROL), Some(Some("Y".into())));
+}
+
+/// An add and then a forget on A, the forget made after the add was
+/// sent and before its echo: the add's echo does not bring the contact
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forget_holds_against_the_adds_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let a = a_in_its_self_room(&server, dir).await;
+    let key = a.add_person(a.new_key(), CAROL, Some("Carol".into())).key;
+    send_and_wait_at_server(&server, &a).await;
+    assert!(a.forget_person(&key).is_some());
+    let report = a.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert_eq!(
+        contact_register(&a, CAROL),
+        Some((true, Some("Carol".into()))),
+        "the add's echo was merged"
+    );
+    assert_eq!(shown_name(&a, CAROL), None, "carol stays forgotten");
+
+    let gone = |a: &Store| match shown_name(a, CAROL) {
+        None => Ok(()),
+        Some(name) => Err(format!("carol is back, as {name:?}")),
+    };
+    until_settled(
+        &server,
+        &a,
+        "A's forget of carol echoed",
+        |a| contact_register(a, CAROL) == Some((false, None)),
+        gone,
+    )
+    .await;
+    a.sync().await.unwrap();
+    assert_eq!(shown_name(&a, CAROL), None);
+}
+
+/// Entries from another device, older than A's queued ops for the same
+/// keys, are merged and not applied, for a name and for a block alike:
+/// A's rename is not undone by an older name, and A's unblock is not
+/// undone by an older block (decision mimid-1wgh.258 held only
+/// unblocks). Once A's own ops come back, record and register agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let a = a_in_its_self_room(&server, dir).await;
+    let key = a.add_person(a.new_key(), CAROL, None).key;
+    assert!(a.block_person(&key, true));
+    until_settled(
+        &server,
+        &a,
+        "A's add and block of carol echoed",
+        |a| block_register(a, CAROL) == Some(true) && contact_register(a, CAROL).is_some(),
+        |_| Ok(()),
+    )
+    .await;
+
+    assert!(a.rename_person(&key, Some("Mine".into())));
+    assert!(a.block_person(&key, false));
+    // Another device's entries, which the hub took after A's earlier
+    // ops and before these.
+    let held = {
+        let table = a.self_state();
+        [Key::Contact(CAROL.into()), Key::Block(CAROL.into())]
+            .iter()
+            .map(|key| table.get(key).unwrap().version().accepted_at)
+            .max()
+            .unwrap()
+    };
+    let older = Version {
+        accepted_at: held + 1,
+        message_id: mimi_content::MessageId([0xb0; 32]),
+    };
+    let _ = a.apply_self_state(
+        older,
+        &[
+            Op::Contact(Contact {
+                user: CAROL.into(),
+                present: true,
+                name: Some("Theirs".into()),
+            }),
+            Op::Block(Block {
+                user: CAROL.into(),
+                blocked: true,
+            }),
+        ],
+    );
+    assert_eq!(shown_name(&a, CAROL), Some(Some("Mine".into())));
+    assert!(!a.state().is_blocked(CAROL), "A's unblock holds");
+
+    let mine = |a: &Store| {
+        let shown = shown_name(a, CAROL);
+        if shown != Some(Some("Mine".into())) {
+            return Err(format!("carol shows {shown:?}"));
+        }
+        if a.state().is_blocked(CAROL) {
+            return Err("carol is blocked again".into());
+        }
+        Ok(())
+    };
+    until_settled(
+        &server,
+        &a,
+        "A's rename and unblock of carol echoed",
+        |a| {
+            contact_register(a, CAROL) == Some((true, Some("Mine".into())))
+                && block_register(a, CAROL) == Some(false)
+        },
+        mine,
+    )
+    .await;
 }

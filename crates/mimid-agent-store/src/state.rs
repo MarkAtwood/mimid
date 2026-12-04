@@ -106,12 +106,14 @@ pub struct State {
     /// room, and the names it sent that may yet lose
     /// ([`crate::self_state::migrate`]; bead mimid-7n7n.23.11).
     pub self_room_migration: crate::self_state::migrate::Migration,
-    /// This device's blocks sent into the self room whose own message has
-    /// not come back yet: the normalized user URI, and the MessageId, in
-    /// lowercase hex, of the message that carried the block. Until it
-    /// comes back, an unblock merged from another device is not applied
-    /// to that user ([`State::block_pending`]; decision mimid-1wgh.258).
-    pub unechoed_blocks: BTreeMap<String, String>,
+    /// This device's ops sent into the self room whose own message has
+    /// not come back yet: the key as [`crate::self_state::merge::Key::name`]
+    /// writes it (`block/<user>`, `contact/<user>`, `read/<room>`), and
+    /// the MessageId, in lowercase hex, of the message that carried this
+    /// device's last op for it. Until that message comes back, an entry
+    /// merged for the key is not applied to the records
+    /// ([`State::op_pending`]; decisions mimid-1wgh.258, mimid-1wgh.259).
+    pub unechoed_ops: BTreeMap<String, String>,
     /// The indexes over the records.
     indexes: Indexes,
 }
@@ -537,16 +539,20 @@ impl State {
             .remove(mimid_agent_core::uri::normalized_uri(user).as_ref())
     }
 
-    /// Whether this device has a block of `user` on its way through the
-    /// self room (decision mimid-1wgh.258): the last `Block` op for them
-    /// in [`State::self_state_queue`] is a block, or, with none queued,
-    /// one was sent and has not come back ([`State::unechoed_blocks`]).
-    /// Compared in RFC 3986 normal form.
+    /// The keys of this device's ops on their way through the self room
+    /// (decisions mimid-1wgh.258, mimid-1wgh.259): every key an op in
+    /// [`State::self_state_queue`] writes, and every key of
+    /// [`State::unechoed_ops`]. A merged entry for one of them is not
+    /// applied to the records (`crate::self_state::apply`).
     #[must_use]
-    pub fn block_pending(&self, user: &str) -> bool {
-        use crate::self_state::codec::{Op, SelfState};
-        let user = mimid_agent_core::uri::normalized_uri(user);
-        let mut queued = None;
+    pub fn pending_keys(&self) -> BTreeSet<crate::self_state::merge::Key> {
+        use crate::self_state::codec::SelfState;
+        use crate::self_state::merge::Key;
+        let mut keys: BTreeSet<Key> = self
+            .unechoed_ops
+            .keys()
+            .filter_map(|name| Key::from_name(name))
+            .collect();
         for message in &self.self_state_queue {
             let Some(body) = crate::blobs::unhex(&message.body) else {
                 continue;
@@ -554,47 +560,56 @@ impl State {
             let Ok(SelfState::Ops(ops)) = SelfState::decode(&body) else {
                 continue;
             };
-            for op in &ops {
-                if let Op::Block(block) = op
-                    && mimid_agent_core::uri::normalized_uri(&block.user) == user
-                {
-                    queued = Some(block.blocked);
-                }
-            }
+            keys.extend(ops.iter().map(Key::of));
         }
-        queued.unwrap_or_else(|| self.unechoed_blocks.contains_key(user.as_ref()))
+        keys
     }
 
-    /// The `Block` ops of `body`, a self-state message the agent's outbox
-    /// took as `message_id`, noted in [`State::unechoed_blocks`]: a
-    /// block waits for its echo, an unblock ends the wait.
-    pub(crate) fn blocks_sent(&mut self, body: &[u8], message_id: &mimi_content::MessageId) {
-        use crate::self_state::codec::{Op, SelfState};
+    /// Whether this device has an op for `key` queued, or sent and not
+    /// yet back from the self room ([`State::pending_keys`]).
+    #[must_use]
+    pub fn op_pending(&self, key: &crate::self_state::merge::Key) -> bool {
+        self.pending_keys().contains(key)
+    }
+
+    /// The ops of `body`, a self-state message the agent's outbox took
+    /// as `message_id`, noted in [`State::unechoed_ops`]: each key now
+    /// waits for this message.
+    pub(crate) fn ops_sent(&mut self, body: &[u8], message_id: &mimi_content::MessageId) {
+        use crate::self_state::codec::SelfState;
+        use crate::self_state::merge::Key;
         let Ok(SelfState::Ops(ops)) = SelfState::decode(body) else {
             return;
         };
-        for op in ops {
-            if let Op::Block(block) = op {
-                let user = mimid_agent_core::uri::normalized_uri(&block.user).into_owned();
-                if block.blocked {
-                    self.unechoed_blocks
-                        .insert(user, crate::blobs::hex(&message_id.0));
-                } else {
-                    self.unechoed_blocks.remove(&user);
-                }
+        let id = crate::blobs::hex(&message_id.0);
+        for op in &ops {
+            if let Some(name) = Key::of(op).name() {
+                self.unechoed_ops.insert(name, id.clone());
             }
         }
     }
 
     /// The message `message_id` of this device's came back through the
-    /// self room, or the hub refused it: the blocks it carried wait no
-    /// more ([`State::unechoed_blocks`]).
-    pub(crate) fn blocks_echoed(&mut self, message_id: &mimi_content::MessageId) {
-        if self.unechoed_blocks.is_empty() {
-            return;
+    /// self room, or the hub refused it: the keys whose last op it
+    /// carried wait no more ([`State::unechoed_ops`]), and are returned.
+    pub(crate) fn ops_echoed(
+        &mut self,
+        message_id: &mimi_content::MessageId,
+    ) -> Vec<crate::self_state::merge::Key> {
+        if self.unechoed_ops.is_empty() {
+            return Vec::new();
         }
         let id = crate::blobs::hex(&message_id.0);
-        self.unechoed_blocks.retain(|_, sent| *sent != id);
+        let mut settled = Vec::new();
+        self.unechoed_ops.retain(|name, sent| {
+            if *sent == id {
+                settled.extend(crate::self_state::merge::Key::from_name(name));
+                false
+            } else {
+                true
+            }
+        });
+        settled
     }
 
     /// The URIs of the rooms deleted here whose tombstones are kept.
@@ -1122,15 +1137,17 @@ mod tests {
         assert!(!state.is_hidden(ONE) && !state.is_forgotten(ONE));
     }
 
-    /// Decision mimid-1wgh.258: the last queued Block op for a user
-    /// decides; with none queued, a block sent and not yet back does; a
-    /// sent unblock ends the wait, and so does the block's echo.
+    /// Decisions mimid-1wgh.258, mimid-1wgh.259: a key is pending while
+    /// an op of this device's for it is queued, or sent and not yet back;
+    /// only the message that carried the last one sent ends the wait, and
+    /// it returns the keys it settled.
     #[test]
-    fn a_block_is_pending_until_its_echo() {
-        use crate::self_state::codec::{Block, Op, SelfState};
+    fn an_op_is_pending_until_the_echo_of_the_last_one() {
+        use crate::self_state::codec::{Block, Contact, Op, SelfState};
+        use crate::self_state::merge::Key;
         use crate::self_state::queue::QueuedSelfState;
         const DAVE: &str = "mimi://a.example/u/dave";
-        let body = |blocked: bool| {
+        let block = |blocked: bool| {
             SelfState::Ops(vec![Op::Block(Block {
                 user: DAVE.to_owned(),
                 blocked,
@@ -1138,35 +1155,49 @@ mod tests {
             .encode()
             .unwrap()
         };
-        let queued = |blocked: bool| QueuedSelfState {
-            body: crate::blobs::hex(&body(blocked)),
-            migration: false,
+        let name = |name: &str| {
+            SelfState::Ops(vec![Op::Contact(Contact {
+                user: DAVE.to_owned(),
+                present: true,
+                name: Some(name.to_owned()),
+            })])
+            .encode()
+            .unwrap()
         };
+        let blocked = Key::Block(DAVE.to_owned());
+        let named = Key::Contact(DAVE.to_owned());
         let mut state = State::new("mimi://a.example/u/alice");
-        assert!(!state.block_pending(DAVE));
-        state.self_state_queue.push(queued(true));
-        assert!(state.block_pending(DAVE));
-        assert!(state.block_pending("MIMI://A.EXAMPLE/u/dave"), "normalized");
-        assert!(!state.block_pending("mimi://a.example/u/erin"));
-        state.self_state_queue.push(queued(false));
-        assert!(!state.block_pending(DAVE), "the last queued op decides");
+        assert!(!state.op_pending(&blocked));
+        state.self_state_queue.push(QueuedSelfState {
+            body: crate::blobs::hex(&block(false)),
+            migration: false,
+        });
+        assert!(state.op_pending(&blocked), "an unblock is pending too");
+        assert!(!state.op_pending(&named), "per key");
+        assert!(
+            !state.op_pending(&Key::Block("mimi://a.example/u/erin".to_owned())),
+            "per user"
+        );
 
-        // Sent: the block waits for its echo.
+        // Sent: each waits for the message that carried its last op.
         state.self_state_queue.clear();
-        let id = mimi_content::MessageId([7; 32]);
-        state.blocks_sent(&body(true), &id);
-        assert!(state.block_pending(DAVE));
-        state.blocks_echoed(&mimi_content::MessageId([8; 32]));
-        assert!(state.block_pending(DAVE), "another message's echo");
-        state.self_state_queue.push(queued(false));
-        assert!(!state.block_pending(DAVE), "an unblock queued after it");
-        state.self_state_queue.clear();
-        state.blocks_echoed(&id);
-        assert!(!state.block_pending(DAVE), "echoed");
-
-        // A sent unblock ends the wait too.
-        state.blocks_sent(&body(true), &id);
-        state.blocks_sent(&body(false), &mimi_content::MessageId([9; 32]));
-        assert!(state.unechoed_blocks.is_empty());
+        let (one, two) = (
+            mimi_content::MessageId([7; 32]),
+            mimi_content::MessageId([8; 32]),
+        );
+        state.ops_sent(&block(true), &one);
+        state.ops_sent(&name("X"), &one);
+        state.ops_sent(&name("Y"), &two);
+        assert!(state.op_pending(&blocked) && state.op_pending(&named));
+        assert_eq!(state.ops_echoed(&mimi_content::MessageId([9; 32])), []);
+        assert_eq!(
+            state.ops_echoed(&one),
+            std::slice::from_ref(&blocked),
+            "X's is not last"
+        );
+        assert!(!state.op_pending(&blocked));
+        assert!(state.op_pending(&named), "Y still on its way");
+        assert_eq!(state.ops_echoed(&two), std::slice::from_ref(&named));
+        assert!(state.unechoed_ops.is_empty());
     }
 }

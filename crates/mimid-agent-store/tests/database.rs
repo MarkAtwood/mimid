@@ -19,6 +19,7 @@ use mimid_agent_store::record::{
     Attachment, Ban, Client, Deletion, Message, NoticeKind, Octets, Participant, Person,
     ReadPosition, Reply, Revision, Room, RoomStatus, Sender, SubjectSet, Tombstone,
 };
+use mimid_agent_store::self_state::merge::Key;
 use serde_json::json;
 
 const BOB: &str = "mimi://a.example/u/bob";
@@ -370,29 +371,70 @@ fn forgotten_blocks_read_back_and_go() {
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
 }
 
-/// Decision mimid-1wgh.258: the blocks sent and not yet echoed read back
-/// as written, one meta row while there are any, and the row goes when
-/// they do; a block read back still holds.
+/// Decisions mimid-1wgh.258, mimid-1wgh.259: the ops sent and not yet
+/// echoed read back as written, one meta row while there are any, and
+/// the row goes when they do; a key read back is still pending.
 #[test]
-fn unechoed_blocks_read_back_and_go() {
+fn unechoed_ops_read_back_and_go() {
     let dir = tempfile::tempdir().unwrap();
     let mut state = state();
     let mut db = database(&dir);
     db.save(&state).unwrap();
+    state.unechoed_ops.insert(
+        "contact/mimi://a.example/u/dave".to_owned(),
+        "ab".repeat(32),
+    );
     state
-        .unechoed_blocks
-        .insert("mimi://a.example/u/dave".to_owned(), "ab".repeat(32));
+        .unechoed_ops
+        .insert("block/mimi://a.example/u/erin".to_owned(), "cd".repeat(32));
     assert_eq!(db.save(&state).unwrap(), 1, "one meta row");
     drop(db);
     let mut db = database(&dir);
     let read = db.load(BOB).unwrap().unwrap();
     assert_eq!(read, state);
-    assert!(read.block_pending("mimi://a.example/u/dave"));
-    assert!(!read.block_pending("mimi://a.example/u/erin"));
-    state.unechoed_blocks.clear();
+    assert!(read.op_pending(&Key::Contact("mimi://a.example/u/dave".to_owned())));
+    assert!(read.op_pending(&Key::Block("mimi://a.example/u/erin".to_owned())));
+    assert!(!read.op_pending(&Key::Block("mimi://a.example/u/dave".to_owned())));
+    state.unechoed_ops.clear();
     assert_eq!(db.save(&state).unwrap(), 1, "the row goes");
     drop(db);
     assert_eq!(database(&dir).load(BOB).unwrap().unwrap(), state);
+}
+
+/// Decision mimid-1wgh.259: a row written before it, holding bare user
+/// URIs whose blocks waited for their echo (decision mimid-1wgh.258),
+/// reads back as those users' `block/` keys.
+#[test]
+fn unechoed_blocks_of_the_earlier_form_read_as_block_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state();
+    let mut db = database(&dir);
+    // The earlier form: the user URI alone, as that build wrote it.
+    state
+        .unechoed_ops
+        .insert("mimi://a.example/u/dave".to_owned(), "ab".repeat(32));
+    db.save(&state).unwrap();
+    drop(db);
+    let mut db = database(&dir);
+    let read = db.load(BOB).unwrap().unwrap();
+    assert_eq!(
+        read.unechoed_ops,
+        BTreeMap::from([("block/mimi://a.example/u/dave".to_owned(), "ab".repeat(32))])
+    );
+    assert!(read.op_pending(&Key::Block("mimi://a.example/u/dave".to_owned())));
+    // Gone once empty, whichever form the row was in.
+    let mut emptied = read.clone();
+    emptied.unechoed_ops.clear();
+    assert_eq!(db.save(&emptied).unwrap(), 1, "the row goes");
+    drop(db);
+    assert!(
+        database(&dir)
+            .load(BOB)
+            .unwrap()
+            .unwrap()
+            .unechoed_ops
+            .is_empty()
+    );
 }
 
 /// Bead mimid-7n7n.28, step 2: the system Chat reads back as written,
