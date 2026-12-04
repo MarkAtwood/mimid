@@ -1,0 +1,24 @@
+; Changed = {"t": "Changed", "sdp": "v=0", "seq": 303, "kind": "offer",
+;            "room": "R2", "change": "CallSignal",
+;            "sender": "mimi://a/u/b"}
+; Keys: t, sdp, seq, kind, room, change, sender ("sdp" < "seq",
+; "kind" < "room", "change" < "sender").
+a7                                  ; map, 7 pairs
+61 74                               ; "t"
+67 43 68 61 6e 67 65 64             ; "Changed"
+63 73 64 70                         ; "sdp"
+63 76 3d 30                         ; "v=0"
+63 73 65 71                         ; "seq"
+19 01 2f                            ; 303
+64 6b 69 6e 64                      ; "kind"
+65 6f 66 66 65 72                   ; "offer"
+64 72 6f 6f 6d                      ; "room"
+62 52 32                            ; "R2"
+66 63 68 61 6e 67 65                ; "change"
+6a                                  ; text, 10 bytes
+43 61 6c 6c                         ; "Call"
+53 69 67 6e 61 6c                   ; "Signal"
+66 73 65 6e 64 65 72                ; "sender"
+6c                                  ; text, 12 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+61 2f 75 2f 62                      ; "a/u/b"

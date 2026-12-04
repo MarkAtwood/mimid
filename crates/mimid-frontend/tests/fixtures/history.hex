@@ -1,0 +1,16 @@
+; History = {"t": "History", "id": 9, "room": "R1", "limit": 50,
+;            "message": "M1", "direction": "before"}
+; Keys: t, id, room, limit, message, direction.
+a6                                  ; map, 6 pairs
+61 74                               ; "t"
+67 48 69 73 74 6f 72 79             ; "History" (7)
+62 69 64                            ; "id"
+09                                  ; 9
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+65 6c 69 6d 69 74                   ; "limit"
+18 32                               ; 50, one-byte argument
+67 6d 65 73 73 61 67 65             ; "message" (7)
+62 4d 31                            ; "M1"
+69 64 69 72 65 63 74 69 6f 6e       ; "direction" (9)
+66 62 65 66 6f 72 65                ; "before"

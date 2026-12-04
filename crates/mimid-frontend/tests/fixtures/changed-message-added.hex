@@ -1,0 +1,23 @@
+; Changed = {"t": "Changed", "key": "M1", "seq": 301,
+;            "change": "MessageAdded",
+;            "record": {"key": "M1", "room": "R1", "text": "hi"}}
+; Keys: t, key, seq, change, record ("key" < "seq", "change" < "record").
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+67 43 68 61 6e 67 65 64             ; "Changed" (7)
+63 6b 65 79                         ; "key"
+62 4d 31                            ; "M1"
+63 73 65 71                         ; "seq"
+19 01 2d                            ; 301
+66 63 68 61 6e 67 65                ; "change"
+6c                                  ; text, 12 bytes
+4d 65 73 73 61 67 65                ; "Message"
+41 64 64 65 64                      ; "Added"
+66 72 65 63 6f 72 64                ; "record"
+a3                                  ; map, 3 pairs: key, room, text
+63 6b 65 79                         ; "key"
+62 4d 31                            ; "M1"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+64 74 65 78 74                      ; "text"
+62 68 69                            ; "hi"

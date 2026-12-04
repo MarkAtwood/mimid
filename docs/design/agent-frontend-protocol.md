@@ -1,7 +1,9 @@
 # A protocol between the agent and its front ends
 
 Design note of 2026-11-29, against main at 16bf77a8. Decision
-mimid-1wgh.173.
+mimid-1wgh.173. §4.1 to §4.4, the wire, were added on 2026-12-04 with
+the crate `mimid-frontend` (bead mimid-wmdj.1.1), under the plan in bead
+mimid-wmdj.1 and decisions mimid-1wgh.261 to mimid-1wgh.272.
 
 ## 1. Purpose
 
@@ -30,7 +32,7 @@ What it is for:
 - **A libpurple plugin can be plain C.** purple-mimi returns as a
   client of this protocol (decision mimid-1wgh.200), so the wire needs a
   C-friendly CBOR profile: length-prefixed frames, definite lengths,
-  text keys, no tags or floats. To be written into §4 with the build.
+  text keys, no tags or floats. It is §4.2.
 - **A front end that crashes does not take the MLS state with it.**
   This is a consequence and not the reason. The reason it is not the
   reason is in §2.
@@ -88,12 +90,18 @@ This is the strongest sign the split is natural rather than forced.
 number; a subscriber keeps the last number it applied and reads what
 came after it with `Store::changes_since`; one that fell further behind
 than the bounded log gets `TooOld` and reloads what it shows. An
-out-of-process front end needs exactly that and nothing more. Sequence
-numbers start again at each start of the store, which the same `TooOld`
-path already covers.
+out-of-process front end needs that and one thing more. Sequence
+numbers start again at each start of the store, and `TooOld` does not
+cover it: for a number from the last run, `Feed::since` answers with
+the new run's changes, or with none, never `TooOld`. So the agent's
+hello carries `boot`, 16 random octets made at each start of the store,
+and a front end whose saved `boot` differs loads again (decision
+mimid-1wgh.263).
 
-So the subscription half of the protocol is: *subscribe from sequence
-N*, a stream of changes, and *too old, reload* as its own message.
+So the subscription half of the protocol is: *load*, which ends with the
+sequence number the records were read at; *subscribe from sequence N*, a
+stream of changes, each with its record as it is now; and *too old,
+reload* as its own message.
 
 ### 3.2 The request half
 
@@ -103,6 +111,18 @@ retract, invite, remove, ban, set a read position, start a call, send a
 call signal, fetch an attachment, page through history. Each is already
 one method with its own error type, so each is one request with its own
 refusal.
+
+The front end takes more than `Store` from the daemon today, and each
+piece becomes a request too (§4.3): the `*mimid` commands, which the
+agent runs and answers (`Service`; decision mimid-1wgh.265); blob
+content for DCC and uploads, in chunks (`BlobPut`, `BlobGet`,
+`BlobInfo`; decision mimid-1wgh.268); the PING that waits for the agent's
+lock (`Ping`; decision mimid-1wgh.270); a user's password or SCRAM
+exchange, checked by the agent's credential table (`Login`,
+`ScramStart`, `ScramFinish`), with revocations pushed back
+(`CredentialRevoked`); and the tailnet identity of a peer
+(`PeerIdentify`). The system Chat comes as records and changes like
+any room.
 
 ### 3.3 The four pieces with real design content
 
@@ -132,11 +152,13 @@ refusal.
 ## 4. Transport
 
 **A Unix domain socket** (Mark, 2026-11-29), in the filesystem under the
-state directory, mode 0600, with the agent's own file permissions as the
-whole of its authorization. The front end is a program the same user
+state directory, mode 0600. The front end is a program the same user
 started on the same machine; there is no network, so there is no Host
-check, no CORS, no bearer token and no second credential path to get
-right.
+check and no CORS. The agent's file permissions and the peer's uid are
+not the whole of its authorization, though: the front end's hello also
+carries a credential, the agent token or an app password, which the
+agent checks against its credential table as every other listener does
+(decision mimid-1wgh.264, which revises mimid-1wgh.173's "no token").
 
 The other candidate was loopback HTTP with the local token, which is
 what the agent's client endpoint uses after Mark's decision of
@@ -156,12 +178,295 @@ in this protocol knows about it. If that becomes common, the answer is a
 second binding over HTTP, as mimid-live is a WebSocket one for the
 other boundary, and not a redesign of this one.
 
-Two practical notes. A socket path on Linux fits in about 108 bytes, so
-the path is the state directory's and short (`<state_dir>/frontend.sock`
-rather than anything nested); the agent refuses a path that will not
-fit, rather than truncating it. And the socket is in the filesystem and
-not in the abstract namespace, because the abstract namespace has no
-permissions and permissions are the authorization.
+Two practical notes. A socket path fits in 108 octets on Linux and 104
+on macOS (`sun_path`), so the path is the state directory's and short
+(`<state_dir>/frontend.sock` rather than anything nested); the agent
+refuses a path that will not fit, rather than truncating it. Windows is
+not considered: a front end there needs a tunnel to an agent elsewhere.
+And the socket is in the filesystem and not in the abstract namespace,
+because the abstract namespace has no permissions and permissions are
+part of the authorization.
+
+Every name and value from here to the end of §4 is INVENTED, NOT FROM
+SPEC (decisions mimid-1wgh.261 to mimid-1wgh.272). The crate is
+`mimid-frontend`.
+
+### 4.1 Frames and the conversation
+
+A frame is a length, 4 octets big-endian, then that many octets holding
+one CBOR map (decision mimid-1wgh.200). The length is at most
+`MAX_FRAME_LEN`, 1 MiB, and not 0; a reader refuses a longer one on its
+four octets, before it holds any of the body (decision
+mimid-1wgh.272).
+
+1. The front end connects and sends `FrontEndHello`: the version, what
+   kind of front end it is, which instance, and its credential. The
+   agent answers `AgentHello` (version, `boot`, the user's URI) or an
+   `Error` without `id` (`unsupportedVersion`, `unauthorized`, `busy`
+   for an instance already connected; decision mimid-1wgh.266) and
+   closes.
+2. Every later frame from the front end is a request with an `id`,
+   unique among its outstanding requests, of which it may have
+   `MAX_OUTSTANDING` (16). Each is answered by an `Answer` or an
+   `Error` with the same `id`, in any order.
+3. `Load` is answered by `Records` frames with its `id`, as many as
+   fit, then `Loaded` with the sequence number they were read at.
+   `Subscribe` from that number is answered by an `Answer` and then a
+   `Changed` frame for each change, or by `TooOld`, after which the
+   front end loads again. A connection subscribes once.
+4. The agent pushes `Changed` and `CredentialRevoked` with no `id`.
+
+A frame that is no message of this version is answered `Error` with
+code `badMessage` (with the request's `id` if it was read) and the
+connection is dropped, since the stream may not be in step.
+
+Members that the CDDL below does not name may appear in any message
+map: a reader keeps them and writes them back unchanged (mimid-live's
+rule, AGENTS.md "Unknown extensions and fields round-trip"). A record
+image is carried whole, its members included, and typed by the end
+that reads it (§4.3). Values outside a closed set (a `t`, a `change`,
+a `code`, a `direction`) are refused, so a version that adds one says
+so with a new `v`.
+
+### 4.2 The C profile
+
+What a front end written in C must read and write, and what the C
+library at `clients/c/` implements (decision mimid-1wgh.271). It is the
+strict subset of RFC 8949 that `mimid_live::cbor` reads (decision
+mimid-1wgh.262), with key order checked as well:
+
+- **Core deterministic encoding** (RFC 8949 §4.2.1): every integer,
+  length and count in its shortest form, and every map's keys sorted by
+  their encoded bytes. For text keys that is shorter first, then
+  bytewise; a C writer emits its fixed keys in that order. A frame
+  whose keys are out of order is refused.
+- **Definite lengths only**: no indefinite-length string, array or map.
+- **Text keys only**, in every map, and no key twice.
+- **Major types 0 to 5** and the simple values `false`, `true` and
+  `null` only: no tag, no float of any width, no `undefined`, no other
+  simple value, anywhere in a frame, unknown members included.
+- **At most 16 arrays and maps deep**, the frame's own map counted;
+  a record image at most 13 (`MAX_RECORD_DEPTH`), so that it fits in
+  every frame that carries one.
+- **UTF-8 in every text string.** Text is data: NUL, bidi controls and
+  zero-width characters are carried as they are, never interpreted or
+  removed. Showing them safely is the front end's job.
+
+A C reader reads maps by key and ignores keys it does not know. It
+needs no allocation past the named limits: every string a request
+carries is bounded by the frame or by its own limit below.
+
+### 4.3 Messages
+
+```cddl
+; Version 1. A frame body is one map, as §4.1 and §4.2 have it.
+front-end-message = FrontEndHello / Request
+agent-message = AgentHello / Records / Loaded / Changed / TooOld /
+                Answer / Error / CredentialRevoked
+
+unknown = (* tstr => any)          ; kept and written back (§4.1)
+req = (id: uint, unknown)          ; every request has an id
+key = tstr .size (1..255)          ; a store key: MAX_KEY_LEN
+uri = tstr                         ; a user's URI
+list<T> = [0*1024 T]               ; MAX_LIST_LEN
+signal-kind = "offer" / "answer" / "candidate"
+
+FrontEndHello = {
+  t: "FrontEndHello", v: 1,
+  frontEnd: tstr .size (1..64),    ; "irc", "xmpp", "purple": MAX_FRONT_END_LEN
+  instance: tstr .size (1..64),    ; one connection each: MAX_INSTANCE_LEN
+  credential: bstr .size (1..256), ; agent token or app password: MAX_SECRET_LEN
+  unknown
+}
+AgentHello = {
+  t: "AgentHello", v: 1,
+  boot: bstr .size 16,             ; new at each start of the store
+  user: uri,
+  unknown
+}
+
+Request = Load / Subscribe / History / AttachmentLink / BlobPut /
+          BlobGet / BlobInfo / Service / Login / ScramStart /
+          ScramFinish / PeerIdentify / Ping / RecordCounts / StoreAction
+
+Load = {t: "Load", req}
+Subscribe = {t: "Subscribe", from: uint, req}
+History = {t: "History", room: key, ? (message: key // time: uint),
+           direction: "before" / "after", limit: uint, req}
+AttachmentLink = {t: "AttachmentLink", message: key, blobId: key,
+                  lifetime: uint, req}             ; seconds
+BlobPut = {t: "BlobPut", ? upload: uint,           ; absent on the first chunk
+           data: bstr .size (0..262144),           ; BLOB_CHUNK_LEN
+           last: bool, req}
+BlobGet = {t: "BlobGet", blobId: key, offset: uint, req}
+BlobInfo = {t: "BlobInfo", blobId: key, req}
+Service = {t: "Service", text: tstr, req}          ; a *mimid command line
+Login = {t: "Login", secret: bstr .size (1..256), ? source: tstr, req}
+ScramStart = {t: "ScramStart", clientFirst: bstr .size (1..1024),
+              ? source: tstr, req}                 ; MAX_SCRAM_LEN
+ScramFinish = {t: "ScramFinish", session: uint,
+               clientFinal: bstr .size (1..1024), req}
+PeerIdentify = {t: "PeerIdentify", addr: tstr, req}
+Ping = {t: "Ping", req}
+RecordCounts = {t: "RecordCounts", req}
+
+; The user's actions, one per mimid_agent_store::Store method. A request
+; that makes a record names its key, which the front end makes (a ULID,
+; as Store::new_key does).
+StoreAction = CreateRoom / OpenDirect / ChangeMembers / SetSubject /
+  Leave / ForgetRoom / HideRoom / Send / Edit / Retract / React /
+  Unreact / DeleteMessage / Ban / SetBanTerms / Unban / Kick / Report /
+  AddPerson / RenamePerson / BlockPerson / ForgetPerson /
+  SetReadPosition / ForgetReadPosition / SetMessageExpiry / MarkRead /
+  Allow / Deny / Consents / Devices / ForgetDevice / AcceptInvite /
+  DeclineInvite / StartCall / SendCallSignal
+
+CreateRoom = {t: "CreateRoom", key: key, name: tstr, invite: list<uri>, req}
+OpenDirect = {t: "OpenDirect", key: key, user: uri, req}
+ChangeMembers = {t: "ChangeMembers", room: key, ? invite: list<uri>,
+                 ? remove: list<uri>, ? roles: list<RoleChange>,
+                 ? leave: bool, req}
+RoleChange = {user: uri, role: "admin" / "member", unknown}
+SetSubject = {t: "SetSubject", room: key, subject: tstr, req}
+Leave = {t: "Leave", room: key, req}
+ForgetRoom = {t: "ForgetRoom", room: key, req}
+HideRoom = {t: "HideRoom", room: key, req}
+Send = {t: "Send", key: key, room: key, text: tstr,
+        ? files: list<OutgoingFile>, ? expiry: MessageExpiry,
+        ? inReplyTo: key, ? inReplyToVersion: bstr,
+        ? topic: tstr / null,      ; absent: the reply's; null: none
+        req}
+OutgoingFile = {blobId: key, mediaType: tstr, fileName: tstr, unknown}
+MessageExpiry = {? senderExpiresAt: uint, ? burnOnRead: bool,
+                 ? expiresAfterReadSeconds: uint .le 4294967295, unknown}
+Edit = {t: "Edit", message: key, text: tstr,
+        bodyType: "text/plain" / "text/markdown", req}
+Retract = {t: "Retract", message: key, req}
+React = {t: "React", key: key, message: key, ? version: bstr,
+         reaction: tstr, req}
+Unreact = {t: "Unreact", message: key, reaction: tstr, req}
+DeleteMessage = {t: "DeleteMessage", message: key, req}
+Ban = {t: "Ban", key: key, room: key, user: uri, ? reason: tstr,
+       ? expiresAt: uint, req}
+SetBanTerms = {t: "SetBanTerms", ban: key, ? reason: tstr,
+               ? expiresAt: uint, req}
+Unban = {t: "Unban", ban: key, req}
+Kick = {t: "Kick", room: key, users: [1*1024 uri], req}
+Report = {t: "Report", messages: [1*1024 key],
+          reason: uint .le 255,    ; protocol-07 §5.9 AbuseType
+          note: tstr, req}
+AddPerson = {t: "AddPerson", key: key, user: uri, ? displayName: tstr, req}
+RenamePerson = {t: "RenamePerson", person: key, ? displayName: tstr, req}
+BlockPerson = {t: "BlockPerson", person: key, blocked: bool, req}
+ForgetPerson = {t: "ForgetPerson", person: key, req}
+SetReadPosition = {t: "SetReadPosition", key: key, room: key,
+                   ? message: key, ? at: uint, req}
+ForgetReadPosition = {t: "ForgetReadPosition", key: key, req}
+SetMessageExpiry = {t: "SetMessageExpiry", room: key, ? seconds: uint, req}
+MarkRead = {t: "MarkRead", message: key, at: uint, req}
+Allow = {t: "Allow", user: uri, req}
+Deny = {t: "Deny", user: uri, req}
+Consents = {t: "Consents", req}
+Devices = {t: "Devices", req}
+ForgetDevice = {t: "ForgetDevice", device: tstr, req}
+AcceptInvite = {t: "AcceptInvite", number: uint, req}
+DeclineInvite = {t: "DeclineInvite", number: uint, req}
+StartCall = {t: "StartCall", key: key, parent: key, ? among: list<uri>, req}
+SendCallSignal = {t: "SendCallSignal", room: key, kind: signal-kind,
+                  sdp: tstr, req}
+
+Records = {t: "Records", id: uint, records: [* Record], unknown}
+Record = {type: record-type, record: record-image, unknown}
+record-type = "Account" / "Room" / "Message" / "Person" / "Client" /
+              "Ban" / "SystemChat" / "ReadPosition" / "Invite"
+; The CBOR image of the record's serde JSON form in mimid-agent-store,
+; with no top-level "ext", no byte string, at most 13 levels deep
+; (decision mimid-1wgh.261).
+record-image = {* tstr => json}
+json = int / tstr / bool / null / [* json] / {* tstr => json}
+Loaded = {t: "Loaded", id: uint, seq: uint, unknown}
+TooOld = {t: "TooOld", id: uint, unknown}
+
+; One per variant of mimid-agent-store's change::Change, with the
+; record it names as it is now, absent if it is gone.
+Changed = {t: "Changed", seq: uint, change-body, ? record: record-image,
+           unknown}
+change-body = (change: keyed-change, key: key) //
+  (change: "RoomForgotten", key: key, messages: [* key], bans: [* key]) //
+  (change: "SystemChatForgotten", key: key, contact: key,
+   messages: [* key]) //
+  (change: "CallSignal", room: key, sender: uri, kind: signal-kind,
+   sdp: tstr) //
+  (change: "InvitePending" / "InviteGone", number: uint)
+keyed-change = "PersonAdded" / "PersonChanged" / "PersonForgotten" /
+  "ClientAdded" / "ClientChanged" / "ClientForgotten" / "RoomAdded" /
+  "RoomChanged" / "RoomLeft" / "SystemChatAdded" / "MessageAdded" /
+  "MessageChanged" / "MessageDeleted" / "MessageExpired" / "BanAdded" /
+  "BanChanged" / "BanLifted" / "ReadPositionMoved" /
+  "ReadPositionForgotten"
+
+Answer = {t: "Answer", id: uint, ? result: any, unknown}  ; §4.4
+Error = {t: "Error", ? id: uint, code: error-code, ? text: tstr, unknown}
+error-code = "badMessage" / "unsupportedVersion" / "unauthorized" /
+  "tooLarge" / "rateLimited" / "serverFail" / "invalidArguments" /
+  "notFound" / "notAllowed" / "forbidden" / "refused" /
+  "serverUnavailable" / "busy"
+CredentialRevoked = {t: "CredentialRevoked", credential: int, unknown}
+```
+
+The error codes are mimid-live's where one fits (decision
+mimid-1wgh.272); `busy` is this protocol's own. `Send` carries no
+mimi-content-10 §4.3 extensions of the front end's: no front end out of
+process needs one yet.
+
+### 4.4 Results
+
+The `result` of an `Answer`, by request:
+
+```cddl
+HistoryPage = {messages: [* record-image], more: bool, unknown}
+Link = {url: tstr, unknown}                       ; AttachmentLink
+BlobUpload = {upload: uint, unknown}              ; BlobPut, not last
+BlobInfo = {blobId: key, size: uint, sha256: bstr .size 32,
+            unknown}                              ; BlobPut last, BlobInfo
+BlobChunk = {data: bstr .size (0..262144), size: uint, unknown}  ; BlobGet
+ServiceReply = {lines: [* tstr], unknown}         ; Service
+Credential = {id: int, name: tstr, unknown}       ; Login
+ScramChallenge = {session: uint, serverFirst: bstr .size (1..1024),
+                  unknown}                        ; ScramStart
+ScramFinal = {credential: Credential,
+              serverFinal: bstr .size (1..1024), unknown}  ; ScramFinish
+PeerName = {node: tstr, matched: tstr, unknown}   ; PeerIdentify
+RecordCounts = {roomsActive: uint, roomsLeaving: uint, roomsLeft: uint,
+                messages: uint, people: uint, invitesPending: uint,
+                changeFeedAt: uint, unknown}
+ActionResult = {? outcome: "accepted" / "queued",
+                ? record: record-image, ? changed: bool, ? value: any,
+                unknown}                          ; every other StoreAction
+```
+
+`Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite` and
+`SendCallSignal` have no result, and nor does a `PeerIdentify` whose
+peer the password rules apply to. For the other Store actions,
+`ActionResult` holds what the `Store` method returns:
+
+| Request | Members |
+|---|---|
+| `CreateRoom`, `StartCall` | `record` (the Room) |
+| `OpenDirect` | `record` (the Room), `changed` (a room was made) |
+| `ChangeMembers`, `SetSubject`, `Leave`, `Kick` | `outcome` |
+| `Send`, `AddPerson`, `SetReadPosition` | `record` |
+| `Edit`, `Retract`, `React`, `Unreact`, `Ban` | `record`, `outcome` |
+| `Unban` | `record` and `outcome`, or neither for no such ban |
+| `ForgetRoom`, `DeleteMessage`, `SetBanTerms`, `RenamePerson`, `BlockPerson`, `ForgetPerson`, `ForgetReadPosition`, `SetMessageExpiry`, `MarkRead` | `changed` |
+| `Report` | `value`: `{room: uri, outcome: tstr}` |
+| `Consents`, `Devices` | `value`: an array of maps |
+| `ForgetDevice` | `value`: a map |
+| `AcceptInvite` | `value`: the room's URI |
+
+A `value` follows decision mimid-1wgh.261's rule: the CBOR image of the
+serde JSON form of what the method returns. Its members are step 2's to
+pin, with its own fixtures, as a record's are.
 
 ## 5. Order of work
 
@@ -172,11 +477,15 @@ existing path as the default (`binary-live-stream.md` Appendix C.4,
 since superseded by decision mimid-1wgh.177).
 
 1. **The protocol crate.** Messages and a strict CBOR codec, as
-   `mimid-live` does it: deterministic encoding, unknown members kept
-   and written back, every limit a named constant. No I/O. By
-   mimid-live's measure (2,596 lines) this is 1,500 to 2,500.
-2. **The agent's server side**, serving the protocol over the chosen
-   transport against its own `Store`. About 800 lines.
+   `mimid-live` does it: deterministic encoding, unknown members of a
+   message kept and written back, every limit a named constant. No
+   I/O. By mimid-live's measure (2,596 lines) this is 1,500 to 2,500.
+   Record images are carried whole, not typed: the Rust client types
+   them with mimid-agent-store's records, which refuse a member they do
+   not know, and a C client reads them by key (§4.1; decision
+   mimid-1wgh.261). Built as `mimid-frontend` (bead mimid-wmdj.1.1).
+2. **The agent's server side**, serving the protocol over the Unix
+   socket against its own `Store`. About 800 lines.
 3. **The front end's client side**, a `Store`-shaped client so that a
    front end's own code barely changes. About 600 lines.
 4. **IRC moves out**, with its own name database: the 29 `ext` call

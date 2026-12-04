@@ -1,0 +1,7 @@
+; Load = {"t": "Load", "id": 1}
+; Keys: t, id.
+a2                                  ; map, 2 pairs
+61 74                               ; "t"
+64 4c 6f 61 64                      ; "Load"
+62 69 64                            ; "id"
+01                                  ; 1

@@ -1,0 +1,20 @@
+; Changed = {"t": "Changed", "key": "R1", "seq": 302, "bans": [],
+;            "change": "RoomForgotten", "messages": ["M1"]}
+; No record: it is gone.
+; Keys: t, key, seq, bans, change, messages.
+a6                                  ; map, 6 pairs
+61 74                               ; "t"
+67 43 68 61 6e 67 65 64             ; "Changed"
+63 6b 65 79                         ; "key"
+62 52 31                            ; "R1"
+63 73 65 71                         ; "seq"
+19 01 2e                            ; 302
+64 62 61 6e 73                      ; "bans"
+80                                  ; array, 0 items
+66 63 68 61 6e 67 65                ; "change"
+6d                                  ; text, 13 bytes
+52 6f 6f 6d                         ; "Room"
+46 6f 72 67 6f 74 74 65 6e          ; "Forgotten"
+68 6d 65 73 73 61 67 65 73          ; "messages" (8)
+81                                  ; array, 1 item
+62 4d 31                            ; "M1"

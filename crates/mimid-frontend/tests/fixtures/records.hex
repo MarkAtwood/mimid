@@ -1,0 +1,25 @@
+; Records = {"t": "Records", "id": 1,
+;            "records": [{"type": "Room",
+;                         "record": {"n": -2, "key": "R1", "name": "x"}}]}
+; The record's members stand in for a Room's: the codec checks an
+; image's shape (decision mimid-1wgh.261), not its content, and -2 shows
+; a negative integer kept.
+; Keys: t, id, records; entry: type, record; image: n, key, name.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 52 65 63 6f 72 64 73             ; "Records" (7)
+62 69 64                            ; "id"
+01                                  ; 1
+67 72 65 63 6f 72 64 73             ; "records" (7)
+81                                  ; array, 1 item
+a2                                  ; map, 2 pairs
+64 74 79 70 65                      ; "type"
+64 52 6f 6f 6d                      ; "Room"
+66 72 65 63 6f 72 64                ; "record"
+a3                                  ; map, 3 pairs
+61 6e                               ; "n"
+21                                  ; -2 (major type 1, argument 1)
+63 6b 65 79                         ; "key"
+62 52 31                            ; "R1"
+64 6e 61 6d 65                      ; "name"
+61 78                               ; "x"

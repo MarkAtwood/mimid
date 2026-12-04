@@ -1,0 +1,54 @@
+agent-hello.hex: ok
+  {'t': 'AgentHello', 'v': 1, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
+answer-action-queued.hex: ok
+  {'t': 'Answer', 'id': 8, 'result': {'outcome': 'queued'}}
+answer-scram-challenge.hex: ok
+  {'t': 'Answer', 'id': 12, 'result': {'session': 1, 'serverFirst': h'723d61626378797a2c733d414141412c693d34303936'}}
+answer-unknown-member.hex: ok
+  {'t': 'Answer', 'id': 5, 'zz': [1, 'x']}
+blob-put.hex: ok
+  {'t': 'BlobPut', 'id': 10, 'data': h'000102', 'last': true}
+change-members.hex: ok
+  {'t': 'ChangeMembers', 'id': 8, 'room': 'R1', 'leave': false, 'roles': [{'role': 'admin', 'user': 'mimi://a/u/c'}], 'invite': ['mimi://a/u/b']}
+changed-call-signal.hex: ok
+  {'t': 'Changed', 'sdp': 'v=0', 'seq': 303, 'kind': 'offer', 'room': 'R2', 'change': 'CallSignal', 'sender': 'mimi://a/u/b'}
+changed-message-added.hex: ok
+  {'t': 'Changed', 'key': 'M1', 'seq': 301, 'change': 'MessageAdded', 'record': {'key': 'M1', 'room': 'R1', 'text': 'hi'}}
+changed-room-forgotten.hex: ok
+  {'t': 'Changed', 'key': 'R1', 'seq': 302, 'bans': [], 'change': 'RoomForgotten', 'messages': ['M1']}
+credential-revoked.hex: ok
+  {'t': 'CredentialRevoked', 'credential': 3}
+error-busy.hex: ok
+  {'t': 'Error', 'code': 'busy', 'text': 'irc-1 is connected'}
+front-end-hello.hex: ok
+  {'t': 'FrontEndHello', 'v': 1, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
+history.hex: ok
+  {'t': 'History', 'id': 9, 'room': 'R1', 'limit': 50, 'message': 'M1', 'direction': 'before'}
+load.hex: ok
+  {'t': 'Load', 'id': 1}
+loaded.hex: ok
+  {'t': 'Loaded', 'id': 1, 'seq': 300}
+login.hex: ok
+  {'t': 'Login', 'id': 11, 'secret': h'616263642d65666768', 'source': '127.0.0.1:6667'}
+noncanonical-ping.hex: ok (not canonical, as named)
+  {'id': 14, 't': 'Ping'}
+ping.hex: ok
+  {'t': 'Ping', 'id': 14}
+records-ext.hex: ok
+  {'t': 'Records', 'id': 1, 'records': [{'type': 'Room', 'record': {'ext': {}, 'key': 'R1'}}]}
+records.hex: ok
+  {'t': 'Records', 'id': 1, 'records': [{'type': 'Room', 'record': {'n': -2, 'key': 'R1', 'name': 'x'}}]}
+report.hex: ok
+  {'t': 'Report', 'id': 13, 'note': '', 'reason': 2, 'messages': ['M1']}
+scram-start.hex: ok
+  {'t': 'ScramStart', 'id': 12, 'clientFirst': h'6e2c2c6e3d752c723d616263'}
+send.hex: ok
+  {'t': 'Send', 'id': 7, 'key': 'K1', 'room': 'R1', 'text': 'hi', 'files': [{'blobId': 'B1', 'fileName': '', 'mediaType': 'text/plain'}], 'topic': null, 'expiry': {'burnOnRead': true}}
+service-hostile-text.hex: ok
+  {'t': 'Service', 'id': 15, 'text': 'a\x00\u202e\u200b'}
+subscribe.hex: ok
+  {'t': 'Subscribe', 'id': 2, 'from': 300}
+too-old.hex: ok
+  {'t': 'TooOld', 'id': 2}
+unknown-type.hex: ok
+  {'t': 'Frobnicate', 'id': 1}

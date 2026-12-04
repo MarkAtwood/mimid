@@ -1,0 +1,17 @@
+; ScramStart = {"t": "ScramStart", "id": 12,
+;               "clientFirst": h'6e2c2c6e3d752c723d616263'}
+; clientFirst is "n,,n=u,r=abc", an RFC 5802 §7 client-first-message.
+; Keys: t, id, clientFirst.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+6a                                  ; text, 10 bytes
+53 63 72 61 6d                      ; "Scram"
+53 74 61 72 74                      ; "Start"
+62 69 64                            ; "id"
+0c                                  ; 12
+6b                                  ; text, 11 bytes
+63 6c 69 65 6e 74                   ; "client"
+46 69 72 73 74                      ; "First"
+4c                                  ; bytes, 12
+6e 2c 2c 6e 3d 75 2c                ; "n,,n=u,"
+72 3d 61 62 63                      ; "r=abc"

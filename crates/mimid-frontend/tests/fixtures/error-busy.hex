@@ -1,0 +1,13 @@
+; Error = {"t": "Error", "code": "busy", "text": "irc-1 is connected"}
+; No id: it answers a hello.
+; Keys: t, code, text.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+65 45 72 72 6f 72                   ; "Error"
+64 63 6f 64 65                      ; "code"
+64 62 75 73 79                      ; "busy"
+64 74 65 78 74                      ; "text"
+72                                  ; text, 18 bytes
+69 72 63 2d 31 20                   ; "irc-1 "
+69 73 20                            ; "is "
+63 6f 6e 6e 65 63 74 65 64          ; "connected"
