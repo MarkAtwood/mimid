@@ -30,8 +30,8 @@ use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::frame;
 use mimid_frontend::result::{ActionResult, AnswerResult};
 use mimid_frontend::{
-    AgentHello, AgentMessage, Change, ErrorCode, FrontEndHello, FrontEndMessage, Op, Request,
-    Secret, Topic, VERSION, flow,
+    AgentHello, AgentMessage, Change, ErrorCode, FrontEndHello, FrontEndMessage, Op, RecordEntry,
+    RecordType, Request, Secret, Topic, VERSION, flow,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -174,7 +174,7 @@ impl Fe {
     }
 
     /// `Load`: every record frame's images, and `Loaded`'s number.
-    async fn load(&mut self) -> (Vec<mimid_frontend::Record>, u64) {
+    async fn load(&mut self) -> (Vec<RecordEntry>, u64) {
         let id = self.request(Op::Load).await;
         let mut records = Vec::new();
         loop {
@@ -579,6 +579,97 @@ async fn load_subscribe_then_a_send_comes_back_as_changed() {
         }
         other => panic!("{other:?}"),
     }
+    alice.stop().await;
+}
+
+/// A record whose image does not fit in one frame is sent as its stub,
+/// never left out (decision mimid-1wgh.275 item 4, as Mark changed it on
+/// 2026-12-04): its `Changed` carries `stub` and no `record`, and `Load`
+/// carries the stub in its place. Two are planted through the store's own
+/// methods: a notice of the system Chat and a person's name, each one
+/// frame long. A third, small change marks the end of the batch, so a
+/// `Changed` that is never sent is seen missing rather than waited for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_too_large_for_a_frame_is_sent_as_its_stub() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    alice.store.tell_reachability(false).await;
+    alice.store.save().await.unwrap();
+    let chat = alice.store.system_chat().expect("a system Chat").key;
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+    let (_, seq) = fe.load().await;
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+
+    let huge = "x".repeat(mimid_frontend::MAX_FRAME_LEN);
+    let message = alice
+        .store
+        .answer_in_system_chat(std::slice::from_ref(&huge))
+        .expect("a system Chat");
+    let person = alice.store.new_key();
+    alice
+        .store
+        .add_person(person.clone(), "mimi://a.example/u/huge", Some(huge));
+    let marker = alice.store.new_key();
+    alice
+        .store
+        .add_person(marker.clone(), "mimi://a.example/u/marker", None);
+    alice.store.save().await.unwrap();
+
+    let mut changes = Vec::new();
+    loop {
+        match fe.recv().await.expect("the agent sends changes") {
+            AgentMessage::Changed(c) if c.change == Change::PersonAdded(marker.clone()) => break,
+            AgentMessage::Changed(c) => changes.push(c),
+            _ => {}
+        }
+    }
+    let stub_of = |change: &Change| {
+        let changed = changes
+            .iter()
+            .find(|c| c.change == *change)
+            .unwrap_or_else(|| panic!("no Changed for {change:?}"));
+        assert!(changed.record.is_none(), "no image: {change:?}");
+        changed
+            .stub
+            .clone()
+            .unwrap_or_else(|| panic!("no stub: {change:?}"))
+    };
+    let at_least = mimid_frontend::MAX_FRAME_LEN as u64;
+    let m = stub_of(&Change::MessageAdded(message.clone()));
+    assert_eq!(m.record_type, RecordType::Message);
+    assert_eq!(m.key, message);
+    assert_eq!(m.room.as_deref(), Some(chat.as_str()), "the room it is in");
+    assert!(m.size > at_least, "its size: {}", m.size);
+    let p = stub_of(&Change::PersonAdded(person.clone()));
+    assert_eq!(
+        (p.record_type, p.key.as_str(), p.room.as_deref()),
+        (RecordType::Person, person.as_str(), None)
+    );
+    assert!(p.size > at_least);
+
+    let (records, _) = fe.load().await;
+    let mut stubs: Vec<(String, RecordType)> = records
+        .iter()
+        .filter_map(|entry| match entry {
+            RecordEntry::Stub(s) => Some((s.key.clone(), s.record_type)),
+            _ => None,
+        })
+        .collect();
+    stubs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut expected = vec![(message, RecordType::Message), (person, RecordType::Person)];
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(stubs, expected, "both are in Load, and only they are stubs");
+    assert!(
+        records.iter().any(|entry| matches!(
+            entry,
+            RecordEntry::Record(r) if r.record.key() == Some(marker.as_str())
+        )),
+        "a record that fits is whole"
+    );
     alice.stop().await;
 }
 

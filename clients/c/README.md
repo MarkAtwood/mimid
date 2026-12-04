@@ -34,6 +34,10 @@ program such as purple-mimi.
 - Records (`Records`, `Changed`, results) are not typed: they are maps
   read by key with `mfe_get` (decision mimid-1wgh.261). Members a
   reader does not know are there and can be skipped.
+- A record whose image does not fit in a frame comes as its stub, in
+  `Records` and as `Changed`'s `stub`: its type, key, size and room, no
+  image (decision mimid-1wgh.275 item 4). `mfe_stub_entry` reads it; a
+  front end shows it as too large to show, never as nothing.
 
 ## The API in one example
 
@@ -57,9 +61,13 @@ while (mfe_conn_next(c, &m, &err) == 1) {
     case MFE_MSG_AGENT_HELLO: mfe_conn_load(c, NULL, NULL); break;
     case MFE_MSG_LOADED:      mfe_conn_subscribe(c, m->seq, NULL, NULL); break;
     case MFE_MSG_CHANGED:
-        if (m->change == MFE_CHANGE_MESSAGE_ADDED) {
+        if (m->change == MFE_CHANGE_MESSAGE_ADDED && m->record) {
             const mfe_value *body = mfe_get(m->record, "body");
             /* ... */
+        } else if (m->change == MFE_CHANGE_MESSAGE_ADDED && m->stub) {
+            mfe_record_stub stub;
+            mfe_stub_entry(m->stub, &stub);
+            /* "a message too large to show here", in stub.room */
         }
         break;
     default: break;

@@ -26,7 +26,10 @@
  *
  * Record images (Records, Changed, results) are not typed here: they are
  * maps read by key (decision mimid-1wgh.261). Members a reader does not
- * know are skipped.
+ * know are skipped. A record whose image does not fit in a frame comes as
+ * its stub instead, in Records and in Changed: its type, key, size and
+ * room, no image (decision mimid-1wgh.275 item 4; mfe_stub_entry). A
+ * front end shows it as too large to show, never as nothing.
  *
  * Not thread-safe: use one mfe_conn from one thread.
  */
@@ -312,11 +315,12 @@ typedef enum mfe_msg_type {
  *
  * AGENT_HELLO  v, boot (MFE_BOOT_LEN octets), user
  * RECORDS      id, records: an array of {type, record}, read with
- *              mfe_record_entry
+ *              mfe_record_entry, and of stubs, read with mfe_stub_entry
  * LOADED       id, seq
  * CHANGED      seq, change, key (the record's key; the room for
  *              CALL_SIGNAL; NULL for INVITE_PENDING and INVITE_GONE,
- *              whose `number` is in map), record (or NULL)
+ *              whose `number` is in map), record (or NULL), stub (or
+ *              NULL; never with record), read with mfe_stub_entry
  * TOO_OLD      id
  * ANSWER       id, result (or NULL), the shape §4.4 gives per request
  * ERROR        has_id/id, code, text (or NULL)
@@ -341,6 +345,7 @@ typedef struct mfe_message {
     mfe_change change;
     const mfe_value *key;
     const mfe_value *record;
+    const mfe_value *stub;
     const mfe_value *result;
     mfe_error_code code;
     const mfe_value *text;
@@ -364,10 +369,24 @@ int mfe_decode_front_end(const uint8_t *body, size_t len, mfe_message **out,
 void mfe_message_free(mfe_message *m);
 
 /* Reads entry `entry` of a Records message's `records`: its type and its
- * image. Returns false if entry is not one (it always is in a message the
- * library decoded). */
+ * image. Returns false if entry is a stub (read it with mfe_stub_entry)
+ * or no entry; in a message the library decoded it is one or the other. */
 bool mfe_record_entry(const mfe_value *entry, mfe_record_type *type,
                       const mfe_value **image);
+
+/* A record sent as its stub because its image does not fit in a frame
+ * (decision mimid-1wgh.275 item 4): no image, only these. */
+typedef struct mfe_record_stub {
+    mfe_record_type type;
+    const mfe_value *key;   /* text: the record's key */
+    uint64_t size;          /* octets of the record's image, encoded */
+    const mfe_value *room;  /* text: the room it belongs to, or NULL */
+} mfe_record_stub;
+
+/* Reads a stub: an entry of a Records message's `records`, or a Changed
+ * message's `stub`. Returns false if `entry` is not one; *stub (if not
+ * NULL) points into entry, which must outlive it. */
+bool mfe_stub_entry(const mfe_value *entry, mfe_record_stub *stub);
 
 /* The image's top-level `key`, if it is text: the record's key. */
 const mfe_value *mfe_record_key(const mfe_value *image);

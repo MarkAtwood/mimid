@@ -85,6 +85,12 @@
 //!   may bring it a little later than the answer.
 //! - `Load`, every reload, and a removal in a batch of changes rebuild the
 //!   mirror's indexes over every record.
+//! - A record the agent sent only as a stub, too large for a frame
+//!   (decision mimid-1wgh.275 item 4), is in neither the state nor a
+//!   history page;
+//!   [`StoreApi::too_large`](mimid_agent_store::api::StoreApi::too_large)
+//!   gives its size and room. One the mirror held whole before is kept
+//!   as it was (decision mimid-1wgh.330).
 //! - Revocations are told for the credentials the agent checked on the
 //!   current connection; after a reconnection, a credential checked on
 //!   an earlier one is not watched by the agent until it is checked
@@ -262,6 +268,9 @@ struct Shared {
     config: Config,
     user: String,
     state: Mutex<State>,
+    /// The records the agent sent only as stubs; locked after `state`,
+    /// and changed with it (decision mimid-1wgh.330).
+    stubs: Mutex<mirror::Stubs>,
     feed: Mutex<LocalFeed>,
     ticks: broadcast::Sender<u64>,
     /// The connection, while there is one.
@@ -364,6 +373,7 @@ impl Client {
             config,
             user: hello.user.clone(),
             state: Mutex::new(State::new(hello.user.clone())),
+            stubs: Mutex::default(),
             feed: Mutex::default(),
             ticks,
             link: Mutex::new(None),
@@ -483,7 +493,7 @@ async fn reload(
         while pushed.changes.try_recv().is_ok() {}
         let (records, seq) = link.load().await?;
         let count = records.len();
-        let (state, unreadable) = mirror::load(&shared.user, &records);
+        let (state, stubs, unreadable) = mirror::load(&shared.user, &records);
         if unreadable > 0 {
             tracing::warn!(
                 name: "frontend_client_record_unreadable",
@@ -491,7 +501,11 @@ async fn reload(
                 "records the agent sent are not this build's and are left out of the mirror"
             );
         }
-        *lock(&shared.state) = state;
+        {
+            let mut held = lock(&shared.state);
+            *held = state;
+            *lock(&shared.stubs) = stubs;
+        }
         *lock(&shared.at) = Some((boot, seq));
         let last = if shared.loaded.swap(true, Ordering::SeqCst) {
             lock(&shared.feed).gap()
@@ -533,10 +547,11 @@ async fn apply_batch(
     }
     let changes: Vec<Change> = {
         let mut state = lock(&shared.state);
+        let mut stubs = lock(&shared.stubs);
         let mut reindex = false;
         let mut changes = Vec::with_capacity(batch.len());
         for changed in &batch {
-            reindex |= mirror::apply(&mut state, changed);
+            reindex |= mirror::apply(&mut state, &mut stubs, changed);
             changes.extend(mirror::store_change(&changed.change));
         }
         if reindex {

@@ -7,8 +7,8 @@ use mimid_frontend::result::{ActionResult, AnswerResult, Outcome, ScramChallenge
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, Change, Changed, CredentialRevoked, DecodeError, Direction,
     ErrorCode, ErrorMessage, FrontEndHello, FrontEndMessage, Loaded, MessageExpiry, Op,
-    OutgoingFile, Payload, Record, RecordImage, RecordType, Records, Request, Role, RoleChange,
-    Secret, SignalKind, TooOld, Topic,
+    OutgoingFile, Payload, Record, RecordEntry, RecordImage, RecordStub, RecordType, Records,
+    Request, Role, RoleChange, Secret, SignalKind, TooOld, Topic,
 };
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -236,7 +236,7 @@ fn records_and_loaded() {
         "records.hex",
         AgentMessage::Records(Records {
             id: 1,
-            records: vec![Record {
+            records: vec![RecordEntry::Record(Record {
                 record_type: RecordType::Room,
                 record: image(&[
                     ("n", Value::Nint(1)),
@@ -244,7 +244,21 @@ fn records_and_loaded() {
                     ("name", text("x")),
                 ]),
                 extra: Vec::new(),
-            }],
+            })],
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "records-stub.hex",
+        AgentMessage::Records(Records {
+            id: 1,
+            records: vec![RecordEntry::Stub(RecordStub {
+                record_type: RecordType::Message,
+                key: "M1".to_owned(),
+                size: 1_048_577,
+                room: Some("R1".to_owned()),
+                extra: Vec::new(),
+            })],
             extra: Vec::new(),
         }),
     );
@@ -270,6 +284,7 @@ fn changed() {
                 ("room", text("R1")),
                 ("text", text("hi")),
             ])),
+            stub: None,
             extra: Vec::new(),
         }),
     );
@@ -283,6 +298,23 @@ fn changed() {
                 bans: Vec::new(),
             },
             record: None,
+            stub: None,
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "changed-stub.hex",
+        AgentMessage::Changed(Changed {
+            seq: 304,
+            change: Change::PersonChanged("P1".to_owned()),
+            record: None,
+            stub: Some(RecordStub {
+                record_type: RecordType::Person,
+                key: "P1".to_owned(),
+                size: 1_048_600,
+                room: None,
+                extra: Vec::new(),
+            }),
             extra: Vec::new(),
         }),
     );
@@ -297,6 +329,7 @@ fn changed() {
                 sdp: "v=0".to_owned(),
             },
             record: None,
+            stub: None,
             extra: Vec::new(),
         }),
     );

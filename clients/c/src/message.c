@@ -110,6 +110,18 @@ static mfe_value *take(mfe_value *map, const char *key)
     return NULL;
 }
 
+/* Fields::has: whether the member is there and not read yet. */
+static bool has(const mfe_value *map, const char *key)
+{
+    const mfe_value *k;
+    size_t n = strlen(key);
+    for (k = map->first; k; k = k->next->next) {
+        if (!(k->flags & MFE_F_TAKEN) && mfe_text_eqn(k, key, n))
+            return true;
+    }
+    return false;
+}
+
 static size_t untaken(const mfe_value *map)
 {
     const mfe_value *k;
@@ -529,6 +541,28 @@ static int record_image(mfe_decode_error *e, const mfe_value *v)
     return MFE_OK;
 }
 
+/* ---- Stubs (message.rs RecordStub::read_rest) -------------------------- */
+
+/* A stub's members after its `type` (decision mimid-1wgh.275 item 4):
+ * `tooLarge`, which must be true; no `record`; `key`, `size`, `room`. */
+static int stub_rest(fields *f)
+{
+    mfe_value *v;
+    int rc;
+    if ((rc = req(f, "tooLarge", MFE_BOOL, &v)) != MFE_OK)
+        return rc;
+    if (!v->n)
+        return fail(f->err, MFE_E_INVALID, "tooLarge", 0);
+    if (take(f->map, "record"))
+        return fail(f->err, MFE_E_INVALID, "record", 0);
+    if ((rc = req(f, "key", MFE_TEXT, &v)) != MFE_OK ||
+        (rc = check_len(f, "key", v->n, MFE_MAX_KEY_LEN)) != MFE_OK ||
+        (rc = req(f, "size", MFE_UINT, &v)) != MFE_OK ||
+        (rc = opt(f, "room", MFE_TEXT, &v)) != MFE_OK)
+        return rc;
+    return v ? check_len(f, "room", v->n, MFE_MAX_KEY_LEN) : MFE_OK;
+}
+
 /* ---- Agent messages (message.rs AgentMessage::decode) ------------------ */
 
 /* Changed's change and its members (Change::read). */
@@ -628,6 +662,17 @@ static int read_agent(fields *f, const mfe_value *t, mfe_message *m)
         if (v && (rc = record_image(e, v)) != MFE_OK)
             return rc;
         m->record = v;
+        v = take(f->map, "stub");
+        if (v) {
+            fields s;
+            if (m->record)
+                return fail(e, MFE_E_INVALID, "stub", 0);
+            if ((rc = of(e, "stub", v, &s)) != MFE_OK ||
+                (rc = enum_of(&s, "type", RECORD_NAMES, RECORD_COUNT, &i)) != MFE_OK ||
+                (rc = stub_rest(&s)) != MFE_OK)
+                return rc;
+        }
+        m->stub = v;
         return MFE_OK;
     }
     if (mfe_text_eq(t, "CredentialRevoked")) {
@@ -671,10 +716,16 @@ static int read_agent(fields *f, const mfe_value *t, mfe_message *m)
                 fields r;
                 mfe_value *image;
                 if ((rc = of(e, "records", c, &r)) != MFE_OK ||
-                    (rc = enum_of(&r, "type", RECORD_NAMES, RECORD_COUNT, &i)) != MFE_OK ||
-                    (rc = need(&r, "record", &image)) != MFE_OK ||
-                    (rc = record_image(e, image)) != MFE_OK)
+                    (rc = enum_of(&r, "type", RECORD_NAMES, RECORD_COUNT, &i)) != MFE_OK)
                     return rc;
+                /* RecordEntry::read: a stub if it has `tooLarge`. */
+                if (has(r.map, "tooLarge")) {
+                    if ((rc = stub_rest(&r)) != MFE_OK)
+                        return rc;
+                } else if ((rc = need(&r, "record", &image)) != MFE_OK ||
+                           (rc = record_image(e, image)) != MFE_OK) {
+                    return rc;
+                }
             }
             m->records = v;
         } else if (mfe_text_eq(t, "Loaded")) {
@@ -835,6 +886,33 @@ bool mfe_record_entry(const mfe_value *entry, mfe_record_type *type,
         *type = (mfe_record_type)i;
     if (image)
         *image = r;
+    return true;
+}
+
+bool mfe_stub_entry(const mfe_value *entry, mfe_record_stub *stub)
+{
+    const mfe_value *t, *too_large, *key, *size, *room;
+    int i;
+    if (!entry || entry->type != MFE_MAP)
+        return false;
+    t = mfe_get(entry, "type");
+    too_large = mfe_get(entry, "tooLarge");
+    key = mfe_get(entry, "key");
+    size = mfe_get(entry, "size");
+    room = mfe_get(entry, "room");
+    if (!t || t->type != MFE_TEXT || !too_large || too_large->type != MFE_BOOL ||
+        !too_large->n || !key || key->type != MFE_TEXT || !size ||
+        size->type != MFE_UINT || (room && room->type != MFE_TEXT))
+        return false;
+    i = index_of(RECORD_NAMES, RECORD_COUNT, t);
+    if (!i)
+        return false;
+    if (stub) {
+        stub->type = (mfe_record_type)i;
+        stub->key = key;
+        stub->size = size->n;
+        stub->room = room;
+    }
     return true;
 }
 

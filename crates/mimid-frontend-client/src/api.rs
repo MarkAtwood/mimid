@@ -12,7 +12,7 @@ use mimid_agent_store::action::{
     Role as StoreRole, SendOptions, Topic as StoreTopic,
 };
 use mimid_agent_store::api::{
-    ApiFuture, Authenticator, BlobAccessError, RemoteError, ScramExchange, StoreApi,
+    ApiFuture, Authenticator, BlobAccessError, RemoteError, ScramExchange, StoreApi, TooLarge,
 };
 use mimid_agent_store::blobs::{BlobId, BlobInfo};
 use mimid_agent_store::credentials::limits::Limiter;
@@ -20,6 +20,7 @@ use mimid_agent_store::credentials::scram::ScramError;
 use mimid_agent_store::credentials::{CredentialId, Login};
 use mimid_agent_store::db::FileError;
 use mimid_agent_store::feed::TooOld;
+use mimid_agent_store::projection::Kind;
 use mimid_agent_store::record::{
     Ban, Call, Key, Message, MessageExpiry as StoreExpiry, ReadPosition, Room, SystemChat,
 };
@@ -30,8 +31,8 @@ use mimid_frontend::result::{
     Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
-    BLOB_CHUNK_LEN, MessageExpiry, Op, OutgoingFile, Payload, RecordImage, Role, RoleChange,
-    Secret, Topic,
+    BLOB_CHUNK_LEN, MessageExpiry, Op, OutgoingFile, Payload, RecordImage, RecordType, Role,
+    RoleChange, Secret, Topic,
 };
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -355,6 +356,23 @@ impl StoreApi for Client {
             limit,
             now_ms(),
         )
+    }
+
+    fn too_large(&self, kind: Kind, key: &str) -> Option<TooLarge> {
+        let record_type = match kind {
+            Kind::Room => RecordType::Room,
+            Kind::SystemChat => RecordType::SystemChat,
+            Kind::Person => RecordType::Person,
+            Kind::Client => RecordType::Client,
+            Kind::Message => RecordType::Message,
+            Kind::Ban => RecordType::Ban,
+            Kind::ReadPosition => RecordType::ReadPosition,
+            Kind::Invite => RecordType::Invite,
+            _ => return None,
+        };
+        lock(&self.shared.stubs)
+            .get(&(record_type, key.to_owned()))
+            .cloned()
     }
 
     fn did_of<'a>(&'a self, user: &'a str) -> ApiFuture<'a, Option<String>> {

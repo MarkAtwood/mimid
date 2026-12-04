@@ -20,8 +20,8 @@ use mimid_frontend::{
     Direction, ErrorCode, ErrorMessage, FRAME_PREFIX_LEN, FrontEndHello, FrontEndMessage, Loaded,
     MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN,
     MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageExpiry, Op, OutgoingFile, Payload,
-    Record, RecordImage, RecordType, Records, Request, Role, RoleChange, Secret, SignalKind,
-    TooOld, Topic,
+    Record, RecordEntry, RecordImage, RecordStub, RecordType, Records, Request, Role, RoleChange,
+    Secret, SignalKind, TooOld, Topic,
 };
 use mimid_frontend_ctest::{End, agree, hex, hex_fixture, tool};
 
@@ -545,7 +545,134 @@ fn step1_cases() -> Vec<Case> {
         FrontEnd,
         request("Ping", &[("later", Value::Array(vec![Value::Null]))]),
     );
+    stub_cases(&mut add);
     cases
+}
+
+/// A stub map of a Message `M1` in room `R1`, `pairs` put over it, and
+/// `drop` left out (decision mimid-1wgh.275 item 4).
+fn stub_map(pairs: &[(&str, Value)], drop: &str) -> Value {
+    let mut all = vec![
+        ("type", text("Message")),
+        ("key", text("M1")),
+        ("tooLarge", Value::Bool(true)),
+        ("size", Value::Uint(2_000_000)),
+        ("room", text("R1")),
+    ];
+    for (k, v) in pairs {
+        all.retain(|(key, _)| key != k);
+        all.push((k, v.clone()));
+    }
+    all.retain(|(k, _)| *k != drop);
+    Value::Map(all.into_iter().map(|(k, v)| (text(k), v)).collect())
+}
+
+fn records_with(entry: Value) -> Vec<u8> {
+    body(&[
+        ("t", text("Records")),
+        ("id", Value::Uint(1)),
+        ("records", Value::Array(vec![entry])),
+    ])
+}
+
+fn changed_stub(pairs: &[(&str, Value)]) -> Vec<u8> {
+    let mut all = vec![
+        ("t", text("Changed")),
+        ("seq", Value::Uint(1)),
+        ("change", text("MessageChanged")),
+        ("key", text("M1")),
+    ];
+    all.extend(pairs.iter().cloned());
+    body(&all)
+}
+
+/// Stubs at and past their rules, in a Records entry and in Changed: the
+/// cases of mimid-frontend's hostile.rs for stubs.
+fn stub_cases(add: &mut impl FnMut(&'static str, End, Vec<u8>)) {
+    let past = "k".repeat(MAX_KEY_LEN + 1);
+    let at = "k".repeat(MAX_KEY_LEN);
+    let cases: [(&'static str, &'static str, Value); 12] = [
+        ("stub", "stub in Changed", stub_map(&[], "")),
+        (
+            "stub at its limits",
+            "stub at its limits in Changed",
+            stub_map(
+                &[
+                    ("key", text(&at)),
+                    ("room", text(&at)),
+                    ("size", Value::Uint(u64::MAX)),
+                ],
+                "",
+            ),
+        ),
+        (
+            "stub tooLarge false",
+            "stub tooLarge false in Changed",
+            stub_map(&[("tooLarge", Value::Bool(false))], ""),
+        ),
+        (
+            "stub tooLarge not a bool",
+            "stub tooLarge not a bool in Changed",
+            stub_map(&[("tooLarge", Value::Uint(1))], ""),
+        ),
+        (
+            "stub with a record",
+            "stub with a record in Changed",
+            stub_map(&[("record", Value::Map(Vec::new()))], ""),
+        ),
+        (
+            "stub without key",
+            "stub without key in Changed",
+            stub_map(&[], "key"),
+        ),
+        (
+            "stub key past its limit",
+            "stub key past its limit in Changed",
+            stub_map(&[("key", text(&past))], ""),
+        ),
+        (
+            "stub room past its limit",
+            "stub room past its limit in Changed",
+            stub_map(&[("room", text(&past))], ""),
+        ),
+        (
+            "stub room empty",
+            "stub room empty in Changed",
+            stub_map(&[("room", text(""))], ""),
+        ),
+        (
+            "stub without size",
+            "stub without size in Changed",
+            stub_map(&[], "size"),
+        ),
+        (
+            "stub size negative",
+            "stub size negative in Changed",
+            stub_map(&[("size", Value::Nint(0))], ""),
+        ),
+        (
+            "stub without tooLarge",
+            "stub without tooLarge in Changed",
+            stub_map(&[], "tooLarge"),
+        ),
+    ];
+    for (in_records, in_changed, stub) in cases {
+        add(in_records, End::Agent, records_with(stub.clone()));
+        add(in_changed, End::Agent, changed_stub(&[("stub", stub)]));
+    }
+    add(
+        "stub and record in Changed",
+        End::Agent,
+        changed_stub(&[
+            ("record", Value::Map(vec![(text("key"), text("M1"))])),
+            ("stub", stub_map(&[], "")),
+        ]),
+    );
+    add(
+        "stub not a map in Changed",
+        End::Agent,
+        changed_stub(&[("stub", text("M1"))]),
+    );
 }
 
 #[test]
@@ -569,6 +696,10 @@ fn step1_hostile_cases_are_refused_alike() {
         "expiry at u32",
         "credential at i64::MIN",
         "unknown member kept",
+        "stub",
+        "stub in Changed",
+        "stub at its limits",
+        "stub at its limits in Changed",
     ];
     for (name, end, bytes) in &cases {
         let refused = match end {
@@ -849,17 +980,46 @@ fn every_agent_message() -> Vec<AgentMessage> {
         AgentMessage::Records(Records {
             id: 1,
             records: vec![
-                Record {
+                RecordEntry::Record(Record {
                     record_type: RecordType::Room,
                     record: room.clone(),
                     extra: Vec::new(),
-                },
-                Record {
+                }),
+                RecordEntry::Record(Record {
                     record_type: RecordType::Account,
                     record: image(&[("user", text("u"))]),
                     extra: Vec::new(),
-                },
+                }),
             ],
+            extra: Vec::new(),
+        }),
+        // Stubs (decision mimid-1wgh.275 item 4): with and without a
+        // room, beside a record.
+        AgentMessage::Records(Records {
+            id: 6,
+            records: vec![
+                RecordEntry::Stub(stub(RecordType::Message, Some("R1"))),
+                RecordEntry::Record(Record {
+                    record_type: RecordType::Room,
+                    record: room.clone(),
+                    extra: Vec::new(),
+                }),
+                RecordEntry::Stub(stub(RecordType::Person, None)),
+            ],
+            extra: Vec::new(),
+        }),
+        AgentMessage::Changed(Changed {
+            seq: 11,
+            change: Change::MessageChanged(k()),
+            record: None,
+            stub: Some(stub(RecordType::Message, Some("R1"))),
+            extra: Vec::new(),
+        }),
+        AgentMessage::Changed(Changed {
+            seq: 12,
+            change: Change::InvitePending(4),
+            record: None,
+            stub: Some(stub(RecordType::Invite, None)),
             extra: Vec::new(),
         }),
         AgentMessage::Loaded(Loaded {
@@ -907,10 +1067,22 @@ fn every_agent_message() -> Vec<AgentMessage> {
             seq: 10,
             change,
             record: Some(room.clone()),
+            stub: None,
             extra: Vec::new(),
         }));
     }
     messages
+}
+
+/// A stub of `record_type`, key `K1`, a size past a frame.
+fn stub(record_type: RecordType, room: Option<&str>) -> RecordStub {
+    RecordStub {
+        record_type,
+        key: s("K1"),
+        size: 1_048_577,
+        room: room.map(s),
+        extra: Vec::new(),
+    }
 }
 
 /// Values of every kind, to put where a member was.

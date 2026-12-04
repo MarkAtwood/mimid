@@ -18,6 +18,9 @@
 //!   deny` is refused here (decision mimid-1wgh.303).
 //! - The agent going and coming back is told, and writes go through
 //!   again (decision mimid-1wgh.301).
+//! - A message too large for a frame of the agent's socket is a line
+//!   saying so, never missing (decision mimid-1wgh.275 item 4; decision
+//!   mimid-1wgh.330).
 //!
 //! Oracles: the decisions named; the rows read back from `irc.sqlite` and
 //! the agent's own store and database, not the program's word; the 382
@@ -630,4 +633,85 @@ async fn the_agent_going_and_coming_back_is_told() {
     drop(irc);
     program.stop().await;
     again.stop().await;
+}
+
+/// What the program shows for a message the agent sent it only as a
+/// stub (decision mimid-1wgh.330; the text is the bead's, mimid-wmdj.1.11):
+/// in the system Chat a NOTICE from the service to the user's nick, and
+/// in a channel a NOTICE from the server to the channel, each with the
+/// size and none of the content. Planted through the agent's own store, a
+/// frame long: a notice of the system Chat (`MessageAdded`), and a message
+/// of the channel grown past a frame (`MessageChanged`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_too_large_for_a_frame_is_shown_as_such() {
+    const TOO_LARGE: &str = "a message too large to show here";
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = agent(&server, dir.path(), "");
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+    alice.store.tell_reachability(false).await;
+    let program = Started::start(&program_file(dir.path(), "p", "p", &config, IRC)).await;
+    let mut irc = connect(program.addr, &token).await;
+    irc.send("JOIN #lobby").await;
+    irc.until("the NAMES end of #lobby", |m| m.command == "366")
+        .await;
+    irc.send("PRIVMSG #lobby :small for now").await;
+    irc.until("the echo", |m| {
+        m.command == "PRIVMSG" && m.text() == "small for now"
+    })
+    .await;
+
+    let huge = "x".repeat(mimid_frontend::MAX_FRAME_LEN);
+    alice
+        .store
+        .answer_in_system_chat(std::slice::from_ref(&huge))
+        .expect("a system Chat");
+    alice.store.save().await.unwrap();
+    let notice = irc
+        .until("the system Chat's line", |m| service_notice(m, TOO_LARGE))
+        .await;
+    let me = irc
+        .seen
+        .iter()
+        .find(|m| m.command == "JOIN")
+        .map(|m| m.source.split('!').next().unwrap_or_default().to_owned())
+        .expect("the user's JOIN");
+    assert_eq!(notice.params[0], me, "to the user's own nick");
+    assert!(notice.text().ends_with(" octets)"), "{notice:?}");
+
+    let key = alice
+        .store
+        .state()
+        .messages
+        .values()
+        .find(|m| m.body == "small for now")
+        .expect("the message sent")
+        .key
+        .clone();
+    alice
+        .store
+        .state()
+        .messages
+        .get_mut(&key)
+        .expect("the message sent")
+        .body = huge;
+    assert!(alice.store.mark_deleted(&key, 1));
+    alice.store.save().await.unwrap();
+    let line = irc
+        .until("the channel's line", |m| {
+            m.command == "NOTICE" && m.params[0] == "#lobby" && m.text().starts_with(TOO_LARGE)
+        })
+        .await;
+    assert!(
+        !line.source.starts_with("*mimid!"),
+        "from the server: {line:?}"
+    );
+    assert!(
+        !irc.seen.iter().any(|m| m.raw.contains("xxxxxxxx")),
+        "no line carries the content"
+    );
+    drop(irc);
+    program.stop().await;
+    alice.stop().await;
 }

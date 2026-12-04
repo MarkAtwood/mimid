@@ -1,0 +1,31 @@
+; Changed = {"t": "Changed", "key": "P1", "seq": 304,
+;            "change": "PersonChanged",
+;            "stub": {"type": "Person", "key": "P1", "tooLarge": true,
+;                     "size": 1048600}}
+; The record the change names, sent as its stub (decision
+; mimid-1wgh.275 item 4): "stub" in place of "record"; a Person has no
+; room, so the stub has none.
+; Keys: t, key, seq, stub, change ("key" < "seq");
+; stub: key, size, type, tooLarge ("size" < "type").
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+67 43 68 61 6e 67 65 64             ; "Changed" (7)
+63 6b 65 79                         ; "key"
+62 50 31                            ; "P1"
+63 73 65 71                         ; "seq"
+19 01 30                            ; 304
+64 73 74 75 62                      ; "stub"
+a4                                  ; map, 4 pairs
+63 6b 65 79                         ; "key"
+62 50 31                            ; "P1"
+64 73 69 7a 65                      ; "size"
+1a 00 10 00 18                      ; 1048600 (uint32, 0x00100018)
+64 74 79 70 65                      ; "type"
+66 50 65 72 73 6f 6e                ; "Person" (6)
+68                                  ; text, 8 bytes
+74 6f 6f 4c 61 72 67 65             ; "tooLarge"
+f5                                  ; true
+66 63 68 61 6e 67 65                ; "change"
+6d                                  ; text, 13 bytes
+50 65 72 73 6f 6e                   ; "Person"
+43 68 61 6e 67 65 64                ; "Changed"

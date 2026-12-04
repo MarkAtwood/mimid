@@ -2,18 +2,37 @@
 //! mimid-1wgh.261, D1) into a [`State`] like the agent's, kept current by
 //! the `Changed` frames, and a change feed of the client's own that its
 //! front end follows as it follows [`mimid_agent_store::Store`]'s.
+//!
+//! Beside the [`State`], the records the agent sent only as stubs, too
+//! large for a frame ([`Stubs`]; decision mimid-1wgh.330): a stub is no
+//! record the store's types can hold, so it is kept apart, and a record
+//! sent whole before its stub is kept in the state as it was.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use mimid_agent_store::Change as StoreChange;
 use mimid_agent_store::State;
+use mimid_agent_store::api::TooLarge;
 use mimid_agent_store::feed::{MAX_LOGGED_CHANGES, TooOld};
 use mimid_agent_store::record::{
     Ban, Client, Invite, Message, Person, ReadPosition, Room, SystemChat,
 };
 use mimid_frontend::cbor::Value;
-use mimid_frontend::{Change, Changed, Record, RecordImage, RecordType, SignalKind};
+use mimid_frontend::{
+    Change, Changed, RecordEntry, RecordImage, RecordStub, RecordType, SignalKind,
+};
 use serde::de::DeserializeOwned;
+
+/// The records the agent sent only as stubs, by type and key: each
+/// stub's size and room (decision mimid-1wgh.330).
+pub(crate) type Stubs = HashMap<(RecordType, String), TooLarge>;
+
+fn note_stub(stubs: &mut Stubs, stub: &RecordStub) {
+    stubs.insert(
+        (stub.record_type, stub.key.clone()),
+        TooLarge::new(stub.size, stub.room.clone()),
+    );
+}
 
 /// A record image's serde JSON form: CBOR integers as JSON numbers, and
 /// nothing an image may not hold (decision mimid-1wgh.261).
@@ -150,12 +169,22 @@ pub(crate) fn adopt(state: &mut State, record: Typed) {
 
 /// The records of a `Load`, as a [`State`] for `user`: the store's
 /// state with only what the agent sends a front end (decision
-/// mimid-1wgh.261). A record whose image is not this build's is left out
-/// and counted.
-pub(crate) fn load(user: &str, records: &[Record]) -> (State, usize) {
+/// mimid-1wgh.261), and the stubs sent in place of records too large for
+/// a frame. A record whose image is not this build's is left out and
+/// counted.
+pub(crate) fn load(user: &str, records: &[RecordEntry]) -> (State, Stubs, usize) {
     let mut state = State::new(user);
+    let mut stubs = Stubs::new();
     let mut unreadable = 0;
     for record in records {
+        let record = match record {
+            RecordEntry::Record(record) => record,
+            RecordEntry::Stub(stub) => {
+                note_stub(&mut stubs, stub);
+                continue;
+            }
+            _ => continue,
+        };
         match typed_record(record.record_type, &record.record) {
             Some(Ok(typed)) => put(&mut state, typed),
             Some(Err(error)) => {
@@ -169,7 +198,7 @@ pub(crate) fn load(user: &str, records: &[Record]) -> (State, usize) {
         }
     }
     state.reindex();
-    (state, unreadable)
+    (state, stubs, unreadable)
 }
 
 /// The store's change for the protocol's.
@@ -282,28 +311,103 @@ fn remove(state: &mut State, record_type: RecordType, key: &str) -> bool {
     }
 }
 
-/// Applies `changed` to `state`. The record it carries is the record as
-/// it is now; none means it is gone. Returns whether the indexes need
+/// Applies `changed` to `state` and `stubs`. The record it carries is the
+/// record as it is now; a stub says it is now too large for a frame, and
+/// leaves the state's record as it was (decision mimid-1wgh.330); none
+/// of either means it is gone. Returns whether the indexes need
 /// rebuilding, which removals do ([`State::reindex`]).
-pub(crate) fn apply(state: &mut State, changed: &Changed) -> bool {
+pub(crate) fn apply(state: &mut State, stubs: &mut Stubs, changed: &Changed) -> bool {
+    apply_stub(stubs, changed);
+    apply_record(state, changed)
+}
+
+/// What `changed` does to the stubs: a stub of the record it names is
+/// kept; its record whole, or gone, ends the stub.
+fn apply_stub(stubs: &mut Stubs, changed: &Changed) {
     let change = &changed.change;
     if let Some(record_type) = record_type_of(change) {
-        let key = match change {
-            Change::InvitePending(n) => n.to_string(),
-            Change::PersonAdded(k)
-            | Change::PersonChanged(k)
-            | Change::ClientAdded(k)
-            | Change::ClientChanged(k)
-            | Change::RoomAdded(k)
-            | Change::RoomChanged(k)
-            | Change::RoomLeft(k)
-            | Change::SystemChatAdded(k)
-            | Change::MessageAdded(k)
-            | Change::MessageChanged(k)
-            | Change::BanAdded(k)
-            | Change::BanChanged(k)
-            | Change::ReadPositionMoved(k) => k.clone(),
-            _ => return false,
+        let Some(key) = keyed(change) else {
+            return;
+        };
+        match &changed.stub {
+            Some(stub) if stub.record_type == record_type && stub.key == key => {
+                note_stub(stubs, stub);
+            }
+            Some(_) => tracing::warn!(
+                name: "frontend_client_stub_mismatch",
+                change = change.name(),
+                "a stub names another record than its change does, and is not kept"
+            ),
+            None => {
+                stubs.remove(&(record_type, key));
+            }
+        }
+        return;
+    }
+    let mut forget = |record_type: RecordType, key: &str| {
+        stubs.remove(&(record_type, key.to_owned()));
+    };
+    match change {
+        Change::PersonForgotten(k) => forget(RecordType::Person, k),
+        Change::ClientForgotten(k) => forget(RecordType::Client, k),
+        Change::MessageDeleted(k) | Change::MessageExpired(k) => forget(RecordType::Message, k),
+        Change::BanLifted(k) => forget(RecordType::Ban, k),
+        Change::ReadPositionForgotten(k) => forget(RecordType::ReadPosition, k),
+        Change::InviteGone(n) => forget(RecordType::Invite, &n.to_string()),
+        Change::RoomForgotten { key, .. } | Change::SystemChatForgotten { key, .. } => {
+            // The room and every record of it, as the state's are taken.
+            forget(RecordType::Room, key);
+            forget(RecordType::SystemChat, key);
+            stubs.retain(|_, stub| stub.room.as_deref() != Some(key.as_str()));
+            if let Change::RoomForgotten { messages, bans, .. } = change {
+                for message in messages {
+                    stubs.remove(&(RecordType::Message, message.clone()));
+                }
+                for ban in bans {
+                    stubs.remove(&(RecordType::Ban, ban.clone()));
+                }
+            }
+            if let Change::SystemChatForgotten { messages, .. } = change {
+                for message in messages {
+                    stubs.remove(&(RecordType::Message, message.clone()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The key of the record a change that names one by key names.
+fn keyed(change: &Change) -> Option<String> {
+    Some(match change {
+        Change::InvitePending(n) => n.to_string(),
+        Change::PersonAdded(k)
+        | Change::PersonChanged(k)
+        | Change::ClientAdded(k)
+        | Change::ClientChanged(k)
+        | Change::RoomAdded(k)
+        | Change::RoomChanged(k)
+        | Change::RoomLeft(k)
+        | Change::SystemChatAdded(k)
+        | Change::MessageAdded(k)
+        | Change::MessageChanged(k)
+        | Change::BanAdded(k)
+        | Change::BanChanged(k)
+        | Change::ReadPositionMoved(k) => k.clone(),
+        _ => return None,
+    })
+}
+
+/// What `changed` does to the state.
+fn apply_record(state: &mut State, changed: &Changed) -> bool {
+    let change = &changed.change;
+    if let Some(record_type) = record_type_of(change) {
+        if changed.stub.is_some() {
+            // Kept as it was: what it is now did not fit in a frame.
+            return false;
+        }
+        let Some(key) = keyed(change) else {
+            return false;
         };
         return match changed
             .record
@@ -469,6 +573,116 @@ mod tests {
             None
         );
         assert_eq!(json_of(&Value::Nint(u64::MAX)), None);
+    }
+
+    fn position_image() -> RecordImage {
+        RecordImage::new(Value::Map(vec![
+            (text("key"), text("RP1")),
+            (text("room"), text("R1")),
+            (text("at"), Value::Uint(1)),
+        ]))
+        .unwrap()
+    }
+
+    fn stub(record_type: RecordType, key: &str, room: Option<&str>) -> RecordStub {
+        RecordStub {
+            record_type,
+            key: key.to_owned(),
+            size: 5_000_000,
+            room: room.map(str::to_owned),
+            extra: Vec::new(),
+        }
+    }
+
+    fn changed(change: Change, record: Option<RecordImage>, stub: Option<RecordStub>) -> Changed {
+        Changed {
+            seq: 1,
+            change,
+            record,
+            stub,
+            extra: Vec::new(),
+        }
+    }
+
+    /// Oracle: decision mimid-1wgh.330 as written there. A stub is kept
+    /// apart and the record already held stays as it was; a stub naming
+    /// another record is not kept; the record whole again, or its room
+    /// forgotten, ends the stub.
+    #[test]
+    fn a_stub_is_kept_apart_and_the_record_as_it_was() {
+        let moved = || Change::ReadPositionMoved("RP1".to_owned());
+        let mut state = State::new("mimi://a/u/a");
+        let mut stubs = Stubs::new();
+        apply(
+            &mut state,
+            &mut stubs,
+            &changed(moved(), Some(position_image()), None),
+        );
+        assert!(state.read_positions.contains_key("RP1"));
+
+        let too_large = stub(RecordType::ReadPosition, "RP1", Some("R1"));
+        assert!(!apply(
+            &mut state,
+            &mut stubs,
+            &changed(moved(), None, Some(too_large))
+        ));
+        assert!(state.read_positions.contains_key("RP1"), "as it was");
+        assert_eq!(
+            stubs.get(&(RecordType::ReadPosition, "RP1".to_owned())),
+            Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
+        );
+
+        let other = stub(RecordType::ReadPosition, "RP2", None);
+        apply(&mut state, &mut stubs, &changed(moved(), None, Some(other)));
+        assert!(!stubs.contains_key(&(RecordType::ReadPosition, "RP2".to_owned())));
+
+        apply(
+            &mut state,
+            &mut stubs,
+            &changed(moved(), Some(position_image()), None),
+        );
+        assert!(stubs.is_empty(), "whole again");
+
+        let again = stub(RecordType::ReadPosition, "RP1", Some("R1"));
+        apply(&mut state, &mut stubs, &changed(moved(), None, Some(again)));
+        let message = stub(RecordType::Message, "M1", Some("R1"));
+        stubs.insert(
+            (RecordType::Message, "M1".to_owned()),
+            TooLarge::new(message.size, message.room),
+        );
+        let forgotten = Change::RoomForgotten {
+            key: "R1".to_owned(),
+            messages: Vec::new(),
+            bans: Vec::new(),
+        };
+        assert!(apply(
+            &mut state,
+            &mut stubs,
+            &changed(forgotten, None, None)
+        ));
+        assert!(stubs.is_empty(), "every stub of the room: {stubs:?}");
+        assert!(state.read_positions.is_empty());
+    }
+
+    /// A `Load`'s stubs are kept apart, its records typed into the state.
+    #[test]
+    fn a_load_keeps_its_stubs_apart() {
+        let entries = [
+            RecordEntry::Record(mimid_frontend::Record {
+                record_type: RecordType::ReadPosition,
+                record: position_image(),
+                extra: Vec::new(),
+            }),
+            RecordEntry::Stub(stub(RecordType::Message, "M1", Some("R1"))),
+        ];
+        let (state, stubs, unreadable) = load("mimi://a/u/a", &entries);
+        assert_eq!(unreadable, 0);
+        assert!(state.read_positions.contains_key("RP1"));
+        assert!(state.messages.is_empty());
+        assert_eq!(
+            stubs.get(&(RecordType::Message, "M1".to_owned())),
+            Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
+        );
     }
 
     /// Oracle: record.rs's `deny_unknown_fields` (decision
