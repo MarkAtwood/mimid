@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.23.16",
+  "title": "self_state_snapshot two_self_rooms_made_at_once_converge_on_one_losing_no_op is flaky: A never gets B's op",
+  "description": "Found while merging bead mimid-7n7n.23.13 (2026-12-03). The test fails intermittently on main at 40b44278-era code without the .23.13 change (1 of 6 runs, from a git archive of main), and 1 of 4 on the .23.13 branch; under a loaded machine the coordinator saw 3 of 3. Failure: 'never: both in the kept room only, with both changes'. Final state in every failing run: both stores in the kept room only; B holds dave (blocked) and carol, and its table has block/dave, contact/dave and contact/carol; A holds dave (blocked) and NO carol, and its table lacks contact/carol. So B's contact op (made before the rooms converged, accepted ~300 ms after A's block) never reaches A within 60 s: neither the op nor a snapshot from B carrying it is applied on A. People and blocks are not involved (State::forgotten_blocks is empty on both). Suspect the step-8 convergence path: B's op sent into the losing room, or B's snapshot to the kept room, racing the move. Not investigated further: self_state/snapshot.rs's send is being edited by another agent.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T00:51:58.396332818Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T00:51:58.396332818Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23.16",
+      "depends_on_id": "mimid-7n7n.23",
+      "type": "parent-child",
+      "created_at": "2026-12-04T00:51:58.471808735Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

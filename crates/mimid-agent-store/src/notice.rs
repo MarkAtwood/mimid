@@ -297,7 +297,8 @@ pub fn own_identity_notice(
     format!(
         "Security notice from your mimid agent: a device on your account ({device}) presents \
          {what}, not your own (SCID {scid}). Changes it makes to your blocks, contact names \
-         and read positions are ignored. If you did not add it, your provider may have: find \
+         and read positions are ignored. Syncing to your account's other devices is paused \
+         until the device is removed. If you did not add it, your provider may have: find \
          the device with /msg *mimid devices and remove it with forget-device."
     )
 }
@@ -958,6 +959,13 @@ mod tests {
         );
         assert!(basic.contains("are ignored"), "{basic}");
         assert!(basic.contains("forget-device"), "{basic}");
+        // Decision mimid-1wgh.249 A: this device holds what it would send.
+        assert!(
+            basic.contains(
+                "Syncing to your account's other devices is paused until the device is removed."
+            ),
+            "{basic}"
+        );
         let other = own_identity_notice("QmOwn", Some("QmOther"), None);
         assert!(
             other.contains("presents a different did:webvh identity (SCID QmOther)"),
