@@ -278,6 +278,27 @@ A C reader reads maps by key and ignores keys it does not know. It
 needs no allocation past the named limits: every string a request
 carries is bounded by the frame or by its own limit below.
 
+**The C library** is `clients/c/` (libmimidfe, Apache-2.0, C99; bead
+mimid-wmdj.1.8; its README). It has no threads and does no blocking
+I/O: the caller owns the socket and feeds the library what it reads and
+writes what the library queues (one `read(2)` or `send(2)` per call if
+the library is asked to do it), so a poll loop, a `GIOChannel` or
+libpurple's `purple_input_add` drives it. It frames, says the hello
+with a credential, gives each request the next free id and matches each
+answer to its request, and hands record images to the caller as maps
+read by key. Every frame it writes goes through vendored TinyCBOR v7.1
+(MIT) in this profile, keys sorted, and is checked by its own decoder
+before it is queued. It reads with a strict reader of its own rather
+than TinyCBOR's parser, so that every refusal is the Rust decoder's, in
+the Rust order (decision mimid-1wgh.287). Its limits are
+`include/mimidfe_limits.h`, kept in step with this crate's constants by
+hand and checked by a test. The crate `mimid-frontend-ctest` builds it
+with `-Werror` under AddressSanitizer and UndefinedBehaviorSanitizer and
+runs it as child processes: both decoders on every fixture and hostile
+case of this protocol, and on sweeps of every message with each member
+removed or replaced, must say the same; and a C front end runs against
+a daemon.
+
 ### 4.3 Messages
 
 ```cddl

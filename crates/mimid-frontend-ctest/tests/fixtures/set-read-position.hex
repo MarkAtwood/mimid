@@ -1,0 +1,14 @@
+; SetReadPosition = {"t": "SetReadPosition", "id": 25, "key": "P1",
+;                    "room": "R1", "message": "M1"}
+; Keys: t, id, key, room, message.
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+6f 53 65 74 52 65 61 64 50 6f 73 69 74 69 6f 6e  ; "SetReadPosition" (15)
+62 69 64                            ; "id"
+18 19                               ; 25
+63 6b 65 79                         ; "key"
+62 50 31                            ; "P1"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+67 6d 65 73 73 61 67 65             ; "message" (7)
+62 4d 31                            ; "M1"

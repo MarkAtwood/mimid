@@ -1,0 +1,169 @@
+//! The C library against the hand-encoded fixtures: step 1's
+//! (crates/mimid-frontend/tests/fixtures) and this crate's own
+//! (tests/fixtures, for requests the C library sends that step 1 has no
+//! fixture of; tests/fixtures/PROVENANCE).
+//!
+//! The direction of AGENTS.md: the C decoder decodes each fixture, its
+//! dump is compared with the Rust decoder's dump of the same fixture, and
+//! the C re-encoding must be the fixture's bytes. A fixture to be refused
+//! is refused by both, for the same reason. A request the C library
+//! builds through its API must be the fixture's frame, byte for byte.
+
+use std::path::{Path, PathBuf};
+
+use mimid_frontend::FrontEndMessage;
+use mimid_frontend::frame;
+use mimid_frontend_ctest::{End, agree, hex, hex_fixture, rust_says, tool};
+
+fn step1_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../mimid-frontend/tests/fixtures")
+}
+
+fn own_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn read(dir: &Path, name: &str) -> Vec<u8> {
+    let path = dir.join(format!("{name}.hex"));
+    hex_fixture(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}")))
+}
+
+/// Every step 1 fixture, by which end sends it.
+const STEP1: &[(&str, End)] = &[
+    ("agent-hello", End::Agent),
+    ("answer-action-queued", End::Agent),
+    ("answer-scram-challenge", End::Agent),
+    ("answer-unknown-member", End::Agent),
+    ("blob-put", End::FrontEnd),
+    ("change-members", End::FrontEnd),
+    ("changed-call-signal", End::Agent),
+    ("changed-message-added", End::Agent),
+    ("changed-room-forgotten", End::Agent),
+    ("credential-revoked", End::Agent),
+    ("error-busy", End::Agent),
+    ("front-end-hello", End::FrontEnd),
+    ("history", End::FrontEnd),
+    ("load", End::FrontEnd),
+    ("loaded", End::Agent),
+    ("login", End::FrontEnd),
+    ("noncanonical-ping", End::FrontEnd),
+    ("ping", End::FrontEnd),
+    ("records-ext", End::Agent),
+    ("records", End::Agent),
+    ("report", End::FrontEnd),
+    ("scram-start", End::FrontEnd),
+    ("send", End::FrontEnd),
+    ("service-hostile-text", End::FrontEnd),
+    ("subscribe", End::FrontEnd),
+    ("too-old", End::Agent),
+    ("unknown-type", End::FrontEnd),
+];
+
+/// This crate's fixtures: requests only the C side builds here.
+const OWN: &[&str] = &[
+    "blob-get",
+    "create-room",
+    "edit",
+    "mark-read",
+    "open-direct",
+    "react",
+    "scram-finish",
+    "set-read-position",
+];
+
+/// The `.hex` files in `dir`, without the extension, sorted.
+fn listed(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "hex"))
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn every_fixture_is_listed_here() {
+    let mut step1: Vec<String> = STEP1.iter().map(|(n, _)| (*n).to_owned()).collect();
+    step1.sort();
+    assert_eq!(
+        listed(&step1_dir()),
+        step1,
+        "a step 1 fixture this test misses"
+    );
+    let mut own: Vec<String> = OWN.iter().map(|n| (*n).to_owned()).collect();
+    own.sort();
+    assert_eq!(listed(&own_dir()), own);
+}
+
+#[test]
+fn c_decodes_every_step1_fixture_as_rust_does_and_re_encodes_it() {
+    let cases: Vec<(&str, End, Vec<u8>)> = STEP1
+        .iter()
+        .map(|(name, end)| (*name, *end, read(&step1_dir(), name)))
+        .collect();
+    agree(&cases);
+    // The comparison covers the re-encoding line; say it outright for the
+    // fixtures that decode, and that the three to refuse are refused.
+    for (name, end, bytes) in &cases {
+        let said = rust_says(*end, bytes);
+        if let Some(line) = said.lines().find(|l| l.starts_with("reencoded ")) {
+            assert_eq!(line, format!("reencoded {}", hex(bytes)), "{name}");
+        } else {
+            assert!(
+                ["records-ext", "noncanonical-ping", "unknown-type"].contains(name),
+                "{name} refused: {said}"
+            );
+        }
+    }
+}
+
+#[test]
+fn this_crates_fixtures_are_requests_both_decoders_read_and_re_encode() {
+    let cases: Vec<(&str, End, Vec<u8>)> = OWN
+        .iter()
+        .map(|name| (*name, End::FrontEnd, read(&own_dir(), name)))
+        .collect();
+    for (name, _, bytes) in &cases {
+        // The Rust decoder is the oracle of the hand encoding.
+        let message = FrontEndMessage::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(message.encode(), *bytes, "{name}");
+    }
+    agree(&cases);
+}
+
+/// The C library builds `case`, framed.
+fn built(case: &str) -> String {
+    let out = tool(&["build", case], &[]);
+    out.strip_prefix("frame ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{case}: {out}"))
+        .to_owned()
+}
+
+#[test]
+fn requests_the_c_library_builds_are_the_fixtures_byte_for_byte() {
+    let step1 = [
+        "front-end-hello",
+        "load",
+        "subscribe",
+        "ping",
+        "history",
+        "change-members",
+        "send",
+        "login",
+        "scram-start",
+        "report",
+        "blob-put",
+        "service-hostile-text",
+    ];
+    for case in step1 {
+        let expected = frame::encode(&read(&step1_dir(), case)).unwrap();
+        assert_eq!(built(case), hex(&expected), "{case}");
+    }
+    for case in OWN {
+        let expected = frame::encode(&read(&own_dir(), case)).unwrap();
+        assert_eq!(built(case), hex(&expected), "{case}");
+    }
+}

@@ -552,7 +552,8 @@ thread hand-off for every event, and vendoring.
 > agent-frontend-protocol.md), CBOR over a Unix socket. P1 (embedded
 > core), P3 (C glue over a Rust C ABI) and P6 (state lock and takeover)
 > no longer apply; the libpurple glue of §8 still does. §5 and §6
-> describe the embedded design and are kept as its record.
+> describe the embedded design and are kept as its record; §5.8 is the
+> C library the returning plugin links instead.
 
 P1 to P7 are recorded on bead mimid-s4oy.2 and PQ1 to PQ12 on
 mimid-s4oy.3, both closed with them. P1 to P7 replaced the seven open
@@ -984,6 +985,50 @@ The library's account task, on the runtime, does what the daemon does
 
 Step 3a (§13) proposes moving step 5's loops out of the daemon into the
 store crate, so both run the same code.
+
+### 5.8 The client library of the returning plugin
+
+Added 2026-12-04 with bead mimid-wmdj.1.8. §5.1 to §5.7 are the
+embedded design; this section is what the plain-C plugin of decision
+mimid-1wgh.200 links instead of the Rust library and C ABI of §5.5:
+`clients/c/` in the mimid repository, libmimidfe (Apache-2.0, C99, with
+TinyCBOR vendored; its README; agent-frontend-protocol.md §4.2). It is
+a client of a running mimid-agent over the front-end socket, so
+everything §5.1 says the plugin would embed stays in the agent.
+
+What the glue of §8 and §9 gets from it:
+
+- **No runtime and no threads** (replacing §5.4). The plugin connects
+  to `<state_dir>/frontend.sock` itself, makes the descriptor
+  non-blocking and watches it with `purple_input_add` on libpurple 2 or
+  a `GIOChannel` on libpurple 3; on each wake-up it calls
+  `mfe_conn_read_fd` and then `mfe_conn_next` until there is no
+  message, and `mfe_conn_write_fd` while `mfe_conn_want_write` is true.
+  Every call returns at once on the main thread; there is no pipe of
+  events to drain.
+- **Connecting** (replacing §6 and §7). `mfe_conn_hello` with
+  `frontEnd` "purple", an instance per account, and the agent token or
+  an app password as the credential (§12.2 and §12.3 are then about
+  that secret, not a provider token). The answer carries the user's URI
+  and the store's boot: a plugin that saved another boot loads again.
+  No state lock is the plugin's: the agent holds its own, and the
+  agent answers `busy` to a second connection of the same instance.
+- **The records** (replacing §5.6's `mimi_message`). `mfe_conn_load`
+  gives `Records` frames and `Loaded`; `mfe_conn_subscribe` from its
+  number gives a `Changed` per change, with the record as it is now.
+  Records are maps read by key (`mfe_get(record, "body")`), the serde
+  JSON names of mimid-agent-store's records. What §5.6 kept in
+  `ext["purple"]` (what was last reported, the `[n]` message numbers of
+  §8.7) the plugin keeps itself: `ext` does not cross the socket.
+- **Actions** (replacing §5.5's calls). Each is a request built with
+  `mfe_request_new` and `mfe_put_*` under the CDDL of
+  agent-frontend-protocol.md §4.3 and sent with
+  `mfe_conn_send`, which takes a pointer the answer comes back with;
+  keys for new records come from `mfe_ulid`. A request the agent would
+  refuse for its shape is refused before it is sent.
+- **What it does not give**: the text forms, escaping and diffing §5.6
+  wrote in Rust are the glue's, in C, and the plugin is no longer an MLS
+  client or a device of its own (P1 does not apply).
 
 ## 6. The state lock and takeover (P6)
 

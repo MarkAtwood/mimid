@@ -1,0 +1,15 @@
+; ScramFinish = {"t": "ScramFinish", "id": 26, "session": 3,
+;                "clientFinal": h'633d626977732c723d6162632c703d41413d3d'}
+; clientFinal is "c=biws,r=abc,p=AA==", the shape of an RFC 5802 §7
+; client-final-message (the proof is a stand-in).
+; Keys: t, id, session, clientFinal (7 < 11 octets).
+a4                                  ; map, 4 pairs
+61 74                               ; "t"
+6b 53 63 72 61 6d 46 69 6e 69 73 68 ; "ScramFinish" (11)
+62 69 64                            ; "id"
+18 1a                               ; 26
+67 73 65 73 73 69 6f 6e             ; "session" (7)
+03                                  ; 3
+6b 63 6c 69 65 6e 74 46 69 6e 61 6c ; "clientFinal" (11)
+53                                  ; bytes, 19 octets
+63 3d 62 69 77 73 2c 72 3d 61 62 63 2c 70 3d 41 41 3d 3d

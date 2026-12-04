@@ -1,0 +1,1160 @@
+//! Hostile frames: the C decoder refuses what the Rust decoder refuses,
+//! for the same reason (the Rust `DecodeError`'s Debug form) and with the
+//! same request id, and reads alike what both accept.
+//!
+//! - Step 1's hostile cases (crates/mimid-frontend/tests/hostile.rs),
+//!   each built here the same way: every limit at and one past its value,
+//!   and every kind of CBOR the profile refuses.
+//! - Sweeps: every request type and every agent message, valid, then
+//!   with each member anywhere in it removed or replaced by a value of
+//!   each other kind; and every fixture cut short at each length and with
+//!   each octet replaced.
+//! - Frames: the length prefix at and past its limit, empty, huge,
+//!   truncated, and streams fed an octet at a time.
+
+use mimid_frontend::cbor::{self, MAX_DEPTH, Value};
+use mimid_frontend::frame::{self, Reader};
+use mimid_frontend::result::{ActionResult, AnswerResult as _, Outcome};
+use mimid_frontend::{
+    AgentHello, AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, CredentialRevoked,
+    Direction, ErrorCode, ErrorMessage, FRAME_PREFIX_LEN, FrontEndHello, FrontEndMessage, Loaded,
+    MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN,
+    MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageExpiry, Op, OutgoingFile, Payload,
+    Record, RecordImage, RecordType, Records, Request, Role, RoleChange, Secret, SignalKind,
+    TooOld, Topic,
+};
+use mimid_frontend_ctest::{End, agree, hex, hex_fixture, tool};
+
+fn text(t: &str) -> Value {
+    Value::Text(t.to_owned())
+}
+
+fn body(pairs: &[(&str, Value)]) -> Vec<u8> {
+    cbor::encode(&Value::Map(
+        pairs.iter().map(|(k, v)| (text(k), v.clone())).collect(),
+    ))
+}
+
+fn request(t: &str, pairs: &[(&str, Value)]) -> Vec<u8> {
+    let mut all = vec![("t", text(t)), ("id", Value::Uint(1))];
+    all.extend(pairs.iter().cloned());
+    body(&all)
+}
+
+fn hello(pairs: &[(&str, Value)]) -> Vec<u8> {
+    let mut all = vec![
+        ("t", text("FrontEndHello")),
+        ("v", Value::Uint(1)),
+        ("frontEnd", text("irc")),
+        ("instance", text("irc-1")),
+        ("credential", Value::Bytes(b"token".to_vec())),
+    ];
+    for (k, v) in pairs {
+        all.retain(|(key, _)| key != k);
+        all.push((k, v.clone()));
+    }
+    body(&all)
+}
+
+fn service_of_len(len: usize) -> Vec<u8> {
+    let base = request("Service", &[("text", text(""))]).len();
+    let head = |n: usize| match n {
+        0..24 => 1,
+        24..256 => 2,
+        256..65_536 => 3,
+        _ => 5,
+    };
+    let mut n = len - base;
+    while base - 1 + head(n) + n > len {
+        n -= 1;
+    }
+    let bytes = request("Service", &[("text", text(&"a".repeat(n)))]);
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
+fn nested(n: usize) -> Value {
+    let mut value = Value::Uint(0);
+    for _ in 0..n {
+        value = Value::Array(vec![value]);
+    }
+    value
+}
+
+fn records_of_depth(depth: usize) -> Vec<u8> {
+    let mut image = Value::Map(vec![(text("key"), text("R"))]);
+    for _ in 1..depth {
+        image = Value::Map(vec![(text("a"), image)]);
+    }
+    let entry = Value::Map(vec![(text("type"), text("Room")), (text("record"), image)]);
+    body(&[
+        ("t", text("Records")),
+        ("id", Value::Uint(1)),
+        ("records", Value::Array(vec![entry])),
+    ])
+}
+
+fn changed_with(record: Value) -> Vec<u8> {
+    body(&[
+        ("t", text("Changed")),
+        ("seq", Value::Uint(1)),
+        ("change", text("RoomAdded")),
+        ("key", text("R")),
+        ("record", record),
+    ])
+}
+
+type Case = (&'static str, End, Vec<u8>);
+
+/// Step 1's hostile cases, in the order of its hostile.rs.
+#[allow(clippy::too_many_lines, reason = "one case after another")]
+fn step1_cases() -> Vec<Case> {
+    use End::{Agent, FrontEnd};
+    let mut cases: Vec<Case> = Vec::new();
+    let mut add = |name: &'static str, end: End, bytes: Vec<u8>| cases.push((name, end, bytes));
+
+    add("body at the limit", FrontEnd, service_of_len(MAX_FRAME_LEN));
+    add(
+        "body past the limit",
+        FrontEnd,
+        service_of_len(MAX_FRAME_LEN + 1),
+    );
+    add(
+        "body past the limit (agent)",
+        Agent,
+        service_of_len(MAX_FRAME_LEN + 1),
+    );
+
+    let mut trailing = request("Ping", &[]);
+    trailing.push(0x00);
+    add("trailing bytes", FrontEnd, trailing);
+
+    add(
+        "indefinite map",
+        FrontEnd,
+        vec![
+            0xbf, 0x61, b't', 0x64, b'P', b'i', b'n', b'g', 0x62, b'i', b'd', 0x01, 0xff,
+        ],
+    );
+    add(
+        "indefinite text",
+        FrontEnd,
+        vec![
+            0xa2, 0x61, b't', 0x7f, 0x62, b'P', b'i', 0x62, b'n', b'g', 0xff, 0x62, b'i', b'd',
+            0x01,
+        ],
+    );
+    let mut array = body(&[
+        ("t", text("Kick")),
+        ("id", Value::Uint(1)),
+        ("room", text("R")),
+    ]);
+    array[0] += 1;
+    array.extend([0x65, b'u', b's', b'e', b'r', b's', 0x9f, 0x61, b'a', 0xff]);
+    add("indefinite array", FrontEnd, array);
+
+    for (name, float) in [
+        ("half float", vec![0xf9, 0x3c, 0x00]),
+        ("single float", vec![0xfa, 0x3f, 0x80, 0x00, 0x00]),
+        ("double float", vec![0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let mut bytes = vec![0xa3, 0x61, b't', 0x64, b'P', b'i', b'n', b'g'];
+        bytes.extend([0x62, b'i', b'd', 0x01, 0x62, b'z', b'z']);
+        bytes.extend(&float);
+        add(name, FrontEnd, bytes);
+    }
+
+    let mut bytes = body(&[
+        ("t", text("Changed")),
+        ("key", text("K")),
+        ("seq", Value::Uint(1)),
+        ("change", text("RoomAdded")),
+    ]);
+    bytes[0] += 1;
+    bytes.extend([0x66, b'r', b'e', b'c', b'o', b'r', b'd']);
+    bytes.extend([0xa1, 0x61, b'n', 0xf9, 0x3c, 0x00]);
+    add("float inside a record image", Agent, bytes);
+
+    add(
+        "tag",
+        FrontEnd,
+        vec![0xa1, 0x61, b't', 0xc0, 0x64, b'P', b'i', b'n', b'g'],
+    );
+    add("undefined", FrontEnd, vec![0xa1, 0x61, b't', 0xf7]);
+    add(
+        "id not shortest",
+        FrontEnd,
+        vec![
+            0xa2, 0x61, b't', 0x64, b'P', b'i', b'n', b'g', 0x62, b'i', b'd', 0x18, 0x01,
+        ],
+    );
+    add(
+        "length not shortest",
+        FrontEnd,
+        vec![
+            0xa2, 0x78, 0x01, b't', 0x64, b'P', b'i', b'n', b'g', 0x62, b'i', b'd', 0x01,
+        ],
+    );
+    add(
+        "duplicate key",
+        FrontEnd,
+        vec![
+            0xa3, 0x61, b't', 0x64, b'P', b'i', b'n', b'g', 0x62, b'i', b'd', 0x01, 0x62, b'i',
+            b'd', 0x02,
+        ],
+    );
+    add(
+        "integer key",
+        FrontEnd,
+        vec![
+            0xa3, 0x01, 0x00, 0x61, b't', 0x64, b'P', b'i', b'n', b'g', 0x62, b'i', b'd', 0x01,
+        ],
+    );
+
+    let mut bytes = request("Service", &[("text", text("ab"))]);
+    let at = bytes.len() - 2;
+    bytes[at..].copy_from_slice(&[0xff, 0xfe]);
+    add("invalid UTF-8", FrontEnd, bytes);
+    for (name, bad) in [
+        ("overlong UTF-8", [0xc0u8, 0xaf, 0x61]),
+        ("surrogate", [0xed, 0xa0, 0x80]),
+    ] {
+        let mut bytes = request("Service", &[("text", text("abc"))]);
+        let at = bytes.len() - 3;
+        bytes[at..].copy_from_slice(&bad);
+        add(name, FrontEnd, bytes);
+    }
+
+    for (name, head) in [
+        ("huge text", 0x7a),
+        ("huge bytes", 0x5a),
+        ("huge array", 0x9a),
+        ("huge map", 0xba),
+    ] {
+        add(
+            name,
+            FrontEnd,
+            vec![0xa1, 0x61, b't', head, 0xff, 0xff, 0xff, 0xff, 0x00],
+        );
+    }
+    add(
+        "huge 64-bit array",
+        FrontEnd,
+        vec![
+            0xa1, 0x61, b't', 0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ],
+    );
+
+    add(
+        "nesting at the limit",
+        FrontEnd,
+        request("Ping", &[("zz", nested(MAX_DEPTH - 1))]),
+    );
+    add(
+        "nesting past the limit",
+        FrontEnd,
+        request("Ping", &[("zz", nested(MAX_DEPTH))]),
+    );
+    add(
+        "image at its depth",
+        Agent,
+        records_of_depth(MAX_RECORD_DEPTH),
+    );
+    add(
+        "image past its depth in Records",
+        Agent,
+        records_of_depth(MAX_RECORD_DEPTH + 1),
+    );
+    let mut image = Value::Map(vec![(text("key"), text("R"))]);
+    for _ in 0..MAX_RECORD_DEPTH {
+        image = Value::Map(vec![(text("a"), image)]);
+    }
+    add(
+        "image past its depth in Changed",
+        Agent,
+        changed_with(image),
+    );
+    add(
+        "image holding bytes",
+        Agent,
+        changed_with(Value::Map(vec![(text("k"), Value::Bytes(vec![1]))])),
+    );
+    add("image not a map", Agent, changed_with(text("R")));
+
+    add("hello", FrontEnd, hello(&[]));
+    for (member, max) in [
+        ("frontEnd", MAX_FRONT_END_LEN),
+        ("instance", MAX_INSTANCE_LEN),
+    ] {
+        add(
+            "hello text at max",
+            FrontEnd,
+            hello(&[(member, text(&"a".repeat(max)))]),
+        );
+        add(
+            "hello text past max",
+            FrontEnd,
+            hello(&[(member, text(&"a".repeat(max + 1)))]),
+        );
+        add("hello text empty", FrontEnd, hello(&[(member, text(""))]));
+    }
+    for (name, n) in [
+        ("hello credential empty", 0),
+        ("hello credential at max", MAX_SECRET_LEN),
+        ("hello credential past max", MAX_SECRET_LEN + 1),
+    ] {
+        add(
+            name,
+            FrontEnd,
+            hello(&[("credential", Value::Bytes(vec![b'x'; n]))]),
+        );
+    }
+    let mut pairs = vec![
+        ("t", text("FrontEndHello")),
+        ("v", Value::Uint(1)),
+        ("frontEnd", text("irc")),
+        ("instance", text("irc-1")),
+    ];
+    add("hello without credential", FrontEnd, body(&pairs));
+    pairs.push(("credential", text("token")));
+    add("hello credential as text", FrontEnd, body(&pairs));
+    add("hello v 2", FrontEnd, hello(&[("v", Value::Uint(2))]));
+    let agent_hello = |boot: Vec<u8>, v: u64| {
+        body(&[
+            ("t", text("AgentHello")),
+            ("v", Value::Uint(v)),
+            ("boot", Value::Bytes(boot)),
+            ("user", text("mimi://a/u/a")),
+        ])
+    };
+    add("agent hello", Agent, agent_hello(vec![0; 16], 1));
+    add("agent hello v 0", Agent, agent_hello(vec![0; 16], 0));
+    add("agent hello boot 15", Agent, agent_hello(vec![0; 15], 1));
+    add("agent hello boot 17", Agent, agent_hello(vec![0; 17], 1));
+
+    let put = |n: usize| {
+        request(
+            "BlobPut",
+            &[
+                ("data", Value::Bytes(vec![0; n])),
+                ("last", Value::Bool(true)),
+            ],
+        )
+    };
+    add("blob chunk 0", FrontEnd, put(0));
+    add("blob chunk at max", FrontEnd, put(BLOB_CHUNK_LEN));
+    add("blob chunk past max", FrontEnd, put(BLOB_CHUNK_LEN + 1));
+
+    let start = |n: usize| {
+        request(
+            "ScramStart",
+            &[("clientFirst", Value::Bytes(vec![b'n'; n]))],
+        )
+    };
+    add("scram at max", FrontEnd, start(MAX_SCRAM_LEN));
+    add("scram past max", FrontEnd, start(MAX_SCRAM_LEN + 1));
+
+    let leave = |key: &str| request("Leave", &[("room", text(key))]);
+    add("key at max", FrontEnd, leave(&"k".repeat(MAX_KEY_LEN)));
+    add("key empty", FrontEnd, leave(""));
+    add(
+        "key past max",
+        FrontEnd,
+        leave(&"k".repeat(MAX_KEY_LEN + 1)),
+    );
+
+    let kick = |n: usize| {
+        request(
+            "Kick",
+            &[
+                ("room", text("R")),
+                ("users", Value::Array(vec![text("u"); n])),
+            ],
+        )
+    };
+    add("list at max", FrontEnd, kick(MAX_LIST_LEN));
+    add("list past max", FrontEnd, kick(MAX_LIST_LEN + 1));
+    add("list empty", FrontEnd, kick(0));
+
+    add(
+        "direction sideways",
+        FrontEnd,
+        request(
+            "History",
+            &[
+                ("room", text("R")),
+                ("direction", text("sideways")),
+                ("limit", Value::Uint(1)),
+            ],
+        ),
+    );
+    add(
+        "bodyType html",
+        FrontEnd,
+        request(
+            "Edit",
+            &[
+                ("message", text("M")),
+                ("text", text("t")),
+                ("bodyType", text("text/html")),
+            ],
+        ),
+    );
+    add(
+        "kind hangup",
+        FrontEnd,
+        request(
+            "SendCallSignal",
+            &[
+                ("room", text("R")),
+                ("kind", text("hangup")),
+                ("sdp", text("")),
+            ],
+        ),
+    );
+    add(
+        "role owner",
+        FrontEnd,
+        request(
+            "ChangeMembers",
+            &[
+                ("room", text("R")),
+                (
+                    "roles",
+                    Value::Array(vec![Value::Map(vec![
+                        (text("user"), text("u")),
+                        (text("role"), text("owner")),
+                    ])]),
+                ),
+            ],
+        ),
+    );
+    add(
+        "change RoomExploded",
+        Agent,
+        body(&[
+            ("t", text("Changed")),
+            ("seq", Value::Uint(1)),
+            ("change", text("RoomExploded")),
+            ("key", text("R")),
+        ]),
+    );
+    add(
+        "record type Widget",
+        Agent,
+        body(&[
+            ("t", text("Records")),
+            ("id", Value::Uint(1)),
+            (
+                "records",
+                Value::Array(vec![Value::Map(vec![
+                    (text("type"), text("Widget")),
+                    (text("record"), Value::Map(vec![])),
+                ])]),
+            ),
+        ]),
+    );
+    add(
+        "code teapot",
+        Agent,
+        body(&[("t", text("Error")), ("code", text("teapot"))]),
+    );
+
+    add(
+        "id as text",
+        FrontEnd,
+        body(&[("t", text("Ping")), ("id", text("1"))]),
+    );
+    add("id missing", FrontEnd, body(&[("t", text("Ping"))]));
+    add("t missing", FrontEnd, body(&[("id", Value::Uint(1))]));
+    add(
+        "frame an array",
+        FrontEnd,
+        cbor::encode(&Value::Array(vec![])),
+    );
+    add(
+        "Subscribe without from",
+        FrontEnd,
+        request("Subscribe", &[]),
+    );
+
+    add(
+        "History message and time",
+        FrontEnd,
+        request(
+            "History",
+            &[
+                ("room", text("R")),
+                ("message", text("M")),
+                ("time", Value::Uint(1)),
+                ("direction", text("after")),
+                ("limit", Value::Uint(1)),
+            ],
+        ),
+    );
+    let report = |reason: u64| {
+        request(
+            "Report",
+            &[
+                ("messages", Value::Array(vec![text("M")])),
+                ("reason", Value::Uint(reason)),
+                ("note", text("")),
+            ],
+        )
+    };
+    add("report reason 255", FrontEnd, report(255));
+    add("report reason 256", FrontEnd, report(256));
+    let send = |seconds: u64| {
+        request(
+            "Send",
+            &[
+                ("key", text("K")),
+                ("room", text("R")),
+                ("text", text("")),
+                (
+                    "expiry",
+                    Value::Map(vec![(
+                        text("expiresAfterReadSeconds"),
+                        Value::Uint(seconds),
+                    )]),
+                ),
+            ],
+        )
+    };
+    add("expiry at u32", FrontEnd, send(u64::from(u32::MAX)));
+    add("expiry past u32", FrontEnd, send(u64::from(u32::MAX) + 1));
+    let revoked =
+        |credential: Value| body(&[("t", text("CredentialRevoked")), ("credential", credential)]);
+    add(
+        "credential past i64",
+        Agent,
+        revoked(Value::Uint(i64::MAX as u64 + 1)),
+    );
+    add(
+        "credential below i64",
+        Agent,
+        revoked(Value::Nint(i64::MAX as u64 + 1)),
+    );
+    add(
+        "credential at i64::MIN",
+        Agent,
+        revoked(Value::Nint(i64::MAX as u64)),
+    );
+    add(
+        "unknown member kept",
+        FrontEnd,
+        request("Ping", &[("later", Value::Array(vec![Value::Null]))]),
+    );
+    cases
+}
+
+#[test]
+fn step1_hostile_cases_are_refused_alike() {
+    let cases = step1_cases();
+    // Each case is what it says: these Rust refuses, the rest it reads.
+    let accepted = [
+        "body at the limit",
+        "nesting at the limit",
+        "image at its depth",
+        "hello",
+        "hello text at max",
+        "hello credential at max",
+        "agent hello",
+        "blob chunk 0",
+        "blob chunk at max",
+        "scram at max",
+        "key at max",
+        "list at max",
+        "report reason 255",
+        "expiry at u32",
+        "credential at i64::MIN",
+        "unknown member kept",
+    ];
+    for (name, end, bytes) in &cases {
+        let refused = match end {
+            End::Agent => AgentMessage::decode(bytes).is_err(),
+            End::FrontEnd => FrontEndMessage::decode(bytes).is_err(),
+        };
+        assert_eq!(refused, !accepted.contains(name), "{name}");
+    }
+    agree(&cases);
+}
+
+// --- Sweeps ----------------------------------------------------------------
+
+fn s(t: &str) -> String {
+    t.to_owned()
+}
+
+/// One of each request, every optional member present.
+#[allow(clippy::too_many_lines, reason = "one per request type")]
+fn every_op() -> Vec<Op> {
+    let users = vec![s("mimi://a/u/b"), s("mimi://a/u/c")];
+    vec![
+        Op::Load,
+        Op::Subscribe { from: 300 },
+        Op::History {
+            room: s("R1"),
+            message: Some(s("M1")),
+            time: None,
+            direction: Direction::Before,
+            limit: 50,
+        },
+        Op::History {
+            room: s("R1"),
+            message: None,
+            time: Some(5),
+            direction: Direction::After,
+            limit: 50,
+        },
+        Op::AttachmentLink {
+            message: s("M1"),
+            blob_id: s("B1"),
+            lifetime: 60,
+        },
+        Op::BlobPut {
+            upload: Some(3),
+            data: vec![1, 2, 3],
+            last: false,
+        },
+        Op::BlobGet {
+            blob_id: s("B1"),
+            offset: 0,
+        },
+        Op::BlobInfo { blob_id: s("B1") },
+        Op::Service { text: s("help") },
+        Op::Login {
+            secret: Secret::new(b"pw".to_vec()),
+            source: Some(s("127.0.0.1:1")),
+        },
+        Op::ScramStart {
+            client_first: b"n,,n=u,r=a".to_vec(),
+            source: Some(s("x")),
+        },
+        Op::ScramFinish {
+            session: 1,
+            client_final: Secret::new(b"c=biws".to_vec()),
+        },
+        Op::PeerIdentify {
+            addr: s("100.1.2.3:4"),
+        },
+        Op::Ping,
+        Op::RecordCounts,
+        Op::CreateRoom {
+            key: s("R1"),
+            name: s("lobby"),
+            invite: users.clone(),
+        },
+        Op::OpenDirect {
+            key: s("R2"),
+            user: s("mimi://a/u/b"),
+        },
+        Op::ChangeMembers {
+            room: s("R1"),
+            invite: Some(users.clone()),
+            remove: Some(users.clone()),
+            roles: Some(vec![RoleChange {
+                user: s("mimi://a/u/b"),
+                role: Role::Admin,
+                extra: Vec::new(),
+            }]),
+            leave: Some(true),
+        },
+        Op::SetSubject {
+            room: s("R1"),
+            subject: s("s"),
+        },
+        Op::Leave { room: s("R1") },
+        Op::ForgetRoom { room: s("R1") },
+        Op::HideRoom { room: s("R1") },
+        Op::Send {
+            key: s("K1"),
+            room: s("R1"),
+            text: s("hi"),
+            files: Some(vec![OutgoingFile {
+                blob_id: s("B1"),
+                media_type: s("text/plain"),
+                file_name: s("a.txt"),
+                extra: Vec::new(),
+            }]),
+            expiry: Some(MessageExpiry {
+                sender_expires_at: Some(9),
+                burn_on_read: Some(true),
+                expires_after_read_seconds: Some(30),
+                extra: Vec::new(),
+            }),
+            in_reply_to: Some(s("M0")),
+            in_reply_to_version: Some(vec![9, 9]),
+            topic: Topic::Id(s("T")),
+        },
+        Op::Edit {
+            message: s("M1"),
+            text: s("x"),
+            body_type: BodyType::Plain,
+        },
+        Op::Retract { message: s("M1") },
+        Op::React {
+            key: s("K2"),
+            message: s("M1"),
+            version: Some(vec![1]),
+            reaction: s("+"),
+        },
+        Op::Unreact {
+            message: s("M1"),
+            reaction: s("+"),
+        },
+        Op::DeleteMessage { message: s("M1") },
+        Op::Ban {
+            key: s("B1"),
+            room: s("R1"),
+            user: s("mimi://a/u/b"),
+            reason: Some(s("spam")),
+            expires_at: Some(10),
+        },
+        Op::SetBanTerms {
+            ban: s("B1"),
+            reason: Some(s("r")),
+            expires_at: Some(1),
+        },
+        Op::Unban { ban: s("B1") },
+        Op::Kick {
+            room: s("R1"),
+            users: users.clone(),
+        },
+        Op::Report {
+            messages: vec![s("M1")],
+            reason: 3,
+            note: s("n"),
+        },
+        Op::AddPerson {
+            key: s("P1"),
+            user: s("mimi://a/u/b"),
+            display_name: Some(s("Bob")),
+        },
+        Op::RenamePerson {
+            person: s("P1"),
+            display_name: Some(s("B")),
+        },
+        Op::BlockPerson {
+            person: s("P1"),
+            blocked: true,
+        },
+        Op::ForgetPerson { person: s("P1") },
+        Op::SetReadPosition {
+            key: s("X1"),
+            room: s("R1"),
+            message: Some(s("M1")),
+            at: Some(5),
+        },
+        Op::ForgetReadPosition { key: s("X1") },
+        Op::SetMessageExpiry {
+            room: s("R1"),
+            seconds: Some(60),
+        },
+        Op::MarkRead {
+            message: s("M1"),
+            at: 7,
+        },
+        Op::Allow {
+            user: s("mimi://a/u/b"),
+        },
+        Op::Deny {
+            user: s("mimi://a/u/b"),
+        },
+        Op::Consents,
+        Op::Devices,
+        Op::ForgetDevice { device: s("D1") },
+        Op::AcceptInvite { number: 1 },
+        Op::DeclineInvite { number: 2 },
+        Op::StartCall {
+            key: s("C1"),
+            parent: s("R1"),
+            among: Some(users),
+        },
+        Op::SendCallSignal {
+            room: s("C1"),
+            kind: SignalKind::Candidate,
+            sdp: s("a=x"),
+        },
+    ]
+}
+
+fn image(pairs: &[(&str, Value)]) -> RecordImage {
+    RecordImage::new(Value::Map(
+        pairs.iter().map(|(k, v)| (text(k), v.clone())).collect(),
+    ))
+    .unwrap()
+}
+
+/// One of each agent message, and a Changed of every change.
+#[allow(clippy::too_many_lines, reason = "one per message and change")]
+fn every_agent_message() -> Vec<AgentMessage> {
+    let room = image(&[
+        ("key", text("R1")),
+        ("n", Value::Nint(4)),
+        (
+            "members",
+            Value::Array(vec![Value::Map(vec![(text("user"), text("u"))])]),
+        ),
+        ("on", Value::Bool(true)),
+        ("none", Value::Null),
+    ]);
+    let k = || s("K1");
+    let changes = vec![
+        Change::PersonAdded(k()),
+        Change::PersonChanged(k()),
+        Change::PersonForgotten(k()),
+        Change::ClientAdded(k()),
+        Change::ClientChanged(k()),
+        Change::ClientForgotten(k()),
+        Change::RoomAdded(k()),
+        Change::RoomChanged(k()),
+        Change::RoomLeft(k()),
+        Change::RoomForgotten {
+            key: k(),
+            messages: vec![s("M1"), s("M2")],
+            bans: vec![s("B1")],
+        },
+        Change::SystemChatAdded(k()),
+        Change::SystemChatForgotten {
+            key: k(),
+            contact: s("P1"),
+            messages: vec![s("M1")],
+        },
+        Change::CallSignal {
+            room: s("C1"),
+            sender: s("mimi://a/u/b"),
+            kind: SignalKind::Offer,
+            sdp: s("v=0"),
+        },
+        Change::MessageAdded(k()),
+        Change::MessageChanged(k()),
+        Change::MessageDeleted(k()),
+        Change::MessageExpired(k()),
+        Change::BanAdded(k()),
+        Change::BanChanged(k()),
+        Change::BanLifted(k()),
+        Change::InvitePending(4),
+        Change::InviteGone(5),
+        Change::ReadPositionMoved(k()),
+        Change::ReadPositionForgotten(k()),
+    ];
+    let mut messages = vec![
+        AgentMessage::Hello(AgentHello {
+            v: 1,
+            boot: [7; 16],
+            user: s("mimi://a/u/a"),
+            extra: Vec::new(),
+        }),
+        AgentMessage::Records(Records {
+            id: 1,
+            records: vec![
+                Record {
+                    record_type: RecordType::Room,
+                    record: room.clone(),
+                    extra: Vec::new(),
+                },
+                Record {
+                    record_type: RecordType::Account,
+                    record: image(&[("user", text("u"))]),
+                    extra: Vec::new(),
+                },
+            ],
+            extra: Vec::new(),
+        }),
+        AgentMessage::Loaded(Loaded {
+            id: 1,
+            seq: 9,
+            extra: Vec::new(),
+        }),
+        AgentMessage::TooOld(TooOld {
+            id: 2,
+            extra: Vec::new(),
+        }),
+        AgentMessage::Answer(Answer {
+            id: 3,
+            result: Some(
+                ActionResult {
+                    outcome: Some(Outcome::Queued),
+                    record: Some(room.clone()),
+                    changed: Some(true),
+                    value: None,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ),
+            extra: Vec::new(),
+        }),
+        AgentMessage::Answer(Answer {
+            id: 4,
+            result: None,
+            extra: Vec::new(),
+        }),
+        AgentMessage::Error(ErrorMessage {
+            id: Some(5),
+            code: ErrorCode::NotFound,
+            text: Some(s("no such room")),
+            extra: Vec::new(),
+        }),
+        AgentMessage::Error(ErrorMessage::new(None, ErrorCode::Unauthorized)),
+        AgentMessage::CredentialRevoked(CredentialRevoked {
+            credential: -3,
+            extra: Vec::new(),
+        }),
+    ];
+    for change in changes {
+        messages.push(AgentMessage::Changed(Changed {
+            seq: 10,
+            change,
+            record: Some(room.clone()),
+            extra: Vec::new(),
+        }));
+    }
+    messages
+}
+
+/// Values of every kind, to put where a member was.
+fn replacements() -> Vec<Value> {
+    vec![
+        Value::Bool(true),
+        Value::Uint(0),
+        Value::Uint(256),
+        Value::Uint(u64::MAX),
+        Value::Nint(0),
+        text(""),
+        text("x"),
+        text(&"k".repeat(MAX_KEY_LEN + 1)),
+        Value::Bytes(Vec::new()),
+        Value::Bytes(vec![1]),
+        Value::Array(Vec::new()),
+        Value::Array(vec![text("x")]),
+        Value::Map(Vec::new()),
+        Value::Null,
+    ]
+}
+
+/// `value` with one change anywhere in it: a member or item removed or
+/// replaced by each of [`replacements`], a container's contents changed
+/// the same way below it, an unknown member added to each map.
+fn mutations(value: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    match value {
+        Value::Map(entries) => {
+            for i in 0..entries.len() {
+                let mut e = entries.clone();
+                e.remove(i);
+                out.push(Value::Map(e));
+                for r in replacements() {
+                    let mut e = entries.clone();
+                    e[i].1 = r;
+                    out.push(Value::Map(e));
+                }
+                for m in mutations(&entries[i].1) {
+                    let mut e = entries.clone();
+                    e[i].1 = m;
+                    out.push(Value::Map(e));
+                }
+            }
+            let mut e = entries.clone();
+            e.push((text("zz"), Value::Array(vec![Value::Null])));
+            out.push(Value::Map(e));
+        }
+        Value::Array(items) => {
+            for i in 0..items.len() {
+                let mut a = items.clone();
+                a.remove(i);
+                out.push(Value::Array(a));
+                for r in replacements() {
+                    let mut a = items.clone();
+                    a[i] = r;
+                    out.push(Value::Array(a));
+                }
+                for m in mutations(&items[i]) {
+                    let mut a = items.clone();
+                    a[i] = m;
+                    out.push(Value::Array(a));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn sweep(end: End, bodies: Vec<Vec<u8>>) -> usize {
+    let mut cases: Vec<(&str, End, Vec<u8>)> = Vec::new();
+    for bytes in bodies {
+        let value = cbor::decode(&bytes).unwrap();
+        cases.push(("valid", end, bytes));
+        for m in mutations(&value) {
+            cases.push(("mutated", end, cbor::encode(&m)));
+        }
+    }
+    agree(&cases);
+    cases.len()
+}
+
+#[test]
+fn every_request_and_each_mutation_of_it_is_read_alike() {
+    let mut bodies: Vec<Vec<u8>> = every_op()
+        .into_iter()
+        .enumerate()
+        .map(|(i, op)| {
+            FrontEndMessage::Request(Request {
+                id: i as u64 + 1,
+                op,
+                extra: Vec::new(),
+            })
+            .encode()
+        })
+        .collect();
+    bodies.push(
+        FrontEndMessage::Hello(FrontEndHello {
+            v: 1,
+            front_end: s("purple"),
+            instance: s("p-1"),
+            credential: Secret::new(b"tok".to_vec()),
+            extra: Vec::new(),
+        })
+        .encode(),
+    );
+    // Every request type is in the sweep.
+    let names: std::collections::BTreeSet<&str> = every_op().iter().map(Op::name).collect();
+    assert_eq!(names.len(), Op::names().len());
+    let n = sweep(End::FrontEnd, bodies);
+    assert!(n > 3_000, "{n} cases");
+}
+
+#[test]
+fn every_agent_message_and_each_mutation_of_it_is_read_alike() {
+    let bodies: Vec<Vec<u8>> = every_agent_message()
+        .iter()
+        .map(AgentMessage::encode)
+        .collect();
+    let n = sweep(End::Agent, bodies);
+    assert!(n > 5_000, "{n} cases");
+}
+
+/// Every fixture cut short at each length, and with each octet replaced by
+/// each of a few that start other kinds of item.
+#[test]
+fn fixtures_cut_short_or_with_an_octet_replaced_are_read_alike() {
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mimid-frontend/tests/fixtures");
+    let mut cases: Vec<(&str, End, Vec<u8>)> = Vec::new();
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "hex"))
+        .collect();
+    names.sort();
+    for path in names {
+        let bytes = hex_fixture(&std::fs::read_to_string(&path).unwrap());
+        for end in [End::Agent, End::FrontEnd] {
+            for len in 0..bytes.len() {
+                cases.push(("cut", end, bytes[..len].to_vec()));
+            }
+            for at in 0..bytes.len() {
+                for b in [
+                    0x00, 0x17, 0x18, 0x1c, 0x1f, 0x20, 0x3f, 0x40, 0x5f, 0x60, 0x7f, 0x80, 0x9f,
+                    0xa0, 0xbf, 0xc0, 0xe0, 0xf4, 0xf6, 0xf7, 0xf8, 0xf9, 0xff,
+                ] {
+                    let mut changed = bytes.clone();
+                    changed[at] = b;
+                    cases.push(("octet", end, changed));
+                }
+            }
+        }
+    }
+    agree(&cases);
+}
+
+// --- Frames ----------------------------------------------------------------
+
+/// What `mfe-tool frames <chunk>` prints, from the Rust reader.
+fn rust_frames(stream: &[u8], chunk: usize) -> String {
+    let mut reader = Reader::new();
+    let mut out = String::new();
+    let mut at = 0;
+    loop {
+        let n = chunk.min(stream.len() - at);
+        reader.push(&stream[at..at + n]);
+        at += n;
+        let mut failed = false;
+        loop {
+            match reader.next_frame() {
+                Ok(Some(body)) => out.push_str(&format!("frame {}\n", hex(&body))),
+                Ok(None) => break,
+                Err(e) => {
+                    out.push_str(&format!("error {e:?}\nid none\n"));
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        if failed || at == stream.len() {
+            break;
+        }
+    }
+    out.push_str(&format!(
+        "buffered {}\nwanted {}\n",
+        reader.buffered(),
+        reader.wanted()
+    ));
+    out
+}
+
+#[test]
+fn frames_are_cut_and_refused_alike() {
+    let max = u32::try_from(MAX_FRAME_LEN).unwrap();
+    let two = [
+        frame::encode(&[0xa0]).unwrap(),
+        frame::encode(&[0xa1, 0x61, b'a', 0x01]).unwrap(),
+    ]
+    .concat();
+    let streams: Vec<Vec<u8>> = vec![
+        two.clone(),
+        max.to_be_bytes().to_vec(),
+        [(max + 1).to_be_bytes().to_vec(), vec![0; 64]].concat(),
+        vec![0xff, 0xff, 0xff, 0xff, 0xa0],
+        vec![0, 0, 0, 0],
+        vec![0, 0, 1],
+        vec![0, 0, 0, 3, 0xa0],
+        [two.clone(), vec![0, 0, 0, 0], two].concat(),
+        Vec::new(),
+    ];
+    for stream in &streams {
+        for chunk in [1, 3, FRAME_PREFIX_LEN, 1000] {
+            let c = tool(&["frames", &chunk.to_string()], stream);
+            assert_eq!(c, rust_frames(stream, chunk), "{} by {chunk}", hex(stream));
+        }
+    }
+    // The one past the limit is refused holding none of its body.
+    let c = tool(&["frames", "1000"], &streams[2]);
+    assert!(
+        c.contains("error TooLarge(1048577)\n") && c.contains("buffered 0\n"),
+        "{c}"
+    );
+    assert!(!c.contains("not sticky"), "{c}");
+}
+
+#[test]
+fn a_payload_answer_and_an_answer_in_any_shape_are_read() {
+    // Answer's result is any item (§4.4): even a scalar is carried.
+    let cases: Vec<(&str, End, Vec<u8>)> = [
+        Value::Uint(1),
+        Value::Null,
+        Value::Array(vec![Value::Bytes(vec![1])]),
+    ]
+    .into_iter()
+    .map(|v| {
+        let a = AgentMessage::Answer(Answer {
+            id: 1,
+            result: Some(Payload::new(v).unwrap()),
+            extra: Vec::new(),
+        });
+        ("answer", End::Agent, a.encode())
+    })
+    .collect();
+    agree(&cases);
+}

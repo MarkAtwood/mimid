@@ -1,0 +1,14 @@
+; Edit = {"t": "Edit", "id": 22, "text": "*hi*", "message": "M1",
+;         "bodyType": "text/markdown"}
+; Keys: t, id, text, message, bodyType (4 < 7 < 8 octets).
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+64 45 64 69 74                      ; "Edit"
+62 69 64                            ; "id"
+16                                  ; 22
+64 74 65 78 74                      ; "text"
+64 2a 68 69 2a                      ; "*hi*"
+67 6d 65 73 73 61 67 65             ; "message" (7)
+62 4d 31                            ; "M1"
+68 62 6f 64 79 54 79 70 65          ; "bodyType" (8)
+6d 74 65 78 74 2f 6d 61 72 6b 64 6f 77 6e  ; "text/markdown" (13)

@@ -1,0 +1,39 @@
+# PROVENANCE: front-end protocol v1 fixtures for requests the C library
+# sends that step 1's fixtures do not cover (bead mimid-wmdj.1.8)
+#
+# Source: hand-encoded on 2026-12-04 from the CDDL of
+# docs/design/agent-frontend-protocol.md §4.3, byte by byte, with a
+# comment on each line. Nothing here was produced by the code under test
+# (clients/c) or by mimid-frontend's or mimid-live's encoder. Map keys
+# were put in the RFC 8949 §4.2.1 order by hand: shorter key first, then
+# bytewise. The ASCII of each string was looked up, not typed from
+# memory; the lookup printed hex and nothing else.
+#
+# Format: hex digits, whitespace ignored, ';' starts a comment (step 1's
+# format, crates/mimid-frontend/tests/fixtures/PROVENANCE).
+#
+# Cross-checks:
+# - ../oracle/cbor2_check.py, a copy of step 1's
+#   crates/mimid-frontend/tests/oracle/cbor2_check.py (same SHA-256),
+#   decodes each file with Python cbor2 6.3.0 under CPython 3.12.3 and
+#   requires cbor2.dumps(value, canonical=True) to give the same bytes.
+#   ../oracle/cbor2_check.out is its unmodified output, every file "ok".
+#   Regenerate: python3 -I ../oracle/cbor2_check.py > ../oracle/cbor2_check.out
+#   with an interpreter that has cbor2 (here a venv outside the
+#   repository).
+# - tests/fixtures.rs requires mimid-frontend's decoder to read each file
+#   as a request and its encoder to give the same bytes back; then the C
+#   decoder to read it as the Rust one does, and the C library to build
+#   the same frame through its API (clients/c/tests/mfe_tool.c `build`).
+#
+# SHA-256:
+#   6524bd061b7be1d24c44723d8a1c856118288f047d0be35364728ad95caec78b  blob-get.hex
+#   e7e8dd7cf7d5f6ddd0b010d493c14c6853e73c2194aa814fb5836d6dcc2585a5  create-room.hex
+#   67928464a35acc50fa3c39df4127e5d936938f3e19e5c0a0ef96796323cdeb8e  edit.hex
+#   1b781dda065ba764e1d0f841433cb4866ce734004f28d9f0fa48014a3cb02e9d  mark-read.hex
+#   134c9f4b7d451c04f3bb11296214032c7b5ed7a3d50e920be3f5ed487a5b02a6  open-direct.hex
+#   8b113e000e1f6a664e17aee43d835020e98575cea3b513a68cb511293cea8515  react.hex
+#   3355905c050e90c16473283f8d1cdd65086d531ed1d8a4d8908a002016612bcc  scram-finish.hex
+#   f72f6d76ff223000a5e64e6f323ffeda71727371d82be12f30249de249c90cba  set-read-position.hex
+#   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
+#   3e91ff9dc4bd55a0aa6d95ca93b718220e73a117e0c63e956c19a0e224176d2b  oracle/cbor2_check.out
