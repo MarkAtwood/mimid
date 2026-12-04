@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.288",
+  "title": "Draft idea: draft-atwood-mimi-room-directory, a provider's list of discoverable rooms and a room search request",
+  "description": "Mark 2026-12-04. Extension to protocol-07: a provider publishes its discoverable rooms (room-policy §5 discoverable true; open-join or join-code rooms) through a new entry in the /.well-known/mimi-protocol-directory document, and answers a room search request (by name, topic, member count bands), authenticated provider to provider like the other requests, rate limited, and privacy-reviewed (what listing a room reveals; a requester's searches leak interest to the provider). mimid's hub serves its own; the agent merges results into the local room catalogue (bead of the same date). Same playbook as the other atwood drafts (WG contribution approach: offer implementation experience). Write a design note and a draft outline first; no upstream send without Mark's OK.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T18:24:13.459476398Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T18:24:13.459476398Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.288",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T18:24:13.516656113Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

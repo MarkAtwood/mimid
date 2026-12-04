@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.287",
+  "title": "Front-end protocol C library: TinyCBOR writes, a strict reader of its own reads",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-wmdj.1.8 (plan step 6); decision mimid-1wgh.271 (D11) chose vendored TinyCBOR for the C library at clients/c/. Brief for step 6: the C library decodes strictly, matching the Rust decoder's refusals (mimid_live::cbor, then mimid-frontend's message rules).\n\nCompeting readings:\n(a) Read with TinyCBOR's parser and validator (cbor_value_validate with the canonical-format flags). TinyCBOR's parser does not report a non-shortest head while it parses, and its validator walks the whole item first with its own order of checks and its own recursion limit (compile-time CBOR_PARSER_MAX_RECURSIONS), so a frame with two faults, or one past the nesting limit, can be refused for a different reason than Rust gives, and a frame Rust refuses as truncated (a count larger than the bytes left) is reached by a different route.\n(b) TinyCBOR (v7.1, MIT) for everything written (every frame the library sends, the canonical re-encoding) and for its UTF-8 check (utf8_p.h get_utf8); a reader of about 250 lines of its own (clients/c/src/read.c) that follows mimid_live::cbor::decode step by step, so every refusal is the Rust one, in the Rust order.\n\nChosen: (b). The C test crate (mimid-frontend-ctest) runs step 1's hostile cases through both decoders and requires the same refusal, printed as the Rust DecodeError's Debug form, and the same request id. Cost: two CBOR readers to keep in step (Rust's and the C one) instead of one plus a library; the parser and validator files of TinyCBOR are not vendored. The library vendors only the encoder, the error strings and the UTF-8 header (clients/c/vendor/tinycbor/PROVENANCE).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T18:24:10.632479226Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T18:24:10.632479226Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.287",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T18:24:10.702340632Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

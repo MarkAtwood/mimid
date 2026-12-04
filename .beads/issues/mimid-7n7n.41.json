@@ -1,0 +1,30 @@
+{
+  "id": "mimid-7n7n.41",
+  "title": "Room catalogue: remember every room met (discoverable rooms we are in, room URIs and join links in messages, declined invites); serve it from IRC LIST and JMAP; fetch details only on request",
+  "description": "Mark 2026-12-04. room-policy-04 §5 gives rooms a discoverable flag and canOpenJoin / join codes allow joining from outside, but protocol-07 has no room search or listing (only user search, §5 and the directory document) and mimid always sets discoverable false and never reads it. Build: (1) an append-only local catalogue (Mark's rule: cache immutable/append-only state) of rooms met: rooms the user is in whose base_room_policy has discoverable true; room URIs and join links found in received message bodies; invites declined or lapsed; each with how and when it was met and what is known. (2) Serve it: IRC LIST shows catalogue rooms not joined (marked), JMAP shows them (Chat or Space listing per jmap-chat; check the drafts for a fitting object, file a jmap-chat bead if none). (3) Details (name, topic, member count via the room's GroupInfo, only for open rooms) are fetched ONLY on the user's request (opening it, LIST \u003croom\u003e), never automatically: an automatic fetch tells the room's owner the user saw the link (client-behaviours draft E14, the tracking-pixel problem). Also: let the user set discoverable true when creating a room. Design note first (docs/design/), plan for Mark before building; decision beads for the INVENTED parts.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T18:24:13.066242522Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T18:24:13.066242522Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41",
+      "depends_on_id": "mimid-7n7n",
+      "type": "parent-child",
+      "created_at": "2026-12-04T18:24:13.169129981Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-7n7n.41",
+      "depends_on_id": "mimid-1wgh.288",
+      "type": "blocks",
+      "created_at": "2026-12-04T18:24:13.682147929Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
