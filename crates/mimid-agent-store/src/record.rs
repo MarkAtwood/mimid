@@ -942,7 +942,9 @@ pub struct Message {
     pub expiry: MessageExpiry,
     /// When the user first read it, in milliseconds: kept only for a
     /// received message whose [`MessageExpiry`] counts from the read
-    /// ([`crate::Store::mark_read`]).
+    /// ([`crate::Store::mark_read`]). On this device, or with
+    /// `[self_room] share_reads` on another of the user's, at the time it
+    /// was read there ([`crate::expiry`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_at: Option<u64>,
     /// Whether the hub has it, for a message this device sent
@@ -1268,6 +1270,12 @@ pub struct SystemChat {
 }
 
 /// How far the user has read in a room.
+///
+/// Set on this device by its front ends ([`crate::Store::set_read_position`]),
+/// and with `[self_room] share_reads` also moved forward by a read made
+/// on another of the user's devices, which never moves it back
+/// (docs/design/self-room.md §2.1, §5.2; [`crate::self_state::apply`]).
+/// Without it, each device has its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadPosition {

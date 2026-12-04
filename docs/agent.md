@@ -57,7 +57,7 @@ With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path and not a `[did_webvh]` log file, each of which the agent re-reads on its own schedule. So a setting it does not name did not change.
 
@@ -296,6 +296,25 @@ A device that does not trust the authority yet cannot open that page over TLS, w
 Per-device steps are on the page: on iOS, install the profile and then turn it on in Certificate Trust Settings (it is not trusted until that second step); on Android, install the `.crt` and accept the warning, though Goguma and Conversations do not need it; on a computer, add the `.crt` to the system store or point the client at it.
 
 There is no revocation: a certificate expires rather than being revoked.
+
+### `[self_room]`
+
+Shares what you set about people across your own devices: whom you block, and the names you give your contacts (docs/design/self-room.md). Each device that has it on makes or joins one private room on your server whose only members are your own devices, and tells the others in it, end-to-end encrypted, what you changed. A block set on the laptop then reaches the phone, which drops that person's messages from when the block arrives there; a contact renamed on one device is renamed on all. Your server sees that you have such a room, which of your devices are in it, and when each change is sent and how large it is, not what it says. Both keys are read at start; a change needs a restart.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Whether this device makes, joins and reads the self room. |
+| `share_reads` | boolean | `false` | Whether this device also sends what you have read, and takes what you read on your other devices. Needs `enabled`. |
+
+**The self room is hidden.** Neither JMAP Chat nor IRC shows it: it is not a conversation. A block or a name that arrives from another device shows in both front ends as if you had made it here (a JMAP `ChatContact`'s `blocked` and `displayName`; on IRC, the nick's `display-name` metadata, and the blocked person's messages not arriving). Another vendor's client on the same account may list it as an empty conversation.
+
+**What `enabled = true` does the first time.** The device sends, as ordinary changes, the blocks and named contacts it already holds: every blocked user (a user you blocked and then forgot included), every contact with a name you gave, and with `share_reads` how far you have read in each room. It never sends an unblock or a forget, so turning it on cannot undo a block made on another device. The result is the union of every device's blocks, and for a contact named differently on two devices, the name of the device switched on last. The device whose name was replaced says so once in the system Chat (the `*mimid` service on IRC). It happens once per device (decisions mimid-1wgh.238, mimid-1wgh.255, mimid-1wgh.256).
+
+**A new device** starts with nothing and is sent the current state by one of your other devices within about 30 seconds of seeing it join, or when that device next comes online. With no other device online it waits; the state is in no other place (no backup). Each of your devices says once when it first sees a new device of yours, in the room where it saw it, with how many devices you have, so a device you did not add stands out.
+
+**`share_reads` and what it costs.** It is off by default because every shared read is a message your server sees, and its timing tells the server you have just read something, and which room if it was busy (decision mimid-1wgh.226). On, reads wait until two minutes after the last one and go together, padded to one size, so the server learns only that you read something in about the last two minutes. Off, a message that deletes itself when read (view-once, or delete some time after reading) is read on each device separately: read on the phone, it stays on the laptop until you read it there too (decision mimid-1wgh.225 applies only between devices that both share reads). Blocks and names are shared whatever it says.
+
+**Turning it off again** stops this device sending and taking changes; the self room stays hidden and what arrives in it is dropped. Turned on again after it dropped something, the device asks the others for the current state (decisions mimid-1wgh.245, mimid-1wgh.250).
 
 ### `[telemetry]`
 

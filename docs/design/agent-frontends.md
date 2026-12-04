@@ -76,7 +76,10 @@ the agent's whole plaintext layer, written in JMAP terms.
   (backend.rs:837-858).
 - **Read positions and local state.** ReadPosition and ChatContact writes,
   `readAt`, `privateMetadata` and Message destroy are local
-  (backend.rs:716-718, backend.rs:859-867).
+  (backend.rs:716-718, backend.rs:859-867). Since the self room
+  (docs/design/self-room.md; bead mimid-7n7n.23), a ChatContact's
+  `blocked` and `displayName` and, with `[self_room] share_reads`, a
+  read position go to the user's other devices: see §7.42.
 
 The JMAP-only parts are small: the `ChatStore` hooks and their error
 mapping (backend.rs:654-702, backend.rs:749-876), the restrictions
@@ -3288,6 +3291,22 @@ Added on 2026-11-20:
       implemented for one value each, a call and `text/plain`, and
       refused away from it by a check on the value rather than by the
       sweep.
+    - **Across the user's own devices (bead mimid-7n7n.23).** "Local"
+      above means no peer learns of a block. The user's own devices do:
+      with `[self_room] enabled`, `Store::block_person`,
+      `rename_person`, `add_person` and `forget_person` each queue an
+      operation for the self room, and every other device of the user's
+      that has it on applies it through the same store methods, so a
+      block or a name set on another device reaches both front ends as
+      if it were set here: `PersonChanged` and the rest of the usual
+      changes, a ChatContact's `blocked` and `displayName`, an IRC
+      nick's `display-name` metadata (docs/design/self-room.md §5.3).
+      Read positions follow only with `[self_room] share_reads`. The
+      self room itself is hidden from both front ends: the store makes
+      no Room record for it, so JMAP has no Chat and IRC no channel
+      for it (self-room.md §4.1; mimid-agent `tests/self_room.rs`).
+      Each device drops a blocked sender's messages from when the block
+      reaches it; what it stored before stays.
     - Tests: mimid-agent-store `tests/groundwork.rs`
       `a_blocked_persons_message_is_dropped_on_receive` (the drop bounded
       on `SyncReport::blocked`, the room and the earlier message kept,

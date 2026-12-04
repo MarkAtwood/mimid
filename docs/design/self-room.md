@@ -1,9 +1,15 @@
 # The self room: user-level state shared across a user's own devices
 
-Design note, 2026-12-02, for bead mimid-7n7n.23. Nothing here is built.
-Mark approved building phase 1 (§2.1) on 2026-12-03; phase 2 (§2.2)
-needs its own approval. The numbered build plan is in the bead's design
-field for Mark's approval, and no sub-issue is filed until he gives it.
+Design note, 2026-12-02, for bead mimid-7n7n.23. Mark approved building
+phase 1 (§2.1) on 2026-12-03, and it is built: plan steps 1 to 12 of the
+bead's design field, as beads mimid-7n7n.23.1 to mimid-7n7n.23.12, with
+the fixes .23.13 to .23.17; .23.18 is being built. Each section says what is built, in which
+bead, and where its readings are recorded. Phase 2 (§2.2) needs its own
+approval and is not built.
+
+Code is cited by file and item name rather than by line, so that the
+citations survive edits; where a line number is given it is of main at
+`cc9c252a`.
 
 Mark's direction (2026-12-02): a private "self room" whose only members
 are the user's own devices, carrying user-level settings (blocks,
@@ -14,7 +20,7 @@ Sources read:
 
 | Source | Version, sections |
 |---|---|
-| mimid | main at `b58c7e6f` |
+| mimid | main at `b58c7e6f` (the design); main at `cc9c252a` (the citations, bead mimid-7n7n.23.12) |
 | draft-ietf-mimi-protocol | -07: §3.1, §3.6, §4.2, §4.3.1, §5.4, §6 |
 | draft-ietf-mimi-room-policy | -04: §5, §6.6, §7.2, §8.1.1, §8.1.2 |
 | draft-ietf-mimi-content | -10: §3.3, §3.4, §4.1, §4.3, §4.4, §5.8, §7.2, §8.2.2 |
@@ -32,23 +38,25 @@ Values marked INVENTED come from this note, not from any spec.
 ## 1. Purpose
 
 Each of a user's devices runs its own agent and its own store
-(`mimid.sqlite`). Every choice the user makes in a front end lands in
-that device's store and nowhere else. mimid-7n7n.8 §2(c) found what this
-costs:
+(`mimid.sqlite`). Before the self room, every choice the user made in a
+front end landed in that device's store and nowhere else, and that is
+still so with `[self_room] enabled` false. mimid-7n7n.8 §2(c) found what
+this costs:
 
 - A block set on the laptop does not stop the blocked person's messages
-  reaching the phone's store. `Person::blocked` is "Local and one-sided"
-  (crates/mimid-agent-store/src/record.rs:738-750), and the check that
-  drops a blocked sender's message reads only this device's records
-  (crates/mimid-agent-store/src/sync.rs:1295;
-  crates/mimid-agent-store/src/state.rs:451-456).
-- A contact's name is "set locally" (record.rs:701-703), so the phone and
-  the laptop can know the same person by different names.
+  reaching the phone's store. `Person::blocked` was documented as "Local
+  and one-sided" (crates/mimid-agent-store/src/record.rs), and the check
+  that drops a blocked sender's message reads only this device's records
+  (`store_message` in crates/mimid-agent-store/src/sync.rs;
+  `State::is_blocked` in crates/mimid-agent-store/src/state.rs).
+- A contact's name was "set locally" (`Person::display_name`), so the
+  phone and the laptop can know the same person by different names.
 - Read positions are per device (`Store::set_read_position`,
-  crates/mimid-agent-store/src/action.rs:1810-1856). A burn-on-read or
+  crates/mimid-agent-store/src/action.rs). A burn-on-read or
   read-relative message read on the phone stays on the laptop until it
-  is read there too (crates/mimid-agent-store/src/expiry.rs:15-22,
-  `Store::mark_read` at expiry.rs:421-439).
+  is read there too (crates/mimid-agent-store/src/expiry.rs, the module
+  documentation's "The read"; `Store::mark_read`). Read sharing, off by
+  default, is what changes this (§2.4, §7.2).
 
 WhatsApp and Signal both sync this kind of state end to end encrypted
 (mimid-7n7n.8 §1). MIMI defines no channel for it. The self room is
@@ -68,15 +76,15 @@ action.rs, and the front-end state that sits next to them.
 
 | State | Where it is now | Shared key | Merge (§5) |
 |---|---|---|---|
-| Block | `Person::blocked`, record.rs:738-750; `Store::block_person`, action.rs:1784-1797 | user URI, normalized | LWW register; unblock is the `false` value, kept as a tombstone |
-| Contact and its name | `Person` existence and `Person::display_name`, record.rs:696-703; `add_person`, `rename_person`, `forget_person`, action.rs:1747-1803 | user URI, normalized | LWW register; forget is the "absent" value, kept as a tombstone |
-| Read position | `ReadPosition`, record.rs:781-797; `set_read_position`, action.rs:1810-1856; `Message::read_at`, record.rs:590-594 | room URI | Maximum by the read message's position in its room; never moves back |
+| Block | `Person::blocked`, record.rs; `Store::block_person`, action.rs | user URI, normalized | LWW register; unblock is the `false` value, kept as a tombstone |
+| Contact and its name | `Person` existence and `Person::display_name`, record.rs; `add_person`, `rename_person`, `forget_person`, action.rs | user URI, normalized | LWW register; forget is the "absent" value, kept as a tombstone |
+| Read position | `ReadPosition`, record.rs; `set_read_position`, action.rs; `Message::read_at`, record.rs | room URI | Maximum by the read message's position in its room; never moves back |
 
 Front ends reach these through existing Store methods: JMAP
 `ChatContact/set` calls `rename_person`, `block_person` and
-`set_read_position` (crates/mimid-agent-jmap/src/backend.rs:768-780);
-IRC's read marker calls `set_read_position`
-(crates/mimid-agent-irc/src/markread.rs:128). So neither front end needs
+`set_read_position` (crates/mimid-agent-jmap/src/backend.rs, the
+`ChatContact` and `ReadPosition` updates); IRC's read marker calls
+`set_read_position` (crates/mimid-agent-irc/src/markread.rs). So neither front end needs
 to change to send: the Store methods are where an operation is queued.
 Receiving needed one change: the JMAP front end wrote a ChatContact's
 `displayName` and `blocked` only when it made the contact, and now
@@ -98,20 +106,25 @@ lifts it (readings: decision mimid-1wgh.252). Decision mimid-1wgh.248
 item 6, which let a forget clear the block, is overruled.
 
 Read positions name the message by its MIMI MessageId
-(mimi-content-10 §3.3; `Message::mimi_id`, record.rs:512-515) and its
+(mimi-content-10 §3.3; `Message::mimi_id`, record.rs) and its
 hub `accepted_at` (§3.4), never by store key. Store keys are ULIDs that
-each store mints for itself (record.rs:3-9), so they mean nothing on
+each store mints for itself (record.rs, module documentation), so they mean nothing on
 another device. A notice has no MessageId; a read position that ends on
 one is sent as the last message before it that has one.
+
+Built: blocks and contacts in bead mimid-7n7n.23.7 (`c890d0ec`), the
+block that outlives a forget in bead mimid-7n7n.23.13 (`db577a7e`), and
+read positions in bead mimid-7n7n.23.9 (merged in `77df02b6`), sent and applied
+only with `[self_room] share_reads` (§7.2).
 
 ### 2.2 Shared later (phase 2, its own approval)
 
 | State | Where it is now | Why later |
 |---|---|---|
-| Delete for me | `mark_deleted`, `delete_message`, action.rs:1547-1576 | Keyed by MessageId; easy, but the tombstone set grows with every deleted message, so it needs the GC rule of §5.4 working first |
-| Hide a one-to-one room | `hide_room`, action.rs:977; `Tombstone::HiddenRoom`, record.rs:836-845 | Keyed by room URI and `after`; same shape as delete-for-me |
-| Pinned SCIDs | `pinned_scids`, crates/mimid-agent-core/src/state.rs:262-266 | Trust-on-first-use pins differ per device today: the phone can first see a contact after an identity change the laptop would flag. Sharing them closes that, but a pin arriving from the self room that disagrees with a local pin is an identity notice, not a merge, and that wants its own decision |
-| Mute, pinned messages | JMAP `muted`, `muteUntil`, `pinnedMessageIds`, crates/mimid-agent-jmap/src/writable.rs:149-179, kept in the Chat's `ext["jmap"]` | The store never reads `ext` (record.rs:11-13). Sharing them first means making them store fields that both front ends see |
+| Delete for me | `mark_deleted`, `delete_message`, action.rs | Keyed by MessageId; easy, but the tombstone set grows with every deleted message, so it needs the GC rule of §5.4 working first |
+| Hide a one-to-one room | `hide_room`, action.rs; `Tombstone::HiddenRoom`, record.rs | Keyed by room URI and `after`; same shape as delete-for-me |
+| Pinned SCIDs | `pinned_scids`, crates/mimid-agent-core/src/state.rs | Trust-on-first-use pins differ per device today: the phone can first see a contact after an identity change the laptop would flag. Sharing them closes that, but a pin arriving from the self room that disagrees with a local pin is an identity notice, not a merge, and that wants its own decision |
+| Mute, pinned messages | JMAP `muted`, `muteUntil`, `pinnedMessageIds`, crates/mimid-agent-jmap/src/writable.rs, kept in the Chat's `ext["jmap"]` | The store never reads `ext` (record.rs, module documentation). Sharing them first means making them store fields that both front ends see |
 
 ### 2.3 Per device, and why
 
@@ -120,13 +133,13 @@ one is sent as the last message before it that has one.
 | MLS state, journal position, outbox, KeyPackages | mimi-mls store; agent-frontends.md §3 | Bound to this device's keys |
 | Credentials: app passwords, the agent token | crates/mimid-agent-store/src/credentials.rs | Secrets of this device's local listeners. Sharing them would let one stolen device log in on every other |
 | Room and Message records, notices, kept franks, blobs | record.rs | Each device projects them from MLS. History is not shared (decision mimid-1wgh.19) |
-| `Person::did`, `did_changed_at`, `clients` | record.rs:704-735 | Projections of MLS state that each device computes |
-| `Room::message_expiry_seconds` | record.rs:142-148 | A local retention policy, "Not sent to anyone". A phone may reasonably keep less than a desktop. Listed in §11 |
-| Ban reason and expiry | record.rs:769-774 | The ban itself is room state, already shared through MLS. Its local note is low value. Listed in §11 |
-| Invite policy | `InvitePolicy`, sync.rs:140-151; daemon config | Operator configuration of this daemon |
-| Consent | `Store::allow`, `deny`, `consents`, action.rs:1872-1905 | Already user-level: the provider keeps it, and every device lists the same records |
+| `Person::did`, `did_changed_at`, `clients` | record.rs | Projections of MLS state that each device computes |
+| `Room::message_expiry_seconds` | record.rs | A local retention policy, "Not sent to anyone". A phone may reasonably keep less than a desktop. Listed in §11 |
+| Ban reason and expiry | `Ban::reason`, `Ban::expires_at`, record.rs | The ban itself is room state, already shared through MLS. Its local note is low value. Listed in §11 |
+| Invite policy | `InvitePolicy`, sync.rs; daemon config | Operator configuration of this daemon |
+| Consent | `Store::allow`, `deny`, `consents`, action.rs | Already user-level: the provider keeps it, and every device lists the same records |
 | Room acceptance | `SetChatAccepted`, binary-live-stream.md §8.3; decision mimid-1wgh.63 | Already user-level, on the provider |
-| Front-end `ext`: IRC nicks and channel names, JMAP ids | record.rs:11-13 | Each front end's projection on each device |
+| Front-end `ext`: IRC nicks and channel names, JMAP ids | record.rs, module documentation | Each front end's projection on each device |
 
 ### 2.4 Read positions against burn-on-read
 
@@ -135,7 +148,8 @@ behaviour the spec describes. mimi-content-10 §4.1 says a relative
 `expires` counts from when "the receiving client reads the message", and
 §5.8 says the message "is automatically deleted by the receiving
 clients". The literal reading is per client, which is what mimid does
-now (expiry.rs:15-22).
+with read sharing off (expiry.rs, the module documentation's "The
+read").
 
 With read positions shared, a message read on the phone is read on the
 laptop too: the laptop's store marks it read at the phone's read time
@@ -181,7 +195,8 @@ take the only fixed-membership room the set {user} may have. That room
 belongs to a user-visible "note to self" chat, which mimid may want and
 which another client of the same account may already have made. mimid's
 hub enforces the rule only when a Commit gives a room its participants
-(crates/mimid-server/src/hub/update.rs:460-490, 768-783; decision
+(`fixed_rooms_elsewhere` and `participant_set` in
+crates/mimid-server/src/hub/update.rs; decision
 mimid-1wgh.89). A one-user room never has such a Commit, so mimid's own
 hub would not notice the conflict, but another hub might.
 
@@ -206,7 +221,7 @@ anyway:
 | `max_clients` | none | The provider already limits devices |
 | `max_users` | 1 | §3.1 |
 | `pseudonyms_allowed` | false | |
-| `persistent_room` | true | As every mimid room (crates/mimid-agent-core/src/agent.rs:6090-6100) |
+| `persistent_room` | true | As every mimid room (`default_base_policy`, crates/mimid-agent-core/src/agent.rs) |
 | `discoverable` | false | |
 
 `roles_list` (room-policy-04 §3): role 1 "banned" with no capabilities,
@@ -219,8 +234,9 @@ No `room_metadata`: no name, subject or avatar for the hub to read. No
 policy component: §4.5 covers new devices.
 
 The shape is close to the one-to-one room's (`direct_base_policy` and
-`direct_roles`, agent.rs:6090-6140). It would be a new `HostOptions`
-case beside `direct`.
+`direct_roles`, agent.rs). It is a new `HostOptions` case beside
+`direct`: `HostOptions::self_room` (bead mimid-7n7n.23.5; decision
+mimid-1wgh.230).
 
 ### 3.4 Marker component
 
@@ -240,9 +256,11 @@ struct {
 Component id **0xF023**, `MIMID_SELF_ROOM`, in the private-use range
 0x8000 to 0xFFFF (decision mimid-1wgh.229, which also records the four
 conditions below). It is clear of mimid's other private-use ids: 0xF013
-(`did_webvh_heads`, crates/mls-didwebvh/src/config.rs:44-51), 0xF020
-(`unverified_abusive_messages`) and 0xF021 (`media_keys`)
-(crates/mimi-protocol/src/lib.rs:252-270). Nothing outside mimid needs
+(`did_webvh_heads`, `CodePoints::DEFAULT` in
+crates/mls-didwebvh/src/config.rs), 0xF020
+(`unverified_abusive_messages`), 0xF021 (`media_keys`) and 0xF022
+(`call_room`) (`component_id` in crates/mimi-protocol/src/lib.rs, which
+now holds `MIMID_SELF_ROOM` too). Nothing outside mimid needs
 it, so unlike `media_keys` no draft asks IANA for a value.
 
 It is set once, by the creator, in the GroupContext
@@ -276,12 +294,19 @@ Under did:webvh a leaf must also carry the device's own SCID to write,
 but a leaf that does not leaves the room the self room (§8.1; decision
 mimid-1wgh.249).
 
+Built (bead mimid-7n7n.23.5, `cd796b84`; the group's own leaf list in
+bead mimid-7n7n.23.1, `017082f4`): `HostOptions::self_room` hosts the
+room with §3.3's policy and the marker, `mimid_agent_core::self_room`
+checks the four conditions, and mimi-protocol's
+`component_id::MIMID_SELF_ROOM` is the marker's id beside its codec.
+Decision mimid-1wgh.243 records how the conditions are read.
+
 ## 4. Lifecycle
 
 ### 4.1 Creating it
 
 A device creates the self room when it has finished a pass of
-`Agent::join_own_rooms` (crates/mimid-agent-core/src/agent.rs:2314) in
+`Agent::join_own_rooms` (crates/mimid-agent-core/src/agent.rs:2809) in
 which no room failed, and it holds no self room afterwards. Requiring a
 clean pass keeps a device whose join of the existing self room failed
 for a transient reason (pending proposals, decision mimid-1wgh.61 item
@@ -290,12 +315,13 @@ for a transient reason (pending proposals, decision mimid-1wgh.61 item
 Creation is an ordinary `CreateRoom` (binary-live-stream.md §8.4) with a
 random room ID (condition 5 requires one), then `SetChatAccepted` true
 (§8.3), so that the user's other devices' `join_own_rooms` finds it
-(decision mimid-1wgh.63; crates/mimid-agent-core/src/lib.rs:91-100).
+(decision mimid-1wgh.63; crates/mimid-agent-core/src/lib.rs, the
+`# Limitations` entry on `Agent::join_own_rooms`).
 
 The store makes no Room record for the self room. No front end shows it:
 it is not a conversation.
 
-Built (bead mimid-7n7n.23.6) in `Agent::join_known_own_rooms`, with
+Built (bead mimid-7n7n.23.6, `a3e216f3`) in `Agent::join_known_own_rooms`, with
 `[self_room] enabled`. The acceptance is recorded by the device's next
 pass, as for every room it makes, not right after `CreateRoom`; what
 counts as a clean pass, and the rest of the step's readings, are
@@ -317,6 +343,9 @@ leaf when the GroupInfo's GroupContext requires it (§3.4), since the
 device's KeyPackages do not (decision mimid-1wgh.246 item 3). The
 routing is mimid-agent-store's `self_state::receive`.
 
+Built (bead mimid-7n7n.23.6, `a3e216f3`), tested in
+crates/mimid-agent-core/tests/self_room.rs.
+
 ### 4.3 Two self rooms
 
 Two devices that start at the same time on a fresh account can each
@@ -329,7 +358,7 @@ idempotent (§5), and both rooms are on the same hub, so their
 `accepted_at` values compare. Every device reaches the same state
 whichever room it saw first.
 
-Built (bead mimid-7n7n.23.8) in mimid-agent-store's
+Built (bead mimid-7n7n.23.8, `5df35efb`) in mimid-agent-store's
 `self_state::snapshot` and `Agent::abandon_self_room`. No Commit is sent
 to leave the other room: every device leaves it the same way. A device
 only in the other room still joins the kept one, an accepted Chat, and
@@ -337,7 +366,8 @@ then does the same. The rest of the readings, among them that the
 snapshot goes first and the room is left only once the agent's outbox
 holds nothing for it, are decision mimid-1wgh.250 item 6.
 
-Two races made the rooms not converge (bead mimid-7n7n.23.16; decision
+Two races made the rooms not converge (bead mimid-7n7n.23.16, fixed in
+`9b5536b4`; decision
 mimid-1wgh.253). A device's op sent into the other room before it
 joined the kept one comes back after the snapshot that folded the
 rooms, and so is in no room the other devices read: an entry merged
@@ -349,11 +379,15 @@ cancels only if it holds everything the receiver holds (§4.5).
 
 ### 4.4 Losing a device
 
-`Store::forget_device` (action.rs:1972-1986) removes the lost device's
+`Store::forget_device` (action.rs) removes the lost device's
 leaves from every room this device shares with it. The self room is one
 of them, so a lost phone stops receiving the user's settings as soon as
 the Remove is committed. Until then it can still read and write them,
 just as it can still read every other room.
+
+Nothing was built for this: crates/mimid-agent-core/tests/self_room.rs
+`a_forgotten_device_leaves_the_self_room` shows it (bead
+mimid-7n7n.23.6).
 
 ### 4.5 A new device's state: snapshots
 
@@ -384,7 +418,7 @@ cannot follow the group and rejoins by external Commit
 (binary-live-stream.md §6.6). It is then a new device for this purpose,
 with one difference covered in §5.4.
 
-Built (bead mimid-7n7n.23.8) in mimid-agent-store's
+Built (bead mimid-7n7n.23.8, `5df35efb`) in mimid-agent-store's
 `self_state::snapshot`, with these readings (decision mimid-1wgh.250):
 
 - A new leaf is an HPKE encryption key, among the self room's leaves
@@ -405,7 +439,7 @@ Built (bead mimid-7n7n.23.8) in mimid-agent-store's
   something, such as a device new in the kept room after two self rooms
   (§4.3).
 - A snapshot of several messages is judged on what its messages carried
-  together (bead mimid-7n7n.23.17; decision mimid-1wgh.257). Its series
+  together (bead mimid-7n7n.23.17, `115770b0`; decision mimid-1wgh.257). Its series
   is one sending leaf's snapshot messages in one self room since the
   last Commit there; a message whose first key is not after the
   series' last starts a new one, since a sender writes in key order.
@@ -469,7 +503,8 @@ That `accepted_at` strictly increases within a room is a property of
 the hub, not of the merge: the merge compares versions as given. The
 hub stamps each event with the later of its clock and one millisecond
 after the room's last stamp (decision mimid-1wgh.244, reading B), so
-the stamps keep hub order across a wall-clock step (bug mimid-7n7n.35)
+the stamps keep hub order across a wall-clock step (bug mimid-7n7n.35,
+fixed in `4bf83a32`)
 and two events in the same millisecond still get different stamps. A
 room taking more than one event a millisecond runs ahead of the wall
 clock until it slows. The room's last stamp is stored with the room and
@@ -484,7 +519,7 @@ survives a restart and retention (§11 item 2).
 | `read/<room URI>` | (message `accepted_at`, MessageId, read time) | Maximum by (`accepted_at`, MessageId) of the read message. The read time travels with it and is not compared |
 
 User URIs are compared normalized, as `State::is_blocked` already does
-(state.rs:451-456).
+(state.rs).
 
 `false` and "absent" are the tombstones. They exist so that a snapshot
 holding an older `true` cannot bring a block back. The read register
@@ -515,12 +550,12 @@ store does today, and a burn-on-read message cannot be unread anyway.
   (binary-live-stream.md §6.3). So every device processes a block op at
   the same point relative to other rooms' messages, and drops the same
   later messages. Messages it stored earlier stay, as `block_person`
-  says now (action.rs:1776-1782).
+  says (`Store::block_person`, action.rs).
 - A read high-water mark moves every local `ReadPosition` of the room
   that is behind it forward and marks messages up to it read, at the
   carried read time. Messages not yet stored are read on arrival (§2.4).
 
-Built in step 7 (bead mimid-7n7n.23.7): the queue is
+Built in step 7 (bead mimid-7n7n.23.7, `c890d0ec`): the queue is
 crates/mimid-agent-store/src/self_state/queue.rs, the applying
 self_state/apply.rs, and the read on arrival is in sync.rs's
 `store_message`. Decision mimid-1wgh.248 records the readings this
@@ -529,7 +564,7 @@ the queue kept with the records and sent after each sync round's
 delivery, and read ops neither sent nor merged until `share_reads`
 (step 9). Its reading of a forgotten person's block (item 6) is
 overruled by decision mimid-1wgh.251 (§2.1), built in bead
-mimid-7n7n.23.13.
+mimid-7n7n.23.13 (`db577a7e`).
 
 ### 5.4 Tombstone retention
 
@@ -578,6 +613,10 @@ for block and contact, the version, then the value; for a read
 register, the read message's position, then the earliest read time,
 then the version. Of several ops for one key in one Ops message, the
 last is the one merged (decision mimid-1wgh.242).
+
+Built (bead mimid-7n7n.23.4, `5e6cc48c`). The eviction watermark's
+travel in a snapshot and the horizon discard on a rejoin came with the
+snapshots (bead mimid-7n7n.23.8, `5df35efb`).
 
 ### 5.5 Unknown entries
 
@@ -636,7 +675,8 @@ part (§4.4):
 
 Using the mimi-content container gives each operation a MessageId
 (§3.3), which §5.1 needs, and lets it go through the existing
-`send_content` path (crates/mimid-agent-core/src/agent.rs:3383) and the
+`send_content` path (`Agent::send_content`,
+crates/mimid-agent-core/src/agent.rs) and the
 outbox unchanged.
 
 The payload, in CDDL. All INVENTED, NOT FROM SPEC (decision
@@ -697,15 +737,23 @@ The snapshot's optional `watermark` is the eviction watermark of
 decision mimid-1wgh.239 (§5.4), placed by decision mimid-1wgh.241, and
 sent in a snapshot's last message (decision mimid-1wgh.250 item 4).
 
+Built (bead mimid-7n7n.23.3, `90e8eb28`), with the fixtures and their
+`PROVENANCE` in crates/mimid-agent-store/tests/fixtures/self_state/.
+
 ### 6.3 Where operations are accepted
 
 Only from the room §3.4 recognizes, only from a leaf that names the
 user, and under did:webvh only from a leaf that carries this device's
 SCID (§8.1). The same body in any other room is an ordinary message
 whose body this device cannot render, and the store skips it as it
-skips any message with neither text nor attachments
-(crates/mimid-agent-jmap/src/lib.rs:255-259). A peer who sends one in a
+skips any message with neither text nor attachments nor a call
+(`store_message` in crates/mimid-agent-store/src/sync.rs, listed in
+`SyncReport::skipped`). A peer who sends one in a
 shared room changes nothing.
+
+Built (beads mimid-7n7n.23.6 and .23.10): `self_state::receive` takes a
+message for the self-state code only from the room §3.4 recognizes, and
+only under `leaf_may_write` (§8.1).
 
 ## 7. What the hub and the provider learn
 
@@ -734,8 +782,8 @@ service records are encrypted. The self room is in the second class.
 ### 7.2 Read positions leak when the user reads
 
 Timing is the real exposure. Today the provider learns nothing about
-when the user reads: mimid sends no read receipts
-(crates/mimid-agent-jmap/src/lib.rs:255-259). With read sharing, each
+when the user reads: mimid sends no read receipts (crates/mimid-agent-jmap/src/lib.rs,
+`# Limitations`: "Message status reports ... are neither sent nor read"). With read sharing, each
 read sends a message. A read that follows a message in a busy room by a
 second tells the provider which room was read.
 
@@ -761,7 +809,7 @@ who turns it on, the build plan has these mitigations:
 What is left with sharing on: the provider learns that the user read
 something in roughly the last two minutes.
 
-Built (bead mimid-7n7n.23.9), with the readings of decision
+Built (bead mimid-7n7n.23.9, merged in `77df02b6`), with the readings of decision
 mimid-1wgh.254:
 
 - **The option.** `[self_room] share_reads` in mimid-agent's
@@ -812,13 +860,13 @@ Under did:webvh, each of the user's devices holds a credential whose
 DID log authorizes its key (mimid-7n7n.8 §1; mls-didwebvh's group
 rules). In the self room, a device requires every leaf to present a
 did_webvh credential with its own SCID
-(`Agent::did_webvh_scid`, crates/mimid-agent-core/src/agent.rs:1077-1079).
+(`Agent::did_webvh_scid`, crates/mimid-agent-core/src/agent.rs).
 A leaf that does not (a BasicCredential leaf naming the user, or another
 SCID) may not write: operations from it are ignored, and the device
 raises the downgrade notice it already raises for a contact, naming the
 user's own account.
 
-Built (bead mimid-7n7n.23.10; decision mimid-1wgh.249, which reconciles
+Built (bead mimid-7n7n.23.10, `a545a16c`; decision mimid-1wgh.249, which reconciles
 this section with decision mimid-1wgh.243 item 5). Such a leaf does not
 make the room fail §3.4: the room stays the self room, hidden, and keeps
 taking operations from the user's other leaves. Had it failed §3.4, the
@@ -836,7 +884,8 @@ they do a contact's. Removing it is the user's, with `forget-device`,
 which the notice names.
 
 While such a leaf is in the room, the device also sends nothing there
-(Mark 2026-12-03, decision mimid-1wgh.249 A; bead mimid-7n7n.23.14), so
+(Mark 2026-12-03, decision mimid-1wgh.249 A; bead mimid-7n7n.23.14,
+`0217157b`), so
 the leaf reads none of the device's changes made meanwhile. The user's
 changes stay queued in `State::self_state_queue` (§6.2), and a snapshot
 that falls due (§4.5) stays due; both go at the first sync round after
@@ -918,9 +967,12 @@ their carrying message. The result:
 Until the build is switched on (`[self_room] enabled`, INVENTED,
 default false until the plan's last step), nothing changes for anyone.
 Mark chose (decision mimid-1wgh.237, A) that it defaults to true once
-step 12's acceptance passes; step 11 leaves it false.
+step 12's acceptance passes; step 11 leaves it false. Step 12's
+acceptance ran (bead mimid-7n7n.23.12; §10.1), and the default changes
+in that bead's last commit, after bead mimid-7n7n.23.18 (decision
+mimid-1wgh.258) has landed.
 
-**Built** (bead mimid-7n7n.23.11; `mimid-agent-store`'s
+**Built** (bead mimid-7n7n.23.11, `068f6f67`; `mimid-agent-store`'s
 `self_state::migrate`). Decision mimid-1wgh.255 records the readings
 below, mimid-1wgh.256 the notice; neither is reviewed by Mark.
 
@@ -1016,6 +1068,57 @@ an operation from a leaf §3.4 item 4 rejects.
 self-state operations never reach `tracing` output (AGENTS.md: secrets
 never reach logs; these are personal data of the same kind).
 
+### 10.1 Where each is tested
+
+Bead mimid-7n7n.23.12 checked the plan above against the tests on main
+at `cc9c252a` and ran them all with `[self_room] enabled` true. The
+store-level tests (crates/mimid-agent-store/tests/self_state_*.rs,
+self_room_credentials.rs) and crates/mimid-agent-core/tests/self_room.rs
+switch the self room on per device; the daemon-level ones
+(crates/mimid-agent/tests/self_room*.rs) through the configuration.
+Paths below are under crates/.
+
+| Plan item | Test |
+|---|---|
+| Codec fixtures, hand-written and `cbor2` | mimid-agent-store/tests/self_state_codec.rs, `ops_*_fixture`, `snapshot_*fixture`, `every_fixture_matches_its_recorded_sha256` |
+| Codec hostile input | self_state_codec.rs, from `message_size_at_and_past_the_limit` to `errors_do_not_carry_content` |
+| An unknown op survives decode, merge, re-encode | self_state_codec.rs `ops_unknown_fixture`; mimid-agent-store/src/self_state/merge_tests.rs `unknown_entries_survive_a_merge` |
+| Merge: permutation and duplication | merge_tests.rs `any_order_and_duplication_gives_one_state` (seeded random histories, not the proptest crate) |
+| Merge: a newer `false` beats an older `true` | merge_tests.rs `a_newer_tombstone_beats_an_older_true_from_a_snapshot` |
+| Merge: a read register never moves back | merge_tests.rs `a_read_register_never_moves_backwards` |
+| Merge: two rooms in either order | merge_tests.rs `two_rooms_ops_merged_in_either_order_agree` |
+| Block, then unblock, across devices | mimid-agent/tests/self_room_sync.rs `blocks_and_contacts_made_on_one_device_apply_on_the_other` |
+| Rename on JMAP `ChatContact` and IRC | the same test |
+| Reads shared: burned on both | mimid-agent-store/tests/self_state_reads.rs `a_message_burned_on_one_device_is_burned_on_the_other` |
+| Reads shared: read before it arrived never reaches front ends | mimid-agent-store/tests/expiry.rs `a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it`, with the mark applied to the store directly, not sent from a second device |
+| Reads off: stays until read; no read op sent | self_state_reads.rs `by_default_nothing_read_is_sent_or_applied`, `a_device_with_reads_off_ignores_a_read_op` |
+| Coalescing and padding | self_state_reads.rs `reads_within_the_delay_go_as_one_message`, `one_room_and_ten_rooms_read_are_the_same_size_on_the_wire` |
+| New device, another online / offline | mimid-agent-store/tests/self_state_snapshot.rs `a_new_device_gets_the_table_of_one_online`, `a_device_that_joins_while_the_others_are_away_gets_the_table_later` |
+| Two self rooms converge | self_state_snapshot.rs `two_self_rooms_made_at_once_converge_on_one_losing_no_op` |
+| `forget_device` | mimid-agent-core/tests/self_room.rs `a_forgotten_device_leaves_the_self_room` |
+| did:webvh: a BasicCredential leaf | mimid-agent-store/tests/self_room_credentials.rs `did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported`, `did_webvh_a_basic_leaf_in_the_self_room_pauses_sending` |
+| BasicCredential: a new leaf's notice | self_room_credentials.rs `basic_each_new_own_device_raises_one_notice_with_the_count` |
+| An op in an ordinary room | mimid-agent/tests/self_room.rs `the_self_room_is_hidden_and_takes_self_state_ops_only_there` |
+| No marker; marker and a second participant | mimid-agent-core/tests/self_room.rs `a_one_user_room_without_the_marker_is_not_the_self_room`; the second participant in the recognition unit tests (mimid-agent-core/src/self_room.rs `a_room_with_the_marker_and_a_second_participant_is_not_the_self_room`), since the hub refuses to make that room |
+| Migration: disjoint blocks | mimid-agent-store/tests/self_state_migrate.rs `disjoint_blocks_end_as_the_union` |
+| `enabled` false | the whole workspace suite, with false the default until bead mimid-7n7n.23.12's last commit; mimid-agent/tests/self_room.rs `with_the_self_room_off_one_already_joined_stays_hidden_and_its_ops_are_dropped`; self_state_migrate.rs `with_the_switch_off_nothing_migrates` |
+| Hub refuses a second user | mimid-agent-core/src/agent_policy_tests.rs `the_hub_refuses_a_second_user_in_a_self_room`; mimid-agent-core/tests/self_room.rs `the_hub_hosts_a_self_room_and_the_agent_recognizes_it` (the invite fails) |
+| Agent ignores a leaf §3.4 item 4 rejects | mimid-agent-core/src/self_room.rs `a_leaf_naming_another_user_fails` (the room is then no self room, and an op there is the ordinary-room case above); a leaf that names the user but may not write is the did:webvh row |
+| Logs | mimid-agent/tests/self_room_no_names_in_logs.rs `no_blocked_user_or_contact_name_reaches_the_log`: two daemons at TRACE, through migration, a name conflict and its notice, a snapshot, and a block, an add, a rename and a forget, with no blocked user URI and no name in the JSON log |
+
+Not tested as the plan words it:
+
+- A read made on A before B received the message, carried by the self
+  room from A to B: the store test applies the mark directly. The path
+  from A's read to B's merge is the one the burned-on-both test uses,
+  so the gap is only the order of arrival.
+- An operation from a leaf naming another user, through a real hub:
+  mimid's hub refuses a member whose user is not in the participant
+  list (`HubError::MemberNotListed`, crates/mimid-server/src/hub/mod.rs;
+  decision mimid-1wgh.6.1), and `max_users` 1 keeps a
+  second user out of the list, so the case exists only where
+  recognition is tested on its own.
+
 ## 11. Uncertainties
 
 1. **OpenMLS and per-group leaf capabilities.** Settled: possible
@@ -1049,19 +1152,36 @@ never reach logs; these are personal data of the same kind).
    mimid-1wgh.225; §2.4). The WG question is bead mimid-1wgh.37.123.
 5. **Another vendor's client on the same account** lists the self room
    among its Chats and cannot render it. mimid's own front ends hide
-   it; another client may show an empty conversation.
+   it; another client may show an empty conversation. Open: nothing
+   built changes it, and it is in mimid-agent-store's `# Limitations`.
 6. **Retention policy, ban notes, mute, pinned messages** (§2.2, §2.3)
    could be user-level. Left per device or for phase 2 on purpose.
 7. **Tombstone horizon** (§5.4) is tied to `messageRetention`, which a
    provider sets. A provider that never deletes makes the horizon
-   unbounded.
+   unbounded. Built as described (decision mimid-1wgh.233; bead
+   mimid-7n7n.23.8): with no `messageRetention`, nothing is discarded.
 8. **Snapshots need another device online** (§4.5). A user with one
    device that is replaced gets nothing on the new one. Fixing that
    needs a backup key the user holds, which is out of scope here.
+   Open, and in mimid-agent-store's `# Limitations`.
 9. **A note-to-self room** that mimid may build later must not be
    fixed-membership either, or it will take §5's slot from another
    client's note-to-self. §3.2's reasoning holds only if nobody else
-   takes the slot first.
+   takes the slot first. Open; no note-to-self room is built.
+10. **The default of `[self_room] enabled`.** Settled: true once step
+    12's acceptance passes (decision mimid-1wgh.237, Mark chose A); the
+    flip is bead mimid-7n7n.23.12's last commit (§9).
+11. **Readings made while building.** Each step recorded the readings
+    this note left open in a decision bead. Mark has settled
+    mimid-1wgh.229 to .241, .243, .244, .249, .251 and .253. These are
+    recorded and built but not yet reviewed by him: mimid-1wgh.242
+    (merge ties, unknown keys, a full table), .245 (`enabled` false),
+    .246 (lifecycle), .247 (the full-table notice), .248 (queue and
+    apply), .250 (snapshots), .252 (a block kept past a forget), .254
+    (read sharing), .255 and .256 (migration and its notice) and .257
+    (a snapshot series). Decision mimid-1wgh.258 (a block of this
+    device's not yet echoed is not lifted by an incoming unblock; bead
+    mimid-7n7n.23.18) is being built.
 
 ## 12. A WG question?
 

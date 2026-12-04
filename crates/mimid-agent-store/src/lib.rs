@@ -59,6 +59,24 @@
 //!   front end cannot be told one happened, and the room is left
 //!   joined, blocking being neither leaving nor anything MIMI can say
 //!   (bead mimid-1wgh.155).
+//! - Blocks and contact names reach the user's other devices only
+//!   through the self room, with `[self_room] enabled` on each
+//!   ([`self_state`]; docs/design/self-room.md), and read positions only
+//!   with `share_reads` on each as well. A block applies on each device
+//!   from when it arrives there; what that device stored before stays.
+//! - A device that joins the self room starts with nothing and gets the
+//!   current state as a snapshot from another of the user's devices,
+//!   which must be online to send it (self-room.md §4.5, §11 item 8).
+//!   Nothing is kept anywhere else, so a user whose only device is
+//!   replaced starts again from nothing.
+//! - Another vendor's client on the same account lists the self room
+//!   among its Chats and may show it as an empty conversation; mimid's
+//!   own front ends hide it (self-room.md §11 item 5).
+//! - Under BasicCredential the provider can add a device of its own to
+//!   the self room and change the user's blocks and names, not only read
+//!   them; each device raises a notice for every new device of the
+//!   user's, with the count, which is the only defence (self-room.md
+//!   §8.2).
 //! - The system Chat lives in this store alone: the user's other
 //!   devices each keep their own, and a notice one device stores is not
 //!   seen on another (draft-atwood-jmap-chat-00 §The System Chat: it is
