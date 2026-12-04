@@ -21,9 +21,11 @@
 //!   ([`crate::runner`]). A snapshot from another device that arrives
 //!   after the Commit, in the same round or a later one, cancels it if
 //!   it held everything this device holds: merging twice does no harm,
-//!   but one is enough (§4.5). One that did not, such as the snapshot of
-//!   a device that just folded two self rooms, leaves it due (decision
-//!   mimid-1wgh.253).
+//!   but one is enough (§4.5). A snapshot of several messages is judged
+//!   on what its messages carried together (`series`; decision
+//!   mimid-1wgh.257). One that did not hold everything, such as the
+//!   snapshot of a device that just folded two self rooms, leaves it due
+//!   (decision mimid-1wgh.253).
 //! - **How.** The table's entries in key order, cut into messages of at
 //!   most [`super::codec::MAX_OPS_PER_MESSAGE`] entries and
 //!   [`snapshot_budget`] octets, sent into `Agent::self_room` through the
@@ -75,9 +77,14 @@
 //! - A snapshot whose last message is lost (its sender stopped between
 //!   them) leaves the receiver with the entries but not the watermark;
 //!   the next snapshot brings it.
+//! - The series of snapshot messages that may cancel a due snapshot is
+//!   kept in memory: after a restart in the middle of one, the rest of it
+//!   cancels only if it alone holds this device's table (`series`).
 //! - The snapshot of two self rooms is sent at every sync round until the
 //!   losing room can be left, which waits while the agent's outbox holds
 //!   something for it.
+
+pub(crate) mod series;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
@@ -237,6 +244,15 @@ impl Store {
         );
     }
 
+    /// The most octets of `SelfState` in one snapshot message, in place of
+    /// [`snapshot_budget`]'s; `0` goes back to it. For tests, which need a
+    /// table over one message without a thousand entries.
+    #[doc(hidden)]
+    pub fn set_snapshot_budget(&self, octets: usize) {
+        self.snapshot_budget_override
+            .store(octets, Ordering::Relaxed);
+    }
+
     /// How long until this device's snapshot is due, `None` if none is
     /// (the runner's sync loop wakes then). `None` also while sending
     /// into the self room is paused (decision mimid-1wgh.249 A): the
@@ -257,15 +273,24 @@ impl Store {
     }
 
     /// A Commit came in a self room: a snapshot before it in the round
-    /// does not answer it.
+    /// does not answer it, nor does a series of snapshot messages begun
+    /// before it ([`series`]).
     pub(crate) fn self_room_committed(&self) {
         self.snapshot_seen.store(false, Ordering::Relaxed);
+        self.snapshot_series().clear();
+    }
+
+    /// The snapshot series in progress ([`series`]).
+    pub(crate) fn snapshot_series(&self) -> std::sync::MutexGuard<'_, series::SnapshotSeries> {
+        self.snapshot_series
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A snapshot message came in a self room, from another device if not
-    /// `own`: one this device waited for has come, and if it `covers`
-    /// everything this device holds, this device's own due snapshot is not
-    /// needed now.
+    /// `own`: one this device waited for has come, and if its sender's
+    /// series so far `covers` everything this device holds ([`series`]),
+    /// this device's own due snapshot is not needed now.
     ///
     /// One that does not cover it leaves this device's snapshot due: the
     /// snapshot a device sends when it folds two self rooms is of its own
@@ -493,7 +518,10 @@ impl Store {
         if self.self_room_paused(agent, room) {
             return false;
         }
-        let budget = snapshot_budget(agent.max_mls_object_size());
+        let budget = match self.snapshot_budget_override.load(Ordering::Relaxed) {
+            0 => snapshot_budget(agent.max_mls_object_size()),
+            octets => octets,
+        };
         let (messages, skipped) =
             snapshot_messages_of(&self.self_state(), budget, self.share_reads());
         if skipped > 0 {

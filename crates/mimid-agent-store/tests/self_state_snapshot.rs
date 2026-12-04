@@ -15,6 +15,9 @@
 //!   forget it missed from the snapshot.
 //! - A device switched back on after `[self_room] enabled` was false asks
 //!   for, and gets, a snapshot.
+//! - A snapshot over several messages, of a table another device holds
+//!   too, cancels that device's (decision mimid-1wgh.253 B); an
+//!   incomplete series is tested in `self_state::snapshot::series`.
 //!
 //! Oracles: the sending device's own table, read before the receiver
 //! joins (a received snapshot must reproduce it entry for entry); the
@@ -47,6 +50,7 @@ use mimid_server::http::router;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::hub::{Clock, Hub, SystemClock};
 use mimid_server::peer::PeerClient;
+use mimid_server::store::FanoutKind;
 use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -59,6 +63,8 @@ struct Server {
     base: String,
     store: mimid_server::store::Store,
     token: String,
+    /// What a wait is woken by.
+    changes: common::Changes,
 }
 
 /// a.example's stack as mimid-server's `main.rs` wires it, on
@@ -119,12 +125,14 @@ async fn server(dir: &Path, message_retention: Option<u64>) -> Server {
         options,
     )
     .unwrap();
+    let changes = common::Changes::of(&follower);
     let app = router(directory(&base), hub, follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
         store,
         token,
+        changes,
     }
 }
 
@@ -188,6 +196,43 @@ async fn settle(what: &str, stores: &[&Store], mut done: impl AsyncFnMut() -> bo
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("never: {what}");
+}
+
+/// Syncs each of `stores` in turn until `ready` holds, woken by the
+/// server or by what `stores[0]` wrote ([`common::Watch::again`]; bead
+/// mimid-67e0).
+async fn settle_on(
+    server: &Server,
+    what: &str,
+    stores: &[&Store],
+    mut ready: impl AsyncFnMut() -> bool,
+) {
+    let mut watch = server.changes.watch(stores[0]);
+    watch
+        .until(what, async || {
+            for store in stores {
+                let report = store.sync().await.unwrap();
+                assert!(report.problems.is_empty(), "{what}: {:?}", report.problems);
+            }
+            if ready().await {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+}
+
+/// How many application messages the server holds in `room`.
+async fn sent_into(server: &Server, room: &str) -> usize {
+    server
+        .store
+        .follower_events(ALICE, room, 0, 100_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == FanoutKind::Application)
+        .count()
 }
 
 async fn self_room(store: &Store) -> Option<String> {
@@ -552,4 +597,115 @@ async fn a_device_switched_back_on_takes_a_snapshot() {
     let watch = b.state().self_room_watch.clone();
     assert!(!watch.missed && !watch.awaiting, "{watch:?}");
     assert_eq!(table(&b), table(&a));
+}
+
+/// The octets of `SelfState` a snapshot message carries in the tests of
+/// a table over one message: a few block entries each.
+const SMALL_BUDGET: usize = 300;
+
+/// A and B in the self room, holding the same table of `entries` block
+/// entries, more than one snapshot message holds at [`SMALL_BUDGET`]; B
+/// waits up to an hour before it sends a snapshot. Returns A, B, the
+/// room and the table.
+async fn two_devices_with_one_table(
+    server: &Server,
+    dir: &Path,
+    entries: usize,
+) -> (Store, Store, String, Vec<VersionedEntry>) {
+    let a = device(server, dir, "a", true, Duration::ZERO).await;
+    let mut room = None;
+    settle_on(
+        server,
+        "A's self room, recorded accepted",
+        &[&a],
+        async || {
+            room = self_room(&a).await;
+            match &room {
+                Some(room) => accepted_rooms(server).await.contains(room),
+                None => false,
+            }
+        },
+    )
+    .await;
+    let room = room.unwrap();
+    let b = device(server, dir, "b", true, Duration::from_secs(3600)).await;
+    settle_on(server, "B in the self room", &[&b, &a], async || {
+        self_room(&b).await.as_ref() == Some(&room)
+    })
+    .await;
+    let ops: Vec<Op> = (0..entries)
+        .map(|n| block(&format!("mimi://a.example/u/many{n:05}")))
+        .collect();
+    let at = now_ms();
+    for store in [&a, &b] {
+        store.set_snapshot_budget(SMALL_BUDGET);
+        let _ = store.apply_self_state(v(at, 5), &ops);
+    }
+    let want = table(&a);
+    assert_eq!(table(&b), want);
+    (a, b, room, want)
+}
+
+/// Decision mimid-1wgh.253 B (bead mimid-7n7n.23.17): A and B hold the
+/// same table, too large for one snapshot message. C joins; A sends its
+/// snapshot at once, in several messages, and B, whose snapshot would
+/// wait up to an hour, has it cancelled by A's whole series. Exactly one
+/// snapshot goes into the room.
+///
+/// Oracles: A's own table, taken before C joins, cut at the same budget
+/// by `snapshot_messages`, for the number of messages A's series has; the
+/// server's count of application messages in the room.
+#[tokio::test]
+async fn a_snapshot_over_several_messages_cancels_another_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), None).await;
+    let (a, b, room, want) = two_devices_with_one_table(&server, dir.path(), 12).await;
+    let (series, _) = mimid_agent_store::self_state::snapshot::snapshot_messages(
+        &SelfStateTable::from_stored(want.clone(), None).unwrap(),
+        SMALL_BUDGET,
+    );
+    assert!(series.len() > 1, "{}", series.len());
+    let before = sent_into(&server, &room).await;
+
+    // C joins; A and B do not sync meanwhile.
+    let c = device(&server, dir.path(), "c", true, Duration::from_secs(3600)).await;
+    c.set_snapshot_budget(SMALL_BUDGET);
+    settle_on(&server, "C in the self room", &[&c], async || {
+        self_room(&c).await.as_ref() == Some(&room)
+    })
+    .await;
+    // A sees C's leaf and sends its snapshot in the same round.
+    settle_on(&server, "A's snapshot, every message", &[&a], async || {
+        sent_into(&server, &room).await >= before + series.len()
+    })
+    .await;
+    assert!(a.state().self_room_watch.due.is_none());
+    // A marker after the series: once B holds it, B has processed every
+    // message of A's series (hub order).
+    a.add_person(a.new_key(), CAROL, Some("Carol".to_owned()));
+    settle_on(
+        &server,
+        "B to take A's op after the series",
+        &[&b, &a],
+        async || person(&b, CAROL).is_some(),
+    )
+    .await;
+    assert_eq!(
+        b.state().self_room_watch.due,
+        None,
+        "A's whole series held B's table, so B's snapshot is cancelled"
+    );
+    settle_on(&server, "C to hold A's table", &[&c, &a, &b], async || {
+        person(&c, CAROL).is_some()
+    })
+    .await;
+    let mut held = table(&c);
+    held.retain(|e| Key::of(&e.entry) != Key::Contact(CAROL.to_owned()));
+    assert_eq!(held, want);
+    assert_eq!(
+        sent_into(&server, &room).await,
+        before + series.len() + 1,
+        "one snapshot and the op, nothing from B"
+    );
+    assert!(b.state().self_room_watch.due.is_none());
 }

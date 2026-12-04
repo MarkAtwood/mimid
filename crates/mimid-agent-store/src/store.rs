@@ -159,12 +159,19 @@ pub struct Store {
     /// Whether a snapshot came in the self room since the last Commit
     /// there in this sync round ([`crate::self_state::snapshot`]).
     pub(crate) snapshot_seen: std::sync::atomic::AtomicBool,
+    /// Other devices' snapshot series in progress, judged as a whole
+    /// ([`crate::self_state::snapshot::series`]).
+    pub(crate) snapshot_series:
+        std::sync::Mutex<crate::self_state::snapshot::series::SnapshotSeries>,
     /// Whether sending into the self room was paused when last checked
     /// ([`crate::self_state::own_leaves`]; decision mimid-1wgh.249 A).
     pub(crate) self_room_send_paused: std::sync::atomic::AtomicBool,
     /// The longest a snapshot waits, in milliseconds
     /// ([`Store::set_snapshot_jitter`]).
     pub(crate) snapshot_jitter_ms: std::sync::atomic::AtomicU64,
+    /// The octets of `SelfState` a snapshot message carries at most, `0`
+    /// for the provider's ([`Store::set_snapshot_budget`]).
+    pub(crate) snapshot_budget_override: std::sync::atomic::AtomicUsize,
     /// Whether read positions are shared through the self room
     /// ([`Store::set_share_reads`]).
     pub(crate) share_reads: std::sync::atomic::AtomicBool,
@@ -202,11 +209,13 @@ impl Store {
         Self {
             self_room_live: std::sync::atomic::AtomicBool::new(self_room_live),
             snapshot_seen: std::sync::atomic::AtomicBool::new(false),
+            snapshot_series: std::sync::Mutex::default(),
             self_room_send_paused: std::sync::atomic::AtomicBool::new(false),
             snapshot_jitter_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(crate::self_state::snapshot::SNAPSHOT_JITTER.as_millis())
                     .unwrap_or(u64::MAX),
             ),
+            snapshot_budget_override: std::sync::atomic::AtomicUsize::new(0),
             share_reads: std::sync::atomic::AtomicBool::new(false),
             read_sync_delay_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(crate::self_state::read_timer::READ_SYNC_DELAY.as_millis())
