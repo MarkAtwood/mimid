@@ -1097,7 +1097,9 @@ pub struct Person {
     /// Their did:webvh DID, from their leaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did: Option<String>,
-    /// When their DID last changed, in milliseconds.
+    /// When their DID last changed, in milliseconds: absent until a DID
+    /// bound to them is replaced or cleared, a first binding being no
+    /// change (decision mimid-1wgh.289).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_changed_at: Option<u64>,
     /// How many of this user's clients are leaves of the MLS group of a
