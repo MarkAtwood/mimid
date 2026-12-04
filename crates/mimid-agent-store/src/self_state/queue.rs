@@ -146,8 +146,9 @@ impl Store {
     /// has left, which waits for the next sync to read the room again; any
     /// other error stops the sending, and the rest waits for the next
     /// sync. With `[self_room] enabled` off
-    /// the queue is dropped (decision mimid-1wgh.245); with no self room
-    /// it waits.
+    /// the queue is dropped (decision mimid-1wgh.245); with no self room,
+    /// or while sending there is paused (`Store::self_room_paused`;
+    /// decision mimid-1wgh.249 A), it waits.
     pub(crate) async fn send_self_state(&self, agent: &mut Agent, report: &mut SyncReport) {
         if self.state().self_state_queue.is_empty() {
             return;
@@ -159,6 +160,11 @@ impl Store {
         let Some(room) = agent.self_room() else {
             return;
         };
+        // A leaf without this device's SCID is in the room: the queue
+        // waits for it to go (decision mimid-1wgh.249 A).
+        if self.self_room_paused(agent, &room) {
+            return;
+        }
         loop {
             let Some(next) = self.state().self_state_queue.first().cloned() else {
                 return;

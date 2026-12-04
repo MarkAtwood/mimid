@@ -52,6 +52,11 @@
 //! and sends no snapshot of its own until another device's arrives, so
 //! that its partial table does not stand in for theirs.
 //!
+//! No snapshot is sent while a leaf of the self room lacks this device's
+//! did:webvh SCID (decision mimid-1wgh.249 A; [`super::own_leaves`]): a
+//! due one stays due, without waking the sync loop, and goes at the first
+//! sync round after the leaf has left.
+//!
 //! # Limitations
 //!
 //! - If no other device is online, the new device has nothing until one
@@ -199,9 +204,15 @@ impl Store {
     }
 
     /// How long until this device's snapshot is due, `None` if none is
-    /// (the runner's sync loop wakes then).
+    /// (the runner's sync loop wakes then). `None` also while sending
+    /// into the self room is paused (decision mimid-1wgh.249 A): the
+    /// snapshot waits for the Commit that ends the pause, which a sync
+    /// round reads anyway.
     #[must_use]
     pub fn snapshot_wait(&self) -> Option<Duration> {
+        if self.self_room_was_paused() {
+            return None;
+        }
         let due = self.state().self_room_watch.due?;
         Some(Duration::from_millis(due.saturating_sub(now_ms())))
     }
@@ -398,6 +409,11 @@ impl Store {
     /// nothing to send); a refusal or failure is a problem of the round,
     /// and the snapshot is sent whole again later.
     async fn send_snapshot(&self, agent: &mut Agent, room: &str, report: &mut SyncReport) -> bool {
+        // A leaf without this device's SCID is in the room: the snapshot
+        // stays due until it goes (decision mimid-1wgh.249 A).
+        if self.self_room_paused(agent, room) {
+            return false;
+        }
         let budget = snapshot_budget(agent.max_mls_object_size());
         let (messages, skipped) = snapshot_messages(&self.self_state(), budget);
         if skipped > 0 {

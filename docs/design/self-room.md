@@ -735,10 +735,25 @@ the sender's binding when the message was decrypted
 own kind, `NoticeKind::OwnIdentityChanged`, once per device and SCID, in
 the system Chat (crates/mimid-agent-store/src/self_state/own_leaves.rs),
 so that front ends do not offer to accept the user's own identity as
-they do a contact's. Cost: while such a leaf is in the room it can read
-what this device sends there, as it can read every other room the user
-is in; removing it is the user's, with `forget-device`, which the notice
-names.
+they do a contact's. Removing it is the user's, with `forget-device`,
+which the notice names.
+
+While such a leaf is in the room, the device also sends nothing there
+(Mark 2026-12-03, decision mimid-1wgh.249 A; bead mimid-7n7n.23.14), so
+the leaf reads none of the device's changes made meanwhile. The user's
+changes stay queued in `State::self_state_queue` (§6.2), and a snapshot
+that falls due (§4.5) stays due; both go at the first sync round after
+the leaf has left or presents the device's SCID. One check,
+`Store::self_room_paused`
+(crates/mimid-agent-store/src/self_state/own_leaves.rs), is asked by
+both sends, and a held snapshot does not wake the sync loop. The notice
+says that syncing to the account's other devices is paused until the
+device is removed. Receiving does not change: the other devices'
+operations are still merged, the leaf's still ignored. Cost: while the
+leaf stays, the user's devices drift apart, and the queue grows by one
+message per change, with no bound but the user's own actions. What the
+leaf read before it was noticed, and every other room the user is in,
+it still reads.
 
 The `did_webvh_heads` group rules (bead mimid-4lp4.3) apply to the self
 room as to any room. A device whose key the user's DID log revokes is

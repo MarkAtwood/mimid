@@ -8,11 +8,20 @@
 //! The room stays the self room: recognition does not read SCIDs
 //! (`mimid_agent_core::self_room`).
 //!
+//! While such a leaf is in the room, this device also sends nothing into
+//! it (decision mimid-1wgh.249 A): `Store::self_room_paused` is what
+//! both sends ask, the queued ops' (`super::queue`) and the snapshot's
+//! (`super::snapshot`). The ops stay queued and the snapshot stays due,
+//! both saved with the records, and go at the first sync round after the
+//! leaf has left (forget-device) or presents this device's SCID.
+//!
 //! # Limitations
 //!
 //! - The notice is made when the store reads the room's leaves
 //!   (`Store::refresh_clients`), after an epoch moves; a leaf that is
 //!   in the room for less than one sync is not reported.
+//! - While sending is paused the queue grows by one message per change
+//!   the user makes, with no bound but the user's own actions.
 //! - With a BasicCredential this device has no SCID to compare, and says
 //!   nothing here; every new device of the user's is announced with the
 //!   count instead (self-room.md §8.2).
@@ -31,6 +40,50 @@ use crate::notice::{own_identity_notice, own_identity_notice_ref};
 use crate::record::{Key, NoticeKind};
 
 impl Store {
+    /// Whether this device holds what it would send into its self room
+    /// `room`: under did:webvh, while a leaf of the room other than this
+    /// device's may not write ([`leaf_may_write`]; decision
+    /// mimid-1wgh.249 A). Never with a BasicCredential. A room whose
+    /// leaves cannot be read counts as paused. Remembered for
+    /// [`Store::snapshot_wait`], so that a held snapshot does not wake the
+    /// sync loop.
+    pub(crate) fn self_room_paused(&self, agent: &Agent, room: &str) -> bool {
+        let paused = match (agent.did_webvh_scid(), agent.clients(room)) {
+            (None, _) => false,
+            (Some(_), Err(_)) => true,
+            (Some(scid), Ok(clients)) => {
+                let this_device = agent.signature_public_key();
+                clients.iter().any(|client| {
+                    client.signature_key != this_device
+                        && !leaf_may_write(Some(scid), &client.binding)
+                })
+            }
+        };
+        let was = self
+            .self_room_send_paused
+            .swap(paused, std::sync::atomic::Ordering::Relaxed);
+        if paused && !was {
+            tracing::warn!(
+                name: "self_room_send_paused",
+                "a device of the user's own in the self room lacks this device's SCID; \
+                 nothing is sent there until it is removed"
+            );
+        } else if was && !paused {
+            tracing::info!(
+                name: "self_room_send_resumed",
+                "every device in the self room has this device's SCID; sending there again"
+            );
+        }
+        paused
+    }
+
+    /// Whether sending into the self room was paused when
+    /// [`Store::self_room_paused`] last looked.
+    pub(crate) fn self_room_was_paused(&self) -> bool {
+        self.self_room_send_paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Stores the own-identity notice for each leaf of the user's own in
     /// a self room of `leaves` (the rooms' leaves as `room_leaves` read
     /// them) that may not write under this device's did:webvh SCID,

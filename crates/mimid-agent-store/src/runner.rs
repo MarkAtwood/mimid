@@ -13,7 +13,9 @@
 //!   when the provider's notice says they changed or the last top-up
 //!   ended short, and publishes without the agent's lock. A self-room
 //!   snapshot that falls due before the next turn wakes it at its
-//!   deadline ([`Store::snapshot_wait`]; [`crate::self_state::snapshot`]). Between the
+//!   deadline ([`Store::snapshot_wait`]; [`crate::self_state::snapshot`]),
+//!   unless sending into the self room is paused (decision
+//!   mimid-1wgh.249 A; [`crate::self_state::own_leaves`]). Between the
 //!   two hooks, when the provider has become unreachable or reachable
 //!   again by the sync's outcome, it tells the user with one notice
 //!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
