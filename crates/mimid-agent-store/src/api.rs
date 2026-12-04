@@ -33,10 +33,16 @@
 //! - mimid-agent-irc does not call these traits yet; it holds a `Store`
 //!   and `Credentials` (step 5b moves it). A test lists its calls and
 //!   requires each to be here or named as replaced (tests/frontend_api.rs).
-//! - [`Login`] can be built only by this crate (so a WebSocket ticket can
-//!   only follow a check, [`Credentials::mint_ticket`]); an
-//!   [`Authenticator`] over the socket needs a way to make one from the
-//!   agent's answer, which its step (4) decides.
+//! - An [`Authenticator`] over the socket makes its [`Login`] from the
+//!   agent's answer ([`Login::from_agent`]), which
+//!   [`Credentials::mint_ticket`] refuses, so a WebSocket ticket still
+//!   follows only a check of the agent's own table (decision
+//!   mimid-1wgh.284).
+//! - Over the socket a write can fail in ways a [`Store`] cannot:
+//!   [`RemoteError`], carried as [`ActionError::Remote`] and
+//!   [`BlobAccessError::Remote`]. So `mark_read`, `set_message_expiry`
+//!   and `set_read_position` answer a `Result` here, though on `Store`
+//!   they cannot fail (decision mimid-1wgh.286).
 //! - [`ScramExchange`] carries an implementation's state as `dyn Any`:
 //!   an exchange started by one [`Authenticator`] and finished by
 //!   another is refused as malformed, not mistaken.
@@ -67,6 +73,46 @@ use crate::store::{RecordCounts, Store};
 /// [`StoreApi`] and [`Authenticator`] are object safe.
 pub type ApiFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// What a front end outside the agent's process answers every write
+/// with while it cannot reach the agent (decision mimid-1wgh.267, D7):
+/// one fixed text, whichever the write and whichever the front end, so
+/// that a user learns the one thing that matters. Nothing is queued: the
+/// agent's outbox stays the only queue. INVENTED, NOT FROM SPEC.
+pub const AGENT_DOWN: &str =
+    "the agent is not running: nothing was done and nothing is queued; try again once it is back";
+
+/// Why a request a front end made over the front-end socket was not done
+/// (mimid-frontend-client). A [`Store`] never returns one.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RemoteError {
+    /// The agent cannot be reached; nothing was sent (D7, [`AGENT_DOWN`]).
+    #[error("{AGENT_DOWN}")]
+    AgentDown,
+    /// The connection closed after the request was sent and before its
+    /// answer came: the agent may or may not have done it.
+    #[error(
+        "the connection to the agent was lost before it answered: whether it was done is not known"
+    )]
+    Lost,
+    /// The agent refused it: its error `code` (mimid-frontend's
+    /// `ErrorCode` name) and `text`, which for a Store action is the
+    /// store's own error text (decision mimid-1wgh.276).
+    #[error("{text}")]
+    Refused {
+        /// The error code's wire name, `notFound` and the like.
+        code: String,
+        /// The agent's text.
+        text: String,
+    },
+    /// The agent's answer is not the one the request has.
+    #[error("the agent's answer could not be read: {0}")]
+    BadAnswer(String),
+    /// The protocol has no request for it (decision mimid-1wgh.286).
+    #[error("{0}")]
+    NotOverTheSocket(&'static str),
+}
+
 /// Why a blob could not be read or kept through [`StoreApi`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -77,6 +123,10 @@ pub enum BlobAccessError {
     /// The blob store's own error.
     #[error(transparent)]
     Blob(#[from] BlobError),
+    /// Over the front-end socket: the agent refused or could not be
+    /// asked, or what it gave does not match its id.
+    #[error(transparent)]
+    Remote(#[from] RemoteError),
 }
 
 /// The store as a front end uses it: [`Store`]'s methods of the same
@@ -129,17 +179,33 @@ pub trait StoreApi: Send + Sync {
     /// [`Store::save`].
     fn save(&self) -> ApiFuture<'_, Result<(), FileError>>;
     /// [`Store::mark_read`].
-    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, bool>;
+    ///
+    /// # Errors
+    ///
+    /// Never on a [`Store`]; [`ActionError::Remote`] over the socket.
+    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, Result<bool, ActionError>>;
     /// [`Store::set_message_expiry`].
-    fn set_message_expiry<'a>(&'a self, key: &'a str, seconds: Option<u64>) -> ApiFuture<'a, bool>;
+    ///
+    /// # Errors
+    ///
+    /// Never on a [`Store`]; [`ActionError::Remote`] over the socket.
+    fn set_message_expiry<'a>(
+        &'a self,
+        key: &'a str,
+        seconds: Option<u64>,
+    ) -> ApiFuture<'a, Result<bool, ActionError>>;
     /// [`Store::set_read_position`].
+    ///
+    /// # Errors
+    ///
+    /// Never on a [`Store`]; [`ActionError::Remote`] over the socket.
     fn set_read_position(
         &self,
         key: Key,
         room: Key,
         message: Option<Key>,
         at: Option<u64>,
-    ) -> ApiFuture<'_, ReadPosition>;
+    ) -> ApiFuture<'_, Result<ReadPosition, ActionError>>;
     /// [`Store::create_room`].
     fn create_room<'a>(
         &'a self,
@@ -331,14 +397,18 @@ impl StoreApi for Store {
         Box::pin(Store::save(self))
     }
 
-    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, bool> {
-        Box::pin(std::future::ready(Store::mark_read(self, key, at)))
+    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, Result<bool, ActionError>> {
+        Box::pin(std::future::ready(Ok(Store::mark_read(self, key, at))))
     }
 
-    fn set_message_expiry<'a>(&'a self, key: &'a str, seconds: Option<u64>) -> ApiFuture<'a, bool> {
-        Box::pin(std::future::ready(Store::set_message_expiry(
+    fn set_message_expiry<'a>(
+        &'a self,
+        key: &'a str,
+        seconds: Option<u64>,
+    ) -> ApiFuture<'a, Result<bool, ActionError>> {
+        Box::pin(std::future::ready(Ok(Store::set_message_expiry(
             self, key, seconds,
-        )))
+        ))))
     }
 
     fn set_read_position(
@@ -347,10 +417,10 @@ impl StoreApi for Store {
         room: Key,
         message: Option<Key>,
         at: Option<u64>,
-    ) -> ApiFuture<'_, ReadPosition> {
-        Box::pin(std::future::ready(Store::set_read_position(
+    ) -> ApiFuture<'_, Result<ReadPosition, ActionError>> {
+        Box::pin(std::future::ready(Ok(Store::set_read_position(
             self, key, room, message, at,
-        )))
+        ))))
     }
 
     fn create_room<'a>(

@@ -205,6 +205,11 @@ pub enum ScramError {
     /// The proof matches no candidate.
     #[error("invalid-proof")]
     Proof,
+    /// The credential table could not be asked: a front end outside the
+    /// agent's process found the agent down, or lost it before it
+    /// answered (`crate::api::RemoteError`). RFC 5802 §7's `other-error`.
+    #[error("other-error")]
+    Unavailable,
 }
 
 /// The server's state between its first message and the client's final

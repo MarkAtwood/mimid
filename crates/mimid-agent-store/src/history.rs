@@ -22,6 +22,7 @@
 
 use crate::action::ActionError;
 use crate::record::{Key, Message};
+use crate::state::State;
 use crate::store::Store;
 
 /// The most messages one page holds; a larger limit is cut to it.
@@ -82,58 +83,82 @@ impl Store {
         direction: Direction,
         limit: usize,
     ) -> Result<Page, ActionError> {
-        let limit = limit.min(MAX_HISTORY_PAGE);
-        let now = crate::sync::now_ms();
-        let state = self.state();
-        // The system Chat has a history too, though it is no room (bead
-        // mimid-7n7n.28, step 2).
-        let record = state.rooms.get(room);
-        if record.is_none() && !state.is_system_chat(room) {
-            return Err(ActionError::NoSuchRoom(room.to_owned()));
-        }
-        let mut shown: Vec<&Message> = state
-            .messages
-            .values()
-            .filter(|m| m.room == room)
-            .filter(|m| !m.deleted.is_some_and(|d| !d.for_all))
-            // A send still queued has no place in hub order yet (bead
-            // mimid-7n7n.19).
-            .filter(|m| m.delivery.is_delivered())
-            .filter(|m| crate::expiry::deadline(m, record, &self.user).is_none_or(|at| at > now))
-            .collect();
-        shown.sort_by_key(|m| (m.accepted_at, m.seq));
-        let order = |m: &Message| (m.accepted_at, m.seq);
-        // The index of the first message after the point, for each side.
-        let split = match point {
-            Point::Edge => match direction {
-                Direction::Before => shown.len(),
-                Direction::After => 0,
-            },
-            Point::Message(key) => {
-                let at = shown
-                    .iter()
-                    .position(|m| m.key == *key)
-                    .ok_or_else(|| ActionError::NoSuchMessage(key.clone()))?;
-                match direction {
-                    Direction::Before => at,
-                    Direction::After => at + 1,
-                }
-            }
-            Point::Time(t) => shown.partition_point(|m| order(m) < (*t, 0)),
-        };
-        let (from, to, more) = match direction {
-            Direction::Before => {
-                let from = split.saturating_sub(limit);
-                (from, split, from > 0)
-            }
-            Direction::After => {
-                let to = split.saturating_add(limit).min(shown.len());
-                (split, to, to < shown.len())
-            }
-        };
-        Ok(Page {
-            messages: shown[from..to].iter().map(|m| (*m).clone()).collect(),
-            more,
-        })
+        page(
+            &self.state(),
+            room,
+            point,
+            direction,
+            limit,
+            crate::sync::now_ms(),
+        )
     }
+}
+
+/// [`Store::history`] over `state`, as of `now` in milliseconds since
+/// the UNIX epoch: the same page from any copy of the records, such as
+/// the mirror a front end outside the agent's process keeps
+/// (mimid-frontend-client).
+///
+/// # Errors
+///
+/// Those of [`Store::history`].
+pub fn page(
+    state: &State,
+    room: &str,
+    point: &Point,
+    direction: Direction,
+    limit: usize,
+    now: u64,
+) -> Result<Page, ActionError> {
+    let limit = limit.min(MAX_HISTORY_PAGE);
+    // The system Chat has a history too, though it is no room (bead
+    // mimid-7n7n.28, step 2).
+    let record = state.rooms.get(room);
+    if record.is_none() && !state.is_system_chat(room) {
+        return Err(ActionError::NoSuchRoom(room.to_owned()));
+    }
+    let mut shown: Vec<&Message> = state
+        .messages
+        .values()
+        .filter(|m| m.room == room)
+        .filter(|m| !m.deleted.is_some_and(|d| !d.for_all))
+        // A send still queued has no place in hub order yet (bead
+        // mimid-7n7n.19).
+        .filter(|m| m.delivery.is_delivered())
+        .filter(|m| crate::expiry::deadline(m, record, &state.user).is_none_or(|at| at > now))
+        .collect();
+    shown.sort_by_key(|m| (m.accepted_at, m.seq));
+    let order = |m: &Message| (m.accepted_at, m.seq);
+    // The index of the first message after the point, for each side.
+    let split = match point {
+        Point::Edge => match direction {
+            Direction::Before => shown.len(),
+            Direction::After => 0,
+        },
+        Point::Message(key) => {
+            let at = shown
+                .iter()
+                .position(|m| m.key == *key)
+                .ok_or_else(|| ActionError::NoSuchMessage(key.clone()))?;
+            match direction {
+                Direction::Before => at,
+                Direction::After => at + 1,
+            }
+        }
+        Point::Time(t) => shown.partition_point(|m| order(m) < (*t, 0)),
+    };
+    let (from, to, more) = match direction {
+        Direction::Before => {
+            let from = split.saturating_sub(limit);
+            (from, split, from > 0)
+        }
+        Direction::After => {
+            let to = split.saturating_add(limit).min(shown.len());
+            (split, to, to < shown.len())
+        }
+    };
+    Ok(Page {
+        messages: shown[from..to].iter().map(|m| (*m).clone()).collect(),
+        more,
+    })
 }

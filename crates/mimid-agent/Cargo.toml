@@ -112,6 +112,10 @@ mimi-room-policy = { path = "../mimi-room-policy" }
 # tests/message_path.rs reads back the spans both binaries open, which is
 # what a collector would receive (`timeline`, behind `testing`).
 mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
+# tests/frontend_client.rs drives the front-end client against this
+# daemon's socket (bead mimid-wmdj.1.4). Dev only: the agent links no
+# front end's side of the socket.
+mimid-frontend-client = { path = "../mimid-frontend-client" }
 mimid-server = { path = "../mimid-server" }
 tempfile = "=3.23.0"
 # A JMAP WebSocket client for the call-negotiation test (bead

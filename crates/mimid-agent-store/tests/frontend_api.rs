@@ -371,7 +371,8 @@ async fn the_traits_answer_as_the_store_and_the_table() {
     api.ping().await;
     let position = api
         .set_read_position(api.new_key(), "R".to_owned(), None, Some(1))
-        .await;
+        .await
+        .unwrap();
     api.save().await.unwrap();
     assert_eq!(api.last_seq(), 1);
     assert_eq!(

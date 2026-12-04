@@ -543,6 +543,37 @@ and the revocation of the hello's own closes the connection (decision
 mimid-1wgh.274). Every Store action is followed by a save, as the
 in-process front ends do.
 
+### 4.6 The front end's side
+
+Built as the crate `mimid-frontend-client` (bead mimid-wmdj.1.4), for a
+front end written in Rust; decisions mimid-1wgh.284 and mimid-1wgh.286
+are its readings.
+
+**The mirror.** `Client::connect` says the hello, loads the records and
+subscribes from the number `Loaded` gave. Each image is typed back with
+mimid-agent-store's own record types into a `State`, so a front end
+reads `state()` as it does in process; an image that is not this
+build's is left out and logged. Each `Changed` puts its record, or
+takes it out if it carries none. The changes are then published under
+the client's own sequence numbers, through the same `subscribe` and
+`changes_since` the `Store` has, after an on-changes hook has seen
+them: the hook replaces `Frontend::before_save`, and is where a front
+end names in its own database what it has not named yet.
+
+**The traits.** The client implements `StoreApi` and `Authenticator`.
+Reads (state, history, counts, the change feed) come from the mirror;
+everything else is a request, matched by `id`, at most
+`MAX_OUTSTANDING` outstanding, one more waiting for a place. A `Login`
+the agent answered is made with `Login::from_agent`, which
+`Credentials::mint_ticket` refuses, so a WebSocket ticket still follows
+only a check of the agent's own table (decision mimid-1wgh.284).
+
+**Resuming.** On the agent's same run (`boot`) the client subscribes
+from where its mirror stands; on a new run, or on `TooOld`, it loads
+again, and leaves a gap in its own numbers so that every subscriber
+reloads what it shows. What it does while the agent is down is §6
+item 5.
+
 ## 5. Order of work
 
 Follow mimid-live's own pattern, which is the project's established
@@ -562,7 +593,11 @@ since superseded by decision mimid-1wgh.177).
 2. **The agent's server side**, serving the protocol over the Unix
    socket against its own `Store`. About 800 lines.
 3. **The front end's client side**, a `Store`-shaped client so that a
-   front end's own code barely changes. About 600 lines.
+   front end's own code barely changes. About 600 lines. Built as
+   `mimid-frontend-client` (bead mimid-wmdj.1.4; §4.6): a mirror of
+   the records and `StoreApi` and `Authenticator` over the socket. It
+   came to about 2,450 lines and 1,000 of tests, which run it against the
+   agent's real socket server.
 4. **IRC moves out**, with its own name database: the 29 `ext` call
    sites, plus about 400 lines of name store. IRC first because it has
    every one of those call sites -- a design that survives IRC survives
@@ -598,7 +633,14 @@ lands.
   owning its own names is simple; two processes serving the same user
   over the same account is not, and nothing here says whether that is
   allowed.
-- **What a front end does while the agent is down.** In process the
-  question could not arise. Out of process it can, and the answer is
-  not written: refuse every command, or serve what it has cached and
-  queue nothing.
+- ~~What a front end does while the agent is down.~~ Settled by
+  decision mimid-1wgh.267 (D7) and built in bead mimid-wmdj.1.4
+  (§4.6; the details are decision mimid-1wgh.286): it keeps its users
+  connected and serves what it has cached. Reads come from the mirror
+  as it was last. Every write is refused at once with one fixed text
+  (`mimid_agent_store::api::AGENT_DOWN`), and nothing is queued: the
+  agent's outbox stays the only queue. A write whose connection ends
+  before its answer is told apart, since it may have been done. A
+  keepalive is answered at once rather than held for the agent. The
+  client connects again after 1 s, doubling the wait to 30 s, and on
+  the agent's new run loads its mirror again.

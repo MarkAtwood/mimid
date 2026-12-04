@@ -2666,6 +2666,7 @@ dependencies = [
  "mimid-agent-jmap",
  "mimid-agent-store",
  "mimid-frontend",
+ "mimid-frontend-client",
  "mimid-server",
  "mimid-telemetry",
  "p256",
@@ -2817,6 +2818,22 @@ version = "0.1.0"
 dependencies = [
  "mimid-live",
  "thiserror",
+]
+
+[[package]]
+name = "mimid-frontend-client"
+version = "0.1.0"
+dependencies = [
+ "mimid-agent-core",
+ "mimid-agent-store",
+ "mimid-frontend",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "ulid 3.0.0",
 ]
 
 [[package]]

@@ -321,6 +321,11 @@ pub enum ActionError {
     /// reason once; nothing of it was done.
     #[error("not verified: {0:?}")]
     NotVerified(Vec<identity::Refusal>),
+    /// A front end outside the agent's process asked the agent over the
+    /// front-end socket, and the agent refused it or could not be asked
+    /// ([`crate::api::RemoteError`]). A [`Store`] never returns it.
+    #[error(transparent)]
+    Remote(#[from] crate::api::RemoteError),
 }
 
 impl ActionError {
@@ -473,6 +478,16 @@ pub struct Reported {
     pub room: String,
     /// The hub's answer.
     pub outcome: ReportOutcome,
+}
+
+impl Reported {
+    /// A report of messages in room `room`, answered `outcome`: what the
+    /// agent's answer says, for a front end outside its process
+    /// ([`crate::api::StoreApi::report`]).
+    #[must_use]
+    pub fn new(room: String, outcome: ReportOutcome) -> Self {
+        Self { room, outcome }
+    }
 }
 
 /// A room [`Store::forget_room`] deleted.

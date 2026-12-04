@@ -1,0 +1,857 @@
+//! [`StoreApi`] and [`Authenticator`] for [`Client`]: reads from the
+//! mirror, everything else as a request (docs/design/
+//! agent-frontend-protocol.md §4.3, §4.4).
+
+use std::net::IpAddr;
+use std::sync::{Arc, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use mimid_agent_core::{AbuseType, ReportOutcome};
+use mimid_agent_store::action::{
+    ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile, Reported,
+    Role as StoreRole, SendOptions, Topic as StoreTopic,
+};
+use mimid_agent_store::api::{
+    ApiFuture, Authenticator, BlobAccessError, RemoteError, ScramExchange, StoreApi,
+};
+use mimid_agent_store::blobs::{BlobId, BlobInfo};
+use mimid_agent_store::credentials::limits::Limiter;
+use mimid_agent_store::credentials::scram::ScramError;
+use mimid_agent_store::credentials::{CredentialId, Login};
+use mimid_agent_store::db::FileError;
+use mimid_agent_store::feed::TooOld;
+use mimid_agent_store::record::{
+    Ban, Call, Key, Message, MessageExpiry as StoreExpiry, ReadPosition, Room, SystemChat,
+};
+use mimid_agent_store::{Change, Direction, Page, Point, RecordCounts, State};
+use mimid_frontend::cbor::Value;
+use mimid_frontend::result::{
+    ActionResult, AnswerResult, BlobChunk, BlobInfo as WireBlobInfo, BlobUpload, Credential,
+    Link as WireLink, Outcome, ScramChallenge, ScramFinal, ServiceReply,
+};
+use mimid_frontend::{
+    BLOB_CHUNK_LEN, MessageExpiry, Op, OutgoingFile, Payload, RecordImage, Role, RoleChange,
+    Secret, Topic,
+};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use tokio::sync::{broadcast, watch};
+
+use crate::mirror::{self, Typed};
+use crate::{Client, lock};
+
+/// Why `send_call` is refused (decision mimid-1wgh.286).
+const NO_CALL_REQUEST: &str = "a call link has no request over the front-end socket: send it with the *mimid call command, which runs at the agent";
+
+/// Why `send_message` with extensions is refused.
+const NO_EXTENSIONS: &str =
+    "Send over the front-end socket carries no mimi-content extensions (note §4.3)";
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn bad(what: &str) -> RemoteError {
+    RemoteError::BadAnswer(what.to_owned())
+}
+
+/// `payload` read as `T`.
+fn result<T: AnswerResult>(payload: Option<Payload>, what: &str) -> Result<T, RemoteError> {
+    let payload = payload.ok_or_else(|| bad(&format!("{what} has no result")))?;
+    T::from_payload(payload).map_err(|e| bad(&format!("{what}: {e}")))
+}
+
+/// `image` as the record `T`.
+fn record<T: DeserializeOwned>(
+    image: Option<&RecordImage>,
+    what: &'static str,
+) -> Result<T, RemoteError> {
+    let image = image.ok_or_else(|| bad(&format!("the answer carries no {what}")))?;
+    mirror::typed(image, what).map_err(|e| bad(&e.to_string()))
+}
+
+fn outcome_of(result: &ActionResult) -> Result<StoreOutcome, RemoteError> {
+    match result.outcome {
+        Some(Outcome::Accepted) => Ok(StoreOutcome::Accepted),
+        Some(Outcome::Queued) => Ok(StoreOutcome::Queued),
+        None => Err(bad("the answer carries no outcome")),
+    }
+}
+
+impl Client {
+    /// Sends Store action `op` and reads its `ActionResult`.
+    async fn act(&self, op: Op) -> Result<ActionResult, RemoteError> {
+        let payload = self.request(op).await?;
+        result(payload, "a Store action")
+    }
+
+    /// Puts what an action's answer carries into the mirror, if no
+    /// record of its key is there yet (crate documentation, Limitations).
+    fn adopt(&self, record: Typed) {
+        mirror::adopt(&mut lock(&self.shared.state), record);
+    }
+
+    /// [`Authenticator::check_plain`] with the address the front end's
+    /// user came from, which the agent counts failures against (decision
+    /// mimid-1wgh.274). `None` while the agent is down, as for a wrong
+    /// secret; the log says which.
+    pub async fn check_plain_from(
+        &self,
+        presented: &[u8],
+        source: Option<IpAddr>,
+    ) -> Option<Login> {
+        let op = Op::Login {
+            secret: Secret::new(presented.to_vec()),
+            source: source.map(|ip| ip.to_string()),
+        };
+        match self.request(op).await {
+            Ok(payload) => match result::<Credential>(payload, "Login") {
+                Ok(c) => Some(Login::from_agent(CredentialId(c.id), c.name)),
+                Err(error) => {
+                    tracing::debug!(error = %error, "the agent's answer to Login");
+                    None
+                }
+            },
+            Err(RemoteError::Refused { code, .. }) if code == "unauthorized" => None,
+            Err(error) => {
+                tracing::info!(
+                    name: "frontend_client_login_unchecked",
+                    error = &error as &dyn std::error::Error,
+                    "a login could not be checked at the agent"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`Authenticator::scram_start`] with the address the front end's
+    /// user came from (see [`Client::check_plain_from`]).
+    ///
+    /// # Errors
+    ///
+    /// The [`ScramError`] the agent's text names, and
+    /// [`ScramError::Unavailable`] while it is down.
+    pub async fn scram_start_from(
+        &self,
+        client_first: &[u8],
+        source: Option<IpAddr>,
+    ) -> Result<ScramExchange, ScramError> {
+        let Some(link) = self.shared.link() else {
+            return Err(ScramError::Unavailable);
+        };
+        let op = Op::ScramStart {
+            client_first: client_first.to_vec(),
+            source: source.map(|ip| ip.to_string()),
+        };
+        let payload = link.request(op).await.map_err(|e| scram_error(&e))?;
+        let challenge: ScramChallenge =
+            result(payload, "ScramStart").map_err(|_| ScramError::Unavailable)?;
+        let message =
+            String::from_utf8(challenge.server_first).map_err(|_| ScramError::Unavailable)?;
+        Ok(ScramExchange::new(
+            message,
+            RemoteScram {
+                generation: link.generation,
+                session: challenge.session,
+            },
+        ))
+    }
+
+    /// A `*mimid` command line, run at the agent (`Service`; decision
+    /// mimid-1wgh.265): the lines it answers.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`].
+    pub async fn service(&self, text: &str) -> Result<Vec<String>, RemoteError> {
+        let payload = self
+            .request(Op::Service {
+                text: text.to_owned(),
+            })
+            .await?;
+        Ok(result::<ServiceReply>(payload, "Service")?.lines)
+    }
+}
+
+/// A SCRAM exchange as the agent holds it: on which connection, under
+/// which number.
+#[derive(Debug, Clone, Copy)]
+struct RemoteScram {
+    generation: u64,
+    session: u64,
+}
+
+/// The [`ScramError`] whose RFC 5802 §7 text the agent sent, or
+/// [`ScramError::Unavailable`].
+fn scram_error(error: &RemoteError) -> ScramError {
+    match error {
+        RemoteError::Refused { code, text } => match (code.as_str(), text.as_str()) {
+            ("unauthorized", _) | (_, "invalid-proof") => ScramError::Proof,
+            (_, "channel-binding-not-supported") => ScramError::ChannelBinding,
+            (_, "channel-bindings-dont-match") => ScramError::BindingMismatch,
+            (_, "extensions-not-supported") => ScramError::Extension,
+            ("invalidArguments" | "notFound", _) => ScramError::Malformed,
+            _ => ScramError::Unavailable,
+        },
+        _ => ScramError::Unavailable,
+    }
+}
+
+fn files_of(files: &[StoreFile]) -> Option<Vec<OutgoingFile>> {
+    (!files.is_empty()).then(|| {
+        files
+            .iter()
+            .map(|f| OutgoingFile {
+                blob_id: f.blob_id.clone(),
+                media_type: f.media_type.clone(),
+                file_name: f.file_name.clone(),
+                extra: Vec::new(),
+            })
+            .collect()
+    })
+}
+
+fn expiry_of(expiry: &StoreExpiry) -> Option<MessageExpiry> {
+    (*expiry != StoreExpiry::default()).then(|| MessageExpiry {
+        sender_expires_at: expiry.sender_expires_at,
+        burn_on_read: expiry.burn_on_read.then_some(true),
+        expires_after_read_seconds: expiry.expires_after_read_seconds.map(u64::from),
+        extra: Vec::new(),
+    })
+}
+
+impl Client {
+    async fn send(
+        &self,
+        key: Key,
+        room: &str,
+        text: &str,
+        files: &[StoreFile],
+        options: &SendOptions,
+    ) -> Result<Message, ActionError> {
+        if !options.extensions.is_empty() {
+            return Err(RemoteError::NotOverTheSocket(NO_EXTENSIONS).into());
+        }
+        let result = self
+            .act(Op::Send {
+                key,
+                room: room.to_owned(),
+                text: text.to_owned(),
+                files: files_of(files),
+                expiry: expiry_of(&options.expiry),
+                in_reply_to: options.in_reply_to.clone(),
+                in_reply_to_version: options.in_reply_to_version.map(|r| r.to_vec()),
+                topic: match &options.topic {
+                    StoreTopic::Absent => Topic::Absent,
+                    StoreTopic::Id(id) => Topic::Id(id.clone()),
+                    _ => Topic::OfReply,
+                },
+            })
+            .await?;
+        let message: Message = record(result.record.as_ref(), "Message")?;
+        self.adopt(Typed::Message(Box::new(message.clone())));
+        Ok(message)
+    }
+
+    async fn message_and_outcome(&self, op: Op) -> Result<(Message, StoreOutcome), ActionError> {
+        let result = self.act(op).await?;
+        let message: Message = record(result.record.as_ref(), "Message")?;
+        Ok((message, outcome_of(&result)?))
+    }
+
+    async fn outcome(&self, op: Op) -> Result<StoreOutcome, ActionError> {
+        let result = self.act(op).await?;
+        Ok(outcome_of(&result)?)
+    }
+
+    async fn changed(&self, op: Op) -> Result<bool, ActionError> {
+        Ok(self.act(op).await?.changed.unwrap_or(false))
+    }
+
+    async fn blob_chunk(&self, id: &str, offset: u64) -> Result<Option<BlobChunk>, RemoteError> {
+        match self
+            .request(Op::BlobGet {
+                blob_id: id.to_owned(),
+                offset,
+            })
+            .await
+        {
+            Ok(payload) => Ok(Some(result(payload, "BlobGet")?)),
+            Err(RemoteError::Refused { code, .. }) if code == "notFound" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// A blob's info as the agent gave it, its id checked against its digest.
+fn blob_info(info: WireBlobInfo) -> Result<BlobInfo, RemoteError> {
+    let id = BlobId::of_digest(&info.sha256);
+    if id.as_str() != info.blob_id {
+        return Err(bad("the blob id the agent gave is not its digest's"));
+    }
+    Ok(BlobInfo {
+        id,
+        size: info.size,
+        sha256: info.sha256,
+    })
+}
+
+impl StoreApi for Client {
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.shared.state)
+    }
+
+    fn new_key(&self) -> Key {
+        let mut keys = lock(&self.shared.keys);
+        // generate() fails only past 2^80 keys in one millisecond.
+        keys.generate()
+            .unwrap_or_else(|_| ulid::Ulid::generate())
+            .to_string()
+    }
+
+    fn user(&self) -> &str {
+        &self.shared.user
+    }
+
+    fn last_seq(&self) -> u64 {
+        lock(&self.shared.feed).last()
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<u64> {
+        self.shared.ticks.subscribe()
+    }
+
+    fn changes_since(&self, seq: u64) -> Result<Vec<(u64, Change)>, TooOld> {
+        lock(&self.shared.feed).since(seq)
+    }
+
+    fn direct_room(&self, user: &str) -> Option<Key> {
+        lock(&self.shared.state).direct_room(user).cloned()
+    }
+
+    fn system_chat(&self) -> Option<SystemChat> {
+        lock(&self.shared.state).system_chat.clone()
+    }
+
+    fn record_counts(&self) -> RecordCounts {
+        let last = self.last_seq();
+        RecordCounts::of(&lock(&self.shared.state), last)
+    }
+
+    fn history(
+        &self,
+        room: &str,
+        point: &Point,
+        direction: Direction,
+        limit: usize,
+    ) -> Result<Page, ActionError> {
+        mimid_agent_store::history::page(
+            &lock(&self.shared.state),
+            room,
+            point,
+            direction,
+            limit,
+            now_ms(),
+        )
+    }
+
+    fn did_of<'a>(&'a self, user: &'a str) -> ApiFuture<'a, Option<String>> {
+        let did = (user != self.shared.user)
+            .then(|| {
+                let state = lock(&self.shared.state);
+                state
+                    .person_of_user(user)
+                    .and_then(|key| state.people.get(key))
+                    .and_then(|person| person.did.clone())
+            })
+            .flatten();
+        Box::pin(std::future::ready(did))
+    }
+
+    fn attachment_link<'a>(
+        &'a self,
+        message: &'a str,
+        blob_id: &'a str,
+        lifetime: Duration,
+    ) -> ApiFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let payload = self
+                .request(Op::AttachmentLink {
+                    message: message.to_owned(),
+                    blob_id: blob_id.to_owned(),
+                    lifetime: lifetime.as_secs(),
+                })
+                .await
+                .ok()?;
+            result::<WireLink>(payload, "AttachmentLink")
+                .ok()
+                .map(|l| l.url)
+        })
+    }
+
+    fn save(&self) -> ApiFuture<'_, Result<(), FileError>> {
+        // The agent saves after every action a front end sends
+        // (docs/design/agent-frontend-protocol.md §4.5): there is nothing
+        // here to save.
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn mark_read<'a>(&'a self, key: &'a str, at: u64) -> ApiFuture<'a, Result<bool, ActionError>> {
+        Box::pin(self.changed(Op::MarkRead {
+            message: key.to_owned(),
+            at,
+        }))
+    }
+
+    fn set_message_expiry<'a>(
+        &'a self,
+        key: &'a str,
+        seconds: Option<u64>,
+    ) -> ApiFuture<'a, Result<bool, ActionError>> {
+        Box::pin(self.changed(Op::SetMessageExpiry {
+            room: key.to_owned(),
+            seconds,
+        }))
+    }
+
+    fn set_read_position(
+        &self,
+        key: Key,
+        room: Key,
+        message: Option<Key>,
+        at: Option<u64>,
+    ) -> ApiFuture<'_, Result<ReadPosition, ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::SetReadPosition {
+                    key,
+                    room,
+                    message,
+                    at,
+                })
+                .await?;
+            let position: ReadPosition = record(result.record.as_ref(), "ReadPosition")?;
+            self.adopt(Typed::ReadPosition(position.clone()));
+            Ok(position)
+        })
+    }
+
+    fn create_room<'a>(
+        &'a self,
+        key: Key,
+        name: &'a str,
+        invite: &'a [String],
+    ) -> ApiFuture<'a, Result<Room, ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::CreateRoom {
+                    key,
+                    name: name.to_owned(),
+                    invite: invite.to_vec(),
+                })
+                .await?;
+            let room: Room = record(result.record.as_ref(), "Room")?;
+            self.adopt(Typed::Room(room.clone()));
+            Ok(room)
+        })
+    }
+
+    fn open_direct<'a>(
+        &'a self,
+        key: Key,
+        user: &'a str,
+    ) -> ApiFuture<'a, Result<(Room, bool), ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::OpenDirect {
+                    key,
+                    user: user.to_owned(),
+                })
+                .await?;
+            let room: Room = record(result.record.as_ref(), "Room")?;
+            self.adopt(Typed::Room(room.clone()));
+            Ok((room, result.changed.unwrap_or(false)))
+        })
+    }
+
+    fn accept_invite(&self, number: u64) -> ApiFuture<'_, Result<String, ActionError>> {
+        Box::pin(async move {
+            let result = self.act(Op::AcceptInvite { number }).await?;
+            match result.value.map(Payload::into_value) {
+                Some(Value::Text(room)) => Ok(room),
+                _ => Err(bad("AcceptInvite's answer carries no room").into()),
+            }
+        })
+    }
+
+    fn change_members<'a>(
+        &'a self,
+        key: &'a str,
+        changes: &'a MemberChanges,
+    ) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
+        let list = |users: &[String]| (!users.is_empty()).then(|| users.to_vec());
+        let roles = (!changes.roles.is_empty()).then(|| {
+            changes
+                .roles
+                .iter()
+                .map(|(user, role)| RoleChange {
+                    user: user.clone(),
+                    role: match role {
+                        StoreRole::Admin => Role::Admin,
+                        _ => Role::Member,
+                    },
+                    extra: Vec::new(),
+                })
+                .collect()
+        });
+        Box::pin(self.outcome(Op::ChangeMembers {
+            room: key.to_owned(),
+            invite: list(&changes.invite),
+            remove: list(&changes.remove),
+            roles,
+            leave: changes.leave.then_some(true),
+        }))
+    }
+
+    fn set_subject<'a>(
+        &'a self,
+        key: &'a str,
+        subject: &'a str,
+    ) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
+        Box::pin(self.outcome(Op::SetSubject {
+            room: key.to_owned(),
+            subject: subject.to_owned(),
+        }))
+    }
+
+    fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
+        Box::pin(self.outcome(Op::Leave {
+            room: key.to_owned(),
+        }))
+    }
+
+    fn kick<'a>(
+        &'a self,
+        key: &'a str,
+        users: &'a [String],
+    ) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
+        Box::pin(self.outcome(Op::Kick {
+            room: key.to_owned(),
+            users: users.to_vec(),
+        }))
+    }
+
+    fn ban<'a>(
+        &'a self,
+        ban_key: Key,
+        key: &'a str,
+        user: &'a str,
+        reason: Option<String>,
+        expires_at: Option<u64>,
+    ) -> ApiFuture<'a, Result<(Ban, StoreOutcome), ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::Ban {
+                    key: ban_key,
+                    room: key.to_owned(),
+                    user: user.to_owned(),
+                    reason,
+                    expires_at,
+                })
+                .await?;
+            let ban: Ban = record(result.record.as_ref(), "Ban")?;
+            self.adopt(Typed::Ban(ban.clone()));
+            Ok((ban, outcome_of(&result)?))
+        })
+    }
+
+    fn unban<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<Option<(Ban, StoreOutcome)>, ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::Unban {
+                    ban: key.to_owned(),
+                })
+                .await?;
+            if result.record.is_none() {
+                return Ok(None);
+            }
+            let ban: Ban = record(result.record.as_ref(), "Ban")?;
+            Ok(Some((ban, outcome_of(&result)?)))
+        })
+    }
+
+    fn send_message<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [StoreFile],
+        options: &'a SendOptions,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(self.send(key, room, text, files, options))
+    }
+
+    fn send_with<'a>(
+        &'a self,
+        key: Key,
+        room: &'a str,
+        text: &'a str,
+        files: &'a [StoreFile],
+        expiry: StoreExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(async move {
+            let mut options = SendOptions::new();
+            options.expiry = expiry;
+            self.send(key, room, text, files, &options).await
+        })
+    }
+
+    fn send_call<'a>(
+        &'a self,
+        _key: Key,
+        _room: &'a str,
+        _text: &'a str,
+        _call: &'a Call,
+        _expiry: StoreExpiry,
+    ) -> ApiFuture<'a, Result<Message, ActionError>> {
+        Box::pin(std::future::ready(Err(RemoteError::NotOverTheSocket(
+            NO_CALL_REQUEST,
+        )
+        .into())))
+    }
+
+    fn retract<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, StoreOutcome), ActionError>> {
+        Box::pin(self.message_and_outcome(Op::Retract {
+            message: key.to_owned(),
+        }))
+    }
+
+    fn react<'a>(
+        &'a self,
+        key: Key,
+        message: &'a str,
+        version: Option<&'a mimid_agent_store::convert::MessageRef>,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, StoreOutcome), ActionError>> {
+        Box::pin(self.message_and_outcome(Op::React {
+            key,
+            message: message.to_owned(),
+            version: version.map(|v| v.to_vec()),
+            reaction: reaction.to_owned(),
+        }))
+    }
+
+    fn unreact<'a>(
+        &'a self,
+        message: &'a str,
+        reaction: &'a str,
+    ) -> ApiFuture<'a, Result<(Message, StoreOutcome), ActionError>> {
+        Box::pin(self.message_and_outcome(Op::Unreact {
+            message: message.to_owned(),
+            reaction: reaction.to_owned(),
+        }))
+    }
+
+    fn report<'a>(
+        &'a self,
+        keys: &'a [Key],
+        reason: AbuseType,
+        note: &'a str,
+    ) -> ApiFuture<'a, Result<Reported, ActionError>> {
+        Box::pin(async move {
+            let result = self
+                .act(Op::Report {
+                    messages: keys.to_vec(),
+                    reason: reason.0,
+                    note: note.to_owned(),
+                })
+                .await?;
+            let value = result
+                .value
+                .map(Payload::into_value)
+                .ok_or_else(|| bad("Report's answer carries no value"))?;
+            let member = |name: &str| match &value {
+                Value::Map(entries) => entries.iter().find_map(|(k, v)| match (k, v) {
+                    (Value::Text(k), Value::Text(v)) if k == name => Some(v.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            };
+            let room = member("room").ok_or_else(|| bad("Report's value has no room"))?;
+            // The agent's names for mimid-agent-core's ReportOutcome
+            // (decision mimid-1wgh.276); the status of a refusal is not
+            // carried.
+            let outcome = match member("outcome").as_deref() {
+                Some("accepted") => ReportOutcome::Accepted,
+                Some("notAllowed") => ReportOutcome::NotAllowed,
+                Some("unverifiedMessage") => ReportOutcome::UnverifiedMessage,
+                Some("refused") => ReportOutcome::Refused { status: None },
+                _ => return Err(bad("Report's value has no known outcome").into()),
+            };
+            Ok(Reported::new(room, outcome))
+        })
+    }
+
+    fn ping(&self) -> ApiFuture<'_, ()> {
+        Box::pin(async move {
+            // Down, the answer is at once (D7): a front end's keepalive
+            // must not drop its users for the agent's absence.
+            if let Err(error) = self.request(mimid_frontend::Op::Ping).await {
+                tracing::debug!(error = %error, "Ping not answered by the agent");
+            }
+        })
+    }
+
+    fn blob_put<'a>(
+        &'a self,
+        content: &'a [u8],
+    ) -> ApiFuture<'a, Result<BlobInfo, BlobAccessError>> {
+        Box::pin(async move {
+            let mut chunks = content.chunks(BLOB_CHUNK_LEN).peekable();
+            let mut upload = None;
+            loop {
+                let data = chunks.next().unwrap_or_default();
+                let last = chunks.peek().is_none();
+                let payload = self
+                    .request(Op::BlobPut {
+                        upload,
+                        data: data.to_vec(),
+                        last,
+                    })
+                    .await?;
+                if last {
+                    let info = blob_info(result::<WireBlobInfo>(payload, "BlobPut")?)?;
+                    let sha256: [u8; 32] = Sha256::digest(content).into();
+                    if info.sha256 != sha256 || info.size != content.len() as u64 {
+                        return Err(bad("the agent kept other content than was sent").into());
+                    }
+                    return Ok(info);
+                }
+                upload = Some(result::<BlobUpload>(payload, "BlobPut")?.upload);
+            }
+        })
+    }
+
+    fn blob_get<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<Vec<u8>>, BlobAccessError>> {
+        Box::pin(async move {
+            let mut content = Vec::new();
+            loop {
+                let Some(chunk) = self.blob_chunk(id, content.len() as u64).await? else {
+                    return Ok(None);
+                };
+                if chunk.data.is_empty() && (content.len() as u64) < chunk.size {
+                    return Err(bad("an empty chunk before the blob's end").into());
+                }
+                content.extend_from_slice(&chunk.data);
+                if content.len() as u64 >= chunk.size {
+                    break;
+                }
+            }
+            let sha256: [u8; 32] = Sha256::digest(&content).into();
+            if BlobId::of_digest(&sha256).as_str() != id {
+                return Err(bad("the content the agent gave is not the blob's").into());
+            }
+            Ok(Some(content))
+        })
+    }
+
+    fn blob_info<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> ApiFuture<'a, Result<Option<BlobInfo>, BlobAccessError>> {
+        Box::pin(async move {
+            match self
+                .request(Op::BlobInfo {
+                    blob_id: id.to_owned(),
+                })
+                .await
+            {
+                Ok(payload) => {
+                    let info = blob_info(result::<WireBlobInfo>(payload, "BlobInfo")?)?;
+                    if info.id.as_str() != id {
+                        return Err(bad("the agent answered for another blob").into());
+                    }
+                    Ok(Some(info))
+                }
+                Err(RemoteError::Refused { code, .. }) if code == "notFound" => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+}
+
+impl Authenticator for Client {
+    fn check_plain<'a>(&'a self, presented: &'a [u8]) -> ApiFuture<'a, Option<Login>> {
+        Box::pin(self.check_plain_from(presented, None))
+    }
+
+    fn scram_start<'a>(
+        &'a self,
+        client_first: &'a [u8],
+    ) -> ApiFuture<'a, Result<ScramExchange, ScramError>> {
+        Box::pin(self.scram_start_from(client_first, None))
+    }
+
+    fn scram_finish<'a>(
+        &'a self,
+        exchange: &'a ScramExchange,
+        client_final: &'a [u8],
+    ) -> ApiFuture<'a, Result<(Login, String), ScramError>> {
+        Box::pin(async move {
+            let Some(started) = exchange.state::<RemoteScram>().copied() else {
+                return Err(ScramError::Malformed);
+            };
+            let Some(link) = self.shared.link() else {
+                return Err(ScramError::Unavailable);
+            };
+            if link.generation != started.generation {
+                // The agent held it on a connection that has ended.
+                return Err(ScramError::Unavailable);
+            }
+            let payload = link
+                .request(Op::ScramFinish {
+                    session: started.session,
+                    client_final: Secret::new(client_final.to_vec()),
+                })
+                .await
+                .map_err(|e| scram_error(&e))?;
+            let done: ScramFinal =
+                result(payload, "ScramFinish").map_err(|_| ScramError::Unavailable)?;
+            let server_final =
+                String::from_utf8(done.server_final).map_err(|_| ScramError::Unavailable)?;
+            Ok((
+                Login::from_agent(CredentialId(done.credential.id), done.credential.name),
+                server_final,
+            ))
+        })
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.shared.credential_changes.subscribe()
+    }
+
+    fn is_active(&self, id: CredentialId) -> bool {
+        !lock(&self.shared.revoked).contains(&id.0)
+    }
+
+    fn note_used(&self, id: CredentialId, by: &str) {
+        // The agent notes the use when it checks the credential (decision
+        // mimid-1wgh.274), with the front end and instance it knows.
+        let _ = (id, by);
+    }
+
+    fn limiter(&self) -> &Arc<Limiter> {
+        &self.shared.limiter
+    }
+}
