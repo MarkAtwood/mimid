@@ -30,13 +30,14 @@
 //!   client that registers the same URL twice replaces its own earlier
 //!   subscription rather than holding two. RFC 8620 does not forbid two,
 //!   but a client has no reason to want them.
-//! - Nothing here delivers a `ChatMessagePush`. This is the subscription
-//!   half; the delivery half is the rest of bead mimid-1wgh.99.
+//! - This is the subscription half. The delivery half, which sends
+//!   each `ChatMessagePush` and the `StateChange` that stands in for
+//!   one, is `push_deliver`, run by [`deliver`].
 //! - `PushVerification` is not sent. RFC 8620 §7.2.2 has the server POST
 //!   one to the endpoint and the client echo its code; mimid stores a
-//!   code of the required strength and will accept it, but until
-//!   delivery exists there is nothing to carry the verification, so a
-//!   subscription stays unverified. Tracked on the bead.
+//!   code of the required strength and will accept it, but sends none,
+//!   so a subscription stays unverified, and delivery does not wait for
+//!   verification.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -152,8 +152,6 @@
 //!   first sync has counted (`mimid_agent_store::record::Person::clients`,
 //!   the count IRC's `MONITOR` reports as 730 and 731). It is set again
 //!   whenever a room's epoch moves. The count itself is not shown.
-//!   crate-jmap's ChatContact has no field for it, so it travels in the
-//!   type's `extra`.
 //! - **Removed for lacking AppDataUpdate** (bead mimid-4lp4.4): when a
 //!   Commit that changes the `did_webvh` record removes a client whose
 //!   app lacks AppDataUpdate (`Event::RemovedWithoutAppDataUpdate`;

@@ -12,7 +12,7 @@
 //!   hers invites bob: an identity notice naming the accept-basic line.
 //!   bob accepts the downgrade: the warning notice.
 //! - The system Chat itself (draft-atwood-jmap-chat-00 §The System Chat):
-//!   each MUST of that section, and its destruction and return.
+//!   each SHOULD of that section, and its destruction and return.
 //!
 //! Oracles: the notice texts are `mimid_agent_store::notice`'s, which the
 //! store's own tests (tests/trust.rs) tie to the events; the system Chat
@@ -623,8 +623,9 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
         "no notice in the room"
     );
 
-    // §The System Chat: "MUST answer a Chat/set create of a direct Chat
-    // with that contact with alreadyExists and the system Chat's id".
+    // §The System Chat: "SHOULD answer a Chat/set create of a direct
+    // Chat with that contact with alreadyExists and the system Chat's
+    // id".
     let answer = bob
         .call(
             "Chat/set",
@@ -635,7 +636,7 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     assert_eq!(entry["type"], "alreadyExists", "{answer}");
     assert_eq!(entry["existingId"], system.as_ref(), "{answer}");
 
-    // "MUST reject, with a forbidden SetError, an attempt to add the
+    // "SHOULD reject, with a forbidden SetError, an attempt to add the
     // system Chat's contact to another Chat": a new group, and the room's.
     let answer = bob
         .call(
@@ -659,8 +660,8 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
 
     // A Message created there is a command (bead mimid-7n7n.31): it
     // stays as the owner's, its answer is a notice of the server's after
-    // it, and nothing reaches alice (§The System Chat: "MUST NOT forward
-    // it").
+    // it, and nothing reaches alice (§The System Chat: "SHOULD NOT
+    // forward it").
     while !a1.poll().await.unwrap().is_empty() {}
     let answer = bob
         .call(
