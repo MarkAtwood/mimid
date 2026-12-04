@@ -933,8 +933,14 @@ impl AgentChat {
                             .add_person(key(id), &contact.identity, contact.display_name);
                     }
                     // After the create above, so a contact created and
-                    // blocked in one request is blocked.
-                    self.store.block_person(id.as_ref(), contact.blocked);
+                    // blocked in one request is blocked. A create does
+                    // not unblock: the record it made carries a block
+                    // that outlived forgetting the user, which only an
+                    // explicit unblock lifts, and the projection writes
+                    // it back (decisions mimid-1wgh.251, .252 item 3).
+                    if held || contact.blocked {
+                        self.store.block_person(id.as_ref(), contact.blocked);
+                    }
                 }
             }
             "ReadPosition" => {

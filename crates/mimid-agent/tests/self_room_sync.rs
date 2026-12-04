@@ -6,7 +6,9 @@
 //! rename on A shows on B through JMAP and IRC; a contact added on A
 //! appears on B and a forget on A removes it there, and an older
 //! "present" applied afterwards does not bring it back; nothing B received
-//! is sent back.
+//! is sent back; and a block followed by a forget on A leaves bob blocked
+//! on both, with no contact for him and no Block op sent for the forget
+//! (decision mimid-1wgh.251).
 //!
 //! Oracles: what B's front ends show, read through them as a client
 //! would (JMAP `ChatContact/get`, IRC `METADATA GET`); which of bob's
@@ -184,6 +186,26 @@ async fn irc_display_name(running: &Running) -> String {
     value.params[4].clone()
 }
 
+/// The numeric B's IRC front end answers `METADATA GET` for bob's
+/// `display-name` with: `761` with a value, `766` with none.
+async fn irc_display_name_reply(running: &Running) -> String {
+    let (mut irc, _) = Irc::register(
+        running.irc.unwrap(),
+        &running.token(),
+        "alice",
+        &METADATA_CAPS,
+    )
+    .await;
+    irc.sync().await;
+    irc.send(&format!("METADATA {BOB} GET display-name")).await;
+    let said = irc.sync().await;
+    said.iter()
+        .find(|m| m.command == "761" || m.command == "766")
+        .unwrap_or_else(|| panic!("a 761 or 766 for display-name: {said:#?}"))
+        .command
+        .clone()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -344,6 +366,48 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
     assert_eq!(version(&a.store, &blocked), on_a[0]);
     assert_eq!(version(&a.store, &forgotten), on_a[2]);
     assert!(version(&a.store, &named) > on_a[1], "B's rename is newer");
+
+    // A blocks bob, then forgets him (decision mimid-1wgh.251): the
+    // forget sends no Block op, B keeps the block with no contact for
+    // him, and drops what he sends next.
+    assert!(a.store.block_person(&bob_on_a, true));
+    a.store.save().await.unwrap();
+    until_store("B to block bob again", &b.store, |s| {
+        person(s, BOB).is_some_and(|(_, _, blocked)| blocked)
+    })
+    .await;
+    poll_until("A to take the echo of its block", async || {
+        version(&a.store, &blocked) > on_a[0]
+    })
+    .await;
+    let block = version(&a.store, &blocked);
+    let renamed = version(&a.store, &named);
+    a.store.forget_person(&bob_on_a).unwrap();
+    a.store.save().await.unwrap();
+    until_store("B to forget bob", &b.store, |s| person(s, BOB).is_none()).await;
+    assert!(b.store.state().is_blocked(BOB), "B keeps the block");
+    poll_until("A to take the echo of its forget", async || {
+        version(&a.store, &named) > renamed
+    })
+    .await;
+    assert_eq!(version(&a.store, &blocked), block, "no Block op went");
+    assert_eq!(version(&b.store, &blocked), block, "none reached B");
+    assert!(a.store.state().is_blocked(BOB), "A keeps the block");
+    bob_says(&mut bob, &talk, "after the forget").await;
+    alice_says(&a.store, &talk, "after bob's forgotten text").await;
+    until_store("B to store A's text after it", &b.store, |s| {
+        stored(s, "after bob's forgotten text")
+    })
+    .await;
+    assert!(!stored(&b.store, "after the forget"), "B dropped it");
+    assert_eq!(person(&b.store, BOB), None, "and shows no contact for it");
+    // Neither of B's front ends shows bob as a contact.
+    common::until_probe("B's ChatContact for bob to go", &b.store, || async {
+        let contacts = client.get("ChatContact", None).await;
+        (!contacts.iter().any(|c| c["identity"] == BOB)).then_some(())
+    })
+    .await;
+    assert_eq!(irc_display_name_reply(&b).await, "766", "no name kept");
 
     b.stop().await;
     a.stop().await;

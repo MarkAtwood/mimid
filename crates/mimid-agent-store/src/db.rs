@@ -229,6 +229,9 @@ const SYSTEM_CHAT: &str = "systemChat";
 /// [`State::self_state_queue`], written only when there are any (bead
 /// mimid-7n7n.23.7). A database without it has none.
 const SELF_STATE_QUEUE: &str = "selfStateQueue";
+/// [`State::forgotten_blocks`], written only when there are any
+/// (decision mimid-1wgh.251). A database without it has none.
+const FORGOTTEN_BLOCKS: &str = "forgottenBlocks";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -294,6 +297,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             SELF_STATE_QUEUE.to_owned(),
             vec![],
             json(&state.self_state_queue)?,
+        );
+    }
+    if !state.forgotten_blocks.is_empty() {
+        put(
+            "meta",
+            FORGOTTEN_BLOCKS.to_owned(),
+            vec![],
+            json(&state.forgotten_blocks)?,
         );
     }
     for r in state.rooms.values() {
@@ -542,6 +553,9 @@ impl Database {
         }
         if let Some(row) = meta.get(SELF_STATE_QUEUE) {
             state.self_state_queue = from_json("meta", SELF_STATE_QUEUE, &row.record)?;
+        }
+        if let Some(row) = meta.get(FORGOTTEN_BLOCKS) {
+            state.forgotten_blocks = from_json("meta", FORGOTTEN_BLOCKS, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

@@ -10,12 +10,15 @@
 //! is not sent back.
 //!
 //! - `block/<user>`: the person's [`crate::record::Person::blocked`]; a
-//!   block for a user with no person record makes one. A block drops what
-//!   that user sends from the point the sync processes it (§5.3), as a
-//!   block made here does.
+//!   block for a user with no person record makes one, unless the user is
+//!   blocked already with the contact forgotten
+//!   ([`crate::State::forgotten_blocks`]), and an unblock for one lifts
+//!   that block. A block drops what that user sends from the point the
+//!   sync processes it (§5.3), as a block made here does.
 //! - `contact/<user>` present: a person record with that display name,
-//!   made if there is none; absent: the person record is forgotten, as
-//!   [`Store::forget_person`] forgets it here.
+//!   made if there is none (blocked, if a block outlived a forget);
+//!   absent: the person record is forgotten, as [`Store::forget_person`]
+//!   forgets it here, and its block is kept (decision mimid-1wgh.251).
 //! - `read/<room>`: every read position of the room behind the mark moves
 //!   to the newest message held at or below it, and every message at or
 //!   below it is read at the mark's read time ([`Store::mark_read`]),
@@ -34,8 +37,8 @@
 //! - Ops naming the user themself are not applied: a person record is a
 //!   contact, and the user is not a contact of their own.
 //! - A forgotten person comes back as a new record when they are next seen
-//!   as a sender or participant, as after a forget made here; their block
-//!   entry in the table does not follow them back.
+//!   as a sender or participant, as after a forget made here, blocked if
+//!   they were blocked when forgotten (decision mimid-1wgh.251).
 //! - A read mark for a room with no record yet moves nothing; messages
 //!   that arrive in it later are still read on arrival.
 //! - A read mark does not make a read position for a room that has none:
@@ -123,10 +126,16 @@ impl Store {
             Some(key) => {
                 let _ = self.block_person_here(&key, blocked);
             }
+            // Blocked already, with the contact forgotten: no record to
+            // make (decision mimid-1wgh.252 item 4).
+            None if blocked && self.state().is_blocked(user) => {}
             None if blocked => {
                 self.add_person_here(self.mint(), user, None, true);
             }
-            None => {}
+            // An unblock lifts a block that outlived a forget.
+            None => {
+                self.state().take_forgotten_block(user);
+            }
         }
     }
 

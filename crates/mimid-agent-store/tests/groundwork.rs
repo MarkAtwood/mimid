@@ -1855,6 +1855,72 @@ async fn a_blocked_persons_message_is_dropped_on_receive() {
     until_store(&bob, &changes, |s| key_of(s, "after the unblock").is_some()).await;
 }
 
+/// Decision mimid-1wgh.251: a block survives forgetting the person. The
+/// forgotten person's next message is dropped as a blocked one, no
+/// person record comes back for it, a record made for them again is
+/// blocked, and only an explicit unblock lets their messages through.
+///
+/// Oracle: the decision's rule (forget removes the contact and its name;
+/// the block stays until an explicit unblock). The drop is bounded by
+/// `SyncReport::blocked`, as in
+/// `a_blocked_persons_message_is_dropped_on_receive`.
+#[tokio::test]
+async fn a_block_survives_forgetting_the_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, _, changes) = alice_and_bob(dir.path()).await;
+    alice.send_text(&room, "before the block").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "before the block").is_some()).await;
+    let person = bob
+        .state()
+        .person_of_user(ALICE)
+        .cloned()
+        .expect("a person record for alice");
+    assert!(bob.block_person(&person, true), "alice is blocked");
+    let forgotten = bob.forget_person(&person).expect("forgotten");
+    assert_eq!(forgotten.user, ALICE);
+    assert!(
+        bob.state().person_of_user(ALICE).is_none(),
+        "the contact is gone"
+    );
+
+    alice.send_text(&room, "after the forget").await.unwrap();
+    let mut watch = changes.watch(&bob);
+    let dropped = watch
+        .until(
+            "the sync that drops the forgotten person's message",
+            async || {
+                let report = bob.sync().await.unwrap();
+                if report.blocked > 0 {
+                    return common::Outcome::Ready(report);
+                }
+                if key_of(&bob, "after the forget").is_some() {
+                    return common::Outcome::Refuted(
+                        "the forgotten person's message was recorded: the forget lifted the block"
+                            .to_owned(),
+                    );
+                }
+                common::Outcome::Waiting
+            },
+        )
+        .await;
+    assert_eq!(dropped.blocked, 1, "{dropped:?}");
+    assert!(
+        bob.state().person_of_user(ALICE).is_none(),
+        "the dropped message brings no contact back"
+    );
+
+    // Made again, the record is blocked; an explicit unblock lifts it.
+    let again = bob.new_key();
+    assert!(
+        bob.add_person(again.clone(), ALICE, None).blocked,
+        "a record made again carries the block"
+    );
+    assert!(bob.block_person(&again, false), "alice is unblocked");
+    assert!(!bob.state().is_blocked(ALICE));
+    alice.send_text(&room, "after the unblock").await.unwrap();
+    until_store(&bob, &changes, |s| key_of(s, "after the unblock").is_some()).await;
+}
+
 /// Bead mimid-1wgh.177.1.40.2: the store's provider handle answers while
 /// the store's agent lock is held, as by a sync or a send.
 #[tokio::test]

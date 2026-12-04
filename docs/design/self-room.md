@@ -84,6 +84,19 @@ writes them from the record at every change, as it writes `did`
 (crates/mimid-agent-jmap/src/project.rs, `CONTACT_PROJECTED`; decision
 mimid-1wgh.248 item 10).
 
+The two registers are independent: a block survives forgetting the
+contact (decision mimid-1wgh.251). Forget removes the contact and its
+name, sends the Contact op alone (`present` false) and never a Block op,
+and leaves `block/<user>` as it was, here and on every device that
+applies it. With no person record to carry it, the block is kept in
+`State::forgotten_blocks` (state.rs; saved as the meta row
+`forgottenBlocks`), which `State::is_blocked` reads, so what that user
+sends is still dropped, and neither front end shows them as a contact.
+A person record made for them again, when they are next seen or added,
+is blocked; an explicit unblock, there or from another device, is what
+lifts it (readings: decision mimid-1wgh.252). Decision mimid-1wgh.248
+item 6, which let a forget clear the block, is overruled.
+
 Read positions name the message by its MIMI MessageId
 (mimi-content-10 §3.3; `Message::mimi_id`, record.rs:512-515) and its
 hub `accepted_at` (§3.4), never by store key. Store keys are ULIDs that
@@ -429,7 +442,11 @@ store does today, and a burn-on-read message cannot be unread anyway.
   back. The change feed gets the usual `PersonAdded`, `PersonChanged`,
   `PersonForgotten`, `ReadPositionMoved`, `MessageExpired`, so front
   ends update as if the user had acted here.
-- A block or contact for a user with no Person record makes one.
+- A block or contact for a user with no Person record makes one, except
+  a block for a user already blocked with the contact forgotten, which
+  has nothing to make. An unblock for such a user lifts the kept block
+  (§2.1; decision mimid-1wgh.251). A forget applied keeps the block, as
+  a local one does.
 - A block applies to messages processed after it. The provider delivers
   one stream for all the account's rooms, in the order it stored them
   (binary-live-stream.md §6.3). So every device processes a block op at
@@ -446,8 +463,10 @@ self_state/apply.rs, and the read on arrival is in sync.rs's
 `store_message`. Decision mimid-1wgh.248 records the readings this
 section leaves open: an op only for a change that changed something,
 the queue kept with the records and sent after each sync round's
-delivery, a forgotten person's block, and read ops neither sent nor
-merged until `share_reads` (step 9).
+delivery, and read ops neither sent nor merged until `share_reads`
+(step 9). Its reading of a forgotten person's block (item 6) is
+overruled by decision mimid-1wgh.251 (§2.1), built in bead
+mimid-7n7n.23.13.
 
 ### 5.4 Tombstone retention
 
