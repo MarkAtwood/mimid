@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::project::VTC;
-use mimid_agent_store::action::{MemberChanges, OutgoingFile, Role, SendOptions, Topic};
+use mimid_agent_store::action::{
+    Confirm, MemberChanges, OutgoingFile, Refusal, Role, SendOptions, Topic, Verification,
+};
 use mimid_agent_store::blobs::{BlobError, BlobQuota, BlobStore, MAX_ATTACHMENT_LEN};
 use mimid_agent_store::convert::parse_utc_date;
 use mimid_agent_store::record::{Call, MessageExpiry, RoomStatus};
@@ -383,6 +385,15 @@ impl AgentChat {
             .system_chat
             .as_ref()
             .map(|c| Id::from(c.key.as_str()))
+    }
+
+    /// The account capability's `ownIdentity` (draft-atwood-jmap-chat-00
+    /// §OwnIdentity; bead mimid-7n7n.10.9): the user's own half of a
+    /// comparison code and their devices now, as the records have them
+    /// ([`crate::trust::own_identity`]).
+    #[must_use]
+    pub fn own_identity(&self) -> Value {
+        crate::trust::own_identity(&self.store.state())
     }
 
     /// The id of the system Chat's contact, the server, if there is one.
@@ -991,6 +1002,149 @@ impl AgentChat {
     }
 }
 
+/// A `ChatContact/set` update's verifications ([`take_verification`]):
+/// what the store is asked, and for each device the patch's paths, which
+/// a refusal names.
+pub(crate) struct Asked {
+    verification: Verification,
+    device_paths: Vec<(String, Vec<String>)>,
+}
+
+/// Takes out of patch `map` the properties of draft-atwood-jmap-chat-00
+/// §Verifying a Contact (`verified`, `verifiedComparisonCode`,
+/// `devices/<id>/verified`, `devices/<id>/verifiedFingerprint`), none of
+/// which the backend's object is written from: the echoes are never
+/// stored, and the rest is the store's. `None` when the patch has none.
+/// crate-jmap's handler has refused every other `devices` path and every
+/// shape it judges alone (a missing echo, an echo alone, a value of the
+/// wrong type), so what is left is taken as it comes.
+pub(crate) fn take_verification(map: &mut serde_json::Map<String, Value>) -> Option<Asked> {
+    let confirm = |verified: Option<Value>, echo: Option<Value>| -> Option<Confirm> {
+        match verified?.as_bool()? {
+            true => Some(Confirm::Verify {
+                shown: echo
+                    .and_then(|e| e.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            }),
+            false => Some(Confirm::Unverify),
+        }
+    };
+    let mut verification = Verification::default();
+    let mut device_paths = Vec::new();
+    let echo = map.remove("verifiedComparisonCode");
+    verification.person = confirm(map.remove("verified"), echo);
+    let devices: std::collections::BTreeSet<String> = map
+        .keys()
+        .filter_map(|k| k.strip_prefix("devices/")?.split_once('/'))
+        .map(|(device, _)| device.to_owned())
+        .collect();
+    for device in devices {
+        let verified_path = format!("devices/{device}/verified");
+        let echo_path = format!("devices/{device}/verifiedFingerprint");
+        let paths: Vec<String> = [&verified_path, &echo_path]
+            .into_iter()
+            .filter(|p| map.contains_key(*p))
+            .cloned()
+            .collect();
+        let echo = map.remove(&echo_path);
+        if let Some(confirm) = confirm(map.remove(&verified_path), echo) {
+            verification.devices.push((device.clone(), confirm));
+        }
+        device_paths.push((device, paths));
+    }
+    let asked = verification.person.is_some() || !device_paths.is_empty();
+    asked.then_some(Asked {
+        verification,
+        device_paths,
+    })
+}
+
+impl AgentChat {
+    /// Makes the verifications `asked` of ChatContact `id` through the
+    /// store ([`Store::apply_verification`], which compares each echo
+    /// under the agent's lock), or refuses all of them with
+    /// `invalidProperties` naming the property draft-atwood-jmap-chat-00
+    /// §Verifying a Contact names for each reason.
+    async fn verify_contact(
+        &self,
+        id: &Id,
+        asked: &Asked,
+    ) -> Result<(), BackendSetError<MemoryError>> {
+        let user = self
+            .store
+            .state()
+            .people
+            .get(id.as_ref())
+            .map(|p| p.user.clone());
+        let refusals = match user {
+            Some(user) => match self
+                .store
+                .apply_verification(&user, &asked.verification)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ActionError::NotVerified(refusals)) => refusals,
+                Err(e) => return Err(action_failure(e)),
+            },
+            // No person: the system Chat's contact, the server, which
+            // has no code and no devices.
+            None => {
+                let mut refusals = Vec::new();
+                if matches!(asked.verification.person, Some(Confirm::Verify { .. })) {
+                    refusals.push(Refusal::NoCode);
+                }
+                refusals.extend(
+                    asked
+                        .device_paths
+                        .iter()
+                        .map(|(device, _)| Refusal::NoSuchDevice(device.clone())),
+                );
+                if refusals.is_empty() {
+                    return Ok(());
+                }
+                refusals
+            }
+        };
+        let paths_of = |device: &str| -> Vec<String> {
+            asked
+                .device_paths
+                .iter()
+                .find(|(d, _)| d == device)
+                .map(|(_, paths)| paths.clone())
+                .unwrap_or_default()
+        };
+        let mut properties = std::collections::BTreeSet::new();
+        for refusal in refusals {
+            match refusal {
+                Refusal::NoCode | Refusal::OwnerOnly => {
+                    properties.insert("verified".to_owned());
+                }
+                Refusal::CodeNotShown => {
+                    properties.insert("verifiedComparisonCode".to_owned());
+                }
+                Refusal::NoSuchDevice(device) => properties.extend(paths_of(&device)),
+                Refusal::NoFingerprint(device) => {
+                    properties.insert(format!("devices/{device}/verified"));
+                }
+                Refusal::FingerprintNotShown(device) => {
+                    properties.insert(format!("devices/{device}/verifiedFingerprint"));
+                }
+                // Refusal is #[non_exhaustive].
+                _ => {
+                    properties.insert("verified".to_owned());
+                }
+            }
+        }
+        Err(BackendSetError::SetError(Box::new(
+            set_error(
+                SetErrorType::InvalidProperties,
+                "the verification does not match what this contact shows now",
+            )
+            .with_properties(properties),
+        )))
+    }
+}
+
 /// The store key of the record JMAP id `id` names: the same text.
 pub(crate) fn key(id: &Id) -> String {
     id.as_ref().to_owned()
@@ -1423,6 +1577,7 @@ impl ChatStore for AgentChat {
         let mut patch = patch;
         let mut content = false;
         let mut expiry_policy = None;
+        let mut verifying = false;
         // Before anything is written or sent: a property this front end
         // does not implement is refused rather than kept in the record's
         // `ext["jmap"]` and given back at every read
@@ -1459,13 +1614,34 @@ impl ChatStore for AgentChat {
                     content = true;
                 }
             }
+            // draft-atwood-jmap-chat-00 §Verifying a Contact: the store
+            // checks and makes the verifications; the echoes are never
+            // stored, and the save's projection writes what they changed
+            // (bead mimid-7n7n.10.9).
+            "ChatContact" => {
+                let mut value = serde_json::to_value(&patch).map_err(serde_failure)?;
+                if let Value::Object(map) = &mut value
+                    && let Some(asked) = take_verification(map)
+                {
+                    self.verify_contact(id, &asked).await?;
+                    verifying = true;
+                    patch = serde_json::from_value(value).map_err(serde_failure)?;
+                }
+            }
             name if local(name) => {}
             name => return Err(unsupported_type(name)),
         }
-        let result = self
-            .inner
-            .update_object::<O>(caller, account_id, id, patch)
-            .await;
+        let empty = serde_json::to_value(&patch)
+            .ok()
+            .and_then(|v| v.as_object().map(serde_json::Map::is_empty))
+            .unwrap_or(false);
+        let result = if verifying && empty {
+            Ok(None)
+        } else {
+            self.inner
+                .update_object::<O>(caller, account_id, id, patch)
+                .await
+        };
         // An edit or retraction is in the records already.
         if result.is_ok() && !content {
             self.record_local(O::TYPE_NAME, id).await;
@@ -1475,7 +1651,21 @@ impl ChatStore for AgentChat {
         {
             self.store.set_message_expiry(id.as_ref(), seconds);
         }
-        self.saved(result).await
+        let result = self.saved(result).await;
+        if verifying && result.is_ok() {
+            // RFC 8620 §5.3: the server-set properties the verification
+            // moved (`trust`, `devices`), as the save's projection wrote
+            // them.
+            let contact = self
+                .stored::<ChatContact>(id)
+                .await
+                .map_err(BackendSetError::Other)?;
+            return contact
+                .map(|c| serde_json::to_value(c).and_then(serde_json::from_value))
+                .transpose()
+                .map_err(serde_failure);
+        }
+        result
     }
 
     async fn destroy_object<O: SetObject + Send + Sync>(

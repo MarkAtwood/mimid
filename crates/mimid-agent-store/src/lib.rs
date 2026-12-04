@@ -111,6 +111,7 @@ pub mod edit;
 pub mod expiry;
 pub mod feed;
 pub mod history;
+pub mod identity_view;
 pub mod links;
 pub mod notice;
 pub mod projection;

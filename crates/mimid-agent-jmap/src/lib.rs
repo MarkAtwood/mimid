@@ -129,6 +129,21 @@
 //!   `mimid_agent_store::record::Sender::Agent`), and it is stored
 //!   once per room and change, however often the agent reports it.
 //!   INVENTED, NOT FROM SPEC: the notice and its text.
+//! - **Identity trust** ([`trust`]; draft-atwood-jmap-chat-00 §Trust,
+//!   §ChatContactDevice, §OwnIdentity, §Verifying a Contact; bead
+//!   mimid-7n7n.10.9): each ChatContact carries the comparison code
+//!   (`comparisonCode`, `comparisonCodeCovers`), the contact's trust
+//!   summary (`trust`), whether the owner verified the code
+//!   (`verified`), and the contact's devices now (`devices`), each with
+//!   its fingerprint, trust and `verified`; each received Message
+//!   carries the sending device and its trust as they were at arrival
+//!   (`senderDeviceId`, `senderTrust`); the account capability carries
+//!   the owner's own half and devices (`ownIdentity`, this device marked
+//!   `isThisDevice`). `ChatContact/set` sets `verified`, or a device's
+//!   `verified`, with the code or fingerprint the owner was shown,
+//!   compared octet for octet under the agent's lock
+//!   (`Store::apply_verification`); verifying a contact whose identity
+//!   changed accepts the new one. The echoes are never stored.
 //! - **Reachability** (draft-atwood-jmap-chat-00 §ChatContact; bead
 //!   mimid-1wgh.148): a ChatContact's `reachable` is `true` when at least
 //!   one of the user's clients is a leaf of the MLS group of a room this
@@ -339,9 +354,10 @@
 //!   under their ids (see `persist` for its limits).
 //! - `/set` methods on Chats and Messages hold the agent while they send,
 //!   so they wait for a running `sync` and for the hub.
-//! - A JMAP user can see that a contact's identity changed or a device
-//!   appeared, but can act on it only from IRC: there is no verify or
-//!   accept method, and no Message or ChatContact property carries trust.
+//! - Accepting a contact's changed identity without verifying it, and
+//!   the downgrade to BasicCredential, have no JMAP property
+//!   (draft-atwood-jmap-chat-00 §Verifying a Contact): a JMAP user asks
+//!   for them in the system Chat (`accept <user> <scid|basic>`).
 //! - The identity notice is local to this account: it is not sent to the
 //!   room, and a client may show it as the user's own message. A notice is
 //!   kept until the client destroys it.
@@ -379,6 +395,7 @@ mod render;
 pub mod report;
 pub mod retry;
 mod sync;
+pub mod trust;
 pub mod vtc;
 mod vtc_backend;
 mod vtc_stream;

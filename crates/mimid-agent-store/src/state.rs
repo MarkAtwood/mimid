@@ -83,6 +83,13 @@ pub struct State {
     /// (`mimid-agent-jmap`'s `project_person`). `None` where no leaf of
     /// theirs carries a did:webvh credential (bead mimid-i0id.16).
     pub own_did: Option<String>,
+    /// The agent's identity facts a front end needs without the agent:
+    /// the SCID of this device's own `did_webvh` credential, this
+    /// device's own Client key, and each contact's pinned and presented
+    /// SCIDs. Read from the agent at each sync and after each identity
+    /// action ([`crate::identity_view`]), and not saved, as
+    /// [`State::own_did`] is not: the agent's state keeps them.
+    pub identities: crate::identity_view::Identities,
     /// This device's changes to messages that the agent queued, oldest
     /// first, until the hub takes or refuses them ([`crate::queued`];
     /// bead mimid-7n7n.30).

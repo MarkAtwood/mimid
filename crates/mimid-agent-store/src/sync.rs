@@ -472,6 +472,11 @@ impl Store {
                 self.refresh_dids(&agent, None, &mut changes);
                 self.refresh_clients(&agent, &mut changes);
             }
+            // The pins and the user's own SCID move without an epoch (an
+            // identity change seen, an accept), and reading them is a few
+            // lookups a person, so every round reads them
+            // (crate::identity_view).
+            self.refresh_identities(&agent, &mut changes);
             // This device's own changes to shared state, into the self
             // room's outbox once the agent has read this delivery, so they
             // go in the room's epoch as this device now has it; what left
@@ -1506,6 +1511,8 @@ impl Store {
                 }
             }
         }
+        // Every key a room's leaves hold now.
+        let current: BTreeSet<Key> = seen.keys().cloned().collect();
         // The keys whose record is new or names another user, with their
         // fingerprints, computed without the records' lock.
         let fresh: Vec<Key> = {
@@ -1541,8 +1548,9 @@ impl Store {
                         continue;
                     };
                     record.last_seen = now;
-                    if record.binding != s.binding {
+                    if record.binding != s.binding || record.left_at.is_some() {
                         record.binding = s.binding;
+                        record.left_at = None;
                         changes.push(Change::ClientChanged(key));
                     }
                     continue;
@@ -1576,6 +1584,7 @@ impl Store {
                         first_seen: now,
                         last_seen: now,
                         verified_at: None,
+                        left_at: None,
                         ext: BTreeMap::new(),
                     },
                 );
@@ -1584,6 +1593,15 @@ impl Store {
                 } else {
                     Change::ClientChanged(key)
                 });
+            }
+            // A key no room's leaves hold now has left every room this
+            // device is in (bead mimid-7n7n.10.9): kept, as every Client
+            // is, but no longer one of its person's devices now.
+            for (key, record) in &mut state.clients {
+                if record.left_at.is_none() && !current.contains(key) {
+                    record.left_at = Some(now);
+                    changes.push(Change::ClientChanged(key.clone()));
+                }
             }
         }
         for notice in due {

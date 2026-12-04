@@ -334,13 +334,12 @@ impl Daemon {
         let endpoint_for = |base: &str, port: u16, names: Vec<String>| {
             let jmap = match &chat {
                 Some(chat) => {
-                    let (session, session_state) =
+                    let (session, _) =
                         http::session(base, &config.user_uri, &account, Some(chat.vtc_options()))?;
                     Some(Jmap {
                         dispatcher: http::dispatcher(chat, &credentials, &account),
                         chat: Arc::clone(chat),
                         session,
-                        session_state,
                         capabilities: http::allowed_capabilities(chat.vtc_options().enabled),
                     })
                 }

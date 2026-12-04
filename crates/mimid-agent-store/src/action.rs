@@ -96,7 +96,7 @@ use crate::sync::{MAX_ALIASES, RoomRoles, now_ms};
 
 pub mod identity;
 
-pub use identity::{Code, Comparison};
+pub use identity::{Code, Comparison, Confirm, Refusal, Verification};
 
 /// What a send of a message came to: accepted by the hub, or queued in
 /// the agent's outbox with its outcome unknown (bead mimid-7n7n.19).
@@ -317,6 +317,10 @@ pub enum ActionError {
     /// A verification of a device whose key has no fingerprint to compare.
     #[error("device {0} has no fingerprint to compare")]
     NoFingerprint(Key),
+    /// A verification [`crate::Store::apply_verification`] refused, each
+    /// reason once; nothing of it was done.
+    #[error("not verified: {0:?}")]
+    NotVerified(Vec<identity::Refusal>),
 }
 
 impl ActionError {

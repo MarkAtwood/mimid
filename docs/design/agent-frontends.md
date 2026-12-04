@@ -159,12 +159,23 @@ write made keeps its JMAP id as its key.
   leaf presents it, proven only by its binding); the key in hex; the
   30-digit device fingerprint (decision mimid-1wgh.206); its binding as
   of the last sync that found it a leaf (pinned or changed did:webvh,
-  `x509` valid or not, basic); first and last seen; `verified_at`.
+  `x509` valid or not, basic); first and last seen; `verified_at`;
+  `left_at`, set when a sync finds its key a leaf of no room this device
+  is in and cleared when it comes back (decision mimid-1wgh.283).
   Kept after its leaf is gone, since whether a key was seen before is
   what the new-device notice turns on; forgotten with its person. The
   feed carries `ClientAdded`, `ClientChanged` and `ClientForgotten`
-  (identity-trust.md §5.1, §5.5). JMAP has no object for it yet (bead
-  mimid-7n7n.10.9); IRC shows it through the service nick.
+  (identity-trust.md §5.1, §5.5). JMAP shows a contact's devices without
+  `left_at` in its ChatContact's `devices`, and the user's own in the
+  account capability's `ownIdentity` (bead mimid-7n7n.10.9;
+  identity-trust.md §6.2); IRC shows them through the service nick.
+- **Identities** (not saved): the agent's identity facts a front end
+  needs without the agent, read at every sync and after every identity
+  action: the user's own SCID and Client key, and each person's pinned
+  and presented SCIDs (mimid-agent-store `identity_view`). With the
+  Client and Person records they give each contact's comparison code in
+  display form, whose identity it covers, and their devices with their
+  trust now, which the JMAP projection renders.
 - **Attachment**: blob id (`s` + SHA-256 hex); file name (made safe,
   sync.rs:1017-1034); media type; size; SHA-256. Pending retries keep the
   ExternalPart, its attempt count and next try, as `PendingAttachment`
@@ -185,8 +196,10 @@ write made keeps its JMAP id as its key.
   client, verified}`. The store keeps the kind and writes the text, so
   each front end renders it its own way: IRC as a NOTICE, an identity
   notice with a line naming the service command; JMAP as a Message, an
-  identity notice with a paragraph naming the IRC line, since JMAP Chat
-  cannot act on it yet (identity-trust.md §6.2). A notice about one room
+  identity notice with a paragraph naming the system Chat line, since
+  JMAP Chat has no property for accepting without verifying and a
+  client may show nothing of the identity properties (identity-trust.md
+  §6.2). A notice about one room
   (`RemovedWithoutAppDataUpdate`, `MessagesLost`, `ChangeRefused`) is in
   that room, from the server on IRC and from the account on JMAP. Every
   other kind is account-level and is stored once, in the system Chat

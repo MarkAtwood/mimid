@@ -35,10 +35,10 @@ sub-issues. Built, as of 2026-12-03:
 | 5 | mimid-7n7n.10.6 | §5.2, §5.3: verify, unverify, the trust snapshot, their notices |
 | 6 | mimid-7n7n.10.7 | §6.1: IRC |
 | 7 | mimid-7n7n.10.8 | §6.2, the part without spec changes: JMAP notices; the docs |
+| 8 | mimid-7n7n.10.9 | §6.2: the JMAP properties of draft-atwood-jmap-chat-00 (jmap-chat-spec 026bcc0, crate-jmap 81464b8e); decisions mimid-1wgh.282, .283 |
 | 9 | mimid-7n7n.10.10 | the "Comparing identities" section of draft-atwood-mls-didwebvh-credential, committed locally |
 
-Not built: step 8 (mimid-7n7n.10.9), the JMAP properties of §6.2,
-gated on Mark's approval of jmap-chat-spec and crate-jmap text.
+Every step is built (2026-12-04).
 Values marked INVENTED, NOT FROM SPEC are mimid's own and open to change.
 Sizes are estimates.
 
@@ -615,33 +615,73 @@ Without spec changes (built by bead mimid-7n7n.10.8):
   or `accept <user> basic` for an identity change, and `devices <user>`
   for a new device, whose store text names the IRC line. The store's
   texts are unchanged, as IRC's `/msg *mimid` lines are added in IRC's
-  renderer. The Client changes on the feed are skipped by
-  the JMAP projection until step 8 gives them somewhere to go.
+  renderer. Since step 8 the Client changes on the feed are changes of
+  their person's ChatContact (below).
 
-Everything else needs jmap-chat-spec and crate-jmap text, each write
-with Mark's approval (AGENTS.md), and decision mimid-1wgh.4.81.27 rules
-out mimid-only extra fields. A proposal for that text, not made:
+The properties (step 8, bead mimid-7n7n.10.9). Mark's decision B
+(2026-12-02) put them in draft-atwood-jmap-chat-00, generic and not
+MIMI-specific; his answers of 2026-12-04 on the bead settled the text,
+which is in jmap-chat-spec 026bcc0 (§Trust, §ChatContactDevice,
+§OwnIdentity, §ChatContact, §Verifying a Contact, §Message), with the
+matching types and `ChatContact/set` handler in crate-jmap 81464b8e.
+The proposal this section made before (`acceptedDid`, `clients`,
+`credentialType`, `firstSeenAt`, in draft-atwood-jmap-chat-mimi-00)
+was not taken: accepting without verifying stays a system Chat
+request, and the vocabulary is the draft's five values.
 
-- in draft-atwood-jmap-chat-mimi-00, a section "Identity Verification":
-  - `ChatContact.comparisonCode` (String|null, server-set): §3;
-  - `ChatContact.trust` (String, server-set): the person's summary;
-  - `ChatContact.verified` (Boolean, client-settable): `verify_person`
-    and `unverify_person`; setting it `true` while `trust` is `changed`
-    accepts the presented identity;
-  - `ChatContact.acceptedDid` (String, client-settable, write-only in
-    effect): accept without verification; must equal the DID now
-    presented;
-  - `ChatContact.clients` (Id[ContactClient], server-set except
-    `verified`): `fingerprint`, `credentialType`, `trust`,
-    `firstSeenAt`, `verified`; a map, so a PatchObject can set
-    `clients/<id>/verified`;
-  - `Message.senderClientId` (Id|null) and `Message.senderTrust`
-    (String|null), server-set;
-- in draft-atwood-jmap-chat-did-00 §Optional `did` field, a sentence that
-  a server defining verification elsewhere may indicate it there, since
-  that section now says no indication exists (line 211);
-- crate-jmap: the fields on `ChatContact` (crate-jmap-chat-types
-  src/contact.rs) and `Message`, and `ContactClient`.
+As built:
+
+- **The records a front end reads.** A projection may not take the
+  agent (mimid-agent-store `Frontend::before_save`), so the agent's
+  identity facts (the user's own SCID and Client key, each person's
+  pinned and presented
+  SCIDs) are copied into the store's `State` at every sync and after
+  every identity action, not saved (mimid-agent-store
+  `identity_view::Identities`); a person whose facts move is a
+  `PersonChanged`. A Client gains `left_at`, so `devices` lists only the
+  keys that are leaves now (decision mimid-1wgh.283).
+- **ChatContact** (mimid-agent-jmap `trust`): `comparisonCode` in the
+  display form of §3.3 (groups of five, single spaces), over the
+  contact's presented SCID if there is one, else their pin, and the
+  user's own; `comparisonCodeCovers` `both`, `contact` (only they have
+  did:webvh) or `owner` (only the user has); `devices`, keyed by Client
+  key, each with `fingerprint`, `trust` and `verified`; `verified`, the
+  person's verified SCID still their pin; `trust`, the draft's summary
+  (decision mimid-1wgh.282 for the empty cases). `devices` and `trust`
+  are absent for a contact of whom no device and no SCID was ever seen.
+- **The mapping** of §2.3's seven values onto the draft's five:
+
+  | mimid | draft |
+  |---|---|
+  | `changed` | `changed` |
+  | `certificateUnverified` | `invalid` |
+  | `verified` | `verified` |
+  | `unverified` | `unverified` |
+  | `pinned` | `unverified` |
+  | `certified` | `providerVouched` |
+  | `provider` | `providerVouched` |
+
+- **Message**: `senderDeviceId` the record's `senderClient`, and
+  `senderTrust` its snapshot mapped, both made with the Message and
+  never rewritten (§5.3).
+- **`ownIdentity`** in the account capability: the user's own half, and
+  their devices now, this device `isThisDevice`. The Session's state
+  moves with it.
+- **Writes** (`ChatContact/set` update; mimid-agent-store
+  `Store::apply_verification`): crate-jmap's handler refuses the shapes
+  it can judge alone (a missing echo, an echo alone, any other `devices`
+  path, `isThisDevice` among them). The rest is compared under the
+  agent's lock against the view recomputed there: `verified: true`
+  needs a code (else `invalidProperties` naming `verified`), the echo
+  equal octet for octet (else naming `verifiedComparisonCode`), and a
+  code covering the contact (else naming `verified`); a device must be
+  one of theirs now (else naming its paths), have a fingerprint (else
+  naming `devices/<id>/verified`), and its echo must equal it (else
+  naming `devices/<id>/verifiedFingerprint`). A refusal refuses the
+  whole update. Verifying a code over a presented SCID accepts it first
+  (`verify_person`'s path) and binds the devices again before the
+  answer, which carries the recomputed `trust` and `devices`. `false`
+  unverifies, and needs no echo. The echoes are never stored.
 
 ## 7. Security notes
 
