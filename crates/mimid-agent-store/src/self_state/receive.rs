@@ -40,7 +40,6 @@ use mimid_agent_core::uri::normalized_uri;
 use mimid_agent_core::{Agent, ReceivedMessage};
 
 use super::codec::{Op, SELF_STATE_MEDIA_TYPE, SelfState, Snapshot, Version, VersionedEntry};
-use super::merge::{Key, SelfStateTable};
 use crate::Store;
 
 impl Store {
@@ -134,7 +133,18 @@ impl Store {
                 if let Some(watermark) = snapshot.watermark {
                     table.adopt_watermark(watermark);
                 }
-                let covers = covers(&table, &entries);
+                // Judged with the sender's earlier messages of the same
+                // series (self_state::snapshot::series; decision
+                // mimid-1wgh.257). This device's own are not judged.
+                let covers = !sent_here
+                    && self.snapshot_series().add(
+                        &message.room,
+                        &message.sender_key,
+                        &snapshot.entries,
+                        shared,
+                        snapshot.watermark,
+                        &table,
+                    );
                 drop(table);
                 self.snapshot_arrived(sent_here, covers);
                 merged
@@ -155,21 +165,6 @@ impl Store {
         );
         true
     }
-}
-
-/// Whether a snapshot message of `entries` held everything `table` holds
-/// once merged: every entry of the table, at the version it has here. A
-/// message of a snapshot of several does only if the rest held nothing
-/// this device has, which errs towards sending a snapshot of this
-/// device's own (bead mimid-7n7n.23.16; decision mimid-1wgh.253).
-fn covers(table: &SelfStateTable, entries: &[VersionedEntry]) -> bool {
-    let sent: std::collections::BTreeMap<Key, Version> = entries
-        .iter()
-        .map(|e| (Key::of(&e.entry), e.version()))
-        .collect();
-    table
-        .entries()
-        .all(|(key, held)| sent.get(key) == Some(&held.version()))
 }
 
 /// The octets of `part` if it is the one part of a self-state message:

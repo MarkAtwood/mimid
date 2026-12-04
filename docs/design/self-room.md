@@ -398,13 +398,28 @@ Built (bead mimid-7n7n.23.8) in mimid-agent-store's
   entries and 64 KiB (less under a small `maxMlsObjectSize`); the
   watermark is in the last, and the receiver takes it after that
   message's entries (§5.4).
-- A snapshot message from another device cancels this device's own
-  due snapshot only if it held every entry of this device's table, at
-  the version held here (decision mimid-1wgh.253). One that did not
-  came from a device that lacks something, such as a device new in the
-  kept room after two self rooms (§4.3). One message of a snapshot of
-  several is judged alone, so a table too large for one message costs a
-  snapshot from each device that sees the new leaf.
+- Another device's snapshot cancels this device's own due snapshot
+  only if it held every entry of this device's table, at the version
+  held here, and a watermark at least this device's (decision
+  mimid-1wgh.253). One that did not came from a device that lacks
+  something, such as a device new in the kept room after two self rooms
+  (§4.3).
+- A snapshot of several messages is judged on what its messages carried
+  together (bead mimid-7n7n.23.17; decision mimid-1wgh.257). Its series
+  is one sending leaf's snapshot messages in one self room since the
+  last Commit there; a message whose first key is not after the
+  series' last starts a new one, since a sender writes in key order.
+  The wire marks no last message: the watermark is there only when the
+  sender holds one, and nothing says how many follow. So the series is
+  judged after each message on what it has carried so far. That is
+  enough: every message came after the join, so the new leaf has them
+  all, and what is still to come holds only entries this device lacks,
+  which its own snapshot would not carry either. An incomplete series
+  (the sender stopped, a message was lost, a newer series began)
+  cancels nothing unless what came already held the whole table. The
+  series is kept in memory: after a restart in the middle of one, the
+  rest of it cancels only if it alone holds the table, and otherwise the
+  due snapshot, which is kept with the records, is sent.
 - A device that rejoined after a gap, or was switched back on, sends no
   snapshot until it has had one: its partial table would stand in for
   the one the others owe it.
@@ -658,6 +673,9 @@ UnknownOp = [uint .gt 2, * any]       ; kept and sent back (§5.5)
 Because a snapshot is a set of independent entries, a snapshot larger
 than the live stream's `maxMlsObjectSize` (binary-live-stream.md §3.5)
 goes in as many messages as it needs, and each one merges on its own.
+Nothing on the wire marks a snapshot's last message or names its
+series; a receiver that judges a series as a whole reads it from the
+sender's leaf and the key order (§4.5; decision mimid-1wgh.257).
 
 Decoding follows AGENTS.md: deterministic CBOR as mimi-content-10 §6.1
 requires, no trailing bytes, user and room URIs parsed as URIs, and named
