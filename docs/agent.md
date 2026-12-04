@@ -415,6 +415,8 @@ The push goes to the endpoint the client registered: for Goguma, its own relay (
 - the `Urgency` (`high` for a message or invite, `normal` for a read marker), a `TTL` of 7 days, and the agent's VAPID public key, the same for every push of this agent;
 - the agent's address, as any HTTP client shows it.
 
+With `[jmap] webpush = true` (the default) the Session names `urn:ietf:params:jmap:chat:push`, and a JMAP client that names it in `using` can give a `PushSubscription` a `chatPush` (draft-atwood-jmap-chat-push-00). Each new message from someone else that its `chatPush` covers is then pushed as a `ChatMessagePush`, whose encrypted body carries the sender, the Chat and a snippet of the text; a message it leaves out (by `chatPush`, a mute, a block, or because it is your own), and one whose entry does not fit 4096 bytes, is pushed as a `StateChange` naming only the account's Message state. The relay and the push service see the same things as for IRC.
+
 They can count your messages and see when they come. Set `webpush = false` to send nothing; the phone then only learns of messages when Goguma connects. An endpoint must be `https`, or `http` on loopback. A subscription is dropped when the client unregisters it or the push service answers 404 or 410. Design: docs/design/agent-frontends.md §7.35.
 
 ## Attachment links
