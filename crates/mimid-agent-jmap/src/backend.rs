@@ -1737,8 +1737,9 @@ impl ChatRestrictions for AgentChat {
         })
     }
 
-    /// The owner's read state and `privateMetadata` of a Message are
-    /// local; `body` and `bodyType` (an edit) and `deletedForAll` (a
+    /// The owner's read state (`readAt`, and `readDisposition` beside
+    /// it, which crate-jmap refuses alone) and `privateMetadata` of a
+    /// Message are local; `body` and `bodyType` (an edit) and `deletedForAll` (a
     /// retraction) go to the room as MIMI content with `replaces`, and
     /// `deletedAt` alone is a local deletion (crate::edits; decision
     /// mimid-1wgh.65). crate-jmap checks that only the owner's Messages are
@@ -1755,7 +1756,11 @@ impl ChatRestrictions for AgentChat {
     ) -> Result<Result<(), SetError>, MemoryError> {
         // A notice of the system Chat takes only what is local: there is
         // no room to send anything to (decision mimid-1wgh.218).
-        const SYSTEM_ALLOWED: &[&str] = &["readAt", "privateMetadata", "deletedAt"];
+        // `readDisposition` goes with `readAt`: crate-jmap refuses it
+        // alone with `invalidProperties`, as draft-atwood-jmap-chat-00
+        // §Message `readDisposition` has it.
+        const SYSTEM_ALLOWED: &[&str] =
+            &["readAt", "readDisposition", "privateMetadata", "deletedAt"];
         if self.system_chat_id().as_ref() == Some(&chat.id) {
             let refused = patch_keys
                 .iter()
@@ -1773,6 +1778,7 @@ impl ChatRestrictions for AgentChat {
         const ALLOWED: &[&str] = &[
             "reactions",
             "readAt",
+            "readDisposition",
             "privateMetadata",
             "body",
             "bodyType",

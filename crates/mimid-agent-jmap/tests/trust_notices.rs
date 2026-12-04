@@ -716,7 +716,8 @@ async fn the_system_chat_keeps_the_server_apart_and_comes_back_new() {
     let answer = bob
         .call(
             "Message/set",
-            json!({"update": {&notice: {"readAt": "2026-12-03T12:00:00Z"}}}),
+            json!({"update": {&notice: {"readAt": "2026-12-03T12:00:00Z",
+                                        "readDisposition": "voice-listened"}}}),
         )
         .await;
     assert!(answer["updated"].get(&notice).is_some(), "{answer}");

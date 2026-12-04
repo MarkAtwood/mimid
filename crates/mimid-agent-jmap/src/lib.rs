@@ -202,8 +202,8 @@
 //!   direct Chat with it is `alreadyExists`, naming the system Chat; a
 //!   Message the owner creates in it is a command, the IRC service's,
 //!   kept as the owner's and answered by a notice after it, neither ever
-//!   sent (`command`; bead mimid-7n7n.31); a Message in it takes only `readAt`,
-//!   `privateMetadata` and `deletedAt`; its contact cannot be destroyed
+//!   sent (`command`; bead mimid-7n7n.31); a Message in it takes only `readAt`
+//!   (and `readDisposition`), `privateMetadata` and `deletedAt`; its contact cannot be destroyed
 //!   while it exists (decision mimid-1wgh.218). The owner may destroy
 //!   its notices and the Chat itself, with its contact; the next notice
 //!   makes a new one under a new id. Room notices (a removal, lost
@@ -247,7 +247,9 @@
 //!   `destroyed` in `Message/changes`. A read is the owner's `readAt`, or
 //!   a `ReadPosition` at or past the Message. `messageExpirySeconds` on a
 //!   Chat is the room's local policy, kept in the store.
-//! - **Local objects**: ChatContact and ReadPosition writes, `readAt` and
+//! - **Local objects**: ChatContact and ReadPosition writes, `readAt`
+//!   (with a client's `readDisposition` beside it, any value, stored as
+//!   given; draft-atwood-jmap-chat-00 §ReadDisposition) and
 //!   `privateMetadata` on a Message, and destroying a Message change only
 //!   this account.
 //!
@@ -321,8 +323,7 @@
 //!   referenced ones have no quota (see [`BlobStore`]; decision
 //!   mimid-1wgh.68). Attachments are fetched one at a time while `sync`
 //!   holds the agent. Updating a
-//!   Message's `mentions`, `broadcastMentions` or `readDisposition` is
-//!   `forbidden`. See [`edits`] for the limits of edits
+//!   Message's `mentions` or `broadcastMentions` is `forbidden`. See [`edits`] for the limits of edits
 //!   and retractions.
 //! - Received messages from rooms without franking are reported
 //!   unverified, in a component only a mimid hub reads; see [`report`]
