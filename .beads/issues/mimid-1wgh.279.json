@@ -2,13 +2,14 @@
   "id": "mimid-1wgh.279",
   "title": "jmap-chat: put the identity and trust properties behind their own capability (e.g. urn:ietf:params:jmap:chat:trust)",
   "description": "comparisonCode, comparisonCodeCovers, trust, verified, devices, the echo properties, senderDeviceId, senderTrust and ownIdentity (draft-atwood-jmap-chat-00, commit 026bcc0) move under a capability a server advertises only if it has an end-to-end view, as jmap-chat-did does for did. Spec text, crate-jmap capability type, mimid advertises it; decide whether it stays in jmap-chat-00 or becomes a companion draft. Cheap now, before other implementers exist. Writes to ~/PROJECT/jmap-chat-spec or crate-jmap each need Mark's OK. Context: Mark 2026-12-04 asked whether jmap-chat-spec is getting too MIMI-shaped; finding: the normative text names MLS/did:webvh only as examples, but the only implementation evidence is a MIMI bridge, additions are selected by mimid's needs, and the trust properties sit in the core object model.",
+  "notes": "Overlaps mimid-1wgh.291 (from the .280 reading), which adds: define a device as a key the encryption layer links to the contact, allow interactive verification (emoji/QR), make reachable optional. Build them together.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T17:11:46.462948618Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T17:11:46.462948618Z",
+  "updated_at": "2026-12-04T19:31:20.609150708Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.279",
