@@ -2,15 +2,17 @@
   "id": "mimid-1wgh.277",
   "title": "[frontend_socket] config: enabled only; counts as served; allows [tailnet] identity without [irc]",
   "description": "INVENTED, NOT FROM SPEC. Step 3 of bead mimid-wmdj.1 (bead mimid-wmdj.1.3); crates/mimid-agent config.rs.\n\n[frontend_socket] has one key, enabled (default false); the path is always \u003cstate_dir\u003e/frontend.sock (D12), with no key to move it, so the 0700 directory is always the socket's.\n\nTwo configuration checks change with it:\n1. ConfigError::NothingServed (JMAP off and no [irc]) also requires [frontend_socket] off: a daemon serving only the socket serves something.\n2. [tailnet] identity = true needed [irc]; it now needs [irc] or [frontend_socket], since an IRC front end of its own process asks the same rules through PeerIdentify (D10, decision mimid-1wgh.270). The HTTP endpoint still keeps its credential.\n\nCompeting reading for 2: keep identity tied to in-process [irc] until step 5c ships the out-of-process IRC. Chosen the wider one because PeerIdentify is served in this step and would otherwise always answer \"password rules\" with no way to turn it on.\n",
-  "status": "open",
+  "notes": "Mark 2026-12-04: accepted; the fixed path is superseded by the path option of FP 3b (mimid-wmdj.1.10, decision .273 review).",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T17:09:59.089501482Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T17:09:59.089501482Z",
+  "updated_at": "2026-12-04T21:18:58.381650415Z",
+  "closed_at": "2026-12-04T21:18:58.381650415Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "labels": [
-    "human",
     "agent"
   ],
   "dependencies": [
