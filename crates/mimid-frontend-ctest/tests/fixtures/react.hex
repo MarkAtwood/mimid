@@ -1,0 +1,17 @@
+; React = {"t": "React", "id": 23, "key": "K2", "message": "M1",
+;          "version": h'abcd', "reaction": "\u{1F44D}"}
+; Keys: t, id, key, message, version, reaction ("message" < "version":
+; both 7 octets, "m" < "v").
+a6                                  ; map, 6 pairs
+61 74                               ; "t"
+65 52 65 61 63 74                   ; "React" (5)
+62 69 64                            ; "id"
+17                                  ; 23
+63 6b 65 79                         ; "key"
+62 4b 32                            ; "K2"
+67 6d 65 73 73 61 67 65             ; "message" (7)
+62 4d 31                            ; "M1"
+67 76 65 72 73 69 6f 6e             ; "version" (7)
+42 ab cd                            ; bytes, 2 octets
+68 72 65 61 63 74 69 6f 6e          ; "reaction" (8)
+64 f0 9f 91 8d                      ; U+1F44D THUMBS UP SIGN, 4 octets of UTF-8

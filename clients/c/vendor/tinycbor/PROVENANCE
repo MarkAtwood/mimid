@@ -1,0 +1,51 @@
+# PROVENANCE: TinyCBOR, vendored for clients/c (bead mimid-wmdj.1.8;
+# decision mimid-1wgh.271)
+
+Upstream:  https://github.com/intel/tinycbor
+Release:   v7.1, published 2026-10-23 ("a patch (bugfix) release of
+           TinyCBOR v7"); tag v7.1 is commit
+           da6421f2b5b91e3468c0af7265117427ea73f19e
+Fetched:   2026-12-04, once, from
+           https://github.com/intel/tinycbor/archive/refs/tags/v7.1.tar.gz
+Tarball:   sha256 08c0a4c0a983000806f3d8c1599ec07995789ae49e9a23034db4cbfccc81c2e5
+Licence:   MIT (LICENSE, copied unchanged from the tarball's top level).
+           MIT is compatible with the Apache-2.0 of clients/c and with
+           the GPL-3.0-or-later of purple-mimi.
+
+Copied unchanged from the tarball's src/ (sha256 of each file as
+vendored, which is the file as it is in the tarball):
+
+  4de3076ed4c09c81388a9e70387cc551c16b8312b2a4cae3014fcafb2cb37cff  src/cbor.h
+  b236e5c080b952986bd737ad33df05e48c85c6c8a247feafc67201209c8082f2  src/cborencoder.c
+  c5b8931317863f936011dfe0c1e437a434e9d4501cd91bedc06596fabc9e1a52  src/cborerrorstrings.c
+  aedf9a9b0dd24e50a45cbfac8949c0226e674bcc8d6d3e877ac1599e87aa6660  src/cborinternal_p.h
+  10deb0959b71262595396564e9083e2e888885918404efee5a3fc26dfa2fb7d2  src/cborinternalmacros_p.h
+  8cbe48d182d4e08ccfbcba507bbd927bb803f65367852b116d78a19bc165ad7b  src/compilersupport_p.h
+  110af1a73417d83b8096a356d271f5f21b773a1179b063c568d74d99e215bbde  src/utf8_p.h
+  3c6ba0b5bfa7830505301ffb336a17b0748e0d61c4d34216e9dc98f10e40395e  LICENSE
+
+Written here, not from upstream: the two headers upstream's CMake build
+generates, in generated/ so that src/ stays as fetched.
+
+  f21c950339c6d811479d1f5548c7cf161239b0e913c8f356b4d3235a3b092789  generated/tinycbor-export.h
+  875982d25e0e3b416ca50338f2d81fd0d950d51c5b648d522280874f6463da8b  generated/tinycbor-version.h
+
+What is used, and what is not:
+
+- The encoder (cborencoder.c), with cborerrorstrings.c for
+  cbor_error_string, compiled with CBOR_NO_FLOATING_POINT: every frame
+  clients/c writes goes through it.
+- utf8_p.h's get_utf8, which refuses overlong forms, surrogates and
+  code points past U+10FFFF, checks the text strings clients/c reads.
+- Not vendored: the parser (cborparser.c), the validator
+  (cborvalidation.c), the pretty printer and the JSON converter.
+  clients/c reads frames with its own strict reader (src/read.c),
+  because the protocol requires its refusals to be those of the Rust
+  decoder, in the same order (mimid_live::cbor), and TinyCBOR's parser
+  does not report non-shortest heads while it parses, while its
+  validator checks in an order of its own (decision mimid-1wgh.287).
+
+Updating: fetch the new tag's tarball, replace the files listed above
+unchanged, update the hashes here, and run the mimid-frontend-ctest
+tests, which compile these files with -Werror and run them under ASan
+and UBSan.

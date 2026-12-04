@@ -1,0 +1,16 @@
+blob-get.hex: ok
+  {'t': 'BlobGet', 'id': 27, 'blobId': 'B1', 'offset': 262144}
+create-room.hex: ok
+  {'t': 'CreateRoom', 'id': 20, 'key': 'R1', 'name': 'lobby', 'invite': ['mimi://a/u/b', 'mimi://a/u/c']}
+edit.hex: ok
+  {'t': 'Edit', 'id': 22, 'text': '*hi*', 'message': 'M1', 'bodyType': 'text/markdown'}
+mark-read.hex: ok
+  {'t': 'MarkRead', 'at': 1733300000000, 'id': 24, 'message': 'M1'}
+open-direct.hex: ok
+  {'t': 'OpenDirect', 'id': 21, 'key': 'R2', 'user': 'mimi://a/u/b'}
+react.hex: ok
+  {'t': 'React', 'id': 23, 'key': 'K2', 'message': 'M1', 'version': h'abcd', 'reaction': '\U0001f44d'}
+scram-finish.hex: ok
+  {'t': 'ScramFinish', 'id': 26, 'session': 3, 'clientFinal': h'633d626977732c723d6162632c703d41413d3d'}
+set-read-position.hex: ok
+  {'t': 'SetReadPosition', 'id': 25, 'key': 'P1', 'room': 'R1', 'message': 'M1'}

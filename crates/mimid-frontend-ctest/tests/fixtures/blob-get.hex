@@ -1,0 +1,11 @@
+; BlobGet = {"t": "BlobGet", "id": 27, "blobId": "B1", "offset": 262144}
+; Keys: t, id, blobId, offset ("blobId" < "offset": both 6 octets).
+a4                                  ; map, 4 pairs
+61 74                               ; "t"
+67 42 6c 6f 62 47 65 74             ; "BlobGet" (7)
+62 69 64                            ; "id"
+18 1b                               ; 27
+66 62 6c 6f 62 49 64                ; "blobId" (6)
+62 42 31                            ; "B1"
+66 6f 66 66 73 65 74                ; "offset" (6)
+1a 00 04 00 00                      ; 262144 = 0x40000, 4 octets

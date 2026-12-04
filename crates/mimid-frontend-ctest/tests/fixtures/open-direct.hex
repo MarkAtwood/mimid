@@ -1,0 +1,12 @@
+; OpenDirect = {"t": "OpenDirect", "id": 21, "key": "R2",
+;               "user": "mimi://a/u/b"}
+; Keys: t, id, key, user.
+a4                                  ; map, 4 pairs
+61 74                               ; "t"
+6a 4f 70 65 6e 44 69 72 65 63 74    ; "OpenDirect" (10)
+62 69 64                            ; "id"
+15                                  ; 21
+63 6b 65 79                         ; "key"
+62 52 32                            ; "R2"
+64 75 73 65 72                      ; "user"
+6c 6d 69 6d 69 3a 2f 2f 61 2f 75 2f 62  ; "mimi://a/u/b" (12)

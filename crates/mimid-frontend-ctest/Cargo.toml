@@ -1,0 +1,45 @@
+[package]
+name = "mimid-frontend-ctest"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Builds the C client library of the front-end protocol (clients/c) and tests it against mimid-frontend, as child processes"
+
+# Builds clients/c with the cc crate into programs the tests run; no C is
+# linked into this crate or any other (bead mimid-wmdj.1.8).
+[build-dependencies]
+cc = "=1.8.0"
+
+[dependencies]
+mimid-frontend = { path = "../mimid-frontend" }
+
+[dev-dependencies]
+# tests/ulid.rs: the keys the C library makes, against the crate the
+# store makes them with.
+ulid = "=3.0.0"
+tokio.workspace = true
+tempfile = "=3.23.0"
+# tests/live.rs runs the C program against a daemon on an in-process
+# provider, through mimid-agent's own test helpers
+# (crates/mimid-agent/tests/common), which need what follows; the
+# versions are mimid-agent's.
+mimid-agent = { path = "../mimid-agent" }
+# The invite-name helpers fail a Welcome once (Agent::fail_next).
+mimid-agent-core = { path = "../mimid-agent-core", features = ["fail-points"] }
+mimid-agent-irc = { path = "../mimid-agent-irc" }
+mimid-agent-store = { path = "../mimid-agent-store" }
+mimid-server = { path = "../mimid-server" }
+axum.workspace = true
+getrandom = "=0.3.4"
+hmac.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing-subscriber.workspace = true
+base64 = "=0.22.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+aes-gcm = "=0.10.3"
+hkdf = "=0.13.0"
+p256 = { version = "=0.13.2", features = ["ecdh", "ecdsa"] }

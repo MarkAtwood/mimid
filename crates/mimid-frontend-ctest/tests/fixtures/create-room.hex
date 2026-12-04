@@ -1,0 +1,16 @@
+; CreateRoom = {"t": "CreateRoom", "id": 20, "key": "R1",
+;               "name": "lobby", "invite": ["mimi://a/u/b", "mimi://a/u/c"]}
+; Keys in RFC 8949 §4.2.1 order: t, id, key, name, invite.
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+6a 43 72 65 61 74 65 52 6f 6f 6d    ; "CreateRoom" (10)
+62 69 64                            ; "id"
+14                                  ; 20
+63 6b 65 79                         ; "key"
+62 52 31                            ; "R1"
+64 6e 61 6d 65                      ; "name"
+65 6c 6f 62 62 79                   ; "lobby" (5)
+66 69 6e 76 69 74 65                ; "invite" (6)
+82                                  ; array, 2 items
+6c 6d 69 6d 69 3a 2f 2f 61 2f 75 2f 62  ; "mimi://a/u/b" (12)
+6c 6d 69 6d 69 3a 2f 2f 61 2f 75 2f 63  ; "mimi://a/u/c" (12)
