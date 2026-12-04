@@ -253,6 +253,17 @@ impl Store {
             .store(octets, Ordering::Relaxed);
     }
 
+    /// The most octets of `SelfState` one message into the self room
+    /// carries, a snapshot's or a coalesced queue's
+    /// ([`super::queue::coalesce`]): [`snapshot_budget`] for `agent`'s
+    /// provider, or [`Store::set_snapshot_budget`]'s.
+    pub(crate) fn message_budget(&self, agent: &Agent) -> usize {
+        match self.snapshot_budget_override.load(Ordering::Relaxed) {
+            0 => snapshot_budget(agent.max_mls_object_size()),
+            octets => octets,
+        }
+    }
+
     /// How long until this device's snapshot is due, `None` if none is
     /// (the runner's sync loop wakes then). `None` also while sending
     /// into the self room is paused (decision mimid-1wgh.249 A): the
@@ -518,10 +529,7 @@ impl Store {
         if self.self_room_paused(agent, room) {
             return false;
         }
-        let budget = match self.snapshot_budget_override.load(Ordering::Relaxed) {
-            0 => snapshot_budget(agent.max_mls_object_size()),
-            octets => octets,
-        };
+        let budget = self.message_budget(agent);
         let (messages, skipped) =
             snapshot_messages_of(&self.self_state(), budget, self.share_reads());
         if skipped > 0 {

@@ -54,8 +54,8 @@ use mimid_agent_core::Agent;
 use mimid_agent_core::uri::normalized_uri;
 use serde::{Deserialize, Serialize};
 
-use super::codec::{Block, Contact, MAX_OPS_PER_MESSAGE, Op, Read, SelfState, Version};
-use super::queue::{QueuedSelfState, read_op};
+use super::codec::{Block, Contact, Op, Read, Version};
+use super::queue::{QueuedSelfState, ops_messages, read_op};
 use super::snapshot::snapshot_budget;
 use crate::change::Change;
 use crate::record::NoticeKind;
@@ -155,46 +155,6 @@ pub fn migration_ops(state: &State, reads: bool, now: u64) -> Vec<Op> {
     ops
 }
 
-/// `ops` as encoded `Ops` messages, in order, each at most
-/// [`MAX_OPS_PER_MESSAGE`] ops and about `budget` octets (an op larger
-/// than `budget` goes alone), and the ops that could not be encoded even
-/// alone (a display name over [`super::codec::MAX_DISPLAY_NAME_BYTES`]),
-/// which stay on this device.
-#[must_use]
-pub fn migration_messages(ops: Vec<Op>, budget: usize) -> (Vec<Vec<u8>>, Vec<Op>) {
-    let mut chunks: Vec<Vec<Op>> = Vec::new();
-    let mut current: Vec<Op> = Vec::new();
-    let mut size = 0usize;
-    let mut skipped = Vec::new();
-    for op in ops {
-        let Ok(alone) = SelfState::Ops(vec![op.clone()]).encode() else {
-            skipped.push(op);
-            continue;
-        };
-        if !current.is_empty()
-            && (current.len() == MAX_OPS_PER_MESSAGE || size + alone.len() > budget)
-        {
-            chunks.push(std::mem::take(&mut current));
-            size = 0;
-        }
-        size += alone.len();
-        current.push(op);
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    let mut messages = Vec::with_capacity(chunks.len());
-    for ops in chunks {
-        match SelfState::Ops(ops.clone()).encode() {
-            Ok(body) => messages.push(body),
-            // Each op encoded alone and the message is within the
-            // budget; only a broken invariant reaches here.
-            Err(_) => skipped.extend(ops),
-        }
-    }
-    (messages, skipped)
-}
-
 impl Store {
     /// Queues this device's migration if it is due (module
     /// documentation): `[self_room] enabled` is on, the agent is in a
@@ -212,7 +172,7 @@ impl Store {
         let mut state = self.state();
         let ops = migration_ops(&state, reads, now_ms());
         let count = ops.len();
-        let (messages, skipped) = migration_messages(ops, budget);
+        let (messages, skipped) = ops_messages(ops, budget);
         let left: BTreeSet<String> = skipped
             .iter()
             .filter_map(|op| match op {
@@ -350,6 +310,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::record::{Person, ReadPosition};
+    use crate::self_state::codec::{MAX_OPS_PER_MESSAGE, SelfState};
 
     const ME: &str = "mimi://a.example/u/alice";
 
@@ -418,7 +379,7 @@ mod tests {
 
     #[test]
     fn nothing_to_migrate_is_no_message() {
-        let (messages, skipped) = migration_messages(migration_ops(&state(&[]), true, 0), 1024);
+        let (messages, skipped) = ops_messages(migration_ops(&state(&[]), true, 0), 1024);
         assert!(messages.is_empty());
         assert!(skipped.is_empty());
     }
@@ -459,7 +420,7 @@ mod tests {
                 name: Some("x".repeat(super::super::codec::MAX_DISPLAY_NAME_BYTES + 1)),
             })])
             .collect();
-        let (messages, skipped) = migration_messages(ops, usize::MAX);
+        let (messages, skipped) = ops_messages(ops, usize::MAX);
         assert_eq!(messages.len(), 2);
         assert_eq!(skipped.len(), 1);
         let count = |body: &[u8]| match SelfState::decode(body).unwrap() {
@@ -468,7 +429,7 @@ mod tests {
         };
         assert_eq!(count(&messages[0]), MAX_OPS_PER_MESSAGE);
         assert_eq!(count(&messages[1]), 1);
-        let (small, _) = migration_messages(
+        let (small, _) = ops_messages(
             (0..10)
                 .map(|n| {
                     Op::Block(Block {

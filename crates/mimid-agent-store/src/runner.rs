@@ -32,7 +32,9 @@
 //!   jitter), so the sync opens it again.
 //!
 //! Every loop ends when the stop signal turns `true`, at the end of the
-//! step it is in: a sync or an expiry pass is not cut. [`Runner::join`]
+//! step it is in: a sync or an expiry pass is not cut, except that a
+//! sync sends no more of the self-state queue, which is saved and goes
+//! at the next start ([`Store::stopping`]; decision mimid-1wgh.260).[`Runner::join`]
 //! waits for that however long it takes; [`Runner::join_within`] waits a
 //! grace period and then aborts what is left, which an embedder releasing
 //! an account needs (docs/design/purple-mimi.md §6.3 items 8 to 10).
@@ -201,6 +203,9 @@ impl Runner {
         stop: &watch::Receiver<bool>,
         hooks: RunnerHooks,
     ) -> Self {
+        // A sync round stops sending the self-state queue at the signal
+        // (decision mimid-1wgh.260).
+        store.watch_stop(stop.clone());
         let mut tasks = vec![
             (
                 "sync loop",

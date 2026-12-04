@@ -7,12 +7,19 @@
 //! [`Store::forget_person`]) changes the record at once, as before, and
 //! queues one Ops message holding its one op in
 //! [`crate::State::self_state_queue`], saved with the records. The next
-//! [`Store::sync`] round, once it has read the agent's delivery, sends
+//! [`Store::sync`] round, once it has read the agent's delivery,
+//! coalesces the queue ([`coalesce`]: each key's last op only, packed
+//! into as few messages as [`MAX_OPS_PER_MESSAGE`] and the snapshot
+//! budget allow; bug mimid-pdcx, decision mimid-1wgh.260), then sends
 //! each queued message, oldest first, into the self room through the
 //! agent's outbox (`Agent::send_content`), and drops it from the queue
 //! once the outbox has it; the round's save writes the queue. The message comes back
 //! through the journal as this device's own, and the merge records its
 //! hub version against the key ([`crate::self_state::receive`]).
+//!
+//! Once the runner's stop signal is up ([`Store::stopping`]), no further
+//! message is sent: what is left stays in the queue, which is saved, and
+//! goes at the next start (decision mimid-1wgh.260).
 //!
 //! An op is queued only while `[self_room] enabled` is on and the device
 //! is in a self room (`Agent::self_room`), as the store last saw at
@@ -39,12 +46,21 @@
 //! - A display name over [`super::codec::MAX_DISPLAY_NAME_BYTES`] octets
 //!   cannot be encoded, and is kept on this device only, with a warning
 //!   in the log.
+//! - The hub refusing a coalesced message (other than for an old epoch)
+//!   loses every op it carried, not one: they stay on this device, as a
+//!   refused single op did.
+//! - Coalescing does not cross a migration message
+//!   ([`QueuedSelfState::migration`]), whose MessageId the migration
+//!   notes: the ordinary ops before and after one are coalesced apart.
+
+use std::collections::BTreeMap;
 
 use mimi_content::{Disposition, Extensions, MimiContent, NestedPart, Part};
 use mimid_agent_core::{Agent, AgentError};
 use serde::{Deserialize, Serialize};
 
-use super::codec::{Op, Read, SELF_STATE_MEDIA_TYPE, SelfState};
+use super::codec::{MAX_OPS_PER_MESSAGE, Op, Read, SELF_STATE_MEDIA_TYPE, SelfState};
+use super::merge::Key;
 use crate::record::ReadPosition;
 use crate::state::State;
 use crate::store::Store;
@@ -85,6 +101,118 @@ pub fn read_op(state: &State, position: &ReadPosition, read_at: u64) -> Option<R
         message_id: mimi_content::MessageId(named.2.0),
         read_at,
     })
+}
+
+/// `ops` as encoded `Ops` messages, in order, each at most
+/// [`MAX_OPS_PER_MESSAGE`] ops and about `budget` octets (an op larger
+/// than `budget` goes alone), and the ops that could not be encoded even
+/// alone (a display name over [`super::codec::MAX_DISPLAY_NAME_BYTES`]),
+/// which stay on this device.
+#[must_use]
+pub fn ops_messages(ops: Vec<Op>, budget: usize) -> (Vec<Vec<u8>>, Vec<Op>) {
+    let mut chunks: Vec<Vec<Op>> = Vec::new();
+    let mut current: Vec<Op> = Vec::new();
+    let mut size = 0usize;
+    let mut skipped = Vec::new();
+    for op in ops {
+        let Ok(alone) = SelfState::Ops(vec![op.clone()]).encode() else {
+            skipped.push(op);
+            continue;
+        };
+        if !current.is_empty()
+            && (current.len() == MAX_OPS_PER_MESSAGE || size + alone.len() > budget)
+        {
+            chunks.push(std::mem::take(&mut current));
+            size = 0;
+        }
+        size += alone.len();
+        current.push(op);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    let mut messages = Vec::with_capacity(chunks.len());
+    for ops in chunks {
+        match SelfState::Ops(ops.clone()).encode() {
+            Ok(body) => messages.push(body),
+            // Each op encoded alone and the message is within the
+            // budget; only a broken invariant reaches here.
+            Err(_) => skipped.extend(ops),
+        }
+    }
+    (messages, skipped)
+}
+
+/// `queue` as it is sent (bug mimid-pdcx; INVENTED, NOT FROM SPEC:
+/// decision mimid-1wgh.260). Each run of ordinary entries becomes the
+/// last op of each key the run writes ([`Key::of`]), in the order of
+/// those last ops, packed by [`ops_messages`] into as few messages as
+/// [`MAX_OPS_PER_MESSAGE`] and `budget` allow. An earlier op for a key
+/// is superseded by the later one: under last-writer-wins (decision
+/// mimid-1wgh.232) the later op would replace it on every device, and
+/// this device's record already shows the later one.
+///
+/// A migration's message, and an entry that does not decode as `Ops`
+/// (only a hand-edited database holds one), stays as it is and ends the
+/// run: the ordinary entries on either side of it are coalesced apart,
+/// so no op moves across it.
+#[must_use]
+pub fn coalesce(queue: Vec<QueuedSelfState>, budget: usize) -> Vec<QueuedSelfState> {
+    let mut coalesced = Vec::new();
+    let mut run: Vec<Op> = Vec::new();
+    for entry in queue {
+        let ops = if entry.migration {
+            None
+        } else {
+            crate::blobs::unhex(&entry.body).and_then(|body| match SelfState::decode(&body) {
+                Ok(SelfState::Ops(ops)) => Some(ops),
+                _ => None,
+            })
+        };
+        match ops {
+            Some(ops) => run.extend(ops),
+            None => {
+                pack_run(std::mem::take(&mut run), budget, &mut coalesced);
+                coalesced.push(entry);
+            }
+        }
+    }
+    pack_run(run, budget, &mut coalesced);
+    coalesced
+}
+
+/// Pushes the run of ordinary ops `run`, each key's last op only, onto
+/// `queue` as packed messages ([`coalesce`]).
+fn pack_run(run: Vec<Op>, budget: usize, queue: &mut Vec<QueuedSelfState>) {
+    if run.is_empty() {
+        return;
+    }
+    let keys: Vec<Key> = run.iter().map(Key::of).collect();
+    let mut last: BTreeMap<&Key, usize> = BTreeMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        last.insert(key, index);
+    }
+    let kept: Vec<Op> = run
+        .into_iter()
+        .zip(&keys)
+        .enumerate()
+        .filter(|(index, (_, key))| last.get(key) == Some(index))
+        .map(|(_, (op, _))| op)
+        .collect();
+    let (messages, skipped) = ops_messages(kept, budget);
+    if !skipped.is_empty() {
+        // Each op came from a message that encoded; only a broken
+        // invariant reaches here.
+        tracing::warn!(
+            name: "self_state_not_queued",
+            skipped = skipped.len(),
+            "changes to shared state could not be encoded and stay on this device"
+        );
+    }
+    queue.extend(messages.into_iter().map(|body| QueuedSelfState {
+        body: crate::blobs::hex(&body),
+        migration: false,
+    }));
 }
 
 impl Store {
@@ -137,12 +265,13 @@ impl Store {
         self.hold_read(read);
     }
 
-    /// Sends the queued self-state messages, oldest first, into the self
-    /// room (module documentation). One that the outbox took, or the hub
-    /// refused, leaves the queue, except a refusal for an epoch the room
-    /// has left, which waits for the next sync to read the room again; any
-    /// other error stops the sending, and the rest waits for the next
-    /// sync. With `[self_room] enabled` off
+    /// Coalesces the queued self-state messages ([`coalesce`]) and sends
+    /// them, oldest first, into the self room (module documentation). One
+    /// that the outbox took, or the hub refused, leaves the queue, except
+    /// a refusal for an epoch the room has left, which waits for the next
+    /// sync to read the room again; any other error stops the sending,
+    /// and the rest waits for the next sync, as does what is left once
+    /// [`Store::stopping`]. With `[self_room] enabled` off
     /// the queue is dropped (decision mimid-1wgh.245); with no self room,
     /// or while sending there is paused (`Store::self_room_paused`;
     /// decision mimid-1wgh.249 A), it waits.
@@ -165,7 +294,18 @@ impl Store {
         if self.self_room_paused(agent, &room) {
             return;
         }
+        let budget = self.message_budget(agent);
+        {
+            let mut state = self.state();
+            let queue = std::mem::take(&mut state.self_state_queue);
+            state.self_state_queue = coalesce(queue, budget);
+        }
         loop {
+            // The queue is saved: what is left goes at the next start
+            // (decision mimid-1wgh.260).
+            if self.stopping() {
+                return;
+            }
             let Some(next) = self.state().self_state_queue.first().cloned() else {
                 return;
             };
@@ -352,5 +492,101 @@ mod tests {
             None,
             "only a notice"
         );
+    }
+
+    // Bug mimid-pdcx; decision mimid-1wgh.260.
+
+    use crate::self_state::codec::{Block, Contact};
+
+    fn block(user: &str, blocked: bool) -> Op {
+        Op::Block(Block {
+            user: user.to_owned(),
+            blocked,
+        })
+    }
+
+    fn named(user: &str, name: &str) -> Op {
+        Op::Contact(Contact {
+            user: user.to_owned(),
+            present: true,
+            name: Some(name.to_owned()),
+        })
+    }
+
+    /// One queue entry per op, as the actions queue them.
+    fn queued(ops: &[Op], migration: bool) -> Vec<QueuedSelfState> {
+        ops.iter()
+            .map(|op| QueuedSelfState {
+                body: crate::blobs::hex(&SelfState::Ops(vec![op.clone()]).encode().unwrap()),
+                migration,
+            })
+            .collect()
+    }
+
+    fn ops_of(entry: &QueuedSelfState) -> Vec<Op> {
+        match SelfState::decode(&crate::blobs::unhex(&entry.body).unwrap()).unwrap() {
+            SelfState::Ops(ops) => ops,
+            SelfState::Snapshot(_) => panic!("a snapshot"),
+        }
+    }
+
+    const BOB: &str = "mimi://a.example/u/bob";
+
+    /// Block, rename, unblock: one message, the rename and the unblock,
+    /// in the order of each key's last op. A key is matched normalized.
+    #[test]
+    fn each_keys_last_op_goes_in_one_message() {
+        let queue = queued(
+            &[
+                block(BOB, true),
+                named(BOB, "X"),
+                block("mimi://A.EXAMPLE/u/bob", false),
+            ],
+            false,
+        );
+        let coalesced = coalesce(queue, usize::MAX);
+        assert_eq!(coalesced.len(), 1);
+        assert!(!coalesced[0].migration);
+        assert_eq!(
+            ops_of(&coalesced[0]),
+            [named(BOB, "X"), block("mimi://A.EXAMPLE/u/bob", false)]
+        );
+    }
+
+    /// A bulk change: ceil(N / MAX_OPS_PER_MESSAGE) messages, every op
+    /// kept in order; and cut at the budget.
+    #[test]
+    fn a_bulk_change_is_packed() {
+        let ops: Vec<Op> = (0..2 * MAX_OPS_PER_MESSAGE + 10)
+            .map(|n| named(&format!("mimi://a.example/u/{n:05}"), "Person"))
+            .collect();
+        let coalesced = coalesce(queued(&ops, false), usize::MAX);
+        assert_eq!(coalesced.len(), 3);
+        let sent: Vec<Op> = coalesced.iter().flat_map(ops_of).collect();
+        assert_eq!(sent, ops);
+        assert_eq!(ops_of(&coalesced[0]).len(), MAX_OPS_PER_MESSAGE);
+
+        let small = coalesce(queued(&ops[..10], false), 1);
+        assert_eq!(small.len(), 10, "each op over the budget goes alone");
+        assert_eq!(
+            coalesce(small.clone(), 1),
+            small,
+            "coalescing again changes nothing"
+        );
+    }
+
+    /// A migration message is left whole, and no op moves across it.
+    #[test]
+    fn a_migration_message_ends_a_run() {
+        let mut queue = queued(&[block(BOB, true), named(BOB, "X")], false);
+        let migration = queued(&[block(BOB, true)], true);
+        queue.extend(migration.clone());
+        queue.extend(queued(&[block(BOB, false), named(BOB, "Y")], false));
+        let coalesced = coalesce(queue, usize::MAX);
+        assert_eq!(coalesced.len(), 3);
+        assert_eq!(ops_of(&coalesced[0]), [block(BOB, true), named(BOB, "X")]);
+        assert_eq!(coalesced[1], migration[0]);
+        assert_eq!(ops_of(&coalesced[2]), [block(BOB, false), named(BOB, "Y")]);
+        assert!(coalesce(Vec::new(), usize::MAX).is_empty());
     }
 }

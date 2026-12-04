@@ -574,6 +574,19 @@ store does today, and a burn-on-read message cannot be unread anyway.
   `[self_room] enabled` is off. Cost: a key whose echo never comes keeps
   later entries for it from other devices off the records until this
   device makes another op for it and that op's echo comes.
+- The queue is coalesced per sync round (decision mimid-1wgh.260, bug
+  mimid-pdcx; not reviewed by Mark). Before a round sends, each run of
+  queued ops keeps only each key's last op, and those are packed into as
+  few Ops messages as `MAX_OPS_PER_MESSAGE` and the snapshot budget allow
+  (§6.2). An earlier op for a key is never sent: the later one would
+  replace it everywhere, and the record already shows it. So a block,
+  rename and unblock of one user in one round send one message, holding
+  the rename and the unblock, and a bulk import of N contacts sends about
+  N / 1024 messages, not N. A migration's message is left whole and no
+  op moves across it. The pending keys above stay exact: each key waits
+  for the message that carries its last op. Stopping the daemon does
+  not wait for the queue: it is saved, sending stops before the next
+  message once the stop signal is up, and the next start sends the rest.
 
 Built in step 7 (bead mimid-7n7n.23.7, `c890d0ec`): the queue is
 crates/mimid-agent-store/src/self_state/queue.rs, the applying
@@ -736,6 +749,15 @@ goes in as many messages as it needs, and each one merges on its own.
 Nothing on the wire marks a snapshot's last message or names its
 series; a receiver that judges a series as a whole reads it from the
 sender's leaf and the key order (§4.5; decision mimid-1wgh.257).
+
+An `Ops` message likewise carries as many ops as fit: the queue of
+this device's ops is coalesced per sync round into messages of at most
+`MAX_OPS_PER_MESSAGE` ops and the snapshot budget's octets, one op per
+key, each key's last (§5.3; decision mimid-1wgh.260). Every op in one
+message shares its version. Padding is per message as before: each
+message's encrypted content is padded to a multiple of
+`SELF_STATE_PAD_BUCKET` (2048 octets; decision mimid-1wgh.236), so a
+coalesced message of many ops may take several buckets.
 
 Decoding follows AGENTS.md: deterministic CBOR as mimi-content-10 §6.1
 requires, no trailing bytes, user and room URIs parsed as URIs, and named
