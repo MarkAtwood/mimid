@@ -2,7 +2,7 @@
 //! mimid-sami): a counter for every one, and a line for the first of
 //! each kind in a window.
 //!
-//! Nine events fire once per item on a path whose volume someone else
+//! Ten events fire once per item on a path whose volume someone else
 //! decides. A peer that refuses every delivery, a sender that submits
 //! ten thousand messages whose expiry has passed, or a client that sends
 //! REHASH in a loop against a configuration file that does not parse,
@@ -89,6 +89,10 @@ pub enum Refusal {
     /// parsed again, once per attempt (`reload`). A registered IRC
     /// client decides how many by sending REHASH.
     AgentConfigReloadRefused,
+    /// mimid-irc: its own configuration file that could not be read or
+    /// parsed again, once per attempt (`reload`). A registered IRC
+    /// client decides how many by sending REHASH.
+    IrcConfigReloadRefused,
     /// mimi-mls: a `did_webvh` log whose earlier entries differ from those
     /// of a log already verified for the same SCID and ending in the same
     /// entry, once per verification (`didwebvh::cache`; bead
@@ -98,7 +102,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::AgentMessageDiscarded,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
@@ -107,6 +111,7 @@ impl Refusal {
         Self::GroupInfoTooLarge,
         Self::WelcomeTooLarge,
         Self::AgentConfigReloadRefused,
+        Self::IrcConfigReloadRefused,
         Self::DidWebvhLogRewritten,
     ];
 
@@ -123,6 +128,7 @@ impl Refusal {
             Self::GroupInfoTooLarge => "group_info_too_large",
             Self::WelcomeTooLarge => "welcome_too_large",
             Self::AgentConfigReloadRefused => "agent_config_reload_refused",
+            Self::IrcConfigReloadRefused => "irc_config_reload_refused",
             Self::DidWebvhLogRewritten => "did_webvh_log_rewritten",
         }
     }

@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod irc;
+pub mod tailscaled;
 pub mod webpush;
 
 use std::collections::BTreeMap;

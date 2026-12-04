@@ -116,6 +116,10 @@ mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 # daemon's socket (bead mimid-wmdj.1.4). Dev only: the agent links no
 # front end's side of the socket.
 mimid-frontend-client = { path = "../mimid-frontend-client" }
+# tests/irc_program.rs and tests/irc_two_paths.rs run the mimid-irc
+# program against this daemon's socket (bead mimid-wmdj.1.7). Dev only,
+# as above.
+mimid-irc = { path = "../mimid-irc" }
 mimid-server = { path = "../mimid-server" }
 tempfile = "=3.23.0"
 # A JMAP WebSocket client for the call-negotiation test (bead

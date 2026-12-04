@@ -2667,6 +2667,7 @@ dependencies = [
  "mimid-agent-store",
  "mimid-frontend",
  "mimid-frontend-client",
+ "mimid-irc",
  "mimid-server",
  "mimid-telemetry",
  "p256",
@@ -2867,6 +2868,27 @@ dependencies = [
  "tokio-rustls",
  "tracing-subscriber",
  "ulid 3.0.0",
+]
+
+[[package]]
+name = "mimid-irc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mimid-agent-core",
+ "mimid-agent-irc",
+ "mimid-agent-store",
+ "mimid-frontend",
+ "mimid-frontend-client",
+ "mimid-telemetry",
+ "rustls",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
