@@ -1,0 +1,7 @@
+; TooOld = {"t": "TooOld", "id": 2}
+; Keys: t, id.
+a2                                  ; map, 2 pairs
+61 74                               ; "t"
+66 54 6f 6f 4f 6c 64                ; "TooOld"
+62 69 64                            ; "id"
+02                                  ; 2

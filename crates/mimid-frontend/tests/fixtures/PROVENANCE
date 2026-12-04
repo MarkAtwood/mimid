@@ -1,0 +1,65 @@
+# PROVENANCE: mimid front-end protocol v1 fixtures (bead mimid-wmdj.1.1)
+#
+# Source: hand-encoded on 2026-12-04 from the CDDL of
+# docs/design/agent-frontend-protocol.md §4.3 and §4.4, byte by byte,
+# with a comment on each line. Nothing here was produced by the code
+# under test (crates/mimid-frontend) or by mimid-live's encoder. Map keys
+# were put in the RFC 8949 §4.2.1 order by hand: shorter key first, then
+# bytewise.
+#
+# Format: hex digits, whitespace ignored, ';' starts a comment.
+#
+# Cross-check: ../oracle/cbor2_check.py decodes each file with Python
+# cbor2 6.3.0 (https://pypi.org/project/cbor2/) under CPython 3.12.3 and
+# requires that cbor2.dumps(value, canonical=True) gives the same bytes,
+# i.e. that each fixture is in the core deterministic encoding; for the
+# one file named noncanonical-*, it requires that it does not.
+# ../oracle/cbor2_check.out is its unmodified output, every file "ok".
+# Regenerate: python3 -I ../oracle/cbor2_check.py > ../oracle/cbor2_check.out
+# with an interpreter that has cbor2 (here a venv outside the repository).
+#
+# The record images in records.hex and changed-message-added.hex hold
+# stand-in members ("n", "key", "name", "room", "text"), not a whole
+# Room or Message of mimid-agent-store: the codec checks an image's shape
+# (decision mimid-1wgh.261), and a record's members are the store's to
+# pin, with its own fixtures.
+#
+# Three files are frames a receiver must refuse, each good CBOR:
+#   records-ext.hex        a record image with its "ext" member;
+#   noncanonical-ping.hex  map keys out of the core deterministic order;
+#   unknown-type.hex       a "t" no message of version 1 has.
+#
+# fixtures.rs decodes each file, compares it to the value written out in
+# the test, encodes it again and requires the same bytes; for a frame to
+# be refused, it requires the decoder's refusal instead.
+#
+# SHA-256:
+#   fcd7834bf2af4e6954c0391ddd21bf6590b6d383bb14bf27e900c035a72e1cf1  agent-hello.hex
+#   0478856747e5275cf0c9773bde868af5924388c1821fa47584b5c32d112415f8  answer-action-queued.hex
+#   8c947642126539af344f18935f1ebd8390a25eb19e10a65ea568a681b10a96a7  answer-scram-challenge.hex
+#   8d39097c50958e520f38cd9dcc509e32a812c48ca3337440a588fe7e69e27da8  answer-unknown-member.hex
+#   f2b5edbe0cee83c5ae77b4de6fd5c23524cd4aee70a114213f4ee3f914e988e6  blob-put.hex
+#   f3db287e7fb390a2313110939557ce283c51a391367ec2d4cd7c84f4ed8cb7eb  change-members.hex
+#   7f8c27cf09e17a4a35683f529f53c554c02fb7c230df40b1c5df927971062ff7  changed-call-signal.hex
+#   7fb5b97f88ca26ea50f01c83c2eb7ed4721f71b81a5111242b04df95e3f79f92  changed-message-added.hex
+#   4ab5aac8740392fff772ec829aaa8b7a9d08180e8672cdfa6cca98a9896f58e5  changed-room-forgotten.hex
+#   0a05a11cd5015ecc4b59a1d3c8147860294444fd7290da1fca0974e68262dab7  credential-revoked.hex
+#   3d1210d3e8d09f098a5b074e1302a712cb3035d49af4500da27ac818e3478a05  error-busy.hex
+#   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
+#   663cf5c04071e13acafe634ae89f6eca603484dde5ec4566b08b885857577e9b  history.hex
+#   180989fa4d28f6b0daf82e19ac6112b8db4861d90e93745cb5753fba13dca62f  load.hex
+#   5b3a5d9baad61a241d100876f67c009f89ceffd4d67af89e949e57741b86d629  loaded.hex
+#   aba6d103d6efbcd729b76e906ea59b0327caf1ad5289e901d590b4b2918f050f  login.hex
+#   110c37f2689d6697f67646c71d86b277b4102b8568f91004fe086b74a8e95fe8  noncanonical-ping.hex
+#   0e04d8d01b4c43835cc78113e6a2c5a21084d0d93875dd14116949e2f6cb9fac  ping.hex
+#   cd9527d8aba2e62e2b43b5989a93f58ab657963ea087ad9596d6c32331c234fc  records-ext.hex
+#   bf52ced9846e529df57e7f64a1faf7d1ac4910a52427a41fecc19d5d1f244480  records.hex
+#   0e4d3f6c1986f1f6db6bb89e495c78b388bce476e70ed9d62122f95a6dce7823  report.hex
+#   4a373bc9aad3eddddb39afe24189f2bc7e72b35138330ddc0dfafda14041adfa  scram-start.hex
+#   4e66042881df5a0a21452fdb9e554bd73fcdd459bbb57dd0746e0ef9427b7f08  send.hex
+#   f622b7f957d2492b3b3aaaeb2d01cdf0b44c619600966dd3f2398b563d43c9ee  service-hostile-text.hex
+#   9bd1c3a56d7caf4dcb8e15cab776e6fa454e0b07fada6f2aa0616992572cd49d  subscribe.hex
+#   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
+#   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
+#   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
+#   2a9e52e6daf57292b6e6546b25d5427e0d6560fb2c1c7f6d00bf7290fd9fe6c3  oracle/cbor2_check.out

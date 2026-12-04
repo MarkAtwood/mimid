@@ -1,0 +1,30 @@
+; ChangeMembers = {"t": "ChangeMembers", "id": 8, "room": "R1",
+;                  "leave": false,
+;                  "roles": [{"role": "admin", "user": "mimi://a/u/c"}],
+;                  "invite": ["mimi://a/u/b"]}
+; Keys: t, id, room, leave, roles, invite ("leave" < "roles").
+a6                                  ; map, 6 pairs
+61 74                               ; "t"
+6d                                  ; text, 13 bytes
+43 68 61 6e 67 65                   ; "Change"
+4d 65 6d 62 65 72 73                ; "Members"
+62 69 64                            ; "id"
+08                                  ; 8
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+65 6c 65 61 76 65                   ; "leave"
+f4                                  ; false
+65 72 6f 6c 65 73                   ; "roles"
+81                                  ; array, 1 item
+a2                                  ; map, 2 pairs: role, user
+64 72 6f 6c 65                      ; "role"
+65 61 64 6d 69 6e                   ; "admin"
+64 75 73 65 72                      ; "user"
+6c                                  ; text, 12 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+61 2f 75 2f 63                      ; "a/u/c"
+66 69 6e 76 69 74 65                ; "invite"
+81                                  ; array, 1 item
+6c                                  ; text, 12 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+61 2f 75 2f 62                      ; "a/u/b"

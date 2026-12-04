@@ -1,0 +1,12 @@
+; Answer = {"t": "Answer", "id": 5, "zz": [1, "x"]}
+; "zz" is no member of version 1: it is kept and written back.
+; Keys: t, id, zz ("id" < "zz").
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+66 41 6e 73 77 65 72                ; "Answer"
+62 69 64                            ; "id"
+05                                  ; 5
+62 7a 7a                            ; "zz"
+82                                  ; array, 2 items
+01                                  ; 1
+61 78                               ; "x"

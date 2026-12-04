@@ -1,0 +1,9 @@
+; Loaded = {"t": "Loaded", "id": 1, "seq": 300}
+; Keys: t, id, seq.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+66 4c 6f 61 64 65 64                ; "Loaded"
+62 69 64                            ; "id"
+01                                  ; 1
+63 73 65 71                         ; "seq"
+19 01 2c                            ; 300

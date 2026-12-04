@@ -1,0 +1,22 @@
+; REFUSED. Records = {"t": "Records", "id": 1,
+;   "records": [{"type": "Room", "record": {"ext": {}, "key": "R1"}}]}
+; A record image with its "ext" member, which decision mimid-1wgh.261
+; removes from every image. Good CBOR in core deterministic order; the
+; member alone makes it no message.
+; Keys: t, id, records; entry: type, record; image: ext, key.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 52 65 63 6f 72 64 73             ; "Records"
+62 69 64                            ; "id"
+01                                  ; 1
+67 72 65 63 6f 72 64 73             ; "records"
+81                                  ; array, 1 item
+a2                                  ; map, 2 pairs
+64 74 79 70 65                      ; "type"
+64 52 6f 6f 6d                      ; "Room"
+66 72 65 63 6f 72 64                ; "record"
+a2                                  ; map, 2 pairs
+63 65 78 74                         ; "ext"
+a0                                  ; map, 0 pairs
+63 6b 65 79                         ; "key"
+62 52 31                            ; "R1"

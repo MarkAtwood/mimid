@@ -1,0 +1,10 @@
+; REFUSED. {"t": "Frobnicate", "id": 1}: no message of version 1 has
+; this type.
+; Keys: t, id.
+a2                                  ; map, 2 pairs
+61 74                               ; "t"
+6a                                  ; text, 10 bytes
+46 72 6f 62 6e                      ; "Frobn"
+69 63 61 74 65                      ; "icate"
+62 69 64                            ; "id"
+01                                  ; 1

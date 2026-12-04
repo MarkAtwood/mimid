@@ -1,0 +1,15 @@
+; Service = {"t": "Service", "id": 15, "text": "a\u0000‮​"}
+; Text is data: NUL, U+202E RIGHT-TO-LEFT OVERRIDE and U+200B ZERO
+; WIDTH SPACE are carried as they are.
+; Keys: t, id, text.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 53 65 72 76 69 63 65             ; "Service" (7)
+62 69 64                            ; "id"
+0f                                  ; 15
+64 74 65 78 74                      ; "text"
+68                                  ; text, 8 bytes
+61                                  ; "a"
+00                                  ; U+0000
+e2 80 ae                            ; U+202E, UTF-8
+e2 80 8b                            ; U+200B, UTF-8

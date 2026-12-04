@@ -2811,6 +2811,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimid-frontend"
+version = "0.1.0"
+dependencies = [
+ "mimid-live",
+ "thiserror",
+]
+
+[[package]]
 name = "mimid-live"
 version = "0.1.0"
 dependencies = [

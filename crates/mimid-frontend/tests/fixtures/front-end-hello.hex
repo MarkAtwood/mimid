@@ -1,0 +1,16 @@
+; FrontEndHello = {"t": "FrontEndHello", "v": 1, "frontEnd": "irc",
+;                  "instance": "irc-1", "credential": h'746f6b656e'}
+; Keys in RFC 8949 §4.2.1 order: t, v, frontEnd, instance, credential.
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+6d                                  ; text, 13 bytes
+46 72 6f 6e 74 45 6e 64             ; "FrontEnd"
+48 65 6c 6c 6f                      ; "Hello"
+61 76                               ; "v"
+01                                  ; 1
+68 66 72 6f 6e 74 45 6e 64          ; "frontEnd" (8)
+63 69 72 63                         ; "irc"
+68 69 6e 73 74 61 6e 63 65          ; "instance" (8)
+65 69 72 63 2d 31                   ; "irc-1"
+6a 63 72 65 64 65 6e 74 69 61 6c    ; "credential" (10)
+45 74 6f 6b 65 6e                   ; bytes, 5: "token"

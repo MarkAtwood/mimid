@@ -1,0 +1,7 @@
+; Ping = {"t": "Ping", "id": 14}
+; Keys: t, id.
+a2                                  ; map, 2 pairs
+61 74                               ; "t"
+64 50 69 6e 67                      ; "Ping"
+62 69 64                            ; "id"
+0e                                  ; 14

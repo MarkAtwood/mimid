@@ -1,0 +1,12 @@
+; BlobPut = {"t": "BlobPut", "id": 10, "data": h'000102', "last": true}
+; The first and last chunk at once: no "upload".
+; Keys: t, id, data, last.
+a4                                  ; map, 4 pairs
+61 74                               ; "t"
+67 42 6c 6f 62 50 75 74             ; "BlobPut" (7)
+62 69 64                            ; "id"
+0a                                  ; 10
+64 64 61 74 61                      ; "data"
+43 00 01 02                         ; bytes, 3
+64 6c 61 73 74                      ; "last"
+f5                                  ; true

@@ -1,0 +1,9 @@
+; REFUSED. Ping = {"id": 14, "t": "Ping"}, keys out of order: "id"
+; (62 69 64) before "t" (61 74), where RFC 8949 §4.2.1 puts the shorter
+; encoding first. Valid CBOR, not core deterministic, so the oracle's
+; canonical re-encoding differs from it, as it must.
+a2                                  ; map, 2 pairs
+62 69 64                            ; "id"
+0e                                  ; 14
+61 74                               ; "t"
+64 50 69 6e 67                      ; "Ping"

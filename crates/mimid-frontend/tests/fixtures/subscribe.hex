@@ -1,0 +1,9 @@
+; Subscribe = {"t": "Subscribe", "id": 2, "from": 300}
+; Keys: t, id, from.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+69 53 75 62 73 63 72 69 62 65       ; "Subscribe" (9)
+62 69 64                            ; "id"
+02                                  ; 2
+64 66 72 6f 6d                      ; "from"
+19 01 2c                            ; 300, two-byte argument

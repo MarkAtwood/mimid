@@ -1,0 +1,22 @@
+; Answer = {"t": "Answer", "id": 12,
+;           "result": {"session": 1,
+;                      "serverFirst": h'723d6162637879...'}}
+; serverFirst is "r=abcxyz,s=AAAA,i=4096", an RFC 5802 §7
+; server-first-message.
+; Keys: t, id, result; result: session, serverFirst.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+66 41 6e 73 77 65 72                ; "Answer"
+62 69 64                            ; "id"
+0c                                  ; 12
+66 72 65 73 75 6c 74                ; "result"
+a2                                  ; map, 2 pairs
+67 73 65 73 73 69 6f 6e             ; "session" (7)
+01                                  ; 1
+6b                                  ; text, 11 bytes
+73 65 72 76 65 72                   ; "server"
+46 69 72 73 74                      ; "First"
+56                                  ; bytes, 22
+72 3d 61 62 63 78 79 7a 2c          ; "r=abcxyz,"
+73 3d 41 41 41 41 2c                ; "s=AAAA,"
+69 3d 34 30 39 36                   ; "i=4096"
