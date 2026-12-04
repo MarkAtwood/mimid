@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.253",
+  "title": "Two self rooms: forward entries from the other room, and which snapshot cancels a due one",
+  "description": "INVENTED, NOT FROM SPEC. docs/design/self-room.md §4.3, §4.5; bead mimid-7n7n.23.16 (two_self_rooms_made_at_once_converge_on_one_losing_no_op flaky on main). Chosen by the agent of mimid-7n7n.23.13/.23.16; NOT reviewed by Mark. Amends decision mimid-1wgh.250 (step 8) and the §4.5 cancel rule.\n\nTwo races, each seen in instrumented failing runs:\n(a) Device B sends an op into its own self room, then joins the kept room and folds: its snapshot is taken before the op's echo is merged, and the room is left. The echo is then merged from the left room and reaches no room the other devices read.\n(b) Device A joins the kept room (a new leaf there) and folds, sending a snapshot of its own table. That snapshot reaches B, which had a snapshot due for A's new leaf, and cancels it (§4.5: a snapshot that arrives after the join cancels). A cannot read B's op sent into the kept room before A joined, so the op is lost to A.\n\n1. FORWARD. An entry merged (applied) from a self room that is not Agent::self_room sets SnapshotWatch::forward (persisted in selfRoomWatch); the next sync round sends a snapshot into the kept room and clears it; a fold's snapshot clears it too, since it carries what came so far. Not while awaiting a snapshot. Alternative: re-queue the entry as an op. Rejected: it gets a newer version, which can undo another device's later change.\n2. CANCEL ONLY IF COMPLETE. A snapshot message from another device cancels this device's due snapshot only if, after merging, every entry of this device's table is in that message at the version held here. Otherwise the due snapshot stays (an arriving snapshot still ends awaiting). Alternatives: never cancel (one snapshot per old device per new leaf); tell a fold's snapshot apart on the wire (codec change). Cost of the reading: a table larger than one snapshot message is judged per message, so it never cancels and each device that sees the new leaf sends one.\n\nProved by 20 of 20 runs of the test on the branch and on main's code with only this fix applied (both failed 1 in 2 to 1 in 6 before).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T01:11:19.834772088Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T01:11:19.834772088Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.253",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T01:11:19.893651181Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
