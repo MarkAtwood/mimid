@@ -1085,16 +1085,27 @@ design; that one is the state of the world.
 
 ### Crate
 
-`crates/mimid-agent-irc`, a library over `Arc<Store>`, with tokio (net,
-io-util, sync, time), tracing and thiserror. No IRC library: the parser is
-small, and docs/irc-lessons.md lists exact behaviour that a library would
-hide.
+`crates/mimid-agent-irc`, a library over `Arc<dyn StoreApi>` and
+`Arc<dyn Authenticator>` (mimid-agent-store's `api`), with tokio (net,
+io-util, sync, time), tracing and thiserror. In the agent's process the
+daemon hands it its `Store` and `Credentials`; outside it,
+`IrcFrontEnd::connect` makes them a `mimid-frontend-client` `Client` over
+the agent's front-end socket (docs/design/agent-frontend-protocol.md §5
+step 4, bead mimid-wmdj.1.6). It calls nothing of the store or the table
+outside those traits, except, in process only, registering its
+`Frontend` and handing the `*mimid` service's `Caller` the `Store`
+itself; outside it those commands go to the agent as `Service`. What its
+users see when the agent cannot do a request is decision
+mimid-1wgh.301. No IRC library: the parser is small, and
+docs/irc-lessons.md lists exact behaviour that a library would hide.
 
 ```text
 src/lib.rs       IrcOptions, PeerIdentity, IrcError; # Limitations
-src/listen.rs    IrcFrontEnd::bind(store, options, credentials, tls) and
-                 serve(stop); the plain and the TLS listener, the accept
-                 loop, the front end's part of every save
+src/listen.rs    IrcFrontEnd::bind(store, options, credentials, tls),
+                 connect(agent, options, tls, names) and serve(stop);
+                 the plain and the TLS listener, the accept loop, the
+                 front end's part of every save (in process) or of every
+                 batch the client's mirror applies (outside it)
 src/conn.rs      one task per connection: reader, writer queue, keepalive
 src/line.rs      parse and write lines; tag escaping; 512-octet splitting
 src/register.rs  CAP, PASS, NICK, USER, the burst

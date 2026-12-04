@@ -23,6 +23,10 @@ base64 = "=0.22.1"
 # commands (identity.rs); the binding a device record holds.
 mimid-agent-core = { path = "../mimid-agent-core" }
 mimid-agent-store = { path = "../mimid-agent-store" }
+# The front end out of the agent's process: StoreApi and Authenticator
+# over the agent's socket, and the hook that names what its mirror
+# brings (IrcFrontEnd::connect; bead mimid-wmdj.1.6).
+mimid-frontend-client = { path = "../mimid-frontend-client" }
 # The registrable label of a nick's domain (decision mimid-1wgh.285).
 psl.workspace = true
 # Names kept in a record's ext["irc"].

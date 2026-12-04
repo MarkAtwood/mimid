@@ -2727,6 +2727,7 @@ dependencies = [
  "getrandom 0.3.4",
  "mimid-agent-core",
  "mimid-agent-store",
+ "mimid-frontend-client",
  "psl",
  "reqwest 0.13.5",
  "rusqlite",

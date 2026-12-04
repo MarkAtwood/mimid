@@ -486,35 +486,29 @@ fn trait_methods(trait_name: &str) -> BTreeSet<String> {
 }
 
 /// Every call mimid-agent-irc makes on its store and its credential
-/// table is a method of [`StoreApi`] or [`Authenticator`], or named here
-/// with what replaces it. A new call in IRC fails this until the trait
-/// has it, so step 5b's switch has nothing left over.
+/// table is a method of [`StoreApi`] or [`Authenticator`] (bead
+/// mimid-wmdj.1.6, step 5b), but the one in-process registration named
+/// here, and every method of the traits is one IRC calls. A new call in
+/// IRC fails this until the trait has it.
 #[test]
 fn the_traits_cover_what_irc_calls() {
     let source = irc_source();
     let store_calls = calls_on(&source, "store", false);
     let store_api = trait_methods("StoreApi");
-    // Not in the trait, each with its replacement.
-    let replaced: BTreeMap<&str, &str> = [
-        ("agent", "ping"),
-        ("blobs", "blob_put, blob_get, blob_info"),
-        // In-process only: the names in ext (plan step 5a).
-        ("add_frontend", "-"),
-    ]
-    .into_iter()
-    .collect();
-    for (old, new) in &replaced {
+    // The reaches past the store that the traits replaced: none is left.
+    for old in ["agent", "blobs"] {
         assert!(
-            store_calls.contains(*old),
-            "IRC no longer calls store.{old}"
+            !store_calls.contains(old),
+            "IRC calls store.{old} again; the trait has its replacement"
         );
-        for name in new.split(", ").filter(|n| *n != "-") {
-            assert!(store_api.contains(name), "{name} replaces {old}");
-        }
     }
+    // In-process only, on the `Store` itself: registering the front end
+    // whose part of a save names in `ext` (plan step 5a). Outside the
+    // agent's process the client's `ChangeHook` is that part.
+    let in_process: BTreeSet<&str> = ["add_frontend"].into_iter().collect();
     let missing: Vec<_> = store_calls
         .iter()
-        .filter(|c| !store_api.contains(*c) && !replaced.contains_key(c.as_str()))
+        .filter(|c| !store_api.contains(*c) && !in_process.contains(c.as_str()))
         .collect();
     assert!(
         missing.is_empty(),
@@ -522,10 +516,7 @@ fn the_traits_cover_what_irc_calls() {
     );
     let unused: Vec<_> = store_api
         .iter()
-        .filter(|m| {
-            !store_calls.contains(*m)
-                && !["ping", "blob_put", "blob_get", "blob_info"].contains(&m.as_str())
-        })
+        .filter(|m| !store_calls.contains(*m))
         .collect();
     assert!(
         unused.is_empty(),
@@ -534,12 +525,12 @@ fn the_traits_cover_what_irc_calls() {
 
     let credential_calls = calls_on(&source, "credentials", true);
     let authenticator = trait_methods("Authenticator");
-    // `password add`, which IRC's own service runs in process; over the
-    // socket it is a service command run at the agent (D5).
-    let by_service = ["add"];
+    // `password add` is no call on the field: in process IRC's service
+    // runs it on the agent's own table, which only the in-process arm
+    // holds, and outside it the command is the agent's (D5).
     let missing: Vec<_> = credential_calls
         .iter()
-        .filter(|c| !authenticator.contains(*c) && !by_service.contains(&c.as_str()))
+        .filter(|c| !authenticator.contains(*c))
         .collect();
     assert!(
         missing.is_empty(),

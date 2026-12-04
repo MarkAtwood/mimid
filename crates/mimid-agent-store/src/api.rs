@@ -30,9 +30,13 @@
 //!
 //! # Limitations
 //!
-//! - mimid-agent-irc does not call these traits yet; it holds a `Store`
-//!   and `Credentials` (step 5b moves it). A test lists its calls and
-//!   requires each to be here or named as replaced (tests/frontend_api.rs).
+//! - mimid-agent-irc calls these traits and nothing else of the store and
+//!   the table (step 5b), but two things in process: it registers its
+//!   [`crate::Frontend`] on the `Store`, and its `*mimid` service runs
+//!   [`crate::service::run`], whose `Caller` hands out the `Store` and
+//!   `Credentials` themselves (outside the process those commands go to
+//!   the agent as `Service`). A test lists IRC's calls and requires each
+//!   to be here (tests/frontend_api.rs).
 //! - An [`Authenticator`] over the socket makes its [`Login`] from the
 //!   agent's answer ([`Login::from_agent`]), which
 //!   [`Credentials::mint_ticket`] refuses, so a WebSocket ticket still

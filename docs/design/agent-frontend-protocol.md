@@ -639,7 +639,23 @@ since superseded by decision mimid-1wgh.177).
 4. **IRC moves out**, with its own name database: the 29 `ext` call
    sites, plus about 400 lines of name store. IRC first because it has
    every one of those call sites -- a design that survives IRC survives
-   anything.
+   anything. Built in three beads. The names went behind a trait, with
+   `irc.sqlite` for an instance out of process (bead mimid-wmdj.1.5).
+   Then IRC itself (bead mimid-wmdj.1.6): it holds `Arc<dyn StoreApi>`
+   and `Arc<dyn Authenticator>`, the daemon's `Store` and `Credentials`
+   in process and a `mimid-frontend-client` `Client` outside it
+   (`IrcFrontEnd::connect`), and calls nothing else of either. `PING`
+   waits on `ping`, DCC and XDCC move bytes with `blob_put`,
+   `blob_get` and `blob_info`, and the `*mimid` commands that mean the
+   same on every front end are sent to the agent as `Service`, the nick
+   they name turned into the user URI first (D5). Two things stay
+   in-process only: the `Frontend` registration (out of process its
+   part is the client's `ChangeHook`), and those service commands'
+   `Caller`, which hands out the `Store` itself. What an IRC user sees
+   when the agent cannot do a request, and how IRC answers what the
+   protocol does not carry (a call, the user's own DID), is decision
+   mimid-1wgh.301; a test runs one scenario on both paths and requires
+   the same lines. The `mimid-irc` program is bead mimid-wmdj.1.7.
 5. **XMPP is born out of process** and never has an in-process path.
 6. **JMAP follows, or does not.** It is the one front end a user can
    replace with a stock client, so leaving it in the daemon costs
@@ -685,4 +701,8 @@ lands.
   before its answer is told apart, since it may have been done. A
   keepalive is answered at once rather than held for the agent. The
   client connects again after 1 s, doubling the wait to 30 s, and on
-  the agent's new run loads its mirror again.
+  the agent's new run loads its mirror again. For IRC, what its users
+  are shown (a NOTICE when the agent goes and comes back, each
+  command's own failure reply carrying that text, a login that cannot
+  be checked said to be so) is decision mimid-1wgh.301 (bead
+  mimid-wmdj.1.6).

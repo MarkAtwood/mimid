@@ -1,0 +1,410 @@
+//! The IRC front end on its two paths (bead mimid-wmdj.1.6, front-end
+//! protocol step 5b): in the agent's process over the daemon's `Store`
+//! and `Credentials`, and outside it over mimid-frontend-client against
+//! the same kind of daemon's front-end socket, its names in its own
+//! `irc.sqlite`. The same IRC scenario is run on both, and the client
+//! must see the same lines. Then, on the remote path only, what an IRC
+//! user sees while the agent is down (decisions mimid-1wgh.267 and
+//! mimid-1wgh.301), and the requests the protocol does not carry
+//! (decision mimid-1wgh.286).
+//!
+//! Oracles: the in-process transcript is the oracle for the remote one;
+//! the agent-down texts are the constants the decisions name, and what
+//! was refused is checked in the agent's store afterwards, not taken on
+//! the front end's word.
+//!
+//! Every wait is on a line from the server or on the client's status,
+//! never on a clock (bead mimid-67e0).
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use common::irc::{Irc, Msg};
+use common::{ALICE, Running, config, config_toml, server};
+use mimid_agent::Config;
+use mimid_agent::config::IrcSetting;
+use mimid_agent_irc::names_db::{DATABASE_FILE, DbNames};
+use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
+use mimid_agent_store::api::AGENT_DOWN;
+use mimid_frontend::flow;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// The default `[irc].server_name`, which the remote front end is given
+/// too so that the two transcripts can be compared line for line.
+const SERVER: &str = "mimid.invalid";
+
+/// alice's nick and hostmask (tests/irc.rs).
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+
+/// The caps a full client asks for.
+const ALL_CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];
+
+/// What the decision mimid-1wgh.301 texts start with: the server NOTICEs
+/// when the agent goes and comes back.
+const AGENT_GONE: &str = "mimid: the agent is not running";
+const AGENT_BACK: &str = "mimid: the agent is back";
+
+/// alice's daemon with `[irc]` in its process. Web Push off: the remote
+/// front end here is not given a push store (that is bead
+/// mimid-wmdj.1.7's program), and push adds a capability and `VAPID`.
+fn in_process(server: &common::Server, dir: &Path) -> Config {
+    let mut config = config(server, ALICE, dir, "never");
+    config.irc = Some(IrcSetting {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        webpush: false,
+        ..IrcSetting::default()
+    });
+    config
+}
+
+/// alice's daemon with no `[irc]` and its front-end socket on.
+fn with_socket(server: &common::Server, dir: &Path) -> Config {
+    Config::parse(&config_toml(
+        server,
+        ALICE,
+        dir,
+        "never",
+        "[frontend_socket]\nenabled = true\n",
+    ))
+    .unwrap()
+}
+
+/// The IRC front end outside the agent's process, serving until dropped.
+struct Remote {
+    addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Remote {
+    /// Connects to `config`'s daemon's socket with `token`, its names in
+    /// `dir`, and serves on a free loopback port.
+    async fn start(config: &Config, token: &str, dir: &Path) -> Self {
+        let names = DbNames::open(&dir.join(DATABASE_FILE)).unwrap();
+        let irc = IrcFrontEnd::connect(
+            mimid_frontend_client::Config::new(
+                config.state_dir.join(flow::SOCKET_NAME),
+                "irc",
+                "two-paths",
+                token.as_bytes().to_vec(),
+            ),
+            IrcOptions::new("127.0.0.1:0".parse().unwrap(), SERVER),
+            None,
+            Box::new(names),
+        )
+        .await
+        .unwrap();
+        let addr = irc.local_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(irc.serve(stopped));
+        Self { addr, stop, task }
+    }
+
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        self.task.await.unwrap();
+    }
+}
+
+/// A line as the comparison reads it: its source, command and
+/// parameters, without its tags (`msgid` and `time` differ by run).
+/// 003 is left out: it carries the moment the front end started. A room
+/// URI is made at random when the room is, so each is shown as `<room>`.
+fn shown(lines: &[Msg]) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|m| m.command != "003")
+        .map(|m| without_room_uris(&format!("{} {} {:?}", m.source, m.command, m.params)))
+        .collect()
+}
+
+/// `text` with every `mimi://<domain>/r/<id>` as `<room>`.
+fn without_room_uris(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("mimi://") {
+        out.push_str(&rest[..at]);
+        let uri = &rest[at..];
+        let end = uri
+            .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
+            .unwrap_or(uri.len());
+        if uri[..end].contains("/r/") {
+            out.push_str("<room>");
+        } else {
+            out.push_str(&uri[..end]);
+        }
+        rest = &uri[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The scenario: register, JOIN a new channel, PRIVMSG it, set its
+/// TOPIC, ask the service for help, NAMES, PART. Each step waits for the
+/// line that ends it, so the order of what comes is the front end's and
+/// not the scheduler's. Returns every line the client received.
+async fn scenario(addr: SocketAddr, token: &str) -> Vec<Msg> {
+    let (mut irc, _) = Irc::register(addr, token, "alice", &ALL_CAPS).await;
+
+    irc.send("JOIN #lobby").await;
+    irc.until("the NAMES end of #lobby", |m| {
+        m.command == "366" && m.params[1] == "#lobby"
+    })
+    .await;
+
+    irc.send("PRIVMSG #lobby :hello over either path").await;
+    irc.until("the echo of the PRIVMSG", |m| {
+        m.command == "PRIVMSG" && m.source == ALICE_MASK && m.text() == "hello over either path"
+    })
+    .await;
+
+    irc.send("TOPIC #lobby :the subject").await;
+    irc.until("the TOPIC", |m| {
+        // `<subject> | <name> | <room URI>` (tests/irc.rs).
+        m.command == "TOPIC" && m.text().starts_with("the subject | ")
+    })
+    .await;
+
+    // Answered by the front end on both paths.
+    irc.send("PRIVMSG *mimid :help").await;
+    irc.sync().await;
+
+    irc.send("NAMES #lobby").await;
+    irc.until("the NAMES end", |m| m.command == "366").await;
+
+    irc.send("PART #lobby :bye").await;
+    irc.until("the PART", |m| {
+        m.command == "PART" && m.source == ALICE_MASK
+    })
+    .await;
+    irc.sync().await;
+    irc.seen.clone()
+}
+
+/// The same scenario in process and through the front-end socket gives
+/// the client the same lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_sees_the_same_lines_in_and_out_of_process() {
+    let inside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let alice = Running::start(&in_process(&server, dir.path())).await;
+        let lines = scenario(alice.irc.unwrap(), &alice.token()).await;
+        alice.stop().await;
+        lines
+    };
+    let outside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        assert!(alice.irc.is_none(), "no IRC in the agent's process");
+        let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+        let lines = scenario(remote.addr, &alice.token()).await;
+        // What the remote front end did reached the agent's own store.
+        {
+            let state = alice.store.state();
+            let room = state
+                .rooms
+                .values()
+                .find(|r| r.name.as_deref() == Some("lobby"))
+                .expect("the room JOIN hosted is the agent's");
+            assert_eq!(room.subject.as_deref(), Some("the subject"));
+            assert!(
+                state
+                    .messages
+                    .values()
+                    .any(|m| m.room == room.key && m.body == "hello over either path")
+            );
+        }
+        remote.stop().await;
+        alice.stop().await;
+        lines
+    };
+    let (inside, outside) = (shown(&inside), shown(&outside));
+    assert!(
+        inside.iter().any(|l| l.contains("JOIN")) && inside.len() > 20,
+        "the scenario ran: {inside:#?}"
+    );
+    assert_eq!(
+        inside, outside,
+        "the client saw different lines in process and out of it"
+    );
+}
+
+/// Outside the agent's process, with the agent stopped: the connection
+/// stays open and is told; PING is answered; PRIVMSG is 404 and JOIN of
+/// a new channel 403, each with D7's text; a login cannot be checked and
+/// says so. When the agent is back the connection is told, and nothing
+/// sent while it was down reached the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_down_is_told_and_every_write_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = with_socket(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+    let remote = Remote::start(&config, &token, dir.path()).await;
+    let (mut irc, _) = Irc::register(remote.addr, &token, "alice", &ALL_CAPS).await;
+    irc.send("JOIN #kept").await;
+    irc.until("the NAMES end of #kept", |m| m.command == "366")
+        .await;
+
+    alice.stop().await;
+    irc.until("the agent-gone NOTICE", |m| {
+        m.command == "NOTICE" && m.text().starts_with(AGENT_GONE)
+    })
+    .await;
+
+    // A keepalive is answered: the user stays connected.
+    irc.send("PING :still-here").await;
+    assert_eq!(irc.until_command("PONG").await.text(), "still-here");
+
+    irc.send("PRIVMSG #kept :sent while down").await;
+    let refused = irc.until("404", |m| m.command == "404").await;
+    assert_eq!(refused.params[1], "#kept");
+    assert_eq!(refused.text(), format!("Cannot send: {AGENT_DOWN}"));
+
+    irc.send("JOIN #while-down").await;
+    let refused = irc.until("403", |m| m.command == "403").await;
+    assert_eq!(refused.params[1], "#while-down");
+    assert_eq!(
+        refused.text(),
+        format!("Cannot host the room: {AGENT_DOWN}")
+    );
+
+    // A command that runs at the agent says it was not done.
+    irc.send("PRIVMSG *mimid :whoami").await;
+    let said = irc
+        .until("the service's answer", |m| {
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
+        })
+        .await;
+    assert_eq!(said.text(), format!("not done: {AGENT_DOWN}"));
+
+    // The right credential cannot be checked, and the user is told why
+    // before the refusal.
+    let mut late = Irc::connect(remote.addr).await;
+    late.send(&format!("PASS {token}")).await;
+    late.send("NICK alice").await;
+    late.send("USER alice 0 * :late").await;
+    let told = late
+        .until("the could-not-check NOTICE", |m| m.command == "NOTICE")
+        .await;
+    assert_eq!(
+        told.text(),
+        format!("mimid: your credential could not be checked: {AGENT_DOWN}")
+    );
+    late.until("464", |m| m.command == "464").await;
+    drop(late);
+
+    let again = Running::start(&config).await;
+    irc.until("the agent-back NOTICE", |m| {
+        m.command == "NOTICE" && m.text() == AGENT_BACK
+    })
+    .await;
+    {
+        let state = again.store.state();
+        assert!(
+            !state.messages.values().any(|m| m.body == "sent while down"),
+            "a refused PRIVMSG was kept and sent later"
+        );
+        assert!(
+            !state
+                .rooms
+                .values()
+                .any(|r| r.name.as_deref() == Some("while-down")),
+            "a refused JOIN hosted a room later"
+        );
+    }
+    // And writes go through again.
+    irc.send("PRIVMSG #kept :sent once it is back").await;
+    irc.until("the echo", |m| {
+        m.command == "PRIVMSG" && m.text() == "sent once it is back"
+    })
+    .await;
+
+    drop(irc);
+    remote.stop().await;
+    again.stop().await;
+}
+
+/// What the front-end protocol does not carry is answered, not dropped
+/// (decision mimid-1wgh.286): a call says it cannot be sent from here,
+/// WHOIS of the user's own nick says their DID is not known here rather
+/// than "none", and a service command that runs at the agent comes back
+/// with the agent's answer, the nick it named turned into the URI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_socket_does_not_carry_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = with_socket(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+    let (mut irc, _) = Irc::register(remote.addr, &alice.token(), "alice", &ALL_CAPS).await;
+    irc.send("JOIN #calls").await;
+    irc.until("the NAMES end of #calls", |m| m.command == "366")
+        .await;
+
+    irc.send("PRIVMSG *mimid :call #calls https://meet.example/abc")
+        .await;
+    let said = irc
+        .until("the call's answer", |m| {
+            m.command == "NOTICE" && m.source.starts_with("*mimid!")
+        })
+        .await;
+    assert!(
+        said.text().starts_with(
+            "#calls: not sent: a call cannot be sent from IRC while it runs outside the agent"
+        ),
+        "{}",
+        said.text()
+    );
+    assert!(
+        !alice
+            .store
+            .state()
+            .messages
+            .values()
+            .any(|m| !m.calls.is_empty()),
+        "no call was sent"
+    );
+
+    irc.send(&format!("WHOIS {ALICE_NICK}")).await;
+    let lines = irc.sync().await;
+    let did: Vec<_> = lines.iter().filter(|m| m.command == "320").collect();
+    assert_eq!(did.len(), 1, "{lines:#?}");
+    assert!(
+        did[0].text().starts_with("DID not known here"),
+        "{}",
+        did[0].text()
+    );
+
+    // At the agent, which knows the user's DID; the nick became the URI.
+    irc.send(&format!("PRIVMSG *mimid :identity {ALICE_NICK}"))
+        .await;
+    let lines = irc.sync().await;
+    let said: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+        .map(Msg::text)
+        .collect();
+    assert!(
+        said.iter().any(|l| l.contains(ALICE)),
+        "the agent's answer names the user by URI: {said:#?}"
+    );
+    assert!(
+        !said.iter().any(|l| l.contains("no nick here")),
+        "the nick was turned into the URI before it was sent: {said:#?}"
+    );
+
+    drop(irc);
+    remote.stop().await;
+    alice.stop().await;
+}

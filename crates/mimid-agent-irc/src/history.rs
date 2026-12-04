@@ -38,8 +38,8 @@
 //!   (§7.22).
 //! - Attachments are not shown (§7.4), here as live.
 
-use mimid_agent_store::Store;
 use mimid_agent_store::action::ActionError;
+use mimid_agent_store::api::StoreApi;
 use mimid_agent_store::history::{Direction, MAX_HISTORY_PAGE, Point};
 use mimid_agent_store::record::{Key, Message, RoomStatus};
 
@@ -202,7 +202,7 @@ impl Session {
         };
         let store = self.store();
         let found = select(
-            &store,
+            &*store,
             &room,
             sub,
             bound_a.as_ref(),
@@ -410,7 +410,7 @@ impl Session {
 /// `a` its first reference (`None` for `LATEST *`), `b` the second of
 /// `BETWEEN`: oldest first, and whether there are more beyond them.
 fn select(
-    store: &Store,
+    store: &dyn StoreApi,
     room: &str,
     sub: &str,
     a: Option<&Bound>,

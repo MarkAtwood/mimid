@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use mimid_agent_store::Store;
+use mimid_agent_store::api::{Authenticator, StoreApi};
 use mimid_agent_store::record::Key;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -30,19 +31,66 @@ const MAX_READ: usize = MAX_CLIENT_TAGS + MAX_LINE;
 /// Lines read ahead of the session.
 const READ_AHEAD: usize = 16;
 
+/// The server NOTICE to every registered connection when, outside the
+/// agent's process, the connection to the agent ends (decision
+/// mimid-1wgh.301). INVENTED, NOT FROM SPEC.
+pub(crate) const AGENT_GONE: &str = "mimid: the agent is not running: what you see is what \
+     this server last had, and what you send is refused, not queued, until it is back";
+
+/// The server NOTICE when the agent is back (decision mimid-1wgh.301).
+/// INVENTED, NOT FROM SPEC.
+pub(crate) const AGENT_BACK: &str = "mimid: the agent is back";
+
 /// The software version in 002, 004, 351 and CTCP VERSION.
 pub(crate) const VERSION: &str = concat!("mimid-agent-irc-", env!("CARGO_PKG_VERSION"));
 
+/// What the two traits do not carry, and so where the front end runs:
+/// in the agent's process or outside it, over the front-end socket.
+pub(crate) enum Agent {
+    /// In the agent's process. The `*mimid` commands that mean the same
+    /// on every front end run here, over the store itself
+    /// ([`mimid_agent_store::service::run`], whose `Caller` hands out a
+    /// `Store`), and `password add` writes to the credential table.
+    InProcess {
+        /// The same store as [`Shared::store`].
+        store: Arc<Store>,
+        /// The same table as [`Shared::credentials`].
+        credentials: Arc<Credentials>,
+    },
+    /// Outside it: those commands are sent to the agent as `Service`
+    /// (decision mimid-1wgh.265, D5), and whether the agent is up is the
+    /// client's status (decision mimid-1wgh.267, D7).
+    Remote(mimid_frontend_client::Client),
+}
+
+impl Agent {
+    /// Whether the front end runs outside the agent and cannot reach it
+    /// now: what a failed login or an empty answer is then told by
+    /// (decision mimid-1wgh.301).
+    pub(crate) fn is_down(&self) -> bool {
+        match self {
+            Self::InProcess { .. } => false,
+            Self::Remote(client) => client.boot().is_none(),
+        }
+    }
+}
+
 /// What every connection of one front end shares.
 pub(crate) struct Shared {
-    pub(crate) store: Arc<Store>,
+    /// The records and the user's actions: the agent's [`Store`] in
+    /// process, a [`mimid_frontend_client::Client`] outside it.
+    pub(crate) store: Arc<dyn StoreApi>,
     /// Lock order ([`crate::locks`]): the store's sync lock, its agent,
     /// its state, then these names, then the leaf locks below (the part
     /// reasons, the sessions, the command counts), each held by one
     /// method that takes nothing else while it holds it.
     pub(crate) names: Arc<Mutex<Names>>,
     pub(crate) server: String,
-    pub(crate) credentials: Arc<Credentials>,
+    /// The credential checks: the agent's [`Credentials`] in process,
+    /// the agent's answers over the socket outside it.
+    pub(crate) credentials: Arc<dyn Authenticator>,
+    /// In process or not ([`Agent`]).
+    pub(crate) agent: Agent,
     ping_after: Duration,
     pong_within: Duration,
     /// When the front end started, for 003.
@@ -138,16 +186,18 @@ impl Shared {
     }
 
     pub(crate) fn new(
-        store: Arc<Store>,
+        store: Arc<dyn StoreApi>,
         names: Arc<Mutex<Names>>,
         options: IrcOptions,
-        credentials: Arc<Credentials>,
+        credentials: Arc<dyn Authenticator>,
+        agent: Agent,
     ) -> Self {
         Self {
             store,
             names,
             server: options.server_name,
             credentials,
+            agent,
             ping_after: options.ping_after,
             pong_within: options.pong_within,
             created: mimid_agent_store::convert::utc_date(crate::render::now_ms()),
@@ -255,9 +305,11 @@ impl Shared {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The credential `presented` is, if any.
-    pub(crate) fn check_password(&self, presented: &[u8]) -> Option<Login> {
-        self.credentials.check_plain(presented)
+    /// The credential `presented` is, if any: `None` also outside the
+    /// agent's process while the agent cannot be asked, which
+    /// [`Session::login_failed`] then says.
+    pub(crate) async fn check_password(&self, presented: &[u8]) -> Option<Login> {
+        self.credentials.check_plain(presented).await
     }
 }
 
@@ -664,11 +716,25 @@ impl Session {
         }
         let at = mimid_agent_store::sync::now_ms();
         let mut changed = false;
+        let mut failed = None;
         for key in std::mem::take(&mut self.delivered) {
-            changed |= self.shared.store.mark_read(&key, at);
+            match self.shared.store.mark_read(&key, at).await {
+                Ok(marked) => changed |= marked,
+                Err(error) => failed = Some(error),
+            }
         }
         if changed {
             self.save().await;
+        }
+        // Outside the agent's process with the agent down: the read
+        // could not be told to it, so a burn-on-read message the user
+        // just saw is not deleted yet. Said once per batch rather than
+        // kept and retried: nothing is queued (decision mimid-1wgh.267).
+        if let Some(error) = failed {
+            self.server_notice(&format!(
+                "mimid: a message shown here could not be marked read, so its read rule \
+                 has not run: {error}"
+            ));
         }
     }
 
@@ -848,6 +914,13 @@ pub(crate) async fn run<S>(
     // docs/design/frontend-auth.md §3.7: a connection closes once the
     // credential it logged in with is revoked.
     let mut credentials = session.shared.credentials.changes();
+    // Outside the agent's process: the agent going and coming back is
+    // told to a registered connection, which stays open (decisions
+    // mimid-1wgh.267 and mimid-1wgh.301).
+    let mut agent_status = match &session.shared.agent {
+        Agent::Remote(client) => Some(client.status()),
+        Agent::InProcess { .. } => None,
+    };
     loop {
         let deadline = match (session.me.is_some(), ping_sent) {
             (false, _) => login_by,
@@ -907,6 +980,18 @@ pub(crate) async fn run<S>(
             } => {
                 if session.tailnet.is_some() {
                     tailnet_recheck = Some(Instant::now());
+                }
+            }
+            Ok(up) = async {
+                match agent_status.as_mut() {
+                    Some(status) => status.changed().await.map(|()| {
+                        matches!(*status.borrow_and_update(), mimid_frontend_client::Status::Up { .. })
+                    }),
+                    None => std::future::pending().await,
+                }
+            } => {
+                if session.me.is_some() {
+                    session.server_notice(if up { AGENT_BACK } else { AGENT_GONE });
                 }
             }
             Ok(()) = credentials.changed() => {

@@ -20,8 +20,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use mimid_agent_store::api::ScramExchange;
 use mimid_agent_store::credentials::Login;
-use mimid_agent_store::credentials::scram::ServerFirst;
 
 use crate::conn::Session;
 
@@ -47,7 +47,7 @@ pub(crate) enum Sasl {
     /// SCRAM, reading the client's first message.
     ScramFirst(String),
     /// SCRAM, reading the client's final message.
-    ScramFinal(Box<ServerFirst>, String),
+    ScramFinal(Box<ScramExchange>, String),
     /// SCRAM, the server's final message sent; waiting for `+`.
     ScramDone(Login, String),
 }
@@ -116,7 +116,7 @@ impl Session {
         match std::mem::take(&mut self.sasl) {
             Sasl::Idle => {}
             Sasl::Plain(_) => self.plain(&payload).await,
-            Sasl::ScramFirst(_) => match self.shared.credentials.scram_start(&payload) {
+            Sasl::ScramFirst(_) => match self.shared.credentials.scram_start(&payload).await {
                 Ok(exchange) => {
                     let message = exchange.message().as_bytes().to_vec();
                     self.sasl = Sasl::ScramFinal(Box::new(exchange), String::new());
@@ -125,7 +125,12 @@ impl Session {
                 Err(_) => self.sasl_failed("malformed").await,
             },
             Sasl::ScramFinal(exchange, _) => {
-                match self.shared.credentials.scram_finish(&exchange, &payload) {
+                match self
+                    .shared
+                    .credentials
+                    .scram_finish(&exchange, &payload)
+                    .await
+                {
                     Ok((login, last)) => {
                         self.sasl = Sasl::ScramDone(login, String::new());
                         self.send_payload(last.as_bytes());
@@ -156,7 +161,7 @@ impl Session {
             self.sasl_failed("authzid").await;
             return;
         }
-        match self.shared.credentials.check_plain(password) {
+        match self.shared.credentials.check_plain(password).await {
             Some(login) => self.sasl_succeeded(login, "PLAIN"),
             // docs/design/frontend-auth.md §4.6: from a matched tailnet
             // node, "any PASS or SASL PLAIN succeeds". The client is told

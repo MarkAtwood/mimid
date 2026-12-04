@@ -1,8 +1,13 @@
 //! The IRC front end of mimid-agent (docs/design/agent-frontends.md §4,
 //! §7; epic mimid-1vul): a local IRC server over the agent's plaintext
 //! store ([`mimid_agent_store::Store`]), so that a stock IRC client can be
-//! a MIMI client. It calls the store directly; it is not a JMAP client of
-//! the agent, and it uses no IRC library.
+//! a MIMI client. It calls the store through
+//! [`mimid_agent_store::api::StoreApi`] and checks credentials through
+//! [`mimid_agent_store::api::Authenticator`]: in the agent's process the
+//! daemon's `Store` and `Credentials`, outside it a
+//! [`mimid_frontend_client::Client`] over the agent's front-end socket
+//! (docs/design/agent-frontend-protocol.md §5 step 4). It is not a JMAP
+//! client of the agent, and it uses no IRC library.
 //!
 //! [`IrcFrontEnd::bind`] listens on a loopback address and registers the
 //! front end's part of every save ([`mimid_agent_store::Frontend`]: it
@@ -10,7 +15,9 @@
 //! record's `ext["irc"]`). [`IrcFrontEnd::bind_with_names`] keeps them
 //! instead in another [`name_store::NameStore`], such as the IRC
 //! process's own `irc.sqlite` ([`names_db::DbNames`]) for a front end out
-//! of process. [`IrcFrontEnd::serve`] runs one task per
+//! of process. [`IrcFrontEnd::connect`] is that front end: it connects
+//! to the agent's socket and names what the client's mirror brings
+//! ([`mimid_frontend_client::ChangeHook`]). [`IrcFrontEnd::serve`] runs one task per
 //! connection until told to stop. Each connection is the same user, as
 //! with a bouncer, and sees every change: it follows the store's change
 //! feed ([`mimid_agent_store::Store::subscribe`]).
@@ -281,6 +288,17 @@
 //!   records and is told that messages in between are not shown.
 //! - The keepalive times ([`DEFAULT_PING_AFTER`],
 //!   [`DEFAULT_PONG_WITHIN`]) are invented values.
+//! - Outside the agent's process ([`IrcFrontEnd::connect`]; decisions
+//!   mimid-1wgh.286 and mimid-1wgh.301): while the agent is down the
+//!   connections stay open and are told, PING is answered at once, every
+//!   write is refused with [`mimid_agent_store::api::AGENT_DOWN`] in the
+//!   command's own failure reply and nothing is queued, and a login
+//!   cannot be checked and is told so. `*mimid call` cannot be sent (the
+//!   protocol has no request for a call). WHOIS and METADATA say the
+//!   user's own DID is not known here. The `*mimid` commands that run at
+//!   the agent name users in their answers by URI, not by nick. `PING`
+//!   waits for the agent's lock at the agent, so a PONG says as much as
+//!   in process only while the agent is up.
 //! - See [`names`] for the limits of the names.
 
 #![forbid(unsafe_code)]
@@ -489,4 +507,8 @@ pub enum IrcError {
         #[source]
         source: std::io::Error,
     },
+    /// Outside the agent's process: the first connection to the agent's
+    /// front-end socket failed ([`IrcFrontEnd::connect`]).
+    #[error("connecting to the agent")]
+    Agent(#[source] mimid_frontend_client::ConnectError),
 }

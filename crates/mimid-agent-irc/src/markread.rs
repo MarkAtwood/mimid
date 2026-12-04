@@ -125,12 +125,25 @@ impl Session {
         }
         let Some(read) = read else { return };
         let key = current.map_or_else(|| store.new_key(), |(key, _)| key);
-        store.set_read_position(
-            key,
-            room,
-            Some(read.key),
-            Some(mimid_agent_store::sync::now_ms()),
-        );
+        let set = store
+            .set_read_position(
+                key,
+                room,
+                Some(read.key),
+                Some(mimid_agent_store::sync::now_ms()),
+            )
+            .await;
+        // Outside the agent's process it can be refused: the spec's own
+        // code for a timestamp that could not be set, with the reason
+        // (decision mimid-1wgh.301).
+        if let Err(error) = set {
+            self.markread_fail(
+                "INTERNAL_ERROR",
+                &[&target],
+                &format!("The read timestamp could not be set: {error}"),
+            );
+            return;
+        }
         // The MARKREAD comes with the change, to every connection.
         self.save().await;
     }
