@@ -99,6 +99,9 @@ pub struct State {
     /// it owes or waits for ([`crate::self_state::snapshot`]; bead
     /// mimid-7n7n.23.8).
     pub self_room_watch: crate::self_state::snapshot::SnapshotWatch,
+    /// The reads this device holds for the self room until they are due
+    /// ([`crate::self_state::read_timer`]; bead mimid-7n7n.23.9).
+    pub pending_reads: crate::self_state::read_timer::PendingReads,
     /// The indexes over the records.
     indexes: Indexes,
 }

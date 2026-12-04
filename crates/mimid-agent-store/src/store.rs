@@ -165,6 +165,12 @@ pub struct Store {
     /// The longest a snapshot waits, in milliseconds
     /// ([`Store::set_snapshot_jitter`]).
     pub(crate) snapshot_jitter_ms: std::sync::atomic::AtomicU64,
+    /// Whether read positions are shared through the self room
+    /// ([`Store::set_share_reads`]).
+    pub(crate) share_reads: std::sync::atomic::AtomicBool,
+    /// How long held reads wait after the last read, in milliseconds
+    /// ([`Store::set_read_sync_delay`]).
+    pub(crate) read_sync_delay_ms: std::sync::atomic::AtomicU64,
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
@@ -199,6 +205,11 @@ impl Store {
             self_room_send_paused: std::sync::atomic::AtomicBool::new(false),
             snapshot_jitter_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(crate::self_state::snapshot::SNAPSHOT_JITTER.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+            share_reads: std::sync::atomic::AtomicBool::new(false),
+            read_sync_delay_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(crate::self_state::read_timer::READ_SYNC_DELAY.as_millis())
                     .unwrap_or(u64::MAX),
             ),
             state_lock,

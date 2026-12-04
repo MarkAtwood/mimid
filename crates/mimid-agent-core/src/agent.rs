@@ -3995,6 +3995,15 @@ impl Agent {
         if !span.is_disabled() {
             span.record("msgid", hex(&message_id.0).as_str());
         }
+        // The self room's messages are padded, and no other room's
+        // (self-room.md §7.2; decisions mimid-1wgh.236, mimid-1wgh.254
+        // item 4). Set on the group,
+        // where it stays; a no-op once set.
+        let padding = if self.is_self_room(room).unwrap_or(false) {
+            crate::self_room::SELF_STATE_PAD_BUCKET
+        } else {
+            0
+        };
         // One transaction: the ratchet generation the encryption uses, the
         // message's digest and its outbox entry (module outbox).
         //
@@ -4008,6 +4017,9 @@ impl Agent {
                 .members
                 .get_mut(room)
                 .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
+            member
+                .set_padding(&agent.identity, padding)
+                .map_err(|e| AgentError::mls("setting the padding", e))?;
             let safe_aad = frank_aad_items(member, &content.salt, &bytes);
             let ciphertext = member
                 .send(&agent.identity, &bytes, &safe_aad)

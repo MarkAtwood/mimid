@@ -39,6 +39,7 @@
 //!
 //! [self_room]                             # optional; off by default
 //! enabled = false                         # the default during the build
+//! share_reads = false                     # the default; see below
 //!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
@@ -169,6 +170,22 @@
 //! joined; one this device is already in stays hidden from every front
 //! end and its messages are dropped (decision mimid-1wgh.245). A change
 //! needs a restart.
+//!
+//! `[self_room] share_reads` has this device send what the user has read
+//! to their other devices through the self room, and take what they
+//! read there (docs/design/self-room.md §2.4, §7.2). It is false by
+//! default (decision mimid-1wgh.226), because each shared read is a
+//! message the provider sees, and its timing says the user just read
+//! something; on, reads wait two minutes after the last one and go
+//! together, padded, which leaves the provider knowing the user read
+//! something in about the last two minutes (decisions mimid-1wgh.235,
+//! mimid-1wgh.236). What the default costs: decision mimid-1wgh.225 (a
+//! message read on any of the user's devices expires on all of them) does
+//! not apply, so a view-once or delete-after-read message read on one
+//! device stays on the user's other devices until it is read there. It
+//! takes effect only with `enabled`, on each device that should share;
+//! blocks and contact names are shared whatever it says. A change needs a
+//! restart.
 //!
 //! `[irc] listen_tls` adds a TLS listener for IRC on any address the user
 //! names, off by default (client-survey.md decision S1); it needs `[tls]`,
@@ -441,6 +458,15 @@ pub struct SelfRoomSetting {
     /// default.
     #[serde(default)]
     pub enabled: bool,
+    /// Whether this device sends and takes read positions through the
+    /// self room (`mimid_agent_store::Store::set_share_reads`); false by
+    /// default (decision mimid-1wgh.226). Off, decision mimid-1wgh.225
+    /// does not apply: a view-once message read on another device stays
+    /// on this one until read here, and one read here stays on the
+    /// others. On, the provider learns that the user read something in
+    /// about the last two minutes (docs/design/self-room.md §7.2).
+    #[serde(default)]
+    pub share_reads: bool,
 }
 
 /// The `[did_webvh]` table.
@@ -1048,6 +1074,31 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// Decision mimid-1wgh.226: read sharing is off unless asked for,
+    /// with or without `[self_room]`, and a change needs a restart.
+    #[test]
+    fn share_reads_is_off_by_default() {
+        let base = config_with_listen("127.0.0.1:0");
+        let config = Config::parse(&base).unwrap();
+        assert!(!config.self_room.share_reads);
+        let config = Config::parse(&format!("{base}\n[self_room]\nenabled = true\n")).unwrap();
+        assert!(config.self_room.enabled);
+        assert!(
+            !config.self_room.share_reads,
+            "enabled alone shares no reads"
+        );
+        let on = Config::parse(&format!(
+            "{base}\n[self_room]\nenabled = true\nshare_reads = true\n"
+        ))
+        .unwrap();
+        assert!(on.self_room.share_reads);
+        assert_eq!(
+            on.changes_against(&config).needs_restart,
+            ["[self_room]"],
+            "read by the daemon at start only"
+        );
     }
 
     #[test]

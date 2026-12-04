@@ -83,6 +83,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mimid_agent_core::self_room::SELF_STATE_PAD_BUCKET;
 use mimid_agent_core::{Agent, AgentError};
 use serde::{Deserialize, Serialize};
 
@@ -137,15 +138,21 @@ pub struct SnapshotWatch {
     pub forward: bool,
 }
 
-/// The most octets of `SelfState` one snapshot message carries, given the
-/// provider's `maxMlsObjectSize` (binary-live-stream.md §3.5) if it said:
-/// [`SNAPSHOT_MESSAGE_BYTES`], or less to leave
-/// [`SNAPSHOT_FRAMING_ALLOWANCE`] under that size. Never under 1.
+/// The most octets of `SelfState` one self-state message carries, given
+/// the provider's `maxMlsObjectSize` (binary-live-stream.md §3.5) if it
+/// said: [`SNAPSHOT_MESSAGE_BYTES`], or less to leave
+/// [`SNAPSHOT_FRAMING_ALLOWANCE`] and the most padding the self room adds
+/// ([`SELF_STATE_PAD_BUCKET`] less one, rounded up to the bucket) under
+/// that size, so that a message cut to it is not padded past the limit
+/// (RFC 9420 §15.1; decisions mimid-1wgh.236, mimid-1wgh.254 item 5).
+/// Never under 1.
 #[must_use]
 pub fn snapshot_budget(max_mls_object_size: Option<u64>) -> usize {
     let provider = max_mls_object_size
         .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
-        .map_or(usize::MAX, |n| n.saturating_sub(SNAPSHOT_FRAMING_ALLOWANCE));
+        .map_or(usize::MAX, |n| {
+            n.saturating_sub(SNAPSHOT_FRAMING_ALLOWANCE + SELF_STATE_PAD_BUCKET)
+        });
     SNAPSHOT_MESSAGE_BYTES.min(provider).max(1)
 }
 
@@ -157,11 +164,25 @@ pub fn snapshot_budget(max_mls_object_size: Option<u64>) -> usize {
 /// with its version added) is left out and counted in the second value.
 #[must_use]
 pub fn snapshot_messages(table: &SelfStateTable, budget: usize) -> (Vec<Vec<u8>>, usize) {
+    snapshot_messages_of(table, budget, true)
+}
+
+/// [`snapshot_messages`], leaving out the read entries unless `reads`:
+/// with `[self_room] share_reads` off nothing read-related is sent
+/// (decision mimid-1wgh.226).
+fn snapshot_messages_of(
+    table: &SelfStateTable,
+    budget: usize,
+    reads: bool,
+) -> (Vec<Vec<u8>>, usize) {
     let mut chunks: Vec<Vec<VersionedEntry>> = Vec::new();
     let mut current: Vec<VersionedEntry> = Vec::new();
     let mut size = 0usize;
     let mut skipped = 0usize;
     for (_, entry) in table.entries() {
+        if !reads && matches!(entry.entry, super::codec::Op::Read(_)) {
+            continue;
+        }
         let alone = SelfState::Snapshot(Snapshot {
             entries: vec![entry.clone()],
             watermark: None,
@@ -473,7 +494,8 @@ impl Store {
             return false;
         }
         let budget = snapshot_budget(agent.max_mls_object_size());
-        let (messages, skipped) = snapshot_messages(&self.self_state(), budget);
+        let (messages, skipped) =
+            snapshot_messages_of(&self.self_state(), budget, self.share_reads());
         if skipped > 0 {
             tracing::warn!(
                 name: "self_state_snapshot_entry_skipped",
@@ -600,9 +622,22 @@ mod tests {
         assert_eq!(snapshot_budget(Some(1 << 30)), SNAPSHOT_MESSAGE_BYTES);
         assert_eq!(
             snapshot_budget(Some(20_000)),
-            20_000 - SNAPSHOT_FRAMING_ALLOWANCE
+            20_000 - SNAPSHOT_FRAMING_ALLOWANCE - SELF_STATE_PAD_BUCKET
         );
         assert_eq!(snapshot_budget(Some(10)), 1);
+    }
+
+    /// RFC 9420 §15.1, decision mimid-1wgh.236: a message cut to the
+    /// budget, with everything around it inside the framing allowance,
+    /// stays under the provider's limit once padded to the bucket.
+    #[test]
+    fn a_message_cut_to_the_budget_is_not_padded_past_the_limit() {
+        for max in [8_192u64, 9_999, 20_000, 70_000, 1 << 20] {
+            let budget = snapshot_budget(Some(max));
+            let framed = budget + SNAPSHOT_FRAMING_ALLOWANCE;
+            let padded = framed.div_ceil(SELF_STATE_PAD_BUCKET) * SELF_STATE_PAD_BUCKET;
+            assert!(padded as u64 <= max, "{max}: {padded}");
+        }
     }
 
     /// Decision mimid-1wgh.242 item 7: the receiver merges the messages in

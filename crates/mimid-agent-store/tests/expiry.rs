@@ -612,8 +612,8 @@ async fn read_rules_delete_the_receivers_copy_only() {
 /// held here; one that arrives later at or below the mark is read on
 /// arrival, and a burn-on-read one is never stored, so no front end is
 /// told of it. A message above the mark arrives unread. The mark is
-/// applied directly, as the self room would apply it once reads are shared
-/// (plan step 9, bead mimid-7n7n.23.9).
+/// applied directly, as the self room applies it with `[self_room]
+/// share_reads` on (bead mimid-7n7n.23.9).
 ///
 /// Oracle: the mark names the message by the `accepted_at` and MIMI
 /// MessageId of alice's own copy, as another device of bob's would have
@@ -624,6 +624,7 @@ async fn a_shared_read_mark_reads_what_it_covers_and_what_arrives_under_it() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let pair = pair(&server, dir.path()).await;
+    pair.bob.set_share_reads(true);
     let burn = MessageExpiry {
         burn_on_read: true,
         ..MessageExpiry::default()

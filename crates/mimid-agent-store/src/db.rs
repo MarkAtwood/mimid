@@ -235,6 +235,9 @@ const FORGOTTEN_BLOCKS: &str = "forgottenBlocks";
 /// [`State::self_room_watch`], written only when it holds anything (bead
 /// mimid-7n7n.23.8). A database without it knows no self room's leaves.
 const SELF_ROOM_WATCH: &str = "selfRoomWatch";
+/// [`State::pending_reads`], written only when it holds anything (bead
+/// mimid-7n7n.23.9). A database without it holds no reads.
+const PENDING_READS: &str = "pendingReads";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -316,6 +319,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             SELF_ROOM_WATCH.to_owned(),
             vec![],
             json(&state.self_room_watch)?,
+        );
+    }
+    if state.pending_reads != crate::self_state::read_timer::PendingReads::default() {
+        put(
+            "meta",
+            PENDING_READS.to_owned(),
+            vec![],
+            json(&state.pending_reads)?,
         );
     }
     for r in state.rooms.values() {
@@ -570,6 +581,9 @@ impl Database {
         }
         if let Some(row) = meta.get(SELF_ROOM_WATCH) {
             state.self_room_watch = from_json("meta", SELF_ROOM_WATCH, &row.record)?;
+        }
+        if let Some(row) = meta.get(PENDING_READS) {
+            state.pending_reads = from_json("meta", PENDING_READS, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

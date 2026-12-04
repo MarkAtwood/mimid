@@ -26,10 +26,11 @@
 //!
 //! # Limitations
 //!
-//! - Read positions are not shared yet: [`Store::set_read_position`]
-//!   builds its op ([`read_op`]) and `Store::queue_read` drops it while
-//!   [`READS_SHARED`] is false, until `[self_room] share_reads` exists
-//!   (decision mimid-1wgh.226; plan step 9, bead mimid-7n7n.23.9).
+//! - A read op ([`read_op`], built by [`Store::set_read_position`]) is
+//!   not queued at once: with `[self_room] share_reads` it is held and
+//!   sent with the others after `READ_SYNC_DELAY`, and without it, it is
+//!   dropped ([`crate::self_state::read_timer`]; decisions
+//!   mimid-1wgh.226, mimid-1wgh.235).
 //! - A crash after the agent's outbox has a queued message and before the
 //!   store's next save sends it again after the restart, with a new
 //!   version. If another device changed the same key in between, this
@@ -47,13 +48,6 @@ use crate::record::ReadPosition;
 use crate::state::State;
 use crate::store::Store;
 use crate::sync::SyncReport;
-
-/// Whether read positions are shared through the self room: false until
-/// `[self_room] share_reads` replaces it (decision mimid-1wgh.226; plan
-/// step 9, bead mimid-7n7n.23.9). While false, no read op is sent, and a
-/// read op received is neither merged nor applied
-/// ([`crate::self_state::receive`]).
-pub const READS_SHARED: bool = false;
 
 /// One Ops message waiting to be sent into the self room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,15 +123,12 @@ impl Store {
         self.want_sync();
     }
 
-    /// What [`Store::set_read_position`] does with its read op: nothing
-    /// while [`READS_SHARED`] is false (decision mimid-1wgh.226).
-    // TODO(mimid-7n7n.23.9): `[self_room] share_reads` replaces
-    // READS_SHARED, and read ops wait READ_SYNC_DELAY and go as one
-    // message (self-room.md §7.2).
-    pub(crate) fn queue_read(&self, read: Read) {
-        if READS_SHARED {
-            self.queue_self_state(Op::Read(read));
-        }
+    /// What [`Store::set_read_position`] does with its read op: holds it
+    /// for the next release with `[self_room] share_reads`, drops it
+    /// without ([`crate::self_state::read_timer`]; decisions
+    /// mimid-1wgh.226, mimid-1wgh.235).
+    pub(crate) fn queue_read(&self, read: &Read) {
+        self.hold_read(read);
     }
 
     /// Sends the queued self-state messages, oldest first, into the self

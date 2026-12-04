@@ -731,9 +731,8 @@ who turns it on, the build plan has these mitigations:
   them to take effect.
 - **Pad.** Every self-state message is padded to a fixed size bucket,
   so a read of one room and of ten look alike. MLS PrivateMessage has a
-  padding field (RFC 9420 §6.3.1), and mimid configures none today.
-  The bucket size, `SELF_STATE_PAD_BUCKET`, is not settled: decision
-  mimid-1wgh.236, open for Mark.
+  padding field (RFC 9420 §6.3.1). `SELF_STATE_PAD_BUCKET` is 2048
+  octets (decision mimid-1wgh.236, Mark).
 - **On only when asked.** A daemon option (INVENTED, `[self_room]
   share_reads`, default false; decision mimid-1wgh.226) makes this device
   send and apply read operations. Blocks and names sync whatever it
@@ -743,6 +742,49 @@ who turns it on, the build plan has these mitigations:
 
 What is left with sharing on: the provider learns that the user read
 something in roughly the last two minutes.
+
+Built (bead mimid-7n7n.23.9), with the readings of decision
+mimid-1wgh.254:
+
+- **The option.** `[self_room] share_reads` in mimid-agent's
+  configuration, handed to the store (`Store::set_share_reads`). Off,
+  a read queues nothing; a read op or snapshot read entry received is
+  left out before the merge; a read op handed to the store directly is
+  merged but not applied; no snapshot carries a read entry; and a read
+  mark merged while it was on reads no later arrival. Blocks and names
+  are unaffected. A device with it off beside one with it on shares in
+  neither direction for reads.
+- **Coalescing** (mimid-agent-store `self_state::read_timer`). A read
+  is held, the latest per room, with the records (meta row
+  `pendingReads`), and every read moves the deadline to
+  `READ_SYNC_DELAY` after it. The first sync round past the deadline
+  puts every held read into the self-state queue as one Ops message,
+  cut further only past `MAX_OPS_PER_MESSAGE` rooms or the snapshot
+  budget. The runner's sync loop wakes at the deadline
+  (`Store::read_sync_wait`). A read made while the device has no self
+  room, or with `enabled` off, is dropped, as a block is.
+- **Padding.** OpenMLS pads per group: its `padding_size` (the join
+  config's, which `MlsGroup::set_configuration` changes on a group and
+  stores with it) makes `PrivateMessageContent` plus the AEAD tag a
+  multiple of that many octets with zero `padding`, the RFC's field.
+  mimi-mls exposes it as `Member::set_padding`. The agent sets it to
+  `SELF_STATE_PAD_BUCKET` on the self room's group before each
+  encryption there, and to 0 on every other group (a no-op once set), so
+  only the self room is padded. Commits and proposals go as
+  PublicMessages under the groups' mixed wire format policy and are not
+  padded; nothing here needs them to be. The bucket covers the
+  encrypted content only: the clear header (group ID, epoch, sender data)
+  is the same size for every message of a room. Measured in
+  crates/mimid-agent-store/tests/self_state_reads.rs: a one-room read
+  (106 octets of self state), a ten-room read (1015 octets) and a
+  contact each reach the hub as a 2119-octet FanoutMessage, a
+  2048-octet ciphertext.
+- **Under `maxMlsObjectSize`** (RFC 9420 §15.1 SHOULD). The snapshot
+  budget leaves `SNAPSHOT_FRAMING_ALLOWANCE` and `SELF_STATE_PAD_BUCKET`
+  under the provider's limit, so a snapshot or read message that padding
+  would take past it is cut into smaller ones instead. Only a provider
+  limit under about 6 KiB, where the budget falls to its floor, can
+  still be passed.
 
 ## 8. Credentials
 
@@ -895,6 +937,9 @@ crates/mimid-agent/tests/blocked.rs, disappearing.rs do):
 - with `share_reads` at its default (false) on B: the same message read
   on A stays on B until read there, and A sends no read operation if its
   own `share_reads` is false;
+- with `share_reads` true, reads within `READ_SYNC_DELAY` go as one
+  message, and a read of one room and a read of ten are the same size
+  on the wire (built: crates/mimid-agent-store/tests/self_state_reads.rs);
 - a new device C joins while A is online and gets the snapshot; C joins
   while A is offline and gets it when A returns;
 - two devices create self rooms at once and converge on one;

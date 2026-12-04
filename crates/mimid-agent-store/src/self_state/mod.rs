@@ -14,15 +14,19 @@
 //! [`snapshot`] sends the whole table to a device that
 //! joins, folds a second self room into the first, and has a device that
 //! rejoins or is switched back on take another's (§4.3, §4.5, §5.4).
+//! [`read_timer`] holds this device's reads and sends them together, and
+//! only with `[self_room] share_reads` (§7.2).
 //!
 //! # Limitations
 //!
-//! - Read sharing is plan step 9 (bead mimid-7n7n.23.9).
+//! - Read positions are shared only with `[self_room] share_reads`, off
+//!   by default ([`read_timer`]; decision mimid-1wgh.226).
 
 pub mod apply;
 pub mod codec;
 pub mod merge;
 pub mod own_leaves;
 pub mod queue;
+pub mod read_timer;
 pub mod receive;
 pub mod snapshot;

@@ -2303,6 +2303,50 @@ impl Member {
         }
     }
 
+    /// The padding block of this member's PrivateMessages, in octets: 0
+    /// (the default) for none.
+    #[must_use]
+    pub fn padding(&self) -> usize {
+        self.group.configuration().padding_size()
+    }
+
+    /// Pads every PrivateMessage this member encrypts from now on, so
+    /// that its `PrivateMessageContent` with the AEAD tag is a multiple of
+    /// `block` octets (RFC 9420 §6.3.1: `padding` is all zero octets,
+    /// chosen by the sender; §15.1). 0 pads nothing. Kept with the group
+    /// state, so a reload keeps it. A no-op if `block` is already set.
+    ///
+    /// Only what this member sends as a PrivateMessage is padded: with
+    /// the mixed wire format policy every group here has, that is its
+    /// application messages, and Commits and proposals go as
+    /// PublicMessages, unpadded. A receiver needs nothing: padding is
+    /// stripped by any RFC 9420 decryption, whatever its size.
+    ///
+    /// # Errors
+    ///
+    /// [`MemberError::WrongIdentity`] if `identity` does not own this
+    /// member's leaf, and [`MemberError::Load`] if the group state
+    /// cannot be written.
+    pub fn set_padding(&mut self, identity: &Identity, block: usize) -> Result<(), MemberError> {
+        self.check_identity(identity)?;
+        if self.padding() == block {
+            return Ok(());
+        }
+        // OpenMLS reads back only these two of the join config; the rest
+        // (past epochs kept, resumption PSKs, the ratchet tree extension)
+        // are its defaults in every group made or joined here, which
+        // set the wire format policy alone.
+        let current = self.group.configuration();
+        let config = MlsGroupJoinConfig::builder()
+            .wire_format_policy(current.wire_format_policy())
+            .sender_ratchet_configuration(*current.sender_ratchet_configuration())
+            .padding_size(block)
+            .build();
+        self.group
+            .set_configuration(identity.provider().storage(), &config)
+            .map_err(|e| MemberError::Load(e.into()))
+    }
+
     /// The data of a component in the GroupContext `app_data_dictionary`.
     pub fn component(&self, component_id: ComponentId) -> Option<&[u8]> {
         self.group
