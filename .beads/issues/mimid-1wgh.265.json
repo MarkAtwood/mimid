@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.265",
+  "title": "Front-end protocol D5 `*mimid` service commands over FP: the front end parses with service::parse, answers IRC_ONLY itself, resol",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D5 `*mimid` service commands over FP: the front end parses with service::parse, answers IRC_ONLY itself, resolves its own handles (nicks) to user URIs, and sends `Service{text}`; the agent runs service::run with a socket Caller whose user() takes URIs and name@domain only and whose handle() is the URI. `password add` is allowed (the answer is not stored as a message, unlike the system Chat). Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:12.904894917Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:13.116908171Z",
+  "closed_at": "2026-12-04T16:17:13.116908171Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.265",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:12.953586007Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

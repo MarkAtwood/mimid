@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.267",
+  "title": "Front-end protocol D7 Front end while the agent is down (note §6 item 5): it keeps its users connected, serves reads from its mi",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D7 Front end while the agent is down (note §6 item 5): it keeps its users connected, serves reads from its mirror, refuses every write with a fixed text, queues nothing (the agent's outbox stays the only queue), reconnects with backoff RECONNECT_MIN 1 s doubling to RECONNECT_MAX 30 s (INVENTED), and reloads on a new boot. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:13.537773251Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:13.725185062Z",
+  "closed_at": "2026-12-04T16:17:13.725185062Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.267",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:13.575647171Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

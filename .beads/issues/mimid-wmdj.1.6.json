@@ -1,0 +1,41 @@
+{
+  "id": "mimid-wmdj.1.6",
+  "title": "FP 5b: IRC calls StoreApi and Authenticator, not Store and Credentials",
+  "description": "Front-end protocol plan step 5b (bead mimid-wmdj.1 design field; docs/design/agent-frontend-protocol.md; decisions mimid-1wgh.261-.272). Scope, files, tests and parallel lanes are in the plan. ",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:24.405055893Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:24.405055893Z",
+  "labels": [
+    "agent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-wmdj.1.6",
+      "depends_on_id": "mimid-wmdj.1",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:24.458300046Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-wmdj.1.6",
+      "depends_on_id": "mimid-wmdj.1.2",
+      "type": "blocks",
+      "created_at": "2026-12-04T16:17:26.017170776Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-wmdj.1.6",
+      "depends_on_id": "mimid-wmdj.1.4",
+      "type": "blocks",
+      "created_at": "2026-12-04T16:17:26.219941939Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

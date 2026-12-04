@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.272",
+  "title": "Front-end protocol D12 Frame and flow values, all INVENTED: frame = 4-octet big-endian length then one CBOR map (.200); MAX_FRAME",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D12 Frame and flow values, all INVENTED: frame = 4-octet big-endian length then one CBOR map (.200); MAX_FRAME_LEN 1 MiB; BLOB_CHUNK_LEN 256 KiB; MAX_OUTSTANDING 16 requests per connection (mimid-live's); MAX_CONNECTIONS 8 per agent; HELLO_TIMEOUT 10 s; SCRAM sessions: at most 4 open per connection, 60 s each; VERSION 1; socket file name `frontend.sock` (the note's); error codes reuse mimid_live::code strings where one fits. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:15.064001087Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:15.260836202Z",
+  "closed_at": "2026-12-04T16:17:15.260836202Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.272",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:15.106792195Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

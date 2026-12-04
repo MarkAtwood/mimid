@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.269",
+  "title": "Front-end protocol D9 JMAP bridge (note §6 item 3): stays in the daemon; no out-of-process path in this bead. It is the front en",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D9 JMAP bridge (note §6 item 3): stays in the daemon; no out-of-process path in this bead. It is the front end a stock client replaces. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:14.152887483Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:14.350638413Z",
+  "closed_at": "2026-12-04T16:17:14.350638413Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.269",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:14.200617519Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

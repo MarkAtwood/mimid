@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.264",
+  "title": "Front-end protocol D4 Socket authorization (new AGENTS.md boundary row, step 3): the socket is 0600 in a state directory the agen",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D4 Socket authorization (new AGENTS.md boundary row, step 3): the socket is 0600 in a state directory the agent requires to be 0700, and at accept the peer's uid (tokio UnixStream::peer_cred) must equal the agent's euid; no token, as decision .173 says. The credential table is not consulted for the front end itself; it is consulted, at the agent, for the front end's users (Login/ScramStart/ScramFinish requests). NOTE for Mark: the brief said \"auth through the credential table\"; this plan reads that as the users' credentials and keeps .173's no-token socket. Say if a token in the hello is wanted instead. AMENDED by Mark 2026-12-04: also a credential (agent token or app password) in the hello, checked by Credentials::check_bearer, failures slowed per source; a test shows a wrong or missing credential refused from the same uid. Revises decision mimid-1wgh.173. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:12.588641414Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:12.796343699Z",
+  "closed_at": "2026-12-04T16:17:12.796343699Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.264",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:12.633196019Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

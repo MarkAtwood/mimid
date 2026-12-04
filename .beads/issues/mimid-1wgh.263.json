@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.263",
+  "title": "Front-end protocol D3 Resumption: the hello answer carries `boot`, 16 random octets made at each Store start (INVENTED). A client",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D3 Resumption: the hello answer carries `boot`, 16 random octets made at each Store start (INVENTED). A client whose saved boot differs reloads. Needed because the feed's numbers restart at each store start and Feed::since then answers a stale N with the new run's changes or with nothing, not TooOld (see STALE 4). Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:12.286930128Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:12.487017696Z",
+  "closed_at": "2026-12-04T16:17:12.487017696Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.263",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:12.336179439Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

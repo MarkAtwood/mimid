@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.262",
+  "title": "Front-end protocol D2 The new crate reuses mimid_live::cbor (already pub; already the C profile: definite lengths, text keys, no ",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D2 The new crate reuses mimid_live::cbor (already pub; already the C profile: definite lengths, text keys, no tags/floats/undefined, shortest forms, MAX_DEPTH 16) by depending on mimid-live, rather than copying it. mimid-live's \"depend on no other mimid crate\" is unaffected. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:11.972903624Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:12.17638914Z",
+  "closed_at": "2026-12-04T16:17:12.17638914Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.262",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:12.019443936Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.261",
+  "title": "Front-end protocol D1 Records travel as the CBOR image of their record.rs serde JSON form, with `ext` removed; JSON numbers map t",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D1 Records travel as the CBOR image of their record.rs serde JSON form, with `ext` removed; JSON numbers map to uint/nint, a float is refused. Competing reading: protocol-owned typed records in the new crate (some 40 types copied from record.rs). Cost of D1: record.rs's serde names become a wire contract, pinned by fixtures; record.rs uses deny_unknown_fields, so the Rust client accepts only its own protocol version (C reads by key and ignores what it does not know). Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:11.671638947Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:11.871659698Z",
+  "closed_at": "2026-12-04T16:17:11.871659698Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.261",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:11.711605742Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

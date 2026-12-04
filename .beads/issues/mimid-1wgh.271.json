@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.271",
+  "title": "Front-end protocol D11 The C client library: lives in this repository at clients/c/ (Apache-2.0, which GPL-3 purple-mimi may link",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D11 The C client library: lives in this repository at clients/c/ (Apache-2.0, which GPL-3 purple-mimi may link), C99, no threads, poll/GIOChannel friendly (fd + feed bytes + pull frames). CBOR: vendored TinyCBOR (MIT) so cargo test is offline and self-contained, vs system libcbor (packaged, but CI and every developer need it). Recommend TinyCBOR. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:14.747715714Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:14.951707163Z",
+  "closed_at": "2026-12-04T16:17:14.951707163Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.271",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:14.791029913Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

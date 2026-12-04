@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.266",
+  "title": "Front-end protocol D6 Two front ends naming at once (note §6 item 4): names belong to one instance. The hello names `frontEnd` a",
+  "description": "INVENTED, NOT FROM SPEC. From the plan in bead mimid-wmdj.1 (design field). D6 Two front ends naming at once (note §6 item 4): names belong to one instance. The hello names `frontEnd` and `instance` (text, at most MAX_INSTANCE_LEN = 64 octets, INVENTED); the agent refuses a second live connection with the same instance (`busy`). Two instances (or in-process [irc] beside an external IRC) are allowed and name independently, each in its own database, guarded by its own state lock. Approved by Mark 2026-12-04.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T16:17:13.2242024Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T16:17:13.428456657Z",
+  "closed_at": "2026-12-04T16:17:13.428456657Z",
+  "close_reason": "Approved by Mark 2026-12-04 with the wmdj.1 plan.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.266",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T16:17:13.270345117Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
