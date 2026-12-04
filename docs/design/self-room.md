@@ -337,6 +337,16 @@ then does the same. The rest of the readings, among them that the
 snapshot goes first and the room is left only once the agent's outbox
 holds nothing for it, are decision mimid-1wgh.250 item 6.
 
+Two races made the rooms not converge (bead mimid-7n7n.23.16; decision
+mimid-1wgh.253). A device's op sent into the other room before it
+joined the kept one comes back after the snapshot that folded the
+rooms, and so is in no room the other devices read: an entry merged
+from a self room that is not the kept one is sent on into the kept one
+by a snapshot (`SnapshotWatch::forward`). And the device that folds by
+joining the kept room is a new leaf there, yet its own snapshot arrived
+first and cancelled the snapshot the others owed it: a snapshot now
+cancels only if it holds everything the receiver holds (§4.5).
+
 ### 4.4 Losing a device
 
 `Store::forget_device` (action.rs:1972-1986) removes the lost device's
@@ -354,7 +364,8 @@ mimid-1wgh.19 keeps it. So it needs the current state sent to it.
 When a device sees a leaf of its own user added to the self room, it
 waits a random delay up to `SNAPSHOT_JITTER` (INVENTED, 30 s; decision
 mimid-1wgh.234), then sends a full snapshot unless a snapshot sent after
-that join has already arrived from another device. Two snapshots do no harm: merging is
+that join, holding everything this device holds, has already arrived
+from another device. Two snapshots do no harm: merging is
 idempotent.
 
 A snapshot is not history. It carries the current value of each shared
@@ -387,6 +398,13 @@ Built (bead mimid-7n7n.23.8) in mimid-agent-store's
   entries and 64 KiB (less under a small `maxMlsObjectSize`); the
   watermark is in the last, and the receiver takes it after that
   message's entries (§5.4).
+- A snapshot message from another device cancels this device's own
+  due snapshot only if it held every entry of this device's table, at
+  the version held here (decision mimid-1wgh.253). One that did not
+  came from a device that lacks something, such as a device new in the
+  kept room after two self rooms (§4.3). One message of a snapshot of
+  several is judged alone, so a table too large for one message costs a
+  snapshot from each device that sees the new leaf.
 - A device that rejoined after a gap, or was switched back on, sends no
   snapshot until it has had one: its partial table would stand in for
   the one the others owe it.
