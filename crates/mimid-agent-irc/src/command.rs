@@ -1219,7 +1219,7 @@ impl Session {
         {
             let mut state = self.shared.store.state();
             if let Some(room) = state.rooms.get_mut(&key) {
-                crate::names::set_hidden_at(room, at);
+                self.shared.names().set_hidden_at(room, at);
             }
         }
         self.save().await;
@@ -2370,12 +2370,14 @@ impl Session {
         let folded = crate::names::fold(nick);
         let mut entries = Vec::new();
         let live = self.shared.names().whowas(nick);
+        // The state, then the names (crate::locks).
         let state = self.shared.store.state();
+        let names = self.shared.names();
         if let Some(was) = live {
             let since = state
                 .person_of_user(&was.who.uri)
                 .and_then(|key| state.people.get(key))
-                .and_then(crate::names::since);
+                .and_then(|person| names.since(person));
             entries.push(WhoWas {
                 who: was.who,
                 // A record with no `since` is one written before the
@@ -2386,7 +2388,7 @@ impl Session {
         }
         let mut older: Vec<(u64, WhoWas)> = Vec::new();
         for person in state.people.values() {
-            for had in crate::names::had(person) {
+            for had in names.had(person) {
                 if crate::names::fold(&had.nick) != folded {
                     continue;
                 }

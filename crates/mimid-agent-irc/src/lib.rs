@@ -7,7 +7,10 @@
 //! [`IrcFrontEnd::bind`] listens on a loopback address and registers the
 //! front end's part of every save ([`mimid_agent_store::Frontend`]: it
 //! gives each person a nick and each room a channel name, kept in the
-//! record's `ext["irc"]`). [`IrcFrontEnd::serve`] runs one task per
+//! record's `ext["irc"]`). [`IrcFrontEnd::bind_with_names`] keeps them
+//! instead in another [`name_store::NameStore`], such as the IRC
+//! process's own `irc.sqlite` ([`names_db::DbNames`]) for a front end out
+//! of process. [`IrcFrontEnd::serve`] runs one task per
 //! connection until told to stop. Each connection is the same user, as
 //! with a bouncer, and sees every change: it follows the store's change
 //! feed ([`mimid_agent_store::Store::subscribe`]).
@@ -292,7 +295,9 @@ mod listen;
 mod locks;
 mod markread;
 mod monitor;
+pub mod name_store;
 pub mod names;
+pub mod names_db;
 mod register;
 mod render;
 mod sasl;

@@ -15,6 +15,7 @@ use tokio_rustls::rustls::ServerConfig;
 
 use crate::conn::{Shared, run, stopped};
 use crate::locks::{Locks, StoreLocks};
+use crate::name_store::{ExtNames, NameStore};
 use crate::names::Names;
 use crate::{IrcError, IrcOptions, WebPushError};
 use mimid_agent_store::credentials::Credentials;
@@ -37,8 +38,9 @@ impl std::fmt::Debug for IrcFrontEnd {
 }
 
 /// The front end's part of each save: names for the people and rooms the
-/// save's changes name, kept in their records' `ext["irc"]`, and for the
-/// pending invites ([`crate::names`]). It takes the state lock, then the
+/// save's changes name, kept in the name store (in process their
+/// records' `ext["irc"]`), and for the pending invites
+/// ([`crate::names`]). It takes the state lock, then the
 /// names' ([`crate::locks`] has the order).
 struct IrcExt {
     names: Arc<Mutex<Names>>,
@@ -78,7 +80,8 @@ pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
             Change::RoomAdded(key) | Change::RoomChanged(key) | Change::RoomLeft(key) => {
                 names.note_room(&mut state, key);
             }
-            Change::RoomForgotten { key, .. } => names.forget_room(key),
+            Change::RoomForgotten { key, .. } => names.room_forgotten(key),
+            Change::PersonForgotten(key) => names.person_forgotten(key),
             Change::InvitePending(number) => {
                 if let Some(invite) = state.invites.iter().find(|i| i.number == *number) {
                     names.invite_channel(invite);
@@ -129,6 +132,32 @@ impl IrcFrontEnd {
         credentials: Arc<Credentials>,
         tls: Option<Arc<ServerConfig>>,
     ) -> Result<Self, IrcError> {
+        Self::bind_with_names(
+            store,
+            options,
+            credentials,
+            tls,
+            Box::new(ExtNames::default()),
+        )
+        .await
+    }
+
+    /// [`IrcFrontEnd::bind`], with the names kept in `name_store` rather
+    /// than in the records' `ext["irc"]`: for a front end whose records
+    /// carry no `ext`, `name_store` is its own
+    /// [`crate::names_db::DbNames`]. Names belong to the one instance
+    /// whose store this is (decision mimid-1wgh.266).
+    ///
+    /// # Errors
+    ///
+    /// As [`IrcFrontEnd::bind`].
+    pub async fn bind_with_names(
+        store: Arc<Store>,
+        options: IrcOptions,
+        credentials: Arc<Credentials>,
+        tls: Option<Arc<ServerConfig>>,
+        name_store: Box<dyn NameStore>,
+    ) -> Result<Self, IrcError> {
         let bind = |source| IrcError::Bind {
             addr: options.listen,
             source,
@@ -145,7 +174,7 @@ impl IrcFrontEnd {
             (Some(addr), None) => return Err(IrcError::NoTls(addr)),
             (None, _) => None,
         };
-        let mut names = Names::new(store.user());
+        let mut names = Names::with_store(store.user(), name_store);
         names.load(&mut store.state());
         let names = Arc::new(Mutex::new(names));
         store.add_frontend(Arc::new(IrcExt {
@@ -173,8 +202,11 @@ impl IrcFrontEnd {
     }
 
     /// Switches on soju.im/webpush (docs/design/client-survey.md §10 S4;
-    /// docs/design/agent-frontends.md §7.35) over `subscriptions`, the
-    /// push tables of the agent's database: the capability and ISUPPORT
+    /// docs/design/agent-frontends.md §7.35) over `subscriptions`: in
+    /// process the push tables of the agent's database, and for an
+    /// instance with a name store of its own, the ones it keeps
+    /// ([`crate::name_store::NameStore::push_subscriptions`]; decision
+    /// mimid-1wgh.270). The capability and ISUPPORT
     /// `VAPID` are offered, the VAPID key is made if there is none, and
     /// [`IrcFrontEnd::serve`] pushes to the subscriptions. Call before
     /// serving; a second call changes nothing.

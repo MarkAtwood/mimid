@@ -358,7 +358,9 @@ impl Session {
     fn targets(&self) -> Vec<(String, u64)> {
         let me = self.me();
         let rooms: Vec<(Key, Option<String>, Option<u64>)> = {
+            // The state, then the names (crate::locks).
             let state = self.shared.store.state();
+            let names = self.shared.names();
             state
                 .rooms
                 .values()
@@ -368,11 +370,7 @@ impl Session {
                         return Some((r.key.clone(), None, None));
                     }
                     let peer = r.direct_peer(&me.uri)?;
-                    Some((
-                        r.key.clone(),
-                        Some(peer.to_owned()),
-                        crate::names::hidden_at(r),
-                    ))
+                    Some((r.key.clone(), Some(peer.to_owned()), names.hidden_at(r)))
                 })
                 .collect()
         };
