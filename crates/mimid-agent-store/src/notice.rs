@@ -16,7 +16,13 @@
 //!   mimid-1wgh.190).
 //! - The new-device notice: a device not seen before appeared for a
 //!   person who already had one, or for the user
-//!   (docs/design/identity-trust.md §5.4; decision mimid-1wgh.209).
+//!   (docs/design/identity-trust.md §5.4; decision mimid-1wgh.209); for
+//!   the user's own, with how many devices they now have
+//!   (docs/design/self-room.md §8.2; decision mimid-1wgh.249).
+//! - The own-identity notice: under did:webvh, a leaf of the user's own
+//!   in their self room does not carry this device's SCID, and its
+//!   changes to their shared state are ignored (docs/design/self-room.md
+//!   §8.1; decision mimid-1wgh.249).
 //! - The identity-accepted notice: the user accepted a contact's changed
 //!   did:webvh identity, or accepted them without one, with a warning
 //!   (decision mimid-1wgh.210).
@@ -227,6 +233,73 @@ pub fn new_device_notice(name: &str, fingerprint: Option<&str>, own: bool) -> St
              *mimid identity {name}."
         )
     }
+}
+
+/// The text of a new-device notice for one of the user's own devices
+/// ([`new_device_notice`] with `own`), followed by `devices`, how many
+/// devices the user now has in the rooms this device is in
+/// (docs/design/self-room.md §8.2: a count that a device the user did
+/// not add makes stand out; decision mimid-1wgh.249).
+#[must_use]
+pub fn own_new_device_notice(fingerprint: Option<&str>, devices: u32) -> String {
+    let count = match devices {
+        1 => "1 device".to_owned(),
+        n => format!("{n} devices"),
+    };
+    format!(
+        "{} You now have {count}.",
+        new_device_notice("", fingerprint, true)
+    )
+}
+
+/// The [`MessageRef`] of the own-identity notice for the user `user`'s
+/// device `client` (its [`crate::record::Client`] key), which presents
+/// `presented` (`basic` for another credential) where this device has
+/// `scid`: the first 10 octets of SHA-256 over a label and the parts,
+/// each ended by a NUL. One notice per device and SCID, however many
+/// syncs read its leaf. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.249).
+#[must_use]
+pub fn own_identity_notice_ref(
+    user: &str,
+    client: &str,
+    scid: &str,
+    presented: Option<&str>,
+) -> MessageRef {
+    hashed_ref(&[
+        "mimid own-identity-changed notice",
+        user,
+        client,
+        scid,
+        presented.unwrap_or("basic"),
+    ])
+}
+
+/// The text of the own-identity notice (docs/design/self-room.md §8.1;
+/// decision mimid-1wgh.249): a device of the user's own presents
+/// `presented` (`None`: no did:webvh credential) rather than their
+/// did:webvh identity `scid`. `fingerprint` is the device's 30 digits,
+/// of which the first group is shown. Only public values.
+#[must_use]
+pub fn own_identity_notice(
+    scid: &str,
+    presented: Option<&str>,
+    fingerprint: Option<&str>,
+) -> String {
+    let device = match fingerprint {
+        Some(digits) => format!("fingerprint {} ...", digits.get(..5).unwrap_or(digits)),
+        None => "no fingerprint can be shown for its key".to_owned(),
+    };
+    let what = match presented {
+        Some(presented) => format!("a different did:webvh identity (SCID {presented})"),
+        None => "no did:webvh credential".to_owned(),
+    };
+    format!(
+        "Security notice from your mimid agent: a device on your account ({device}) presents \
+         {what}, not your own (SCID {scid}). Changes it makes to your blocks, contact names \
+         and read positions are ignored. If you did not add it, your provider may have: find \
+         the device with /msg *mimid devices and remove it with forget-device."
+    )
 }
 
 /// `digits` in groups of five, separated by spaces, as
@@ -842,6 +915,55 @@ mod tests {
         assert!(!own.contains("Zed"), "the own variant names no one: {own}");
         let text = new_device_notice("Alice", None, false);
         assert!(text.contains("no fingerprint can be shown"), "{text}");
+    }
+
+    /// docs/design/self-room.md §8.2: the user's own new device comes
+    /// with the count.
+    #[test]
+    fn an_own_new_device_notice_gives_the_device_count() {
+        let digits = "987654321098765432109876543210";
+        let text = own_new_device_notice(Some(digits), 3);
+        assert!(
+            text.starts_with(&new_device_notice("", Some(digits), true)),
+            "{text}"
+        );
+        assert!(text.ends_with(" You now have 3 devices."), "{text}");
+        let one = own_new_device_notice(None, 1);
+        assert!(one.ends_with(" You now have 1 device."), "{one}");
+    }
+
+    /// Oracle: SHA-256 by Python's `hashlib` over the label and parts,
+    /// each ended by a NUL, first 10 octets.
+    #[test]
+    fn own_identity_notices_are_keyed_by_device_and_scids() {
+        let alice = "mimi://a.example/u/alice";
+        let client = "abcdefghijklmnopqrstuvwxyz";
+        let key = own_identity_notice_ref(alice, client, "QmOwn", None);
+        assert_eq!(hex::encode(key), "cf023e7426c73fde1c4c");
+        assert_ne!(key, own_identity_notice_ref(alice, "other", "QmOwn", None));
+        assert_ne!(
+            key,
+            own_identity_notice_ref(alice, client, "QmOwn", Some("QmOther"))
+        );
+        assert_ne!(key, notice_ref(alice, "QmOwn", None), "not a contact's");
+    }
+
+    #[test]
+    fn own_identity_notices_say_what_the_device_presents() {
+        let digits = "987654321098765432109876543210";
+        let basic = own_identity_notice("QmOwn", None, Some(digits));
+        assert!(
+            basic.contains("a device on your account (fingerprint 98765 ...) presents no did:webvh credential, not your own (SCID QmOwn)"),
+            "{basic}"
+        );
+        assert!(basic.contains("are ignored"), "{basic}");
+        assert!(basic.contains("forget-device"), "{basic}");
+        let other = own_identity_notice("QmOwn", Some("QmOther"), None);
+        assert!(
+            other.contains("presents a different did:webvh identity (SCID QmOther)"),
+            "{other}"
+        );
+        assert!(other.contains("no fingerprint can be shown"), "{other}");
     }
 
     #[test]

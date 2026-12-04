@@ -315,6 +315,7 @@ async fn a_second_basic_device_of_a_contact_is_announced_once_and_the_first_is_n
             user: ALICE.to_owned(),
             client: added.key.clone(),
             fingerprint: added.fingerprint.clone(),
+            devices: None,
         }
     );
     let digits = added.fingerprint.clone().unwrap();
