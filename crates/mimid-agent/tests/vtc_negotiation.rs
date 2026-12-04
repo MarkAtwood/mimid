@@ -177,7 +177,7 @@ async fn two_agents_negotiate_a_call_and_export_the_same_media_secret() {
         assert_eq!(session["capabilities"][vtc()], json!({}), "{who}");
         let account = &session["accounts"][&client.account]["accountCapabilities"][vtc()];
         assert_eq!(account["supportsMimiCalls"], json!(true), "{who}");
-        assert_eq!(account["supportsMimiKeyedCalls"], json!(true), "{who}");
+        assert!(account.get("supportsMimiKeyedCalls").is_none(), "{who}");
         assert!(
             !account["iceServers"].as_array().unwrap().is_empty(),
             "{who} needs relays to gather candidates"

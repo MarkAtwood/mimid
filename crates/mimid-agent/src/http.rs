@@ -2244,9 +2244,10 @@ mod tests {
         let account_level = &doc["accounts"][id]["accountCapabilities"][vtc];
         assert_eq!(account_level["mayCreateCall"], json!(true));
         assert_eq!(account_level["supportsRoomCalls"], json!(true));
-        // The two that say mimid hosts and keys the call's own MIMI room.
+        // The one that says mimid hosts and keys the call's own MIMI
+        // room; jmap-vtc-00 defines no supportsMimiKeyedCalls.
         assert_eq!(account_level["supportsMimiCalls"], json!(true));
-        assert_eq!(account_level["supportsMimiKeyedCalls"], json!(true));
+        assert!(account_level.get("supportsMimiKeyedCalls").is_none());
         // Everything needing a media plane of the server's own is off,
         // because mimid has none (decision mimid-1wgh.38).
         for absent in [

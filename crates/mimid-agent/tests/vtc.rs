@@ -102,10 +102,10 @@ async fn the_switch_advertises_the_capability_and_reaches_the_methods() {
     assert_eq!(client.session["capabilities"][vtc], json!({}));
     let account = &client.session["accounts"][&client.account]["accountCapabilities"][vtc];
     assert_eq!(account["supportsRoomCalls"], json!(true));
-    // The two that say this agent hosts the call's own MIMI room and
-    // exports its per-epoch secret.
+    // The one that says this agent hosts the call's own MIMI room and
+    // exports its per-epoch secret; jmap-vtc-00 defines no other.
     assert_eq!(account["supportsMimiCalls"], json!(true));
-    assert_eq!(account["supportsMimiKeyedCalls"], json!(true));
+    assert!(account.get("supportsMimiKeyedCalls").is_none(), "{account}");
     assert_eq!(account["supportsRecording"], json!(false));
 
     // The methods are registered: an empty account has no calls, and
