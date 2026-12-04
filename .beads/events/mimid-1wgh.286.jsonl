@@ -1,3 +1,5 @@
 {"id":"01a2424c-3a9a-7731-90cf-8c89d2687818","issue_id":"mimid-1wgh.286","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-04T18:23:41.722473202Z"}
 {"id":"01a2424c-3a9d-7950-b226-4108752c1615","issue_id":"mimid-1wgh.286","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: agent","created_at":"2026-12-04T18:23:41.725612208Z"}
 {"id":"01a2424c-3aa0-77d0-bc23-eba7b58eedd5","issue_id":"mimid-1wgh.286","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: human","created_at":"2026-12-04T18:23:41.728513172Z"}
+{"id":"01a242ef-0b95-7edd-b707-edd3f534bed8","issue_id":"mimid-1wgh.286","event_type":"label_removed","actor":"Mark Atwood","comment":"Removed label: human","created_at":"2026-12-04T21:21:32.053974698Z"}
+{"id":"01a242ef-0c3d-771a-9f52-4fc62c14881f","issue_id":"mimid-1wgh.286","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Reviewed and accepted by Mark 2026-12-04 (with .301's correction of the call text).","created_at":"2026-12-04T21:21:32.22146619Z"}
