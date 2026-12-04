@@ -56,7 +56,7 @@ mod update;
 use std::collections::{BTreeMap, VecDeque};
 
 use common::{
-    ALICE, BOB, HUB_IDENTITY, ROOM_APP_COMPONENTS, ROOM_ID, base_room_policy, franking_agent,
+    ALICE, BOB, HUB_IDENTITY, ROOM_APP_COMPONENTS, ROOM_ID, base_policy, franking_agent,
     no_components,
 };
 use group_info::{GROUP_INFO_HEADER, Requester};
@@ -71,7 +71,7 @@ use mimi_protocol::{
     ParticipantListData, ParticipantListUpdate, UserRolePair, franking_tag,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
-use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
+use mimi_room_policy::{BaseRoomPolicy, Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 use mimid_live::{AckResult, ErrorMessage, code};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::hub::Hub;
@@ -133,8 +133,10 @@ fn participants(users: &[&[u8]]) -> Vec<u8> {
 }
 
 /// Role 1 banned; role 2 may add participants (0 -> 2), add and remove its
-/// own clients, leave (2 -> 0) and send.
-fn roles_list() -> Vec<u8> {
+/// own clients, leave (2 -> 0) and send; with `open`, role 0 holds
+/// `canOpenJoin` and its entry from 0 to role 2 (room-policy-04 §8.1.1),
+/// else it has no entry and so no capabilities.
+fn roles_list(open: bool) -> Vec<u8> {
     let role = |role_index, role_name: &str, role_capabilities, authorized_role_changes| Role {
         role_index,
         role_name: role_name.to_owned(),
@@ -146,56 +148,67 @@ fn roles_list() -> Vec<u8> {
         maximum_active_participants_constraint: None,
         authorized_role_changes,
     };
-    RoleData {
-        roles: vec![
-            // An open room (room-policy-04 §8.1.1): anyone may join as a
-            // member, which step 9's rejoin uses.
-            role(
-                0,
-                "no_role",
-                vec![Capability::CAN_OPEN_JOIN],
-                vec![SingleSourceRoleChangeTargets {
+    let mut roles = Vec::new();
+    if open {
+        // An open room (room-policy-04 §8.1.1): anyone may join as a
+        // member, which step 9's rejoin uses.
+        roles.push(role(
+            0,
+            "no_role",
+            vec![Capability::CAN_OPEN_JOIN],
+            vec![SingleSourceRoleChangeTargets {
+                from_role_index: 0,
+                target_role_indexes: vec![ROLE_MEMBER],
+            }],
+        ));
+    }
+    roles.extend([
+        role(1, "banned", vec![], vec![]),
+        role(
+            ROLE_MEMBER,
+            "member",
+            vec![
+                Capability::CAN_ADD_PARTICIPANT,
+                Capability::CAN_ADD_OWN_CLIENT,
+                Capability::CAN_REMOVE_OWN_CLIENT,
+                Capability::CAN_REMOVE_SELF,
+                Capability::CAN_SEND_MESSAGE,
+            ],
+            vec![
+                SingleSourceRoleChangeTargets {
                     from_role_index: 0,
                     target_role_indexes: vec![ROLE_MEMBER],
-                }],
-            ),
-            role(1, "banned", vec![], vec![]),
-            role(
-                ROLE_MEMBER,
-                "member",
-                vec![
-                    Capability::CAN_ADD_PARTICIPANT,
-                    Capability::CAN_ADD_OWN_CLIENT,
-                    Capability::CAN_REMOVE_OWN_CLIENT,
-                    Capability::CAN_REMOVE_SELF,
-                    Capability::CAN_SEND_MESSAGE,
-                ],
-                vec![
-                    SingleSourceRoleChangeTargets {
-                        from_role_index: 0,
-                        target_role_indexes: vec![ROLE_MEMBER],
-                    },
-                    SingleSourceRoleChangeTargets {
-                        from_role_index: ROLE_MEMBER,
-                        target_role_indexes: vec![0],
-                    },
-                ],
-            ),
-        ],
-    }
-    .tls_serialize_detached()
-    .unwrap()
+                },
+                SingleSourceRoleChangeTargets {
+                    from_role_index: ROLE_MEMBER,
+                    target_role_indexes: vec![0],
+                },
+            ],
+        ),
+    ]);
+    RoleData { roles }.tls_serialize_detached().unwrap()
 }
 
-/// The room's GroupContext components, ascending.
+/// The room's GroupContext components, ascending: an open room, not
+/// discoverable.
 fn components(hub_key: &[u8; 32]) -> Vec<(u16, Vec<u8>)> {
+    access_components(hub_key, true, false)
+}
+
+/// [`components`] with open join (`canOpenJoin` on role 0) and
+/// `base_room_policy.discoverable` as given (room-policy-04 §5, §8.1.1).
+fn access_components(hub_key: &[u8; 32], open: bool, discoverable: bool) -> Vec<(u16, Vec<u8>)> {
+    let policy = BaseRoomPolicy {
+        discoverable: discoverable.into(),
+        ..base_policy()
+    };
     let mut components = vec![
         (APP_COMPONENTS, ROOM_APP_COMPONENTS.to_vec()),
         (SAFE_AAD, FRANK_AAD_ONLY.to_vec()),
         (FRANKING_AGENT, franking_agent(hub_key, HUB_IDENTITY)),
         (PARTICIPANT_LIST, participants(&[ALICE])),
-        (ROLES_LIST, roles_list()),
-        (BASE_ROOM_POLICY, base_room_policy()),
+        (ROLES_LIST, roles_list(open)),
+        (BASE_ROOM_POLICY, policy.tls_serialize_detached().unwrap()),
     ];
     components.sort_by_key(|(component_id, _)| *component_id);
     components
@@ -1133,4 +1146,218 @@ async fn consent_reaches_a_remote_user_with_no_key_packages() {
         .map(String::as_str)
         .collect();
     assert_eq!(properties, ["targetUri"]);
+}
+
+/// carol, at b.example, in none of alice's rooms and never invited.
+const CAROL: &[u8] = b"mimi://b.example/u/carol";
+
+/// alice hosts a new room at a, alone in it, with open join and
+/// `discoverable` as given; its ID and her group.
+async fn host_room(
+    alice_client: &Client,
+    alice: &Identity,
+    hub: &Hub,
+    open: bool,
+    discoverable: bool,
+) -> (String, Member) {
+    let room_id = format!(
+        "mimi://a.example/r/{}",
+        base32(&mimi_mls::label::random_array::<16>().unwrap())
+    );
+    let hub_key = *hub.signature_public_key();
+    let senders = [ExternalSender {
+        signature_key: hub_key.to_vec(),
+        identity: HUB_IDENTITY.to_vec(),
+    }];
+    let group_id = mimi_mls::label::random_array::<16>().unwrap();
+    let mut group = Member::create(
+        alice,
+        &group_id,
+        &senders,
+        &access_components(&hub_key, open, discoverable),
+    )
+    .unwrap();
+    let bundle = group.commit(alice, &[], &[], &[], no_components).unwrap();
+    group.merge_pending_commit(alice).unwrap();
+    let created = alice_client
+        .ok(Op::CreateRoom {
+            room: room_id.clone(),
+            group_info: bundle.group_info.clone(),
+            ratchet_tree: group.ratchet_tree().unwrap(),
+        })
+        .await;
+    assert!(
+        matches!(created, AckResult::CreateRoom { .. }),
+        "{created:?}"
+    );
+    (room_id, group)
+}
+
+/// Room catalogue plan step 1, the gate (bead mimid-7n7n.41.1;
+/// docs/design/room-catalogue.md §11 item 1): carol@b, a stranger to
+/// a room alice hosts at a, joins it through her own provider alone.
+///
+/// 1. alice hosts three rooms at a: open and discoverable, open and not
+///    discoverable, and discoverable but not open (role 0 has no entry,
+///    so no `canOpenJoin`; room-policy-04 §8.1.1).
+/// 2. carol asks b for each room's GroupInfo (FetchGroupInfo, which b
+///    relays to a's hub; protocol-07 §5.6 case (c), "joining an open
+///    room"). Both open rooms are served, and each GroupInfo carries the
+///    `base_room_policy` alice set: `discoverable` changes nothing about
+///    whether or what the hub serves. The closed room is `notAuthorized`,
+///    exactly.
+/// 3. carol joins the open, discoverable room by external Commit that
+///    also adds her to the participant list as a member, the target of
+///    role 0's entry (Member::join_external_with; bead mimid-1wgh.4.80),
+///    sent as an Update at b with no Chat bound for the room.
+/// 4. b binds a Chat for carol's account on the hub's acceptance, and
+///    lists it; the Commit reaches alice at a and carol at b, and the
+///    two agree on the epoch, the tree and the participant list; each
+///    then reads the other's message.
+#[tokio::test]
+async fn a_stranger_joins_an_open_room_through_her_own_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Provider::bind("a.example", dir.path()).await;
+    let mut b = Provider::bind("b.example", dir.path()).await;
+    let (a_peers, b_peers) = (peers(&b), peers(&a));
+    a.boot(&a_peers).await;
+    b.boot(&b_peers).await;
+    let hub = std::sync::Arc::clone(&a.stack().hub);
+    let mut alice_client = Client::open(&a, ALICE).await;
+    let mut carol_client = Client::open(&b, CAROL).await;
+    let alice = Identity::generate(ALICE, memory()).unwrap();
+    // Binds alice's key to her account, as CreateRoom requires.
+    alice_client.publish(&alice).await;
+
+    // 1. Three rooms at a.
+    let (open_room, mut alice_group) = host_room(&alice_client, &alice, &hub, true, true).await;
+    let (private_room, _) = host_room(&alice_client, &alice, &hub, true, false).await;
+    let (closed_room, _) = host_room(&alice_client, &alice, &hub, false, true).await;
+    alice_client.assert_empty().await;
+    match carol_client.ok(Op::ListChats).await {
+        AckResult::ListChats { chats, .. } => assert!(chats.is_empty(), "{chats:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    // 2. GroupInfo through b. Each open room's GroupInfo carries the
+    // base_room_policy alice made it with.
+    let mut served_open = None;
+    for (room_id, discoverable) in [(&open_room, true), (&private_room, false)] {
+        let requester = Requester::new(CAROL);
+        let (status, response) = carol_client
+            .group_info(room_id, requester.request(None))
+            .await;
+        assert_eq!(status, "success", "{room_id}");
+        let served = group_info::open(&hub, room_id, &requester, &response);
+        // Joined only to read the GroupContext; nothing is sent.
+        let probe = Member::join_external(
+            &Identity::generate(CAROL, memory()).unwrap(),
+            &[&GROUP_INFO_HEADER[..], served.group_info.as_bytes()].concat(),
+            served.ratchet_tree_option.ratchet_tree(),
+        )
+        .unwrap();
+        let policy = BaseRoomPolicy::tls_deserialize_exact(
+            probe.member.component(BASE_ROOM_POLICY).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bool::from(policy.discoverable), discoverable, "{room_id}");
+        assert_eq!(
+            probe.member.component(PARTICIPANT_LIST).unwrap(),
+            participants(&[ALICE]),
+            "{room_id}"
+        );
+        if discoverable {
+            served_open = Some(served);
+        }
+    }
+    let requester = Requester::new(CAROL);
+    let (status, response) = carol_client
+        .group_info(&closed_room, requester.request(None))
+        .await;
+    assert_eq!(status, "notAuthorized");
+    group_info::assert_not_authorized(&closed_room, &response);
+
+    // 3. The external Commit that adds carol, sent at b.
+    let served = served_open.unwrap();
+    let carol = Identity::generate(CAROL, memory()).unwrap();
+    let join = Member::join_external_with(
+        &carol,
+        &[&GROUP_INFO_HEADER[..], served.group_info.as_bytes()].concat(),
+        served.ratchet_tree_option.ratchet_tree(),
+        &[list_update(vec![], &[CAROL])],
+        list_becomes(&[ALICE, CAROL]),
+    )
+    .unwrap();
+    let mut carol_group = join.member;
+    carol_client
+        .update(
+            &open_room,
+            &update::commit_request(
+                &join.commit_bundle.commit,
+                None,
+                &join.commit_bundle.group_info,
+                &carol_group.ratchet_tree().unwrap(),
+            ),
+        )
+        .await;
+
+    // 4. b bound carol's Chat for the room, and only for that one.
+    let chats = match carol_client.ok(Op::ListChats).await {
+        AckResult::ListChats { chats, .. } => chats,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(chats.len(), 1, "{chats:?}");
+    assert!(
+        chats[0].room == open_room && chats[0].bound,
+        "carol's Chat is bound: {chats:?}"
+    );
+    assert_eq!(
+        commit_bytes(&carol_client.next().await),
+        join.commit_bundle.commit,
+        "carol's own external Commit, stored at b"
+    );
+    commit(
+        &alice,
+        &mut alice_group,
+        &alice_client.next().await,
+        list_becomes(&[ALICE, CAROL]),
+    );
+    assert_agreement(
+        &hub,
+        &open_room,
+        2,
+        &[(&alice, &alice_group), (&carol, &carol_group)],
+    )
+    .await;
+    for group in [&alice_group, &carol_group] {
+        assert_eq!(
+            group.component(PARTICIPANT_LIST).unwrap(),
+            participants(&[ALICE, CAROL])
+        );
+    }
+
+    let hello = b"welcome, carol";
+    let sent = franked(&alice, &mut alice_group, hello);
+    alice_client.send(&open_room, &sent, None).await;
+    assert_eq!(mls_bytes(&alice_client.next().await), sent, "alice's own");
+    assert_decrypts(
+        &carol,
+        &mut carol_group,
+        &carol_client.next().await,
+        ALICE,
+        hello,
+    );
+    let reply = b"thanks, alice";
+    let sent = franked(&carol, &mut carol_group, reply);
+    carol_client.send(&open_room, &sent, None).await;
+    assert_eq!(mls_bytes(&carol_client.next().await), sent, "carol's own");
+    assert_decrypts(
+        &alice,
+        &mut alice_group,
+        &alice_client.next().await,
+        CAROL,
+        reply,
+    );
+    alice_client.assert_empty().await;
+    carol_client.assert_empty().await;
 }
