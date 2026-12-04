@@ -121,7 +121,7 @@ async fn barrier(store: &Store, room: &str, text: &str) {
     .await;
 }
 
-/// The rooms whose Chat a JMAP client sees, as their whole JSON.
+/// The Chats a JMAP client sees, each as its room URI then its JSON.
 async fn jmap_chats(running: &Running) -> Vec<String> {
     running
         .client()
@@ -129,7 +129,12 @@ async fn jmap_chats(running: &Running) -> Vec<String> {
         .get("Chat", None)
         .await
         .into_iter()
-        .map(|chat| chat.to_string())
+        .map(|chat| {
+            // A Chat carries no roomId (jmap-chat-spec ff79fbd); the
+            // store's record under its id names the room.
+            let room = common::room_of_chat(&running.store, chat["id"].as_str().unwrap());
+            format!("{} {chat}", room.unwrap_or_default())
+        })
         .collect()
 }
 
