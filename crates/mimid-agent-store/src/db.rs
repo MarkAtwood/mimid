@@ -229,6 +229,9 @@ const SYSTEM_CHAT: &str = "systemChat";
 /// [`State::self_state_queue`], written only when there are any (bead
 /// mimid-7n7n.23.7). A database without it has none.
 const SELF_STATE_QUEUE: &str = "selfStateQueue";
+/// [`State::self_room_watch`], written only when it holds anything (bead
+/// mimid-7n7n.23.8). A database without it knows no self room's leaves.
+const SELF_ROOM_WATCH: &str = "selfRoomWatch";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -294,6 +297,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             SELF_STATE_QUEUE.to_owned(),
             vec![],
             json(&state.self_state_queue)?,
+        );
+    }
+    if state.self_room_watch != crate::self_state::snapshot::SnapshotWatch::default() {
+        put(
+            "meta",
+            SELF_ROOM_WATCH.to_owned(),
+            vec![],
+            json(&state.self_room_watch)?,
         );
     }
     for r in state.rooms.values() {
@@ -542,6 +553,9 @@ impl Database {
         }
         if let Some(row) = meta.get(SELF_STATE_QUEUE) {
             state.self_state_queue = from_json("meta", SELF_STATE_QUEUE, &row.record)?;
+        }
+        if let Some(row) = meta.get(SELF_ROOM_WATCH) {
+            state.self_room_watch = from_json("meta", SELF_ROOM_WATCH, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

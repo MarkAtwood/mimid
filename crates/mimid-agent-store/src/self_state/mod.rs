@@ -9,15 +9,17 @@
 //! and merges them (§4.2, §6.3); [`apply`] applies what the merge took to
 //! the records, as the user's own action would, without sending it back
 //! (§5.3). [`queue`] takes this device's own changes to the self room
-//! (§5.3, §6.2).
+//! (§5.3, §6.2). [`snapshot`] sends the whole table to a device that
+//! joins, folds a second self room into the first, and has a device that
+//! rejoins or is switched back on take another's (§4.3, §4.5, §5.4).
 //!
 //! # Limitations
 //!
-//! - Snapshots and two self rooms are plan step 8 (bead
-//!   mimid-7n7n.23.8); read sharing, step 9 (bead mimid-7n7n.23.9).
+//! - Read sharing is plan step 9 (bead mimid-7n7n.23.9).
 
 pub mod apply;
 pub mod codec;
 pub mod merge;
 pub mod queue;
 pub mod receive;
+pub mod snapshot;

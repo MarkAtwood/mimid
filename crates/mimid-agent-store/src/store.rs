@@ -156,6 +156,12 @@ pub struct Store {
     /// Whether user actions queue self-state ops
     /// ([`Store::self_room_live`]).
     pub(crate) self_room_live: std::sync::atomic::AtomicBool,
+    /// Whether a snapshot came in the self room since the last Commit
+    /// there in this sync round ([`crate::self_state::snapshot`]).
+    pub(crate) snapshot_seen: std::sync::atomic::AtomicBool,
+    /// The longest a snapshot waits, in milliseconds
+    /// ([`Store::set_snapshot_jitter`]).
+    pub(crate) snapshot_jitter_ms: std::sync::atomic::AtomicU64,
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
@@ -186,6 +192,11 @@ impl Store {
         let self_room_live = agent.self_room_enabled() && agent.self_room().is_some();
         Self {
             self_room_live: std::sync::atomic::AtomicBool::new(self_room_live),
+            snapshot_seen: std::sync::atomic::AtomicBool::new(false),
+            snapshot_jitter_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(crate::self_state::snapshot::SNAPSHOT_JITTER.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
             state_lock,
             stream_wake,
             provider,

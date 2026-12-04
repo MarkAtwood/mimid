@@ -35,8 +35,12 @@
 //! - Once the cap evicts, or refuses a new key because every entry is
 //!   live ([`Merged::refused_full`]), the order of arrival can matter
 //!   again: that is the cost of a bound.
-//! - A snapshot's watermark is not adopted here; when it is safe to take
-//!   another device's watermark is step 8's (decision mimid-1wgh.242).
+//! - [`SelfStateTable::apply_snapshot`] does not take a snapshot's
+//!   watermark: taking it while later messages of the same snapshot are
+//!   on their way would drop their entries. The receiver takes it with
+//!   [`SelfStateTable::adopt_watermark`] once the message that carries it,
+//!   a snapshot's last, is merged ([`super::snapshot`]; decision
+//!   mimid-1wgh.242 item 7).
 //! - Nothing here changes a Person or a ReadPosition, sends anything or
 //!   checks where an op came from: applying a merged entry to the store
 //!   is step 7's, and only the self room's own leaves may supply ops
@@ -322,7 +326,8 @@ impl SelfStateTable {
     }
 
     /// Merges a snapshot's entries, each by its own version. Its
-    /// watermark is not taken (decision mimid-1wgh.242).
+    /// watermark is not taken here (decision mimid-1wgh.242 item 7);
+    /// [`SelfStateTable::adopt_watermark`] takes it.
     pub fn apply_snapshot(&mut self, snapshot: &Snapshot) -> Merged {
         let mut merged = Merged::default();
         for entry in &snapshot.entries {
@@ -361,6 +366,16 @@ impl SelfStateTable {
             self.watermark_changed = true;
         }
         old.len()
+    }
+
+    /// Takes another device's eviction watermark: the table's becomes the
+    /// greater of the two (decision mimid-1wgh.239). Entries the table
+    /// holds stay, whatever their version; from now on a block or contact
+    /// entry for a key with no entry, at or below it, is ignored. Call it
+    /// only once the snapshot that carried `watermark` is merged whole
+    /// ([`super::snapshot`]).
+    pub fn adopt_watermark(&mut self, watermark: Version) {
+        self.raise_watermark(watermark);
     }
 
     fn merge(&mut self, key: Key, entry: VersionedEntry, merged: &mut Merged) {

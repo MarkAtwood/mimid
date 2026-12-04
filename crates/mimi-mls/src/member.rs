@@ -2437,6 +2437,19 @@ impl Member {
             .collect()
     }
 
+    /// The current members as (leaf index, leaf HPKE encryption key): the
+    /// `encryption_key` octets of each LeafNode (RFC 9420 §7.2), without
+    /// the length prefix. A leaf's encryption key is new whenever its
+    /// LeafNode is: a join, an external rejoin (§12.4.3.2) or a Commit or
+    /// Update that carries a path for it (§7.5, §12.1.2), so a change of
+    /// it says that leaf was replaced.
+    pub fn member_encryption_keys(&self) -> Vec<(u32, Vec<u8>)> {
+        self.group
+            .members()
+            .map(|member| (member.index.u32(), member.encryption_key.clone()))
+            .collect()
+    }
+
     /// The current members whose credential is `did_webvh`, as (leaf index,
     /// SCID), for an identity that uses `did_webvh`
     /// (draft-atwood-mls-didwebvh-credential-00 §Reference Identifiers: the

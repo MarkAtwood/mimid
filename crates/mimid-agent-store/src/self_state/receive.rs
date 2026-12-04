@@ -25,9 +25,8 @@
 //!
 //! - Ops are taken from every self room the device is in, not only the
 //!   one `Agent::self_room` picks: the merge is per entry and does not
-//!   depend on order (§4.3, §5; decision mimid-1wgh.246). Folding the
-//!   other room into the picked one is plan step 8 (bead
-//!   mimid-7n7n.23.8).
+//!   depend on order (§4.3, §5; decision mimid-1wgh.246), until the
+//!   device leaves the other room ([`super::snapshot`]).
 //! - The sender's leaf is judged as recognition judged the room's leaves
 //!   at its current epoch, not at the epoch the message was sent in.
 
@@ -43,8 +42,14 @@ impl Store {
     /// returns whether it did: then the caller makes no record of it. A
     /// self-state body from the user is merged into the self-state table
     /// and applied to the records when the agent has `[self_room]
-    /// enabled`; anything else is dropped.
-    pub(crate) fn take_self_room_message(&self, agent: &Agent, message: &ReceivedMessage) -> bool {
+    /// enabled`; anything else is dropped. `own` is whether this device
+    /// sent it (`Event::Sent`).
+    pub(crate) fn take_self_room_message(
+        &self,
+        agent: &Agent,
+        message: &ReceivedMessage,
+        own: bool,
+    ) -> bool {
         if !agent.is_self_room(&message.room).unwrap_or(false) {
             return false;
         }
@@ -57,6 +62,8 @@ impl Store {
         }
         if !agent.self_room_enabled() {
             dropped("self_room_disabled");
+            // Asked for again once switched on (self_state::snapshot).
+            self.self_state_missed();
             return true;
         }
         let Some(body) = self_state_body(&message.content.nested_part.part) else {
@@ -88,15 +95,28 @@ impl Store {
                     &ops,
                 )
             }
-            SelfState::Snapshot(snapshot) => self.self_state().apply_snapshot(&Snapshot {
-                entries: snapshot
-                    .entries
-                    .iter()
-                    .filter(|entry| shared(&entry.entry))
-                    .cloned()
-                    .collect(),
-                watermark: snapshot.watermark,
-            }),
+            SelfState::Snapshot(snapshot) => {
+                let mut table = self.self_state();
+                let merged = table.apply_snapshot(&Snapshot {
+                    entries: snapshot
+                        .entries
+                        .iter()
+                        .filter(|entry| shared(&entry.entry))
+                        .cloned()
+                        .collect(),
+                    watermark: snapshot.watermark,
+                });
+                // Only a snapshot's last message carries the watermark,
+                // taken once its entries are in, as the greater of the
+                // two (self_state::snapshot; decision mimid-1wgh.242 item
+                // 7).
+                if let Some(watermark) = snapshot.watermark {
+                    table.adopt_watermark(watermark);
+                }
+                drop(table);
+                self.snapshot_arrived(own);
+                merged
+            }
         };
         self.apply_merged(&merged);
         tracing::debug!(

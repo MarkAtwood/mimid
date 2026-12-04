@@ -359,6 +359,7 @@ impl Store {
             // Phase 1, under the agent: what the agent delivered, and the
             // tombstone generation as it is now (invariant I6).
             let (events, receipt) = agent.receive().await?;
+            self.snapshot_round_begins();
             let settled = self.settle_forgotten_rooms(&agent);
             let generation = self.state().tombstone_generation;
             // The delivery's attachments, fetched without the agent so a
@@ -419,6 +420,9 @@ impl Store {
                 } = &event
                 {
                     committers.saw(room, committer.as_deref());
+                    if agent.is_self_room(room).unwrap_or(false) {
+                        self.self_room_committed();
+                    }
                 }
                 self.apply(
                     &mut agent,
@@ -468,6 +472,9 @@ impl Store {
             // go in the room's epoch as this device now has it; what left
             // the queue is saved below (crate::self_state::queue).
             self.send_self_state(&mut agent, &mut report).await;
+            // A second self room folded into the kept one, and a snapshot
+            // for a new leaf (crate::self_state::snapshot).
+            self.tend_self_rooms(&mut agent, &mut report).await;
             // Shown, then saved and acknowledged in one transaction.
             self.record(std::mem::take(&mut changes));
             self.save_acknowledging(Some((&mut agent, receipt)))
@@ -990,6 +997,10 @@ impl Store {
                     removal_notice,
                 );
             }
+            // A self room rejoined after a gap (self_state::snapshot).
+            Event::MessagesLost { room, .. } if agent.is_self_room(&room).unwrap_or(false) => {
+                self.self_room_rejoined(agent, &room);
+            }
             Event::MessagesLost { room, from, to } => {
                 let reference = lost_notice_ref(&room, to);
                 let kind = NoticeKind::MessagesLost { from, to };
@@ -1002,8 +1013,8 @@ impl Store {
             // message ID, so it is not stored twice.
             // The self room's messages go to the self-state path, never
             // to a record (crate::self_state::receive).
-            Event::Message(message) | Event::Sent(message)
-                if self.take_self_room_message(agent, &message) => {}
+            Event::Message(message) if self.take_self_room_message(agent, &message, false) => {}
+            Event::Sent(message) if self.take_self_room_message(agent, &message, true) => {}
             Event::Message(message) => {
                 self.store_message(agent, *message, false, prefetched, report, changes)
                     .await;

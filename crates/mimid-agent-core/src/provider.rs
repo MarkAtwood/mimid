@@ -787,6 +787,19 @@ impl Provider {
         self.stream().hello().accepted_rooms
     }
 
+    /// `messageRetention`, seconds (binary-live-stream.md §4.2), or `None`
+    /// if the provider's hello did not say (it keeps every message) or no
+    /// connection has been made in this run (a saved hello keeps none).
+    pub fn message_retention(&self) -> Option<u64> {
+        self.stream().hello().message_retention
+    }
+
+    /// `maxMlsObjectSize`, octets (binary-live-stream.md §3.5), or `None`
+    /// as [`Provider::message_retention`].
+    pub fn max_mls_object_size(&self) -> Option<u64> {
+        self.stream().hello().max_mls_object_size
+    }
+
     /// The digests of the MLSMessages this agent sent, most recent last,
     /// for the state to keep across restarts.
     pub fn sent_digests(&self) -> Vec<u64> {
