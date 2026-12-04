@@ -2,16 +2,17 @@
   "id": "mimid-1wgh.284",
   "title": "Front-end client Login: a Login made from the agent's answer carries a private from_agent flag; mint_ticket refuses it",
   "description": "INVENTED, NOT FROM SPEC. Step 4 of bead mimid-wmdj.1 (bead mimid-wmdj.1.4), the open item step 2 left on it: docs/design/agent-frontend-protocol.md §3.3 item 3, §4.4 (Credential, ScramFinal); decision mimid-1wgh.264 (D4 as amended), mimid-1wgh.274.\n\nQuestion: mimid_agent_store::api::Authenticator::check_plain and scram_finish return credentials::Login, which only mimid-agent-store could build, so that Credentials::mint_ticket issues a WebSocket ticket only after a real credential check. The Authenticator over the front-end socket (mimid-frontend-client) holds no credential table: its Login has to be made from the agent's answer (Credential {id, name}).\n\nReadings considered:\nA. A public constructor, Login::new(id, name). Simplest; but then any code in the daemon can make a Login and mint a ticket with no check, which is what the private constructor existed to prevent.\nB. Make Authenticator generic over its login type (an associated type). Keeps Login private, but every front end that holds a dyn Authenticator (IRC, step 5b) must name the type, and the in-process and remote paths no longer share one session type.\nC. (chosen) Login gets a private flag saying where it came from. The crate's own checks make it through a pub(crate) constructor (Login::checked); Login::from_agent(id, name) is public and marks it as the agent's answer over the socket; Login::is_from_agent() reads the flag. Credentials::mint_ticket refuses a from_agent login with the new TicketError::NotChecked before it looks at anything else, so a ticket still follows only a check of this process's own table. A front end out of process mints no tickets: the JMAP bridge, the one front end that mints them, stays in the daemon (decision mimid-1wgh.269, D9).\n\nWhy C: the invariant is kept where it is enforced (mint_ticket), not by who can call a constructor; the trait and IRC's session code stay one type; the cost is one bool per Login and one refusal path, tested (credentials.rs unit test: a from_agent login is refused a ticket even for an active credential id).\n\nCode: crates/mimid-agent-store/src/credentials.rs (Login, mint_ticket), credentials/tickets.rs (TicketError::NotChecked); crates/mimid-frontend-client/src/api.rs (Authenticator for Client).\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T18:07:05.83471157Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T18:07:05.83471157Z",
+  "updated_at": "2026-12-04T21:21:00.920574152Z",
+  "closed_at": "2026-12-04T21:21:00.920574152Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "labels": [
-    "agent",
-    "human"
+    "agent"
   ],
   "dependencies": [
     {
