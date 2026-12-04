@@ -120,12 +120,14 @@ async fn two_daemons_chat_over_http() {
     // Spelled out rather than taken from `CAPABILITIES`, so that adding a
     // capability has to be meant. RFC 8887's is the WebSocket at
     // /jmap/ws; the agent's own is its AppPassword methods (bead
-    // mimid-e13m.6).
+    // mimid-e13m.6); chat:push is draft-atwood-jmap-chat-push-00's, with
+    // `[jmap] webpush` on by default.
     assert_eq!(
         capabilities,
         [
             "tag:reviewcommit.com,2026:mimid:app-passwords",
             "urn:ietf:params:jmap:chat",
+            "urn:ietf:params:jmap:chat:push",
             "urn:ietf:params:jmap:core",
             "urn:ietf:params:jmap:websocket"
         ]
