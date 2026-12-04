@@ -168,8 +168,12 @@
 //! (docs/design/self-room.md; decision mimid-1wgh.237). It is false by
 //! default while the feature is built. Off, no self room is made or
 //! joined; one this device is already in stays hidden from every front
-//! end and its messages are dropped (decision mimid-1wgh.245). A change
-//! needs a restart.
+//! end and its messages are dropped (decision mimid-1wgh.245). The
+//! first time it is on and the device is in a self room, the device
+//! sends the blocks and contact names it already holds, and, with
+//! `share_reads`, its read positions; never an unblock or a forget
+//! (docs/design/self-room.md §9; decisions mimid-1wgh.238,
+//! mimid-1wgh.255). A change needs a restart.
 //!
 //! `[self_room] share_reads` has this device send what the user has read
 //! to their other devices through the self room, and take what they

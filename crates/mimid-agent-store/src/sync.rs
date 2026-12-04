@@ -402,6 +402,10 @@ impl Store {
             // A self room made or joined in this pass lets user actions
             // queue their ops from now on.
             self.note_self_room(&agent);
+            // This device's first self room: what it held before goes
+            // in, read before this round applies anything that came
+            // (crate::self_state::migrate; decision mimid-1wgh.255).
+            self.migrate_to_self_room(&agent);
             self.fill_roles(&agent);
             self.reconcile_rooms(&agent, &mut changes);
             let mut committers = bans::Committers::default();

@@ -676,6 +676,20 @@ pub enum NoticeKind {
     /// ([`crate::self_state::apply`]; decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
     /// INVENTED, NOT FROM SPEC.
     SelfStateFull,
+    /// A contact name this device gave and sent into the self room when
+    /// it migrated was replaced by another device's name for the same
+    /// contact (docs/design/self-room.md §9; [`crate::self_state::migrate`];
+    /// decisions mimid-1wgh.238, mimid-1wgh.256). INVENTED, NOT FROM
+    /// SPEC.
+    #[serde(rename_all = "camelCase")]
+    NameReplaced {
+        /// The contact's user URI, normalized.
+        user: String,
+        /// The name this device gave, which lost.
+        replaced: String,
+        /// The name that replaced it.
+        by: String,
+    },
 }
 
 /// What a change named by [`NoticeKind::ChangeRefused`] was.
@@ -724,7 +738,8 @@ impl NoticeKind {
             | Self::VerificationChanged { .. }
             | Self::CommandAnswer
             | Self::OwnIdentityChanged { .. }
-            | Self::SelfStateFull => true,
+            | Self::SelfStateFull
+            | Self::NameReplaced { .. } => true,
         }
     }
 }

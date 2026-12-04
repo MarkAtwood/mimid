@@ -17,8 +17,8 @@
 //! An op is queued only while `[self_room] enabled` is on and the device
 //! is in a self room (`Agent::self_room`), as the store last saw at
 //! [`Store::new`] or a sync round ([`Store::self_room_live`]). A change
-//! made before the device has a self room is not sent; migrating it is
-//! plan step 11 (bead mimid-7n7n.23.11).
+//! made before the device has a self room is not sent here; the device's
+//! migration sends what it holds then ([`crate::self_state::migrate`]).
 //!
 //! A self-state op received from the self room is applied through the
 //! `*_here` halves of the same actions ([`crate::self_state::apply`]),
@@ -55,6 +55,10 @@ use crate::sync::SyncReport;
 pub struct QueuedSelfState {
     /// The encoded `SelfState` (§6.2), in lowercase hex.
     pub body: String,
+    /// A message of this device's migration ([`super::migrate`]), whose
+    /// MessageId is noted when sent, so that its echo is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub migration: bool,
 }
 
 /// The read op for `position`, read at `read_at` (§2.1, §5.2): its room
@@ -119,6 +123,7 @@ impl Store {
         };
         self.state().self_state_queue.push(QueuedSelfState {
             body: crate::blobs::hex(&body),
+            migration: false,
         });
         self.want_sync();
     }
@@ -175,7 +180,12 @@ impl Store {
                 }
             };
             match agent.send_content(&room, &content).await {
-                Ok(_) | Err(AgentError::Queued { .. }) => {}
+                Ok(mimid_agent_core::Sent { message_id, .. })
+                | Err(AgentError::Queued { message_id, .. }) => {
+                    if next.migration {
+                        self.migration_sent(&message_id);
+                    }
+                }
                 // protocol-07 §5.4: the room moved on since this device
                 // last read it. Encrypted again at the next sync, after
                 // its delivery (mimid_live::code::EPOCH_TOO_OLD).

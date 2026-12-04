@@ -28,6 +28,11 @@
 //!   mimid-1wgh.225).
 //! - An unknown op changes nothing here (§5.5).
 //!
+//! A contact entry from another device that replaces a name this device
+//! migrated raises the account-level notice of
+//! [`crate::notice::name_replaced_notice`], once
+//! ([`super::migrate`]; decision mimid-1wgh.256).
+//!
 //! A merge that refused a new key because the table is full raises the
 //! account-level notice of [`crate::notice::self_state_full_notice`]
 //! (decisions mimid-1wgh.242 item 6, mimid-1wgh.247).
@@ -79,10 +84,19 @@ impl Store {
         for entry in last {
             match &entry.entry {
                 Op::Block(block) => self.apply_block(&block.user, block.blocked),
-                Op::Contact(contact) if contact.present => {
-                    self.apply_contact(&contact.user, contact.name.clone());
+                Op::Contact(contact) => {
+                    // Whether a name this device migrated lost to it, read
+                    // before the record changes (decision mimid-1wgh.256).
+                    let lost = self.contact_merged(contact, entry.version());
+                    if contact.present {
+                        self.apply_contact(&contact.user, contact.name.clone());
+                    } else {
+                        self.apply_forget(&contact.user);
+                    }
+                    if let Some(lost) = lost {
+                        self.name_lost_notice(lost);
+                    }
                 }
-                Op::Contact(contact) => self.apply_forget(&contact.user),
                 // Decisions mimid-1wgh.226, mimid-1wgh.254 item 1: with
                 // reads not shared, no read op is applied.
                 Op::Read(read) if self.share_reads() => self.apply_read(read),

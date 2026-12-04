@@ -222,6 +222,7 @@ impl Store {
         for body in messages {
             state.self_state_queue.push(QueuedSelfState {
                 body: crate::blobs::hex(&body),
+                migration: false,
             });
         }
         drop(state);

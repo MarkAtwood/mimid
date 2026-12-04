@@ -102,6 +102,10 @@ pub struct State {
     /// The reads this device holds for the self room until they are due
     /// ([`crate::self_state::read_timer`]; bead mimid-7n7n.23.9).
     pub pending_reads: crate::self_state::read_timer::PendingReads,
+    /// Whether this device has sent what it held into its first self
+    /// room, and the names it sent that may yet lose
+    /// ([`crate::self_state::migrate`]; bead mimid-7n7n.23.11).
+    pub self_room_migration: crate::self_state::migrate::Migration,
     /// The indexes over the records.
     indexes: Indexes,
 }
