@@ -232,6 +232,9 @@ const SELF_STATE_QUEUE: &str = "selfStateQueue";
 /// [`State::forgotten_blocks`], written only when there are any
 /// (decision mimid-1wgh.251). A database without it has none.
 const FORGOTTEN_BLOCKS: &str = "forgottenBlocks";
+/// [`State::self_room_watch`], written only when it holds anything (bead
+/// mimid-7n7n.23.8). A database without it knows no self room's leaves.
+const SELF_ROOM_WATCH: &str = "selfRoomWatch";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +308,14 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             FORGOTTEN_BLOCKS.to_owned(),
             vec![],
             json(&state.forgotten_blocks)?,
+        );
+    }
+    if state.self_room_watch != crate::self_state::snapshot::SnapshotWatch::default() {
+        put(
+            "meta",
+            SELF_ROOM_WATCH.to_owned(),
+            vec![],
+            json(&state.self_room_watch)?,
         );
     }
     for r in state.rooms.values() {
@@ -556,6 +567,9 @@ impl Database {
         }
         if let Some(row) = meta.get(FORGOTTEN_BLOCKS) {
             state.forgotten_blocks = from_json("meta", FORGOTTEN_BLOCKS, &row.record)?;
+        }
+        if let Some(row) = meta.get(SELF_ROOM_WATCH) {
+            state.self_room_watch = from_json("meta", SELF_ROOM_WATCH, &row.record)?;
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

@@ -4384,11 +4384,97 @@ impl Agent {
 
     /// The user's self room on this device: of [`Agent::self_rooms`], the
     /// one with the smallest URI compared as octets (self-room.md §4.3;
-    /// decision mimid-1wgh.232), or `None` if this device is in none.
-    // TODO(mimid-7n7n.23.8): the other self room is merged into this one
-    // and left (§4.3); until then it stays, hidden, beside it.
+    /// decision mimid-1wgh.232), or `None` if this device is in none. The
+    /// others are folded into it and left by the store's sync
+    /// ([`Agent::abandon_self_room`]; bead mimid-7n7n.23.8).
     pub fn self_room(&self) -> Option<String> {
         self.self_rooms().into_iter().next()
+    }
+
+    /// Leaves `room`, a self room of this user's that is not
+    /// [`Agent::self_room`], as self-room.md §4.3 says a device leaves
+    /// the losing one of two: its group state is deleted at once and the
+    /// room is `Left`, its Chat's acceptance is cleared by the next
+    /// [`Agent::join_own_rooms`] (`SetChatAccepted` false, as for every
+    /// room left), and its Chat is unbound (`Unbind`,
+    /// binary-live-stream.md §8.7; one the server does not answer for is
+    /// sent again by the next [`Agent::receive`]). No Commit is sent:
+    /// every device of the user leaves the room the same way, and none is
+    /// left in it to process one (decision mimid-1wgh.250 item 6). The
+    /// caller sends the snapshot that carries this device's state into the
+    /// kept room first.
+    ///
+    /// Returns `false`, and changes nothing, while the outbox holds
+    /// something for `room`: what is in flight there is finished first.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`] if `room` is not active,
+    /// [`AgentError::Invalid`] if it is not a self room or is the kept
+    /// one, the errors of reading the outbox, and [`AgentError::State`]
+    /// if the state cannot be saved.
+    pub async fn abandon_self_room(&mut self, room: &str) -> Result<bool, AgentError> {
+        if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Err(AgentError::NoSuchRoom(room.to_owned()));
+        }
+        if !self.is_self_room(room)? || self.self_room().as_deref() == Some(room) {
+            return Err(AgentError::Invalid(format!(
+                "{room} is not a self room this device may leave"
+            )));
+        }
+        let busy = outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.room == room);
+        if busy {
+            return Ok(false);
+        }
+        self.in_transaction(|agent| {
+            agent.finish_leaving(room);
+            if !agent.state.unbind.iter().any(|r| r == room) {
+                agent.state.unbind.push(room.to_owned());
+            }
+            Ok(())
+        })?;
+        tracing::info!(
+            name: "self_room_abandoned",
+            room_id = room,
+            "left the user's other self room for the one with the smaller URI"
+        );
+        self.send_unbinds().await?;
+        Ok(true)
+    }
+
+    /// The HPKE encryption keys of the leaves of an active room other than
+    /// this device's own (RFC 9420 §7.2). A key not seen before is a leaf
+    /// that joined, rejoined or was updated since; the store's self room
+    /// snapshots go by it (docs/design/self-room.md §4.5; decision
+    /// mimid-1wgh.250 item 1).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn other_leaf_encryption_keys(&self, room: &str) -> Result<Vec<Vec<u8>>, AgentError> {
+        let member = self.member(room)?;
+        let own = member.own_leaf_index();
+        Ok(member
+            .member_encryption_keys()
+            .into_iter()
+            .filter(|(leaf, _)| *leaf != own)
+            .map(|(_, key)| key)
+            .collect())
+    }
+
+    /// The provider's `messageRetention`, seconds, as its hello in this
+    /// run said, or `None` (binary-live-stream.md §4.2).
+    pub fn message_retention(&self) -> Option<u64> {
+        self.provider.message_retention()
+    }
+
+    /// The provider's `maxMlsObjectSize`, octets, as its hello in this run
+    /// said, or `None` (binary-live-stream.md §3.5).
+    pub fn max_mls_object_size(&self) -> Option<u64> {
+        self.provider.max_mls_object_size()
     }
 
     /// Whether this device makes and joins its user's self room

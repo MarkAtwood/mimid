@@ -11,7 +11,9 @@
 //!   the outcome to the caller's [`AfterSync`] hook, if any, and tops the
 //!   KeyPackages up ([`Store::top_up_key_packages`]): it lists them only
 //!   when the provider's notice says they changed or the last top-up
-//!   ended short, and publishes without the agent's lock. Between the
+//!   ended short, and publishes without the agent's lock. A self-room
+//!   snapshot that falls due before the next turn wakes it at its
+//!   deadline ([`Store::snapshot_wait`]; [`crate::self_state::snapshot`]). Between the
 //!   two hooks, when the provider has become unreachable or reachable
 //!   again by the sync's outcome, it tells the user with one notice
 //!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
@@ -482,9 +484,14 @@ async fn sync_loop(
             hook.after_sync(&store, outcome.as_ref()).await;
         }
         store.top_up_key_packages(key_packages).await;
+        // A self-room snapshot due sooner than the next turn is sent by
+        // the sync at its deadline (crate::self_state::snapshot).
+        let wait = store
+            .snapshot_wait()
+            .map_or(interval, |due| due.min(interval));
         tokio::select! {
             () = stopped(&mut stop) => return,
-            () = tokio::time::sleep(interval) => {}
+            () = tokio::time::sleep(wait) => {}
             () = sync_now.notified() => {}
         }
     }

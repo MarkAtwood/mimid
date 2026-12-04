@@ -1,0 +1,26 @@
+{
+  "id": "mimid-7n7n.23.14",
+  "title": "Self room: pause sending while a leaf without the user's SCID is present (decision mimid-1wgh.249 A)",
+  "description": "Per mimid-1wgh.249 (Mark 2026-12-03, A). In the step-7 send path (each sync round sends State::self_state_queue into Agent::self_room), skip sending while any leaf of the self room fails self_room::leaf_may_write under did:webvh; ops stay queued and go when the leaf leaves or presents the SCID. Snapshots (step 8) pause the same way. Update the OwnIdentityChanged notice text to say syncing to this account's other devices is paused until the device is removed. Regression tests first (fail before): with a ghost Basic leaf present a block is queued but not sent; after forget-device removes it, the queued op is sent and applied on the other real device. Do not touch until self-room step 8 (mimid-7n7n.23.8) is merged: it shares runner.rs and the send path.",
+  "status": "in_progress",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T00:09:58.767484605Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T00:33:16.820083954Z",
+  "started_at": "2026-12-04T00:33:16.820083954Z",
+  "lease_expires_at": "2026-12-04T00:38:16.820083954Z",
+  "heartbeat_at": "2026-12-04T00:33:16.820083954Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23.14",
+      "depends_on_id": "mimid-7n7n.23",
+      "type": "parent-child",
+      "created_at": "2026-12-04T00:09:58.81511712Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

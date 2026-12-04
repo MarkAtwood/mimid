@@ -205,7 +205,11 @@ impl Store {
 /// in `room` (self-room.md §6.2): one part of the self-state media type,
 /// disposition `unspecified`, no language, `expires`, `inReplyTo` or
 /// topic, and a random salt (§3.3).
-fn self_state_content(me: &str, room: &str, body: Vec<u8>) -> Result<MimiContent, AgentError> {
+pub(crate) fn self_state_content(
+    me: &str,
+    room: &str,
+    body: Vec<u8>,
+) -> Result<MimiContent, AgentError> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt)
         .map_err(|_| AgentError::Invalid("no randomness for the salt".to_owned()))?;
