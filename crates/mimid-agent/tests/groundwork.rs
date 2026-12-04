@@ -19,10 +19,10 @@ use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
 use serde_json::{Value, json};
 
-const ALICE_NICK: &str = "alice-a";
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const BOB_NICK: &str = "bob-a";
-const BOB_MASK: &str = "bob-a!bob@a.example";
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const BOB_NICK: &str = "bob-a-s5ov";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
 
 /// The caps a full client asks for.
 const ALL_CAPS: [&str; 3] = ["message-tags", "server-time", "echo-message"];
@@ -312,7 +312,7 @@ const ON_BEHALF_OF: [u8; 36] = [
 
 /// Oracle: docs/design/marmot-bridge.md §3.2 ("only as 'Bob (via
 /// marmot-bridge)', never as a sender in its own right") and
-/// docs/design/agent-frontends.md §7.28: IRC shows `Bob (via bob-a):`
+/// docs/design/agent-frontends.md §7.28: IRC shows `Bob (via bob-a-s5ov):`
 /// unless the text starts with the name; JMAP carries the entry in
 /// `mimid.invalid:onBehalfOf`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

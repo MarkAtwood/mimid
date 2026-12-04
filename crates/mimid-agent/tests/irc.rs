@@ -30,10 +30,10 @@ const SERVER: &str = "mimid.invalid";
 
 /// alice's and bob's nicks and hostmasks: `<local>-<label>`, the own
 /// provider included (§7.3).
-const ALICE_NICK: &str = "alice-a";
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const BOB_NICK: &str = "bob-a";
-const BOB_MASK: &str = "bob-a!bob@a.example";
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const BOB_NICK: &str = "bob-a-s5ov";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
 
 /// How many round trips of another connection a held PING is given to
 /// show itself, in `a_ping_is_answered_once_the_agent_is_free`. Each is
@@ -461,7 +461,7 @@ async fn registration_queries_and_refusals() {
     irc.send("NOTICE nobody-x :hi").await;
     irc.send("NOTICE #nowhere :hi").await;
     irc.send("NOTICE").await;
-    irc.send("NOTICE bob-a").await;
+    irc.send("NOTICE bob-a-s5ov").await;
     irc.send("NOTICE *mimid :help").await;
     irc.send("NOTICE mimid :help").await;
     let answers = irc.sync().await;
@@ -517,7 +517,7 @@ async fn registration_queries_and_refusals() {
     // mimid-1wgh.143).
     irc.send("WHOWAS").await;
     irc.send(&format!("WHOWAS {ALICE_NICK} 2")).await;
-    irc.send("WHOWAS ALICE-A").await;
+    irc.send("WHOWAS ALICE-A-CR3P").await;
     irc.send("WHOWAS nobody-x").await;
     // The service is not a MIMI user, and one nick is read, not a list.
     irc.send("WHOWAS *mimid").await;
@@ -550,7 +550,7 @@ async fn registration_queries_and_refusals() {
         "{}",
         answers[2].raw
     );
-    // `WHOWAS ALICE-A` is answered under the nick as the daemon gave it.
+    // `WHOWAS ALICE-A-CR3P` is answered under the nick as the daemon gave it.
     assert_eq!(answers[4].params[1], ALICE_NICK);
     // 406 names the nick as the client spelled it.
     assert_eq!(
@@ -1997,17 +1997,17 @@ async fn list_and_who_take_their_parameters() {
         .map(|m| m.params[5].as_str())
         .collect();
     nicks.sort_unstable();
-    assert_eq!(nicks, ["*mimid", ALICE_NICK, "bob-far"], "{said:#?}");
+    assert_eq!(nicks, ["*mimid", ALICE_NICK, "bob-far-rtt7"], "{said:#?}");
     assert_eq!(numerics(&said, "315").len(), 1, "{said:#?}");
 
     // A mask over nicks, and one that matches nobody.
     for (line, want) in [
-        ("WHO bob*", vec!["bob-far"]),
-        ("WHO *-far", vec!["bob-far"]),
+        ("WHO bob*", vec!["bob-far-rtt7"]),
+        ("WHO *-far-*", vec!["bob-far-rtt7"]),
         ("WHO ali*", vec![ALICE_NICK]),
         ("WHO ?mim?d", vec!["*mimid"]),
         ("WHO mim?d", vec![]),
-        ("WHO ?ob-far", vec!["bob-far"]),
+        ("WHO ?ob-far-????", vec!["bob-far-rtt7"]),
         ("WHO zoe*", vec![]),
     ] {
         a.send(line).await;
@@ -2027,7 +2027,7 @@ async fn list_and_who_take_their_parameters() {
         .iter()
         .map(|m| m.params[5].as_str())
         .collect();
-    assert_eq!(got, ["bob-far"], "{said:#?}");
+    assert_eq!(got, ["bob-far-rtt7"], "{said:#?}");
 
     // An exact nick and a channel still answer as they did.
     a.send("WHO #ops").await;
@@ -2143,7 +2143,7 @@ async fn a_metadata_subscriber_is_told_when_a_key_changes() {
     let told = within_a_few(&mut a, "the notification", |m| m.command == "METADATA").await;
     assert_eq!(
         told.params,
-        ["bob-far", "display-name", "*", "Bob Two"],
+        ["bob-far-rtt7", "display-name", "*", "Bob Two"],
         "{}",
         told.raw
     );
@@ -2168,7 +2168,7 @@ async fn a_metadata_subscriber_is_told_when_a_key_changes() {
     let cleared = within_a_few(&mut a, "the clearing", |m| m.command == "METADATA").await;
     assert_eq!(
         cleared.params,
-        ["bob-far", "display-name", "*", ""],
+        ["bob-far-rtt7", "display-name", "*", ""],
         "{}",
         cleared.raw
     );
@@ -2188,13 +2188,13 @@ async fn a_metadata_subscriber_is_told_when_a_key_changes() {
 
     // WHOIS carries the keys that are set, to a client with the
     // capability: 760 beside 320's DID line, not instead of it.
-    a.send("WHOIS bob-far").await;
+    a.send("WHOIS bob-far-rtt7").await;
     let said = a.sync().await;
     let keys = numerics(&said, "760");
     assert_eq!(keys.len(), 1, "{said:#?}");
     assert_eq!(
         keys[0].params,
-        [ALICE_NICK, "bob-far", "display-name", "*", "Bob Three"],
+        [ALICE_NICK, "bob-far-rtt7", "display-name", "*", "Bob Three"],
         "{}",
         keys[0].raw
     );
@@ -2297,7 +2297,7 @@ async fn display_name_carries_the_name_irc_had_to_mangle() {
     );
     let nick = replies[0].params[1].clone();
     assert_eq!(
-        nick, "bob-far",
+        nick, "bob-far-rtt7",
         "the nick carries no name: {}",
         replies[0].raw
     );
@@ -3426,8 +3426,8 @@ async fn monitor_answers_the_list_and_its_bound() {
         ("MONITOR + a-nick b-nick", "b-nick", "Too many parameters"),
         ("MONITOR L extra", "extra", "Too many parameters"),
         (
-            "MONITOR + bob-a!bob@a.example",
-            "bob-a!bob@a.example",
+            "MONITOR + bob-a-s5ov!bob@a.example",
+            "bob-a-s5ov!bob@a.example",
             "Target is not a nick here",
         ),
         ("MONITOR + 9bob", "9bob", "Target is not a nick here"),

@@ -29,6 +29,14 @@ iri-string = { version = "=0.7.14", default-features = false, features = ["alloc
 # Tests only: Unicode normalization forms for the Unicode stress tests (bead
 # mimid-1wgh.54); the version already in the lockfile.
 unicode-normalization = "=0.1.26"
+# The Public Suffix List, compiled into the crate (no build script, no
+# network): the label of a remote IRC nick (decision mimid-1wgh.285).
+# Exact pin, because the list is the version: 2.1.259 (published
+# 2026-11-20, addr-rs/psl commit 77c1f99a, the newest at least two weeks
+# old when pinned) carries a data/rules.txt of SHA-256
+# 47955ddbd523518837878087119ac55d152cb4a570b8fe9b6f79d1da1eb00901.
+# A later list changes only nicks given after the upgrade.
+psl = "=2.1.259"
 
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"

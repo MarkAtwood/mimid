@@ -12,9 +12,11 @@
 //! other in NAMES, WHO and WHOIS; one PARTs and the other sees it.
 //!
 //! Oracles: docs/design/agent-frontends.md §4 "Names" and §7.3 (every
-//! nick is `<local>-<label>`, the label the first DNS label of the
-//! user's domain: `alice-a`, `bob-b`; the hostmask names the provider
-//! domain), §7.1 (JOIN hosts on the user's own provider, PART leaves),
+//! nick is `<local>-<label>-<hash>`, the label the one left of the
+//! domain's public suffix, here the first of `a.example` and
+//! `b.example`, and the hash from Python's `hashlib` over the URI:
+//! `alice-a-cr3p`, `bob-b-2ugo`, decision mimid-1wgh.285; the hostmask
+//! names the provider domain), §7.1 (JOIN hosts on the user's own provider, PART leaves),
 //! §7.5 (pending invite, `allow`); the exact text each side sent; the
 //! `senderMsgId` a JMAP client of alice's daemon reads.
 
@@ -33,10 +35,10 @@ const SERVER: &str = "mimid.invalid";
 
 /// The nicks and hostmasks, the same on either side: `<local>-<label>`
 /// with the label `a` for a.example and `b` for b.example (§7.3).
-const ALICE_NICK: &str = "alice-a";
-const ALICE_MASK: &str = "alice-a!alice@a.example";
-const BOB_NICK: &str = "bob-b";
-const BOB_MASK: &str = "bob-b!bob@b.example";
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+const BOB_NICK: &str = "bob-b-2ugo";
+const BOB_MASK: &str = "bob-b-2ugo!bob@b.example";
 
 /// `user`'s daemon on `server` with `[irc]` on a free loopback port.
 fn with_irc(server: &Server, user: &'static str, dir: &std::path::Path, invites: &str) -> Config {
@@ -125,7 +127,9 @@ async fn both_listed(irc: &mut Irc, own: &str, channel: &str, host: &str, guest:
             .clone()
     };
     for (nick, flags) in [(host, "H@"), (guest, "H")] {
-        let (local, label) = nick.split_once('-').unwrap();
+        // `<local>-<label>-<hash>` (decision mimid-1wgh.285).
+        let (local, rest) = nick.split_once('-').unwrap();
+        let (label, _hash) = rest.split_once('-').unwrap();
         let domain = format!("{label}.example");
         let uri = format!("mimi://{domain}/u/{local}");
         assert_eq!(
@@ -145,7 +149,8 @@ async fn both_listed(irc: &mut Irc, own: &str, channel: &str, host: &str, guest:
 
     let other = if own == host { guest } else { host };
     let whois = ask(irc, &format!("WHOIS {other}")).await;
-    let (local, label) = other.split_once('-').unwrap();
+    let (local, rest) = other.split_once('-').unwrap();
+    let (label, _hash) = rest.split_once('-').unwrap();
     let domain = format!("{label}.example");
     assert_eq!(whois[0].command, "311", "{whois:#?}");
     assert_eq!(

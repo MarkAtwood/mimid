@@ -23,6 +23,8 @@ base64 = "=0.22.1"
 # commands (identity.rs); the binding a device record holds.
 mimid-agent-core = { path = "../mimid-agent-core" }
 mimid-agent-store = { path = "../mimid-agent-store" }
+# The registrable label of a nick's domain (decision mimid-1wgh.285).
+psl.workspace = true
 # Names kept in a record's ext["irc"].
 serde_json.workspace = true
 # The 4-character suffix of a colliding nick or channel name.

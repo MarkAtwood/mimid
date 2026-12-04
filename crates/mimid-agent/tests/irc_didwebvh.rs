@@ -201,7 +201,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     assert_eq!(
         keys[0].params,
         [
-            "alice-a".to_owned(),
+            "alice-a-cr3p".to_owned(),
             nick.clone(),
             "identity".to_owned(),
             "*".to_owned(),
@@ -222,7 +222,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
     assert_eq!(
         value.params,
         [
-            "alice-a".to_owned(),
+            "alice-a-cr3p".to_owned(),
             nick.clone(),
             "identity".to_owned(),
             "*".to_owned(),
@@ -266,7 +266,7 @@ async fn a_dids_lines_are_what_irc_shows_of_a_verified_user() {
 
     // WHOIS of her own nick says the DID and that it was verified, where
     // it used to say there was none.
-    a.send("WHOIS alice-a").await;
+    a.send("WHOIS alice-a-cr3p").await;
     let said = a.sync().await;
     let hers: Vec<&str> = said
         .iter()

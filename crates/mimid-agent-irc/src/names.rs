@@ -4,13 +4,24 @@
 //!
 //! - **Casemapping**: `CASEMAPPING=ascii`; [`fold`] folds exactly A-Z.
 //! - **Nicks**: from the user URI `mimi://<domain>/u/<local>`, never from
-//!   a display name: `<local>-<label>`, the label being the domain's
-//!   first DNS label, for every user, the user's own provider included
-//!   (§7.3). Characters outside `[A-Za-z0-9_-]` become `_`, and a nick
-//!   starting with a digit or `-` gets a `_` in front. The user's own nick
-//!   is reserved first, then the service nick [`SERVICE_NICK`]. On a
-//!   collision, or past [`NICKLEN`], the nick is cut and `-` and 4 base32
-//!   characters of SHA-256 of the URI are appended.
+//!   a display name: `<local>-<label>-<hash>` for every user, the user's
+//!   own provider and the user themself included (§7.3; decision
+//!   mimid-1wgh.285). The label is the DNS label just left of the
+//!   domain's public suffix, in lowercase (`registrable_label` has the
+//!   fallbacks); the hash is `-` and 4 base32 characters of SHA-256 of
+//!   the URI. Characters outside `[A-Za-z0-9_-]` become `_`, and a local
+//!   part starting with a digit or `-` gets a `_` in front. Past
+//!   [`NICKLEN`] the local part is cut first, then the label, each to one
+//!   character at the least, and never the hash. The user's own nick is
+//!   reserved first, then the service nick [`SERVICE_NICK`]; a nick that
+//!   is still taken is made again with the URI hashed with `#1`, `#2`
+//!   and so on.
+//! - **The suffix list** is the Public Suffix List the `psl` crate
+//!   compiles in, private section included, at the version the
+//!   workspace pins (2.1.259). A nick once given is kept in its record,
+//!   so a later list changes only nicks given after the upgrade; so did
+//!   the change from `<local>-<label>` to this form, and the user's own
+//!   kept nick is read back too ([`Names::load`]).
 //! - **The service nick** is `*mimid` (decision mimid-1wgh.224). No nick
 //!   made here or read back from a record can hold a `*`, so no person
 //!   is ever given it; `mimid` is an ordinary nick. A target is checked
@@ -62,7 +73,15 @@
 //! - A second one-to-one room with a user stays a channel until the next
 //!   start if the first one stops being active while the daemon runs;
 //!   then it is the query (decision mimid-1wgh.199).
-//! - Non-Latin room names come out as ids.
+//! - Non-Latin room names come out as ids, and a non-ASCII DNS label in
+//!   a nick as `_`s: `bob-__-sy3v` for a user on `www.食狮.中国`. The
+//!   label is found in the suffix list either way, the list holding both
+//!   the Unicode and the punycode form of a rule.
+//! - The suffix list is frozen at the `psl` version pinned; a suffix
+//!   added later is not one here until the pin moves, and moving it
+//!   changes only nicks given after that. Users with nicks from before
+//!   decision mimid-1wgh.285 keep `<local>-<label>`, so both forms are
+//!   seen side by side.
 //! - The name held for a room whose invite was accepted is given up only
 //!   when the room arrives; if the room never does, the name stays held
 //!   until the daemon restarts.
@@ -399,16 +418,74 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..text.len().min(max)]
 }
 
-/// The nick `uri` would get with nothing taken, and its hostmask parts.
-fn base_identity(uri: &str) -> (String, String, String) {
-    let (domain, local) = parse_user_uri(uri).unwrap_or(("unknown.invalid", "user"));
-    let label = domain.split('.').next().unwrap_or(domain);
-    let mut nick = format!("{}-{}", nick_part(local), nick_part(label));
-    if nick.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
-        nick.insert(0, '_');
+/// The label of `domain` a nick carries (decision mimid-1wgh.285): the
+/// DNS label just left of its public suffix under the Public Suffix List
+/// the `psl` crate embeds, private section included, in lowercase, so
+/// `foo.example.com` and `example.co.uk` both give `example` and
+/// `user.github.io` gives `user`.
+///
+/// The first label instead where there is no label left of a suffix to
+/// take: the domain is itself a public suffix (`co.uk` gives `co`), is a
+/// single label, or is an IP literal (`192.0.2.1` gives `192`, a
+/// bracketed IPv6 literal the whole bracket). A `:<port>` and a trailing
+/// `.` are not part of the name looked up. A top-level domain the list
+/// does not know is a suffix of one label by the list's default rule
+/// `*`, so `a.example` gives `a` and `b.a.example` gives `a`.
+fn registrable_label(domain: &str) -> String {
+    let host = match domain.strip_prefix('[') {
+        // An IPv6 literal: the bracket and what is in it, port dropped.
+        Some(rest) => {
+            return rest
+                .split_once(']')
+                .map_or_else(|| domain.to_owned(), |(inner, _)| format!("[{inner}]"));
+        }
+        None => domain.split_once(':').map_or(domain, |(host, _)| host),
+    };
+    let host = host.strip_suffix('.').unwrap_or(host).to_lowercase();
+    let first = host.split('.').next().unwrap_or(&host).to_owned();
+    if !host.contains('.') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return first;
     }
+    match psl::suffix(host.as_bytes()) {
+        Some(suffix) if suffix.as_bytes().len() < host.len() => {
+            let left = &host[..host.len() - suffix.as_bytes().len() - 1];
+            left.rsplit('.').next().unwrap_or(left).to_owned()
+        }
+        _ => first,
+    }
+}
+
+/// The nick `uri` is given on attempt `n`: `<local>-<label>-<hash>`
+/// (decision mimid-1wgh.285), the label from [`registrable_label`] and
+/// the hash [`suffix`] of the URI and attempt `n`, so a nick another URI
+/// holds is tried again with `n + 1`.
+///
+/// At most [`NICKLEN`]: past it the local part is cut first and then the
+/// label, each to no fewer than one character, and the hash never. A
+/// local part starting with a digit or `-` gets a `_` in front, which
+/// counts as part of it.
+fn nick_for(uri: &str, n: u32) -> String {
+    let (domain, local) = parse_user_uri(uri).unwrap_or(("unknown.invalid", "user"));
+    let mut local = nick_part(local);
+    if local.is_empty() || local.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+        local.insert(0, '_');
+    }
+    let mut label = nick_part(&registrable_label(domain));
+    if label.is_empty() {
+        label.push('_');
+    }
+    // The room the two parts share: NICKLEN less the `-` between them
+    // and the hash.
+    let room = NICKLEN - SUFFIX_LEN - 1;
+    local.truncate(local.len().min(room.saturating_sub(label.len()).max(1)));
+    label.truncate(room - local.len());
+    format!("{local}-{label}{}", suffix(uri, n))
+}
+
+/// The `<user>` and `<host>` of `uri`'s hostmask.
+fn hostmask_parts(uri: &str) -> (String, String) {
+    let (domain, local) = parse_user_uri(uri).unwrap_or(("unknown.invalid", "user"));
     (
-        nick,
         cut(&nick_part(local), MAX_USER_PART).to_owned(),
         cut(&host_part(domain), MAX_HOST_PART).to_owned(),
     )
@@ -424,7 +501,7 @@ pub fn identity_under(uri: &str, nick: &str) -> Identity {
 
 /// How IRC shows `uri` under the nick it already has.
 fn identity_with_nick(uri: &str, nick: String) -> Identity {
-    let (_, user, host) = base_identity(uri);
+    let (user, host) = hostmask_parts(uri);
     Identity {
         uri: uri.to_owned(),
         nick,
@@ -531,10 +608,11 @@ impl Names {
     /// service nick reserved, before any other.
     #[must_use]
     pub fn new(own_uri: &str) -> Self {
-        let (mut nick, user, host) = base_identity(own_uri);
-        if nick.len() > NICKLEN || is_service_nick(&nick) {
-            nick = format!("{}{}", cut(&nick, NICKLEN - SUFFIX_LEN), suffix(own_uri, 0));
-        }
+        // The rule for anyone (§7.3), with nothing taken yet; no nick made
+        // here holds a `*`, so it is never the service nick. A nick kept
+        // in the user's own record replaces it in `load`.
+        let nick = nick_for(own_uri, 0);
+        let (user, host) = hostmask_parts(own_uri);
         let mut names = Self {
             own: Identity {
                 uri: own_uri.to_owned(),
@@ -587,6 +665,26 @@ impl Names {
             .filter(|key| second_direct(state, key).is_some())
             .cloned()
             .collect();
+        // The user's own nick first, as `new` reserved it first: one kept
+        // in their own record stands, so a nick rule changed since it was
+        // given changes nobody's nick, the user's included (decision
+        // mimid-1wgh.285).
+        let own_kept = state
+            .people
+            .values()
+            .find(|person| person.user == self.own.uri)
+            .and_then(|person| kept(&person.ext, "nick"))
+            .filter(|nick| is_nick(nick) && fold(nick) != fold(&self.own.nick));
+        if let Some(nick) = own_kept
+            && !self.users.contains_key(&fold(&nick))
+        {
+            let made = fold(&self.own.nick);
+            self.users.remove(&made);
+            self.when.remove(&made);
+            self.own.nick.clone_from(&nick);
+            let uri = self.own.uri.clone();
+            self.take_nick(&uri, nick);
+        }
         for person in state.people.values_mut() {
             if let Some(nick) = kept(&person.ext, "nick")
                 && is_nick(&nick)
@@ -625,12 +723,11 @@ impl Names {
         if let Some(nick) = self.nicks.get(uri) {
             return nick.clone();
         }
-        let (base, _, _) = base_identity(uri);
-        let mut nick = base.clone();
         let mut n = 0;
-        while nick.len() > NICKLEN || self.users.contains_key(&fold(&nick)) {
-            nick = format!("{}{}", cut(&base, NICKLEN - SUFFIX_LEN), suffix(uri, n));
+        let mut nick = nick_for(uri, n);
+        while self.users.contains_key(&fold(&nick)) {
             n += 1;
+            nick = nick_for(uri, n);
         }
         self.take_nick(uri, nick.clone());
         nick
@@ -1159,7 +1256,7 @@ mod tests {
             "mimi://a.example/u/a\nb",
             "mimi://a example/u/bob",
             // Not a user URI at all: `Names::identity` copies whatever
-            // it is given into `Identity.uri`, and `base_identity`
+            // it is given into `Identity.uri`, and `hostmask_parts`
             // falls back to `unknown.invalid` without rejecting it.
             "",
             "alice",
@@ -1208,33 +1305,33 @@ mod tests {
         for room in [
             direct("01A", "mimi://a.example/r/first", BOB),
             direct("01B", "mimi://b.example/r/second", BOB),
-            room("01C", "mimi://a.example/r/group", Some("bob-b")),
+            room("01C", "mimi://a.example/r/group", Some("bob-b-2ugo")),
         ] {
             state.rooms.insert(room.key.clone(), room);
         }
         let mut names = Names::new(ME);
         names.load(&mut state);
         assert_eq!(names.channel("01A"), None);
-        assert_eq!(names.channel("01B"), Some("#bob-b"));
+        assert_eq!(names.channel("01B"), Some("#bob-b-2ugo"));
         assert_eq!(second_direct(&state, "01A"), None);
         assert_eq!(second_direct(&state, "01B").as_deref(), Some(BOB));
         assert_eq!(state.rooms["01A"].ext.get(EXT_KEY), None);
         assert_eq!(
             kept(&state.rooms["01B"].ext, "channel").as_deref(),
-            Some("#bob-b")
+            Some("#bob-b-2ugo")
         );
-        // The group named "bob-b" came later in key order and took the
-        // collision suffix.
+        // The group named "bob-b-2ugo" came later in key order and took
+        // the collision suffix.
         let group = names.channel("01C").unwrap().to_owned();
-        assert_ne!(group, "#bob-b");
-        assert!(group.starts_with("#bob-b-"), "{group}");
+        assert_ne!(group, "#bob-b-2ugo");
+        assert!(group.starts_with("#bob-b-2ugo-"), "{group}");
 
         // A restart reads the same names back.
         let before = state.clone();
         let mut again = Names::new(ME);
         again.load(&mut state);
         assert_eq!(again.channel("01A"), None);
-        assert_eq!(again.channel("01B"), Some("#bob-b"));
+        assert_eq!(again.channel("01B"), Some("#bob-b-2ugo"));
         assert_eq!(again.channel("01C"), Some(group.as_str()));
         assert_eq!(state, before);
     }
@@ -1329,55 +1426,60 @@ mod tests {
         assert_eq!(fold("[]\\^{}|~"), "[]\\^{}|~");
         assert_eq!(fold("ÉÀ"), "ÉÀ");
         let mut names = Names::new(ME);
-        assert_eq!(names.user_of("ALICE-A"), Some(ME));
-        assert_eq!(names.user_of("Alice-a"), Some(ME));
+        assert_eq!(names.user_of("ALICE-A-CR3P"), Some(ME));
+        assert_eq!(names.user_of("Alice-a-Cr3p"), Some(ME));
         assert_eq!(fold("*MiMiD"), "*mimid", "a `*` is left as it is");
         assert_eq!(names.user_of("*MIMID"), Some(""));
         assert_eq!(names.user_of("MIMID"), None);
         let bob = names.nick("mimi://a.example/u/Bob");
-        assert_eq!(bob, "Bob-a");
-        // Another case of the same nick is the same nick.
-        let other = names.nick("mimi://a.example/u/bob");
-        assert_eq!(&other[..6], "bob-a-");
-        assert_eq!(other.len(), 10);
+        assert_eq!(bob, "Bob-a-7nwp");
+        assert_eq!(names.user_of("BOB-A-7NWP"), Some("mimi://a.example/u/Bob"));
+        // Another case of the local part is another URI, so another hash
+        // (`a_nick_whose_hash_collides_is_hashed_again` has a nick that
+        // differs only in case).
+        assert_eq!(names.nick("mimi://a.example/u/bob"), "bob-a-s5ov");
     }
 
-    /// Oracle: §7.3: `<local>-<label>` for every user, the own provider
-    /// included; characters outside `[A-Za-z0-9_-]` are `_`.
+    /// Oracle: §7.3: `<local>-<label>-<hash>` for every user, the own
+    /// provider included (decision mimid-1wgh.285); characters outside
+    /// `[A-Za-z0-9_-]` are `_`. The hashes are from Python's `hashlib`.
     #[test]
     fn every_nick_carries_its_provider_label() {
         let mut names = Names::new(ME);
-        assert_eq!(names.own().nick, "alice-a");
-        assert_eq!(names.own().mask(), "alice-a!alice@a.example");
-        assert_eq!(names.nick("mimi://a.example/u/bob"), "bob-a");
-        assert_eq!(names.nick("mimi://evil.example/u/bob"), "bob-evil");
-        assert_eq!(names.nick("mimi://x.y.z/u/j.r%20s"), "j_r_20s-x");
-        assert_eq!(names.nick("mimi://b.example/u/9lives"), "_9lives-b");
-        assert_eq!(names.nick("mimi://b.example/u/zoë"), "zo_-b");
+        assert_eq!(names.own().nick, "alice-a-cr3p");
+        assert_eq!(names.own().mask(), "alice-a-cr3p!alice@a.example");
+        assert_eq!(names.nick("mimi://a.example/u/bob"), "bob-a-s5ov");
+        assert_eq!(names.nick("mimi://evil.example/u/bob"), "bob-evil-cd37");
+        assert_eq!(names.nick("mimi://x.y.z/u/j.r%20s"), "j_r_20s-y-yeoi");
+        assert_eq!(names.nick("mimi://b.example/u/9lives"), "_9lives-b-ybhf");
+        assert_eq!(names.nick("mimi://b.example/u/zoë"), "zo_-b-qamx");
         let id = names.identity("mimi://evil.example/u/bob");
-        assert_eq!(id.mask(), "bob-evil!bob@evil.example");
+        assert_eq!(id.mask(), "bob-evil-cd37!bob@evil.example");
         // Assigned once: the same URI keeps its nick.
-        assert_eq!(names.nick("mimi://evil.example/u/bob"), "bob-evil");
+        assert_eq!(names.nick("mimi://evil.example/u/bob"), "bob-evil-cd37");
     }
 
-    /// Oracle: §4 "Names": the own nick is reserved first, so no remote
-    /// user takes it (tailircd's shadowing); a collision or a nick past
-    /// NICKLEN gets `-` and 4 base32 characters of SHA-256 of the URI.
+    /// Oracle: §4 "Names": every nick ends in `-` and 4 base32
+    /// characters of SHA-256 of the URI (decision mimid-1wgh.285), and a
+    /// nick past NICKLEN is cut before the hash. The cut rule itself is
+    /// in `a_nick_is_local_registrable_label_and_hash`.
     #[test]
     fn collisions_and_long_nicks_get_a_hash_suffix() {
         let mut names = Names::new(ME);
-        // alice on a.example.org: same local part, same first label.
-        let shadow = names.nick("mimi://a.example.org/u/alice");
-        assert_ne!(shadow, "alice-a");
-        assert_eq!(&shadow[..8], "alice-a-");
+        // alice on a.example.org: the label is `example` now, so she no
+        // longer shadows the user's own `alice-a-...`.
+        let other = names.nick("mimi://a.example.org/u/alice");
         assert_eq!(
-            shadow,
-            format!("alice-a{}", suffix("mimi://a.example.org/u/alice", 0))
+            other,
+            format!("alice-example{}", suffix("mimi://a.example.org/u/alice", 0))
         );
         let long_uri = format!("mimi://b.example/u/{}", "x".repeat(40));
         let long = names.nick(&long_uri);
         assert_eq!(long.len(), NICKLEN);
-        assert_eq!(long, format!("{}{}", "x".repeat(25), suffix(&long_uri, 0)));
+        assert_eq!(
+            long,
+            format!("{}-b{}", "x".repeat(23), suffix(&long_uri, 0))
+        );
         // The suffix is 4 characters of the base32 alphabet.
         let s = suffix("anything", 0);
         assert_eq!(s.len(), SUFFIX_LEN);
@@ -1388,7 +1490,7 @@ mod tests {
         );
         // A user named like the service is not the service.
         let mut names = Names::new("mimi://mimid/u/x");
-        assert_eq!(names.own().nick, "x-mimid");
+        assert_eq!(names.own().nick, "x-mimid-ey7k");
         assert_eq!(names.user_of(SERVICE_NICK), Some(""));
         assert!(!is_service_nick(&names.nick("mimi://q/u/mimid")));
     }
@@ -1404,7 +1506,7 @@ mod tests {
         state.insert_person(person);
         let stolen: Person = serde_json::from_value(json!({
             "key": "P2", "user": "mimi://c.example/u/dave", "firstSeen": 0,
-            "ext": {"irc": {"nick": "alice-a"}},
+            "ext": {"irc": {"nick": "alice-a-cr3p"}},
         }))
         .unwrap();
         state.insert_person(stolen);
@@ -1423,17 +1525,17 @@ mod tests {
         let mut names = Names::new(ME);
         names.load(&mut state);
         assert_eq!(names.nick("mimi://b.example/u/carol"), "carol-kept");
-        assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c");
+        assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c-m6lw");
         // dave's record claimed the nick the user themself holds, so he
         // is given another and the one he had goes into his history,
         // with no start because his record was written before it was
         // kept (bead mimid-1wgh.140.8).
         let dave = &state.people["P2"].ext["irc"];
-        assert_eq!(dave["nick"], "dave-c");
+        assert_eq!(dave["nick"], "dave-c-m6lw");
         assert!(dave["since"].is_u64(), "{dave}");
         let had = had(&state.people["P2"]);
         assert_eq!(had.len(), 1, "{had:#?}");
-        assert_eq!(had[0].nick, "alice-a");
+        assert_eq!(had[0].nick, "alice-a-cr3p");
         assert_eq!(had[0].from, None, "his record had no start");
         assert_eq!(names.channel("R1"), Some("#kept"));
         assert_eq!(names.channel("R2"), Some("#lobby"));
@@ -1650,7 +1752,7 @@ mod tests {
         let mut names = Names::new(ME);
         let bob = names.nick("mimi://b.example/u/bob");
         let after = crate::render::now_ms();
-        assert_eq!(bob, "bob-b");
+        assert_eq!(bob, "bob-b-2ugo");
 
         let was = names.whowas(&bob).expect("bob's nick was given");
         assert_eq!(was.who.nick, bob);
@@ -1668,16 +1770,16 @@ mod tests {
         // The user's own nick is answered for, and only ASCII case is
         // folded away.
         assert_eq!(
-            names.whowas("alice-a").map(|w| w.who.uri).as_deref(),
+            names.whowas("alice-a-cr3p").map(|w| w.who.uri).as_deref(),
             Some(ME)
         );
         assert_eq!(
-            names.whowas("ALICE-A").map(|w| w.who.nick).as_deref(),
-            Some("alice-a")
+            names.whowas("ALICE-A-CR3P").map(|w| w.who.nick).as_deref(),
+            Some("alice-a-cr3p")
         );
         assert_eq!(
-            names.whowas("BOB-B").map(|w| w.who.nick).as_deref(),
-            Some("bob-b")
+            names.whowas("BOB-B-2UGO").map(|w| w.who.nick).as_deref(),
+            Some("bob-b-2ugo")
         );
 
         // Nothing else is a nick this run gave.
@@ -1685,7 +1787,9 @@ mod tests {
             SERVICE_NICK,
             "MIMID",
             "mimi://b.example/u/bob",
-            "bob-b,alice-a",
+            "bob-b-2ugo,alice-a-cr3p",
+            "bob-b",
+            "alice-a",
             "nobody-x",
             "",
             "zoë-b",
@@ -1700,12 +1804,22 @@ mod tests {
     /// bead mimid-1wgh.140.3 names.
     #[test]
     fn whowas_names_the_user_who_holds_the_nick() {
+        // alice on a.example.org claims alice-a-cr3p, which the user
+        // holds: a nick kept in her record, the one way two users can
+        // want one nick short of their hashes colliding.
+        let mut state = State::new(ME);
+        let person: Person = serde_json::from_value(json!({
+            "key": "P1", "user": "mimi://a.example.org/u/alice", "firstSeen": 0,
+            "ext": {"irc": {"nick": "alice-a-cr3p"}},
+        }))
+        .unwrap();
+        state.insert_person(person);
         let mut names = Names::new(ME);
-        // alice on a.example.org wants alice-a, which the user holds.
+        names.load(&mut state);
         let shadow = names.nick("mimi://a.example.org/u/alice");
-        assert_ne!(shadow, "alice-a");
+        assert_ne!(shadow, "alice-a-cr3p");
         assert_eq!(
-            names.whowas("alice-a").map(|w| w.who.uri).as_deref(),
+            names.whowas("alice-a-cr3p").map(|w| w.who.uri).as_deref(),
             Some(ME)
         );
         assert_eq!(
@@ -1773,9 +1887,9 @@ mod tests {
         names.load(&mut state);
         assert_eq!(names.nick("mimi://b.example/u/carol"), "mimid");
         assert_eq!(names.user_of("mimid"), Some("mimi://b.example/u/carol"));
-        assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c");
-        assert_eq!(names.nick("mimi://d.example/u/erin"), "erin-d");
-        assert_eq!(names.nick("mimi://e.example/u/frank"), "frank-e");
+        assert_eq!(names.nick("mimi://c.example/u/dave"), "dave-c-m6lw");
+        assert_eq!(names.nick("mimi://d.example/u/erin"), "erin-d-qaap");
+        assert_eq!(names.nick("mimi://e.example/u/frank"), "frank-e-2oqs");
         assert_eq!(names.user_of("*mimid"), Some(""), "still the service");
         // A URI whose local part or domain is the service's name.
         for uri in [
@@ -1789,7 +1903,10 @@ mod tests {
             assert!(!nick.contains('*'), "{uri}: {nick}");
             assert_ne!(fold(&nick), fold(SERVICE_NICK), "{uri}");
         }
-        assert_eq!(names.nick("mimi://star.example/u/*mimid"), "_mimid-star");
+        assert_eq!(
+            names.nick("mimi://star.example/u/*mimid"),
+            "_mimid-star-4gdq"
+        );
     }
 
     /// Decision mimid-1wgh.224: the service nick is the one target with
@@ -1804,5 +1921,171 @@ mod tests {
             assert!(!is_nick(bad), "{bad}");
         }
         assert!(!is_nick(SERVICE_NICK), "no person can be given it");
+    }
+
+    /// Decision mimid-1wgh.285: a nick is `<local>-<label>-<hash>`, the
+    /// label the one left of the domain's public suffix.
+    ///
+    /// Oracles: the labels are read off the Public Suffix List by hand
+    /// (`co.uk`, `com`, `github.io` and `cn` are rules in it; `example`,
+    /// `z` and `localhost` are not, so the default rule `*` makes their
+    /// last label the suffix), and every hash was computed outside this
+    /// code, by Python's `hashlib` over the URI: the top 20 bits of
+    /// SHA-256 in RFC 4648 base32, lowercase.
+    #[test]
+    fn a_nick_is_local_registrable_label_and_hash() {
+        let x = |n: usize| "x".repeat(n);
+        let y = |n: usize| "y".repeat(n);
+        let cases: Vec<(String, String)> = [
+            // Mark's examples.
+            ("mimi://foo.example.com/u/bob", "bob-example-zhft"),
+            ("mimi://example.co.uk/u/jane", "jane-example-jspj"),
+            (
+                "mimi://mimi.reviewcommit.com/u/mark",
+                "mark-reviewcommit-e6qb",
+            ),
+            (
+                "mimi://mimi.havenmessenger.com/u/mark",
+                "mark-havenmessenger-mrsk",
+            ),
+            // The domain is itself a public suffix: its first label. The
+            // private section counts, so a GitHub Pages host is named by
+            // its owner, and github.io itself is a suffix.
+            ("mimi://co.uk/u/bob", "bob-co-bsh2"),
+            ("mimi://github.io/u/bob", "bob-github-5kgb"),
+            ("mimi://mark.github.io/u/bob", "bob-mark-t4qg"),
+            // IP literals, with and without a port: the first label.
+            ("mimi://192.0.2.1/u/bob", "bob-192-jnnz"),
+            ("mimi://192.0.2.1:8443/u/bob", "bob-192-7bf3"),
+            ("mimi://[2001:db8::1]/u/bob", "bob-_2001_db8__1_-yojn"),
+            ("mimi://[2001:db8::1]:8443/u/bob", "bob-_2001_db8__1_-gnql"),
+            // A single label.
+            ("mimi://localhost/u/bob", "bob-localhost-5ltd"),
+            // A TLD not in the list is one label by the default rule.
+            ("mimi://a.example/u/carol", "carol-a-5ii5"),
+            ("mimi://b.a.example/u/carol", "carol-a-itlz"),
+            ("mimi://x.y.z/u/j.r%20s", "j_r_20s-y-yeoi"),
+            // The label in lowercase, the local part as it is; a
+            // trailing dot is not a label.
+            ("mimi://Mail.EXAMPLE.co.uk/u/Bob", "Bob-example-hog2"),
+            ("mimi://foo.example.com./u/bob", "bob-example-2jgo"),
+            // Non-ASCII labels are found in the list, then made `_`.
+            ("mimi://bücher.de/u/bob", "bob-b_cher-pcoi"),
+            ("mimi://www.食狮.中国/u/bob", "bob-__-sy3v"),
+            // A punycode label is matched as the list's rule, too.
+            (
+                "mimi://www.xn--85x722f.xn--55qx5d.cn/u/bob",
+                "bob-xn--85x722f-wldl",
+            ),
+            ("mimi://b.example/u/9lives", "_9lives-b-ybhf"),
+        ]
+        .into_iter()
+        .map(|(uri, nick)| (uri.to_owned(), nick.to_owned()))
+        .chain([
+            // Too long: the local part is cut first...
+            (
+                format!("mimi://example.com/u/{}", x(40)),
+                format!("{}-example-eavr", x(17)),
+            ),
+            (
+                format!("mimi://b.example/u/{}", x(40)),
+                format!("{}-b-sjkq", x(23)),
+            ),
+            (
+                format!("mimi://{}.com/u/{}", y(20), x(20)),
+                format!("{}-{}-hixg", x(4), y(20)),
+            ),
+            // ...to one character, then the label; the hash never.
+            (
+                format!("mimi://{}.com/u/bob", y(40)),
+                format!("b-{}-wdr7", y(23)),
+            ),
+        ])
+        .collect();
+        for (uri, want) in &cases {
+            let mut names = Names::new(ME);
+            let nick = names.nick(uri);
+            assert_eq!(&nick, want, "{uri}");
+            assert!(is_nick(&nick), "{uri}: {nick}");
+            assert!(nick.len() <= NICKLEN, "{uri}: {nick}");
+            // The user's own nick follows the same rule (§7.3).
+            assert_eq!(&Names::new(uri).own().nick, want, "own {uri}");
+        }
+    }
+
+    /// Decision mimid-1wgh.285: two URIs whose nicks still collide, which
+    /// now takes their hashes colliding, keep the tiebreak: the later one
+    /// hashes its URI with `#1`, then `#2`. Oracle: Python's `hashlib`
+    /// over `mimi://a.example/u/bob#1`.
+    #[test]
+    fn a_nick_whose_hash_collides_is_hashed_again() {
+        let mut state = State::new(ME);
+        let person: Person = serde_json::from_value(json!({
+            "key": "P1", "user": "mimi://c.example/u/dave", "firstSeen": 0,
+            "ext": {"irc": {"nick": "BOB-A-S5OV"}},
+        }))
+        .unwrap();
+        state.insert_person(person);
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.nick("mimi://c.example/u/dave"), "BOB-A-S5OV");
+        assert_eq!(names.nick("mimi://a.example/u/bob"), "bob-a-qpza");
+    }
+
+    /// Decision mimid-1wgh.285: a nick kept in a record stands across the
+    /// change of rule and every restart after it, the user's own
+    /// included; only a person seen for the first time gets the new form.
+    #[test]
+    fn a_kept_nick_survives_the_rule_change_and_a_restart() {
+        let mut state = State::new(ME);
+        for (key, user, ext) in [
+            ("P0", ME, json!({"irc": {"nick": "alice-a", "since": 1}})),
+            (
+                "P1",
+                "mimi://b.example/u/bob",
+                json!({"irc": {"nick": "bob-b", "since": 2}}),
+            ),
+            ("P2", "mimi://b.example/u/carol", json!({})),
+        ] {
+            let person: Person = serde_json::from_value(json!({
+                "key": key, "user": user, "firstSeen": 0, "ext": ext,
+            }))
+            .unwrap();
+            state.insert_person(person);
+        }
+        let kept_before = (
+            state.people["P0"].ext.clone(),
+            state.people["P1"].ext.clone(),
+        );
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.own().nick, "alice-a");
+        assert_eq!(names.own().mask(), "alice-a!alice@a.example");
+        assert_eq!(names.user_of("alice-a"), Some(ME));
+        assert_eq!(
+            names.user_of("alice-a-cr3p"),
+            None,
+            "the made one is let go"
+        );
+        assert_eq!(names.whowas("alice-a-cr3p"), None);
+        assert_eq!(names.nick("mimi://b.example/u/bob"), "bob-b");
+        assert_eq!(names.nick("mimi://b.example/u/carol"), "carol-b-cms5");
+        assert_eq!(
+            (
+                state.people["P0"].ext.clone(),
+                state.people["P1"].ext.clone()
+            ),
+            kept_before,
+            "the kept nicks' records are untouched"
+        );
+        assert_eq!(state.people["P2"].ext["irc"]["nick"], "carol-b-cms5");
+
+        let after_first = state.clone();
+        let mut again = Names::new(ME);
+        again.load(&mut state);
+        assert_eq!(again.own().nick, "alice-a");
+        assert_eq!(again.nick("mimi://b.example/u/bob"), "bob-b");
+        assert_eq!(again.nick("mimi://b.example/u/carol"), "carol-b-cms5");
+        assert_eq!(state, after_first, "a restart writes nothing");
     }
 }

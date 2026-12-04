@@ -191,6 +191,12 @@
 //!   octets 005 advertises as `LINELEN`.
 //! - A user not seen yet has no nick: a first private message to them
 //!   names them by user URI or `user@domain`.
+//! - A nick's label comes from the Public Suffix List as the pinned
+//!   `psl` crate (2.1.259) embeds it, so a suffix added to the list
+//!   later is not one here until the pin moves, and moving it changes
+//!   only nicks given afterwards (decision mimid-1wgh.285). Nicks given
+//!   before that decision keep the old `<local>-<label>` form, the label
+//!   then being the domain's first, so a client sees both forms.
 //! - `KICK` takes the user off the room's participant list, so only a
 //!   new invite brings them back; the MIMI kick, which leaves them a
 //!   participant, is the service's `kick` (decision mimid-1wgh.182).

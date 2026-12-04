@@ -379,8 +379,8 @@ async fn calls_both_ways(alice: &mut Side, bob: &mut Side) {
 async fn calls_on_one_provider() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
-    let mut alice = Side::start(&server, ALICE, "alice-a!alice@a.example", dir.path()).await;
-    let mut bob = Side::start(&server, BOB, "bob-a!bob@a.example", dir.path()).await;
+    let mut alice = Side::start(&server, ALICE, "alice-a-cr3p!alice@a.example", dir.path()).await;
+    let mut bob = Side::start(&server, BOB, "bob-a-s5ov!bob@a.example", dir.path()).await;
     in_one_room(&mut alice, &mut bob).await;
     calls_both_ways(&mut alice, &mut bob).await;
     for side in [alice, bob] {
@@ -394,8 +394,8 @@ async fn calls_on_one_provider() {
 async fn calls_across_two_providers() {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
-    let mut alice = Side::start(&a, ALICE, "alice-a!alice@a.example", dir.path()).await;
-    let mut bob = Side::start(&b, BOB_B, "bob-b!bob@b.example", dir.path()).await;
+    let mut alice = Side::start(&a, ALICE, "alice-a-cr3p!alice@a.example", dir.path()).await;
+    let mut bob = Side::start(&b, BOB_B, "bob-b-2ugo!bob@b.example", dir.path()).await;
     in_one_room(&mut bob, &mut alice).await;
     calls_both_ways(&mut alice, &mut bob).await;
     for side in [alice, bob] {
