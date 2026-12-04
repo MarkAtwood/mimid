@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.23.15",
+  "title": "Self-room tests poll with sleep(25 ms) x 2000 turns; convert to event waits (mimid-67e0 rule)",
+  "description": "crates/mimid-agent-store/tests/self_state_snapshot.rs settle() (step 8) loops store.sync() + sleep(25 ms) up to 2000 turns and panics 'never: \u003cwhat\u003e': a poll with a guessed deadline, which mimid-67e0 removed from the suite (rule: a poll or sync that read something is repeated at once; one that read nothing waits for a real event; refutation where one exists; no per-wait bound, Mark 2026-11-29). Check the other self-room test files from steps 4-10 (self_state_apply.rs, self_room_credentials.rs, self_room_sync.rs, mimid-agent-core tests/self_room.rs) for the same pattern and convert them to the change-signal waits in tests/common. Do in self-room step 12 or earlier.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T00:46:44.00403891Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T00:46:44.00403891Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23.15",
+      "depends_on_id": "mimid-7n7n.23",
+      "type": "parent-child",
+      "created_at": "2026-12-04T00:46:44.977796591Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
