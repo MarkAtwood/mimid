@@ -1,0 +1,817 @@
+//! The front-end socket (docs/design/agent-frontend-protocol.md §4; bead
+//! mimid-wmdj.1.3) over a real daemon on a temporary state directory:
+//! how the socket is made and removed, who is let in, the flow limits,
+//! the change feed and the self room.
+//!
+//! Oracles: the protocol's frames are built and read with mimid-frontend,
+//! whose own fixtures are hand-encoded (its tests/fixtures/PROVENANCE);
+//! the one hello the codec cannot build (no credential) is written as a
+//! CBOR map by hand here. What the socket's file is comes from the file
+//! system (`lstat`), not from the daemon. The self room's absence is
+//! checked on the raw frame bytes, so no decoder can hide it.
+//!
+//! The wrong-uid refusal is not driven end to end: a test cannot connect
+//! as another user without privileges it does not have. The check is
+//! `frontend_socket::peer_allowed`, unit-tested with fake peers in its
+//! module, and every connection passes through it before anything else
+//! is read.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use common::{ALICE, BOB, Outcome, Running, config_toml, server};
+use mimid_agent::frontend_socket::{SUN_PATH_MAX, SocketError};
+use mimid_agent::{Config, Daemon, StartError};
+use mimid_frontend::cbor::{self, Value};
+use mimid_frontend::frame;
+use mimid_frontend::result::{ActionResult, AnswerResult};
+use mimid_frontend::{
+    AgentHello, AgentMessage, Change, ErrorCode, FrontEndHello, FrontEndMessage, Op, Request,
+    Secret, Topic, VERSION, flow,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+/// alice's configuration with the front-end socket on.
+fn socket_config(server: &common::Server, dir: &Path) -> Config {
+    Config::parse(&config_toml(
+        server,
+        ALICE,
+        dir,
+        "never",
+        "[frontend_socket]\nenabled = true\n",
+    ))
+    .unwrap()
+}
+
+fn socket_path(config: &Config) -> PathBuf {
+    config.state_dir.join(flow::SOCKET_NAME)
+}
+
+/// Makes `config`'s state directory 0700, as the agent would.
+fn make_state_dir(config: &Config) {
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A front end's connection: frames in and out, and every frame body
+/// received, raw, for a look at the bytes.
+struct Fe {
+    stream: UnixStream,
+    reader: frame::Reader,
+    received: Vec<Vec<u8>>,
+    next_id: u64,
+}
+
+impl Fe {
+    async fn connect(path: &Path) -> Self {
+        Self {
+            stream: UnixStream::connect(path).await.unwrap(),
+            reader: frame::Reader::new(),
+            received: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    async fn send_body(&mut self, body: &[u8]) {
+        self.stream
+            .write_all(&frame::encode(body).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn send(&mut self, message: &FrontEndMessage) {
+        self.send_body(&message.encode()).await;
+    }
+
+    /// The next message, or `None` once the agent has closed.
+    async fn recv(&mut self) -> Option<AgentMessage> {
+        loop {
+            if let Some(body) = self.reader.next_frame().unwrap() {
+                let message = AgentMessage::decode(&body).unwrap();
+                self.received.push(body);
+                return Some(message);
+            }
+            let mut buffer = vec![0; 64 * 1024];
+            let n = self.stream.read(&mut buffer).await.unwrap_or(0);
+            if n == 0 {
+                return None;
+            }
+            self.reader.push(&buffer[..n]);
+        }
+    }
+
+    /// Reads until the agent closes, which it must do next.
+    async fn closed(&mut self) {
+        assert_eq!(self.recv().await, None, "the agent closes the connection");
+    }
+
+    async fn hello_with(path: &Path, credential: &[u8], instance: &str) -> (Self, AgentMessage) {
+        let mut fe = Self::connect(path).await;
+        fe.send(&FrontEndMessage::Hello(FrontEndHello {
+            v: VERSION,
+            front_end: "test".to_owned(),
+            instance: instance.to_owned(),
+            credential: Secret::new(credential.to_vec()),
+            extra: Vec::new(),
+        }))
+        .await;
+        let answer = fe.recv().await.expect("the agent answers the hello");
+        (fe, answer)
+    }
+
+    /// A connection past its hello.
+    async fn hello(path: &Path, credential: &str, instance: &str) -> (Self, AgentHello) {
+        match Self::hello_with(path, credential.as_bytes(), instance).await {
+            (fe, AgentMessage::Hello(hello)) => (fe, hello),
+            (_, other) => panic!("hello refused: {other:?}"),
+        }
+    }
+
+    async fn request(&mut self, op: Op) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.send(&FrontEndMessage::Request(Request {
+            id,
+            op,
+            extra: Vec::new(),
+        }))
+        .await;
+        id
+    }
+
+    /// The `Answer` or `Error` of request `id`, skipping anything else.
+    async fn answer(&mut self, id: u64) -> AgentMessage {
+        loop {
+            match self.recv().await.expect("the agent answers") {
+                AgentMessage::Answer(a) if a.id == id => return AgentMessage::Answer(a),
+                AgentMessage::Error(e) if e.id == Some(id) => return AgentMessage::Error(e),
+                _ => {}
+            }
+        }
+    }
+
+    /// `op`'s `ActionResult`.
+    async fn act(&mut self, op: Op) -> ActionResult {
+        let id = self.request(op).await;
+        match self.answer(id).await {
+            AgentMessage::Answer(a) => ActionResult::from_payload(a.result.unwrap()).unwrap(),
+            other => panic!("refused: {other:?}"),
+        }
+    }
+
+    /// The code of `op`'s refusal.
+    async fn refused(&mut self, op: Op) -> ErrorCode {
+        let id = self.request(op).await;
+        match self.answer(id).await {
+            AgentMessage::Error(e) => e.code,
+            other => panic!("answered: {other:?}"),
+        }
+    }
+
+    /// `Load`: every record frame's images, and `Loaded`'s number.
+    async fn load(&mut self) -> (Vec<mimid_frontend::Record>, u64) {
+        let id = self.request(Op::Load).await;
+        let mut records = Vec::new();
+        loop {
+            match self.recv().await.unwrap() {
+                AgentMessage::Records(r) if r.id == id => records.extend(r.records),
+                AgentMessage::Loaded(l) if l.id == id => return (records, l.seq),
+                _ => {}
+            }
+        }
+    }
+
+    /// The next `Changed` that `pick` takes.
+    async fn changed(
+        &mut self,
+        pick: impl Fn(&mimid_frontend::Changed) -> bool,
+    ) -> mimid_frontend::Changed {
+        loop {
+            match self.recv().await.expect("the agent sends changes") {
+                AgentMessage::Changed(c) if pick(&c) => return c,
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether any frame received holds `needle`.
+    fn saw(&self, needle: &str) -> bool {
+        self.received
+            .iter()
+            .any(|body| body.windows(needle.len()).any(|w| w == needle.as_bytes()))
+    }
+}
+
+fn error_code(message: &AgentMessage) -> ErrorCode {
+    match message {
+        AgentMessage::Error(e) => e.code,
+        other => panic!("not an error: {other:?}"),
+    }
+}
+
+/// A stale socket from a killed daemon is replaced by a new one of mode
+/// 0600 in the 0700 state directory, which a front end with the token
+/// reaches; it is gone once the daemon stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_socket_is_replaced_and_removed_at_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    make_state_dir(&config);
+    let path = socket_path(&config);
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    // Stale: a socket nobody listens on. (Its inode number is no oracle:
+    // the file system may give the new socket the same one.)
+    assert_eq!(
+        std::os::unix::net::UnixStream::connect(&path)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+
+    let alice = Running::start(&config).await;
+    let made = std::fs::symlink_metadata(&path).unwrap();
+    assert!(made.file_type().is_socket());
+    assert_eq!(made.permissions().mode() & 0o7777, 0o600);
+    assert!(!config.state_dir.join("frontend.tmp").exists());
+
+    let (_fe, hello) = Fe::hello(&path, &alice.token(), "one").await;
+    assert_eq!(hello.v, VERSION);
+    assert_eq!(hello.user, ALICE);
+    assert_eq!(hello.boot, alice.store.boot());
+
+    alice.stop().await;
+    assert!(
+        std::fs::symlink_metadata(&path).is_err(),
+        "removed at shutdown"
+    );
+}
+
+/// A regular file or a directory at the socket's path is the user's, not
+/// a socket the lock makes the agent's: the daemon refuses to start and
+/// leaves it as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_regular_file_or_a_directory_at_the_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    make_state_dir(&config);
+    let path = socket_path(&config);
+
+    std::fs::write(&path, b"mine").unwrap();
+    match Daemon::start(&config).await {
+        Err(StartError::FrontendSocket(SocketError::NotASocket { kind, .. })) => {
+            assert_eq!(kind, "regular file");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    std::fs::remove_file(&path).unwrap();
+
+    std::fs::create_dir(&path).unwrap();
+    match Daemon::start(&config).await {
+        Err(StartError::FrontendSocket(SocketError::NotASocket { kind, .. })) => {
+            assert_eq!(kind, "directory");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_dir());
+}
+
+/// A second daemon on the same state directory is stopped by the state
+/// lock before it looks at the socket's path: the first one's socket is
+/// the same file and still serves (note §6 item 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_daemon_is_stopped_by_the_state_lock_before_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let inode = std::fs::symlink_metadata(&path).unwrap().ino();
+
+    match Daemon::start(&config).await {
+        Err(StartError::Agent(mimid_agent_core::AgentError::Locked { .. })) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), inode);
+    let (_fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+    alice.stop().await;
+}
+
+/// A socket path of `SUN_PATH_MAX` octets, one more than fits with its
+/// NUL, is refused with an error that says so, and nothing is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_one_octet_too_long_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut config = socket_config(&server, dir.path());
+    let fixed = dir.path().as_os_str().len() + 1 + 1 + flow::SOCKET_NAME.len();
+    config.state_dir = dir.path().join("s".repeat(SUN_PATH_MAX - fixed));
+    let path = socket_path(&config);
+    assert_eq!(path.as_os_str().len(), SUN_PATH_MAX);
+    match Daemon::start(&config).await {
+        Err(StartError::FrontendSocket(error @ SocketError::PathTooLong { len, max, .. })) => {
+            assert_eq!((len, max), (SUN_PATH_MAX, SUN_PATH_MAX));
+            assert!(error.to_string().contains("shorter state_dir"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(std::fs::symlink_metadata(&path).is_err());
+}
+
+/// From the agent's own uid, a hello with a wrong, empty or missing
+/// credential is answered `unauthorized` and closed; the token and an
+/// app password are let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_or_missing_credential_is_refused_from_the_same_uid() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+
+    let (mut fe, answer) = Fe::hello_with(&path, b"not-the-token", "one").await;
+    assert_eq!(error_code(&answer), ErrorCode::Unauthorized);
+    fe.closed().await;
+
+    // The codec builds no hello without a credential, so this one is
+    // written by hand: {"t", "v", "frontEnd", "instance"}.
+    let missing = cbor::encode(&Value::Map(vec![
+        (Value::Text("t".into()), Value::Text("FrontEndHello".into())),
+        (Value::Text("v".into()), Value::Uint(VERSION)),
+        (Value::Text("frontEnd".into()), Value::Text("test".into())),
+        (Value::Text("instance".into()), Value::Text("one".into())),
+    ]));
+    let mut fe = Fe::connect(&path).await;
+    fe.send_body(&missing).await;
+    assert_eq!(
+        error_code(&fe.recv().await.unwrap()),
+        ErrorCode::Unauthorized
+    );
+    fe.closed().await;
+
+    let empty = cbor::encode(&Value::Map(vec![
+        (Value::Text("t".into()), Value::Text("FrontEndHello".into())),
+        (Value::Text("v".into()), Value::Uint(VERSION)),
+        (Value::Text("frontEnd".into()), Value::Text("test".into())),
+        (Value::Text("instance".into()), Value::Text("one".into())),
+        (Value::Text("credential".into()), Value::Bytes(Vec::new())),
+    ]));
+    let mut fe = Fe::connect(&path).await;
+    fe.send_body(&empty).await;
+    assert_eq!(
+        error_code(&fe.recv().await.unwrap()),
+        ErrorCode::Unauthorized
+    );
+    fe.closed().await;
+
+    // A request before the hello is no hello.
+    let mut fe = Fe::connect(&path).await;
+    fe.request(Op::Ping).await;
+    assert_eq!(error_code(&fe.recv().await.unwrap()), ErrorCode::BadMessage);
+    fe.closed().await;
+
+    let (_, password) = alice.credentials.add("frontend", "test").unwrap();
+    let (_a, _) = Fe::hello(&path, password.shown(), "one").await;
+    let (_b, _) = Fe::hello(&path, &alice.token(), "two").await;
+    alice.stop().await;
+}
+
+/// A second connection naming an `instance` that is connected is `busy`;
+/// another instance is not, and the name is free again once its
+/// connection has closed (decision mimid-1wgh.266).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_connection_of_the_same_instance_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let token = alice.token();
+
+    let (mut first, _) = Fe::hello(&path, &token, "irc-1").await;
+    let (mut again, answer) = Fe::hello_with(&path, token.as_bytes(), "irc-1").await;
+    assert_eq!(error_code(&answer), ErrorCode::Busy);
+    again.closed().await;
+    let (_other, _) = Fe::hello(&path, &token, "irc-2").await;
+
+    // A frame that is no message closes the first; once its close is
+    // seen, the name is free.
+    first.send_body(&[0xa0]).await;
+    assert_eq!(
+        error_code(&first.recv().await.unwrap()),
+        ErrorCode::BadMessage
+    );
+    first.closed().await;
+    let (_back, _) = Fe::hello(&path, &token, "irc-1").await;
+    alice.stop().await;
+}
+
+/// `MAX_CONNECTIONS` at once; the next is answered `rateLimited` and
+/// closed, and a place freed is taken again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_connections_is_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let token = alice.token();
+
+    let mut open = Vec::new();
+    for n in 0..flow::MAX_CONNECTIONS {
+        open.push(Fe::hello(&path, &token, &format!("fe-{n}")).await.0);
+    }
+    let mut over = Fe::connect(&path).await;
+    match over.recv().await.unwrap() {
+        AgentMessage::Error(e) => {
+            assert_eq!(e.code, ErrorCode::RateLimited);
+            assert_eq!(e.id, None);
+        }
+        other => panic!("{other:?}"),
+    }
+    over.closed().await;
+
+    let mut first = open.remove(0);
+    first.send_body(&[0xa0]).await;
+    first.recv().await;
+    first.closed().await;
+    let (_again, _) = Fe::hello(&path, &token, "fe-0").await;
+    alice.stop().await;
+}
+
+/// `MAX_OUTSTANDING` requests at once: the next is answered
+/// `rateLimited` at once and the connection stays; the others are
+/// answered, in any order, once the agent is free (Ping waits for its
+/// lock, decision mimid-1wgh.132). An id used twice while outstanding
+/// closes the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn max_outstanding_is_enforced_and_an_outstanding_id_is_not_reused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+
+    let held = alice.store.agent().lock().await;
+    for _ in 0..flow::MAX_OUTSTANDING {
+        fe.request(Op::Ping).await;
+    }
+    let over = fe.request(Op::Ping).await;
+    match fe.recv().await.unwrap() {
+        AgentMessage::Error(e) => {
+            assert_eq!((e.id, e.code), (Some(over), ErrorCode::RateLimited));
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(held);
+    let mut answered = std::collections::BTreeSet::new();
+    while answered.len() < flow::MAX_OUTSTANDING {
+        match fe.recv().await.unwrap() {
+            AgentMessage::Answer(a) => assert!(answered.insert(a.id)),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(
+        answered,
+        (1..=flow::MAX_OUTSTANDING as u64).collect::<std::collections::BTreeSet<_>>()
+    );
+
+    let held = alice.store.agent().lock().await;
+    let ping = |id| {
+        FrontEndMessage::Request(Request {
+            id,
+            op: Op::Ping,
+            extra: Vec::new(),
+        })
+    };
+    fe.send(&ping(100)).await;
+    fe.send(&ping(100)).await;
+    match fe.recv().await.unwrap() {
+        AgentMessage::Error(e) => assert_eq!((e.id, e.code), (Some(100), ErrorCode::BadMessage)),
+        other => panic!("{other:?}"),
+    }
+    drop(held);
+    // The first Ping 100 may still be answered before the close.
+    while fe.recv().await.is_some() {}
+    alice.stop().await;
+}
+
+/// The whole path: Load, Subscribe from its number, then the front end
+/// makes a room and sends in it, and sees its message as `Changed` with
+/// the record, `ext` and all of the front end's own left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn load_subscribe_then_a_send_comes_back_as_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+
+    let (_, seq) = fe.load().await;
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+
+    let room_key = alice.store.new_key();
+    let room = fe
+        .act(Op::CreateRoom {
+            key: room_key.clone(),
+            name: "lobby".to_owned(),
+            invite: Vec::new(),
+        })
+        .await;
+    assert_eq!(room.record.unwrap().key(), Some(room_key.as_str()));
+
+    let message_key = alice.store.new_key();
+    let sent = fe
+        .act(Op::Send {
+            key: message_key.clone(),
+            room: room_key.clone(),
+            text: "hello over the socket".to_owned(),
+            files: None,
+            expiry: None,
+            in_reply_to: None,
+            in_reply_to_version: None,
+            topic: Topic::OfReply,
+        })
+        .await;
+    assert_eq!(sent.record.unwrap().key(), Some(message_key.as_str()));
+
+    let changed = fe
+        .changed(|c| c.change == Change::MessageAdded(message_key.clone()))
+        .await;
+    let record = changed.record.expect("the record as it is now");
+    assert_eq!(record.key(), Some(message_key.as_str()));
+    assert_eq!(
+        record.get("body"),
+        Some(&Value::Text("hello over the socket".to_owned()))
+    );
+    assert_eq!(record.get("room"), Some(&Value::Text(room_key.clone())));
+    assert!(record.get("ext").is_none());
+
+    // A History page holds it too.
+    let id = fe
+        .request(Op::History {
+            room: room_key,
+            message: None,
+            time: None,
+            direction: mimid_frontend::Direction::Before,
+            limit: 10,
+        })
+        .await;
+    match fe.answer(id).await {
+        AgentMessage::Answer(a) => {
+            let page =
+                mimid_frontend::result::HistoryPage::from_payload(a.result.unwrap()).unwrap();
+            assert!(
+                page.messages
+                    .iter()
+                    .any(|m| m.key() == Some(message_key.as_str()))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    alice.stop().await;
+}
+
+/// `TooOld` three ways: a number this run never gave (another run's,
+/// whose boot the hello no longer carries), a subscriber that falls
+/// behind the log, and a number the log no longer reaches. After it the
+/// front end loads and subscribes again on the same connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_old_and_a_new_boot() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (mut fe, first) = Fe::hello(&path, &alice.token(), "one").await;
+
+    let ahead = alice.store.last_seq() + 1_000_000;
+    let id = fe.request(Op::Subscribe { from: ahead }).await;
+    match fe.recv().await.unwrap() {
+        AgentMessage::TooOld(t) => assert_eq!(t.id, id),
+        other => panic!("{other:?}"),
+    }
+
+    let (_, seq) = fe.load().await;
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+    // More changes in one save than the log keeps. The agent's lock keeps
+    // the sync, which saves under it, from publishing part of them first.
+    {
+        let _agent = alice.store.agent().lock().await;
+        for n in 0..=mimid_agent_store::feed::MAX_LOGGED_CHANGES {
+            alice.store.add_person(
+                alice.store.new_key(),
+                &format!("mimi://a.example/u/p{n}"),
+                None,
+            );
+        }
+        alice.store.save().await.unwrap();
+    }
+    loop {
+        match fe.recv().await.unwrap() {
+            AgentMessage::TooOld(t) => {
+                assert_eq!(t.id, id);
+                break;
+            }
+            AgentMessage::Changed(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    match fe.recv().await.unwrap() {
+        AgentMessage::TooOld(t) => assert_eq!(t.id, id),
+        other => panic!("{other:?}"),
+    }
+    let (records, seq) = fe.load().await;
+    assert!(records.len() > mimid_agent_store::feed::MAX_LOGGED_CHANGES);
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+    drop(fe);
+
+    alice.stop().await;
+    let again = Running::start(&config).await;
+    let (_fe, second) = Fe::hello(&path, &again.token(), "one").await;
+    assert_ne!(second.boot, first.boot, "a new run of the store");
+    again.stop().await;
+}
+
+/// The self room exists, and a Room record for it is even put in the
+/// store with a read position: no frame carries its URI or keys, not
+/// `Load`'s, not `Changed`'s, not an answer's, and a request naming it is
+/// `notFound`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_self_room_appears_in_no_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    assert!(config.self_room.enabled);
+    let alice = Running::start(&config).await;
+    let store = &alice.store;
+    let self_room = server
+        .look()
+        .feed(store)
+        .until("the sync to make the self room", async || {
+            store.sync().await.unwrap();
+            match store.agent().lock().await.self_room() {
+                Some(room) => Outcome::Ready(room),
+                None => Outcome::Waiting,
+            }
+        })
+        .await;
+
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+    let (_, seq) = fe.load().await;
+    let id = fe.request(Op::Subscribe { from: seq }).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+
+    // The second guard: a record the sync never makes.
+    const ROOM_KEY: &str = "01SELFROOMKEYXXXXXXXXXXXXX";
+    const POSITION_KEY: &str = "01SELFPOSITIONKEYXXXXXXXXX";
+    store.state().rooms.insert(
+        ROOM_KEY.to_owned(),
+        mimid_agent_store::record::Room {
+            key: ROOM_KEY.to_owned(),
+            uri: self_room.clone(),
+            name: Some("self".to_owned()),
+            subject: None,
+            subject_set: None,
+            status: mimid_agent_store::record::RoomStatus::Active,
+            participants: Vec::new(),
+            role_names: Default::default(),
+            role_capabilities: Default::default(),
+            message_expiry_seconds: None,
+            direct: false,
+            parent: None,
+            call: false,
+            ext: Default::default(),
+        },
+    );
+    store.set_read_position(POSITION_KEY.to_owned(), ROOM_KEY.to_owned(), None, Some(1));
+    store.save().await.unwrap();
+    // A change after it: once it is seen, the one before was passed over.
+    let marker = store.new_key();
+    fe.act(Op::AddPerson {
+        key: marker.clone(),
+        user: "mimi://a.example/u/marker".to_owned(),
+        display_name: None,
+    })
+    .await;
+    fe.changed(|c| c.change == Change::PersonAdded(marker.clone()))
+        .await;
+
+    assert_eq!(
+        fe.refused(Op::SetSubject {
+            room: ROOM_KEY.to_owned(),
+            subject: "x".to_owned(),
+        })
+        .await,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        fe.refused(Op::ForgetReadPosition {
+            key: POSITION_KEY.to_owned(),
+        })
+        .await,
+        ErrorCode::NotFound
+    );
+    // Moving the self room's read position to another room would hand
+    // its record back in the answer.
+    assert_eq!(
+        fe.refused(Op::SetReadPosition {
+            key: POSITION_KEY.to_owned(),
+            room: marker.clone(),
+            message: None,
+            at: Some(2),
+        })
+        .await,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        fe.refused(Op::History {
+            room: ROOM_KEY.to_owned(),
+            message: None,
+            time: None,
+            direction: mimid_frontend::Direction::Before,
+            limit: 10,
+        })
+        .await,
+        ErrorCode::NotFound
+    );
+    let (records, _) = fe.load().await;
+    assert!(!records.is_empty(), "the load is not empty");
+
+    for needle in [self_room.as_str(), ROOM_KEY, POSITION_KEY] {
+        assert!(!fe.saw(needle), "{needle} reached the front end");
+    }
+    assert!(store.state().read_positions.contains_key(POSITION_KEY));
+    alice.stop().await;
+}
+
+/// A credential the front end was told of by `Login` is pushed as
+/// `CredentialRevoked` when revoked, and the connection stays; the
+/// hello's own is pushed and the connection closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_credential_is_pushed_and_the_hellos_closes_the_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let path = socket_path(&config);
+    let (front_end, front_password) = alice.credentials.add("frontend", "test").unwrap();
+    let (user, user_password) = alice.credentials.add("user", "test").unwrap();
+    let (mut fe, _) = Fe::hello(&path, front_password.shown(), "one").await;
+
+    let id = fe
+        .request(Op::Login {
+            secret: Secret::new(user_password.shown().as_bytes().to_vec()),
+            source: Some("192.0.2.1:6667".to_owned()),
+        })
+        .await;
+    match fe.answer(id).await {
+        AgentMessage::Answer(a) => {
+            let credential =
+                mimid_frontend::result::Credential::from_payload(a.result.unwrap()).unwrap();
+            assert_eq!(
+                (credential.id, credential.name.as_str()),
+                (user.id.0, "user")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fe.refused(Op::Login {
+            secret: Secret::new(b"wrong-password".to_vec()),
+            source: Some("192.0.2.1".to_owned()),
+        })
+        .await,
+        ErrorCode::Unauthorized
+    );
+
+    alice.credentials.revoke("user", "test").unwrap();
+    match fe.recv().await.unwrap() {
+        AgentMessage::CredentialRevoked(r) => assert_eq!(r.credential, user.id.0),
+        other => panic!("{other:?}"),
+    }
+    let id = fe.request(Op::Ping).await;
+    assert!(matches!(fe.answer(id).await, AgentMessage::Answer(_)));
+
+    alice.credentials.revoke("frontend", "test").unwrap();
+    match fe.recv().await.unwrap() {
+        AgentMessage::CredentialRevoked(r) => assert_eq!(r.credential, front_end.id.0),
+        other => panic!("{other:?}"),
+    }
+    fe.closed().await;
+    alice.stop().await;
+}

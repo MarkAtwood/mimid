@@ -1,6 +1,7 @@
 //! [`Daemon`]: the agent, its plaintext store, its front ends over the
 //! store (JMAP Chat on the HTTP endpoint unless `[jmap] enabled = false`,
-//! IRC with `[irc]`), the sync loop, and the expiry loop that deletes
+//! IRC with `[irc]`, and the front-end socket with `[frontend_socket]`),
+//! the sync loop, and the expiry loop that deletes
 //! messages at their time (docs/design/agent-frontends.md §7.20 to §7.23).
 //! The loops are mimid-agent-store's [`Runner`], which embedders run too;
 //! the daemon adds its did:webvh log watch before each sync.
@@ -42,6 +43,8 @@ pub struct Daemon {
     https: Option<Https>,
     /// The IRC front end, with `[irc]`.
     irc: Option<IrcFrontEnd>,
+    /// The front-end socket, with `[frontend_socket] enabled`.
+    frontend_socket: Option<crate::frontend_socket::FrontendSocket>,
     /// The TLS certificate source, with `[tls]`.
     tls: Option<Arc<crate::tls::Tls>>,
     /// Whether tailnet identity is on (`[tailnet] identity`), for the
@@ -170,6 +173,9 @@ pub enum StartError {
     /// The blob store (`<state_dir>/blobs`) could not be opened.
     #[error("opening the blob store")]
     Blobs(#[from] mimid_agent_jmap::BlobError),
+    /// The front-end socket could not be set up (`[frontend_socket]`).
+    #[error("the front-end socket")]
+    FrontendSocket(#[from] crate::frontend_socket::SocketError),
 }
 
 impl Daemon {
@@ -499,10 +505,25 @@ impl Daemon {
             }
             None => None,
         };
+        // docs/design/agent-frontend-protocol.md §4; bead mimid-wmdj.1.3.
+        // Last, after Agent::open took the state lock (so the path is
+        // this daemon's to replace) and after every other listener, so a
+        // start that fails leaves no socket behind.
+        let frontend_socket = if config.frontend_socket.enabled {
+            Some(crate::frontend_socket::FrontendSocket::bind(
+                &config.state_dir,
+                Arc::clone(&store),
+                Arc::clone(&credentials),
+                tailnet.clone(),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             http,
             https,
             irc,
+            frontend_socket,
             tailnet: tailnet.is_some(),
             ca_bootstrap,
             tls,
@@ -553,6 +574,14 @@ impl Daemon {
     /// `[irc] listen_tls`.
     pub fn irc_tls_addr(&self) -> Option<SocketAddr> {
         self.irc.as_ref().and_then(IrcFrontEnd::tls_addr)
+    }
+
+    /// The front-end socket's path; `None` without `[frontend_socket]
+    /// enabled`.
+    pub fn frontend_socket_path(&self) -> Option<&std::path::Path> {
+        self.frontend_socket
+            .as_ref()
+            .map(crate::frontend_socket::FrontendSocket::path)
     }
 
     /// The plaintext store the front ends share. Its sync is the daemon's
@@ -631,6 +660,7 @@ impl Daemon {
             // log should see that a node can log in with no credential.
             tailnet = self.tailnet,
             ca_bootstrap = %self.ca_bootstrap_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
+            frontend_socket = %self.frontend_socket_path().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
             user = %self.user_uri,
             server_url = %self.server_url,
             "mimid-agent listening"
@@ -705,6 +735,10 @@ impl Daemon {
         let irc = self
             .irc
             .map(|irc| tokio::spawn(irc.serve(stop.subscribe())));
+        // It removes its socket once its connections have ended.
+        let frontend_socket = self
+            .frontend_socket
+            .map(|socket| tokio::spawn(socket.serve(stop.subscribe())));
         // The HTTPS endpoint, with `[jmap] listen_tls`: the same routes
         // over TLS, its handshakes in their own tasks (the `https`
         // module). `ConnectInfo` carries the peer to the guard, for the
@@ -792,6 +826,7 @@ impl Daemon {
             ("chatPush delivery", pushing),
             ("feed", feed),
             ("IRC front end", irc),
+            ("front-end socket", frontend_socket),
         ] {
             if let Some(task) = task
                 && let Err(error) = task.await

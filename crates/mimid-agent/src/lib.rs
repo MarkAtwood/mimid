@@ -97,6 +97,19 @@
 //! file; a client on another device is given an app password
 //! (docs/design/frontend-auth.md §3, §4.2).
 //!
+//! # The front-end socket
+//!
+//! With `[frontend_socket] enabled` (off by default) the daemon serves
+//! the front-end protocol (mimid-frontend;
+//! docs/design/agent-frontend-protocol.md) on the Unix socket
+//! `<state_dir>/frontend.sock`, mode 0600 in the 0700 state directory,
+//! for a front end that runs as its own program. A connection is taken
+//! only from a process of the agent's own uid, and its hello must carry
+//! a credential, the local token or an app password, checked by the same
+//! credential table as every other listener's (decision mimid-1wgh.264).
+//! The [`frontend_socket`] module documents the checks, their order and
+//! what each request maps to.
+//!
 //! # Browsers: the Host check and CORS
 //!
 //! Against DNS rebinding, a request whose `Host` is not `127.0.0.1:<port>`,
@@ -205,10 +218,11 @@
 //!   that answers nothing else, since a device that does not trust the
 //!   authority yet cannot fetch it over TLS. There is no CRL, and the key
 //!   is ECDSA P-256 with no option for RSA.
-//! - The client is authenticated by the local token alone, not by peer
-//!   credentials on a Unix socket (the AGENTS.md crate map's "agent
-//!   socket" check): any process that can read the token file can act as
-//!   the user.
+//! - The JMAP client is authenticated by the local token alone, not by
+//!   peer credentials on a Unix socket: any process that can read the
+//!   token file can act as the user. The front-end socket of
+//!   `[frontend_socket]` (the [`frontend_socket`] module, off by
+//!   default) checks both: the peer's uid, and a credential in its hello.
 //! - The endpoint is plain HTTP on `listen`, which is loopback only.
 //!   `[jmap] listen_tls` adds an HTTPS listener on any address, with its
 //!   own Session whose URLs name the certificate's first `[tls] name`, so
@@ -276,6 +290,7 @@ pub mod danger;
 pub mod didwebvh;
 pub mod drive;
 pub mod dump;
+pub mod frontend_socket;
 mod http;
 mod https;
 pub mod local_ca;
@@ -286,7 +301,9 @@ pub mod tls;
 pub mod token;
 pub mod validity;
 
-pub use config::{Config, ConfigError, Invites, IrcSetting, JmapSetting, SelfRoomSetting};
+pub use config::{
+    Config, ConfigError, FrontendSocketSetting, Invites, IrcSetting, JmapSetting, SelfRoomSetting,
+};
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError};
 pub use http::{
     CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_UPLOAD,

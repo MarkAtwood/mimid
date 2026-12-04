@@ -1,0 +1,1522 @@
+//! What each request of a front end maps to (docs/design/
+//! agent-frontend-protocol.md §4.3, §4.4; decision mimid-1wgh.276), run
+//! after the connection's hello has passed (`connection`):
+//!
+//! | Request | Mapped to |
+//! |---|---|
+//! | `Load` | `projection::records` over [`Store::state`], read after [`Store::last_seq`]: `Records` frames, then `Loaded` with that number |
+//! | `Subscribe` | [`Store::resume`] with the hello's boot, then [`Store::changes_since`] at each tick of [`Store::subscribe`], each change through `projection::change` |
+//! | `History` | [`Store::history`], its messages projected, cut to fit a frame |
+//! | `AttachmentLink` | [`Store::attachment_link`] |
+//! | `BlobPut`, `BlobGet`, `BlobInfo` | `StoreApi::blob_put`, `blob_get`, `blob_info` |
+//! | `Service` | `service::run_for_socket` |
+//! | `Login` | [`Credentials::check_plain`], the limiter per `source` |
+//! | `ScramStart`, `ScramFinish` | [`Credentials::scram_start`], [`Credentials::scram_finish`] |
+//! | `PeerIdentify` | the daemon's [`crate::tailnet::Tailnet::identify`] |
+//! | `Ping` | the agent's lock taken and let go (decision mimid-1wgh.132) |
+//! | `RecordCounts` | [`Store::record_counts`] |
+//! | every Store action | the `Store` method of the same name, then [`Store::save`] |
+//!
+//! A request naming a room no front end is shown (the user's self room),
+//! or a record of one, is answered `notFound` as an unknown key is.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use mimid_agent_core::AgentError;
+use mimid_agent_store::action::{
+    ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile,
+    Role as StoreRole, SendOptions, Topic as StoreTopic,
+};
+use mimid_agent_store::api::StoreApi;
+use mimid_agent_store::credentials::scram::{ScramError, ServerFirst};
+use mimid_agent_store::credentials::{CredentialId, Login};
+use mimid_agent_store::projection::{self, HiddenRooms, Kind, Projected, WireRecord};
+use mimid_agent_store::record::MessageExpiry as StoreExpiry;
+use mimid_agent_store::{Boot, Change as StoreChange, Direction as StoreDirection, Point, State};
+use mimid_frontend::cbor::{self, Value};
+use mimid_frontend::result::{
+    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryPage, Link,
+    Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+};
+use mimid_frontend::{
+    AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, Direction, ErrorCode,
+    ErrorMessage, Loaded, MAX_FRAME_LEN, Op, Payload, Record, RecordImage, RecordType, Records,
+    Role, SignalKind, TooOld, Topic, flow,
+};
+use tokio::sync::{broadcast, mpsc};
+
+use super::{SOCKET_SOURCE, Shared};
+
+/// Octets of a frame that are not its records or messages: the frame's
+/// own map, `t`, `id` and the array's head, with room to spare. INVENTED,
+/// NOT FROM SPEC.
+const FRAME_OVERHEAD: usize = 256;
+
+/// Octets of a `Records` entry besides its image: the entry's map, `type`
+/// and its value, the `record` key.
+const ENTRY_OVERHEAD: usize = 32;
+
+/// The most octets of records or messages one frame carries.
+const FRAME_BUDGET: usize = MAX_FRAME_LEN - FRAME_OVERHEAD;
+
+/// A request refused: its `Error`'s code and text.
+#[derive(Debug)]
+pub(super) struct Refused {
+    code: ErrorCode,
+    text: Option<String>,
+}
+
+fn refused(code: ErrorCode, text: impl Into<String>) -> Refused {
+    Refused {
+        code,
+        text: Some(text.into()),
+    }
+}
+
+/// What a request comes to: its `Answer`'s result, or its refusal.
+type Reply = Result<Option<Payload>, Refused>;
+
+/// An `ActionResult` as the answer's result.
+fn action(result: ActionResult) -> Reply {
+    Ok(Some(result.to_payload()))
+}
+
+fn outcome(outcome: StoreOutcome) -> Outcome {
+    match outcome {
+        StoreOutcome::Queued => Outcome::Queued,
+        _ => Outcome::Accepted,
+    }
+}
+
+/// The code and text of a store action's error (decision
+/// mimid-1wgh.276).
+fn action_refused(error: &ActionError) -> Refused {
+    use ActionError as E;
+    let code = match error {
+        E::NoSuchRoom(_)
+        | E::NoSuchMessage(_)
+        | E::NoSuchReaction(_)
+        | E::NoSuchClient(_)
+        | E::NoSuchBlob(_)
+        | E::Agent(AgentError::NoSuchRoom(_) | AgentError::NoSuchInvite(_)) => ErrorCode::NotFound,
+        E::Agent(AgentError::NotPermitted { .. }) | E::FixedMembership => ErrorCode::NotAllowed,
+        E::OwnRole | E::OwnIdentity => ErrorCode::Forbidden,
+        E::Agent(AgentError::Refused { .. } | AgentError::Method { .. }) => ErrorCode::Refused,
+        E::Agent(
+            AgentError::NotReached { .. }
+            | AgentError::Stream { .. }
+            | AgentError::StreamOff { .. }
+            | AgentError::CannotStartOffline { .. },
+        ) => ErrorCode::ServerUnavailable,
+        E::Agent(AgentError::Invalid(_))
+        | E::NotEditable(_)
+        | E::NotReferable(_)
+        | E::NotDirect
+        | E::NoSuchRole { .. }
+        | E::TooManyVersions
+        | E::NotReportable(_)
+        | E::NotOneRoom
+        | E::InvalidCall(_)
+        | E::Expiry(_) => ErrorCode::InvalidArguments,
+        _ => ErrorCode::ServerFail,
+    };
+    refused(code, error.to_string())
+}
+
+/// A blob upload in progress (`BlobPut` not `last`).
+#[derive(Debug, Default)]
+struct Uploads {
+    open: HashMap<u64, Vec<u8>>,
+    next: u64,
+}
+
+/// A SCRAM exchange between `ScramStart` and `ScramFinish`.
+struct ScramSession {
+    first: ServerFirst,
+    source: IpAddr,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct ScramSessions {
+    open: HashMap<u64, ScramSession>,
+    next: u64,
+}
+
+/// What a connection's requests share once its hello has passed.
+pub(super) struct Ctx {
+    pub(super) shared: Arc<Shared>,
+    pub(super) tx: mpsc::Sender<AgentMessage>,
+    /// The credential the hello presented.
+    pub(super) login: Login,
+    pub(super) front_end: String,
+    pub(super) instance: String,
+    /// The store's boot when the hello was answered.
+    boot: Boot,
+    /// The ids of the requests not yet answered.
+    pub(super) outstanding: Mutex<HashSet<u64>>,
+    /// The credentials this connection was told of: the hello's, and
+    /// those `Login` and `ScramFinish` answered.
+    seen: Mutex<BTreeSet<CredentialId>>,
+    /// Whether a `Subscribe` is live.
+    pub(super) subscribed: AtomicBool,
+    uploads: Mutex<Uploads>,
+    scram: Mutex<ScramSessions>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Ctx {
+    pub(super) fn new(
+        shared: Arc<Shared>,
+        tx: mpsc::Sender<AgentMessage>,
+        login: Login,
+        front_end: String,
+        instance: String,
+    ) -> Self {
+        let boot = shared.store.boot();
+        let seen = BTreeSet::from([login.id]);
+        Self {
+            shared,
+            tx,
+            login,
+            front_end,
+            instance,
+            boot,
+            outstanding: Mutex::default(),
+            seen: Mutex::new(seen),
+            subscribed: AtomicBool::new(false),
+            uploads: Mutex::default(),
+            scram: Mutex::default(),
+        }
+    }
+
+    pub(super) async fn send(&self, message: AgentMessage) {
+        // A closed channel means the writer is gone with the connection.
+        let _ = self.tx.send(message).await;
+    }
+
+    /// Ends request `id` with `reply`: it stops being outstanding before
+    /// its answer leaves, so a front end that reads the answer may send
+    /// another request at once.
+    async fn finish(&self, id: u64, reply: Reply) {
+        lock(&self.outstanding).remove(&id);
+        let message = match reply {
+            Ok(result) => AgentMessage::Answer(Answer {
+                id,
+                result,
+                extra: Vec::new(),
+            }),
+            Err(Refused { code, text }) => AgentMessage::Error(ErrorMessage {
+                id: Some(id),
+                code,
+                text,
+                extra: Vec::new(),
+            }),
+        };
+        self.send(message).await;
+    }
+
+    /// Sends `CredentialRevoked` for each credential this connection was
+    /// told of that is no longer active; `false` if the hello's own is
+    /// one, and the connection is to close (decision mimid-1wgh.274).
+    pub(super) async fn check_revocations(&self) -> bool {
+        let revoked: Vec<CredentialId> = {
+            let mut seen = lock(&self.seen);
+            let gone: Vec<CredentialId> = seen
+                .iter()
+                .copied()
+                .filter(|id| !self.shared.credentials.is_active(*id))
+                .collect();
+            for id in &gone {
+                seen.remove(id);
+            }
+            gone
+        };
+        for id in &revoked {
+            self.send(AgentMessage::CredentialRevoked(
+                mimid_frontend::CredentialRevoked {
+                    credential: id.0,
+                    extra: Vec::new(),
+                },
+            ))
+            .await;
+        }
+        !revoked.contains(&self.login.id)
+    }
+
+    fn note_login(&self, login: &Login, source: IpAddr) {
+        lock(&self.seen).insert(login.id);
+        self.shared.credentials.limiter().succeeded(source);
+        self.shared.credentials.note_used(
+            login.id,
+            &format!("{} {} {source}", self.front_end, self.instance),
+        );
+        tracing::debug!(
+            front_end = %self.front_end,
+            instance = %self.instance,
+            credential = %login.name,
+            "front-end user login checked at the agent"
+        );
+    }
+
+    /// Counts a failed login of a front end's user from `source` and
+    /// waits the source's delay (docs/design/frontend-auth.md §7.1).
+    async fn login_failed(&self, source: IpAddr, mechanism: &'static str) {
+        let failure = self.shared.credentials.limiter().failed(source);
+        if failure.slowing_starts {
+            tracing::warn!(
+                name: "agent_login_slowed",
+                front_end = %self.front_end,
+                peer = %source,
+                "failed logins from this source are now answered slowly"
+            );
+        }
+        if failure.first {
+            tracing::info!(
+                name: "agent_login_failed",
+                front_end = %self.front_end,
+                peer = %source,
+                mechanism,
+                reason = "no-such-credential",
+                "login through the front-end socket failed"
+            );
+        } else {
+            tracing::debug!(peer = %source, mechanism, "login through the front-end socket failed");
+        }
+        if !failure.delay.is_zero() {
+            tokio::time::sleep(failure.delay).await;
+        }
+    }
+}
+
+/// Runs request `id`, `op`, to its last frame.
+pub(super) async fn run(ctx: &Ctx, id: u64, op: Op) {
+    match op {
+        Op::Load => load(ctx, id).await,
+        Op::Subscribe { from } => subscribe(ctx, id, from).await,
+        op => {
+            let is_action = is_store_action(&op);
+            let reply = answer(ctx, op).await;
+            if is_action && let Err(error) = ctx.shared.store.save().await {
+                tracing::warn!(
+                    name: "frontend_save_failed",
+                    error = &error as &dyn std::error::Error,
+                    "the store could not be saved after a front end's action"
+                );
+            }
+            ctx.finish(id, reply).await;
+        }
+    }
+}
+
+/// Whether `op` is one of the user's actions on the store.
+fn is_store_action(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Load
+            | Op::Subscribe { .. }
+            | Op::History { .. }
+            | Op::AttachmentLink { .. }
+            | Op::BlobPut { .. }
+            | Op::BlobGet { .. }
+            | Op::BlobInfo { .. }
+            | Op::Service { .. }
+            | Op::Login { .. }
+            | Op::ScramStart { .. }
+            | Op::ScramFinish { .. }
+            | Op::PeerIdentify { .. }
+            | Op::Ping
+            | Op::RecordCounts
+    )
+}
+
+// ---- Records as CBOR (decision mimid-1wgh.261) ----
+
+/// `value`, a record's JSON form, as CBOR: numbers as integers. `None`
+/// for a float, which no image holds.
+fn cbor_of(value: &serde_json::Value) -> Option<Value> {
+    Some(match value {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => match (n.as_u64(), n.as_i64()) {
+            (Some(u), _) => Value::Uint(u),
+            // Major type 1 holds -1 - n.
+            (None, Some(i)) if i < 0 => Value::Nint(u64::try_from(!i).ok()?),
+            _ => return None,
+        },
+        serde_json::Value::String(s) => Value::Text(s.clone()),
+        serde_json::Value::Array(items) => {
+            Value::Array(items.iter().map(cbor_of).collect::<Option<_>>()?)
+        }
+        serde_json::Value::Object(members) => Value::Map(
+            members
+                .iter()
+                .map(|(k, v)| Some((Value::Text(k.clone()), cbor_of(v)?)))
+                .collect::<Option<_>>()?,
+        ),
+    })
+}
+
+/// The image of JSON form `value`, if it is one that fits in a frame.
+fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<RecordImage> {
+    let image = cbor_of(value).and_then(|v| RecordImage::new(v).ok());
+    let fits = image
+        .as_ref()
+        .is_some_and(|i| cbor::encode(i.value()).len() + ENTRY_OVERHEAD <= FRAME_BUDGET);
+    if fits {
+        image
+    } else {
+        tracing::warn!(
+            name: "frontend_record_too_large",
+            record = what,
+            key,
+            "a record is left out of what the front-end socket sends: it is no image or does not fit in a frame"
+        );
+        None
+    }
+}
+
+/// The image of a record the store returned, `ext` removed, as
+/// `projection` makes it.
+fn image_of<T: serde::Serialize>(record: &T, what: &str, key: &str) -> Option<RecordImage> {
+    let mut value = serde_json::to_value(record).ok()?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("ext");
+        object.remove("contactExt");
+    }
+    image_of_json(&value, what, key)
+}
+
+fn record_type(kind: Kind) -> Option<RecordType> {
+    Some(match kind {
+        Kind::Room => RecordType::Room,
+        Kind::SystemChat => RecordType::SystemChat,
+        Kind::Person => RecordType::Person,
+        Kind::Client => RecordType::Client,
+        Kind::Message => RecordType::Message,
+        Kind::Ban => RecordType::Ban,
+        Kind::ReadPosition => RecordType::ReadPosition,
+        Kind::Invite => RecordType::Invite,
+        _ => return None,
+    })
+}
+
+fn wire_image(record: &WireRecord) -> Option<RecordImage> {
+    image_of_json(&record.value, record.kind.as_str(), &record.key)
+}
+
+// ---- Load and Subscribe ----
+
+/// `Load`: every record shown, in as many `Records` frames as they need,
+/// then `Loaded` with the sequence number read before them, so a change
+/// published since is sent again by `Subscribe`, never missed.
+async fn load(ctx: &Ctx, id: u64) {
+    let store = &ctx.shared.store;
+    let hidden = store.hidden_rooms().await;
+    let seq = store.last_seq();
+    let records: Vec<Record> = {
+        let state = store.state();
+        projection::records(&state, &hidden)
+    }
+    .iter()
+    .filter_map(|record| {
+        Some(Record {
+            record_type: record_type(record.kind)?,
+            record: wire_image(record)?,
+            extra: Vec::new(),
+        })
+    })
+    .collect();
+    let mut batch = Vec::new();
+    let mut size = 0;
+    for record in records {
+        let len = cbor::encode(record.record.value()).len() + ENTRY_OVERHEAD;
+        if size + len > FRAME_BUDGET && !batch.is_empty() {
+            ctx.send(AgentMessage::Records(Records {
+                id,
+                records: std::mem::take(&mut batch),
+                extra: Vec::new(),
+            }))
+            .await;
+            size = 0;
+        }
+        size += len;
+        batch.push(record);
+    }
+    if !batch.is_empty() {
+        ctx.send(AgentMessage::Records(Records {
+            id,
+            records: batch,
+            extra: Vec::new(),
+        }))
+        .await;
+    }
+    lock(&ctx.outstanding).remove(&id);
+    ctx.send(AgentMessage::Loaded(Loaded {
+        id,
+        seq,
+        extra: Vec::new(),
+    }))
+    .await;
+}
+
+/// `Subscribe` from `from`: `TooOld`, or an `Answer` and then a `Changed`
+/// for every change after `from`, until the connection ends or the
+/// subscriber falls behind the log (decision mimid-1wgh.275).
+async fn subscribe(ctx: &Ctx, id: u64, from: u64) {
+    if ctx.subscribed.swap(true, Ordering::SeqCst) {
+        ctx.finish(
+            id,
+            Err(refused(
+                ErrorCode::InvalidArguments,
+                "this connection is subscribed already",
+            )),
+        )
+        .await;
+        return;
+    }
+    let store = &ctx.shared.store;
+    // Before reading the log, so nothing published in between is missed.
+    let mut ticks = store.subscribe();
+    let backlog = if from > store.last_seq() {
+        None
+    } else {
+        store.resume(&ctx.boot, from).ok()
+    };
+    let Some(backlog) = backlog else {
+        too_old(ctx, id).await;
+        return;
+    };
+    let mut at = backlog.last().map_or(from, |(seq, _)| *seq);
+    ctx.finish(id, Ok(None)).await;
+    send_changes(ctx, backlog).await;
+    loop {
+        match ticks.recv().await {
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => match store.changes_since(at) {
+                Ok(changes) => {
+                    if let Some((seq, _)) = changes.last() {
+                        at = *seq;
+                    }
+                    send_changes(ctx, changes).await;
+                }
+                Err(_) => {
+                    too_old(ctx, id).await;
+                    return;
+                }
+            },
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+async fn too_old(ctx: &Ctx, id: u64) {
+    lock(&ctx.outstanding).remove(&id);
+    ctx.subscribed.store(false, Ordering::SeqCst);
+    ctx.send(AgentMessage::TooOld(TooOld {
+        id,
+        extra: Vec::new(),
+    }))
+    .await;
+}
+
+/// The protocol's change for the store's.
+fn change_of(change: &StoreChange) -> Option<Change> {
+    use StoreChange as S;
+    Some(match change {
+        S::PersonAdded(k) => Change::PersonAdded(k.clone()),
+        S::PersonChanged(k) => Change::PersonChanged(k.clone()),
+        S::PersonForgotten(k) => Change::PersonForgotten(k.clone()),
+        S::ClientAdded(k) => Change::ClientAdded(k.clone()),
+        S::ClientChanged(k) => Change::ClientChanged(k.clone()),
+        S::ClientForgotten(k) => Change::ClientForgotten(k.clone()),
+        S::RoomAdded(k) => Change::RoomAdded(k.clone()),
+        S::RoomChanged(k) => Change::RoomChanged(k.clone()),
+        S::RoomLeft(k) => Change::RoomLeft(k.clone()),
+        S::RoomForgotten {
+            key,
+            messages,
+            bans,
+        } => Change::RoomForgotten {
+            key: key.clone(),
+            messages: messages.clone(),
+            bans: bans.clone(),
+        },
+        S::SystemChatAdded(k) => Change::SystemChatAdded(k.clone()),
+        S::SystemChatForgotten {
+            key,
+            contact,
+            messages,
+        } => Change::SystemChatForgotten {
+            key: key.clone(),
+            contact: contact.clone(),
+            messages: messages.clone(),
+        },
+        S::CallSignal {
+            room,
+            sender,
+            kind,
+            sdp,
+        } => Change::CallSignal {
+            room: room.clone(),
+            sender: sender.clone(),
+            kind: match kind {
+                mimid_agent_core::SignalKind::Offer => SignalKind::Offer,
+                mimid_agent_core::SignalKind::Answer => SignalKind::Answer,
+                mimid_agent_core::SignalKind::Candidate => SignalKind::Candidate,
+                _ => return None,
+            },
+            sdp: sdp.clone(),
+        },
+        S::MessageAdded(k) => Change::MessageAdded(k.clone()),
+        S::MessageChanged(k) => Change::MessageChanged(k.clone()),
+        S::MessageDeleted(k) => Change::MessageDeleted(k.clone()),
+        S::MessageExpired(k) => Change::MessageExpired(k.clone()),
+        S::BanAdded(k) => Change::BanAdded(k.clone()),
+        S::BanChanged(k) => Change::BanChanged(k.clone()),
+        S::BanLifted(k) => Change::BanLifted(k.clone()),
+        S::InvitePending(n) => Change::InvitePending(*n),
+        S::InviteGone(n) => Change::InviteGone(*n),
+        S::ReadPositionMoved(k) => Change::ReadPositionMoved(k.clone()),
+        S::ReadPositionForgotten(k) => Change::ReadPositionForgotten(k.clone()),
+        _ => return None,
+    })
+}
+
+/// Sends `changes` as `Changed` frames, each with its record as it is
+/// now, leaving out what is about a hidden room.
+async fn send_changes(ctx: &Ctx, changes: Vec<(u64, StoreChange)>) {
+    if changes.is_empty() {
+        return;
+    }
+    let hidden = ctx.shared.store.hidden_rooms().await;
+    let frames: Vec<Changed> = {
+        let state = ctx.shared.store.state();
+        changes
+            .iter()
+            .filter_map(|(seq, change)| changed(&state, &hidden, *seq, change))
+            .collect()
+    };
+    for frame in frames {
+        ctx.send(AgentMessage::Changed(frame)).await;
+    }
+}
+
+fn changed(state: &State, hidden: &HiddenRooms, seq: u64, change: &StoreChange) -> Option<Changed> {
+    let record = match projection::change(state, change, hidden) {
+        Projected::Hidden => return None,
+        Projected::Record(record) => Some(wire_image(&record)?),
+        _ => None,
+    };
+    Some(Changed {
+        seq,
+        change: change_of(change)?,
+        record,
+        extra: Vec::new(),
+    })
+}
+
+// ---- The self room ----
+
+/// Whether `op` names a hidden room, or a message, ban, read position or
+/// invite of one (decision mimid-1wgh.276).
+async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
+    let mut rooms: Vec<&str> = Vec::new();
+    let mut messages: Vec<&str> = Vec::new();
+    let mut bans: Vec<&str> = Vec::new();
+    let mut positions: Vec<&str> = Vec::new();
+    let mut invites: Vec<u64> = Vec::new();
+    match op {
+        Op::History { room, message, .. } => {
+            rooms.push(room);
+            messages.extend(message.as_deref());
+        }
+        Op::AttachmentLink { message, .. }
+        | Op::Edit { message, .. }
+        | Op::Retract { message }
+        | Op::React { message, .. }
+        | Op::Unreact { message, .. }
+        | Op::DeleteMessage { message }
+        | Op::MarkRead { message, .. } => messages.push(message),
+        Op::ChangeMembers { room, .. }
+        | Op::SetSubject { room, .. }
+        | Op::Leave { room }
+        | Op::ForgetRoom { room }
+        | Op::HideRoom { room }
+        | Op::Ban { room, .. }
+        | Op::Kick { room, .. }
+        | Op::SetMessageExpiry { room, .. }
+        | Op::SendCallSignal { room, .. } => rooms.push(room),
+        Op::Send {
+            room, in_reply_to, ..
+        } => {
+            rooms.push(room);
+            messages.extend(in_reply_to.as_deref());
+        }
+        Op::StartCall { parent, .. } => rooms.push(parent),
+        Op::SetReadPosition {
+            key, room, message, ..
+        } => {
+            positions.push(key);
+            rooms.push(room);
+            messages.extend(message.as_deref());
+        }
+        Op::SetBanTerms { ban, .. } | Op::Unban { ban } => bans.push(ban),
+        Op::ForgetReadPosition { key } => positions.push(key),
+        Op::Report { messages: keys, .. } => messages.extend(keys.iter().map(String::as_str)),
+        Op::AcceptInvite { number } | Op::DeclineInvite { number } => invites.push(*number),
+        _ => {}
+    }
+    if rooms.is_empty()
+        && messages.is_empty()
+        && bans.is_empty()
+        && positions.is_empty()
+        && invites.is_empty()
+    {
+        return false;
+    }
+    let hidden = ctx.shared.store.hidden_rooms().await;
+    let state = ctx.shared.store.state();
+    let room_hidden = |key: &str| {
+        state
+            .rooms
+            .get(key)
+            .is_some_and(|room| hidden.contains(&room.uri))
+    };
+    rooms.iter().any(|k| room_hidden(k))
+        || messages
+            .iter()
+            .any(|k| state.messages.get(*k).is_some_and(|m| room_hidden(&m.room)))
+        || bans
+            .iter()
+            .any(|k| state.bans.get(*k).is_some_and(|b| room_hidden(&b.room)))
+        || positions.iter().any(|k| {
+            state
+                .read_positions
+                .get(*k)
+                .is_some_and(|r| room_hidden(&r.room))
+        })
+        || invites.iter().any(|n| {
+            state
+                .invites
+                .iter()
+                .any(|i| i.number == *n && i.room.as_deref().is_some_and(|u| hidden.contains(u)))
+        })
+}
+
+// ---- Everything else ----
+
+/// The limiter's source for a front end's `source` text (decision
+/// mimid-1wgh.274).
+fn source_of(source: Option<&str>) -> Result<IpAddr, Refused> {
+    match source {
+        None => Ok(SOCKET_SOURCE),
+        Some(text) => text
+            .parse::<IpAddr>()
+            .or_else(|_| text.parse::<SocketAddr>().map(|a| a.ip()))
+            .map_err(|_| {
+                refused(
+                    ErrorCode::InvalidArguments,
+                    "source is not an IP address or a socket address",
+                )
+            }),
+    }
+}
+
+fn reference(octets: Option<Vec<u8>>, what: &str) -> Result<Option<[u8; 10]>, Refused> {
+    octets
+        .map(|v| {
+            <[u8; 10]>::try_from(v.as_slice()).map_err(|_| {
+                refused(
+                    ErrorCode::InvalidArguments,
+                    format!("{what} is not 10 octets"),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn payload(value: Value) -> Reply {
+    Payload::new(value)
+        .map(Some)
+        .map_err(|e| refused(ErrorCode::ServerFail, e.to_string()))
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
+}
+
+fn map(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(entries.into_iter().map(|(k, v)| (text(k), v)).collect())
+}
+
+fn hex(octets: &[u8]) -> String {
+    use std::fmt::Write;
+    octets.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn not_found(what: &str) -> Refused {
+    refused(ErrorCode::NotFound, format!("no such {what}"))
+}
+
+/// A page of history cut to fit one frame, keeping the messages nearest
+/// the point (decision mimid-1wgh.275).
+fn fit(messages: Vec<RecordImage>, direction: Direction) -> (Vec<RecordImage>, bool) {
+    let sizes: Vec<usize> = messages
+        .iter()
+        .map(|m| cbor::encode(m.value()).len() + 1)
+        .collect();
+    let mut keep = 0;
+    let mut used = 0;
+    let order: Box<dyn Iterator<Item = &usize>> = match direction {
+        Direction::Before => Box::new(sizes.iter().rev()),
+        Direction::After => Box::new(sizes.iter()),
+    };
+    for size in order {
+        if used + size > FRAME_BUDGET {
+            break;
+        }
+        used += size;
+        keep += 1;
+    }
+    let cut = keep < messages.len();
+    let kept = match direction {
+        Direction::Before => messages[messages.len() - keep..].to_vec(),
+        Direction::After => messages[..keep].to_vec(),
+    };
+    (kept, cut)
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per request type, each a few lines: the table of the module documentation"
+)]
+async fn answer(ctx: &Ctx, op: Op) -> Reply {
+    let store = &ctx.shared.store;
+    if names_hidden(ctx, &op).await {
+        return Err(not_found("room or record"));
+    }
+    let failed = |e: ActionError| action_refused(&e);
+    match op {
+        Op::History {
+            room,
+            message,
+            time,
+            direction,
+            limit,
+        } => {
+            let point = match (message, time) {
+                (Some(message), _) => Point::Message(message),
+                (None, Some(time)) => Point::Time(time),
+                (None, None) => Point::Edge,
+            };
+            let way = match direction {
+                Direction::Before => StoreDirection::Before,
+                Direction::After => StoreDirection::After,
+            };
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            let page = store.history(&room, &point, way, limit).map_err(failed)?;
+            let images: Vec<RecordImage> = page
+                .messages
+                .iter()
+                .filter_map(|m| image_of(m, "message", &m.key))
+                .collect();
+            let (messages, cut) = fit(images, direction);
+            Ok(Some(
+                HistoryPage {
+                    messages,
+                    more: page.more || cut,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ))
+        }
+        Op::AttachmentLink {
+            message,
+            blob_id,
+            lifetime,
+        } => match store.attachment_link(&message, &blob_id, Duration::from_secs(lifetime)) {
+            Some(url) => Ok(Some(
+                Link {
+                    url,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            )),
+            None => Err(not_found("attachment")),
+        },
+        Op::BlobPut { upload, data, last } => blob_put(ctx, upload, data, last).await,
+        Op::BlobGet { blob_id, offset } => match StoreApi::blob_get(&**store, &blob_id).await {
+            Ok(Some(content)) => {
+                let size = content.len() as u64;
+                let start = usize::try_from(offset)
+                    .ok()
+                    .filter(|o| *o <= content.len())
+                    .ok_or_else(|| {
+                        refused(ErrorCode::InvalidArguments, "offset is past the blob's end")
+                    })?;
+                let end = start.saturating_add(BLOB_CHUNK_LEN).min(content.len());
+                Ok(Some(
+                    BlobChunk {
+                        data: content[start..end].to_vec(),
+                        size,
+                        extra: Vec::new(),
+                    }
+                    .to_payload(),
+                ))
+            }
+            Ok(None) => Err(not_found("blob")),
+            Err(e) => Err(refused(ErrorCode::NotFound, e.to_string())),
+        },
+        Op::BlobInfo { blob_id } => match StoreApi::blob_info(&**store, &blob_id).await {
+            Ok(Some(info)) => Ok(Some(
+                BlobInfo {
+                    blob_id: info.id.as_str().to_owned(),
+                    size: info.size,
+                    sha256: info.sha256,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            )),
+            Ok(None) => Err(not_found("blob")),
+            Err(e) => Err(refused(ErrorCode::NotFound, e.to_string())),
+        },
+        Op::Service { text } => {
+            let lines = mimid_agent_store::service::run_for_socket(
+                Arc::clone(store),
+                Some(Arc::clone(&ctx.shared.credentials)),
+                &format!("{} ({})", ctx.front_end, ctx.login.name),
+                &format!(
+                    "{} via mimid-agent {}",
+                    ctx.front_end,
+                    env!("CARGO_PKG_VERSION")
+                ),
+                &text,
+            )
+            .await;
+            Ok(Some(
+                ServiceReply {
+                    lines,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ))
+        }
+        Op::Login { secret, source } => {
+            let source = source_of(source.as_deref())?;
+            let credentials = Arc::clone(&ctx.shared.credentials);
+            let login =
+                tokio::task::spawn_blocking(move || credentials.check_plain(secret.expose()))
+                    .await
+                    .ok()
+                    .flatten();
+            match login {
+                Some(login) => {
+                    ctx.note_login(&login, source);
+                    Ok(Some(
+                        Credential {
+                            id: login.id.0,
+                            name: login.name,
+                            extra: Vec::new(),
+                        }
+                        .to_payload(),
+                    ))
+                }
+                None => {
+                    ctx.login_failed(source, "plain").await;
+                    Err(refused(ErrorCode::Unauthorized, "no such credential"))
+                }
+            }
+        }
+        Op::ScramStart {
+            client_first,
+            source,
+        } => {
+            let source = source_of(source.as_deref())?;
+            let session = {
+                let mut scram = lock(&ctx.scram);
+                scram
+                    .open
+                    .retain(|_, s| s.started.elapsed() < flow::SCRAM_SESSION_LIFETIME);
+                if scram.open.len() >= flow::MAX_SCRAM_SESSIONS {
+                    return Err(refused(
+                        ErrorCode::RateLimited,
+                        "too many SCRAM exchanges open on this connection",
+                    ));
+                }
+                let first = ctx
+                    .shared
+                    .credentials
+                    .scram_start(&client_first)
+                    .map_err(|e| refused(ErrorCode::InvalidArguments, e.to_string()))?;
+                scram.next += 1;
+                let session = scram.next;
+                let server_first = first.message().as_bytes().to_vec();
+                scram.open.insert(
+                    session,
+                    ScramSession {
+                        first,
+                        source,
+                        started: Instant::now(),
+                    },
+                );
+                (session, server_first)
+            };
+            Ok(Some(
+                ScramChallenge {
+                    session: session.0,
+                    server_first: session.1,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ))
+        }
+        Op::ScramFinish {
+            session,
+            client_final,
+        } => {
+            let open = lock(&ctx.scram).open.remove(&session);
+            let Some(open) = open.filter(|s| s.started.elapsed() < flow::SCRAM_SESSION_LIFETIME)
+            else {
+                return Err(not_found("SCRAM exchange"));
+            };
+            match ctx
+                .shared
+                .credentials
+                .scram_finish(&open.first, client_final.expose())
+            {
+                Ok((login, server_final)) => {
+                    ctx.note_login(&login, open.source);
+                    Ok(Some(
+                        ScramFinal {
+                            credential: Credential {
+                                id: login.id.0,
+                                name: login.name,
+                                extra: Vec::new(),
+                            },
+                            server_final: server_final.into_bytes(),
+                            extra: Vec::new(),
+                        }
+                        .to_payload(),
+                    ))
+                }
+                Err(error @ (ScramError::Proof | ScramError::Nonce)) => {
+                    ctx.login_failed(open.source, "scram-sha-256").await;
+                    Err(refused(ErrorCode::Unauthorized, error.to_string()))
+                }
+                Err(error) => Err(refused(ErrorCode::InvalidArguments, error.to_string())),
+            }
+        }
+        Op::PeerIdentify { addr } => {
+            let peer: SocketAddr = addr.parse().map_err(|_| {
+                refused(ErrorCode::InvalidArguments, "addr is not a socket address")
+            })?;
+            let Some(tailnet) = &ctx.shared.tailnet else {
+                return Ok(None);
+            };
+            Ok(tailnet.identify(peer).await.map(|matched| {
+                PeerName {
+                    node: matched.node,
+                    matched: matched.matched,
+                    extra: Vec::new(),
+                }
+                .to_payload()
+            }))
+        }
+        Op::Ping => {
+            // Decision mimid-1wgh.132: answered once the agent is free.
+            drop(store.agent().lock().await);
+            Ok(None)
+        }
+        Op::RecordCounts => {
+            let counts = store.record_counts();
+            Ok(Some(
+                RecordCounts {
+                    rooms_active: counts.rooms_active as u64,
+                    rooms_leaving: counts.rooms_leaving as u64,
+                    rooms_left: counts.rooms_left as u64,
+                    messages: counts.messages as u64,
+                    people: counts.people as u64,
+                    invites_pending: counts.invites_pending as u64,
+                    change_feed_at: counts.change_feed_at,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ))
+        }
+        Op::CreateRoom { key, name, invite } => {
+            let room = store
+                .create_room(key, &name, &invite)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&room, "room", &room.key),
+                ..ActionResult::default()
+            })
+        }
+        Op::OpenDirect { key, user } => {
+            let (room, made) = store.open_direct(key, &user).await.map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&room, "room", &room.key),
+                changed: Some(made),
+                ..ActionResult::default()
+            })
+        }
+        Op::ChangeMembers {
+            room,
+            invite,
+            remove,
+            roles,
+            leave,
+        } => {
+            let mut changes = MemberChanges::new();
+            changes.invite = invite.unwrap_or_default();
+            changes.remove = remove.unwrap_or_default();
+            changes.roles = roles
+                .unwrap_or_default()
+                .into_iter()
+                .map(|change| {
+                    let role = match change.role {
+                        Role::Admin => StoreRole::Admin,
+                        Role::Member => StoreRole::Member,
+                    };
+                    (change.user, role)
+                })
+                .collect();
+            changes.leave = leave.unwrap_or(false);
+            let done = store
+                .change_members(&room, &changes)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::SetSubject { room, subject } => {
+            let done = store.set_subject(&room, &subject).await.map_err(failed)?;
+            action(ActionResult {
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::Leave { room } => {
+            let done = store.leave(&room).await.map_err(failed)?;
+            action(ActionResult {
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::Kick { room, users } => {
+            let done = store.kick(&room, &users).await.map_err(failed)?;
+            action(ActionResult {
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::ForgetRoom { room } => action(ActionResult {
+            changed: Some(store.forget_room(&room).await.is_some()),
+            ..ActionResult::default()
+        }),
+        Op::HideRoom { room } => {
+            store.hide_room(&room).await.map_err(failed)?;
+            Ok(None)
+        }
+        Op::Send {
+            key,
+            room,
+            text,
+            files,
+            expiry,
+            in_reply_to,
+            in_reply_to_version,
+            topic,
+        } => {
+            let files: Vec<StoreFile> = files
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| StoreFile::new(f.blob_id, f.media_type, f.file_name))
+                .collect();
+            let mut options = SendOptions::new();
+            if let Some(expiry) = expiry {
+                options.expiry = StoreExpiry {
+                    sender_expires_at: expiry.sender_expires_at,
+                    burn_on_read: expiry.burn_on_read.unwrap_or(false),
+                    expires_after_read_seconds: expiry
+                        .expires_after_read_seconds
+                        .map(|s| {
+                            u32::try_from(s).map_err(|_| {
+                                refused(
+                                    ErrorCode::InvalidArguments,
+                                    "expiresAfterReadSeconds is too large",
+                                )
+                            })
+                        })
+                        .transpose()?,
+                };
+            }
+            options.in_reply_to = in_reply_to;
+            options.in_reply_to_version = reference(in_reply_to_version, "inReplyToVersion")?;
+            options.topic = match topic {
+                Topic::OfReply => StoreTopic::OfReply,
+                Topic::Absent => StoreTopic::Absent,
+                Topic::Id(id) => StoreTopic::Id(id),
+            };
+            let message = store
+                .send_message(key, &room, &text, &files, &options)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&message, "message", &message.key),
+                ..ActionResult::default()
+            })
+        }
+        Op::Edit {
+            message,
+            text,
+            body_type,
+        } => {
+            let body_type = match body_type {
+                BodyType::Plain => mimid_agent_store::content::BodyType::Plain,
+                BodyType::Markdown => mimid_agent_store::content::BodyType::Markdown,
+            };
+            let (message, done) = store
+                .edit(&message, &text, body_type)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&message, "message", &message.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::Retract { message } => {
+            let (message, done) = store.retract(&message).await.map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&message, "message", &message.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::React {
+            key,
+            message,
+            version,
+            reaction,
+        } => {
+            let version = reference(version, "version")?;
+            let (message, done) = store
+                .react(key, &message, version.as_ref(), &reaction)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&message, "message", &message.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::Unreact { message, reaction } => {
+            let (message, done) = store.unreact(&message, &reaction).await.map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&message, "message", &message.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::DeleteMessage { message } => action(ActionResult {
+            changed: Some(store.delete_message(&message).is_some()),
+            ..ActionResult::default()
+        }),
+        Op::Ban {
+            key,
+            room,
+            user,
+            reason,
+            expires_at,
+        } => {
+            let (ban, done) = store
+                .ban(key, &room, &user, reason, expires_at)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&ban, "ban", &ban.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
+        }
+        Op::SetBanTerms {
+            ban,
+            reason,
+            expires_at,
+        } => action(ActionResult {
+            changed: Some(store.set_ban_terms(&ban, reason, expires_at)),
+            ..ActionResult::default()
+        }),
+        Op::Unban { ban } => match store.unban(&ban).await.map_err(failed)? {
+            Some((ban, done)) => action(ActionResult {
+                record: image_of(&ban, "ban", &ban.key),
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            }),
+            None => action(ActionResult::default()),
+        },
+        Op::Report {
+            messages,
+            reason,
+            note,
+        } => {
+            let reported = store
+                .report(&messages, mimid_agent_core::AbuseType(reason), &note)
+                .await
+                .map_err(failed)?;
+            let outcome = match reported.outcome {
+                mimid_agent_core::ReportOutcome::Accepted => "accepted",
+                mimid_agent_core::ReportOutcome::NotAllowed => "notAllowed",
+                mimid_agent_core::ReportOutcome::UnverifiedMessage => "unverifiedMessage",
+                _ => "refused",
+            };
+            let value = map(vec![
+                ("room", text(&reported.room)),
+                ("outcome", text(outcome)),
+            ]);
+            action(ActionResult {
+                value: payload(value)?,
+                ..ActionResult::default()
+            })
+        }
+        Op::AddPerson {
+            key,
+            user,
+            display_name,
+        } => {
+            let person = store.add_person(key, &user, display_name);
+            action(ActionResult {
+                record: image_of(&person, "person", &person.key),
+                ..ActionResult::default()
+            })
+        }
+        Op::RenamePerson {
+            person,
+            display_name,
+        } => action(ActionResult {
+            changed: Some(store.rename_person(&person, display_name)),
+            ..ActionResult::default()
+        }),
+        Op::BlockPerson { person, blocked } => action(ActionResult {
+            changed: Some(store.block_person(&person, blocked)),
+            ..ActionResult::default()
+        }),
+        Op::ForgetPerson { person } => action(ActionResult {
+            changed: Some(store.forget_person(&person).is_some()),
+            ..ActionResult::default()
+        }),
+        Op::SetReadPosition {
+            key,
+            room,
+            message,
+            at,
+        } => {
+            let position = store.set_read_position(key, room, message, at);
+            action(ActionResult {
+                record: image_of(&position, "readPosition", &position.key),
+                ..ActionResult::default()
+            })
+        }
+        Op::ForgetReadPosition { key } => action(ActionResult {
+            changed: Some(store.forget_read_position(&key).is_some()),
+            ..ActionResult::default()
+        }),
+        Op::SetMessageExpiry { room, seconds } => action(ActionResult {
+            changed: Some(store.set_message_expiry(&room, seconds)),
+            ..ActionResult::default()
+        }),
+        Op::MarkRead { message, at } => action(ActionResult {
+            changed: Some(store.mark_read(&message, at)),
+            ..ActionResult::default()
+        }),
+        Op::Allow { user } => {
+            store.allow(&user).await.map_err(failed)?;
+            Ok(None)
+        }
+        Op::Deny { user } => {
+            store.deny(&user).await.map_err(failed)?;
+            Ok(None)
+        }
+        Op::Consents => {
+            let consents = store.consents().await.map_err(failed)?;
+            let value = Value::Array(
+                consents
+                    .iter()
+                    .map(|c| {
+                        let mut entries = vec![
+                            ("id", text(&c.id)),
+                            ("requester", text(&c.requester)),
+                            ("target", text(&c.target)),
+                            ("requested", Value::Bool(c.requested)),
+                        ];
+                        if let Some(room) = &c.room {
+                            entries.push(("room", text(room)));
+                        }
+                        if let Some(decision) = &c.decision {
+                            entries.push(("decision", text(decision)));
+                        }
+                        map(entries)
+                    })
+                    .collect(),
+            );
+            action(ActionResult {
+                value: payload(value)?,
+                ..ActionResult::default()
+            })
+        }
+        Op::Devices => {
+            let devices = store.devices().await.map_err(failed)?;
+            let value = Value::Array(
+                devices
+                    .iter()
+                    .map(|d| {
+                        map(vec![
+                            ("id", text(&d.id)),
+                            ("signatureKey", Value::Text(hex(&d.signature_key))),
+                            ("thisDevice", Value::Bool(d.this_device)),
+                        ])
+                    })
+                    .collect(),
+            );
+            action(ActionResult {
+                value: payload(value)?,
+                ..ActionResult::default()
+            })
+        }
+        Op::ForgetDevice { device } => {
+            let forgotten = store.forget_device(&device).await.map_err(failed)?;
+            let value = map(vec![
+                (
+                    "removedFrom",
+                    Value::Array(forgotten.removed_from.iter().map(|r| text(r)).collect()),
+                ),
+                (
+                    "failed",
+                    Value::Array(
+                        forgotten
+                            .failed
+                            .iter()
+                            .map(|(room, reason)| {
+                                map(vec![("room", text(room)), ("reason", text(reason))])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            action(ActionResult {
+                value: payload(value)?,
+                ..ActionResult::default()
+            })
+        }
+        Op::AcceptInvite { number } => {
+            let room = store.accept_invite(number).await.map_err(failed)?;
+            action(ActionResult {
+                value: payload(Value::Text(room))?,
+                ..ActionResult::default()
+            })
+        }
+        Op::DeclineInvite { number } => {
+            store.decline_invite(number).await.map_err(failed)?;
+            Ok(None)
+        }
+        Op::StartCall { key, parent, among } => {
+            let room = store
+                .start_call(key, &parent, among.as_deref())
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                record: image_of(&room, "room", &room.key),
+                ..ActionResult::default()
+            })
+        }
+        Op::SendCallSignal { room, kind, sdp } => {
+            let kind = match kind {
+                SignalKind::Offer => mimid_agent_core::SignalKind::Offer,
+                SignalKind::Answer => mimid_agent_core::SignalKind::Answer,
+                SignalKind::Candidate => mimid_agent_core::SignalKind::Candidate,
+            };
+            store
+                .send_call_signal(&room, kind, &sdp)
+                .await
+                .map_err(failed)?;
+            Ok(None)
+        }
+        // Load and Subscribe are `run`'s; a request type this agent does
+        // not know never decodes.
+        _ => Err(refused(
+            ErrorCode::BadMessage,
+            "not a request this agent answers",
+        )),
+    }
+}
+
+/// `BlobPut`: a chunk of an upload, kept until its last (decision
+/// mimid-1wgh.276).
+async fn blob_put(ctx: &Ctx, upload: Option<u64>, data: Vec<u8>, last: bool) -> Reply {
+    let content = {
+        let mut uploads = lock(&ctx.uploads);
+        let number = match upload {
+            Some(number) if uploads.open.contains_key(&number) => number,
+            Some(_) => return Err(not_found("upload")),
+            None => {
+                if uploads.open.len() >= crate::MAX_CONCURRENT_UPLOAD {
+                    return Err(refused(
+                        ErrorCode::RateLimited,
+                        "too many uploads open on this connection",
+                    ));
+                }
+                uploads.next += 1;
+                let number = uploads.next;
+                uploads.open.insert(number, Vec::new());
+                number
+            }
+        };
+        let Some(content) = uploads.open.get_mut(&number) else {
+            return Err(not_found("upload"));
+        };
+        if content.len() + data.len() > crate::MAX_SIZE_UPLOAD {
+            uploads.open.remove(&number);
+            return Err(refused(
+                ErrorCode::TooLarge,
+                format!("a blob is at most {} octets", crate::MAX_SIZE_UPLOAD),
+            ));
+        }
+        content.extend_from_slice(&data);
+        if !last {
+            return Ok(Some(
+                BlobUpload {
+                    upload: number,
+                    extra: Vec::new(),
+                }
+                .to_payload(),
+            ));
+        }
+        uploads.open.remove(&number).unwrap_or_default()
+    };
+    match StoreApi::blob_put(&*ctx.shared.store, &content).await {
+        Ok(info) => Ok(Some(
+            BlobInfo {
+                blob_id: info.id.as_str().to_owned(),
+                size: info.size,
+                sha256: info.sha256,
+                extra: Vec::new(),
+            }
+            .to_payload(),
+        )),
+        Err(e) => Err(refused(ErrorCode::ServerFail, e.to_string())),
+    }
+}
