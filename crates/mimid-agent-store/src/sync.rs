@@ -1039,6 +1039,9 @@ impl Store {
             }
             Event::Unsent { room, message_id } => {
                 let mut state = self.state();
+                // A self-state message refused: its blocks wait for no
+                // echo (decision mimid-1wgh.258).
+                state.blocks_echoed(&message_id);
                 let Some(room) = state.room_of_uri(&room).cloned() else {
                     return;
                 };
