@@ -21,6 +21,7 @@
 //! | Notice of the agent's | NOTICE from the server, with the notice's text; an identity notice gains a line naming the service command that acts on it (`crate::identity::notice_hint`). One about a room goes to its channel. One of the system Chat, about the account, the agent or a person (`NoticeKind::is_account_level`), is a NOTICE from the `*mimid` service nick to the user's own nick (`crate::system`; bead mimid-7n7n.28) |
 //! | Sender trust (docs/design/identity-trust.md §6.1) | `[changed identity] `, `[certificate unverified] ` or `[unverified device] ` before the first line of a marked message; `reviewcommit.com/trust=<trust>` on the first line of every received message that has one |
 //! | Pending invite | `:<inviter> INVITE <nick> #<channel>`, the channel the room will have (§7.13); `&invite-<number>` if its Welcome could not be read |
+//! | Message too large for a frame of the agent's socket (out of process only; decision mimid-1wgh.330) | NOTICE from the server to its channel, `a message too large to show here (<size> octets)`; for a query, to the user's own nick with `, in the query with <nick>`; for the system Chat, from the service to the user's own nick. Once per message per connection |
 //!
 //! A front end is told of its own writes too: the user's own message comes
 //! back from the feed, and is shown to the connection that sent it only
@@ -45,6 +46,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mimid_agent_store::Change;
+use mimid_agent_store::projection::Kind;
 use mimid_agent_store::record::{
     Invite, Key, Message, NoticeKind, OnBehalfOf, Reply, Room, RoomStatus, Sender,
 };
@@ -52,6 +54,11 @@ use mimid_agent_store::record::{
 use crate::conn::{ChannelView, Session, ShownMessage, one_line};
 use crate::line::{Out, split_text};
 use crate::names::{Identity, SERVICE_NICK};
+
+/// What a message too large for a frame of the agent's front-end socket
+/// is shown as; its size follows (decision mimid-1wgh.330). INVENTED,
+/// NOT FROM SPEC.
+pub(crate) const TOO_LARGE: &str = "a message too large to show here";
 
 /// Milliseconds since the UNIX epoch, now.
 pub(crate) fn now_ms() -> u64 {
@@ -329,6 +336,9 @@ impl Session {
                 if let Some(view) = self.channels.remove(key) {
                     self.part_own(&view.name, "deleted here");
                 }
+            }
+            Change::MessageAdded(key) | Change::MessageChanged(key) if self.is_too_large(key) => {
+                self.show_too_large(key);
             }
             Change::MessageAdded(key) => self.show_message(key),
             Change::MessageChanged(key) if self.settled(key) => self.show_message(key),
@@ -863,6 +873,47 @@ impl Session {
         if self.is_system_notice(&m.record) {
             self.note_system_shown(m.record.seq);
         }
+    }
+
+    /// Whether message `key` is one the agent sent this front end only as
+    /// a stub, too large for a frame of its socket (out of process only;
+    /// decision mimid-1wgh.330).
+    fn is_too_large(&self, key: &str) -> bool {
+        self.shared.store.too_large(Kind::Message, key).is_some()
+    }
+
+    /// Says once that message `key` is too large to show: a NOTICE from
+    /// the server to its room's channel, or to the user's own nick naming
+    /// the query it is in, or from the service for the system Chat
+    /// (decision mimid-1wgh.330). Nothing for a message of a room shown
+    /// nowhere here, as for any other message there.
+    fn show_too_large(&mut self, key: &str) {
+        let Some(stub) = self.shared.store.too_large(Kind::Message, key) else {
+            return;
+        };
+        if self.too_large_shown.contains(key) {
+            return;
+        }
+        let text = format!("{TOO_LARGE} ({} octets)", stub.size);
+        let me = self.me().nick;
+        let system = self.shared.store.system_chat().map(|c| c.key);
+        let (source, target, text) = match stub.room.as_deref() {
+            Some(room) if system.as_deref() == Some(room) => (self.service_mask(), me, text),
+            Some(room) => match self.channels.get(room) {
+                Some(view) => (self.shared.server.clone(), view.name.clone(), text),
+                None => match self.target_of(room, None) {
+                    Some(peer) => (
+                        self.shared.server.clone(),
+                        me,
+                        format!("{text}, in the query with {peer}"),
+                    ),
+                    None => return,
+                },
+            },
+            None => (self.shared.server.clone(), me, text),
+        };
+        self.too_large_shown.insert(key.to_owned());
+        self.send(&Out::new(&source, "NOTICE", vec![target, text]));
     }
 
     /// The lines of message `m`, not retracted: its text from the sender

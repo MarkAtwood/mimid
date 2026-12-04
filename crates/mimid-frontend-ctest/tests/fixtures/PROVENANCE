@@ -1,5 +1,6 @@
 # PROVENANCE: front-end protocol v1 fixtures for requests the C library
-# sends that step 1's fixtures do not cover (bead mimid-wmdj.1.8)
+# sends that step 1's fixtures do not cover (bead mimid-wmdj.1.8), and
+# one agent message (bead mimid-wmdj.1.11)
 #
 # Source: hand-encoded on 2026-12-04 from the CDDL of
 # docs/design/agent-frontend-protocol.md §4.3, byte by byte, with a
@@ -26,6 +27,13 @@
 #   decoder to read it as the Rust one does, and the C library to build
 #   the same frame through its API (clients/c/tests/mfe_tool.c `build`).
 #
+# records-mixed.hex (bead mimid-wmdj.1.11, added 2026-12-04, made the
+# same way) is the one agent message here: a Records frame holding a
+# record and a stub (decision mimid-1wgh.275 item 4), the stub with a
+# member version 1 does not name. tests/fixtures.rs requires the Rust
+# decoder to read and re-encode it, and the C decoder to read it, the
+# stub through mfe_stub_entry, as the Rust one does.
+#
 # SHA-256:
 #   6524bd061b7be1d24c44723d8a1c856118288f047d0be35364728ad95caec78b  blob-get.hex
 #   e7e8dd7cf7d5f6ddd0b010d493c14c6853e73c2194aa814fb5836d6dcc2585a5  create-room.hex
@@ -33,7 +41,8 @@
 #   1b781dda065ba764e1d0f841433cb4866ce734004f28d9f0fa48014a3cb02e9d  mark-read.hex
 #   134c9f4b7d451c04f3bb11296214032c7b5ed7a3d50e920be3f5ed487a5b02a6  open-direct.hex
 #   8b113e000e1f6a664e17aee43d835020e98575cea3b513a68cb511293cea8515  react.hex
+#   ba98e90e762ab1ddaf0b78c7f646edfe6a5f53bb1a9fd537b47b35479d67eb56  records-mixed.hex
 #   3355905c050e90c16473283f8d1cdd65086d531ed1d8a4d8908a002016612bcc  scram-finish.hex
 #   f72f6d76ff223000a5e64e6f323ffeda71727371d82be12f30249de249c90cba  set-read-position.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   3e91ff9dc4bd55a0aa6d95ca93b718220e73a117e0c63e956c19a0e224176d2b  oracle/cbor2_check.out
+#   fb12cb8d185887e034edc7fec4a4cba13531115b40b289dbceaa9aecdf565a5d  oracle/cbor2_check.out

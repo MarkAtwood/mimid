@@ -24,6 +24,11 @@
 # (decision mimid-1wgh.261), and a record's members are the store's to
 # pin, with its own fixtures.
 #
+# records-stub.hex and changed-stub.hex (bead mimid-wmdj.1.11, added
+# 2026-12-04, hand-encoded the same way, each string's ASCII looked up
+# and printed as hex) are a record's stub in place of its image (decision
+# mimid-1wgh.275 item 4): one with its "room", one without.
+#
 # Three files are frames a receiver must refuse, each good CBOR:
 #   records-ext.hex        a record image with its "ext" member;
 #   noncanonical-ping.hex  map keys out of the core deterministic order;
@@ -43,6 +48,7 @@
 #   7f8c27cf09e17a4a35683f529f53c554c02fb7c230df40b1c5df927971062ff7  changed-call-signal.hex
 #   7fb5b97f88ca26ea50f01c83c2eb7ed4721f71b81a5111242b04df95e3f79f92  changed-message-added.hex
 #   4ab5aac8740392fff772ec829aaa8b7a9d08180e8672cdfa6cca98a9896f58e5  changed-room-forgotten.hex
+#   d22090217d420ddc3778b7645a434cd8f80b7bef1372389bd7d1d9374830ddea  changed-stub.hex
 #   0a05a11cd5015ecc4b59a1d3c8147860294444fd7290da1fca0974e68262dab7  credential-revoked.hex
 #   3d1210d3e8d09f098a5b074e1302a712cb3035d49af4500da27ac818e3478a05  error-busy.hex
 #   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
@@ -53,6 +59,7 @@
 #   110c37f2689d6697f67646c71d86b277b4102b8568f91004fe086b74a8e95fe8  noncanonical-ping.hex
 #   0e04d8d01b4c43835cc78113e6a2c5a21084d0d93875dd14116949e2f6cb9fac  ping.hex
 #   cd9527d8aba2e62e2b43b5989a93f58ab657963ea087ad9596d6c32331c234fc  records-ext.hex
+#   0f5eecdc8bcaff6b4e96e0f5563dcfbab1baaa83152824674d309d0c9cde7816  records-stub.hex
 #   bf52ced9846e529df57e7f64a1faf7d1ac4910a52427a41fecc19d5d1f244480  records.hex
 #   0e4d3f6c1986f1f6db6bb89e495c78b388bce476e70ed9d62122f95a6dce7823  report.hex
 #   4a373bc9aad3eddddb39afe24189f2bc7e72b35138330ddc0dfafda14041adfa  scram-start.hex
@@ -62,4 +69,4 @@
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   2a9e52e6daf57292b6e6546b25d5427e0d6560fb2c1c7f6d00bf7290fd9fe6c3  oracle/cbor2_check.out
+#   1fe962e563f94b02aace4e63ca8ee40c220f1a7f7bafa7490f771dc49a7eabd5  oracle/cbor2_check.out

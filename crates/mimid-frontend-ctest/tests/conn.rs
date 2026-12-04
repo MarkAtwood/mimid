@@ -9,8 +9,8 @@ use mimid_frontend::cbor::Value;
 use mimid_frontend::frame;
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, Change, Changed, CredentialRevoked, ErrorCode, ErrorMessage,
-    FrontEndHello, FrontEndMessage, Loaded, Op, Record, RecordImage, RecordType, Records, Request,
-    Secret, TooOld,
+    FrontEndHello, FrontEndMessage, Loaded, Op, Record, RecordEntry, RecordImage, RecordType,
+    Records, Request, Secret, TooOld,
 };
 use mimid_frontend_ctest::{hex, tool};
 
@@ -75,11 +75,11 @@ fn answers_are_matched_to_their_requests() {
         hello(),
         AgentMessage::Records(Records {
             id: 1,
-            records: vec![Record {
+            records: vec![RecordEntry::Record(Record {
                 record_type: RecordType::Room,
                 record: image.clone(),
                 extra: Vec::new(),
-            }],
+            })],
             extra: Vec::new(),
         }),
         AgentMessage::Loaded(Loaded {
@@ -92,6 +92,7 @@ fn answers_are_matched_to_their_requests() {
             seq: 6,
             change: Change::MessageAdded("M1".to_owned()),
             record: Some(image),
+            stub: None,
             extra: Vec::new(),
         }),
         answer(3),

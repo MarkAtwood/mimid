@@ -456,6 +456,9 @@ pub(crate) struct Session {
     /// Messages and reactions this connection sent, not yet seen on the
     /// feed.
     pub(crate) own_sends: HashSet<Key>,
+    /// Messages this connection said were too large to show
+    /// ([`Session::show_too_large`]), so each is said once.
+    pub(crate) too_large_shown: HashSet<Key>,
     /// The pack list the last `xdcc list` built, which `xdcc send` and
     /// `xdcc info` number into (bead mimid-kcea). Per connection and per
     /// list, as a file-serving bot's pack list is: a later list
@@ -518,6 +521,7 @@ impl Session {
             monitor: BTreeMap::new(),
             accepted_names: HashMap::new(),
             own_sends: HashSet::new(),
+            too_large_shown: HashSet::new(),
             packs: Vec::new(),
             connected_at: 0,
             delivered: Vec::new(),

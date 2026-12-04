@@ -29,7 +29,9 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 use mimid_frontend::cbor::{self, Value};
-use mimid_frontend::{AgentMessage, Change, DecodeError, FrontEndMessage, MessageError};
+use mimid_frontend::{
+    AgentMessage, Change, DecodeError, FrontEndMessage, MessageError, RecordEntry, RecordStub,
+};
 
 /// The test program built from clients/c/tests/mfe_tool.c.
 pub const TOOL: &str = env!("MFE_TOOL");
@@ -178,13 +180,17 @@ pub fn dump_agent(message: &AgentMessage) -> String {
         }
         AgentMessage::Records(m) => {
             let _ = writeln!(o, "type Records\nid {}\nrecords {}", m.id, m.records.len());
-            for r in &m.records {
-                let _ = writeln!(
-                    o,
-                    "record {} {}",
-                    r.record_type.name(),
-                    diag(r.record.value())
-                );
+            for entry in &m.records {
+                let _ = match entry {
+                    RecordEntry::Record(r) => writeln!(
+                        o,
+                        "record {} {}",
+                        r.record_type.name(),
+                        diag(r.record.value())
+                    ),
+                    RecordEntry::Stub(s) => writeln!(o, "{}", stub_line(s)),
+                    other => panic!("an entry this crate does not know: {other:?}"),
+                };
             }
             m.extra.len()
         }
@@ -202,6 +208,10 @@ pub fn dump_agent(message: &AgentMessage) -> String {
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |r| diag(r.value()));
             let _ = writeln!(o, "record {record}");
+            let _ = match &m.stub {
+                Some(s) => writeln!(o, "{}", stub_line(s)),
+                None => writeln!(o, "stub none"),
+            };
             m.extra.len()
         }
         AgentMessage::TooOld(m) => {
@@ -236,6 +246,21 @@ pub fn dump_agent(message: &AgentMessage) -> String {
     };
     tail(&mut out, extra, &message.encode());
     out
+}
+
+/// A stub as the dump writes it (mfe_tool.c `dump_stub`, which reads it
+/// through the library's `mfe_stub_entry`).
+fn stub_line(s: &RecordStub) -> String {
+    let room = s
+        .room
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |r| quoted(r.as_bytes()));
+    format!(
+        "stub {} key {} size {} room {room}",
+        s.record_type.name(),
+        quoted(s.key.as_bytes()),
+        s.size
+    )
 }
 
 /// The key the C library gives a `Changed`: the record's, or the room's

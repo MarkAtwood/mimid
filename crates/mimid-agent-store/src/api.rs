@@ -10,6 +10,8 @@
 //! reaches past the store: [`StoreApi::ping`] for the agent lock a `PING`
 //! waits on (decision mimid-1wgh.132), and [`StoreApi::blob_put`],
 //! [`StoreApi::blob_get`] and [`StoreApi::blob_info`] for the blob store.
+//! One more has no counterpart on `Store`: [`StoreApi::too_large`], for
+//! a record the socket sent only as a stub, which a `Store` never has.
 //! `Store::add_frontend` is not in it: registering a [`crate::Frontend`]
 //! is the in-process path, which keeps names in `ext` (step 5a).
 //!
@@ -69,6 +71,7 @@ use crate::credentials::{CredentialId, Credentials, Login};
 use crate::db::FileError;
 use crate::feed::TooOld;
 use crate::history::{Direction, Page, Point};
+use crate::projection::Kind;
 use crate::record::{Ban, Call, Key, Message, MessageExpiry, ReadPosition, Room, SystemChat};
 use crate::state::State;
 use crate::store::{RecordCounts, Store};
@@ -133,6 +136,27 @@ pub enum BlobAccessError {
     Remote(#[from] RemoteError),
 }
 
+/// A record a front end outside the agent's process was sent only as a
+/// stub, its image too large for a frame ([`StoreApi::too_large`]).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.330).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TooLarge {
+    /// The octets of its image, encoded.
+    pub size: u64,
+    /// The key of the room it belongs to, if it has one (a message, a
+    /// ban, a read position).
+    pub room: Option<Key>,
+}
+
+impl TooLarge {
+    /// A stub's `size` and `room`.
+    #[must_use]
+    pub fn new(size: u64, room: Option<Key>) -> Self {
+        Self { size, room }
+    }
+}
+
 /// The store as a front end uses it: [`Store`]'s methods of the same
 /// names, which the [`Store`] implementation calls (see the module
 /// documentation for which are async and why).
@@ -171,6 +195,17 @@ pub trait StoreApi: Send + Sync {
         direction: Direction,
         limit: usize,
     ) -> Result<Page, ActionError>;
+    /// Whether record `key` of `kind` is one the front end was sent only
+    /// as a stub, too large for a frame of the front-end socket (decision
+    /// mimid-1wgh.275 item 4; decision mimid-1wgh.330): its size and
+    /// room. Such a record is in neither [`StoreApi::state`] nor a
+    /// [`StoreApi::history`] page as it is now; one sent whole before is
+    /// kept there as it was. Always `None` for a [`Store`], which holds
+    /// every record whole; the default.
+    fn too_large(&self, kind: Kind, key: &str) -> Option<TooLarge> {
+        let _ = (kind, key);
+        None
+    }
     /// [`Store::did_of`].
     fn did_of<'a>(&'a self, user: &'a str) -> ApiFuture<'a, Option<String>>;
     /// [`Store::attachment_link`].

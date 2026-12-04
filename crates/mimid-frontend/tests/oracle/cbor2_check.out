@@ -16,6 +16,8 @@ changed-message-added.hex: ok
   {'t': 'Changed', 'key': 'M1', 'seq': 301, 'change': 'MessageAdded', 'record': {'key': 'M1', 'room': 'R1', 'text': 'hi'}}
 changed-room-forgotten.hex: ok
   {'t': 'Changed', 'key': 'R1', 'seq': 302, 'bans': [], 'change': 'RoomForgotten', 'messages': ['M1']}
+changed-stub.hex: ok
+  {'t': 'Changed', 'key': 'P1', 'seq': 304, 'stub': {'key': 'P1', 'size': 1048600, 'type': 'Person', 'tooLarge': true}, 'change': 'PersonChanged'}
 credential-revoked.hex: ok
   {'t': 'CredentialRevoked', 'credential': 3}
 error-busy.hex: ok
@@ -36,6 +38,8 @@ ping.hex: ok
   {'t': 'Ping', 'id': 14}
 records-ext.hex: ok
   {'t': 'Records', 'id': 1, 'records': [{'type': 'Room', 'record': {'ext': {}, 'key': 'R1'}}]}
+records-stub.hex: ok
+  {'t': 'Records', 'id': 1, 'records': [{'key': 'M1', 'room': 'R1', 'size': 1048577, 'type': 'Message', 'tooLarge': true}]}
 records.hex: ok
   {'t': 'Records', 'id': 1, 'records': [{'type': 'Room', 'record': {'n': -2, 'key': 'R1', 'name': 'x'}}]}
 report.hex: ok

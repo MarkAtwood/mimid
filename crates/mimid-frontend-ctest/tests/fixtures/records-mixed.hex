@@ -1,0 +1,37 @@
+; Records = {"t": "Records", "id": 2,
+;            "records": [{"type": "Room", "record": {"key": "R1"}},
+;                        {"type": "Ban", "key": "B1", "tooLarge": true,
+;                         "size": 0, "room": "R1", "zz": null}]}
+; A record and a stub in one frame (decision mimid-1wgh.275 item 4); the
+; stub carries a member version 1 does not name ("zz"), kept and written
+; back, and the least size.
+; Keys: t, id, records; first entry: type, record; second entry: zz,
+; key, room, size, type, tooLarge (shorter first; "r" < "s" < "t").
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 52 65 63 6f 72 64 73             ; "Records" (7)
+62 69 64                            ; "id"
+02                                  ; 2
+67 72 65 63 6f 72 64 73             ; "records" (7)
+82                                  ; array, 2 items
+a2                                  ; map, 2 pairs
+64 74 79 70 65                      ; "type"
+64 52 6f 6f 6d                      ; "Room"
+66 72 65 63 6f 72 64                ; "record"
+a1                                  ; map, 1 pair
+63 6b 65 79                         ; "key"
+62 52 31                            ; "R1"
+a6                                  ; map, 6 pairs
+62 7a 7a                            ; "zz"
+f6                                  ; null
+63 6b 65 79                         ; "key"
+62 42 31                            ; "B1"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+64 73 69 7a 65                      ; "size"
+00                                  ; 0
+64 74 79 70 65                      ; "type"
+63 42 61 6e                         ; "Ban"
+68                                  ; text, 8 bytes
+74 6f 6f 4c 61 72 67 65             ; "tooLarge"
+f5                                  ; true

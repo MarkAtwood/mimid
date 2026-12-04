@@ -8,7 +8,7 @@ use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk};
 use mimid_frontend::{
     AgentMessage, BLOB_CHUNK_LEN, DecodeError, FRAME_PREFIX_LEN, FrontEndMessage, MAX_FRAME_LEN,
     MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN, MAX_RECORD_DEPTH,
-    MAX_SCRAM_LEN, MAX_SECRET_LEN, Op, Payload, Request,
+    MAX_SCRAM_LEN, MAX_SECRET_LEN, Op, Payload, RecordEntry, Request,
 };
 
 fn text(t: &str) -> Value {
@@ -829,4 +829,198 @@ fn unknown_members_are_kept_in_requests() {
     };
     assert_eq!(extra.len(), 1);
     assert_eq!(message.encode(), bytes);
+}
+
+// --- Stubs (decision mimid-1wgh.275 item 4) --------------------------------
+
+/// A stub map of a Message `M1` in room `R1`, `pairs` put over it.
+fn stub_with(pairs: &[(&str, Value)]) -> Value {
+    let mut all = vec![
+        ("type", text("Message")),
+        ("key", text("M1")),
+        ("tooLarge", Value::Bool(true)),
+        ("size", Value::Uint(2_000_000)),
+        ("room", text("R1")),
+    ];
+    for (k, v) in pairs {
+        all.retain(|(key, _)| key != k);
+        all.push((k, v.clone()));
+    }
+    Value::Map(all.into_iter().map(|(k, v)| (text(k), v)).collect())
+}
+
+/// Map `value` without its member `name`.
+fn without(value: Value, name: &str) -> Value {
+    match value {
+        Value::Map(entries) => Value::Map(
+            entries
+                .into_iter()
+                .filter(|(k, _)| *k != text(name))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn records_of(entry: Value) -> Vec<u8> {
+    body(&[
+        ("t", text("Records")),
+        ("id", Value::Uint(1)),
+        ("records", Value::Array(vec![entry])),
+    ])
+}
+
+fn changed_of(pairs: &[(&str, Value)]) -> Vec<u8> {
+    let mut all = vec![
+        ("t", text("Changed")),
+        ("seq", Value::Uint(1)),
+        ("change", text("MessageChanged")),
+        ("key", text("M1")),
+    ];
+    all.extend(pairs.iter().cloned());
+    body(&all)
+}
+
+#[test]
+fn a_stub_is_read_in_records_and_in_changed() {
+    let AgentMessage::Records(r) = AgentMessage::decode(&records_of(stub_with(&[]))).unwrap()
+    else {
+        panic!("not Records");
+    };
+    let [RecordEntry::Stub(stub)] = r.records.as_slice() else {
+        panic!("{r:?}");
+    };
+    assert_eq!(
+        (stub.key.as_str(), stub.size, stub.room.as_deref()),
+        ("M1", 2_000_000, Some("R1"))
+    );
+    let AgentMessage::Changed(c) =
+        AgentMessage::decode(&changed_of(&[("stub", stub_with(&[]))])).unwrap()
+    else {
+        panic!("not Changed");
+    };
+    assert!(c.record.is_none());
+    assert_eq!(c.stub.as_ref().map(|s| s.size), Some(2_000_000));
+    // At its limits: a key and a room of MAX_KEY_LEN, the largest size.
+    let long = "k".repeat(MAX_KEY_LEN);
+    let at = stub_with(&[
+        ("key", text(&long)),
+        ("room", text(&long)),
+        ("size", Value::Uint(u64::MAX)),
+    ]);
+    assert!(AgentMessage::decode(&records_of(at)).is_ok());
+}
+
+#[test]
+fn a_stub_breaking_a_rule_is_refused_with_its_reason() {
+    let past = "k".repeat(MAX_KEY_LEN + 1);
+    let bad_length = |member| DecodeError::BadLength {
+        member,
+        max: MAX_KEY_LEN,
+    };
+    let cases: Vec<(Value, DecodeError)> = vec![
+        (
+            stub_with(&[("tooLarge", Value::Bool(false))]),
+            DecodeError::Invalid("tooLarge"),
+        ),
+        (
+            stub_with(&[("tooLarge", Value::Uint(1))]),
+            DecodeError::WrongType("tooLarge"),
+        ),
+        (
+            stub_with(&[("tooLarge", Value::Null)]),
+            DecodeError::WrongType("tooLarge"),
+        ),
+        (
+            stub_with(&[("record", Value::Map(Vec::new()))]),
+            DecodeError::Invalid("record"),
+        ),
+        (
+            without(stub_with(&[]), "key"),
+            DecodeError::MissingMember("key"),
+        ),
+        (stub_with(&[("key", text(""))]), bad_length("key")),
+        (stub_with(&[("key", text(&past))]), bad_length("key")),
+        (stub_with(&[("room", text(&past))]), bad_length("room")),
+        (
+            stub_with(&[("room", Value::Null)]),
+            DecodeError::WrongType("room"),
+        ),
+        (
+            without(stub_with(&[]), "size"),
+            DecodeError::MissingMember("size"),
+        ),
+        (
+            stub_with(&[("size", Value::Nint(0))]),
+            DecodeError::WrongType("size"),
+        ),
+        (
+            stub_with(&[("type", text("Frob"))]),
+            DecodeError::UnknownValue {
+                member: "type",
+                value: "Frob".to_owned(),
+            },
+        ),
+    ];
+    for (stub, expected) in cases {
+        assert_eq!(
+            agent_error(&records_of(stub.clone())),
+            expected,
+            "in Records: {stub:?}"
+        );
+        assert_eq!(
+            agent_error(&changed_of(&[("stub", stub.clone())])),
+            expected,
+            "in Changed: {stub:?}"
+        );
+    }
+    // Changed's stub must say tooLarge; a Records entry without it is a
+    // record, and needs one.
+    assert_eq!(
+        agent_error(&changed_of(&[(
+            "stub",
+            without(stub_with(&[]), "tooLarge")
+        )])),
+        DecodeError::MissingMember("tooLarge")
+    );
+    assert_eq!(
+        agent_error(&records_of(without(stub_with(&[]), "tooLarge"))),
+        DecodeError::MissingMember("record")
+    );
+    assert_eq!(
+        agent_error(&changed_of(&[("stub", text("M1"))])),
+        DecodeError::NotAMap("stub")
+    );
+}
+
+#[test]
+fn a_changed_with_a_record_and_a_stub_is_refused() {
+    let image = Value::Map(vec![(text("key"), text("M1"))]);
+    assert_eq!(
+        agent_error(&changed_of(&[("record", image), ("stub", stub_with(&[]))])),
+        DecodeError::Invalid("stub")
+    );
+}
+
+/// Text in a stub is data: NUL, bidi and zero-width characters are
+/// carried as they are, and an unknown member is kept and written back.
+#[test]
+fn a_stubs_hostile_text_and_unknown_members_are_carried() {
+    let hostile = "a\u{0}\u{202e}\u{200b}";
+    let stub = stub_with(&[
+        ("key", text(hostile)),
+        ("room", text(hostile)),
+        ("zz", Value::Array(vec![Value::Null])),
+    ]);
+    let bytes = records_of(stub);
+    let message = AgentMessage::decode(&bytes).unwrap();
+    assert_eq!(message.encode(), bytes);
+    let AgentMessage::Records(r) = message else {
+        panic!("not Records");
+    };
+    let [RecordEntry::Stub(stub)] = r.records.as_slice() else {
+        panic!("{r:?}");
+    };
+    assert_eq!(stub.key, hostile);
+    assert_eq!(stub.extra.len(), 1);
 }

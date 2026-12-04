@@ -10,9 +10,19 @@ use mimid_frontend::result::{
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, BodyType, Change, Changed, CredentialRevoked, Direction,
     ErrorCode, ErrorMessage, FrontEndHello, FrontEndMessage, Loaded, MessageExpiry, Op,
-    OutgoingFile, Payload, Record, RecordImage, RecordType, Records, Request, Role, RoleChange,
-    Secret, SignalKind, TooOld, Topic,
+    OutgoingFile, Payload, Record, RecordEntry, RecordImage, RecordStub, RecordType, Records,
+    Request, Role, RoleChange, Secret, SignalKind, TooOld, Topic,
 };
+
+fn stub(key: &str, room: Option<&str>) -> RecordStub {
+    RecordStub {
+        record_type: RecordType::Message,
+        key: s(key),
+        size: u64::MAX,
+        room: room.map(s),
+        extra: Vec::new(),
+    }
+}
 
 fn s(t: &str) -> String {
     t.to_owned()
@@ -310,7 +320,8 @@ fn every_agent_message_and_change_round_trips() {
             AgentMessage::Changed(Changed {
                 seq: seq as u64,
                 change,
-                record: (seq % 2 == 0).then(|| image("K")),
+                record: (seq % 3 == 0).then(|| image("K")),
+                stub: (seq % 3 == 1).then(|| stub("K", (seq % 2 == 0).then_some("R"))),
                 extra: Vec::new(),
             })
         })
@@ -325,16 +336,21 @@ fn every_agent_message_and_change_round_trips() {
         AgentMessage::Records(Records {
             id: 1,
             records: vec![
-                Record {
+                RecordEntry::Record(Record {
                     record_type: RecordType::Account,
                     record: image("A"),
                     extra: Vec::new(),
-                },
-                Record {
+                }),
+                RecordEntry::Stub(stub("M", Some("R"))),
+                RecordEntry::Record(Record {
                     record_type: RecordType::Invite,
                     record: image("I"),
                     extra: Vec::new(),
-                },
+                }),
+                RecordEntry::Stub(RecordStub {
+                    extra: vec![(Value::Text(s("zz")), Value::Null)],
+                    ..stub("N", None)
+                }),
             ],
             extra: Vec::new(),
         }),

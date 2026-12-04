@@ -44,8 +44,8 @@ use mimid_frontend::result::{
 };
 use mimid_frontend::{
     AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, Direction, ErrorCode,
-    ErrorMessage, Loaded, MAX_FRAME_LEN, Op, Payload, Record, RecordImage, RecordType, Records,
-    Role, SignalKind, TooOld, Topic, flow,
+    ErrorMessage, Loaded, MAX_FRAME_LEN, MAX_KEY_LEN, Op, Payload, Record, RecordEntry,
+    RecordImage, RecordStub, RecordType, Records, Role, SignalKind, TooOld, Topic, flow,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -59,6 +59,11 @@ const FRAME_OVERHEAD: usize = 256;
 /// Octets of a `Records` entry besides its image: the entry's map, `type`
 /// and its value, the `record` key.
 const ENTRY_OVERHEAD: usize = 32;
+
+/// Octets of a `Records` entry that is a stub, besides its key and room:
+/// the map, `type` and the longest type name, the `key` and `room` heads,
+/// `tooLarge` and `size` with the largest integer, with room to spare.
+const STUB_OVERHEAD: usize = 64;
 
 /// The most octets of records or messages one frame carries.
 const FRAME_BUDGET: usize = MAX_FRAME_LEN - FRAME_OVERHEAD;
@@ -364,22 +369,88 @@ fn cbor_of(value: &serde_json::Value) -> Option<Value> {
     })
 }
 
-/// The image of JSON form `value`, if it is one that fits in a frame.
+/// The image of JSON form `value` if it fits in a frame, or else the
+/// octets it takes: its image's, encoded, or for a record that has no
+/// image (a float; decision mimid-1wgh.261) its JSON form's.
+fn fitted(value: &serde_json::Value) -> Result<RecordImage, usize> {
+    match cbor_of(value).and_then(|v| RecordImage::new(v).ok()) {
+        Some(image) => {
+            let len = cbor::encode(image.value()).len();
+            if len + ENTRY_OVERHEAD <= FRAME_BUDGET {
+                Ok(image)
+            } else {
+                Err(len)
+            }
+        }
+        None => Err(serde_json::to_vec(value).map_or(usize::MAX, |json| json.len())),
+    }
+}
+
+/// The image of JSON form `value`, if it is one that fits in a frame:
+/// for an answer, whose record a `Changed` carries as well, and a
+/// history page, which holds images only.
 fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<RecordImage> {
-    let image = cbor_of(value).and_then(|v| RecordImage::new(v).ok());
-    let fits = image
-        .as_ref()
-        .is_some_and(|i| cbor::encode(i.value()).len() + ENTRY_OVERHEAD <= FRAME_BUDGET);
-    if fits {
-        image
-    } else {
-        tracing::warn!(
-            name: "frontend_record_too_large",
-            record = what,
-            key,
-            "a record is left out of what the front-end socket sends: it is no image or does not fit in a frame"
-        );
-        None
+    match fitted(value) {
+        Ok(image) => Some(image),
+        Err(size) => {
+            tracing::warn!(
+                name: "frontend_record_too_large",
+                record = what,
+                key,
+                size,
+                "a record is left out of an answer of the front-end socket: it is no image or does not fit in a frame"
+            );
+            None
+        }
+    }
+}
+
+/// What the socket sends of a record in `Load` and in `Changed`: its
+/// image, or its stub if the image does not fit in a frame, never
+/// nothing (decision mimid-1wgh.275 item 4, as Mark changed it on
+/// 2026-12-04; decision mimid-1wgh.330). `None` only for a kind of
+/// record this protocol has no type for.
+fn wire_entry(record: &WireRecord) -> Option<RecordEntry> {
+    let record_type = record_type(record.kind)?;
+    Some(match fitted(&record.value) {
+        Ok(image) => RecordEntry::Record(Record {
+            record_type,
+            record: image,
+            extra: Vec::new(),
+        }),
+        Err(size) => {
+            tracing::warn!(
+                name: "frontend_record_too_large",
+                record = record.kind.as_str(),
+                key = %record.key,
+                size,
+                "a record does not fit in a frame of the front-end socket and is sent as its stub"
+            );
+            let room = record
+                .value
+                .get("room")
+                .and_then(serde_json::Value::as_str)
+                .filter(|room| (1..=MAX_KEY_LEN).contains(&room.len()))
+                .map(str::to_owned);
+            RecordEntry::Stub(RecordStub {
+                record_type,
+                key: record.key.clone(),
+                size: size as u64,
+                room,
+                extra: Vec::new(),
+            })
+        }
+    })
+}
+
+/// The octets `entry` takes in a `Records` frame, at most.
+fn entry_len(entry: &RecordEntry) -> usize {
+    match entry {
+        RecordEntry::Record(r) => cbor::encode(r.record.value()).len() + ENTRY_OVERHEAD,
+        RecordEntry::Stub(s) => {
+            STUB_OVERHEAD + s.key.len() + s.room.as_ref().map_or(0, String::len)
+        }
+        _ => FRAME_BUDGET,
     }
 }
 
@@ -408,10 +479,6 @@ fn record_type(kind: Kind) -> Option<RecordType> {
     })
 }
 
-fn wire_image(record: &WireRecord) -> Option<RecordImage> {
-    image_of_json(&record.value, record.kind.as_str(), &record.key)
-}
-
 // ---- Load and Subscribe ----
 
 /// `Load`: every record shown, in as many `Records` frames as they need,
@@ -421,23 +488,17 @@ async fn load(ctx: &Ctx, id: u64) {
     let store = &ctx.shared.store;
     let hidden = store.hidden_rooms().await;
     let seq = store.last_seq();
-    let records: Vec<Record> = {
+    let records: Vec<RecordEntry> = {
         let state = store.state();
         projection::records(&state, &hidden)
     }
     .iter()
-    .filter_map(|record| {
-        Some(Record {
-            record_type: record_type(record.kind)?,
-            record: wire_image(record)?,
-            extra: Vec::new(),
-        })
-    })
+    .filter_map(wire_entry)
     .collect();
     let mut batch = Vec::new();
     let mut size = 0;
     for record in records {
-        let len = cbor::encode(record.record.value()).len() + ENTRY_OVERHEAD;
+        let len = entry_len(&record);
         if size + len > FRAME_BUDGET && !batch.is_empty() {
             ctx.send(AgentMessage::Records(Records {
                 id,
@@ -609,15 +670,20 @@ async fn send_changes(ctx: &Ctx, changes: Vec<(u64, StoreChange)>) {
 }
 
 fn changed(state: &State, hidden: &HiddenRooms, seq: u64, change: &StoreChange) -> Option<Changed> {
-    let record = match projection::change(state, change, hidden) {
+    let (record, stub) = match projection::change(state, change, hidden) {
         Projected::Hidden => return None,
-        Projected::Record(record) => Some(wire_image(&record)?),
-        _ => None,
+        Projected::Record(record) => match wire_entry(&record)? {
+            RecordEntry::Record(r) => (Some(r.record), None),
+            RecordEntry::Stub(s) => (None, Some(s)),
+            _ => return None,
+        },
+        _ => (None, None),
     };
     Some(Changed {
         seq,
         change: change_of(change)?,
         record,
+        stub,
         extra: Vec::new(),
     })
 }

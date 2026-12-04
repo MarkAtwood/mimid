@@ -1359,15 +1359,6 @@ pub struct Record {
 }
 
 impl Record {
-    fn read(value: Value) -> Result<Self, DecodeError> {
-        let mut f = Fields::of("records", value)?;
-        Ok(Self {
-            record_type: RecordType::read(&mut f, "type")?,
-            record: RecordImage::new(f.need("record")?)?,
-            extra: f.rest(),
-        })
-    }
-
     fn value(&self) -> Value {
         Writer::default()
             .text("type", self.record_type.name())
@@ -1376,13 +1367,119 @@ impl Record {
     }
 }
 
+/// `RecordStub`: what the agent sends in place of a record whose image
+/// does not fit in one frame, in `Load` and in its `Changed`, rather than
+/// leave the record out (decision mimid-1wgh.275 item 4, as Mark changed
+/// it on 2026-12-04; decision mimid-1wgh.330). It carries no image, and
+/// its `tooLarge` is always `true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordStub {
+    /// `type`: which record.
+    pub record_type: RecordType,
+    /// `key`: the record's key (an invite's number, in decimal).
+    pub key: String,
+    /// `size`: the octets of the record's image, encoded; of its JSON
+    /// form, for a record that has no image.
+    pub size: u64,
+    /// `room`: the key of the room the record belongs to, for a record
+    /// that has one (a Message, a Ban, a ReadPosition), so that a front
+    /// end can say where it is.
+    pub room: Option<String>,
+    /// Members the CDDL does not name.
+    pub extra: Extra,
+}
+
+impl RecordStub {
+    /// The stub map named `what`: its `type`, then
+    /// [`RecordStub::read_rest`].
+    fn read(what: &'static str, value: Value) -> Result<Self, DecodeError> {
+        let mut f = Fields::of(what, value)?;
+        let record_type = RecordType::read(&mut f, "type")?;
+        Self::read_rest(record_type, f)
+    }
+
+    /// The members after `type`, in this order: `tooLarge`, which must be
+    /// true; no `record`; `key`, `size`, `room`.
+    fn read_rest(record_type: RecordType, mut f: Fields) -> Result<Self, DecodeError> {
+        if !f.bool("tooLarge")? {
+            return Err(DecodeError::Invalid("tooLarge"));
+        }
+        if f.take("record").is_some() {
+            return Err(DecodeError::Invalid("record"));
+        }
+        Ok(Self {
+            record_type,
+            key: f.key("key")?,
+            size: f.uint("size")?,
+            room: f.opt_key("room")?,
+            extra: f.rest(),
+        })
+    }
+
+    fn value(&self) -> Value {
+        Writer::default()
+            .text("type", self.record_type.name())
+            .text("key", &self.key)
+            .bool("tooLarge", true)
+            .uint("size", self.size)
+            .opt_text("room", self.room.as_deref())
+            .finish(&self.extra)
+    }
+}
+
+/// One entry of a [`Records`] frame: a record, or the stub of one too
+/// large for a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordEntry {
+    /// `{type, record}`.
+    Record(Record),
+    /// `{type, key, tooLarge, size, ? room}`.
+    Stub(RecordStub),
+}
+
+impl RecordEntry {
+    /// An entry: a stub if it has a `tooLarge` member, else a record.
+    fn read(value: Value) -> Result<Self, DecodeError> {
+        let mut f = Fields::of("records", value)?;
+        let record_type = RecordType::read(&mut f, "type")?;
+        if f.has("tooLarge") {
+            return RecordStub::read_rest(record_type, f).map(Self::Stub);
+        }
+        Ok(Self::Record(Record {
+            record_type,
+            record: RecordImage::new(f.need("record")?)?,
+            extra: f.rest(),
+        }))
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Record(r) => r.value(),
+            Self::Stub(s) => s.value(),
+        }
+    }
+}
+
+impl From<Record> for RecordEntry {
+    fn from(record: Record) -> Self {
+        Self::Record(record)
+    }
+}
+
+impl From<RecordStub> for RecordEntry {
+    fn from(stub: RecordStub) -> Self {
+        Self::Stub(stub)
+    }
+}
+
 /// `Records`: some of the records a `Load` asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Records {
     /// The `Load`'s `id`.
     pub id: u64,
-    /// The records.
-    pub records: Vec<Record>,
+    /// The records, a stub in place of each too large for a frame.
+    pub records: Vec<RecordEntry>,
     /// Members the CDDL does not name.
     pub extra: Extra,
 }
@@ -1612,8 +1709,11 @@ pub struct Changed {
     /// What moved.
     pub change: Change,
     /// The record the change names, as it is now; absent if it is gone,
-    /// or the change names none.
+    /// if the change names none, or if [`Changed::stub`] stands for it.
     pub record: Option<RecordImage>,
+    /// `stub`: the record the change names, as it is now, if its image
+    /// does not fit in a frame. Never with [`Changed::record`].
+    pub stub: Option<RecordStub>,
     /// Members the CDDL does not name.
     pub extra: Extra,
 }
@@ -1845,10 +1945,18 @@ impl AgentMessage {
                         .map(RecordImage::new)
                         .transpose()
                         .map_err(none)?;
+                    let stub = match f.take("stub") {
+                        Some(_) if record.is_some() => {
+                            return Err(none(DecodeError::Invalid("stub")));
+                        }
+                        Some(stub) => Some(RecordStub::read("stub", stub).map_err(none)?),
+                        None => None,
+                    };
                     Self::Changed(Changed {
                         seq,
                         change,
                         record,
+                        stub,
                         extra: Vec::new(),
                     })
                 }
@@ -1876,7 +1984,7 @@ impl AgentMessage {
                                 .array("records")
                                 .map_err(fail)?
                                 .into_iter()
-                                .map(Record::read)
+                                .map(RecordEntry::read)
                                 .collect::<Result<_, _>>()
                                 .map_err(fail)?,
                             extra: Vec::new(),
@@ -1930,7 +2038,7 @@ impl AgentMessage {
                 w.uint("id", m.id)
                     .put(
                         "records",
-                        Value::Array(m.records.iter().map(Record::value).collect()),
+                        Value::Array(m.records.iter().map(RecordEntry::value).collect()),
                     )
                     .finish(&m.extra)
             }
@@ -1943,6 +2051,7 @@ impl AgentMessage {
                 w.uint("seq", m.seq);
                 m.change.write(&mut w);
                 w.opt_put("record", m.record.as_ref().map(|r| r.value().clone()))
+                    .opt_put("stub", m.stub.as_ref().map(RecordStub::value))
                     .finish(&m.extra)
             }
             Self::TooOld(m) => {

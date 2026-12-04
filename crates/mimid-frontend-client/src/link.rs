@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use mimid_agent_store::api::RemoteError;
 use mimid_frontend::{
     AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, Op, Payload,
-    Record, Request, Secret, VERSION, flow, frame,
+    RecordEntry, Request, Secret, VERSION, flow, frame,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -417,7 +417,7 @@ impl Link {
     /// # Errors
     ///
     /// As [`Link::request`].
-    pub(crate) async fn load(&self) -> Result<(Vec<Record>, u64), RemoteError> {
+    pub(crate) async fn load(&self) -> Result<(Vec<RecordEntry>, u64), RemoteError> {
         let mut call = self.start(Op::Load).await?;
         let mut records = Vec::new();
         loop {

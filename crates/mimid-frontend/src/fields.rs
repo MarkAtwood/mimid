@@ -28,6 +28,13 @@ impl Fields {
         Some(self.0.remove(at).1)
     }
 
+    /// Whether the map has member `key` still to be read.
+    pub(crate) fn has(&self, key: &'static str) -> bool {
+        self.0
+            .iter()
+            .any(|(k, _)| matches!(k, Value::Text(t) if t == key))
+    }
+
     pub(crate) fn need(&mut self, key: &'static str) -> Result<Value, DecodeError> {
         self.take(key).ok_or(DecodeError::MissingMember(key))
     }

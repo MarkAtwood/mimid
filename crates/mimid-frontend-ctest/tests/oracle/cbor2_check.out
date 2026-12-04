@@ -10,6 +10,8 @@ open-direct.hex: ok
   {'t': 'OpenDirect', 'id': 21, 'key': 'R2', 'user': 'mimi://a/u/b'}
 react.hex: ok
   {'t': 'React', 'id': 23, 'key': 'K2', 'message': 'M1', 'version': h'abcd', 'reaction': '\U0001f44d'}
+records-mixed.hex: ok
+  {'t': 'Records', 'id': 2, 'records': [{'type': 'Room', 'record': {'key': 'R1'}}, {'zz': null, 'key': 'B1', 'room': 'R1', 'size': 0, 'type': 'Ban', 'tooLarge': true}]}
 scram-finish.hex: ok
   {'t': 'ScramFinish', 'id': 26, 'session': 3, 'clientFinal': h'633d626977732c723d6162632c703d41413d3d'}
 set-read-position.hex: ok

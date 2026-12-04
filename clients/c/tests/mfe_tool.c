@@ -117,6 +117,24 @@ static const char *type_name(mfe_msg_type t)
     return "?";
 }
 
+/* `stub <type> key "<key>" size <n> room "<room>"|none`, read through
+ * mfe_stub_entry; false if `v` is no stub. */
+static bool dump_stub(const mfe_value *v)
+{
+    mfe_record_stub s;
+    if (!mfe_stub_entry(v, &s))
+        return false;
+    printf("stub %s key ", mfe_record_type_name(s.type));
+    quoted(s.key->bytes, (size_t)s.key->n);
+    printf(" size %llu room ", (unsigned long long)s.size);
+    if (s.room)
+        quoted(s.room->bytes, (size_t)s.room->n);
+    else
+        printf("none");
+    printf("\n");
+    return true;
+}
+
 static void dump(const mfe_message *m)
 {
     const mfe_value *c;
@@ -137,7 +155,8 @@ static void dump(const mfe_message *m)
             mfe_record_type t;
             const mfe_value *image;
             if (!mfe_record_entry(c, &t, &image)) {
-                printf("record ?\n");
+                if (!dump_stub(c))
+                    printf("record ?\n");
                 continue;
             }
             printf("record %s ", mfe_record_type_name(t));
@@ -162,6 +181,10 @@ static void dump(const mfe_message *m)
         else
             printf("none");
         printf("\n");
+        if (!m->stub)
+            printf("stub none\n");
+        else if (!dump_stub(m->stub))
+            printf("stub ?\n");
         break;
     case MFE_MSG_ANSWER:
         printf("result ");

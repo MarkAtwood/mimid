@@ -23,7 +23,9 @@
 //! - Records travel as [`RecordImage`]s: the CBOR image of the record's
 //!   serde JSON form in mimid-agent-store, `ext` removed (decision
 //!   mimid-1wgh.261). This crate checks that an image is one and carries
-//!   it whole; the two ends give it its type.
+//!   it whole; the two ends give it its type. A record whose image does
+//!   not fit in a frame travels as a [`RecordStub`] instead: its type,
+//!   key, size and room, no image (decision mimid-1wgh.275 item 4).
 //!
 //! The crate is synchronous and pure: no I/O.
 //!
@@ -68,7 +70,8 @@
 //!   which request gets which. Decoding an `Answer` does not need the
 //!   request it answers.
 //! - A record whose image does not fit in [`MAX_FRAME_LEN`] with its
-//!   frame cannot be sent; what the agent does then is step 3's.
+//!   frame cannot be sent; the agent sends its [`RecordStub`], and the
+//!   front end never sees its content.
 //! - `Send` carries no mimi-content-10 §4.3 extensions besides those the
 //!   store adds itself (`SendOptions::extensions` in mimid-agent-store):
 //!   no front end out of process needs one yet.
@@ -92,8 +95,8 @@ pub use fields::Extra;
 pub use message::{
     AgentHello, AgentMessage, Answer, BodyType, Change, Changed, CredentialRevoked, Direction,
     ErrorCode, ErrorMessage, FrontEndHello, FrontEndMessage, Loaded, MessageExpiry, Op,
-    OutgoingFile, Record, RecordType, Records, Request, Role, RoleChange, Secret, SignalKind,
-    TooOld, Topic,
+    OutgoingFile, Record, RecordEntry, RecordStub, RecordType, Records, Request, Role, RoleChange,
+    Secret, SignalKind, TooOld, Topic,
 };
 pub use payload::{Payload, RecordImage};
 

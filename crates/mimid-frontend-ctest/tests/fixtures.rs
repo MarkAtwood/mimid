@@ -1,7 +1,8 @@
 //! The C library against the hand-encoded fixtures: step 1's
 //! (crates/mimid-frontend/tests/fixtures) and this crate's own
 //! (tests/fixtures, for requests the C library sends that step 1 has no
-//! fixture of; tests/fixtures/PROVENANCE).
+//! fixture of, and a `Records` frame mixing a record and a stub;
+//! tests/fixtures/PROVENANCE).
 //!
 //! The direction of AGENTS.md: the C decoder decodes each fixture, its
 //! dump is compared with the Rust decoder's dump of the same fixture, and
@@ -11,8 +12,8 @@
 
 use std::path::{Path, PathBuf};
 
-use mimid_frontend::FrontEndMessage;
 use mimid_frontend::frame;
+use mimid_frontend::{AgentMessage, FrontEndMessage};
 use mimid_frontend_ctest::{End, agree, hex, hex_fixture, rust_says, tool};
 
 fn step1_dir() -> PathBuf {
@@ -39,6 +40,7 @@ const STEP1: &[(&str, End)] = &[
     ("changed-call-signal", End::Agent),
     ("changed-message-added", End::Agent),
     ("changed-room-forgotten", End::Agent),
+    ("changed-stub", End::Agent),
     ("credential-revoked", End::Agent),
     ("error-busy", End::Agent),
     ("front-end-hello", End::FrontEnd),
@@ -50,6 +52,7 @@ const STEP1: &[(&str, End)] = &[
     ("ping", End::FrontEnd),
     ("records-ext", End::Agent),
     ("records", End::Agent),
+    ("records-stub", End::Agent),
     ("report", End::FrontEnd),
     ("scram-start", End::FrontEnd),
     ("send", End::FrontEnd),
@@ -70,6 +73,10 @@ const OWN: &[&str] = &[
     "scram-finish",
     "set-read-position",
 ];
+
+/// This crate's fixtures of agent messages: what the C library reads
+/// that step 1's fixtures do not show together.
+const OWN_AGENT: &[&str] = &["records-mixed"];
 
 /// The `.hex` files in `dir`, without the extension, sorted.
 fn listed(dir: &Path) -> Vec<String> {
@@ -92,7 +99,11 @@ fn every_fixture_is_listed_here() {
         step1,
         "a step 1 fixture this test misses"
     );
-    let mut own: Vec<String> = OWN.iter().map(|n| (*n).to_owned()).collect();
+    let mut own: Vec<String> = OWN
+        .iter()
+        .chain(OWN_AGENT)
+        .map(|n| (*n).to_owned())
+        .collect();
     own.sort();
     assert_eq!(listed(&own_dir()), own);
 }
@@ -131,6 +142,29 @@ fn this_crates_fixtures_are_requests_both_decoders_read_and_re_encode() {
         assert_eq!(message.encode(), *bytes, "{name}");
     }
     agree(&cases);
+}
+
+/// A record and a stub in one `Records` frame, the stub with a member
+/// version 1 does not name: the Rust decoder (the oracle of the hand
+/// encoding) reads and re-encodes it, and the C library reads the stub
+/// through `mfe_stub_entry` as the Rust decoder does, and re-encodes it.
+#[test]
+fn a_records_frame_with_a_stub_is_read_alike() {
+    let cases: Vec<(&str, End, Vec<u8>)> = OWN_AGENT
+        .iter()
+        .map(|name| (*name, End::Agent, read(&own_dir(), name)))
+        .collect();
+    for (name, _, bytes) in &cases {
+        let message = AgentMessage::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(message.encode(), *bytes, "{name}");
+    }
+    agree(&cases);
+    let said = rust_says(End::Agent, &read(&own_dir(), "records-mixed"));
+    assert!(
+        said.contains("stub Ban key \"B1\" size 0 room \"R1\"\n"),
+        "{said}"
+    );
+    assert!(said.contains("record Room {\"key\": \"R1\"}\n"), "{said}");
 }
 
 /// The C library builds `case`, framed.

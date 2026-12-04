@@ -303,7 +303,7 @@ the library is asked to do it), so a poll loop, a `GIOChannel` or
 libpurple's `purple_input_add` drives it. It frames, says the hello
 with a credential, gives each request the next free id and matches each
 answer to its request, and hands record images to the caller as maps
-read by key. Every frame it writes goes through vendored TinyCBOR v7.1
+read by key, and a record's stub through `mfe_stub_entry`. Every frame it writes goes through vendored TinyCBOR v7.1
 (MIT) in this profile, keys sorted, and is checked by its own decoder
 before it is queued. It reads with a strict reader of its own rather
 than TinyCBOR's parser, so that every refusal is the Rust decoder's, in
@@ -435,8 +435,16 @@ StartCall = {t: "StartCall", key: key, parent: key, ? among: list<uri>, req}
 SendCallSignal = {t: "SendCallSignal", room: key, kind: signal-kind,
                   sdp: tstr, req}
 
-Records = {t: "Records", id: uint, records: [* Record], unknown}
+Records = {t: "Records", id: uint, records: [* (Record / RecordStub)],
+           unknown}
 Record = {type: record-type, record: record-image, unknown}
+; In place of a record whose image does not fit in one frame: never left
+; out (decision mimid-1wgh.275 item 4; decision mimid-1wgh.330). An
+; entry with tooLarge is a stub; a stub with a record is refused. size is
+; the octets of the image, encoded (of the JSON form, for a record that
+; has no image); room is the record's room, for one that has one.
+RecordStub = {type: record-type, key: key, tooLarge: true, size: uint,
+              ? room: key, unknown}
 record-type = "Account" / "Room" / "Message" / "Person" / "Client" /
               "Ban" / "SystemChat" / "ReadPosition" / "Invite"
 ; The CBOR image of the record's serde JSON form in mimid-agent-store,
@@ -448,9 +456,10 @@ Loaded = {t: "Loaded", id: uint, seq: uint, unknown}
 TooOld = {t: "TooOld", id: uint, unknown}
 
 ; One per variant of mimid-agent-store's change::Change, with the
-; record it names as it is now, absent if it is gone.
-Changed = {t: "Changed", seq: uint, change-body, ? record: record-image,
-           unknown}
+; record it names as it is now, or its stub if that does not fit in a
+; frame; neither if it is gone. Both at once are refused.
+Changed = {t: "Changed", seq: uint, change-body,
+           ? (record: record-image // stub: RecordStub), unknown}
 change-body = (change: keyed-change, key: key) //
   (change: "RoomForgotten", key: key, messages: [* key], bans: [* key]) //
   (change: "SystemChatForgotten", key: key, contact: key,
@@ -571,8 +580,12 @@ records through mimid-agent-store's `projection`; `Subscribe` resumes
 with the hello's boot and answers `TooOld` for a number this run never
 gave, and pushes `TooOld` to a subscriber that falls behind the log,
 after which the front end may load and subscribe again on the same
-connection. A record that does not fit in a frame is left out and
-logged. A request that names the user's self room, or a record of it,
+connection. A record that does not fit in a frame is sent as its
+`RecordStub`, in `Load` and in its `Changed`, and logged (decision
+mimid-1wgh.275 item 4, as Mark changed it on 2026-12-04; bead
+mimid-wmdj.1.11); an answer's `record` and a `History` page hold images
+only, so there it is still left out, and its `Changed` carries the stub.
+A request that names the user's self room, or a record of it,
 is `notFound` like an unknown key (decision mimid-1wgh.276). `Login`
 and the SCRAM steps are checked by the credential table with the
 front end's `source` given to the limiter; the credentials a
@@ -592,7 +605,13 @@ subscribes from the number `Loaded` gave. Each image is typed back with
 mimid-agent-store's own record types into a `State`, so a front end
 reads `state()` as it does in process; an image that is not this
 build's is left out and logged. Each `Changed` puts its record, or
-takes it out if it carries none. The changes are then published under
+takes it out if it carries none. A stub is kept apart from the `State`,
+which the store's record types make no place for: a record held before
+its stub came stays as it was, the stub table says it is now too large,
+and `StoreApi::too_large` answers from it (decision mimid-1wgh.330).
+The record whole again, or gone, ends the stub. On IRC a stub message
+is a NOTICE, "a message too large to show here (N octets)", in its
+channel. The changes are then published under
 the client's own sequence numbers, through the same `subscribe` and
 `changes_since` the `Store` has, after an on-changes hook has seen
 them: the hook replaces `Frontend::before_save`, and is where a front

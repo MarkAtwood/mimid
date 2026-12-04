@@ -1,0 +1,28 @@
+; Records = {"t": "Records", "id": 1,
+;            "records": [{"type": "Message", "key": "M1",
+;                         "tooLarge": true, "size": 1048577,
+;                         "room": "R1"}]}
+; A stub in place of a record too large for a frame (decision
+; mimid-1wgh.275 item 4): no "record", the room it belongs to.
+; 1048577 is MAX_FRAME_LEN + 1, past any frame.
+; Keys: t, id, records; entry: key, room, size, type, tooLarge (the
+; three of four letters bytewise: "r" < "s" < "t").
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 52 65 63 6f 72 64 73             ; "Records" (7)
+62 69 64                            ; "id"
+01                                  ; 1
+67 72 65 63 6f 72 64 73             ; "records" (7)
+81                                  ; array, 1 item
+a5                                  ; map, 5 pairs
+63 6b 65 79                         ; "key"
+62 4d 31                            ; "M1"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+64 73 69 7a 65                      ; "size"
+1a 00 10 00 01                      ; 1048577 (uint32, 0x00100001)
+64 74 79 70 65                      ; "type"
+67 4d 65 73 73 61 67 65             ; "Message" (7)
+68                                  ; text, 8 bytes
+74 6f 6f 4c 61 72 67 65             ; "tooLarge"
+f5                                  ; true
