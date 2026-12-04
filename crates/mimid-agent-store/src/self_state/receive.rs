@@ -153,10 +153,9 @@ impl Store {
         if !merged.applied.is_empty() {
             self.self_state_merged_in(agent, &message.room);
         }
-        self.apply_merged(&merged);
-        // Its blocks, if it is this device's, have come back (decision
-        // mimid-1wgh.258).
-        self.state().blocks_echoed(&message.message_id);
+        // If it is this device's, the keys it carried the last op of
+        // settle (decisions mimid-1wgh.258, mimid-1wgh.259).
+        self.apply_merged(&merged, &message.message_id);
         tracing::debug!(
             name: "self_state_merged",
             applied = merged.applied.len(),

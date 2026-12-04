@@ -153,7 +153,7 @@ impl Store {
             let mut state = self.state();
             state.self_state_queue.clear();
             // Nothing merged from the self room while off: no echo comes.
-            state.unechoed_blocks.clear();
+            state.unechoed_ops.clear();
             return;
         }
         let Some(room) = agent.self_room() else {
@@ -188,9 +188,9 @@ impl Store {
                     if next.migration {
                         self.migration_sent(&message_id);
                     }
-                    // Its blocks hold until it comes back (decision
-                    // mimid-1wgh.258).
-                    self.state().blocks_sent(&body, &message_id);
+                    // Its keys hold until it comes back (decisions
+                    // mimid-1wgh.258, mimid-1wgh.259).
+                    self.state().ops_sent(&body, &message_id);
                 }
                 // protocol-07 §5.4: the room moved on since this device
                 // last read it. Encrypted again at the next sync, after

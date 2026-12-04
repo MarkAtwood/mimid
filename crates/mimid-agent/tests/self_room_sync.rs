@@ -23,10 +23,11 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use common::irc::Irc;
 use common::{ALICE, BOB, Outcome, Running, Server, config_toml, server, until_store};
-use mimid_agent::Config;
+use mimid_agent::{Config, Daemon};
 use mimid_agent_core::{Agent, AgentConfig, AgentError, Event};
 use mimid_agent_store::Store;
 use mimid_agent_store::self_state::codec::{Contact, Op, Version, VersionedEntry};
@@ -487,4 +488,161 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
 
     b.stop().await;
     a.stop().await;
+}
+
+/// Bead mimid-7n7n.23.19 (decision mimid-1wgh.259): alice blocks bob and
+/// lifts the block before the block's own message has come back from
+/// her self room. bob's next message reaches the provider after the
+/// block and before the unblock, so the daemon's next sync reads the
+/// block's echo, then bob's message, then sends the unblock. The echo
+/// does not block bob again, and his message is kept and shown.
+///
+/// The daemon is started without serving for the middle, so that no sync
+/// but the test's own runs until bob's message is in alice's stream: the
+/// window the restart in `blocked.rs` opens by chance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unblock_made_before_the_blocks_echo_lets_the_next_message_through() {
+    const AFTER: &str = "after the unblock";
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let mut bob = bob_agent(&server, dir).await;
+    bob.publish_key_packages(2).await.unwrap();
+    let config = device_config(&server, &dir.join("a"));
+
+    // alice's daemon, in its self room, with a room that bob is in.
+    let a = Running::start(&config).await;
+    settle(
+        &server,
+        "A in its self room, migrated",
+        &[&a.store],
+        async || {
+            let in_one = a.store.agent().lock().await.self_room().is_some();
+            in_one
+                && a.store.self_room_live()
+                && a.store.state().self_room_migration.done
+                && a.store.state().self_state_queue.is_empty()
+        },
+    )
+    .await;
+    let talk = a
+        .store
+        .create_room(a.store.new_key(), "talk", &[BOB.to_owned()])
+        .await
+        .unwrap()
+        .uri;
+    a.store.save().await.unwrap();
+    let wake = bob.stream_wake();
+    server
+        .look()
+        .wake(wake)
+        .until("bob in the room", async || {
+            drain(&mut bob, |bob, event| {
+                if let Event::InviteArrived { number } = event {
+                    bob.join(number).unwrap();
+                }
+            })
+            .await;
+            if bob.rooms().iter().any(|r| r.uri == talk) {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
+            }
+        })
+        .await;
+    bob_says(&server, &mut bob, &talk, "before the block").await;
+    until_store("A to store bob's first text", &a.store, |s| {
+        stored(s, "before the block")
+    })
+    .await;
+    let (bob_on_a, _, _) = person(&a.store, BOB).expect("A has bob's record");
+    a.stop().await;
+
+    // The same daemon, not serving: only the test syncs it.
+    let daemon = Daemon::start(&config).await.unwrap();
+    let store = Arc::clone(daemon.store());
+    assert!(store.self_room_live());
+    assert!(store.block_person(&bob_on_a, true));
+    server
+        .look()
+        .feed(&store)
+        .until("A's block sent", async || {
+            store.sync().await.unwrap();
+            if store.state().self_state_queue.is_empty() {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
+            }
+        })
+        .await;
+    let blocked = Key::Block(BOB.to_owned());
+    assert_eq!(version(&store, &blocked), None, "its echo not merged yet");
+    assert!(store.block_person(&bob_on_a, false));
+    let events = |server: &Server| {
+        let store = server.store.clone();
+        let talk = talk.clone();
+        async move {
+            store
+                .follower_events(ALICE, &talk, 0, 100_000)
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    let before = events(&server).await;
+    bob_says(&server, &mut bob, &talk, AFTER).await;
+    server
+        .look()
+        .until("bob's text in alice's stream", async || {
+            if events(&server).await > before {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
+            }
+        })
+        .await;
+
+    // Served: its runner reads the block's echo, bob's text, and sends
+    // the unblock.
+    let addr = daemon.local_addr().expect("the daemon listens for HTTP");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(daemon.serve(async move {
+        let _ = stopped.await;
+    }));
+    // Kept, or the unblock's echo lifted a block its older echo put back
+    // (each a change the feed announces): the latter is the bug.
+    until_store("bob's text kept, or A's unblock echoed", &store, |s| {
+        stored(s, AFTER)
+            || (s
+                .self_state()
+                .get(&blocked)
+                .is_some_and(|entry| matches!(&entry.entry, Op::Block(block) if !block.blocked))
+                && s.state().self_state_queue.is_empty())
+    })
+    .await;
+    assert!(!store.state().is_blocked(BOB));
+    assert!(
+        stored(&store, AFTER),
+        "bob's text after the unblock was kept"
+    );
+    let token =
+        std::fs::read_to_string(config.state_dir.join(mimid_agent::token::TOKEN_FILE)).unwrap();
+    let client = common::Client::connect(&format!("http://{addr}"), &token).await;
+    common::until_probe("bob's text through JMAP", &store, || async {
+        let chat = client
+            .get("Chat", None)
+            .await
+            .into_iter()
+            .find(|c| c["roomId"] == talk.as_str())?;
+        let id = chat["id"].as_str()?.to_owned();
+        client
+            .messages(&id)
+            .await
+            .into_iter()
+            .find(|m| m["body"] == AFTER)
+    })
+    .await;
+
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }

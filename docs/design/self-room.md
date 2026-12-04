@@ -554,6 +554,25 @@ store does today, and a burn-on-read message cannot be unread anyway.
 - A read high-water mark moves every local `ReadPosition` of the room
   that is behind it forward and marks messages up to it read, at the
   carried read time. Messages not yet stored are read on arrival (§2.4).
+- This device's own ops come first (decision mimid-1wgh.259, which
+  generalizes mimid-1wgh.258; bug mimid-7n7n.23.19; not reviewed by
+  Mark). While this device has an op for a key queued, or sent and not
+  yet back from the self room, its last op for that key is what the user
+  meant last, and the record already shows it. A merged entry for that
+  key goes into the table and is not applied, whether another device
+  sent it or it is the echo of this device's own older op: the hub took
+  it before that last op, which wins the register when its echo is
+  merged. So a block lifted before the block's echo does not come back
+  when the echo does, and drops nothing; a second rename does not show
+  the first name again; a forget does not undo itself when the add's
+  echo arrives. The echo of the last op settles the key: the table's
+  entry is applied then, which is the record's own value unless the
+  register holds another (a tie in `accepted_at` broken the other way),
+  so record and register agree. The wait also ends when the hub refuses
+  the message (`Event::Unsent`), the record left as it is, and when
+  `[self_room] enabled` is off. Cost: a key whose echo never comes keeps
+  later entries for it from other devices off the records until this
+  device makes another op for it and that op's echo comes.
 
 Built in step 7 (bead mimid-7n7n.23.7, `c890d0ec`): the queue is
 crates/mimid-agent-store/src/self_state/queue.rs, the applying
@@ -969,8 +988,9 @@ default false until the plan's last step), nothing changes for anyone.
 Mark chose (decision mimid-1wgh.237, A) that it defaults to true once
 step 12's acceptance passes; step 11 leaves it false. Step 12's
 acceptance ran (bead mimid-7n7n.23.12; §10.1), and the default changes
-in that bead's last commit, after bead mimid-7n7n.23.18 (decision
-mimid-1wgh.258) has landed.
+in that bead's last commit, after beads mimid-7n7n.23.18 (decision
+mimid-1wgh.258) and mimid-7n7n.23.19 (decision mimid-1wgh.259) have
+landed.
 
 **Built** (bead mimid-7n7n.23.11, `068f6f67`; `mimid-agent-store`'s
 `self_state::migrate`). Decision mimid-1wgh.255 records the readings
@@ -997,23 +1017,26 @@ below, mimid-1wgh.256 the notice; neither is reviewed by Mark.
   first would lose exactly those entries, and wait for ever with no
   other device online. They are Ops and answer or cancel no snapshot.
   If the hub takes another device's snapshot first, its older entries
-  show here until this device's own echo comes, except an unblock
+  for the keys this device migrated wait for this device's own echo
   (next item).
-- A block not yet echoed holds (bead mimid-7n7n.23.18, decision
-  mimid-1wgh.258, not reviewed by Mark). While this device has a
-  `Block` true for a user in its queue, or sent and not yet back from
-  the self room, an entry from another device that would unblock that
-  user (an `Ops` unblock or a snapshot's tombstone) is merged into the
-  table but not applied: the record stays blocked and a message from
-  that user is dropped. The hub took that entry before this device's
-  block, so the block wins the register when its echo is merged, and
-  record and register agree again. This covers every queued block, not
-  only migration's: an ordinary block made just before another device's
-  older unblock arrives has the same window. The wait ends at the echo,
-  at the hub's refusal (`Event::Unsent`), or when the device itself
-  sends an unblock; a block whose echo never comes (the device left the
-  self room first) keeps holding that user's unblocks back until the
-  user unblocks them here.
+- A migrated entry not yet echoed holds (bead mimid-7n7n.23.18,
+  decision mimid-1wgh.258; generalized by bug mimid-7n7n.23.19,
+  decision mimid-1wgh.259, §5.3; neither reviewed by Mark). While this
+  device has an op for a key in its queue, or sent and not yet back
+  from the self room, an entry for that key from another device (an
+  `Ops` op or a snapshot's entry) is merged into the table but not
+  applied: a migrated block stays, and a message from that user is
+  dropped; a migrated name stays shown. The hub took that entry before
+  this device's op, so the op wins the register when its echo is
+  merged, and record and register agree again. This covers every
+  queued op, not only migration's, and every register: an ordinary
+  block made just before another device's older unblock arrives has the
+  same window, and so does an unblock made just before an older block.
+  The wait ends at the echo of this device's last op for the key, at
+  the hub's refusal (`Event::Unsent`), or with `[self_room] enabled`
+  off; an op whose echo never comes (the device left the self room
+  first) keeps that key's later entries from other devices off the
+  records until this device makes another op for it.
 - The notice: account-level, in the system Chat (`NoticeKind::NameReplaced`).
   A device keeps each name it migrated and its migration messages'
   MessageIds until its own echo is merged; the first later contact
@@ -1195,9 +1218,11 @@ Not tested as the plan words it:
     .246 (lifecycle), .247 (the full-table notice), .248 (queue and
     apply), .250 (snapshots), .252 (a block kept past a forget), .254
     (read sharing), .255 and .256 (migration and its notice) and .257
-    (a snapshot series). Decision mimid-1wgh.258 (a block of this
-    device's not yet echoed is not lifted by an incoming unblock; bead
-    mimid-7n7n.23.18) is being built.
+    (a snapshot series), .258 (a block of this device's not yet echoed
+    is not lifted by an incoming unblock; bead mimid-7n7n.23.18) and
+    .259 (its generalization: any op of this device's not yet echoed
+    holds every merged entry for its key, this device's own older
+    echoes included; bug mimid-7n7n.23.19).
 
 ## 12. A WG question?
 

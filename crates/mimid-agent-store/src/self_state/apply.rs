@@ -14,12 +14,7 @@
 //!   blocked already with the contact forgotten
 //!   ([`crate::State::forgotten_blocks`]), and an unblock for one lifts
 //!   that block. A block drops what that user sends from the point the
-//!   sync processes it (§5.3), as a block made here does. An unblock is
-//!   not applied while this device's own block of that user has not come
-//!   back from the self room ([`crate::State::block_pending`]; decision
-//!   mimid-1wgh.258): the hub took the unblock first, so the block wins
-//!   the register when its echo is merged, and the user stays blocked
-//!   in between.
+//!   sync processes it (§5.3), as a block made here does.
 //! - `contact/<user>` present: a person record with that display name,
 //!   made if there is none (blocked, if a block outlived a forget);
 //!   absent: the person record is forgotten, as [`Store::forget_person`]
@@ -32,6 +27,20 @@
 //!   read on arrival ([`Store::read_mark_covers`]; decision
 //!   mimid-1wgh.225).
 //! - An unknown op changes nothing here (§5.5).
+//!
+//! **This device's own ops come first** (decisions mimid-1wgh.258,
+//! mimid-1wgh.259). While this device has an op for a key queued, or sent
+//! and not yet back from the self room ([`crate::State::pending_keys`]),
+//! its last op for the key is what the user meant last, and the record
+//! already shows it. A merged entry for that key, from another device or
+//! this device's own older op, goes into the table and is not applied:
+//! the hub took it before that last op, which wins the register when its
+//! echo is merged. That echo settles the key: the table's entry for it is
+//! applied then, which is the record's value unless the register holds
+//! another (a tie in `accepted_at` that the MessageId broke the other
+//! way). The wait also ends when the hub refuses the message
+//! (`Event::Unsent`), leaving the record as it is, and when `[self_room]
+//! enabled` is off.
 //!
 //! A contact entry from another device that replaces a name this device
 //! migrated raises the account-level notice of
@@ -46,9 +55,10 @@
 //!
 //! - Ops naming the user themself are not applied: a person record is a
 //!   contact, and the user is not a contact of their own.
-//! - An unblock held for a block that never comes back (the device left
-//!   the self room first) stays unapplied until the user unblocks that
-//!   person here (decision mimid-1wgh.258).
+//! - Entries held for an op whose echo never comes (the device left the
+//!   self room first) stay unapplied, and the record keeps this device's
+//!   value; a later op of this device's for that key waits for its own
+//!   echo in the same way (decision mimid-1wgh.259).
 //! - A forgotten person comes back as a new record when they are next seen
 //!   as a sender or participant, as after a forget made here, blocked if
 //!   they were blocked when forgotten (decision mimid-1wgh.251).
@@ -59,7 +69,7 @@
 
 use mimid_agent_core::uri::normalized_uri;
 
-use super::codec::{Op, Read, Version};
+use super::codec::{Op, Read, Version, VersionedEntry};
 use super::merge::{Key as SelfStateKey, Merged};
 use crate::change::Change;
 use crate::record::Key;
@@ -74,15 +84,19 @@ impl Store {
     /// receive path drops it before the merge while reads are not shared.
     pub fn apply_self_state(&self, version: Version, ops: &[Op]) -> Merged {
         let merged = self.self_state().apply_ops(version, ops);
-        self.apply_merged(&merged);
-        self.state().blocks_echoed(&version.message_id);
+        self.apply_merged(&merged, &version.message_id);
         merged
     }
 
-    /// Applies what a merge took (module documentation), each key's last
-    /// winner only.
-    pub(crate) fn apply_merged(&self, merged: &Merged) {
-        let mut last: Vec<&super::codec::VersionedEntry> = Vec::new();
+    /// Applies what a merge of the message `message_id` took (module
+    /// documentation), each key's last winner only, except for a key this
+    /// device has an op pending for; then, if the message is this
+    /// device's, applies the table's entry for each key whose last op it
+    /// carried.
+    pub(crate) fn apply_merged(&self, merged: &Merged, message_id: &mimi_content::MessageId) {
+        let settled = self.state().ops_echoed(message_id);
+        let pending = self.state().pending_keys();
+        let mut last: Vec<&VersionedEntry> = Vec::new();
         for entry in merged.applied.iter().rev() {
             let key = SelfStateKey::of(&entry.entry);
             if !last.iter().any(|e| SelfStateKey::of(&e.entry) == key) {
@@ -91,31 +105,72 @@ impl Store {
         }
         last.reverse();
         for entry in last {
-            match &entry.entry {
-                Op::Block(block) => self.apply_block(&block.user, block.blocked),
-                Op::Contact(contact) => {
-                    // Whether a name this device migrated lost to it, read
-                    // before the record changes (decision mimid-1wgh.256).
-                    let lost = self.contact_merged(contact, entry.version());
-                    if contact.present {
-                        self.apply_contact(&contact.user, contact.name.clone());
-                    } else {
-                        self.apply_forget(&contact.user);
-                    }
-                    if let Some(lost) = lost {
-                        self.name_lost_notice(lost);
-                    }
-                }
-                // Decisions mimid-1wgh.226, mimid-1wgh.254 item 1: with
-                // reads not shared, no read op is applied.
-                Op::Read(read) if self.share_reads() => self.apply_read(read),
-                Op::Read(_) => {}
-                Op::Unknown(_) => {}
+            let key = SelfStateKey::of(&entry.entry);
+            if settled.contains(&key) {
+                // Applied below, from the table.
+                continue;
+            }
+            if pending.contains(&key) {
+                self.hold(entry);
+                continue;
+            }
+            self.apply_entry(entry);
+        }
+        for key in settled {
+            if pending.contains(&key) {
+                // A newer op of this device's for it is queued.
+                continue;
+            }
+            let entry = self.self_state().get(&key).cloned();
+            if let Some(entry) = entry {
+                self.apply_entry(&entry);
             }
         }
         if merged.refused_full > 0 {
             self.self_state_full_notice(merged.refused_full);
         }
+    }
+
+    /// Applies `entry`, a register's winner, to the records.
+    fn apply_entry(&self, entry: &VersionedEntry) {
+        match &entry.entry {
+            Op::Block(block) => self.apply_block(&block.user, block.blocked),
+            Op::Contact(contact) => {
+                // Whether a name this device migrated lost to it, read
+                // before the record changes (decision mimid-1wgh.256).
+                let lost = self.contact_merged(contact, entry.version());
+                if contact.present {
+                    self.apply_contact(&contact.user, contact.name.clone());
+                } else {
+                    self.apply_forget(&contact.user);
+                }
+                if let Some(lost) = lost {
+                    self.name_lost_notice(lost);
+                }
+            }
+            // Decisions mimid-1wgh.226, mimid-1wgh.254 item 1: with
+            // reads not shared, no read op is applied.
+            Op::Read(read) if self.share_reads() => self.apply_read(read),
+            Op::Read(_) => {}
+            Op::Unknown(_) => {}
+        }
+    }
+
+    /// Keeps `entry`, merged for a key this device has an op pending for,
+    /// off the records (module documentation). A contact entry still
+    /// counts for a migrated name's echo (decision mimid-1wgh.256); no
+    /// notice is raised for it, since this device's own later op is what
+    /// the record shows.
+    fn hold(&self, entry: &VersionedEntry) {
+        if let Op::Contact(contact) = &entry.entry {
+            let _ = self.contact_merged(contact, entry.version());
+        }
+        tracing::debug!(
+            name: "self_state_entry_held",
+            kind = SelfStateKey::of(&entry.entry).kind(),
+            "a merged self-state entry was not applied: this device's own op for its key \
+             has not come back yet"
+        );
     }
 
     /// The read time the shared read mark of `room` carries, if the
@@ -150,17 +205,6 @@ impl Store {
 
     fn apply_block(&self, user: &str, blocked: bool) {
         if self.is_me(user) {
-            return;
-        }
-        // This device's own block is on its way, newer in hub order than
-        // anything that arrives before its echo: an unblock merged now
-        // loses to it, and is not applied (decision mimid-1wgh.258).
-        if !blocked && self.state().block_pending(user) {
-            tracing::debug!(
-                name: "self_state_unblock_held",
-                "an unblock from another device was merged and not applied: \
-                 this device's block of that user has not come back yet"
-            );
             return;
         }
         let found = person_of(&self.state(), user);

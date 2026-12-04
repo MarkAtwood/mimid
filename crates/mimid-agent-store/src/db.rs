@@ -241,9 +241,12 @@ const PENDING_READS: &str = "pendingReads";
 /// [`State::self_room_migration`], written only when it holds anything
 /// (bead mimid-7n7n.23.11). A database without it has not migrated.
 const SELF_ROOM_MIGRATION: &str = "selfRoomMigration";
-/// [`State::unechoed_blocks`], written only when there are any (decision
-/// mimid-1wgh.258). A database without it waits for no echo.
-const UNECHOED_BLOCKS: &str = "unechoedBlocks";
+/// [`State::unechoed_ops`], written only when there are any (decisions
+/// mimid-1wgh.258, mimid-1wgh.259). A database without it waits for no
+/// echo. The row keeps the name it had when it held blocks only, and a
+/// key in that row's form, a bare user URI, is read as that user's
+/// `block/` key ([`unechoed_ops`]).
+const UNECHOED_OPS: &str = "unechoedBlocks";
 
 /// One row: the columns beside `key` and `record`, and the record's JSON.
 #[derive(Debug, Clone, PartialEq)]
@@ -257,6 +260,24 @@ type Rows = BTreeMap<&'static str, BTreeMap<String, Row>>;
 
 fn malformed(why: impl Into<String>) -> FileError {
     FileError::Malformed(why.into())
+}
+
+/// The meta row `unechoedBlocks` as [`State::unechoed_ops`]: a key
+/// written before decision mimid-1wgh.259, a bare user URI that was
+/// waiting for its block's echo, becomes that user's `block/` key.
+fn unechoed_ops(row: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    use crate::self_state::merge::Key;
+    row.into_iter()
+        .map(|(name, id)| match Key::from_name(&name) {
+            Some(key) => (key.name().unwrap_or(name), id),
+            None => (
+                Key::Block(mimid_agent_core::uri::normalized_uri(&name).into_owned())
+                    .name()
+                    .unwrap_or(name),
+                id,
+            ),
+        })
+        .collect()
 }
 
 fn json<T: Serialize>(value: &T) -> Result<String, FileError> {
@@ -343,12 +364,12 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
             json(&state.self_room_migration)?,
         );
     }
-    if !state.unechoed_blocks.is_empty() {
+    if !state.unechoed_ops.is_empty() {
         put(
             "meta",
-            UNECHOED_BLOCKS.to_owned(),
+            UNECHOED_OPS.to_owned(),
             vec![],
-            json(&state.unechoed_blocks)?,
+            json(&state.unechoed_ops)?,
         );
     }
     for r in state.rooms.values() {
@@ -610,8 +631,8 @@ impl Database {
         if let Some(row) = meta.get(SELF_ROOM_MIGRATION) {
             state.self_room_migration = from_json("meta", SELF_ROOM_MIGRATION, &row.record)?;
         }
-        if let Some(row) = meta.get(UNECHOED_BLOCKS) {
-            state.unechoed_blocks = from_json("meta", UNECHOED_BLOCKS, &row.record)?;
+        if let Some(row) = meta.get(UNECHOED_OPS) {
+            state.unechoed_ops = unechoed_ops(from_json("meta", UNECHOED_OPS, &row.record)?);
         }
         state.rooms = keyed::<Room>(&rows["rooms"], "rooms", |r| &r.key)?;
         state.people = keyed::<Person>(&rows["people"], "people", |r| &r.key)?;

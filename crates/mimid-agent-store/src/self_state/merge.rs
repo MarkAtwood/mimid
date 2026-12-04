@@ -119,6 +119,33 @@ impl Key {
         }
     }
 
+    /// The key as §5.2 writes it, `block/<user>`, `contact/<user>` or
+    /// `read/<room>`; `None` for an unknown op's key, which this device
+    /// never writes.
+    #[must_use]
+    pub fn name(&self) -> Option<String> {
+        match self {
+            Self::Block(user) => Some(format!("block/{user}")),
+            Self::Contact(user) => Some(format!("contact/{user}")),
+            Self::Read(room) => Some(format!("read/{room}")),
+            Self::Unknown { .. } => None,
+        }
+    }
+
+    /// The key [`Key::name`] wrote as `name`, its URI normalized; `None`
+    /// for any other text.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let (kind, uri) = name.split_once('/')?;
+        let uri = normalized_uri(uri).into_owned();
+        match kind {
+            "block" => Some(Self::Block(uri)),
+            "contact" => Some(Self::Contact(uri)),
+            "read" => Some(Self::Read(uri)),
+            _ => None,
+        }
+    }
+
     /// Whether an entry under this key can be a tombstone, and so be
     /// evicted and guarded by the watermark (decision mimid-1wgh.242).
     fn holds_tombstones(&self) -> bool {
