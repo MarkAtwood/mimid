@@ -9,7 +9,8 @@
 //! - A new device that joins while every other device is away gets the
 //!   table once one comes back.
 //! - Two devices that each make a self room end in the octet-smaller one,
-//!   with both their ops, and the other room's acceptance is withdrawn.
+//!   with both their ops, and the other room's acceptance is withdrawn;
+//!   neither room, the one left included, gets a room record.
 //! - A laptop back after a gap past `messageRetention` drops its entries
 //!   older than `TOMBSTONE_HORIZON`, so they do not spread, and takes the
 //!   forget it missed from the snapshot.
@@ -462,7 +463,8 @@ async fn a_device_that_joins_while_the_others_are_away_gets_the_table_later() {
 /// §4.3, §10: A and B each make a self room before seeing the other's,
 /// and each changes something in its own. Both end in the room with the
 /// octet-smaller URI, with both changes; the other room's acceptance is
-/// withdrawn, so no new device joins it.
+/// withdrawn, so no new device joins it. Neither room has a room record
+/// on either device: a self room is not a conversation (§4.1).
 #[tokio::test]
 async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
     let dir = tempfile::tempdir().unwrap();
@@ -485,12 +487,18 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
     let lost = rooms.iter().max().unwrap().clone();
     // The device that made the kept room, which never has reason to leave
     // it.
-    let keeper = if rooms[0] == kept { a } else { b };
+    let (keeper, other) = if rooms[0] == kept { (a, b) } else { (b, a) };
 
+    // The other device syncs first: it joins the kept room and leaves its
+    // own, whose acceptance it withdraws only at its next sync. The
+    // keeper, syncing next, still finds the other room accepted, joins it
+    // by external Commit and leaves it in the same sync, which is how a
+    // device comes to hold events of a self room it has left (bead
+    // mimid-z4hm).
     settle_or(
         &server,
         "both in the kept room only, with both changes",
-        &[a, b],
+        &[other, keeper],
         async || {
             // Decision mimid-1wgh.232: a device in both rooms keeps the
             // octet-smaller one, and the kept room's maker never leaves
@@ -503,6 +511,9 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
                         "a device in both rooms chose {chosen:?}, not {kept}"
                     ));
                 }
+            }
+            if let Some(shown) = shown_self_room(&[a, b], &rooms) {
+                return common::Outcome::Refuted(shown);
             }
             let held = self_rooms(keeper).await;
             if !held.contains(&kept) {
@@ -537,6 +548,24 @@ async fn two_self_rooms_made_at_once_converge_on_one_losing_no_op() {
         person(b, CAROL) == Some((Some("C.".to_owned()), false))
     })
     .await;
+    // Neither self room is a conversation (§4.1), the one left included:
+    // the device that joined it by external Commit and left it in the
+    // same sync gets the join's event at the next, with the room's group
+    // state gone (bead mimid-z4hm).
+    assert_eq!(shown_self_room(&[a, b], &rooms), None);
+}
+
+/// A device of `stores` that has a room record, which a front end shows
+/// as a Chat, for one of the self rooms `rooms`: which, and where.
+fn shown_self_room(stores: &[&Store], rooms: &[String]) -> Option<String> {
+    for (device, store) in stores.iter().enumerate() {
+        for room in rooms {
+            if store.state().room_of_uri(room).is_some() {
+                return Some(format!("device {device} has a record of self room {room}"));
+            }
+        }
+    }
+    None
 }
 
 /// §5.4, §10 (decision mimid-1wgh.233): a laptop away past

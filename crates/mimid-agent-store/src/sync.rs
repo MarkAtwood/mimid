@@ -833,7 +833,8 @@ impl Store {
     /// person is made for each participant who is not the user and not
     /// banned. `None` for a room deleted here ([`State::is_forgotten`]),
     /// whose events are dropped, and for the user's self room
-    /// (`Agent::is_self_room`), which has none.
+    /// (`Agent::is_self_room`), which has none, or one this device left
+    /// for the kept one (`Agent::left_self_room`).
     pub(crate) fn room_for(
         &self,
         agent: &Agent,
@@ -850,8 +851,11 @@ impl Store {
             }
         }
         // The user's self room is not a conversation: no record, so no
-        // front end shows it (docs/design/self-room.md §4.1).
-        if agent.is_self_room(uri).unwrap_or(false) {
+        // front end shows it (docs/design/self-room.md §4.1). Nor is one
+        // left for the kept room (§4.3): the event of an external Commit
+        // into it, made in the sync that left it, comes at the next, after
+        // its group state is gone (bead mimid-z4hm).
+        if agent.is_self_room(uri).unwrap_or(false) || agent.left_self_room(uri) {
             return None;
         }
         let name = agent.room_name(uri).ok().flatten();

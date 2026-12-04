@@ -116,8 +116,12 @@ async fn post_log(daemon: &Running, log: &DidLog) -> (u16, Value) {
     )
 }
 
-/// Waits until `client`'s account has `n` Chats of a room; those Chats.
-async fn chats(client: &Client, n: usize) -> Vec<Value> {
+/// Waits until `client`'s account has a Chat of `room` of which `ready`
+/// holds; that Chat. A Chat of any other room fails the test at once:
+/// `room` is the only conversation here, and alice's self rooms, the one
+/// kept and any left for it, are none (docs/design/self-room.md §4.1,
+/// §4.3; bead mimid-z4hm).
+async fn chat_of(client: &Client, room: &str, ready: impl Fn(&Value) -> bool) -> Value {
     // The daemon says when a Chat moves, so wait for that rather than
     // asking again on a timer.
     let mut events = client.events().await;
@@ -130,8 +134,11 @@ async fn chats(client: &Client, n: usize) -> Vec<Value> {
             .into_iter()
             .filter(|chat| chat["roomId"].is_string())
             .collect();
-        if chats.len() >= n {
-            return chats;
+        if let Some(other) = chats.iter().find(|chat| chat["roomId"] != room) {
+            panic!("a Chat of a room other than {room}: {other}");
+        }
+        if let Some(chat) = chats.into_iter().find(|chat| ready(chat)) {
+            return chat;
         }
         events.until_changed("Chat").await;
     }
@@ -182,15 +189,17 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     let room = created["roomId"].as_str().unwrap().to_owned();
     let c1 = d1.client().await;
     let c2 = d2.client().await;
-    assert_eq!(chats(&c1, 1).await[0]["roomId"], json!(room));
-    let chat2 = chats(&c2, 1).await[0].clone();
+    chat_of(&c1, &room, |_| true).await;
+    let chat2 = chat_of(&c2, &room, |_| true).await;
     assert!(has_member(&chat2, &c2.account), "{chat2}");
     // Both devices in alice's self room too ([self_room] is on by
     // default), as d1 sees it: the revocation below removes d2 there as
-    // well (docs/design/self-room.md §8.1).
+    // well (docs/design/self-room.md §8.1). d1 and d2 may each have made
+    // one at start; d1 is in the kept one alone once they converge
+    // (§4.3), so the revocation reaches two rooms, not three.
     let self_room = common::until_probe("d1 to see d2 in the self room", &d1.store, || async {
         let agent = d1.store.agent().lock().await;
-        let room = agent.self_room()?;
+        let [room] = <[String; 1]>::try_from(agent.self_rooms()).ok()?;
         (agent.clients(&room).map_or(0, |c| c.len()) == 2).then_some(room)
     })
     .await;
@@ -224,16 +233,7 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     assert_eq!(answer["failed"], json!([]));
 
     // d2, still running, finds itself out of the room.
-    {
-        let mut events = c2.events().await;
-        loop {
-            let chat = chats(&c2, 1).await[0].clone();
-            if !has_member(&chat, &c2.account) {
-                break;
-            }
-            events.until_changed("Chat").await;
-        }
-    }
+    chat_of(&c2, &room, |chat| !has_member(chat, &c2.account)).await;
 
     // The same log again changes nothing.
     let (status, answer) = post_log(&d1, &v2).await;

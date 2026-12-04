@@ -1074,7 +1074,12 @@ async fn pending_invites_are_shown_under_their_rooms_channels() {
 async fn a_connection_behind_the_feed_resyncs_from_the_records() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
-    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+    // No self room: each person added below would be an op sent there,
+    // over four thousand messages, and stopping the daemon waited for
+    // their sending (bead mimid-z4hm). The feed is what is under test.
+    let mut config = irc_only(&server, ALICE, dir.path(), "any");
+    config.self_room.enabled = false;
+    let alice = Served::start(&config).await;
     let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &[]).await;
     a.send("JOIN #lobby").await;
     joined(&mut a, ALICE_MASK, "#lobby").await;
