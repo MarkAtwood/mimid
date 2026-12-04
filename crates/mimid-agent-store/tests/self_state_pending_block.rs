@@ -10,12 +10,17 @@
 //! - the same for a block made on A as an ordinary action, queued just
 //!   before B's unblock op reaches A;
 //! - once A's own message comes back, A's register and record agree:
-//!   bob is blocked, and nothing waits for an echo.
+//!   bob is blocked, and nothing waits for an echo;
+//! - the queue, coalesced per sync round (bug mimid-pdcx): a bulk change
+//!   goes in as few messages as `MAX_OPS_PER_MESSAGE` allows, and an op
+//!   superseded in the same round is not sent, the holds waiting for the
+//!   message that carries each key's last op.
 //!
 //! Oracles: the hub's order (B's unblock and bob's message are taken
 //! before A sends its block, so under last-writer-wins A's block wins:
 //! decision mimid-1wgh.232); the store's report of messages dropped
-//! from a blocked sender; bob's message text, which A must not hold.
+//! from a blocked sender; bob's message text, which A must not hold;
+//! the count of application messages the server holds in the self room.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +33,7 @@ use std::time::Duration;
 
 use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::record::Sender;
-use mimid_agent_store::self_state::codec::{Block, Contact, Op, Version};
+use mimid_agent_store::self_state::codec::{Block, Contact, MAX_OPS_PER_MESSAGE, Op, Version};
 use mimid_agent_store::self_state::merge::Key;
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
@@ -676,4 +681,119 @@ async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
         mine,
     )
     .await;
+}
+
+// Bug mimid-pdcx: the queue is coalesced per sync round. Each key's
+// last op goes, packed into as few Ops messages as MAX_OPS_PER_MESSAGE
+// and the snapshot budget allow, and the holds of decision
+// mimid-1wgh.259 wait for the message carrying that last op.
+
+/// How many contacts the bulk test adds: past two full messages.
+const BULK: usize = 2 * MAX_OPS_PER_MESSAGE + 10;
+
+/// A bulk change (BULK adds, as a contact import makes) goes into the
+/// self room in ceil(BULK / MAX_OPS_PER_MESSAGE) messages, not one per
+/// add, and every add settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_change_goes_in_few_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let a = a_in_its_self_room(&server, dir).await;
+    let self_room = a.agent().lock().await.self_room().unwrap();
+    let before = sent_into(&server, &self_room).await;
+    for i in 0..BULK {
+        a.add_person(
+            a.new_key(),
+            &format!("mimi://flood.example/u/p{i}"),
+            Some(format!("Person {i}")),
+        );
+    }
+    assert_eq!(a.state().self_state_queue.len(), BULK, "one entry per add");
+    until_settled(
+        &server,
+        &a,
+        "every add echoed",
+        |a| a.state().unechoed_ops.is_empty(),
+        |_| Ok(()),
+    )
+    .await;
+    let sent = sent_into(&server, &self_room).await - before;
+    assert_eq!(sent, BULK.div_ceil(MAX_OPS_PER_MESSAGE), "messages sent");
+    let table = a.self_state();
+    for i in [0, BULK / 2, BULK - 1] {
+        let user = format!("mimi://flood.example/u/p{i}");
+        assert!(table.get(&Key::Contact(user)).is_some(), "p{i} merged");
+    }
+}
+
+/// A block, a rename and an unblock of carol on A in one round go as
+/// one message holding the rename and the unblock: the block is
+/// superseded and not sent. Both keys wait for that one message; the
+/// record shows the unblock and the name throughout, and register and
+/// record agree once it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ops_superseded_in_one_round_are_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let a = a_in_its_self_room(&server, dir).await;
+    let key = a.add_person(a.new_key(), CAROL, None).key;
+    until_settled(
+        &server,
+        &a,
+        "A's add of carol echoed",
+        |a| contact_register(a, CAROL).is_some() && a.state().unechoed_ops.is_empty(),
+        |_| Ok(()),
+    )
+    .await;
+    let self_room = a.agent().lock().await.self_room().unwrap();
+    let before = sent_into(&server, &self_room).await;
+
+    assert!(a.block_person(&key, true));
+    assert!(a.rename_person(&key, Some("X".into())));
+    assert!(a.block_person(&key, false));
+    send_and_wait_at_server(&server, &a).await;
+    assert_eq!(
+        sent_into(&server, &self_room).await - before,
+        1,
+        "one message"
+    );
+    {
+        let state = a.state();
+        let block = state.unechoed_ops.get(&format!("block/{CAROL}"));
+        let contact = state.unechoed_ops.get(&format!("contact/{CAROL}"));
+        assert!(block.is_some(), "the unblock waits for its echo");
+        assert_eq!(block, contact, "both wait for the one message");
+        assert_eq!(state.unechoed_ops.len(), 2);
+    }
+    let shown = |a: &Store| {
+        if a.state().is_blocked(CAROL) {
+            return Err("carol is blocked".to_owned());
+        }
+        match shown_name(a, CAROL) {
+            Some(Some(name)) if name == "X" => Ok(()),
+            other => Err(format!("carol shows {other:?}")),
+        }
+    };
+    until_settled(
+        &server,
+        &a,
+        "A's rename and unblock of carol echoed",
+        |a| {
+            block_register(a, CAROL) == Some(false)
+                && contact_register(a, CAROL) == Some((true, Some("X".into())))
+                && a.state().unechoed_ops.is_empty()
+        },
+        shown,
+    )
+    .await;
+    // One message carried both: the registers hold its version.
+    {
+        let table = a.self_state();
+        let block = table.get(&Key::Block(CAROL.into())).unwrap().version();
+        let contact = table.get(&Key::Contact(CAROL.into())).unwrap().version();
+        assert_eq!(block, contact, "carried by one message");
+    }
+    assert_eq!(sent_into(&server, &self_room).await - before, 1);
 }

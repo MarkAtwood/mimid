@@ -181,6 +181,9 @@ pub struct Store {
     /// How long held reads wait at most after the first of them, in
     /// milliseconds ([`Store::set_read_sync_max_delay`]).
     pub(crate) read_sync_max_delay_ms: std::sync::atomic::AtomicU64,
+    /// The stop signal of the [`crate::runner::Runner`] last started over the
+    /// store ([`Store::watch_stop`]).
+    stop: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
@@ -256,6 +259,7 @@ impl Store {
             expired_blobs: Mutex::new(Vec::new()),
             expiry_wake: Arc::new(Notify::new()),
             silent_edits: std::sync::atomic::AtomicBool::new(true),
+            stop: Mutex::new(None),
             links: OnceLock::new(),
         }
     }
@@ -701,6 +705,25 @@ impl Store {
             .person_of_user(user)
             .and_then(|key| state.people.get(key))
             .and_then(|person| person.did.clone())
+    }
+
+    /// Lets the store see `stop`, the stop signal of the [`crate::runner::Runner`]
+    /// that serves it, in place of any earlier runner's, so that work a
+    /// stop need not wait for ends early ([`Store::stopping`]).
+    pub fn watch_stop(&self, stop: tokio::sync::watch::Receiver<bool>) {
+        *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = Some(stop);
+    }
+
+    /// Whether the stop signal ([`Store::watch_stop`]) is up. A sync round
+    /// then sends no more of the self-state queue, which is saved and
+    /// goes at the next start (decision mimid-1wgh.260).
+    #[must_use]
+    pub fn stopping(&self) -> bool {
+        self.stop
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|stop| *stop.borrow())
     }
 
     /// Sets how attachment links are made ([`crate::links`]): the daemon

@@ -1074,11 +1074,10 @@ async fn pending_invites_are_shown_under_their_rooms_channels() {
 async fn a_connection_behind_the_feed_resyncs_from_the_records() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
-    // No self room: each person added below would be an op sent there,
-    // over four thousand messages, and stopping the daemon waited for
-    // their sending (bead mimid-z4hm). The feed is what is under test.
-    let mut config = irc_only(&server, ALICE, dir.path(), "any");
-    config.self_room.enabled = false;
+    // With the self room on (the default), each person added below is an
+    // op for it; they go in a few messages, and stopping the daemon does
+    // not wait for them (bug mimid-pdcx).
+    let config = irc_only(&server, ALICE, dir.path(), "any");
     let alice = Served::start(&config).await;
     let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &[]).await;
     a.send("JOIN #lobby").await;
@@ -1132,7 +1131,11 @@ async fn a_connection_behind_the_feed_resyncs_from_the_records() {
         .count();
     assert_eq!(lobby_joins, 1);
 
-    alice.stop().await;
+    // The self room's sending is no reason to wait (bug mimid-pdcx);
+    // the bound is far above a stop's usual second or two.
+    tokio::time::timeout(std::time::Duration::from_secs(60), alice.stop())
+        .await
+        .expect("the daemon stopped");
 }
 
 /// The status and participants of the record of room `uri` in `store`.
