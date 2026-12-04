@@ -2,14 +2,14 @@
   "id": "mimid-7n7n.10.9",
   "title": "identity-trust 8: JMAP properties for codes and trust (GATED on spec approvals)",
   "description": "Plan step 8 on mimid-7n7n.10. Needs Mark's OK for each jmap-chat-spec and crate-jmap write: ChatContact comparisonCode/trust/verified/acceptedDid/clients, Message senderClientId/senderTrust (clients SHOULD prefer the device's current trust, Q4 A); then the mimid projection. Do not start without those approvals.",
-  "notes": "DECIDED Mark 2026-12-02: B. Generic and smaller, in draft-atwood-jmap-chat-00 (not the MIMI draft): ChatContact.comparisonCode (server-set, computed as the contact's credential spec defines; did:webvh: draft-atwood-mls-didwebvh-credential 'Comparing Identities'), ChatContact.trust (a small generic vocabulary: verified, unverified, changed, providerVouched), ChatContact.verified (client-settable; true on a changed contact accepts the presented identity), ChatContact.devices (fingerprint + verified per device), Message.senderDeviceId and Message.senderTrust (snapshot at arrival; clients SHOULD prefer the device's current trust). acceptedDid DROPPED: accept-without-verify stays an IRC command. Write AFTER steps 3-5 are built and tested. ONE approval covers the set: jmap-chat draft text, matching crate-jmap fields, a one-line pointer in draft-atwood-jmap-chat-did; show Mark the text before committing; crate-jmap push still needs its own OK.\nMark 2026-12-04, draft question 1 (scratchpad identity-step8-draft.md): comparisonCode travels as bare digits; the draft says clients MUST display it in groups of five.",
+  "notes": "DECIDED Mark 2026-12-02: B. Generic and smaller, in draft-atwood-jmap-chat-00 (not the MIMI draft): ChatContact.comparisonCode (server-set, computed as the contact's credential spec defines; did:webvh: draft-atwood-mls-didwebvh-credential 'Comparing Identities'), ChatContact.trust (a small generic vocabulary: verified, unverified, changed, providerVouched), ChatContact.verified (client-settable; true on a changed contact accepts the presented identity), ChatContact.devices (fingerprint + verified per device), Message.senderDeviceId and Message.senderTrust (snapshot at arrival; clients SHOULD prefer the device's current trust). acceptedDid DROPPED: accept-without-verify stays an IRC command. Write AFTER steps 3-5 are built and tested. ONE approval covers the set: jmap-chat draft text, matching crate-jmap fields, a one-line pointer in draft-atwood-jmap-chat-did; show Mark the text before committing; crate-jmap push still needs its own OK.\nMark 2026-12-04, draft question 1 (scratchpad identity-step8-draft.md): comparisonCode travels as bare digits; the draft says clients MUST display it in groups of five.\nMark 2026-12-04, draft question 2: ChatContact.devices is a map keyed by device Id (patchable as devices/\u003cid\u003e/verified).",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-03T06:26:03.859629493Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T08:29:09.45119868Z",
+  "updated_at": "2026-12-04T08:29:51.147051201Z",
   "dependencies": [
     {
       "issue_id": "mimid-7n7n.10.9",
