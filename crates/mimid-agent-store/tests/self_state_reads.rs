@@ -9,7 +9,9 @@
 //! - with it on in both, a burn-on-read message read on A is deleted on B
 //!   (decision mimid-1wgh.225);
 //! - reads wait until `READ_SYNC_DELAY` after the last one and go as one
-//!   message (decision mimid-1wgh.235);
+//!   message (decision mimid-1wgh.235), but no longer than
+//!   `READ_SYNC_MAX_DELAY` after the first, a time a restart keeps
+//!   (decision mimid-1wgh.254);
 //! - a read of one room and a read of ten are messages of one size on the
 //!   wire, padded to `SELF_STATE_PAD_BUCKET` (decision mimid-1wgh.236).
 //!
@@ -487,6 +489,8 @@ async fn reads_within_the_delay_go_as_one_message() {
     let server = server(dir.path(), &[ALICE]).await;
     let hour = Duration::from_secs(3_600);
     let (a, self_room_uri) = first_device(&server, dir.path(), true, hour).await;
+    // The cap, set past the delay, plays no part (decision mimid-1wgh.254).
+    a.set_read_sync_max_delay(2 * hour);
     let rooms = note_rooms(&a, 3).await;
     a.sync().await.unwrap();
     let before = sent_into(&server, &self_room_uri).await.len();
@@ -532,6 +536,163 @@ async fn reads_within_the_delay_go_as_one_message() {
     );
     assert!(a.state().pending_reads.reads.is_empty());
     assert_eq!(a.read_sync_wait(), None);
+}
+
+/// Decision mimid-1wgh.254: a user who goes on reading faster than the
+/// delay does not hold the reads back for ever: they go once the cap
+/// after the first held read has passed, as one message, though the
+/// last read's delay has an hour to run.
+#[tokio::test]
+async fn reads_that_keep_coming_go_once_the_cap_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let hour = Duration::from_secs(3_600);
+    let cap = Duration::from_secs(3);
+    let (a, self_room_uri) = first_device(&server, dir.path(), true, hour).await;
+    a.set_read_sync_max_delay(cap);
+    let rooms = note_rooms(&a, 3).await;
+    a.sync().await.unwrap();
+    let before = sent_into(&server, &self_room_uri).await.len();
+
+    let started = std::time::Instant::now();
+    for (n, uri) in rooms.iter().enumerate() {
+        read_up_to(&a, uri, &format!("in {n}"));
+        a.save().await.unwrap();
+        // Each read is well within the hour of the one before, so the
+        // delay alone would hold them all for an hour after the last.
+        let wait = a.read_sync_wait().expect("a deadline");
+        assert!(wait <= cap, "read {n}: due in {wait:?}, past the cap");
+    }
+    let mut watch = server.changes.watch(&a);
+    watch
+        .until_due("A's held reads sent and echoed", &[&a], async || {
+            let report = a.sync().await.unwrap();
+            assert!(report.problems.is_empty(), "{:?}", report.problems);
+            if read_versions(&a, &rooms).iter().all(Option::is_some) {
+                common::Outcome::Ready(())
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+    assert!(
+        started.elapsed() >= cap,
+        "not before the cap: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        sent_into(&server, &self_room_uri).await.len(),
+        before + 1,
+        "one message"
+    );
+    let versions = read_versions(&a, &rooms);
+    assert!(versions.iter().all(|v| *v == versions[0]), "{versions:?}");
+    assert_eq!(a.state().pending_reads, Default::default(), "none held");
+    assert_eq!(a.read_sync_wait(), None);
+}
+
+/// The `pendingReads` meta row of `store`'s database, as JSON.
+fn pending_reads_row(store: &Store) -> serde_json::Value {
+    pending_reads_row_at(store.database_path())
+}
+
+/// Decision mimid-1wgh.254: the time the first read was held is saved
+/// with the reads, so a device restarted mid-wait keeps the cap's
+/// deadline, and a read after the restart does not start it again.
+#[tokio::test]
+async fn a_restart_keeps_the_first_held_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let hour = Duration::from_secs(3_600);
+    let cap = Duration::from_secs(1_800);
+    let (a, _) = first_device(&server, dir.path(), true, hour).await;
+    a.set_read_sync_max_delay(cap);
+    let rooms = note_rooms(&a, 2).await;
+    a.sync().await.unwrap();
+
+    read_up_to(&a, &rooms[0], "in 0");
+    a.save().await.unwrap();
+    let held = a.state().pending_reads.clone();
+    let first_held = held.first_held.expect("the first read's time");
+    assert_eq!(
+        held.due,
+        Some(first_held + 1_800_000),
+        "the cap comes before the delay"
+    );
+    assert_eq!(pending_reads_row(&a)["firstHeld"], first_held, "saved");
+    drop(a);
+
+    let a = device(&server, dir.path(), "a", true, hour).await;
+    a.set_read_sync_max_delay(cap);
+    assert_eq!(a.state().pending_reads, held, "loaded as saved");
+    read_up_to(&a, &rooms[1], "in 1");
+    let after = a.state().pending_reads.clone();
+    assert_eq!(after.reads.len(), 2);
+    assert_eq!(after.first_held, Some(first_held), "not started again");
+    assert_eq!(after.due, held.due, "the cap's deadline kept");
+}
+
+/// A `pendingReads` row written before the cap (decision mimid-1wgh.254)
+/// has no `firstHeld`: it still loads, its reads and deadline intact,
+/// and the next read held starts the cap.
+#[tokio::test]
+async fn a_pending_reads_row_without_a_first_held_time_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let hour = Duration::from_secs(3_600);
+    let (a, _) = first_device(&server, dir.path(), true, hour).await;
+    // Past the delay, so the deadline is the delay's, as before the cap.
+    a.set_read_sync_max_delay(2 * hour);
+    let rooms = note_rooms(&a, 2).await;
+    a.sync().await.unwrap();
+    read_up_to(&a, &rooms[0], "in 0");
+    a.save().await.unwrap();
+    let held = a.state().pending_reads.clone();
+    let database = a.database_path().to_owned();
+    drop(a);
+
+    // The row as the version before the cap wrote it: reads and due.
+    let mut old = pending_reads_row_at(&database);
+    old.as_object_mut().unwrap().remove("firstHeld").unwrap();
+    assert_eq!(
+        old.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["due", "reads"]
+    );
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET record = ?1 WHERE key = 'pendingReads'",
+            [old.to_string()],
+        )
+        .unwrap();
+
+    let a = device(&server, dir.path(), "a", true, hour).await;
+    let loaded = a.state().pending_reads.clone();
+    assert_eq!(loaded.reads, held.reads);
+    assert_eq!(loaded.due, held.due);
+    assert_eq!(loaded.first_held, None);
+    let wait = a.read_sync_wait().expect("still held");
+    assert!(wait > hour - Duration::from_secs(60), "{wait:?}");
+
+    a.set_read_sync_max_delay(Duration::from_secs(1_800));
+    read_up_to(&a, &rooms[1], "in 1");
+    let after = a.state().pending_reads.clone();
+    let first_held = after.first_held.expect("started by this read");
+    assert_eq!(after.due, Some(first_held + 1_800_000));
+    assert_eq!(after.reads.len(), 2);
+}
+
+/// [`pending_reads_row`] of the database at `path`.
+fn pending_reads_row_at(path: &Path) -> serde_json::Value {
+    let saved: String = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT record FROM meta WHERE key = 'pendingReads'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&saved).unwrap()
 }
 
 /// Decision mimid-1wgh.236: a read of one room, a read of ten and a

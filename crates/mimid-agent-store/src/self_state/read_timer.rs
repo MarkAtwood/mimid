@@ -17,14 +17,17 @@
 //!
 //! On, [`Store::set_read_position`] holds the read op of its room here,
 //! the latest per room, in [`PendingReads`], kept with the records, and
-//! moves the deadline to [`READ_SYNC_DELAY`] after this read. The first
+//! moves the deadline to [`READ_SYNC_DELAY`] after this read, but never
+//! past [`READ_SYNC_MAX_DELAY`] after the first read still held
+//! (decision mimid-1wgh.254), whose time is kept with them. The first
 //! sync round past the deadline puts every held read into the self-state
 //! queue as one Ops message (more only past
 //! [`super::codec::MAX_OPS_PER_MESSAGE`] rooms or
 //! [`super::snapshot::snapshot_budget`] octets), and the queue sends it
 //! ([`super::queue`]). The runner's sync loop wakes at the deadline
 //! ([`Store::read_sync_wait`]; [`crate::runner`]). So the provider sees
-//! one message some two minutes after the user stopped reading, not one
+//! one message some two minutes after the user stopped reading, or ten
+//! minutes after the first read of a user who has not stopped, not one
 //! per read, and, padded (`mimid_agent_core::self_room::SELF_STATE_PAD_BUCKET`),
 //! the same size whether it covers one room or ten.
 //!
@@ -33,7 +36,12 @@
 //! - A burn-on-read message read on one device lasts up to
 //!   [`READ_SYNC_DELAY`] longer on the others (decision mimid-1wgh.235).
 //! - What the provider still learns: that the user read something in
-//!   roughly the two minutes before each such message (§7.2).
+//!   roughly the two minutes before each such message, and, from
+//!   messages ten minutes apart, that the user kept reading (§7.2).
+//! - Reads held in a `pendingReads` row written before the cap have no
+//!   first-held time; the cap counts from the next read held, so they
+//!   wait at most [`READ_SYNC_DELAY`] or, if reading goes on, until
+//!   [`READ_SYNC_MAX_DELAY`] after that read.
 //! - A read made while the device has no self room, or with
 //!   `[self_room] enabled` off, is not sent, as for blocks and names
 //!   (decision mimid-1wgh.248 item 2).
@@ -60,6 +68,11 @@ use crate::sync::now_ms;
 /// (self-room.md §7.2; INVENTED, decision mimid-1wgh.235).
 pub const READ_SYNC_DELAY: Duration = Duration::from_secs(120);
 
+/// How long held reads wait at most after the first of them still held,
+/// however often the user goes on reading (self-room.md §7.2; INVENTED,
+/// NOT FROM SPEC, decision mimid-1wgh.254).
+pub const READ_SYNC_MAX_DELAY: Duration = Duration::from_secs(600);
+
 /// The reads this device holds for the self room until
 /// [`PendingReads::due`]; kept with the records (meta row
 /// `pendingReads`).
@@ -69,10 +82,17 @@ pub struct PendingReads {
     /// The latest read of each room, by the room's URI normalized.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reads: BTreeMap<String, PendingRead>,
-    /// When they go, in milliseconds since the UNIX epoch:
-    /// [`READ_SYNC_DELAY`] after the last read.
+    /// When they go, in milliseconds since the UNIX epoch: the earlier
+    /// of [`READ_SYNC_DELAY`] after the last read and
+    /// [`READ_SYNC_MAX_DELAY`] after [`PendingReads::first_held`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<u64>,
+    /// When the first read still held was held, in milliseconds since
+    /// the UNIX epoch, which the cap counts from. Saved with the rest,
+    /// so a restart keeps it. A row written before the cap has none:
+    /// the next read held starts the cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_held: Option<u64>,
 }
 
 /// One held read: the fields of the read op (`super::codec::Read`).
@@ -138,6 +158,17 @@ impl Store {
         );
     }
 
+    /// How long held reads wait at most after the first of them
+    /// ([`READ_SYNC_MAX_DELAY`] unless set). For tests, which cannot wait
+    /// ten minutes. Reads held already keep their deadline.
+    #[doc(hidden)]
+    pub fn set_read_sync_max_delay(&self, delay: Duration) {
+        self.read_sync_max_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
     /// How long until the held reads are due, `None` if none are held
     /// (the runner's sync loop wakes then).
     #[must_use]
@@ -150,25 +181,38 @@ impl Store {
         Some(Duration::from_millis(due.saturating_sub(now_ms())))
     }
 
-    /// Holds `read` until [`READ_SYNC_DELAY`] after this, the last read,
-    /// if reads are shared and [`Store::self_room_live`]; otherwise drops
-    /// it.
+    /// Holds `read` until the earlier of [`READ_SYNC_DELAY`] after this,
+    /// the last read, and [`READ_SYNC_MAX_DELAY`] after the first read
+    /// still held (decision mimid-1wgh.254), if reads are shared and
+    /// [`Store::self_room_live`]; otherwise drops it.
     pub(crate) fn hold_read(&self, read: &Read) {
         if !self.share_reads() || !self.self_room_live() {
             return;
         }
         let delay = self.read_sync_delay_ms.load(Ordering::Relaxed);
+        let cap = self.read_sync_max_delay_ms.load(Ordering::Relaxed);
+        let now = now_ms();
         let mut state = self.state();
-        let first = state.pending_reads.reads.is_empty();
-        state.pending_reads.reads.insert(
+        let pending = &mut state.pending_reads;
+        let first = pending.reads.is_empty();
+        if first {
+            pending.first_held = None;
+        }
+        pending.reads.insert(
             normalized_uri(&read.room).into_owned(),
             PendingRead::of(read),
         );
-        state.pending_reads.due = Some(now_ms().saturating_add(delay));
+        // A row saved before the cap has reads but no first_held: the
+        // cap counts from this read.
+        let first_held = *pending.first_held.get_or_insert(now);
+        pending.due = Some(
+            now.saturating_add(delay)
+                .min(first_held.saturating_add(cap)),
+        );
         drop(state);
         // The runner learns of the deadline at its next turn; a later
-        // read only moves it later, which a wake-up at the earlier one
-        // finds and waits out.
+        // read only moves it later, never past the cap, which a wake-up
+        // at the earlier deadline finds and waits out.
         if first {
             self.want_sync();
         }
@@ -183,7 +227,7 @@ impl Store {
         let reads = {
             let mut state = self.state();
             if state.pending_reads.reads.is_empty() {
-                state.pending_reads.due = None;
+                state.pending_reads = PendingReads::default();
                 return;
             }
             if state.pending_reads.due.is_some_and(|due| due > now_ms()) {

@@ -183,10 +183,10 @@
 //! read there (docs/design/self-room.md §2.4, §7.2). It is false by
 //! default (decision mimid-1wgh.226), because each shared read is a
 //! message the provider sees, and its timing says the user just read
-//! something; on, reads wait two minutes after the last one and go
-//! together, padded, which leaves the provider knowing the user read
-//! something in about the last two minutes (decisions mimid-1wgh.235,
-//! mimid-1wgh.236). What the default costs: decision mimid-1wgh.225 (a
+//! something; on, reads wait two minutes after the last one, at most
+//! ten after the first one held, and go together, padded, which leaves
+//! the provider knowing the user read something in about the last two
+//! minutes (decisions mimid-1wgh.235, mimid-1wgh.236, mimid-1wgh.254). What the default costs: decision mimid-1wgh.225 (a
 //! message read on any of the user's devices expires on all of them) does
 //! not apply, so a view-once or delete-after-read message read on one
 //! device stays on the user's other devices until it is read there. It

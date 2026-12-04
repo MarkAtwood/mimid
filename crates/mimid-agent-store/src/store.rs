@@ -178,6 +178,9 @@ pub struct Store {
     /// How long held reads wait after the last read, in milliseconds
     /// ([`Store::set_read_sync_delay`]).
     pub(crate) read_sync_delay_ms: std::sync::atomic::AtomicU64,
+    /// How long held reads wait at most after the first of them, in
+    /// milliseconds ([`Store::set_read_sync_max_delay`]).
+    pub(crate) read_sync_max_delay_ms: std::sync::atomic::AtomicU64,
     /// Attachment links, once the daemon has an HTTP listener to serve
     /// them ([`Store::set_attachment_links`]).
     links: OnceLock<crate::links::AttachmentLinks>,
@@ -219,6 +222,10 @@ impl Store {
             share_reads: std::sync::atomic::AtomicBool::new(false),
             read_sync_delay_ms: std::sync::atomic::AtomicU64::new(
                 u64::try_from(crate::self_state::read_timer::READ_SYNC_DELAY.as_millis())
+                    .unwrap_or(u64::MAX),
+            ),
+            read_sync_max_delay_ms: std::sync::atomic::AtomicU64::new(
+                u64::try_from(crate::self_state::read_timer::READ_SYNC_MAX_DELAY.as_millis())
                     .unwrap_or(u64::MAX),
             ),
             state_lock,
