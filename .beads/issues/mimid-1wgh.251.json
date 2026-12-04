@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.251",
+  "title": "A block survives forgetting the contact",
+  "description": "INVENTED, NOT FROM SPEC. Raised by decision mimid-1wgh.248 (self-room step 7): forget_person cleared Person.blocked with the contact, so a forgotten, blocked person arrives unblocked when next seen, on one device and, with the self room, on all. Mark 2026-12-03 chose A: a block survives forget. Forget removes the contact and its name (Contact{present:false}); the Block register is independent and stays until an explicit unblock. Locally: forget_person keeps blocked = true (the Person record may stay as a blocked-only stub, not shown as a contact); over the self room: forget sends only the Contact op, never a Block op. Regression tests first: block then forget, then a message from that user is dropped, on the same device and on a second device. Built by the task bead filed with this decision.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T00:03:09.238298705Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T00:03:16.22775857Z",
+  "closed_at": "2026-12-04T00:03:16.22775857Z",
+  "close_reason": "Mark 2026-12-03 chose A.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.251",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T00:03:09.288587824Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
