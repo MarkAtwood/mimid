@@ -2305,7 +2305,8 @@ impl Store {
     /// With `[self_room] share_reads` ([`Store::set_share_reads`]), the
     /// read op for the user's other devices
     /// ([`crate::self_state::queue::read_op`]) is held and sent with the
-    /// other reads after `READ_SYNC_DELAY` ([`crate::self_state::read_timer`]);
+    /// other reads after `READ_SYNC_DELAY`, or `READ_SYNC_MAX_DELAY`
+    /// after the first held ([`crate::self_state::read_timer`]);
     /// without, nothing is sent (decision mimid-1wgh.226).
     pub fn set_read_position(
         &self,

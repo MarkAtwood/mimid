@@ -812,7 +812,9 @@ default, so a user who does nothing keeps today's exposure. For a user
 who turns it on, the build plan has these mitigations:
 
 - **Coalesce.** Read operations wait `READ_SYNC_DELAY` (INVENTED, 120
-  s; decision mimid-1wgh.235) after the last read and go as one
+  s; decision mimid-1wgh.235) after the last read, but no longer than
+  `READ_SYNC_MAX_DELAY` (INVENTED, 10 minutes; decision mimid-1wgh.254,
+  Mark 2026-12-04) after the first read still held, and go as one
   message covering every room read. Blocks and names go at once: they are rare and the user expects
   them to take effect.
 - **Pad.** Every self-state message is padded to a fixed size bucket,
@@ -827,7 +829,10 @@ who turns it on, the build plan has these mitigations:
   read on one device stays on the others until read there.
 
 What is left with sharing on: the provider learns that the user read
-something in roughly the last two minutes.
+something in roughly the last two minutes, and, from messages ten
+minutes apart, that the user went on reading. Without the cap a user
+who never paused for two minutes held every read back for as long as
+the reading went on (decision mimid-1wgh.254, reading 3).
 
 Built (bead mimid-7n7n.23.9, merged in `77df02b6`), with the readings of decision
 mimid-1wgh.254:
@@ -843,7 +848,11 @@ mimid-1wgh.254:
 - **Coalescing** (mimid-agent-store `self_state::read_timer`). A read
   is held, the latest per room, with the records (meta row
   `pendingReads`), and every read moves the deadline to
-  `READ_SYNC_DELAY` after it. The first sync round past the deadline
+  `READ_SYNC_DELAY` after it, but never past `READ_SYNC_MAX_DELAY`
+  after the first read still held. That time is kept in the same row
+  (`firstHeld`, milliseconds since the UNIX epoch), so a restart keeps
+  the cap; a row written before the cap has none, and the next read
+  held starts it. The first sync round past the deadline
   puts every held read into the self-state queue as one Ops message,
   cut further only past `MAX_OPS_PER_MESSAGE` rooms or the snapshot
   budget. The runner's sync loop wakes at the deadline
@@ -1086,7 +1095,9 @@ crates/mimid-agent/tests/blocked.rs, disappearing.rs do):
   on A stays on B until read there, and A sends no read operation if its
   own `share_reads` is false;
 - with `share_reads` true, reads within `READ_SYNC_DELAY` go as one
-  message, and a read of one room and a read of ten are the same size
+  message, reads that keep coming go once `READ_SYNC_MAX_DELAY` after
+  the first has passed, whose time a restart keeps, and a read of one
+  room and a read of ten are the same size
   on the wire (built: crates/mimid-agent-store/tests/self_state_reads.rs);
 - a new device C joins while A is online and gets the snapshot; C joins
   while A is offline and gets it when A returns;
@@ -1215,12 +1226,13 @@ Not tested as the plan words it:
     commit (§9).
 11. **Readings made while building.** Each step recorded the readings
     this note left open in a decision bead. Mark has settled
-    mimid-1wgh.229 to .241, .243, .244, .249, .251 and .253. These are
-    recorded and built but not yet reviewed by him: mimid-1wgh.242
-    (merge ties, unknown keys, a full table), .245 (`enabled` false),
-    .246 (lifecycle), .247 (the full-table notice), .248 (queue and
-    apply), .250 (snapshots), .252 (a block kept past a forget), .254
-    (read sharing), .255 and .256 (migration and its notice) and .257
+    mimid-1wgh.229 to .241, .243, .244, .249, .251, .253 and .254 (read
+    sharing, accepted 2026-12-04 with the cap on the read wait, §7.2).
+    These are recorded and built but not yet reviewed by him:
+    mimid-1wgh.242 (merge ties, unknown keys, a full table), .245
+    (`enabled` false), .246 (lifecycle), .247 (the full-table notice),
+    .248 (queue and apply), .250 (snapshots), .252 (a block kept past a
+    forget), .255 and .256 (migration and its notice) and .257
     (a snapshot series), .258 (a block of this device's not yet echoed
     is not lifted by an incoming unblock; bead mimid-7n7n.23.18) and
     .259 (its generalization: any op of this device's not yet echoed

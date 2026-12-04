@@ -28,9 +28,10 @@
 //!
 //! - A read op ([`read_op`], built by [`Store::set_read_position`]) is
 //!   not queued at once: with `[self_room] share_reads` it is held and
-//!   sent with the others after `READ_SYNC_DELAY`, and without it, it is
-//!   dropped ([`crate::self_state::read_timer`]; decisions
-//!   mimid-1wgh.226, mimid-1wgh.235).
+//!   sent with the others after `READ_SYNC_DELAY` (or the cap,
+//!   `READ_SYNC_MAX_DELAY`), and without it, it is dropped
+//!   ([`crate::self_state::read_timer`]; decisions mimid-1wgh.226,
+//!   mimid-1wgh.235, mimid-1wgh.254).
 //! - A crash after the agent's outbox has a queued message and before the
 //!   store's next save sends it again after the restart, with a new
 //!   version. If another device changed the same key in between, this
