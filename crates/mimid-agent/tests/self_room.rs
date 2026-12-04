@@ -19,7 +19,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::irc::Irc;
-use common::{ALICE, BOB, Running, config_toml, server};
+use common::{ALICE, BOB, Outcome, Running, config_toml, server, until_store};
 use mimid_agent::Config;
 use mimid_agent_core::{HostOptions, MimiContent};
 use mimid_agent_store::Store;
@@ -97,9 +97,11 @@ async fn send(store: &Store, room: &str, content: &MimiContent) {
         .unwrap();
 }
 
-/// Sends a text in `room`, which has a record, and syncs until the store
+/// Sends a text in `room`, which has a record, and waits until the store
 /// has its record: every message sent before it has been through the
-/// sync too, since the journal delivers in the hub's order.
+/// sync too, since the journal delivers in the hub's order. The
+/// daemon's sync stores it, and the save that does publishes it on the
+/// store's change feed.
 async fn barrier(store: &Store, room: &str, text: &str) {
     let id = store
         .agent()
@@ -109,23 +111,14 @@ async fn barrier(store: &Store, room: &str, text: &str) {
         .await
         .unwrap()
         .message_id;
-    let mut tries = 0u32;
-    loop {
-        store.sync().await.unwrap();
-        let stored = store
+    until_store(&format!("the record of {text:?}"), store, |store| {
+        store
             .state()
             .messages
             .values()
-            .any(|m| m.mimi_id.map(|o| o.0) == Some(id.0));
-        if stored {
-            return;
-        }
-        if tries.is_multiple_of(50) {
-            eprintln!("waiting for the record of {text:?}");
-        }
-        tries += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+            .any(|m| m.mimi_id.map(|o| o.0) == Some(id.0))
+    })
+    .await;
 }
 
 /// The rooms whose Chat a JMAP client sees, as their whole JSON.
@@ -172,16 +165,21 @@ async fn the_self_room_is_hidden_and_takes_self_state_ops_only_there() {
     let running = Running::start(&config).await;
     let store = &running.store;
 
-    // The sync makes the self room once its own-rooms pass is clean.
-    let mut self_room = None;
-    for _ in 0..50 {
-        store.sync().await.unwrap();
-        self_room = store.agent().lock().await.self_room();
-        if self_room.is_some() {
-            break;
-        }
-    }
-    let self_room = self_room.expect("the sync made the self room");
+    // The sync makes the self room once its own-rooms pass is clean. A
+    // hidden room publishes nothing on the store's feed, so the test
+    // syncs too and reads the agent; making it is a membership the
+    // server announces.
+    let self_room = server
+        .look()
+        .feed(store)
+        .until("the sync to make the self room", async || {
+            store.sync().await.unwrap();
+            match store.agent().lock().await.self_room() {
+                Some(room) => Outcome::Ready(room),
+                None => Outcome::Waiting,
+            }
+        })
+        .await;
     let ordinary = store
         .agent()
         .lock()

@@ -13,8 +13,11 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use mimid_server::follower::Follower;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 
 /// How many wake-ups are kept for a receiver that has not read them.
 ///
@@ -75,8 +78,31 @@ impl Changes {
     pub fn watch(&self, store: &mimid_agent_store::Store) -> Watch {
         Watch {
             server: self.0.subscribe(),
-            local: Some(store.subscribe()),
-            stream: Some(store.stream_wake()),
+            locals: vec![store.subscribe()],
+            wakes: vec![store.stream_wake()],
+            woken: 0,
+        }
+    }
+
+    /// A watch on the changes from now on and on each of `stores`: what
+    /// it writes, its live stream, and its own wish for another sync
+    /// (`Store::sync_wanted`, which an action or a snapshot falling due
+    /// notifies, as it wakes the runner's sync loop in production).
+    ///
+    /// For a test that syncs several stores by hand with no runner over
+    /// them: one store's sync can make work for another's without the
+    /// server announcing anything the first one's watch would see.
+    /// With a runner over a store, its `sync_wanted` is the runner's to
+    /// take, so watch that store with [`Changes::watch`] instead.
+    #[must_use]
+    pub fn watch_all(&self, stores: &[&mimid_agent_store::Store]) -> Watch {
+        Watch {
+            server: self.0.subscribe(),
+            locals: stores.iter().map(|store| store.subscribe()).collect(),
+            wakes: stores
+                .iter()
+                .flat_map(|store| [store.stream_wake(), Arc::clone(store.sync_wanted())])
+                .collect(),
             woken: 0,
         }
     }
@@ -92,8 +118,8 @@ impl Changes {
     pub fn watch_server(&self) -> Watch {
         Watch {
             server: self.0.subscribe(),
-            local: None,
-            stream: None,
+            locals: Vec::new(),
+            wakes: Vec::new(),
             woken: 0,
         }
     }
@@ -105,19 +131,39 @@ impl Changes {
     #[must_use]
     pub fn watch_agent(&self, agent: &mimid_agent_core::Agent) -> Watch {
         Watch {
-            stream: Some(agent.stream_wake()),
+            wakes: vec![agent.stream_wake()],
             ..self.watch_server()
         }
     }
 }
 
-/// A watch on a [`Changes`] and on one store, from where it was taken.
+/// A watch on a [`Changes`] and on the stores it was taken for, from
+/// where it was taken.
 pub struct Watch {
     server: broadcast::Receiver<()>,
-    local: Option<broadcast::Receiver<u64>>,
-    /// The agent's live stream wake-up, when the watch has one.
-    stream: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// What each watched store writes.
+    locals: Vec<broadcast::Receiver<u64>>,
+    /// Wake-ups that keep a permit (`notify_one`): an agent's live
+    /// stream, a store's wish for another sync.
+    wakes: Vec<Arc<Notify>>,
     woken: u64,
+}
+
+/// How long until the soonest deadline any of `stores` keeps for a sync
+/// of its own, `None` if none keeps one: a self-room snapshot due after
+/// its jitter ([`mimid_agent_store::Store::snapshot_wait`]) or reads held
+/// for their delay ([`mimid_agent_store::Store::read_sync_wait`]).
+///
+/// The runner's sync loop sleeps to the same deadline. A sleep to a
+/// deadline the store itself set is not a guess: nothing else would
+/// announce that the time has come.
+#[must_use]
+pub fn next_due(stores: &[&mimid_agent_store::Store]) -> Option<Duration> {
+    stores
+        .iter()
+        .flat_map(|store| [store.snapshot_wait(), store.read_sync_wait()])
+        .flatten()
+        .min()
 }
 
 impl Watch {
@@ -134,8 +180,15 @@ impl Watch {
     /// and names itself, where a count of tries would have failed on a
     /// loaded machine instead (beads mimid-gn1w, mimid-zr08).
     pub async fn again(&mut self, what: &str) {
+        self.again_by(what, None).await;
+    }
+
+    /// [`Watch::again`], or at `deadline` from now if nothing comes
+    /// sooner: for a store that keeps a deadline of its own
+    /// ([`next_due`]).
+    pub async fn again_by(&mut self, what: &str, deadline: Option<Duration>) {
         let mut wrote = false;
-        if let Some(local) = &mut self.local {
+        for local in &mut self.locals {
             // Drain, so the next call does not see these again.
             while local.try_recv().is_ok() {
                 wrote = true;
@@ -144,7 +197,16 @@ impl Watch {
         if wrote {
             return;
         }
-        self.next(what).await;
+        let due = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = self.next(what) => {}
+            () = due => {}
+        }
     }
 
     /// Waits for the next change at the server, whatever the caller's
@@ -164,13 +226,20 @@ impl Watch {
         // Or the agent's own stream: the server announces as it stores,
         // and a look made at once can come before the `Deliver` reaches
         // the agent, which then wakes only the stream. Its `Notify` keeps
-        // a permit, so one from before this wait counts.
-        let stream = self.stream.clone();
-        let pushed = async {
-            match stream {
-                Some(wake) => wake.notified().await,
-                None => std::future::pending().await,
-            }
+        // a permit, so one from before this wait counts; so does a
+        // store's `sync_wanted`.
+        let wakes = self.wakes.clone();
+        let pushed = async move {
+            let mut waiting: Vec<_> = wakes.iter().map(|wake| Box::pin(wake.notified())).collect();
+            std::future::poll_fn(|cx| {
+                for notified in &mut waiting {
+                    if notified.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
         };
         tokio::select! {
             received = self.server.recv() => match received {
@@ -226,12 +295,28 @@ impl Watch {
     /// # Panics
     ///
     /// On [`Outcome::Refuted`], with its reason.
-    pub async fn until<T>(&mut self, what: &str, mut step: impl AsyncFnMut() -> Outcome<T>) -> T {
+    pub async fn until<T>(&mut self, what: &str, step: impl AsyncFnMut() -> Outcome<T>) -> T {
+        self.until_due(what, &[], step).await
+    }
+
+    /// [`Watch::until`], also stepping again at the soonest deadline
+    /// `stores` keep for a sync of their own ([`next_due`]), as their
+    /// runner would.
+    ///
+    /// # Panics
+    ///
+    /// On [`Outcome::Refuted`], with its reason.
+    pub async fn until_due<T>(
+        &mut self,
+        what: &str,
+        stores: &[&mimid_agent_store::Store],
+        mut step: impl AsyncFnMut() -> Outcome<T>,
+    ) -> T {
         loop {
             match step().await {
                 Outcome::Ready(value) => return value,
                 Outcome::Refuted(why) => panic!("not {what}: {why}"),
-                Outcome::Waiting => self.again(what).await,
+                Outcome::Waiting => self.again_by(what, next_due(stores)).await,
             }
         }
     }

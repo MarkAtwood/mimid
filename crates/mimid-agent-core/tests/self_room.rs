@@ -180,6 +180,9 @@ async fn with_the_self_room_off_none_is_made() {
     let mut alice = device(&server, ALICE, dir.path(), "alice").await;
     alice.publish_key_packages(1).await.unwrap();
     assert!(!alice.self_room_enabled(), "off unless set");
+    // A negative, and no wait: a device with the self room on makes it
+    // in its first pass and records it in its second, so two passes are
+    // where either would show.
     for _ in 0..2 {
         assert_eq!(alice.join_own_rooms().await.unwrap(), Default::default());
     }
@@ -306,6 +309,8 @@ async fn a_failed_join_in_the_pass_creates_nothing() {
     a1.leave(&room).await.unwrap();
 
     let mut a2 = second_device(&server, dir.path(), true).await;
+    // No wait: each pass fails the join at once, and the second shows
+    // the failure is not the first pass's alone.
     for pass in 0..2 {
         let outcome = a2.join_own_rooms().await.unwrap();
         assert!(

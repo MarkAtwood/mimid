@@ -155,6 +155,170 @@ pub struct Server {
     pub push: PushControl,
     /// The provider's database, to issue more tokens.
     pub store: Store,
+    /// The follower's announcements, merged ([`Server::look`]).
+    changed: tokio::sync::broadcast::Sender<()>,
+}
+
+impl Server {
+    /// A [`Look`] at this server's changes from now on: one wake-up for
+    /// each thing it stores that a client could then fetch (an event in
+    /// any room, a membership added or ended, a local user's Consent).
+    ///
+    /// Take it before the look that might miss something: a `broadcast`
+    /// receiver keeps what is published from its subscription on.
+    #[must_use]
+    pub fn look(&self) -> Look {
+        Look {
+            server: self.changed.subscribe(),
+            feeds: Vec::new(),
+            wakes: Vec::new(),
+            woken: 0,
+        }
+    }
+}
+
+/// Merges the follower's three announcements into one wake-up, one task
+/// per announcement, each ending when the follower drops its sender.
+fn merge_announcements(follower: &Follower) -> tokio::sync::broadcast::Sender<()> {
+    use tokio::sync::broadcast::{self, error::RecvError};
+    fn forward<T: Clone + Send + 'static>(
+        mut source: broadcast::Receiver<T>,
+        sender: broadcast::Sender<()>,
+    ) {
+        tokio::spawn(async move {
+            loop {
+                match source.recv().await {
+                    // A lag is still a change, and the receiver only
+                    // needs to know that there was one.
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        let _ = sender.send(());
+                    }
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+    let (sender, _) = broadcast::channel(1024);
+    forward(follower.subscribe(), sender.clone());
+    forward(follower.subscribe_membership(), sender.clone());
+    forward(follower.subscribe_consent(), sender.clone());
+    sender
+}
+
+/// What a turn of a [`Look::until`] loop decided.
+///
+/// A wait on events has no deadline, so a wait for something that will
+/// never come hangs. Where the step that could deliver what is waited
+/// for could instead decide against it, [`Self::Refuted`] says so and
+/// turns the hang into a failure with a reason (bead mimid-67e0). A step
+/// with no such outcome returns [`Self::Waiting`], and its bound is the
+/// CI job's.
+pub enum Outcome<T> {
+    /// What was waited for, with whatever the step read.
+    Ready(T),
+    /// The opposite outcome is already decided, and this says how.
+    Refuted(String),
+    /// Neither yet: wait for the next change and step again.
+    Waiting,
+}
+
+/// A watch on a [`Server`]'s changes, and on whatever else a test adds:
+/// a daemon store's change feed ([`Look::feed`]), an agent's live stream
+/// ([`Look::wake`]).
+///
+/// For a step a test makes itself, such as a sync of a daemon's store by
+/// hand, a send, an `Agent::poll`. A daemon's runner syncs on its own
+/// and its store's feed says when that wrote something; what it does not
+/// announce (a hidden room, a self-state version, a record on the
+/// server) the test's own step does and then reads.
+pub struct Look {
+    server: tokio::sync::broadcast::Receiver<()>,
+    feeds: Vec<tokio::sync::broadcast::Receiver<u64>>,
+    wakes: Vec<Arc<tokio::sync::Notify>>,
+    woken: u64,
+}
+
+impl Look {
+    /// Also wakes when `store` writes something.
+    #[must_use]
+    pub fn feed(mut self, store: &mimid_agent_store::Store) -> Self {
+        self.feeds.push(store.subscribe());
+        self
+    }
+
+    /// Also wakes on `wake`, a `Notify` signalled with `notify_one`: an
+    /// agent's live stream, which a `Deliver` arriving after a look found
+    /// nothing wakes while the server says nothing more (bead
+    /// mimid-oeue). Not a daemon's, whose runner takes its permits.
+    #[must_use]
+    pub fn wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
+        self.wakes.push(wake);
+        self
+    }
+
+    /// Returns when there is reason to look again: at once if a watched
+    /// store wrote since the last look (its sync made progress, and the
+    /// next may make more), otherwise at the next change at the server or
+    /// signal of a [`Look::wake`].
+    ///
+    /// There is no deadline; a change that never comes hangs the test
+    /// and says which wait it is in.
+    pub async fn again(&mut self, what: &str) {
+        let mut wrote = false;
+        for feed in &mut self.feeds {
+            while feed.try_recv().is_ok() {
+                wrote = true;
+            }
+        }
+        if wrote {
+            return;
+        }
+        if self.woken.is_multiple_of(32) {
+            eprintln!(
+                "waiting for {what}: the server has changed {} times",
+                self.woken
+            );
+        }
+        self.woken += 1;
+        let wakes = self.wakes.clone();
+        let pushed = async move {
+            let mut waiting: Vec<_> = wakes.iter().map(|wake| Box::pin(wake.notified())).collect();
+            std::future::poll_fn(|cx| {
+                for notified in &mut waiting {
+                    if notified.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(());
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+        };
+        tokio::select! {
+            received = self.server.recv() => {
+                if matches!(received, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    panic!("the server stopped before {what}");
+                }
+            }
+            () = pushed => {}
+        }
+    }
+
+    /// Repeats `step` until it reports [`Outcome::Ready`], failing as
+    /// soon as it reports [`Outcome::Refuted`]. `step` runs once before
+    /// the first wait; between runs this waits on [`Look::again`].
+    ///
+    /// # Panics
+    ///
+    /// On [`Outcome::Refuted`], with its reason.
+    pub async fn until<T>(&mut self, what: &str, mut step: impl AsyncFnMut() -> Outcome<T>) -> T {
+        loop {
+            match step().await {
+                Outcome::Ready(value) => return value,
+                Outcome::Refuted(why) => panic!("not {what}: {why}"),
+                Outcome::Waiting => self.again(what).await,
+            }
+        }
+    }
 }
 
 /// What a test does to the server's live stream (`/mimid/live`): refuse
@@ -400,6 +564,7 @@ async fn provider(
     )
     .unwrap();
     let push = PushControl::default();
+    let changed = merge_announcements(&follower);
     let app = router(directory(&base), hub, follower).merge(live).layer(
         axum::middleware::from_fn_with_state(push.clone(), PushControl::layer),
     );
@@ -413,6 +578,7 @@ async fn provider(
         tokens,
         push,
         store,
+        changed,
     }
 }
 
