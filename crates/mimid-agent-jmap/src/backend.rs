@@ -293,7 +293,6 @@ impl AgentChat {
     pub fn register(this: &Arc<Self>, dispatcher: &mut Dispatcher<Id>) {
         jmap_chat_server::register_chat_handlers(dispatcher, Arc::clone(this));
         crate::report::register(this, dispatcher);
-        crate::consent::register(this, dispatcher);
         // Only with a subscription store: a client should see the type
         // as unsupported rather than as present and failing
         // ([`AgentChat::enable_push`]).

@@ -538,8 +538,7 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
             .await
             .rooms()
             .iter()
-            .any(|r| r.uri == room
-                && r.status == mimid_agent_core::RoomStatus::Active),
+            .any(|r| r.uri == room && r.status == mimid_agent_core::RoomStatus::Active),
         "not left"
     );
     // bob's side is untouched.
