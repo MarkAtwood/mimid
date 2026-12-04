@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.303",
+  "title": "mimid-irc program (FP 5c): its crate, config, busy at start, tailnet deny, REHASH, first connection",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-wmdj.1.7 (front-end protocol step 5c): the mimid-irc program; docs/design/agent-frontend-protocol.md §5 step 4; decisions mimid-1wgh.264 (credential in the hello), .266 (D6 instances), .270 (D10 hooks), .290 (irc.sqlite), .301 (agent down). Six readings the plan left open, taken in crates/mimid-irc/src/{lib.rs,config.rs,tailnet.rs,reload.rs,tls.rs}:\n\n(1) WHERE. A new crate crates/mimid-irc (lib + bin) rather than the plan's [[bin]] in mimid-agent-irc. Competing: the plan's bin. Chosen: a crate, because a bin's dependencies are its package's, so the IRC library the agent links would gain anyhow, toml, mimid-telemetry's export and the program's config types; AGENTS.md gives anyhow to binaries only. Cost: one more crate-map row. mimid-agent-irc gained only IrcFrontEnd::agent_client(), the remote Client for the program's own requests.\n\n(2) CONFIG. TOML, deny_unknown_fields: top-level state_dir, socket, credential_file (all required), instance (default \"mimid-irc\", 1 to MAX_INSTANCE_LEN octets, no control character); [irc] with exactly the agent's [irc] keys and defaults (listen 127.0.0.1:6667, listen_tls, server_name mimid.invalid, webpush true), so a table moves between files unchanged; [tls] cert and key (PEM files, no source choice: D10 says its own files); [tailnet] identity (default false) and recheck_s (default 300, least 10, the agent's). The credential lives in a file, never in the config: credential_file must not be accessible to group or others, is at most 4096 octets, and is trimmed; the agent's agent-token (0600) is the usual target. The state dir is made 0700 and refused if open to group or others (it holds push endpoints, which are capabilities).\n\n(3) BUSY AT START. Program::start tries again when the agent answers the hello busy: BUSY_RETRIES = 3 after 1, 2 and 4 s (BUSY_FIRST_WAIT doubling), then fails. Reason: a restarted mimid-irc can reach the agent before the agent has seen the old connection end, and an old connection waiting on the agent's lock (Ping) ends only when its request is answered. Competing: fail at once (a restart under a supervisor then fails by a race), or retry forever (a second program with the same instance would hang instead of saying so). Cost: a second program with a live instance's name is refused after 7 s, not at once.\n\n(4) TAILNET. mimid-irc asks only when its own [tailnet] identity is true, and the agent answers from its [tailnet] rules (PeerIdentify answers none when the agent's identity is off): both must be on. tailnet deny is refused with tailnet::DENY_AT_THE_AGENT (the denied nodes are the agent's tailnet-denied file, and the protocol has no request to add one; D10 keeps the rules at the agent); /msg *mimid tailnet therefore lists no denied node, which reads as \"no node is denied\" although the agent may deny some. A node the agent denies loses its mimid-irc sessions at the next recheck_s, not at once (no change signal crosses the socket). Competing: a deny list of mimid-irc's own, which would put a second authorization rule at the IRC boundary.\n\n(5) REHASH. Reads mimid-irc's own file only; every setting in it needs a restart (they are a listener, the lock, the socket connection), named per top-level key and per table as the agent names its own; the one thing applied is the TLS certificate, read again from the files [tls] names. SIGHUP does the same and logs it. The refused-reload line is rate limited as the agent's is: a new mimid-telemetry Refusal, IrcConfigReloadRefused (irc_config_reload_refused).\n\n(6) FIRST CONNECTION. The agent must be up when mimid-irc starts (mimid-frontend-client's first connect must succeed); afterwards D7 and .301 apply. Competing: start and wait for the agent. Left for a later bead if a supervisor ordering problem shows up.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:14:04.228737698Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:14:04.228737698Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.303",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:14:04.280294127Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

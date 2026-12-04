@@ -1,0 +1,25 @@
+{
+  "id": "mimid-wmdj.1.10",
+  "title": "FP 3b: front-end protocol options: configurable socket path; TCP (loopback plain, TLS anywhere); WebSocket on the agent's listeners",
+  "description": "Per Mark 2026-12-04 on decision mimid-1wgh.273. (1) [frontend_socket] path. (2) [frontend_tcp] (or similar): plain TCP bound to loopback only, and TLS on any address with the agent's [tls] certificates; the hello credential (decision .264) is the only gate. (3) WebSocket at /mimid/frontend on the existing HTTP and TLS listeners: one CBOR map per binary message, Host check and Origin against allowed_origins as the JMAP WebSocket, credential in the hello. All off by default. New AGENTS.md security-table rows (ask Mark). mimid-frontend-client and the C library gain the TCP/TLS transport (C: plain TCP and TLS via the platform or a documented tunnel; decide in a decision bead); purple-mimi on Windows becomes possible (update agent-frontend-protocol.md §4 and purple-mimi.md). Tests: each transport refuses a wrong or missing credential; plain TCP refuses a non-loopback bind; WS refuses a bad Host/Origin; the same round trip over each transport; log canary. After FP 5c.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:15:06.846218845Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:15:06.846218845Z",
+  "labels": [
+    "agent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-wmdj.1.10",
+      "depends_on_id": "mimid-wmdj.1",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:15:06.892374878Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
