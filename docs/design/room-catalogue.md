@@ -1,8 +1,15 @@
 # The room catalogue: every room the user has met, served without leaking
 
-Design note, 2026-12-04, for bead mimid-7n7n.41. Not built. The build
-plan in §9 is also in the bead's design field, for Mark's approval; no
-sub-issue is filed until he gives it.
+Design note, 2026-12-04, for bead mimid-7n7n.41. Not built. Mark
+approved the plan on 2026-12-04 with his answers to eight questions
+(the bead's notes, Q1 to Q8), which this revision applies: only an
+explicit request looks a room up (Q2), JOIN of a catalogued channel
+joins at once (Q3), the catalogue is strictly append-only (Q4), the
+jmap-chat proposal is bead mimid-1wgh.302 (Q5), two flags with an
+optional "public" shortcut (Q6), changing an existing room's access is
+in this plan (Q7, §7.2), and a linked non-discoverable room is listed,
+marked private (Q8). The build plan in §9 is also in the bead's design
+field, and each of its steps is a sub-issue of mimid-7n7n.41.
 
 Code is cited by file and item name rather than by line. Where a line
 number is given it is of main at `9d295a59`.
@@ -20,7 +27,7 @@ Sources read:
 | Source | Version, sections |
 |---|---|
 | mimid | main at `9d295a59` |
-| draft-ietf-mimi-room-policy | -04: §3, §5, §6.2, §6.3, §8.1.1, §8.7, §10.1.6, §10.1.7 |
+| draft-ietf-mimi-room-policy | -04: §3, §5, §6.2, §6.3, §8, §8.1.1, §8.6, §8.7, §10.1.6, §10.1.7 |
 | draft-ietf-mimi-protocol | -07: §1.1, §2.1, §4.3.1, §5.1, §5.6, §5.8, §7.5, §7.6 |
 | draft-ietf-mimi-content | -10: §3.2, §4.4, §4.5, §7.1 |
 | draft-ietf-mimi-arch | -03: searched for discovery; nothing (below) |
@@ -52,12 +59,14 @@ Three things, in this order:
    and join it when the user asks.
 
 And one thing on the other side: let the user **make** a room that is
-`discoverable` and that an outsider may join.
+`discoverable` and that an outsider may join, and **change** either of
+the two on a room that exists (§7).
 
 ### 1.2 Non-goals
 
-- **No automatic fetch, ever.** Not on receipt of a link, not on `LIST`,
-  not to refresh a stale entry (§5).
+- **No automatic fetch, ever.** Not on receipt of a link, not on any
+  `LIST` (`LIST #one-channel` included), not to refresh a stale entry
+  (§5).
 - **No directory service.** The catalogue is one user's memory on one
   device. Publishing a provider's rooms and searching other providers'
   is the draft idea in mimid-1wgh.288; §3.4 says how its results would
@@ -67,9 +76,10 @@ And one thing on the other side: let the user **make** a room that is
   crates/mimid-server/src/hub/policy.rs), and no MIMI draft defines what
   a join code looks like or how it travels in a link (§2.2). The
   catalogue is built so that a code could be added (§11), and no more.
-- **No changing an existing room's discoverability.** Only at creation
-  (§7). Changing it later is a `base_room_policy` AppDataUpdate, which
-  the hub already applies; the front-end verbs for it are §11's.
+- **No forgetting a room because its message went.** The catalogue is
+  strictly append-only (§4.2): deleting a message, for any reason, does
+  not remove what it told the catalogue (Mark, Q4; §3.2 states the
+  cost).
 - **No sharing across the user's devices.** Each device's catalogue is
   built from what that device received, which is the same messages and
   mostly the same invites, so the catalogues agree without being
@@ -214,15 +224,26 @@ sent in is not a sighting (a message naming its own room is a citation,
 not a meeting). No other form is recognized: not `im:` (no draft gives
 `im:` a room form), not an `https` page that might describe a room.
 
-**Withdrawal.** A sighting lasts no longer than the message it came
-from. When the message is deleted for any reason the store already
-handles (a retraction by its sender, expiry under the room's or the
-sender's expiry, burn-on-read, a local delete: crates/mimid-agent-store
-`expiry.rs`, `sync` and `action`), its sightings are deleted in the same
-transaction. A disappearing message that took its link with it but left
-the link in the catalogue would break the promise the sender relied on.
-This is the one exception to append-only besides the bound (§4.4), and
-it is a decision (§10).
+**No withdrawal** (Mark, 2026-12-04, Q4; decision mimid-1wgh.312). A
+sighting outlives the message it came from. When the message is
+deleted for any reason the store handles (a retraction by its sender,
+expiry under the sender's time or the room's policy, burn-on-read,
+delete after read, a local delete: crates/mimid-agent-store
+`expiry.rs`, `sync` and `action`), its sightings stay, `message` key
+and all. The note's first draft withdrew them in the same transaction;
+that was reversed.
+
+**The cost.** A retracted, expired or burned message leaves a lasting
+trace: the catalogue still says that this room was linked, by whom and
+when, after the message itself is gone, and the sender may have relied
+on its disappearing. mimi-content-10 §4.1 calls `expires` a hint that
+the message "should be locally deleted and disregarded"; mimid deletes
+the message and does not disregard the link, which is the departure
+decision mimid-1wgh.312 records. The trace is the room URI, the
+sender, the time and the deleted message's key, never its text. Only
+the bound (§4.4) and `forget-room` remove it. agent-frontends.md
+§7.20 to §7.22, where disappearing messages are described, gain a
+pointer to this paragraph when the catalogue is built (§9 step 13).
 
 A blocked sender's messages are dropped before they are stored
 (mimid-1wgh.155), so they make no sightings.
@@ -320,8 +341,9 @@ state, keyed by what makes it immutable, and invalidate exactly where
 the key already changes.
 
 - A sighting is a fact about the past ("bob showed me this link at
-  14:02") and never changes. Rows are only ever inserted, except as §3.2
-  (the message went) and §4.4 (the bound) delete them.
+  14:02") and never changes. Rows are only ever inserted, except as
+  §4.4 (the bound, `forget-room`) deletes them. The message going does
+  not delete them (§3.2).
 - A details row is keyed by (room URI, epoch). A GroupInfo at a given
   epoch never changes, so the row is immutable; a newer epoch is a new
   row. No TTL: an entry is "as of epoch N, fetched on <date>", and the
@@ -373,11 +395,13 @@ previews ("a desirable feature, but a potential privacy concern").
 
 1. **Recording is free.** Making a sighting sends nothing: the URI is
    read from a message the agent already decrypted.
-2. **Nothing is fetched automatically.** Not on receipt, not on any
-   listing, not on a timer, not when a cached entry is old. The only
-   triggers are a user's explicit look-up of one room (§6: IRC `LIST`
-   naming exactly that one channel, `*mimid lookup`, the JMAP lookup)
-   and a user's explicit join.
+2. **Nothing is fetched automatically** (Mark, Q2; decision
+   mimid-1wgh.314). Not on receipt, not on any listing, not on a timer,
+   not when a cached entry is old. The only triggers are a user's
+   explicit look-up of one room (§6: `*mimid lookup`, the JMAP system
+   Chat's `lookup`, the front-end protocol's `LookupRoom`) and a user's
+   explicit join. IRC `LIST`, even `LIST` naming exactly one catalogue
+   channel, is a listing and shows only what is stored.
 3. **Only for rooms that may be open.** A room whose last details row
    says it is not open (role 0 lacks `canOpenJoin` and the user is not
    a participant) or refused a look-up is not looked up again unless
@@ -385,8 +409,7 @@ previews ("a desirable feature, but a potential privacy concern").
    whose openness is unknown, which is every room met only by a link,
    is looked up on request: the look-up is the only way to learn it.
    Join-code rooms cannot be looked up at all (§1.2).
-4. **One at a time.** A look-up names one room. A `LIST` of many
-   channels, or a bare `LIST`, never fetches.
+4. **One at a time.** A look-up names one room. No `LIST` fetches.
 5. **The user is told before the first look-up** what it reveals, once
    per front-end connection (IRC: a NOTICE; JMAP: the system Chat's
    answer).
@@ -423,17 +446,19 @@ sending provider. It is §11's.
 Joining is an external Commit (§5.6 then §5.3 of protocol-07) that adds
 the user to the participant list: every member sees the user arrive,
 the hub records it, and the user's provider binds the room to the
-account. That is what joining means; it is listed so the front end can
-say it before the first join from the catalogue, as with a look-up.
+account. That is what joining means. A join from the catalogue is not
+confirmed first (Mark, Q3): IRC's JOIN joins at once, and the front end
+says what it revealed after, in the answer to the join, not before it.
 
 ### 5.4 What the catalogue itself reveals
 
 It is in `mimid.sqlite`, with the messages it came from, under the same
 protections. It holds who showed the user which room and when, which is
-already in the messages, except where a message is deleted, and then
-§3.2's withdrawal removes it too. It holds declined invites, which
-today leave no trace once declined: that is new, and it is the point of
-the bead. It reaches no server.
+already in the messages while they last, and stays after a message is
+retracted, expires or is burned (§3.2, the cost of Q4): that is a trace
+the disappearing message did not take with it. It holds declined
+invites, which today leave no trace once declined: that is new, and it
+is the point of the bead. It reaches no server.
 
 ## 6. Serving it
 
@@ -459,43 +484,52 @@ Afterwards:
 - The 322 of a catalogue room: `<channel> <count> :<marker> <topic>`.
   `<count>` is the details row's user count, or 0 when there is none
   (RPL_LIST's `<client count>` is an integer; there is no "unknown").
-  The marker is INVENTED, since 322 has no field for it:
-  `[not joined; <how> <date>]`, where `<how>` is `link from <nick>`,
-  `invite from <nick> declined`, `invite lapsed`, `was in it` or (later)
-  `listed by <domain>`, from the latest sighting, and `<date>` is
-  `YYYY-MM-DD`. Then the topic: the details' `room_subject`, else its
-  description, else `(no details; /LIST <channel> to look it up)`. A
+  The marker is INVENTED (decision mimid-1wgh.315), since 322 has no
+  field for it: `[not joined; <how> <date>]`, or
+  `[not joined; <how> <date>; private]` when the latest details row
+  says `discoverable` is false (Mark, Q8). `<how>` is
+  `link from <nick>`, `invite from <nick> declined`, `invite lapsed`,
+  `was in it` or (later) `listed by <domain>`, from the latest
+  sighting, and `<date>` is `YYYY-MM-DD`. A room met only by a link has
+  no details, so whether it is private is not known and it is not
+  marked. Then the topic: the details' `room_subject`, else its
+  description, else `(no details; /msg *mimid lookup <channel>)`. A
   room whose look-up was refused says `(closed as of <date>)`.
-- `LIST <channel>` naming exactly one catalogue room not joined: looks
-  it up (§5) and answers 322 with the new details, then 323; the first
-  time on a connection a NOTICE says what the look-up reveals. Naming
-  several channels, or a joined one, fetches nothing.
+- `LIST <channel>` naming one or several catalogue rooms: their 322s
+  from what is stored, then 323. It fetches nothing (Mark, Q2).
 - ELIST conditions stay unadvertised and ignored, as now. 321 stays
   unsent.
 
 Modern IRC: "If this parameter is not given, the information about all
 visible channels (those not hidden by the secret channel mode rules) is
 returned." A catalogue room the user was given a link to is listed even
-when it is not discoverable: the list is this user's memory, not the
-network's directory, and the link was the way in that room-policy-04 §5
-names for a non-discoverable room.
+when it is not discoverable, marked `private` (Mark, Q8; decision
+mimid-1wgh.324): the list is this user's memory, not the network's
+directory, and the link was the way in that room-policy-04 §5 names for
+a non-discoverable room.
 
-**JOIN.** JOIN of a catalogue room's channel name joins the room: look
-it up (if there is no details row of the current session, so the
-external Commit has a fresh GroupInfo), then the external join (§9 step
-7). The room's JOIN follows when the room arrives, as for an accepted
-invite. JOIN of an unknown name still hosts a new room (§7.1 of
-agent-frontends.md). This is IRC's own meaning of JOIN: a channel in the
-list is joined, not created. A room that refuses gets 473
-ERR_INVITEONLYCHAN, with the hub's reason.
+**JOIN.** JOIN of a catalogue room's channel name joins the room at
+once, with no confirmation step (Mark, Q3; decision mimid-1wgh.317):
+the external join (§9 step 6) fetches the GroupInfo it needs, which is
+the join's own request and not a look-up. The room's JOIN follows when
+the room arrives, as for an accepted invite, with a NOTICE saying what
+the join revealed (§5.3). JOIN of an unknown name still hosts a new
+room (§7.1 of agent-frontends.md). This is IRC's own meaning of JOIN: a
+channel in the list is joined, not created. A room that refuses gets
+473 ERR_INVITEONLYCHAN, with the hub's reason. The cost (§11 item 3):
+whoever posts links can take channel names, and a mistaken join is
+visible to the room.
 
 **MODE.** `MODE #c` answers 324 with `+nt` today. Afterwards a room's
 modes say what its policy says: `+s` when `discoverable` is false, and
 `+i` when role 0 lacks `canOpenJoin`, which is what IRC users expect
 the two to mean (Modern: Secret Channel Mode, Invite-Only Channel
-Mode). `CHANMODES` gains `i` and `s` in its type-D group. Setting them
-is §11's; `MODE #c +s` or `-s` is answered as setting `n` and `t` is
-now.
+Mode). `CHANMODES` gains `i` and `s` in its type-D group (decision
+mimid-1wgh.318). `MODE #c -s`, `+s`, `-i` and `+i` change them (§7.2):
+one MODE line is one Commit; a user whose role lacks the capability
+gets 482 ERR_CHANOPRIVSNEEDED. When anyone changes them, every member's
+IRC clients see `:<nick> MODE #c <modes>` from the member who committed
+the change.
 
 **Service commands** (crates/mimid-agent-store/src/service.rs, so the
 JMAP system Chat takes them too, §6.2):
@@ -506,8 +540,12 @@ JMAP system Chat takes them too, §6.2):
 | `lookup <#channel, room URI or n> [again]` | looks the room up (§5); `again` for a room that refused before |
 | `join <#channel, room URI or n>` | joins it (§6.1 JOIN) |
 | `forget-room <#channel, room URI or n>` | deletes it from the catalogue (§4.4) |
-| `create <#name> [discoverable] [open]` | hosts a room (§7) |
+| `create <#name> [discoverable] [open] [public]` | hosts a room (§7.1); `public` is both |
+| `access <#channel or n> [discoverable or private] [open or invite] [public]` | shows or changes a room's access (§7.2); `public` is both |
 | `rooms` | as now, plus a count of catalogue rooms and the `catalogue` hint |
+
+The words are decision mimid-1wgh.319, except `access`, which is
+decision mimid-1wgh.328 (pending Mark).
 
 `n` is the number `catalogue` printed, for JMAP, where there are no
 channel names.
@@ -535,9 +573,9 @@ put remote rooms where the draft says they are not, and a Space's
 
 **The gap**, so: JMAP Chat has no object for a group Chat the user has
 heard of and is not in, and no way to look one up or to join one
-without a code. It needs a jmap-chat bead. It is not filed: AGENTS.md
-requires Mark's approval for each write to ~/PROJECT/jmap-chat-spec, and
-its `.beads/` is part of it. The proposal, written to the jmap-chat
+without a code. Mark filed it as bead mimid-1wgh.302 (Q5), in mimid's
+tracker; nothing is to be written in ~/PROJECT/jmap-chat-spec yet, and
+each write there needs his approval (AGENTS.md). The proposal, written to the jmap-chat
 "Keep the Chat drafts general" rule (its AGENTS.md; memory of
 2026-12-04), so that it makes sense for a JMAP Chat server with no
 end-to-end encryption and for an end-to-end system that is not MIMI:
@@ -559,29 +597,55 @@ end-to-end encryption and for an end-to-end system that is not MIMI:
 > `ChatListing/join` (status as `ChatInvite/redeem`'s). The privacy
 > text, also general: a server MUST NOT look up or refresh a listing the
 > client did not ask for, because a look-up tells the Chat's host that
-> the user looked (the tracking-pixel problem); a listing that came from
-> a Message goes when the Message does. `Chat/set` create MAY take
-> `isDiscoverable`, under the same capability. MIMI appears only in
-> draft-atwood-jmap-chat-mimi-00, as the binding: `link` is the room
-> URI, `lookup` is the §5.6 GroupInfo request, `join` the external
-> Commit, `isDiscoverable` is `discoverable`.
+> the user looked (the tracking-pixel problem); a listing may outlive
+> the Message it came from, and if it does, the privacy text says that
+> it keeps a trace of a deleted Message. A group Chat MAY have
+> `isDiscoverable` and `isOpenJoin` (Boolean), set by `Chat/set` create
+> or update under the same capability by a member the server lets
+> change them. MIMI appears only in draft-atwood-jmap-chat-mimi-00, as
+> the binding: `link` is the room URI, `lookup` is the §5.6 GroupInfo
+> request, `join` the external Commit, `isDiscoverable` is
+> `discoverable`, `isOpenJoin` is role 0's `canOpenJoin`.
 
 **Until then**, the JMAP user has the catalogue through the system Chat
 (bead mimid-7n7n.31), whose commands the shared service module already
-runs for both front ends: `catalogue`, `lookup`, `join`, `forget-room`
-and `create` (§6.1) are marked "yes" for the system Chat. No new JMAP
-object, so no write to crate-jmap or jmap-chat-spec.
+runs for both front ends: `catalogue`, `lookup`, `join`, `forget-room`,
+`create` and `access` (§6.1) are marked "yes" for the system Chat. No
+new JMAP object, so no write to crate-jmap or jmap-chat-spec.
+
+**The access property** (Mark, Q7, asked for "a JMAP property"). A
+Chat property for `discoverable` and open join needs a name in a
+jmap-chat draft and a field in crate-jmap's `Chat`. The name belongs to
+mimid-1wgh.302's capability (the `isDiscoverable` and `isOpenJoin`
+above), which is not to be written yet, and each crate-jmap write needs
+Mark's approval. So it is its own step (§9 step 11), blocked on
+mimid-1wgh.302; until it lands the system Chat's `access` command is the
+JMAP user's way, and a change made from IRC is not visible on the Chat
+object.
 
 ### 6.3 The front-end protocol
 
 The catalogue is one more record kind in the agent-to-front-end protocol
 (docs/design/agent-frontend-protocol.md §4; crates/mimid-frontend):
 `Catalogue` records (room, sightings, details) in the snapshot and the
-change feed, and actions `LookupRoom`, `JoinRoom`, `ForgetRoom`, and the
-`discoverable` and `open_join` options on room creation. libmimidfe
+change feed, and actions `LookupRoom`, `JoinRoom`, `ForgetRoom`,
+`SetRoomAccess` (§7.2), the `discoverable` and `open_join` options on
+room creation, and the two flags on the room record. libmimidfe
 (clients/c) follows in its own bead.
 
-## 7. Creating a discoverable room
+## 7. A room's access: discoverable and open join
+
+Two flags, kept apart because the spec keeps them apart (Mark, Q6;
+decision mimid-1wgh.320): `discoverable` is
+`base_room_policy.discoverable` (room-policy-04 §5), and open join is
+`canOpenJoin` on role 0 (§8.1.1), in `roles_list`. A discoverable room
+that nobody can join from outside is a room that says it exists (and
+might take knocks one day); an open-join room that is not discoverable
+is one for whoever has the link. A front end may offer the word
+`public` for both at once; the agent and the front-end protocol take
+only the two flags, so the record says which the user chose.
+
+### 7.1 At creation
 
 **HostOptions.** Two new fields in `HostOptions`
 (crates/mimid-agent-core/src/agent.rs), both false in every constructor
@@ -592,36 +656,97 @@ as now:
 - `open_join: bool`: role 0 holds `canOpenJoin`, with an
   `authorized_role_changes` entry from 0 to the member role (role 2,
   `ROLE` in `default_roles`), and nothing else, so anyone may add
-  themselves as a member (room-policy-04 §8.1.1). Today `default_roles`
-  defines no role 0 entry. The hub already enforces this case (tests
-  `a1_open_join` in crates/mimid-server/tests/hub_policy.rs,
+  themselves as a member (room-policy-04 §8.1.1; decision
+  mimid-1wgh.321). Today `default_roles` defines no role 0 entry. The
+  hub already enforces this case (tests `a1_open_join` in
+  crates/mimid-server/tests/hub_policy.rs,
   `unlisted_user_needs_open_join_or_preauthorization` in
   hub_group_info.rs).
 
-Kept apart because the spec keeps them apart: a discoverable room that
-nobody can join from outside is a room that says it exists (and might
-take knocks one day); an open-join room that is not discoverable is one
-for whoever has the link. Refused together with `direct`, `self_room`,
-`call` and `open` (an open room has no policy to put either in), as
-`host_room` refuses other contradictions now.
+Refused together with `direct`, `self_room`, `call` and `open` (an open
+room has no policy to put either in), as `host_room` refuses other
+contradictions now.
 
 `Store::create_room_with` passes them through.
 
-**Front ends.** INVENTED:
+**Front ends** (decision mimid-1wgh.319):
 
-- IRC: `/msg *mimid create #name discoverable open` (either word or
-  both). Plain `JOIN #new` still hosts a room with neither. On IRC the
-  result shows in `MODE`: `-s` for discoverable, `-i` for open.
-- JMAP: the system Chat's `create` until the jmap-chat proposal's
-  `isDiscoverable` exists; then `Chat/set` create.
+- IRC: `/msg *mimid create #name discoverable open`, either word, both,
+  or `public` for both. Plain `JOIN #new` still hosts a room with
+  neither. On IRC the result shows in `MODE`: `-s` for discoverable,
+  `-i` for open.
+- JMAP: the system Chat's `create` until mimid-1wgh.302's
+  `isDiscoverable` and `isOpenJoin` exist; then `Chat/set` create.
 - The front-end protocol: the two options on its create action.
-
-A word "public" for both at once is tempting and wrong for a reference
-implementation: it hides which of the two the user chose, and the WG
-note (mimid-1wgh.37.124) is precisely that the two are unclear.
 
 A room made discoverable gets its `Member` sighting at the next sync,
 like any other (§3.1).
+
+### 7.2 Changing a room that exists
+
+Mark, Q7: in this plan, not a follow-up.
+
+**The update.** Changing `discoverable` is an AppDataUpdate of
+`base_room_policy` carrying the room's current `BaseRoomPolicy` with
+only `discoverable` changed (room-policy-04 §5: `BaseRoomUpdate` has the
+`BaseRoomPolicy` format). Changing open join is an AppDataUpdate of
+`roles_list` carrying the room's current `RoleData` with only role 0
+changed (§3: "the value of the update field completely replaces the
+value of the data field"). Opening adds `canOpenJoin` to role 0 and,
+if role 0 has no entry from 0, the entry `(0 → [member role])` of
+§7.1; closing removes `canOpenJoin` and role 0's entry from 0, so a
+closed room's role 0 is `default_roles`' again. In a room whose
+`roles_list` is not mimid's default and whose role 0 has no entry from
+0, the agent refuses to open it rather than guess a target role.
+Changing both is one Commit with both updates. §3 forbids a
+`roles_list` update in the same Commit as any participant list change,
+so the Commit carries nothing else. (Decision mimid-1wgh.326, pending
+Mark.) `Agent::set_room_access(room, discoverable: Option<bool>,
+open_join: Option<bool>)`, built as `Agent::set_room_subject` is: the
+room must be active, the role checked first, the Commit through
+`commit`, `NotPermitted` naming the missing capability.
+
+**Who may change it** (decision mimid-1wgh.325, pending Mark).
+room-policy-04 §8.6: `canChangeRoomMembershipStyle` lets its holder
+"modify the base room membership style", and `canChangeRoleDefinitions`
+lets its holder "make changes to the definitions of the Roles
+component". The hub already requires the first for any
+`base_room_policy` update, whatever field changes (decision
+mimid-1wgh.6.43), and the second for any `roles_list` update (decision
+mimid-1wgh.6.2). So changing `discoverable` needs
+`canChangeRoomMembershipStyle` and changing open join needs
+`canChangeRoleDefinitions`, and the agent checks the user's role before
+it builds the Commit. In mimid's default roles both belong to the admin
+(role 3), whom the creator is; a member holds neither (bug mimid-y2hi
+took `canChangeRoleDefinitions` away from members). In a room hosted by
+another implementation, whatever its roles say.
+
+**Members who joined while it was open** (decision mimid-1wgh.327,
+pending Mark). They stay, in the role they joined with. Nothing in
+room-policy-04 removes a participant when `roles_list` or
+`base_room_policy` changes, and neither update touches the participant
+list (protocol-07 §7.5). Closing stops new open joins only; removing
+anyone is `canRemoveParticipant` or `canKick`, as for any member.
+Making a room non-discoverable likewise withdraws nothing: other users'
+catalogues keep their sightings and details (§4.2), and only their
+next look-up shows the change.
+
+**How other members' agents learn of it** (decision mimid-1wgh.328,
+pending Mark). Every member's agent applies the Commit and reads
+`base_room_policy.discoverable` and role 0's `canOpenJoin` from the new
+GroupContext; a change, whoever made it, is a new journal event
+`RoomAccessChanged { room, discoverable, open_join, by }`, `by` the
+committer as MLS authenticated it. The store keeps both on the room
+record (`Room::discoverable`, `Room::open_join`) at sync. A room that
+becomes discoverable gets its `Member` sighting (§3.1), and any change
+writes a `Member` details row at the new epoch (§4.1). IRC sends
+`:<nick> MODE #c <modes>` to the channel (§6.1). JMAP shows it through
+the system Chat's `access` until the property exists (§6.2). The
+front-end protocol has the flags on the room record and the change in
+the feed.
+
+**What it reveals.** Nothing new: the update is in the room's
+GroupContext, which every member and the hub already read.
 
 ## 8. Tests
 
@@ -647,8 +772,9 @@ value.
 
 **Store** (mimid-agent-store, SQLite):
 - A message with a room URI makes one sighting with sender, key, time;
-  its retraction, expiry, burn and local delete each remove it in the
-  same transaction (the regression a bug here would need).
+  its retraction, expiry under the sender's time and the room's policy,
+  burn-on-read, delete after read and local delete each leave the
+  sighting exactly as it was (decision mimid-1wgh.312).
 - A blocked sender's link makes nothing.
 - Decline makes a `Declined` sighting with inviter and name; a failed
   accept makes `Lapsed`; an unreadable Welcome makes nothing.
@@ -679,28 +805,48 @@ integration, as two_agents.rs and stream_two_providers.rs do):
   has them in the target role, a Chat is bound, the room record comes
   at sync, the catalogue entry becomes a joined room.
 - No request leaves the agent when a message with a room URI is
-  received, when `LIST` is sent with no or several channels, or when the
-  catalogue is listed: a test provider that fails on any GroupInfo
-  request.
+  received, when `LIST` is sent with no, one or several channels, or
+  when the catalogue is listed: a test provider that fails on any
+  GroupInfo request.
+- Access (§7.2): the admin opens and closes a room and makes it
+  discoverable and not, each as one Commit whose updates are
+  byte-commented hex; a member gets `NotPermitted` naming the
+  capability and nothing is sent; another member's agent sees
+  `RoomAccessChanged` with the committer and its room record changes; a
+  user who joined while the room was open is still a participant after
+  it is closed, and a second outsider's open join is then refused by
+  the hub; a room with non-default roles and no role 0 entry from 0 is
+  refused when opened.
 
 **Front ends:**
 - IRC: `LIST` shows joined channels then catalogue rooms with the
-  marker; `LIST #c` of one catalogue room looks it up once and shows the
-  details; `LIST #a,#b` does not; `JOIN` of a catalogue name joins and
-  of an unknown name hosts; `MODE #c` shows `+s`/`+i` from policy;
-  `CHANMODES` lists them; the service commands.
+  marker, `private` on a linked room whose details say not
+  discoverable; `LIST #c` and `LIST #a,#b` of catalogue rooms show what
+  is stored and fetch nothing; `JOIN` of a catalogue name joins at once
+  and of an unknown name hosts; `MODE #c` shows `+s`/`+i` from policy;
+  `MODE #c -s-i` by the admin changes both in one Commit and every
+  member's client sees the MODE line; by a member it gets 482;
+  `CHANMODES` lists them; the service commands, `create ... public`
+  and `access` among them.
 - JMAP: the system Chat answers `catalogue`, `lookup`, `join`,
-  `forget-room`, `create`.
+  `forget-room`, `create`, `access`. The Chat property's tests are
+  step 11's, with its draft text.
 - Front-end protocol: the records and actions round-trip as the
   protocol's existing ones do (decode, compare, re-encode, byte-equal).
 
 ## 9. Build plan
 
-For Mark's approval; no sub-issue filed until then. Two other agents
-are working in crates/mimid-agent-irc and crates/mimid-agent-jmap now,
-so the steps that touch those (9, 10) wait for them.
+Approved by Mark 2026-12-04 with his answers Q1 to Q8. Each step is a
+sub-issue of mimid-7n7n.41, named after it. The decision beads for the
+INVENTED values (§10) were filed with this revision, not as a step:
+filing them first lets every step's bead cite its decisions by id. The
+values Mark approved are closed decisions; the four this revision added
+for §7.2 are open, pending Mark, and step 8 depends on them. Other
+agents may still be working in crates/mimid-agent-irc and
+crates/mimid-agent-jmap, so steps 9 and 10 wait for that work to land.
 
-1. **GATE: joining an open room through the agent's own provider.**
+1. **GATE: joining an open room through the agent's own provider**
+   (mimid-7n7n.41.1).
    Scope: tests only, plus the smallest fix they prove needed. Show
    that a user of provider B, not in a room hosted at A whose role 0
    holds `canOpenJoin`, can fetch its GroupInfo over B's live stream
@@ -717,44 +863,42 @@ so the steps that touch those (9, 10) wait for them.
    Tests: as above, across two providers.
    Outcome can change the plan: if B does not bind a Chat for a room the
    account was never invited to, that is a server bead first.
-   Depends on: nothing. Parallel with 2, 3.
+   Depends on: nothing.
 
-2. **Decision beads for the INVENTED values (§10).** File before code;
-   each step cites its bead. No code.
-   Depends on: Mark's approval of this note.
-
-3. **Recognizer (§3.2).**
+2. **Recognizer (§3.2)** (mimid-7n7n.41.2).
    Scope: pure `room_uris(text, own_room) -> Vec<String>` and the
    `text/uri-list` reading, with `MAX_ROOM_URI_LEN` and
    `MAX_ROOM_URIS_PER_MESSAGE`; uses `mimi_protocol::IdentifierUri`.
    Files: new crates/mimid-agent-store/src/catalogue/scan.rs (+ mod.rs).
    Tests: §8 Recognizer.
-   Depends on: 2. Parallel with 1, 4.
+   Depends on: nothing. Parallel with 1, 3, 7.
 
-4. **Tables and record (§4).**
+3. **Tables and record (§4)** (mimid-7n7n.41.3).
    Scope: the three tables (schema version bump, migration that only
    adds tables), record types, insert-sighting, write-details (latest
-   per room), the bounds and eviction, forget; a `Change` variant
-   `CatalogueChanged(uri)` on the feed; the dump shows the tables.
+   per room), the bounds and eviction, forget; nothing else deletes a
+   sighting; a `Change` variant `CatalogueChanged(uri)` on the feed;
+   the dump shows the tables.
    Files: crates/mimid-agent-store/src/catalogue/mod.rs, db.rs,
    change.rs, record.rs (types), dump.rs.
    Tests: §8 Store, the bounds, the property test.
-   Depends on: 2. Parallel with 3.
+   Depends on: nothing. Parallel with 1, 2, 7.
 
-5. **Sources (§3.1-§3.3).**
+4. **Sources (§3.1-§3.3)** (mimid-7n7n.41.4).
    Scope: `Agent::is_discoverable(room)`; at sync, the `Member`
    sighting and details for discoverable rooms; at message store and
-   edit, `Message` sightings; at every message deletion path,
-   withdrawal in the same transaction; at `decline_invite` and a failed
-   `accept_invite`, `Declined` and `Lapsed`.
+   edit, `Message` sightings; at `decline_invite` and a failed
+   `accept_invite`, `Declined` and `Lapsed`. No withdrawal: every
+   message deletion path leaves the sightings, and a test shows it for
+   each.
    Files: crates/mimid-agent-core/src/agent.rs (accessor);
    crates/mimid-agent-store/src/sync.rs, sync/replace.rs (edits),
-   expiry.rs, action.rs.
-   Tests: §8 Store (sources and withdrawal); "nothing is sent on
-   receipt" with a failing provider.
-   Depends on: 3, 4.
+   action.rs.
+   Tests: §8 Store (sources; deletion leaves sightings); "nothing is
+   sent on receipt" with a failing provider.
+   Depends on: 2, 3.
 
-6. **Look-up (§5).**
+5. **Look-up (§5)** (mimid-7n7n.41.5).
    Scope: factor the GroupInfo request, response check and decryption
    out of `join_external` and `fetch_tree` into one function; new
    `Agent::room_details(room) -> RoomDetails` that verifies the
@@ -764,112 +908,155 @@ so the steps that touch those (9, 10) wait for them.
    OpenMLS), then reads `room_metadata`, `base_room_policy`,
    `roles_list` and `participant_list` through mimi-protocol's codecs;
    `Store::lookup_room(uri, again)` that applies §5.1 rules 3 and 4 and
-   writes the details row or the refusal.
+   writes the details row or the refusal. Called only from an explicit
+   request.
    Files: crates/mimi-mls/src/member.rs; crates/mimid-agent-core/src/agent.rs;
    crates/mimid-agent-store/src/action.rs, catalogue/mod.rs.
    Tests: §8 Agent and protocol (look-up, refusal, hostile hub).
-   Depends on: 1, 4.
+   Depends on: 1, 3.
 
-7. **Join from the catalogue.**
-   Scope: `Agent::join_open(room)`: GroupInfo by step 6's function, the
+6. **Join from the catalogue** (mimid-7n7n.41.6).
+   Scope: `Agent::join_open(room)`: GroupInfo by step 5's function, the
    target role from role 0's `(0 → targets)` entry (§10), external
    Commit with the participant-list add, through the outbox as
-   `join_external` does; `Store::join_catalogue_room(uri)`.
+   `join_external` does; `Store::join_catalogue_room(uri)`. No
+   confirmation step.
    Files: crates/mimid-agent-core/src/agent.rs, outbox.rs;
    crates/mimid-agent-store/src/action.rs.
    Tests: the join end to end across two providers; a room that refuses.
-   Depends on: 1, 6.
+   Depends on: 1, 5.
 
-8. **Creating a discoverable or open-join room (§7).**
+7. **Creating a discoverable or open-join room (§7.1)**
+   (mimid-7n7n.41.7).
    Scope: `HostOptions::discoverable`, `HostOptions::open_join`, the
    policy and role 0 entry, the refusals; `Store::create_room_with`
    options.
    Files: crates/mimid-agent-core/src/agent.rs;
    crates/mimid-agent-store/src/action.rs.
    Tests: byte-commented encodings; hub accepts the room; a second user
-   looks it up and joins (with steps 6, 7).
-   Depends on: 2. Parallel with 3-7.
+   looks it up and joins (with steps 5, 6).
+   Depends on: nothing. Parallel with 1-6.
 
-9. **IRC (§6.1).**
+8. **Changing an existing room's access (§7.2)** (mimid-7n7n.41.8).
+   Scope: `Agent::set_room_access(room, discoverable, open_join)`: the
+   `base_room_policy` and `roles_list` AppDataUpdates in one Commit with
+   no participant list change, the role checked first; every member's
+   agent emits `RoomAccessChanged` on any change; `Room::discoverable`
+   and `Room::open_join` kept at sync; the catalogue's `Member` sighting
+   and details row at the change; `Store::set_room_access`.
+   Files: crates/mimid-agent-core/src/agent.rs, journal.rs;
+   crates/mimid-agent-store/src/sync.rs, action.rs, record.rs,
+   change.rs, catalogue/mod.rs.
+   Tests: §8 Agent and protocol, Access.
+   Depends on: 3, 7 (the role 0 entry), and the open decisions
+   mimid-1wgh.325 to mimid-1wgh.328.
+
+9. **IRC (§6.1)** (mimid-7n7n.41.9).
    Scope: `Held::Catalogue` names kept in `ext["irc"]`; `LIST` with the
-   marker and the single-channel look-up; `JOIN` of a catalogue name;
-   324 `+s`/`+i` and `CHANMODES`; the service commands in the shared
-   module (`catalogue`, `lookup`, `join`, `forget-room`, `create`).
+   marker and `private`, never a look-up; `JOIN` of a catalogue name
+   joins at once; 324 `+s`/`+i` from the room record and `CHANMODES`;
+   `MODE +s/-s/+i/-i` through step 8, 482 on `NotPermitted`, and the
+   MODE line on `RoomAccessChanged`; the service commands in the shared
+   module (`catalogue`, `lookup`, `join`, `forget-room`, `create` with
+   `discoverable`, `open` and `public`, `access`).
    Files: crates/mimid-agent-irc/src/names.rs, command.rs, register.rs,
    service.rs; crates/mimid-agent-store/src/service.rs.
    Tests: §8 Front ends, IRC.
-   Depends on: 5, 6, 7, 8; and the IRC agent's current work landing.
+   Depends on: 4, 5, 6, 7, 8; and other agents' work in
+   crates/mimid-agent-irc landing.
 
-10. **JMAP (§6.2).**
-    Scope: the shared service commands marked for the system Chat; the
-    jmap-chat proposal handed to Mark for a bead in jmap-chat-spec (not
-    filed by this work).
+10. **JMAP system Chat (§6.2)** (mimid-7n7n.41.10).
+    Scope: the shared service commands marked for the system Chat,
+    `access` among them. No write to crate-jmap or jmap-chat-spec.
     Files: crates/mimid-agent-store/src/service.rs, service/tests.rs;
     crates/mimid-agent-jmap only if the system Chat needs wiring for new
     commands.
     Tests: §8 Front ends, JMAP.
-    Depends on: 9's service commands; and the JMAP agent's current work
-    landing.
+    Depends on: 9's service commands; and other agents' work in
+    crates/mimid-agent-jmap landing.
 
-11. **Front-end protocol (§6.3).**
+11. **JMAP Chat properties for the access flags (§6.2)**
+    (mimid-7n7n.41.11).
+    Scope: a Chat property for each flag, read from the room record and
+    set by `Chat/set` update through `Store::set_room_access`, with
+    `Chat/changes` after a change from any front end.
+    Files: crates/mimid-agent-jmap; crate-jmap's `Chat`, with Mark's
+    approval for that write.
+    Tests: `Chat/get`; `Chat/set` update by the admin and refused for a
+    member; `Chat/changes` after a change made from IRC.
+    Depends on: 10; and mimid-1wgh.302, which names the properties and
+    is not to be written yet.
+
+12. **Front-end protocol (§6.3)** (mimid-7n7n.41.12).
     Scope: `Catalogue` record, `LookupRoom`, `JoinRoom`, `ForgetRoom`,
-    create options; mimid-frontend-client mirror.
+    `SetRoomAccess`, create options, the flags on the room record;
+    mimid-frontend-client mirror.
     Files: crates/mimid-frontend, crates/mimid-frontend-client,
     docs/design/agent-frontend-protocol.md.
     Tests: CBOR round trip per AGENTS.md's fixture direction.
-    Depends on: 4, 6, 7, 8.
+    Depends on: 3, 5, 6, 7, 8.
 
-12. **Docs.**
+13. **Docs** (mimid-7n7n.41.13).
     Scope: this note's status line and §11 as each item is settled;
-    agent-frontends.md mapping rows (LIST, JOIN, MODE, service);
-    docs/design/irc-coverage.md's `LIST` row; the evidence line of
-    mimid-1wgh.37.124 ("mimid now has a catalogue and open join, and
-    still nothing to discover with").
-    Depends on: 9, 10, 11.
+    agent-frontends.md mapping rows (LIST, JOIN, MODE, service), and in
+    its §7.20 to §7.22, where disappearing messages are described, a
+    pointer to §3.2's cost (a retracted, expired or burned message
+    leaves its sightings); docs/design/irc-coverage.md's `LIST` and
+    `MODE` rows; the evidence line of mimid-1wgh.37.124 ("mimid now has
+    a catalogue and open join, and still nothing to discover with").
+    Depends on: 9, 10, 12. Not on 11, which is blocked outside this
+    plan and documents itself.
 
-## 10. INVENTED values, each needing a decision bead
+## 10. INVENTED values and their decision beads
 
-| # | Value | Proposed |
-|---|---|---|
-| 1 | The only room reference recognized in text is the MIMI room URI (protocol-07 §2.1), since no draft defines a join link (room-policy-04 §6.2 `join_link` is opaque) | §3.2 grammar; query and fragment dropped |
-| 2 | Which content is scanned | the stored body (`text/plain`, `text/markdown`) and inline `text/uri-list` parts; not ExternalPart URLs |
-| 3 | `MAX_ROOM_URI_LEN` | 512 octets |
-| 4 | `MAX_ROOM_URIS_PER_MESSAGE` | 4, as `MAX_CALLS_PER_MESSAGE` |
-| 5 | `MAX_SIGHTINGS_PER_ROOM` | 16, the first always kept |
-| 6 | `MAX_CATALOGUE_ROOMS` and the eviction order | 1024; oldest `last_met` not joined |
-| 7 | `MAX_DETAILS_PER_ROOM` | 1 (latest epoch) |
-| 8 | `MAX_CATALOGUE_TEXT` | 1024 octets for a subject or description |
-| 9 | A message's deletion withdraws its sightings (exception to append-only) | yes, same transaction |
-| 10 | What a details row keeps | counts, not the member list |
-| 11 | The look-up rules (§5.1): only on explicit request of one room; `again` for a refused room | as §5.1 |
-| 12 | IRC: `LIST <one catalogue channel>` triggers a look-up | yes; several or none never |
-| 13 | IRC: the 322 marker text and the count 0 when unknown | `[not joined; <how> <date>]` |
-| 14 | IRC: `MAX_LIST_CATALOGUE` | 200 per `LIST` |
-| 15 | IRC: catalogue rooms hold channel names as invites do; JOIN of one joins | yes |
-| 16 | IRC: 324 shows `+s` for not discoverable, `+i` for role 0 without `canOpenJoin`; `CHANMODES` type D gains `is` | yes |
-| 17 | Service commands and their words | `catalogue`, `lookup`, `join`, `forget-room`, `create ... discoverable open` |
-| 18 | `HostOptions::discoverable` and `HostOptions::open_join` as two flags | yes, no "public" |
-| 19 | The open-join role 0 entry: `canOpenJoin` only, `(0 → [2])` | yes |
-| 20 | The target role `join_open` asks for | the first index in role 0's `(0 → targets)` entry |
-| 21 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5 |
-| 22 | The jmap-chat `ChatListing` proposal (names, capability) | §6.2; a jmap-chat-spec bead, Mark's call |
+Rows 1 to 21 were approved by Mark on 2026-12-04 with the plan and are
+closed decisions. Rows 22 to 25 come from this revision's §7.2 and are
+open, pending Mark.
+
+| # | Value | Chosen | Decision |
+|---|---|---|---|
+| 1 | The only room reference recognized in text is the MIMI room URI (protocol-07 §2.1), since no draft defines a join link (room-policy-04 §6.2 `join_link` is opaque) | §3.2 grammar; query and fragment dropped | mimid-1wgh.304 |
+| 2 | Which content is scanned | the stored body (`text/plain`, `text/markdown`) and inline `text/uri-list` parts; not ExternalPart URLs | mimid-1wgh.305 |
+| 3 | `MAX_ROOM_URI_LEN` | 512 octets | mimid-1wgh.306 |
+| 4 | `MAX_ROOM_URIS_PER_MESSAGE` | 4, as `MAX_CALLS_PER_MESSAGE` | mimid-1wgh.307 |
+| 5 | `MAX_SIGHTINGS_PER_ROOM` | 16, the first always kept | mimid-1wgh.308 |
+| 6 | `MAX_CATALOGUE_ROOMS` and the eviction order | 1024; oldest `last_met` not joined | mimid-1wgh.309 |
+| 7 | `MAX_DETAILS_PER_ROOM` | 1 (latest epoch) | mimid-1wgh.310 |
+| 8 | `MAX_CATALOGUE_TEXT` | 1024 octets for a subject or description | mimid-1wgh.311 |
+| 9 | Whether a message's deletion withdraws its sightings | **no**: strictly append-only (Mark, Q4, reversing the first draft's "yes"); the cost is in §3.2 | mimid-1wgh.312 |
+| 10 | What a details row keeps | counts, not the member list | mimid-1wgh.313 |
+| 11 | The look-up rules (§5.1): only on explicit request of one room, never on any `LIST`; `again` for a refused room | as §5.1 (Mark, Q2) | mimid-1wgh.314 |
+| 12 | IRC: the 322 marker text, `private`, and the count 0 when unknown | `[not joined; <how> <date>]`, `; private` when not discoverable | mimid-1wgh.315 |
+| 13 | IRC: `MAX_LIST_CATALOGUE` | 200 per `LIST` | mimid-1wgh.316 |
+| 14 | IRC: catalogue rooms hold channel names as invites do; JOIN of one joins at once | yes, no confirmation (Mark, Q3) | mimid-1wgh.317 |
+| 15 | IRC: 324 shows `+s` for not discoverable, `+i` for role 0 without `canOpenJoin`; `CHANMODES` type D gains `is`; `MODE` sets them, 482 when not permitted | yes | mimid-1wgh.318 |
+| 16 | Service commands and their words | `catalogue`, `lookup`, `join`, `forget-room`, `create ... discoverable open public` | mimid-1wgh.319 |
+| 17 | `discoverable` and `open_join` as two flags | yes; front ends may offer `public` for both (Mark, Q6) | mimid-1wgh.320 |
+| 18 | The open-join role 0 entry: `canOpenJoin` only, `(0 → [2])` | yes | mimid-1wgh.321 |
+| 19 | The target role `join_open` asks for | the first non-zero index in role 0's `(0 → targets)` entry | mimid-1wgh.322 |
+| 20 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5 | mimid-1wgh.323 |
+| 21 | A non-discoverable room the user was given a link to is listed | yes, marked `private` (Mark, Q8) | mimid-1wgh.324 |
+| 22 | Who may change each flag | `discoverable` `canChangeRoomMembershipStyle` (decision mimid-1wgh.6.43), open join `canChangeRoleDefinitions` (mimid-1wgh.6.2); checked by the agent first | mimid-1wgh.325 (open) |
+| 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 (open) |
+| 24 | Members who joined while the room was open | stay; closing is not retroactive | mimid-1wgh.327 (open) |
+| 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 (open) |
+
+The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
+is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
 
 ## 11. Uncertainties
 
 1. **Does the user's provider bind a Chat for a room the account was
    never in?** stream_two_providers.rs step 9 shows a rejoin of the
    user's own room. Plan step 1 answers it.
-2. **Will an IRC client send `LIST #c` on its own?** The look-up rule
-   assumes only a user types a single-channel `LIST`. irssi, WeeChat and
-   HexChat send a bare `LIST` from their list windows; none is known to
-   send a named one unprompted, but this is from memory. If one does,
-   the look-up moves to `*mimid lookup` only.
+2. ~~Will an IRC client send `LIST #c` on its own?~~ Settled by Mark,
+   Q2: no `LIST` looks anything up, so it does not matter.
 3. **Name squatting.** Up to `MAX_CATALOGUE_ROOMS` held channel names,
    chosen by whoever pastes links, can take names the user would have
    used for a new room; a user who types `JOIN #rust` meaning to make
    one joins a stranger's room instead, and the join is visible to its
-   members (§5.3). IRC has always worked this way; whether mimid should
-   ask first is Mark's.
+   members (§5.3). Mark, Q3: JOIN joins at once, as IRC does, and this
+   cost stands.
 4. **Pseudonymous look-ups.** protocol-07 §5.6 permits a pseudonymous
    requesting credential, which would hide the user from the hub. mimid's
    provider forbids it (`fetch_core`) and its hub ties the credential's
@@ -883,13 +1070,11 @@ so the steps that touch those (9, 10) wait for them.
    one response or not at all (decision mimid-1wgh.81), so a large
    public room cannot be looked up or joined from mimid. A details-only
    answer would need a new request, which is mimid-1wgh.288's territory.
-7. **Listing non-discoverable rooms.** §6.1 lists a room the user was
-   given a link to even if `discoverable` is false, against IRC's `+s`
-   reading. The alternative is to list it only on `*mimid catalogue`.
-8. **Changing discoverability later.** The hub applies a
-   `base_room_policy` update today (joint_mls_vectors.rs "changes
-   base_room_policy (discoverable)"). Whether `MODE #c -s/-i` and a
-   JMAP property should send one is a follow-up bead, not this one.
+7. ~~Listing non-discoverable rooms.~~ Settled by Mark, Q8: listed,
+   marked `private` (decision mimid-1wgh.324).
+8. ~~Changing discoverability later.~~ Settled by Mark, Q7: in this
+   plan (§7.2, step 8). What is still open is in decisions
+   mimid-1wgh.325 to mimid-1wgh.328.
 9. **Join codes.** Out of scope (§1.2). If a draft defines a join link
    with a code, §3.2 would keep the query, the sighting would carry the
    code (a secret, redacted in `Debug`), and the look-up would send it.
@@ -900,3 +1085,12 @@ so the steps that touch those (9, 10) wait for them.
     declined invites. Carrying the catalogue in the self room would fix
     that, at the cost of telling the user's other devices (and nothing
     else: the self room's hub learns only sizes) what this one declined.
+12. **The JMAP access property** (§6.2) waits for mimid-1wgh.302's
+    names and for Mark's approval of a crate-jmap write. Until then a
+    change made from IRC or the system Chat is not visible on the JMAP
+    Chat object, only through the system Chat's `access`.
+13. **`discoverable` and "membership style".** room-policy-04 §8.6
+    does not say that `discoverable` is part of the "base room
+    membership style" `canChangeRoomMembershipStyle` covers. Decision
+    mimid-1wgh.6.43 already reads any `base_room_policy` update as
+    needing it, and §7.2 follows the reading the hub already enforces.
