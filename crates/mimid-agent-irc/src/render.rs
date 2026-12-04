@@ -1246,8 +1246,9 @@ impl Session {
         }
     }
 
-    /// The store, for the commands.
-    pub(crate) fn store(&self) -> Arc<mimid_agent_store::Store> {
+    /// The store, for the commands: the agent's in process, the client's
+    /// outside it.
+    pub(crate) fn store(&self) -> Arc<dyn mimid_agent_store::api::StoreApi> {
         Arc::clone(&self.shared.store)
     }
 }

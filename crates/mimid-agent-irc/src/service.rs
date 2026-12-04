@@ -35,11 +35,12 @@
 use std::sync::Arc;
 
 use crate::command::{TakeOut, TakeOutError, Who};
-use crate::conn::{Session, VERSION, one_line};
+use crate::conn::{Agent, Session, VERSION, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
 use mimid_agent_store::Store;
-use mimid_agent_store::action::Outcome;
+use mimid_agent_store::action::{ActionError, Outcome};
+use mimid_agent_store::api::{AGENT_DOWN, BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
 use mimid_agent_store::service::{self, Caller, Command, Dialect};
@@ -97,9 +98,19 @@ impl Session {
     /// `password add <name>` (docs/design/frontend-auth.md §3.6; decision
     /// A5): the new secret in a NOTICE, with the warning that IRC clients
     /// log what they are sent.
+    ///
+    /// In process only: outside it the command is the agent's, sent as
+    /// `Service` ([`Session::service_at_agent`]).
     fn password_add(&mut self, name: &str) {
         let by = self.credential_label();
-        match self.shared.credentials.add(name, &by) {
+        let added = match &self.shared.agent {
+            Agent::InProcess { credentials, .. } => credentials.add(name, &by),
+            Agent::Remote(_) => {
+                self.service_says("password add runs at the agent; it was not sent");
+                return;
+            }
+        };
+        match added {
             Ok((info, password)) => {
                 self.service_says(&format!(
                     "app password {} made; it is shown once: {}",
@@ -158,9 +169,22 @@ impl Session {
 
     /// Text the user sent the service: run by
     /// [`mimid_agent_store::service::run`] if it means the same on every
-    /// front end, else here.
+    /// front end (in process here, outside it at the agent:
+    /// [`Session::service_at_agent`]), else here.
     pub(crate) async fn service(&mut self, text: &str) {
-        let Some(command) = service::run(self, service::parse(text, &DIALECT)).await else {
+        let shared = Arc::clone(&self.shared);
+        let command = match &shared.agent {
+            Agent::InProcess { store, credentials } => {
+                let mut caller = InProcess {
+                    session: self,
+                    store: Arc::clone(store),
+                    credentials: Arc::clone(credentials),
+                };
+                service::run(&mut caller, service::parse(text, &DIALECT)).await
+            }
+            Agent::Remote(client) => self.service_at_agent(client, text).await,
+        };
+        let Some(command) = command else {
             return;
         };
         match command {
@@ -258,14 +282,80 @@ impl Session {
             } => self.attachment_dcc(channel, msgid, index).await,
             Command::XdccList(channel) => self.xdcc_list(channel),
             Command::XdccSend(n) => self.xdcc_send(n).await,
-            Command::XdccInfo(n) => self.xdcc_info(n),
+            Command::XdccInfo(n) => self.xdcc_info(n).await,
             Command::PasswordAdd(name) => self.password_add(name),
             // docs/design/frontend-auth.md §4.6, bead mimid-e13m.18.
             Command::TailnetDeny(node) => self.tailnet_deny(node),
             Command::Tailnet => self.tailnet(),
+            // In process `run` answered these; outside it they are this
+            // front end's, with `run`'s words (`service_at_agent`).
+            Command::Version => self.service_says(VERSION),
+            Command::Usage(line) => self.service_says(&line),
+            Command::Unknown(command) => {
+                self.service_says(&format!("unknown command {command:?}; try help"));
+            }
+            Command::TooLong => self.service_says(&format!(
+                "that is longer than any command: at most {} bytes are read",
+                service::MAX_COMMAND_BYTES
+            )),
             // `run` answers every other command there is now.
             other => self.service_says(&format!("unknown command {other:?}; try help")),
         }
+    }
+
+    /// Outside the agent's process: sends a command that means the same
+    /// on every front end to the agent as `Service`, a nick it names
+    /// turned into the user URI first, and says the lines it answers
+    /// (decision mimid-1wgh.265, D5); returns the others unrun, for this
+    /// front end to answer as in process.
+    ///
+    /// The agent names users in its answer by URI, not by nick, since
+    /// nicks are this front end's (decision mimid-1wgh.301).
+    async fn service_at_agent<'a>(
+        &mut self,
+        client: &mimid_frontend_client::Client,
+        text: &'a str,
+    ) -> Option<Command<'a>> {
+        let command = service::parse(text, &DIALECT);
+        let name = match &command {
+            Command::Allow(name)
+            | Command::Deny(name)
+            | Command::Identity(name)
+            | Command::Verify(name, _)
+            | Command::Unverify(name, _)
+            | Command::Accept(name, _)
+            | Command::Devices(Some(name)) => Some(*name),
+            Command::Whoami
+            | Command::Sync
+            | Command::Devices(None)
+            | Command::ForgetDevice(_)
+            | Command::Passwords
+            | Command::PasswordAdd(_)
+            | Command::PasswordRevoke(_) => None,
+            _ => return Some(command),
+        };
+        let sent = match name {
+            Some(name) => {
+                let uri = self.service_user(name)?;
+                let verb = text.split_whitespace().next().unwrap_or_default();
+                let rest = service::after_words(text, 2);
+                if rest.is_empty() {
+                    format!("{verb} {uri}")
+                } else {
+                    format!("{verb} {uri} {rest}")
+                }
+            }
+            None => text.to_owned(),
+        };
+        match client.service(&sent).await {
+            Ok(lines) => {
+                for line in lines {
+                    self.service_says(&line);
+                }
+            }
+            Err(error) => self.service_says(&agent_did_not_answer(&error)),
+        }
+        None
     }
 
     /// `tailnet` (docs/design/frontend-auth.md §4.6): whether tailnet
@@ -377,7 +467,10 @@ impl Session {
             ));
             return;
         };
-        store.set_message_expiry(&key, seconds);
+        if let Err(error) = store.set_message_expiry(&key, seconds).await {
+            self.service_says(&format!("{channel}: the policy was not changed: {error}"));
+            return;
+        }
         self.save().await;
         self.service_says(&match seconds {
             Some(seconds) => format!(
@@ -470,11 +563,16 @@ impl Session {
             self.service_says(&format!("that message has no attachment {nth}"));
             return;
         };
-        match self.shared.store.attachment_link(
-            &key,
-            &attachment.blob_id,
-            crate::service::LINK_LIFETIME,
-        ) {
+        let link = self
+            .shared
+            .store
+            .attachment_link(&key, &attachment.blob_id, crate::service::LINK_LIFETIME)
+            .await;
+        if link.is_none() && self.shared.agent.is_down() {
+            self.service_says(&format!("no link: {AGENT_DOWN}"));
+            return;
+        }
+        match link {
             Some(url) => {
                 self.service_says(&format!("{}: {url}", attachment.file_name));
                 self.service_says(
@@ -571,20 +669,17 @@ impl Session {
     ///
     /// The numbering is a snapshot, so this exists to check one before
     /// a send acts on it.
-    fn xdcc_info(&mut self, n: usize) {
+    async fn xdcc_info(&mut self, n: usize) {
         let Some(pack) = self.packs.get(n - 1).cloned() else {
             self.service_says(&format!("no pack #{n}; xdcc list first"));
             return;
         };
-        let size = self
-            .shared
-            .store
-            .blobs()
-            .and_then(|blobs| blobs.info(&pack.blob_id).ok().flatten())
-            .map_or_else(
-                || "not kept here any more".to_owned(),
-                |i| format!("{} bytes", i.size),
-            );
+        let size = match self.shared.store.blob_info(&pack.blob_id).await {
+            Ok(Some(info)) => format!("{} bytes", info.size),
+            // The agent could not be asked: that, not "not kept".
+            Err(BlobAccessError::Remote(error)) => error.to_string(),
+            Ok(None) | Err(_) => "not kept here any more".to_owned(),
+        };
         self.service_says(&format!(
             "#{n} {}: {size}, attachment {} of {}",
             pack.name, pack.index, pack.msgid
@@ -645,20 +740,14 @@ impl Session {
         // came with the message and is therefore a sender's claim. The
         // number told to the user, and the one checked below, is the
         // one the file actually is.
-        let info = match self.shared.store.blobs() {
-            Some(blobs) => match blobs.info(blob_id) {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    self.service_says("that attachment is not kept here any more");
-                    return;
-                }
-                Err(error) => {
-                    self.service_says(&format!("that attachment could not be read: {error}"));
-                    return;
-                }
-            },
-            None => {
-                self.service_says("no blob store: this agent keeps no attachment bytes");
+        let info = match self.shared.store.blob_info(blob_id).await {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                self.service_says("that attachment is not kept here any more");
+                return;
+            }
+            Err(error) => {
+                self.service_says(&blob_failed("that attachment could not be read", &error));
                 return;
             }
         };
@@ -711,16 +800,19 @@ impl Session {
         let store = std::sync::Arc::clone(&self.shared.store);
         let blob = blob_id.to_owned();
         tokio::spawn(async move {
-            let read = move || {
-                let blobs = store.blobs().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "no blob store")
-                })?;
-                blobs
-                    .get(&blob)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?
-                    .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "the blob is gone")
-                    })
+            let read = || async move {
+                match store.blob_get(&blob).await {
+                    Ok(Some(bytes)) => Ok(bytes),
+                    Ok(None) => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the blob is gone",
+                    )),
+                    Err(BlobAccessError::NoBlobStore) => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no blob store",
+                    )),
+                    Err(error) => Err(std::io::Error::other(error.to_string())),
+                }
             };
             if let Err(error) = offer.give(read).await {
                 tracing::debug!(
@@ -793,6 +885,14 @@ impl Session {
                 self.tell_if_queued(channel, &sent);
                 self.save().await;
             }
+            // Outside the agent's process: the front-end protocol has no
+            // request for a call (decision mimid-1wgh.286), and `call`
+            // names a channel, which the agent's `Service` refuses as
+            // this front end's (decision mimid-1wgh.301).
+            Err(ActionError::Remote(RemoteError::NotOverTheSocket(_))) => {
+                self.own_sends.remove(&message_key);
+                self.service_says(&format!("{channel}: not sent: {NO_CALL_OUT_OF_PROCESS}"));
+            }
             Err(error) => {
                 self.own_sends.remove(&message_key);
                 self.service_says(&format!("{channel}: not sent: {error}"));
@@ -801,22 +901,71 @@ impl Session {
     }
 }
 
-/// The service as the shared commands' caller: answers are NOTICEs from
-/// the service, a user is a nick here, a user URI or `name@domain`.
-impl Caller for Session {
+/// What `call` answers outside the agent's process, where it cannot be
+/// sent (decision mimid-1wgh.301). INVENTED, NOT FROM SPEC.
+pub(crate) const NO_CALL_OUT_OF_PROCESS: &str = "a call cannot be sent from IRC while it runs \
+     outside the agent: the front-end protocol has no request for one; send it from a client \
+     of the agent's own JMAP endpoint, or run IRC inside the agent";
+
+/// What the service says when the agent did not answer a command sent to
+/// it: [`RemoteError`]'s own text, which for an agent that is not
+/// running is [`mimid_agent_store::api::AGENT_DOWN`] (decision
+/// mimid-1wgh.301).
+pub(crate) fn agent_did_not_answer(error: &RemoteError) -> String {
+    format!("not done: {error}")
+}
+
+/// What the service says of a blob it could not read or keep.
+pub(crate) fn blob_failed(what: &str, error: &BlobAccessError) -> String {
+    match error {
+        BlobAccessError::NoBlobStore => error.to_string(),
+        _ => format!("{what}: {error}"),
+    }
+}
+
+/// The service as the shared commands' caller, in the agent's process:
+/// answers are NOTICEs from the service, a user is a nick here, a user
+/// URI or `name@domain`, and the commands act on the store itself.
+struct InProcess<'s> {
+    session: &'s mut Session,
+    store: Arc<Store>,
+    credentials: Arc<Credentials>,
+}
+
+impl Caller for InProcess<'_> {
     fn store(&self) -> Arc<Store> {
-        Session::store(self)
+        Arc::clone(&self.store)
     }
 
     fn credentials(&self) -> Option<Arc<Credentials>> {
-        Some(Arc::clone(&self.shared.credentials))
+        Some(Arc::clone(&self.credentials))
     }
 
     fn say(&mut self, line: &str) {
-        self.service_says(line);
+        self.session.service_says(line);
     }
 
     fn user(&mut self, name: &str) -> Option<String> {
+        self.session.service_user(name)
+    }
+
+    fn handle(&self, user: &str) -> String {
+        self.session.shared.names().nick(user)
+    }
+
+    fn version(&self) -> &str {
+        VERSION
+    }
+
+    fn credential_label(&self) -> String {
+        self.session.credential_label()
+    }
+}
+
+impl Session {
+    /// The user URI `name` names here, a nick, a user URI or
+    /// `name@domain`; `None` after the service said why it names nobody.
+    fn service_user(&mut self, name: &str) -> Option<String> {
         match self.who_or_address(name) {
             Who::User(user) => Some(user),
             _ => {
@@ -827,18 +976,6 @@ impl Caller for Session {
                 None
             }
         }
-    }
-
-    fn handle(&self, user: &str) -> String {
-        self.shared.names().nick(user)
-    }
-
-    fn version(&self) -> &str {
-        VERSION
-    }
-
-    fn credential_label(&self) -> String {
-        Session::credential_label(self)
     }
 }
 

@@ -178,7 +178,7 @@ impl Session {
             "AUTHENTICATE" => self.authenticate(line.param(0)).await,
             "PASS" => match line.param(0) {
                 Some(pass) => {
-                    let login = self.shared.check_password(pass.as_bytes());
+                    let login = self.shared.check_password(pass.as_bytes()).await;
                     self.pass = Some(login);
                 }
                 None => self.numeric("461", &["PASS", "Not enough parameters"]),
@@ -251,6 +251,17 @@ impl Session {
         }
         if !failure.delay.is_zero() {
             tokio::time::sleep(failure.delay).await;
+        }
+        // Outside the agent's process with the agent down, no credential
+        // could be checked: the refusal that follows is not a verdict on
+        // the one sent, and the user is told so (decision
+        // mimid-1wgh.301). It still counts above: an absent agent opens
+        // no way past the slowdown.
+        if self.shared.agent.is_down() {
+            self.server_notice(&format!(
+                "mimid: your credential could not be checked: {}",
+                mimid_agent_store::api::AGENT_DOWN
+            ));
         }
     }
 

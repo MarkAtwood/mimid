@@ -6,13 +6,16 @@
 //! alone):
 //!
 //! 1. the store's sync lock and agent lock, which this crate takes only
-//!    alone (`PING` waits for the agent and lets go);
-//! 2. the store's state lock ([`Store::state`]);
+//!    alone, through [`StoreApi::ping`] (`PING` waits for the agent and
+//!    lets go);
+//! 2. the store's state lock ([`StoreApi::state`]; outside the agent's
+//!    process the client's mirror, under one lock of the same kind);
 //! 3. the names ([`Names`], [`crate::conn::Shared::names`]), taken after
 //!    the state when both are held, never before: a save hands every
-//!    front end its changes ([`mimid_agent_store::Frontend::before_save`])
-//!    and the IRC front end's part of it ([`crate::listen`]) needs the
-//!    state to name a room, so that path fixes the order for every other;
+//!    front end its changes ([`mimid_agent_store::Frontend::before_save`],
+//!    or out of process the client's `ChangeHook`) and the IRC front
+//!    end's part of it ([`crate::listen`]) needs the state to name a
+//!    room, so that path fixes the order for every other;
 //! 4. the leaf locks of [`crate::conn::Shared`] (the part reasons, the
 //!    session registry, the command counts): each taken and let go in
 //!    one method, which takes nothing else while it holds it.
@@ -28,19 +31,20 @@
 //! # Limitations
 //!
 //! - The order is checked for the paths that go through [`Locks`]; a
-//!   path that takes the two locks through [`Store::state`] and
+//!   path that takes the two locks through [`StoreApi::state`] and
 //!   [`crate::conn::Shared::names`] directly relies on review.
 
 use std::sync::MutexGuard;
 
-use mimid_agent_store::{State, Store};
+use mimid_agent_store::State;
+use mimid_agent_store::api::StoreApi;
 
 use crate::names::Names;
 
 /// The state and the names, to be taken in that order (the module's
 /// lock order).
 pub(crate) trait Locks {
-    /// The store's records, locked ([`Store::state`]).
+    /// The store's records, locked ([`StoreApi::state`]).
     fn state(&self) -> MutexGuard<'_, State>;
     /// The names, locked; after [`Locks::state`] when both are held.
     fn names(&self) -> MutexGuard<'_, Names>;
@@ -48,7 +52,7 @@ pub(crate) trait Locks {
 
 /// A store and the front end's names.
 pub(crate) struct StoreLocks<'a> {
-    pub(crate) store: &'a Store,
+    pub(crate) store: &'a dyn StoreApi,
     pub(crate) names: &'a std::sync::Mutex<Names>,
 }
 

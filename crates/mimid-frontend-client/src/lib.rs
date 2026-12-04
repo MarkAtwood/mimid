@@ -75,8 +75,10 @@
 //!   (decision mimid-1wgh.286).
 //! - `send_call` has no request in the protocol; it is refused with
 //!   [`mimid_agent_store::api::RemoteError::NotOverTheSocket`]. The
-//!   `*mimid call` command, which is what sends one, runs at the agent
-//!   through `Service` (decision mimid-1wgh.265).
+//!   `*mimid call` command cannot send one either: it names a channel,
+//!   which is in `service::IRC_ONLY` and which the agent's `Service`
+//!   refuses as the front end's (decision mimid-1wgh.301), so a call is
+//!   sent from the agent's own JMAP endpoint or an in-process front end.
 //! - A record an action's answer carries is put in the mirror only if
 //!   none of its key is there (so the front end finds what it made at
 //!   once); a record already there is left for the change feed, which

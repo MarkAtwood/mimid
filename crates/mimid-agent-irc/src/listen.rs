@@ -4,21 +4,31 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use mimid_agent_store::api::{ApiFuture, Authenticator, StoreApi};
 use mimid_agent_store::{Change, Frontend, Store};
+use mimid_frontend_client::{ChangeHook, Client};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 
-use crate::conn::{Shared, run, stopped};
+use crate::conn::{Agent, Shared, run, stopped};
 use crate::locks::{Locks, StoreLocks};
 use crate::name_store::{ExtNames, NameStore};
 use crate::names::Names;
 use crate::{IrcError, IrcOptions, WebPushError};
 use mimid_agent_store::credentials::Credentials;
+
+/// The listeners [`IrcFrontEnd`] binds: the plain one, its address, and
+/// the TLS one if asked for.
+type Listeners = (
+    TcpListener,
+    SocketAddr,
+    Option<(TcpListener, SocketAddr, TlsAcceptor)>,
+);
 
 /// The IRC front end over one store, bound and not yet serving.
 pub struct IrcFrontEnd {
@@ -65,6 +75,45 @@ impl Frontend for IrcExt {
     }
 }
 
+/// The front end's part of each batch the mirror applies, outside the
+/// agent's process: what [`IrcExt`] is in it, run by the client after
+/// the mirror holds the batch and before any connection is woken for it
+/// ([`ChangeHook`]). The names are set once the front end has loaded
+/// them; a batch before that is already in the records the load reads.
+#[derive(Default)]
+struct RemoteNames {
+    names: OnceLock<Arc<Mutex<Names>>>,
+}
+
+impl ChangeHook for RemoteNames {
+    fn on_changes<'a>(&'a self, client: &'a Client, changes: &'a [Change]) -> ApiFuture<'a, ()> {
+        if let Some(names) = self.names.get() {
+            note_changes(
+                &StoreLocks {
+                    store: client,
+                    names,
+                },
+                changes,
+            );
+        }
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Any record may have come or gone, and no change says which: every
+    /// person and active room the mirror now holds is named, as at bind.
+    fn on_reload<'a>(&'a self, client: &'a Client) -> ApiFuture<'a, ()> {
+        if let Some(names) = self.names.get() {
+            let locks = StoreLocks {
+                store: client,
+                names,
+            };
+            let mut state = locks.state();
+            locks.names().load(&mut state);
+        }
+        Box::pin(std::future::ready(()))
+    }
+}
+
 /// Names the people, rooms and pending invites `changes` name: the
 /// front end's part of a save ([`IrcExt`]).
 pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
@@ -97,6 +146,30 @@ pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
             names.forget_invite(*number);
         }
     }
+}
+
+/// Binds `options.listen`, and `options.listen_tls` with `tls`.
+async fn listen(
+    options: &IrcOptions,
+    tls: Option<Arc<ServerConfig>>,
+) -> Result<Listeners, IrcError> {
+    let bind = |source| IrcError::Bind {
+        addr: options.listen,
+        source,
+    };
+    let listener = TcpListener::bind(options.listen).await.map_err(bind)?;
+    let local_addr = listener.local_addr().map_err(bind)?;
+    let tls = match (options.listen_tls, tls) {
+        (Some(addr), Some(config)) => {
+            let bind = |source| IrcError::Bind { addr, source };
+            let listener = TcpListener::bind(addr).await.map_err(bind)?;
+            let local = listener.local_addr().map_err(bind)?;
+            Some((listener, local, TlsAcceptor::from(config)))
+        }
+        (Some(addr), None) => return Err(IrcError::NoTls(addr)),
+        (None, _) => None,
+    };
+    Ok((listener, local_addr, tls))
 }
 
 /// Accepts on the TLS listener, or never without one.
@@ -158,29 +231,75 @@ impl IrcFrontEnd {
         tls: Option<Arc<ServerConfig>>,
         name_store: Box<dyn NameStore>,
     ) -> Result<Self, IrcError> {
-        let bind = |source| IrcError::Bind {
-            addr: options.listen,
-            source,
-        };
-        let listener = TcpListener::bind(options.listen).await.map_err(bind)?;
-        let local_addr = listener.local_addr().map_err(bind)?;
-        let tls = match (options.listen_tls, tls) {
-            (Some(addr), Some(config)) => {
-                let bind = |source| IrcError::Bind { addr, source };
-                let listener = TcpListener::bind(addr).await.map_err(bind)?;
-                let local = listener.local_addr().map_err(bind)?;
-                Some((listener, local, TlsAcceptor::from(config)))
-            }
-            (Some(addr), None) => return Err(IrcError::NoTls(addr)),
-            (None, _) => None,
-        };
+        let (listener, local_addr, tls) = listen(&options, tls).await?;
         let mut names = Names::with_store(store.user(), name_store);
         names.load(&mut store.state());
         let names = Arc::new(Mutex::new(names));
         store.add_frontend(Arc::new(IrcExt {
             names: Arc::clone(&names),
         }));
-        let shared = Arc::new(Shared::new(store, names, options, credentials));
+        let agent = Agent::InProcess {
+            store: Arc::clone(&store),
+            credentials: Arc::clone(&credentials),
+        };
+        let shared = Arc::new(Shared::new(store, names, options, credentials, agent));
+        Ok(Self {
+            listener,
+            local_addr,
+            tls,
+            shared,
+        })
+    }
+
+    /// The IRC front end outside the agent's process (docs/design/
+    /// agent-frontend-protocol.md §5 step 4; bead mimid-wmdj.1.6):
+    /// connects to the agent's front-end socket as `agent` says, with
+    /// the names in `name_store` (its own [`crate::names_db::DbNames`],
+    /// since no `ext` crosses the socket), then binds as
+    /// [`IrcFrontEnd::bind`] does. The records are the client's mirror
+    /// and every write and credential check is a request to the agent
+    /// ([`mimid_frontend_client::Client`]). While the agent is down the
+    /// users stay connected, are told so, and every write is refused
+    /// with [`mimid_agent_store::api::AGENT_DOWN`] (decisions
+    /// mimid-1wgh.267 and mimid-1wgh.301).
+    ///
+    /// # Errors
+    ///
+    /// [`IrcError::Agent`] if the first connection to the agent fails;
+    /// otherwise as [`IrcFrontEnd::bind`].
+    pub async fn connect(
+        agent: mimid_frontend_client::Config,
+        options: IrcOptions,
+        tls: Option<Arc<ServerConfig>>,
+        name_store: Box<dyn NameStore>,
+    ) -> Result<Self, IrcError> {
+        let (listener, local_addr, tls) = listen(&options, tls).await?;
+        let hook = Arc::new(RemoteNames::default());
+        let client = Client::connect(agent, Some(Arc::clone(&hook) as Arc<dyn ChangeHook>))
+            .await
+            .map_err(IrcError::Agent)?;
+        let names = Arc::new(Mutex::new(Names::with_store(client.user(), name_store)));
+        {
+            // The state before the names (crate::locks), and the hook
+            // given them under the state lock: a batch the mirror
+            // applied before this is in what `load` reads, and one after
+            // it waits for the lock and then finds the names set.
+            let mut state = client.state();
+            names
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .load(&mut state);
+            let _ = hook.names.set(Arc::clone(&names));
+        }
+        let store: Arc<dyn StoreApi> = Arc::new(client.clone());
+        let credentials: Arc<dyn Authenticator> = Arc::new(client.clone());
+        let shared = Arc::new(Shared::new(
+            store,
+            names,
+            options,
+            credentials,
+            Agent::Remote(client),
+        ));
         Ok(Self {
             listener,
             local_addr,

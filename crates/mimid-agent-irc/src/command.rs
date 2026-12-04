@@ -375,6 +375,12 @@ const USER_METADATA_KEYS: [&str; 2] = ["display-name", "identity"];
 /// (mimid-jzdg).
 const CHANNEL_METADATA_KEYS: [&str; 1] = ["display-name"];
 
+/// What WHOIS's 320 and METADATA say of the user's own DID outside the
+/// agent's process, where it does not cross the socket (decisions
+/// mimid-1wgh.286 and mimid-1wgh.301). INVENTED, NOT FROM SPEC.
+pub(crate) const OWN_DID_UNKNOWN: &str = "DID not known here: this IRC server runs outside \
+     the agent, which keeps your own DID; /msg *mimid identity <your nick> asks the agent";
+
 /// The most users one `WHO <mask>` answers for (bead
 /// mimid-1wgh.140.15). A mask walks every channel this connection shows
 /// at once, where a channel's own WHO is bounded by that room; Modern
@@ -582,9 +588,12 @@ impl Session {
             // one line a wedged daemon still got right (decision
             // mimid-1wgh.132). An unregistered connection keeps the
             // plain answer in `register`, so an unauthenticated peer
-            // queues nothing behind the agent.
+            // queues nothing behind the agent. Outside the agent's
+            // process the agent answers `Ping` after taking the same
+            // lock, and while it is down the answer is at once, so the
+            // users stay connected (decision mimid-1wgh.267, D7).
             "PING" => {
-                drop(self.shared.store.agent().lock().await);
+                self.shared.store.ping().await;
                 self.ping(line);
             }
             "PONG" => {}
@@ -611,7 +620,7 @@ impl Session {
             "NAMES" => self.names(line),
             "LIST" => self.list(line),
             "WHO" => self.who_cmd(line),
-            "WHOIS" => self.whois(line),
+            "WHOIS" => self.whois(line).await,
             "WHOWAS" => self.whowas(line),
             "ISON" => self.ison(line),
             "USERHOST" => self.userhost(line),
@@ -1162,10 +1171,15 @@ impl Session {
             }
             Err(error) => {
                 self.shared.names().accepting(number, false);
-                self.numeric(
-                    "403",
-                    &[target, &one_line(&format!("No such invite: {error}"))],
-                );
+                // Outside the agent's process "no such invite" would be
+                // a claim about an invite the agent was not asked about
+                // (decision mimid-1wgh.301).
+                let why = if matches!(error, ActionError::Remote(_)) {
+                    "Cannot join"
+                } else {
+                    "No such invite"
+                };
+                self.numeric("403", &[target, &one_line(&format!("{why}: {error}"))]);
                 false
             }
         }
@@ -1517,6 +1531,12 @@ impl Session {
                 self.tell_if_change_queued(&format!("your deletion in {target}"), outcome);
                 self.save().await;
             }
+            // Outside the agent's process: REDACT_FORBIDDEN would say the
+            // user may not, and the redaction spec has no code for a
+            // server that cannot act now (decision mimid-1wgh.301).
+            Err(error @ ActionError::Remote(_)) => self.server_notice(&format!(
+                "mimid: the message in {target} was not deleted: {error}"
+            )),
             Err(error) => fail(
                 self,
                 vec![
@@ -2051,14 +2071,13 @@ impl Session {
                 return;
             }
         };
-        let Some(blobs) = self.shared.store.blobs() else {
-            self.service_says("no blob store: this agent keeps no attachment bytes");
-            return;
-        };
-        let info = match blobs.put(&bytes) {
+        let info = match self.shared.store.blob_put(&bytes).await {
             Ok(info) => info,
             Err(error) => {
-                self.service_says(&format!("that file could not be kept: {error}"));
+                self.service_says(&crate::service::blob_failed(
+                    "that file could not be kept",
+                    &error,
+                ));
                 return;
             }
         };
@@ -2171,7 +2190,7 @@ impl Session {
         }
     }
 
-    fn whois(&mut self, line: &Line) {
+    async fn whois(&mut self, line: &Line) {
         let Some(nick) = line.params.last().cloned() else {
             self.numeric("431", &["No nickname given"]);
             return;
@@ -2223,7 +2242,7 @@ impl Session {
                 // The user's own DID is not on a person record, so this
                 // asks the store rather than the records (bead
                 // mimid-i0id.16).
-                let did = self.shared.store.did_of(&uri);
+                let did = self.shared.store.did_of(&uri).await;
                 // 320 in meshIRCd's shape, so one convention covers both
                 // of Mark's servers and a script can parse either
                 // (meshIRCd main.go:50 RPL_WHOISIDENTITY; bead
@@ -2235,6 +2254,12 @@ impl Session {
                     Some(did) => {
                         self.numeric("320", &[&who.nick, &format!("DID {did}")]);
                         self.numeric("320", &[&who.nick, "Verified true"]);
+                    }
+                    // Outside the agent's process the user's own DID is
+                    // no record and does not cross the socket (decision
+                    // mimid-1wgh.286): "none" would be a claim.
+                    None if self.own_did_unknown(&uri) => {
+                        self.numeric("320", &[&who.nick, OWN_DID_UNKNOWN]);
                     }
                     None => self.numeric(
                         "320",
@@ -2464,6 +2489,7 @@ impl Session {
             return;
         };
         let batch = self.open_batch("metadata", &[what.shown()], None);
+        let mut unknown_own_did = false;
         for key in keys {
             if !is_metadata_key(key) {
                 self.metadata_fail(batch.as_deref(), "KEY_INVALID", &[key], "invalid key");
@@ -2474,10 +2500,29 @@ impl Session {
                 // A key this server does not serve is not set here,
                 // rather than invalid or forbidden: the spec's
                 // KEY_INVALID is about the name.
-                None => self.metadata_not_set(what.shown(), key, batch.as_deref()),
+                None => {
+                    self.metadata_not_set(what.shown(), key, batch.as_deref());
+                    if key == "identity"
+                        && let MetaTarget::User { uri, .. } = &what
+                        && self.own_did_unknown(uri)
+                    {
+                        unknown_own_did = true;
+                    }
+                }
             }
         }
         self.close_batch(batch);
+        if unknown_own_did {
+            self.server_notice(&format!("mimid: {OWN_DID_UNKNOWN}"));
+        }
+    }
+
+    /// Whether `uri` is the user's own and this front end, outside the
+    /// agent's process, does not know their DID (decision
+    /// mimid-1wgh.286): the one DID that is no record.
+    pub(crate) fn own_did_unknown(&self, uri: &str) -> bool {
+        matches!(self.shared.agent, crate::conn::Agent::Remote(_))
+            && uri == self.shared.store.user()
     }
 
     /// `METADATA <target> LIST`: a `metadata` batch of the target's set
@@ -2680,12 +2725,21 @@ impl Session {
                 // The DID of whoever this is, the user's own included,
                 // which no person record carries (bead mimid-i0id.16).
                 if key == "identity" {
-                    // Only `id`: see [`Session::metadata`].
-                    return self
-                        .shared
-                        .store
-                        .did_of(uri)
-                        .map(|did| format!("{{\"id\":\"{did}\"}}"));
+                    // Only `id`: see [`Session::metadata`]. Read from the
+                    // records as `Store::did_of` reads them, since a
+                    // METADATA reply is written in step with the feed
+                    // and does not wait; outside the agent's process the
+                    // user's own is not there (`metadata_get` says so).
+                    let state = self.shared.store.state();
+                    let did = if *uri == state.user {
+                        state.own_did.clone()
+                    } else {
+                        state
+                            .person_of_user(uri)
+                            .and_then(|key| state.people.get(key))
+                            .and_then(|person| person.did.clone())
+                    };
+                    return did.map(|did| format!("{{\"id\":\"{did}\"}}"));
                 }
                 let state = self.shared.store.state();
                 let person = state

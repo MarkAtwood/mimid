@@ -40,8 +40,8 @@ use tokio::sync::{broadcast, watch};
 use crate::mirror::{self, Typed};
 use crate::{Client, lock};
 
-/// Why `send_call` is refused (decision mimid-1wgh.286).
-const NO_CALL_REQUEST: &str = "a call link has no request over the front-end socket: send it with the *mimid call command, which runs at the agent";
+/// Why `send_call` is refused (decisions mimid-1wgh.286, mimid-1wgh.301).
+const NO_CALL_REQUEST: &str = "a call link has no request over the front-end socket: send it from a client of the agent's own JMAP endpoint";
 
 /// Why `send_message` with extensions is refused.
 const NO_EXTENSIONS: &str =

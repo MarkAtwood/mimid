@@ -198,9 +198,10 @@ impl Offer {
     /// [`io::ErrorKind::TimedOut`] if nobody accepted, whatever
     /// `bytes` failed with, and whatever accepting or writing failed
     /// with.
-    pub(crate) async fn give<F>(self, bytes: F) -> io::Result<usize>
+    pub(crate) async fn give<F, R>(self, bytes: F) -> io::Result<usize>
     where
-        F: FnOnce() -> io::Result<Vec<u8>>,
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = io::Result<Vec<u8>>>,
     {
         let accepted = tokio::time::timeout(OFFER_LIFETIME, self.listener.accept()).await;
         let (mut stream, _) = match accepted {
@@ -212,7 +213,7 @@ impl Offer {
                 ));
             }
         };
-        let bytes = bytes()?;
+        let bytes = bytes().await?;
         stream.write_all(&bytes).await?;
         stream.flush().await?;
         Ok(bytes.len())
@@ -310,7 +311,7 @@ mod tests {
             offer
                 .give(|| {
                     flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                    Ok(b"the file".to_vec())
+                    std::future::ready(Ok(b"the file".to_vec()))
                 })
                 .await
         });
