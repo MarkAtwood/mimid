@@ -1,0 +1,25 @@
+{
+  "id": "mimid-wmdj.1.12",
+  "title": "irc.sqlite: prune rows of forgotten persons and rooms safely, only after a complete Load",
+  "description": "Follow-up to decision mimid-1wgh.290 item 2 (Mark 2026-12-04). DbNames keeps rows of persons and rooms forgotten while mimid-irc was down, because pruning against a partial mirror would wipe every name. Prune only after the client's Load has ended with Loaded (a complete record set), deleting rows whose record key is absent from it. Regression test: forget a person while mimid-irc is down; after restart and Loaded the row is gone; a connection that drops mid-Load prunes nothing.",
+  "status": "open",
+  "priority": 4,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:22:55.843166916Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:22:55.843166916Z",
+  "labels": [
+    "agent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-wmdj.1.12",
+      "depends_on_id": "mimid-wmdj.1",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:22:55.907530709Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

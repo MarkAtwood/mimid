@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.290",
   "title": "IRC name stores (FP 5a): rows by record key, push in the same file, writes that fail are logged",
   "description": "INVENTED, NOT FROM SPEC. Bead mimid-wmdj.1.5; docs/design/agent-frontend-protocol.md §3.3 item 1; decisions mimid-1wgh.266 (D6) and .270 (D10). Four readings the plan left open, taken in crates/mimid-agent-irc/src/{name_store.rs,names_db.rs}:\n(1) KEY. DbNames (irc.sqlite) keys nicks, history, channels and closed queries by record key (Person.key, Room.key), not by user or room URI. Competing: by URI, which would keep a nick across forget-and-re-add and name a user with no person record durably (names.rs Limitations). Chosen: record key, so DbNames keeps exactly what ext[\"irc\"] keeps and both stores pass one suite; changing the lifetime of a name is a separate question.\n(2) FORGOTTEN RECORDS. The front end now hands Change::PersonForgotten and RoomForgotten to the store (Names::person_forgotten, room_forgotten), and DbNames deletes those rows; ExtNames does nothing, the record took its ext with it. Rows of records forgotten while the IRC process was not running stay (a few per record); pruning against the loaded records at start was rejected because a load from an incomplete mirror would wipe every name.\n(3) PUSH. irc.sqlite holds the push subscriptions and VAPID key by opening mimid_agent_store::push::PushSubscriptions on the same file (its schema part 'push', tables push_subscriptions and push_keys, front_end 'irc', key 'irc-vapid'), not new tables of the plan's names (push_subscriptions/vapid) in part 'irc-names'. Same limits and code as in process; D10 already pointed at PushSubscriptions::open taking a path. ExtNames answers push_subscriptions() with what it was given (None from IrcFrontEnd::bind: the daemon still hands the agent's shared handle to enable_web_push).\n(4) FAILED WRITES. A DbNames write that fails is logged (agent_irc_name_not_kept, WARN) and not fatal: the name holds in memory for the run, memory of the store is unchanged so the next note of that record writes it again, and only a restart can show the difference. Competing: fail the save (before_save returns Err), which would hold the user's messages hostage to a name. ExtNames never fails.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T19:23:24.494769718Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T19:23:24.494769718Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T21:22:55.728363707Z",
+  "closed_at": "2026-12-04T21:22:55.728363707Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.290",
