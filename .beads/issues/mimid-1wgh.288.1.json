@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.288.1",
+  "title": "mimi.net room index: a reference deployment of the room directory, built from signed public listings only",
+  "description": "Mark 2026-12-04. A shared room index hosted on mimi.net (Mark's site; repo ../mimi.net). HARD RULE: it is built ONLY from providers' signed listings of rooms their owners marked discoverable (draft idea mimid-1wgh.288: signed by the hosting provider, expiry, withdrawal); agents NEVER upload their catalogues or sightings (those map who shares which rooms with whom). Ingest: pull providers' published listings (opt-in registration or providers it already exchanges with: open for Mark). Serve: (1) a signed, periodically refreshed snapshot file agents download and search locally, so mimi.net learns no searches (cacheable, append-mostly: Mark's caching rule); (2) optionally a live search API, which reveals the query, chosen per user. Clients verify each entry's hosting-provider signature, so mimi.net can omit but not forge. The agent treats it as one optional catalogue source (Directory sighting kind, decision row in mimid-7n7n.41); the catalogue works without it; anyone can mirror the signed snapshot. Open for Mark: moderation policy (what it drops, how to report), indexing policy (opt-in vs crawl), refresh interval and size bounds. Evidence for the room-directory draft and useful on interop days. Depends on the directory format (.288) and the catalogue (mimid-7n7n.41).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T21:39:49.96851556Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T21:39:49.96851556Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.288.1",
+      "depends_on_id": "mimid-1wgh.288",
+      "type": "parent-child",
+      "created_at": "2026-12-04T21:39:50.534526752Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.288.1",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "blocks",
+      "created_at": "2026-12-04T21:39:50.797598026Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
