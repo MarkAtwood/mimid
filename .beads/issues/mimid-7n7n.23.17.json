@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.23.17",
+  "title": "Self room: judge a multi-message snapshot as a whole before cancelling a due one (decision mimid-1wgh.253 B)",
+  "description": "Per mimid-1wgh.253 (Mark 2026-12-03, B). Today (self_state/receive.rs, snapshot.rs; .23.16 fix 9b5536b4) each snapshot message is judged alone: it cancels this device's due snapshot only if, after merging, it holds every entry of this device's table at the version held here; a table larger than one message (MAX_OPS_PER_MESSAGE entries or 64 KiB) therefore never cancels and every device sends its own. Change: collect a sender's snapshot messages up to its last (the one carrying the watermark slot, decision .241) and decide on their union; an incomplete series (sender left, lost message) cancels nothing. Persist enough in SnapshotWatch to survive a restart mid-series, or document that a restart mid-series falls back to sending. Regression test first (fails before): a table over one message, two old devices with equal tables, a new leaf: exactly one snapshot is sent (the second device's due one is cancelled). Keep the existing convergence tests green, 20 runs of two_self_rooms_made_at_once_converge_on_one_losing_no_op. Start after self-room step 9 (mimid-7n7n.23.9) merges: both touch snapshot splitting.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T01:30:37.09219357Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T01:30:37.09219357Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.23.17",
+      "depends_on_id": "mimid-7n7n.23",
+      "type": "parent-child",
+      "created_at": "2026-12-04T01:30:37.150663263Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
