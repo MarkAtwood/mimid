@@ -264,8 +264,10 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     let first_did = first_log.verified().head_did().to_owned();
     assert!(first_did.starts_with("did:webvh:"), "{first_did}");
     assert_eq!(bob.contact(ALICE).await["did"], json!(first_did));
-    // A first binding is not a change (jmap-chat-did-00 §DID changes).
-    assert!(bob.contact(ALICE).await.get("didChangedAt").is_none());
+    // A first binding is a change: jmap-chat-did-00 §DID changes counts
+    // "a different `did`, or `did` added or removed".
+    let bound_at = bob.contact(ALICE).await["didChangedAt"].clone();
+    assert!(bound_at.is_string(), "{bound_at}");
     assert!(
         bob.contact(CAROL).await.get("did").is_none(),
         "a BasicCredential contact has no did"
@@ -308,8 +310,10 @@ async fn a_contact_s_did_is_shown_and_a_changed_scid_posts_one_notice() {
     // The contact's DID follows the change.
     let contact = bob.contact(ALICE).await;
     assert_eq!(contact["did"], json!(second_log.verified().head_did()));
-    // Replacing a bound DID sets didChangedAt (§DID changes).
-    assert!(contact["didChangedAt"].is_string(), "{contact}");
+    // Replacing a bound DID sets didChangedAt again (§DID changes). RFC
+    // 3339 dates in one format and zone order as they compare.
+    let changed_at = contact["didChangedAt"].as_str().expect("didChangedAt");
+    assert!(changed_at >= bound_at.as_str().unwrap(), "{contact}");
     assert!(bob.contact(CAROL).await.get("didChangedAt").is_none());
     assert!(bob.messages(&first_chat).await.is_empty());
 

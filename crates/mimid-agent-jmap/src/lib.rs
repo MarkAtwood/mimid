@@ -124,7 +124,8 @@
 //!   contact (its `displayName`, else its user URI), saying the identity
 //!   changed and should be verified; `did` changes to the new DID at the
 //!   same time, and `didChangedAt` is set (draft-atwood-jmap-chat-did-00
-//!   §DID changes; a first binding does not set it). The notice's `senderId` is the accountId (JMAP Chat has no
+//!   §DID changes, which counts a first binding as a change too;
+//!   decision mimid-1wgh.289). The notice's `senderId` is the accountId (JMAP Chat has no
 //!   system sender; the store keeps it as a notice of the agent's,
 //!   `mimid_agent_store::record::Sender::Agent`), and it is stored
 //!   once per room and change, however often the agent reports it.
