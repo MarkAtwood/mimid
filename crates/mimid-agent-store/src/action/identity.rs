@@ -224,12 +224,32 @@ impl Store {
             let accepted = agent.accept_identity(user, Some(scid))?;
             self.after_accept(&accepted, &mut changes);
         }
+        let changed = self.mark_person_verified(&contact, user, scid, &mut changes);
+        drop(agent);
+        let moved = presented.is_some();
+        self.record(changes);
+        if moved {
+            self.want_sync();
+        }
+        Ok(changed)
+    }
+
+    /// Sets [`Person::verified_scid`] of `contact` (normalized; `user` as
+    /// given) to `scid`, with the notice: the records' half of
+    /// [`Store::verify_person`]. Returns whether it changed.
+    fn mark_person_verified(
+        &self,
+        contact: &str,
+        user: &str,
+        scid: &str,
+        changes: &mut Vec<Change>,
+    ) -> bool {
         let at = now_ms();
         let changed = {
             let mut state = self.state();
-            let key = match person_key(&state, &contact) {
+            let key = match person_key(&state, contact) {
                 Some(key) => key,
-                None => self.person_for(&mut state, user, &mut changes),
+                None => self.person_for(&mut state, user, changes),
             };
             match state.people.get_mut(&key) {
                 Some(person) if person.verified_scid.as_deref() != Some(scid) => {
@@ -242,15 +262,9 @@ impl Store {
             }
         };
         if changed {
-            self.verification_notice(&contact, None, None, true, at, &mut changes);
+            self.verification_notice(contact, None, None, true, at, changes);
         }
-        drop(agent);
-        let moved = presented.is_some();
-        self.record(changes);
-        if moved {
-            self.want_sync();
-        }
-        Ok(changed)
+        changed
     }
 
     /// Clears [`Person::verified_scid`] of `user`, with an account-level
@@ -260,9 +274,19 @@ impl Store {
         let contact = normalized_uri(user).into_owned();
         let agent = self.agent.lock().await;
         let mut changes = Vec::new();
+        let changed = self.clear_person_verified(&contact, &mut changes);
+        drop(agent);
+        self.record(changes);
+        changed
+    }
+
+    /// Clears [`Person::verified_scid`] of `contact` (normalized), with
+    /// the notice: the records' half of [`Store::unverify_person`].
+    /// Returns whether it was set.
+    fn clear_person_verified(&self, contact: &str, changes: &mut Vec<Change>) -> bool {
         let changed = {
             let mut state = self.state();
-            let key = person_key(&state, &contact);
+            let key = person_key(&state, contact);
             match key.clone().and_then(|key| state.people.get_mut(&key)) {
                 Some(person) if person.verified_scid.is_some() => {
                     person.verified_scid = None;
@@ -275,10 +299,8 @@ impl Store {
         };
         if changed {
             let at = now_ms();
-            self.verification_notice(&contact, None, None, false, at, &mut changes);
+            self.verification_notice(contact, None, None, false, at, changes);
         }
-        drop(agent);
-        self.record(changes);
         changed
     }
 
@@ -311,6 +333,108 @@ impl Store {
     /// [`Store::verify_client`] (`verified`) or [`Store::unverify_client`].
     async fn set_client_verified(&self, client: &str, verified: bool) -> Result<bool, ActionError> {
         let agent = self.agent.lock().await;
+        let mut changes = Vec::new();
+        let changed = self.mark_client_verified(client, verified, &mut changes)?;
+        drop(agent);
+        self.record(changes);
+        Ok(changed)
+    }
+
+    /// Verifies or unverifies contact `user` and their devices as one
+    /// write asks (`asked`), each confirmation checked against what a
+    /// front end shows now ([`crate::identity_view::view`]) under the
+    /// agent's lock, so that nothing can move between the check and the
+    /// write: the store's half of draft-atwood-jmap-chat-00 §Verifying a
+    /// Contact (bead mimid-7n7n.10.9). Either every part is done or none
+    /// is.
+    ///
+    /// - Verifying the person needs a code that covers them, and the code
+    ///   shown equal octet for octet to its display form now. When the
+    ///   code is over an SCID they presented against their pin, that SCID
+    ///   is accepted first, as [`Store::verify_person`] does (decision
+    ///   mimid-1wgh.210), and their devices are bound again before this
+    ///   returns, so a view computed after it shows their trust now.
+    /// - Unverifying the person clears [`Person::verified_scid`]; it does
+    ///   not undo an accept.
+    /// - Verifying a device needs it to be one of the person's devices
+    ///   now, with a fingerprint, and the fingerprint shown equal octet
+    ///   for octet to its display form.
+    ///
+    /// Each change stores its notice, as the actions it shares code with
+    /// do.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NotVerified`] with every [`Refusal`] found;
+    /// [`ActionError::OwnIdentity`] for the user; those of
+    /// [`Store::accept_identity`].
+    pub async fn apply_verification(
+        &self,
+        user: &str,
+        asked: &Verification,
+    ) -> Result<(), ActionError> {
+        let contact = normalized_uri(user).into_owned();
+        if contact == normalized_uri(&self.user) {
+            return Err(ActionError::OwnIdentity);
+        }
+        let mut agent = self.agent.lock().await;
+        let mut changes = Vec::new();
+        self.refresh_identities(&agent, &mut changes);
+        let now = {
+            let state = self.state();
+            crate::identity_view::view(&state, user)
+        };
+        let refused = refusals(&now, asked);
+        if !refused.is_empty() {
+            drop(agent);
+            self.record(changes);
+            return Err(ActionError::NotVerified(refused));
+        }
+        let mut accepted = false;
+        match (&asked.person, &now.code) {
+            (Some(Confirm::Verify { .. }), Some(code)) => {
+                if let Some(scid) = code.scid.as_deref() {
+                    if code.presented {
+                        let answer = agent.accept_identity(user, Some(scid))?;
+                        self.after_accept(&answer, &mut changes);
+                        accepted = true;
+                    }
+                    self.mark_person_verified(&contact, user, scid, &mut changes);
+                }
+            }
+            (Some(Confirm::Unverify), _) => {
+                self.clear_person_verified(&contact, &mut changes);
+            }
+            _ => {}
+        }
+        for (client, confirm) in &asked.devices {
+            let verified = matches!(confirm, Confirm::Verify { .. });
+            self.mark_client_verified(client, verified, &mut changes)?;
+        }
+        if accepted {
+            // The devices' bindings moved with the pin
+            // (`Agent::binding_generation`).
+            self.refresh_dids(&agent, None, &mut changes);
+            self.refresh_clients(&agent, &mut changes);
+            self.refresh_identities(&agent, &mut changes);
+        }
+        drop(agent);
+        self.record(changes);
+        if accepted {
+            self.want_sync();
+        }
+        Ok(())
+    }
+
+    /// The records' half of [`Store::set_client_verified`]: sets or
+    /// clears device `client`'s `verifiedAt`, with the notice for a
+    /// contact's device. Returns whether it changed.
+    fn mark_client_verified(
+        &self,
+        client: &str,
+        verified: bool,
+        changes: &mut Vec<Change>,
+    ) -> Result<bool, ActionError> {
         let at = now_ms();
         let (user, group) = {
             let mut state = self.state();
@@ -332,19 +456,10 @@ impl Store {
             let group = fingerprint.get(..5).unwrap_or(&fingerprint).to_owned();
             (record.user.clone(), group)
         };
-        let mut changes = vec![Change::ClientChanged(client.to_owned())];
+        changes.push(Change::ClientChanged(client.to_owned()));
         if user != normalized_uri(&self.user) {
-            self.verification_notice(
-                &user,
-                Some(client),
-                Some(&group),
-                verified,
-                at,
-                &mut changes,
-            );
+            self.verification_notice(&user, Some(client), Some(&group), verified, at, changes);
         }
-        drop(agent);
-        self.record(changes);
         Ok(true)
     }
 
@@ -425,6 +540,87 @@ impl Store {
     }
 }
 
+/// What one write asks of a person or a device
+/// ([`Store::apply_verification`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Confirm {
+    /// Verify it: the user was shown `shown`, the comparison code or the
+    /// fingerprint in its display form, and confirmed it.
+    Verify {
+        /// What the user was shown.
+        shown: String,
+    },
+    /// Withdraw the verification.
+    Unverify,
+}
+
+/// One write's verifications of a person and their devices
+/// ([`Store::apply_verification`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Verification {
+    /// What is asked of the person, if anything.
+    pub person: Option<Confirm>,
+    /// What is asked of each device, by Client key.
+    pub devices: Vec<(Key, Confirm)>,
+}
+
+/// Why [`Store::apply_verification`] refused; draft-atwood-jmap-chat-00
+/// §Verifying a Contact names each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The person has no comparison code.
+    NoCode,
+    /// The code shown is not the code now.
+    CodeNotShown,
+    /// The code covers only the user, so it verifies nothing about the
+    /// person.
+    OwnerOnly,
+    /// No device of the person's now has this key.
+    NoSuchDevice(Key),
+    /// The device has no fingerprint to compare.
+    NoFingerprint(Key),
+    /// The fingerprint shown is not the device's.
+    FingerprintNotShown(Key),
+}
+
+/// What [`Store::apply_verification`] refuses of `asked` against `now`,
+/// in the order draft-atwood-jmap-chat-00 §Verifying a Contact gives
+/// them: no code, the echo, then a code covering only the owner.
+fn refusals(now: &crate::identity_view::View, asked: &Verification) -> Vec<Refusal> {
+    use crate::identity_view::Covers;
+    let mut refused = Vec::new();
+    if let Some(Confirm::Verify { shown }) = &asked.person {
+        match &now.code {
+            None => refused.push(Refusal::NoCode),
+            Some(code) if code.display.as_bytes() != shown.as_bytes() => {
+                refused.push(Refusal::CodeNotShown);
+            }
+            Some(code) if code.covers == Covers::Owner => refused.push(Refusal::OwnerOnly),
+            Some(_) => {}
+        }
+    }
+    let devices = now.devices.as_deref().unwrap_or_default();
+    for (client, confirm) in &asked.devices {
+        let Some(device) = devices.iter().find(|d| d.shown.client.key == *client) else {
+            refused.push(Refusal::NoSuchDevice(client.clone()));
+            continue;
+        };
+        if let Confirm::Verify { shown } = confirm {
+            match &device.fingerprint {
+                None => refused.push(Refusal::NoFingerprint(client.clone())),
+                Some(fp) if fp.as_bytes() != shown.as_bytes() => {
+                    refused.push(Refusal::FingerprintNotShown(client.clone()));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    refused
+}
+
 /// The key of the person whose user URI is `user` in RFC 3986 normal form.
 fn person_key(state: &State, user: &str) -> Option<Key> {
     if let Some(key) = state.person_of_user(user) {
@@ -474,4 +670,130 @@ pub(crate) fn snapshot(
         .any(|c| c.user == user && c.verified_at.is_some());
     let trust = SenderTrust::of(binding, device_verified, verified_scid, any_device);
     (Some(client), Some(trust))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity_view::{Scids, view};
+
+    const ME: &str = "mimi://a.example/u/me";
+    const BOB: &str = "mimi://a.example/u/bob";
+    /// 46 base58btc characters, as `user_half` takes an SCID.
+    const SCID: &str = "QmTestScidQmTestScidQmTestScidQmTestScidQmTest";
+
+    /// A Client of bob's, without a fingerprint when `fingerprint` is
+    /// `None`, gone from every room when `left`.
+    fn client(key: &str, fingerprint: Option<&str>, left: bool) -> crate::record::Client {
+        serde_json::from_value(serde_json::json!({
+            "key": key,
+            "user": BOB,
+            "signatureKey": "00",
+            "fingerprint": fingerprint,
+            "binding": SenderBinding::Basic,
+            "firstSeen": 1_700_000_000_000_u64,
+            "lastSeen": 1_700_000_000_000_u64,
+            "leftAt": left.then_some(1_700_000_100_000_u64),
+        }))
+        .unwrap()
+    }
+
+    fn state(scids: Option<Scids>) -> State {
+        let mut state = State::new(ME);
+        let person: Person = serde_json::from_value(serde_json::json!({
+            "key": "p1", "user": BOB, "firstSeen": 0,
+        }))
+        .unwrap();
+        state.people.insert("p1".into(), person);
+        state.reindex();
+        let fingerprint = "123456789012345678901234567890";
+        for c in [
+            client("printed", Some(fingerprint), false),
+            client("bare", None, false),
+            client("gone", Some(fingerprint), true),
+        ] {
+            state.clients.insert(c.key.clone(), c);
+        }
+        if let Some(scids) = scids {
+            state.identities.people.insert(BOB.to_owned(), scids);
+        }
+        state
+    }
+
+    fn verify(shown: &str) -> Confirm {
+        Confirm::Verify {
+            shown: shown.to_owned(),
+        }
+    }
+
+    /// Each reason of draft-atwood-jmap-chat-00 §Verifying a Contact, from
+    /// the records alone: no code; a device with no fingerprint; one that
+    /// left every room, which is no longer one of the person's devices;
+    /// a fingerprint shown without its spaces, which is not its display
+    /// form octet for octet.
+    #[test]
+    fn each_refusal_is_found_from_the_records() {
+        let now = view(&state(None), BOB);
+        assert!(now.code.is_none());
+        let asked = Verification {
+            person: Some(verify("12345")),
+            devices: vec![
+                ("bare".into(), verify("")),
+                ("gone".into(), verify("12345 67890 12345 67890 12345 67890")),
+                ("printed".into(), verify("123456789012345678901234567890")),
+                ("absent".into(), Confirm::Unverify),
+            ],
+        };
+        assert_eq!(
+            refusals(&now, &asked),
+            [
+                Refusal::NoCode,
+                Refusal::NoFingerprint("bare".into()),
+                Refusal::NoSuchDevice("gone".into()),
+                Refusal::FingerprintNotShown("printed".into()),
+                Refusal::NoSuchDevice("absent".into()),
+            ]
+        );
+        // The display form passes, and so does withdrawing a device's.
+        let asked = Verification {
+            person: None,
+            devices: vec![
+                (
+                    "printed".into(),
+                    verify("12345 67890 12345 67890 12345 67890"),
+                ),
+                ("bare".into(), Confirm::Unverify),
+            ],
+        };
+        assert_eq!(refusals(&now, &asked), []);
+    }
+
+    /// A code over bob's SCID: other digits are refused, the code itself
+    /// is not; and a code covering only the user is refused as such.
+    #[test]
+    fn the_echo_must_be_the_code_now_and_cover_the_person() {
+        let scids = Scids {
+            pinned: Some(SCID.to_owned()),
+            presented: None,
+        };
+        let now = view(&state(Some(scids)), BOB);
+        let code = now.code.clone().expect("a code over bob's SCID");
+        let ask = |shown: &str| Verification {
+            person: Some(verify(shown)),
+            devices: Vec::new(),
+        };
+        assert_eq!(refusals(&now, &ask(&code.display)), []);
+        assert_eq!(
+            refusals(&now, &ask(&code.display.replace(' ', ""))),
+            [Refusal::CodeNotShown]
+        );
+        // The user has an SCID, bob none: the user's half, covering only
+        // the user.
+        let mut mine = state(None);
+        mine.identities.own_scid = Some(SCID.to_owned());
+        let now = view(&mine, BOB);
+        let code = now.code.clone().expect("the user's half");
+        assert_eq!(code.covers, crate::identity_view::Covers::Owner);
+        assert_eq!(refusals(&now, &ask(&code.display)), [Refusal::OwnerOnly]);
+    }
 }

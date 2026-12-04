@@ -360,48 +360,63 @@ pub(crate) struct Endpoint {
 pub(crate) struct Jmap {
     pub(crate) chat: Arc<AgentChat>,
     pub(crate) dispatcher: Dispatcher<Id>,
-    /// The Session, `state` included.
+    /// The Session as it starts, without the account's `systemChatId`
+    /// and `ownIdentity`, which [`Jmap::current`] adds.
     pub(crate) session: Value,
-    pub(crate) session_state: String,
     /// What a request may name in `using` ([`allowed_capabilities`]).
     pub(crate) capabilities: Vec<&'static str>,
 }
 
 impl Jmap {
     /// The Session as it is now, and its state: [`Jmap::session`] with
-    /// the account's `systemChatId` while there is a system Chat
-    /// ([`with_system_chat`]).
+    /// the account's `systemChatId` while there is a system Chat and its
+    /// `ownIdentity` ([`with_account`]).
     pub(crate) fn current(&self) -> (Value, String) {
-        match self.chat.system_chat_id() {
-            None => (self.session.clone(), self.session_state.clone()),
-            Some(id) => with_system_chat(&self.session, self.chat.account_id(), &id),
-        }
+        with_account(
+            &self.session,
+            self.chat.account_id(),
+            self.chat.system_chat_id().as_ref(),
+            &self.chat.own_identity(),
+        )
     }
 }
 
-/// `session` with `systemChatId` `id` in account `account`'s chat
-/// capability (draft-atwood-jmap-chat-00 §Account-Level Capability
-/// Object; bead mimid-7n7n.28), and the state of the result, computed as
-/// [`session`] computes it. The system Chat is made at the first notice
-/// and may be destroyed and made again under a new id, so the Session
-/// moves with it: a client sees a new `sessionState` and fetches it
-/// again (RFC 8620 §2).
+/// `session` with account `account`'s chat capability brought up to
+/// date, and the state of the result, computed as [`session`] computes
+/// it:
+///
+/// - `systemChatId` `system`, when there is a system Chat
+///   (draft-atwood-jmap-chat-00 §Account-Level Capability Object; bead
+///   mimid-7n7n.28). The system Chat is made at the first notice and may
+///   be destroyed and made again under a new id;
+/// - `ownIdentity` `own` (§OwnIdentity; bead mimid-7n7n.10.9): the
+///   user's own half of a comparison code and their devices, which move
+///   when the user's identity or devices do.
+///
+/// So the Session moves with either: a client sees a new `sessionState`
+/// and fetches it again (RFC 8620 §2).
 ///
 /// The capability goes through crate-jmap's `ChatCapability`, whose
-/// typed `system_chat_id` writes the field. [`session`] built the
-/// capability from that type, so it decodes again; if it did not, the
-/// Session goes out without the id rather than with a hand-written one.
-pub(crate) fn with_system_chat(session: &Value, account: &Id, id: &Id) -> (Value, String) {
+/// typed fields write both. [`session`] built the capability from that
+/// type, so it decodes again; if it did not, the Session goes out
+/// without them rather than with hand-written ones.
+pub(crate) fn with_account(
+    session: &Value,
+    account: &Id,
+    system: Option<&Id>,
+    own: &Value,
+) -> (Value, String) {
     let mut session = session.clone();
     if let Some(object) = session.as_object_mut() {
         object.remove("state");
     }
     let account: &str = account.as_ref();
     let slot = &mut session["accounts"][account]["accountCapabilities"][CHAT_CAPABILITY];
-    // ChatCapability is #[non_exhaustive]: decoded through serde
-    // (AGENTS.md), then its public field set.
+    // ChatCapability and OwnIdentity are #[non_exhaustive]: decoded
+    // through serde (AGENTS.md), then the public fields set.
     if let Ok(mut chat) = serde_json::from_value::<jmap_chat_types::ChatCapability>(slot.clone()) {
-        chat.system_chat_id = Some(id.clone());
+        chat.system_chat_id = system.cloned();
+        chat.own_identity = serde_json::from_value(own.clone()).ok();
         if let Ok(value) = serde_json::to_value(&chat) {
             *slot = value;
         }

@@ -174,14 +174,34 @@ fn normalized(snapshot: &Snapshot, account: &str) -> Value {
     for (i, id) in snapshot["ChatBan"].keys().enumerate() {
         names.insert(id.clone(), format!("ban {i}"));
     }
+    // A device's id and fingerprint come from its key, which each run
+    // makes anew (draft-atwood-jmap-chat-00 §ChatContactDevice).
+    for contact in snapshot["ChatContact"].values() {
+        if let Some(devices) = contact["devices"].as_object() {
+            for (i, id) in devices.keys().enumerate() {
+                names.insert(
+                    id.clone(),
+                    format!("device {} {i}", contact["identity"].as_str().unwrap()),
+                );
+            }
+        }
+    }
     fn walk(value: &Value, names: &BTreeMap<String, String>) -> Value {
         match value {
             Value::String(s) if names.contains_key(s) => json!(names[s]),
             Value::String(s) if parse_utc_date(s).is_some() => json!("<date>"),
             Value::Array(a) => Value::Array(a.iter().map(|v| walk(v, names)).collect()),
-            Value::Object(o) => {
-                Value::Object(o.iter().map(|(k, v)| (k.clone(), walk(v, names))).collect())
-            }
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .map(|(k, v)| match k.as_str() {
+                        "fingerprint" => (k.clone(), json!("<fingerprint>")),
+                        _ => (
+                            names.get(k).cloned().unwrap_or_else(|| k.clone()),
+                            walk(v, names),
+                        ),
+                    })
+                    .collect(),
+            ),
             v => v.clone(),
         }
     }

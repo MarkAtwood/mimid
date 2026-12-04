@@ -403,6 +403,7 @@ impl Render<'_> {
         let mut value = object(serde_json::to_value(jmap).map_err(|e| e.to_string())?);
         value.extend(shown_content(message));
         value.extend(expiry_props(message));
+        value.extend(crate::trust::sender_props(message));
         value.insert("reactions".to_owned(), self.reactions(message));
         if let on_behalf_of @ Value::Object(_) = Self::on_behalf_of(message) {
             value.insert(ON_BEHALF_OF.to_owned(), on_behalf_of);
@@ -475,6 +476,7 @@ impl Render<'_> {
             "didChangedAt".to_owned(),
             json!(person.did_changed_at.map(utc_date)),
         );
+        value.extend(crate::trust::contact_props(self.state, person));
         Ok(object(normal::<ChatContact>(Value::Object(value))?))
     }
 
@@ -548,6 +550,7 @@ impl Render<'_> {
         let mut value = object(serde_json::to_value(jmap).map_err(|e| e.to_string())?);
         value.extend(message_content(message));
         value.extend(expiry_props(message));
+        value.extend(crate::trust::sender_props(message));
         value.insert("reactions".to_owned(), self.reactions(message));
         if let on_behalf_of @ Value::Object(_) = Self::on_behalf_of(message) {
             value.insert(ON_BEHALF_OF.to_owned(), on_behalf_of);

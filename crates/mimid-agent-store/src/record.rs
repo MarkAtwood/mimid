@@ -1212,6 +1212,16 @@ pub struct Client {
     /// new record, unverified. Local to this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_at: Option<u64>,
+    /// When a refresh first found its key a leaf of no room this device
+    /// is in, in milliseconds; `None` while it is one. A front end lists
+    /// only the devices without it as a person's devices now
+    /// ([`crate::identity_view`]; draft-atwood-jmap-chat-00
+    /// §ChatContact `devices`: "A device that leaves every Chat shared
+    /// with the owner is removed"; decision mimid-1wgh.283). A record
+    /// from before it was kept reads as a leaf until the next refresh.
+    /// INVENTED, NOT FROM SPEC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_at: Option<u64>,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,

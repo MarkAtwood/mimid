@@ -138,6 +138,7 @@ fn state() -> State {
             first_seen: 1_700_000_000_000,
             last_seen: 1_700_000_000_100,
             verified_at: None,
+            left_at: Some(1_700_000_000_200),
             ext: BTreeMap::from([("irc".to_owned(), json!({"n": 1}))]),
         },
     );

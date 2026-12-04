@@ -122,10 +122,21 @@ fn empty(value: &Value) -> bool {
 /// `blocked` drops the sender's messages on receive (bead
 /// mimid-1wgh.155) and suppresses their pushes through crate-jmap's
 /// `is_contact_blocked`; `displayName` is the record's. `identity` is
-/// the MIMI user URI the record is for.
+/// the MIMI user URI the record is for. `verified` with
+/// `verifiedComparisonCode`, and a device's `verified` with its
+/// `verifiedFingerprint` under `devices`, are the store's verifications
+/// (draft-atwood-jmap-chat-00 §Verifying a Contact; bead
+/// mimid-7n7n.10.9).
 pub(crate) const CHAT_CONTACT: Writable = Writable {
     type_name: "ChatContact",
-    implemented: &["identity", "displayName", "blocked"],
+    implemented: &[
+        "identity",
+        "displayName",
+        "blocked",
+        "verified",
+        "verifiedComparisonCode",
+        "devices",
+    ],
     kept: &[],
     refused: &[],
 };

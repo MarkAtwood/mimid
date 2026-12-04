@@ -25,9 +25,9 @@
 //!
 //! | Record | JMAP object | Properties the store owns |
 //! |---|---|---|
-//! | Person | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt` |
+//! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `roomId` (made only), `members` (a group Chat), `messageExpirySeconds` |
-//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll` |
+//! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`; `senderDeviceId`, `senderTrust` (made only: the snapshot at arrival) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
 //! | Read position | ReadPosition | `chatId` (made only), `lastReadMessageId`, `lastReadAt`; destroyed when the record is gone |
@@ -36,17 +36,21 @@
 //! deleted with its messages and bans) destroys its object, if there is
 //! one; a message deleted at its expiry is hard-deleted
 //! (`ChatMessageLifecycle::expire_message`). Invites have no projection:
-//! JMAP Chat has no object for an invite. Nor do Client records (a
-//! person's devices and their trust) yet: their changes are skipped until
-//! the properties of bead mimid-7n7n.10.9 exist, and a notice's text is
-//! what a JMAP user learns of them (see `notice_hint`). A read position
+//! JMAP Chat has no object for an invite. A Client record (a device) is
+//! no object of its own either: a change of one is a change of its
+//! person's ChatContact, whose `devices` and `trust` show it, or, for the
+//! user's own, of the Session's `ownIdentity`, which is computed when the
+//! Session is (bead mimid-7n7n.10.9). A read position
 //! another front end moved (IRC's `MARKREAD`,
 //! docs/design/agent-frontends.md §7.34) is the ReadPosition of the same
 //! key, made if there is none.
 //!
 //! An identity-trust notice's `body` is the store's text and then a
-//! paragraph naming the IRC line that acts on it (`notice_hint`), since
-//! JMAP Chat cannot yet (docs/design/identity-trust.md §6.2).
+//! paragraph naming the system Chat line that acts on it (`notice_hint`):
+//! a client can verify through `ChatContact/set`, but accepting a changed
+//! identity without verifying it has no property
+//! (draft-atwood-jmap-chat-00 §Verifying a Contact), and a client that
+//! shows nothing of the identity properties has only the notice.
 //!
 //! # Limitations
 //!
@@ -246,7 +250,21 @@ fn delivery_json(message: &record::Message) -> Map<String, Value> {
 /// `ChatContact/set` into the record; the record is also changed by the
 /// user's other devices through the self room (docs/design/self-room.md
 /// §5.3; bead mimid-7n7n.23.7), so they are written back from it.
-const CONTACT_PROJECTED: [&str; 5] = ["did", "didChangedAt", "reachable", "displayName", "blocked"];
+///
+/// The identity properties (bead mimid-7n7n.10.9; [`crate::trust`]) are
+/// the store's too, `verified` among them, which is written apart
+/// ([`JmapExt::write_contact`]).
+const CONTACT_PROJECTED: [&str; 9] = [
+    "did",
+    "didChangedAt",
+    "reachable",
+    "displayName",
+    "blocked",
+    "comparisonCode",
+    "comparisonCodeCovers",
+    "trust",
+    "devices",
+];
 
 /// The ReadPosition properties the store owns after it is made.
 const POSITION: [&str; 2] = ["lastReadMessageId", "lastReadAt"];
@@ -518,10 +536,23 @@ impl JmapExt {
                 Change::BanChanged(key) | Change::BanLifted(key) => bans.changed(key),
                 Change::ReadPositionMoved(key) => positions.changed(key),
                 Change::ReadPositionForgotten(key) => gone.push((ReadPosition::TYPE_NAME, key)),
-                // Client records have none yet: JMAP Chat has no object or
-                // property for a contact's devices until bead
-                // mimid-7n7n.10.9 (docs/design/identity-trust.md §6.2).
-                Change::ClientAdded(_) | Change::ClientChanged(_) | Change::ClientForgotten(_) => {}
+                // A device is its person's ChatContact's `devices` and
+                // `trust` (bead mimid-7n7n.10.9). The user's own are the
+                // Session's `ownIdentity`, computed when the Session is;
+                // one forgotten went with its person.
+                Change::ClientAdded(key) | Change::ClientChanged(key) => {
+                    let person = {
+                        let state = store.state();
+                        state
+                            .clients
+                            .get(&key)
+                            .and_then(|c| state.person_of_user(&c.user).cloned())
+                    };
+                    if let Some(person) = person {
+                        people.changed(person);
+                    }
+                }
+                Change::ClientForgotten(_) => {}
                 // Invites have no projection; Change is #[non_exhaustive].
                 _ => {}
             }
@@ -681,13 +712,16 @@ impl JmapExt {
         };
         let id = Id::from(key);
         let existing = self.stored::<ChatContact>(&id).await?;
-        let projected = json!({
+        let mut projected = json!({
             "did": person.did,
             "didChangedAt": person.did_changed_at.map(utc_date),
             "reachable": crate::render::reachable(&person),
             "displayName": person.display_name,
             "blocked": person.blocked,
         });
+        if let Value::Object(map) = &mut projected {
+            map.extend(crate::trust::contact_props(&store.state(), &person));
+        }
         match existing {
             None if added => {
                 let contact = self
@@ -702,19 +736,67 @@ impl JmapExt {
                     .await?;
             }
             None => {}
-            Some(contact) => {
-                let patch = patch_of(&to_json(&contact)?, &projected, &CONTACT_PROJECTED);
-                if !patch.is_empty() {
-                    self.inner
-                        .update_object::<ChatContact>(
-                            &self.account,
-                            &self.account,
-                            &id,
-                            from_json(Value::Object(patch))?,
-                        )
-                        .await?;
-                }
-            }
+            Some(contact) => self.write_contact(&id, &contact, &projected).await?,
+        }
+        Ok(())
+    }
+
+    /// Writes into ChatContact `id`, now `contact`, the [`CONTACT_PROJECTED`]
+    /// properties and `verified` of `projected` that differ.
+    ///
+    /// crate-jmap's `MemoryBackend` holds every `ChatContact` update to
+    /// draft-atwood-jmap-chat-00 §Verifying a Contact, its own included:
+    /// a `verified: true` needs the stored `comparisonCode` echoed, and
+    /// `verified` either way moves its devices' `trust` by the backend's
+    /// own model, after which any update recomputes the summary from
+    /// them. So the record's properties go first, then `verified` with
+    /// the echo of the code just written, then the record's `trust` and
+    /// `devices` again over whatever the backend made of them. The
+    /// backend's summary agrees with [`crate::trust::summary`] wherever
+    /// it gives one, so the last write stands.
+    async fn write_contact(
+        &self,
+        id: &Id,
+        contact: &ChatContact,
+        projected: &Value,
+    ) -> Result<(), SyncError> {
+        let update = |patch: Map<String, Value>| async move {
+            self.inner
+                .update_object::<ChatContact>(
+                    &self.account,
+                    &self.account,
+                    id,
+                    from_json(Value::Object(patch))?,
+                )
+                .await
+                .map_err(SyncError::from)
+        };
+        let patch = patch_of(&to_json(contact)?, projected, &CONTACT_PROJECTED);
+        if !patch.is_empty() {
+            update(patch).await?;
+        }
+        let verified = projected.get("verified").cloned().unwrap_or(json!(false));
+        if contact.verified == (verified == json!(true)) {
+            return Ok(());
+        }
+        let Some(now) = self.stored::<ChatContact>(id).await? else {
+            return Ok(());
+        };
+        let mut patch = Map::new();
+        if verified == json!(true) {
+            patch.insert(
+                "verifiedComparisonCode".to_owned(),
+                json!(now.comparison_code),
+            );
+        }
+        patch.insert("verified".to_owned(), verified);
+        update(patch).await?;
+        let Some(now) = self.stored::<ChatContact>(id).await? else {
+            return Ok(());
+        };
+        let patch = patch_of(&to_json(&now)?, projected, &["trust", "devices"]);
+        if !patch.is_empty() {
+            update(patch).await?;
         }
         Ok(())
     }
