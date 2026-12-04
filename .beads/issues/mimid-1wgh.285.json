@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.285",
+  "title": "IRC nicks: \u003clocal\u003e-\u003cregistrable label\u003e-\u003chash\u003e, the label from the Public Suffix List",
+  "description": "INVENTED, NOT FROM SPEC. Mark 2026-12-04 chose C. Today (crates/mimid-agent-irc/src/names.rs:405) a remote nick is \u003clocal\u003e-\u003cfirst DNS label\u003e, so every user of a provider on mimi.X or chat.X becomes \u003clocal\u003e-mimi, and same-named people need the collision suffix. New form: \u003clocal\u003e-\u003clabel\u003e-\u003chhhh\u003e, where \u003clabel\u003e is the DNS label just left of the domain's public suffix (the registrable domain, Public Suffix List, publicsuffix.org: bob@foo.example.com -\u003e example, jane@example.co.uk -\u003e example, mimi.reviewcommit.com -\u003e reviewcommit), falling back to the first label when the domain is itself a public suffix, an IP literal or a single label; and \u003chhhh\u003e is the existing 4-character base32 hash of the user URI, now always present. Rejected: (A) label only with the hash on collision; (B) \u003clocal\u003e-\u003chash\u003e only (unreadable, lookalike hashes). Hyphen kept as separator. Nicks already assigned are kept (the name database), so only newly seen people get the new form.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T18:20:33.308034799Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T18:20:33.688266209Z",
+  "closed_at": "2026-12-04T18:20:33.688266209Z",
+  "close_reason": "Mark 2026-12-04 chose C.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.285",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-04T18:20:33.396851705Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
