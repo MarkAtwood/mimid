@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.3",
+  "title": "A production signal after each sync round, so daemon tests can wait for 'the runner synced' (gap left by mimid-7n7n.23.15)",
+  "description": "crates/mimid-agent/tests/self_room_sync.rs alice_says: when a send is refused (epochTooOld) and the daemon's runner then reads the missing Commit, the test retries only at the next server or store-feed change; the runner consumes the agent's stream wake-ups and sync_wanted, so no test-visible signal marks 'a sync round finished'. With no other change it hangs (to the CI job bound). Add a production observable (e.g. a round counter or watch channel on Store, or the runner publishing a SyncRound change) useful beyond tests, and use it there. Per mimid-67e0's rules: an event, not a timeout.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-04T03:18:31.509559412Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-04T03:18:31.509559412Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.3",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-04T03:18:31.557347267Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
