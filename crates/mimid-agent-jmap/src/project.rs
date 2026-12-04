@@ -26,7 +26,7 @@
 //! | Record | JMAP object | Properties the store owns |
 //! |---|---|---|
 //! | Person, and the Client records of their devices | ChatContact | `identity`, `login`, `firstSeenAt`, `lastSeenAt` (made only), `did`, `didChangedAt`, `comparisonCode`, `comparisonCodeCovers`, `trust`, `verified`, `devices` ([`crate::trust`]) |
-//! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `roomId` (made only), `members` (a group Chat), `messageExpirySeconds` |
+//! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
 //! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`; `senderDeviceId`, `senderTrust` (made only: the snapshot at arrival) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |

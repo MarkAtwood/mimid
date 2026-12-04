@@ -53,7 +53,7 @@ async fn chat_of(client: &Client, store: &mimid_agent_store::Store, room: &Value
             .get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == *room)
+            .find(|c| common::bound_to(store, c, room.as_str().unwrap()))
     })
     .await
 }
@@ -124,7 +124,7 @@ async fn one_message_crosses_two_providers_hop_by_hop() {
         .create("Chat", json!({"kind": "direct", "contactId": bob_contact}))
         .await;
     let chat_id = made["id"].as_str().unwrap().to_owned();
-    let room = ac.get("Chat", Some(vec![&chat_id])).await.remove(0)["roomId"].clone();
+    let room = json!(common::room_of_chat(&alice.store, &chat_id).unwrap());
     let bob_chat = chat_of(&bc, &bob.store, &room).await;
     let bob_chat_id = bob_chat["id"].as_str().unwrap().to_owned();
 

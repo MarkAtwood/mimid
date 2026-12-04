@@ -224,7 +224,10 @@ async fn the_daemon_starts_with_the_provider_down_and_serves_local_history() {
     // the provider can't be reached (bead mimid-7n7n.28, step 2).
     let rooms = a.get("Chat", None).await;
     assert_eq!(
-        rooms.iter().filter(|c| c["roomId"].is_string()).count(),
+        rooms
+            .iter()
+            .filter(|c| common::room_of_chat(&alice.store, c["id"].as_str().unwrap()).is_some())
+            .count(),
         1,
         "{rooms:#?}"
     );

@@ -121,20 +121,30 @@ async fn post_log(daemon: &Running, log: &DidLog) -> (u16, Value) {
 /// `room` is the only conversation here, and alice's self rooms, the one
 /// kept and any left for it, are none (docs/design/self-room.md §4.1,
 /// §4.3; bead mimid-z4hm).
-async fn chat_of(client: &Client, room: &str, ready: impl Fn(&Value) -> bool) -> Value {
+async fn chat_of(
+    daemon: &Running,
+    client: &Client,
+    room: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
     // The daemon says when a Chat moves, so wait for that rather than
     // asking again on a timer.
     let mut events = client.events().await;
     loop {
         // Only Chats of a room: the system Chat, which a notice about the
-        // user's own devices in the self room makes, has no `roomId`.
+        // user's own devices in the self room makes, is bound to none.
         let chats: Vec<Value> = client
             .get("Chat", None)
             .await
             .into_iter()
-            .filter(|chat| chat["roomId"].is_string())
+            .filter(|chat| {
+                common::room_of_chat(&daemon.store, chat["id"].as_str().unwrap()).is_some()
+            })
             .collect();
-        if let Some(other) = chats.iter().find(|chat| chat["roomId"] != room) {
+        if let Some(other) = chats
+            .iter()
+            .find(|chat| !common::bound_to(&daemon.store, chat, room))
+        {
             panic!("a Chat of a room other than {room}: {other}");
         }
         if let Some(chat) = chats.into_iter().find(|chat| ready(chat)) {
@@ -186,11 +196,11 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
             json!({"kind": "group", "name": "devices", "memberIds": [alice_contact]}),
         )
         .await;
-    let room = created["roomId"].as_str().unwrap().to_owned();
+    let room = common::room_of_chat(&bob.store, created["id"].as_str().unwrap()).unwrap();
     let c1 = d1.client().await;
     let c2 = d2.client().await;
-    chat_of(&c1, &room, |_| true).await;
-    let chat2 = chat_of(&c2, &room, |_| true).await;
+    chat_of(&d1, &c1, &room, |_| true).await;
+    let chat2 = chat_of(&d2, &c2, &room, |_| true).await;
     assert!(has_member(&chat2, &c2.account), "{chat2}");
     // Both devices in alice's self room too ([self_room] is on by
     // default), as d1 sees it: the revocation below removes d2 there as
@@ -233,7 +243,7 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     assert_eq!(answer["failed"], json!([]));
 
     // d2, still running, finds itself out of the room.
-    chat_of(&c2, &room, |chat| !has_member(chat, &c2.account)).await;
+    chat_of(&d2, &c2, &room, |chat| !has_member(chat, &c2.account)).await;
 
     // The same log again changes nothing.
     let (status, answer) = post_log(&d1, &v2).await;

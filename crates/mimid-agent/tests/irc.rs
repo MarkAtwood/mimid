@@ -1240,7 +1240,7 @@ async fn a_room_left_and_joined_again_is_shown_again() {
     let chats = jmap.get("Chat", None).await;
     let chat = chats
         .iter()
-        .find(|c| c["roomId"] == json!(uri))
+        .find(|c| common::bound_to(&bob.store, c, &uri))
         .unwrap_or_else(|| panic!("a Chat for {uri} in {chats:#?}"));
     assert_eq!(
         chat["members"].as_array().map(Vec::len),

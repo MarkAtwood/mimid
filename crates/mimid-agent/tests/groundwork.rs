@@ -391,7 +391,8 @@ async fn direct_chats_over_jmap() {
     let chat = alice.get("Chat", Some(vec![&id])).await;
     assert_eq!(chat[0]["kind"], json!("direct"));
     assert_eq!(chat[0]["contactId"], bob_contact);
-    assert!(chat[0]["roomId"].as_str().unwrap().starts_with("mimi://"));
+    let room = common::room_of_chat(&p.alice.store, &id).expect("bound to a room");
+    assert!(room.starts_with("mimi://"), "{room}");
     let again = alice
         .call(
             "Chat/set",
@@ -406,7 +407,7 @@ async fn direct_chats_over_jmap() {
         bob.get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == chat[0]["roomId"])
+            .find(|c| common::bound_to(&p.bob.store, c, &room))
     })
     .await;
     assert_eq!(seen["kind"], json!("direct"));
@@ -446,12 +447,12 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
         .as_str()
         .unwrap()
         .to_owned();
-    let room = alice.get("Chat", Some(vec![&id])).await[0]["roomId"].clone();
+    let room = common::room_of_chat(&p.alice.store, &id).unwrap();
     let bob_id = common::until_probe("bob's Chat of the room", &p.bob.store, || async {
         bob.get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == room)
+            .find(|c| common::bound_to(&p.bob.store, c, &room))
             .map(|chat| chat["id"].as_str().unwrap().to_owned())
     })
     .await;
@@ -468,7 +469,7 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
             &p.alice.store,
             || async {
                 for chat in alice.get("Chat", None).await {
-                    if chat["roomId"] == room
+                    if common::bound_to(&p.alice.store, &chat, &room)
                         && let Some(id) = chat["id"].as_str()
                         && alice
                             .messages(id)
@@ -526,7 +527,7 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
             .get("Chat", None)
             .await
             .iter()
-            .all(|c| c["roomId"] != room),
+            .all(|c| !common::bound_to(&p.alice.store, c, &room)),
         "hidden"
     );
     assert!(
@@ -537,7 +538,7 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
             .await
             .rooms()
             .iter()
-            .any(|r| r.uri == room.as_str().unwrap()
+            .any(|r| r.uri == room
                 && r.status == mimid_agent_core::RoomStatus::Active),
         "not left"
     );

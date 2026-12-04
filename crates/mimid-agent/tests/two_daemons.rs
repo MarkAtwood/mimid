@@ -158,15 +158,19 @@ async fn two_daemons_chat_over_http() {
         )
         .await;
     let chat_a = created["id"].as_str().unwrap().to_owned();
-    let room = created["roomId"].as_str().unwrap().to_owned();
-    assert!(room.starts_with("mimi://a.example/r/"), "{created}");
+    assert!(created.get("roomId").is_none(), "{created}");
+    let room = common::room_of_chat(&alice.store, &chat_a).unwrap();
+    assert!(room.starts_with("mimi://a.example/r/"), "{room}");
 
     // bob's daemon joins at its next sync, and his client hears of it.
     b_events.until_changed("Chat").await;
     let chats = b.get("Chat", None).await;
     assert_eq!(chats.len(), 1, "{chats:?}");
     let chat_b = chats[0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(chats[0]["roomId"], json!(room));
+    assert_eq!(
+        common::room_of_chat(&bob.store, &chat_b),
+        Some(room.clone())
+    );
     assert_eq!(chats[0]["name"], json!("planning"));
 
     // alice listens too, then posts.

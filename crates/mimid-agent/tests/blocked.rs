@@ -38,7 +38,7 @@ async fn chat_of(client: &Client, store: &mimid_agent_store::Store, room: &Value
             .get("Chat", None)
             .await
             .into_iter()
-            .find(|c| c["roomId"] == *room)
+            .find(|c| common::bound_to(store, c, room.as_str().unwrap()))
     })
     .await
 }
@@ -77,7 +77,7 @@ async fn a_block_is_a_record_that_survives_a_restart() {
         )
         .await;
     let bob_chat = made["id"].as_str().unwrap().to_owned();
-    let room = bc.get("Chat", Some(vec![&bob_chat])).await.remove(0)["roomId"].clone();
+    let room = json!(common::room_of_chat(&bob.store, &bob_chat).unwrap());
     const BEFORE: &str = "before the block";
     bc.create(
         "Message",

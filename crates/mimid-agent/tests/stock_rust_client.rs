@@ -15,8 +15,8 @@
 //!
 //! Oracles: draft-atwood-jmap-chat-00 for the objects (a received
 //! Message's `senderId` is a ChatContact whose `identity` is the sender's
-//! user URI, an owner-composed one's is the accountId), draft-atwood-jmap-chat-mimi-00
-//! §Chat.roomId for the room both Chats name, and RFC 8620 §7.3 for the
+//! user URI, an owner-composed one's is the accountId), each store's
+//! record of the room both Chats are bound to, and RFC 8620 §7.3 for the
 //! StateChange events. Each side must read exactly the text the other
 //! posted.
 
@@ -385,10 +385,7 @@ async fn stock_rust_client_chats_through_two_daemons() {
     assert_eq!(chats.len(), 1);
     assert_eq!(chats[0].kind, ChatKind::Group);
     assert_eq!(chats[0].name.as_deref(), Some("planning"));
-    let room = chats[0].extra["roomId"]
-        .as_str()
-        .expect("a roomId")
-        .to_owned();
+    let room = common::room_of_chat(&alice.store, chat_a.as_ref()).expect("bound to a room");
     assert!(room.starts_with("mimi://a.example/r/"), "{room}");
 
     // bob's daemon joins at its next sync; his client hears of it.
@@ -396,7 +393,10 @@ async fn stock_rust_client_chats_through_two_daemons() {
     let chats = b.chat.chat_get(None, None).await.expect("Chat/get").list;
     assert_eq!(chats.len(), 1, "{chats:?}");
     let chat_b = chats[0].id.clone();
-    assert_eq!(chats[0].extra["roomId"].as_str(), Some(room.as_str()));
+    assert_eq!(
+        common::room_of_chat(&bob.store, chat_b.as_ref()),
+        Some(room.clone())
+    );
     assert_eq!(chats[0].name.as_deref(), Some("planning"));
 
     // alice posts; bob reads it with her as sender.

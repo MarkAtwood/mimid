@@ -19,9 +19,12 @@
 //!
 //! # Mapping
 //!
-//! - **Chat**: one per MIMI room, kind `"group"`, with the room URI in
-//!   `roomId` (draft-atwood-jmap-chat-mimi-00 §Chat.roomId) and the room's
-//!   `room_name` as `name`. `Chat/set` create of a group Chat hosts a room
+//! - **Chat**: one per MIMI room, kind `"group"`, its id the key of the
+//!   room's record, which is how this front end records which room a
+//!   Chat is bound to (draft-atwood-jmap-chat-mimi-00 §Conventions and
+//!   Definitions leaves that to the converting party; there is no
+//!   `roomId`, which jmap-chat-spec ff79fbd cut; [`AgentChat::room_of_chat`]),
+//!   and the room's `room_name` as `name`. `Chat/set` create of a group Chat hosts a room
 //!   named by the Chat's `name` and invites the members of `memberIds`; if
 //!   an invite fails the room is left and the create fails. `addMembers`
 //!   invites, `removeMembers` of another member removes that user from
@@ -282,8 +285,9 @@
 //!   hides it instead of leaving (docs/design/agent-frontends.md
 //!   §7.29); destroy of any other fixed-membership Chat, and an update
 //!   taking the owner out of one's members, is `forbidden`.
-//! - On a room-bound Chat, `name`, `description` and `avatarBlobId` are
-//!   `forbidden` (§Chat.roomId). Roles map only to "admin" and "member",
+//! - On a Chat bound to a room, `name`, `description` and `avatarBlobId`
+//!   are `forbidden`: they are MLS group state the agent does not change.
+//!   Roles map only to "admin" and "member",
 //!   the room's roles of those names (draft-atwood-jmap-chat-mimi-00
 //!   §Moderation), or in a room without one so named its one moderating
 //!   role, or its one other role that may send (decision mimid-1wgh.203
@@ -302,10 +306,10 @@
 //!   receivers (an INVENTED extension, decision mimid-1wgh.84); other
 //!   implementations keep such a Message. The `Chat/set` update of
 //!   `messageExpirySeconds` is honoured only on a room-bound Chat.
-//! - Sending attachments needs a server that stores them (its Session's
-//!   mimi capability has `assetUrl`), and receiving them one that fetches
-//!   them (`assetDownloadUrl`; draft-atwood-jmap-chat-mimi-00
-//!   §Account-Level Capability Object); otherwise a create with
+//! - Sending attachments needs a server that stores them, and receiving
+//!   them one that fetches them, as its live stream hello says
+//!   (`stores_assets`, `fetches_assets`; docs/design/binary-live-stream.md);
+//!   otherwise a create with
 //!   attachments is refused with the agent's error, and a received
 //!   attachment is left out and reported.
 //! - A received attachment whose fetch fails for a reason that may pass

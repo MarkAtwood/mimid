@@ -15,8 +15,11 @@
 //!   message ID (draft-atwood-jmap-chat-mimi-00 §Message Identifiers).
 //! - Senders: the received Message's `senderId` is a ChatContact whose
 //!   `identity` is the sender's user URI (§Senders).
-//! - The room: both Chats carry the same `roomId`, the one alice's agent
-//!   hosted; the agents' participant lists after the leave.
+//! - The room: both Chats are bound to the room alice's agent hosted, as
+//!   each store records it, and neither carries a `roomId`, which
+//!   jmap-chat-spec ff79fbd cut from draft-atwood-jmap-chat-mimi-00 (a
+//!   converting party does not say how it records the binding, §Conventions
+//!   and Definitions); the agents' participant lists after the leave.
 
 #![forbid(unsafe_code)]
 
@@ -505,12 +508,12 @@ async fn two_accounts_chat_through_jmap() {
         )
         .await;
     let chat_a = created["id"].as_str().unwrap().to_owned();
-    let room = created["roomId"].as_str().unwrap().to_owned();
-    assert!(room.starts_with("mimi://a.example/r/"), "{created}");
-    assert_eq!(
-        alice.chat.room_of_chat(&Id::from(chat_a.as_str())),
-        Some(room.clone())
-    );
+    assert!(created.get("roomId").is_none(), "{created}");
+    let room = alice
+        .chat
+        .room_of_chat(&Id::from(chat_a.as_str()))
+        .expect("the Chat is bound to a room");
+    assert!(room.starts_with("mimi://a.example/r/"), "{room}");
     {
         let agent = alice.chat.agent().lock().await;
         assert_eq!(agent.participants(&room).unwrap(), [ALICE, BOB]);
@@ -530,7 +533,11 @@ async fn two_accounts_chat_through_jmap() {
     let chats = bob.get("Chat", None).await;
     assert_eq!(chats.len(), 1, "{chats:?}");
     let chat_b = chats[0]["id"].as_str().unwrap().to_owned();
-    assert_eq!(chats[0]["roomId"], json!(room));
+    assert!(chats[0].get("roomId").is_none(), "{chats:?}");
+    assert_eq!(
+        bob.chat.room_of_chat(&Id::from(chat_b.as_str())),
+        Some(room.clone())
+    );
     assert_eq!(chats[0]["name"], json!("planning"));
     assert_eq!(chats[0]["kind"], json!("group"));
     let contacts = bob.get("ChatContact", None).await;
@@ -968,10 +975,11 @@ async fn attachments_travel_sealed_and_arrive_whole() {
         .unwrap();
     assert_eq!(kept, content);
     // bob fetched with FetchAsset, for the room.
-    let room = bob.get("Chat", None).await[0]["roomId"]
+    let chat_b = bob.get("Chat", None).await[0]["id"]
         .as_str()
         .unwrap()
         .to_owned();
+    let room = bob.chat.room_of_chat(&Id::from(chat_b.as_str())).unwrap();
     assert_eq!(*assets.fetched_rooms.lock().unwrap(), vec![room]);
 
     // Two attachments with no text; the stored octets of the second are
@@ -1320,7 +1328,10 @@ async fn a_call_room_is_not_a_chat() {
     );
     assert_eq!(
         bob.chat.store().state().rooms[&bob_call].parent.as_deref(),
-        Some(created["roomId"].as_str().unwrap()),
+        alice
+            .chat
+            .room_of_chat(&Id::from(chat_a.as_str()))
+            .as_deref(),
         "and it knows which chat the call is under"
     );
 

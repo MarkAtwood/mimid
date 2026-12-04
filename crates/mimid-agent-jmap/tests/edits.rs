@@ -322,7 +322,7 @@ async fn edits_and_retractions_reach_jmap_and_only_from_the_sender() {
         )
         .await;
     let chat_a = created["id"].as_str().unwrap().to_owned();
-    let room = created["roomId"].as_str().unwrap().to_owned();
+    let room = alice.chat.room_of_chat(&Id::from(chat_a.as_str())).unwrap();
     let mut seen = Vec::new();
     let in_room = |agent: &Agent, room: &str| {
         agent

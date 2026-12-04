@@ -243,7 +243,7 @@ async fn a_write_of_another_front_end_reaches_jmap_and_survives_a_crash() {
     let chats = bob.all("Chat").await;
     assert_eq!(chats.len(), 1, "{chats:?}");
     assert_eq!(chats[0]["id"], json!(room.key));
-    assert_eq!(chats[0]["roomId"], json!(room.uri));
+    assert!(chats[0].get("roomId").is_none(), "{chats:?}");
     assert_eq!(chats[0]["name"], json!("elsewhere"));
     let messages = bob.all("Message").await;
     assert_eq!(messages.len(), 1, "{messages:?}");

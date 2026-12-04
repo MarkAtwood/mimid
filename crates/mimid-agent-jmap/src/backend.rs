@@ -17,7 +17,7 @@ use jmap_server::{
     SetErrorType, SetObject, UTCDate,
 };
 use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::project::VTC;
@@ -31,10 +31,6 @@ use mimid_agent_store::{ActionError, ExpiryError, Store};
 
 pub use mimid_agent_store::InvitePolicy;
 pub use mimid_agent_store::sync::MAX_ATTACHMENTS_PER_MESSAGE;
-
-/// The Chat property that names its MIMI room
-/// (draft-atwood-jmap-chat-mimi-00 §Chat.roomId).
-pub(crate) const ROOM_ID: &str = "roomId";
 
 /// The change-log entries the store keeps per data type, by default: a
 /// client's `/changes` from an older state is `cannotCalculateChanges`
@@ -463,7 +459,7 @@ impl AgentChat {
         F: FnOnce(&Id) -> O + Send,
     {
         let id = self.inner.mint_id();
-        let mut value = serde_json::to_value(build(&id)).map_err(serde_failure)?;
+        let value = serde_json::to_value(build(&id)).map_err(serde_failure)?;
         if let Some(refusal) = value
             .as_object()
             .and_then(|object| crate::writable::CHAT.refusal(object))
@@ -498,7 +494,6 @@ impl AgentChat {
         if let Some(seconds) = value["messageExpirySeconds"].as_u64() {
             self.store.set_message_expiry(&room.key, Some(seconds));
         }
-        value[ROOM_ID] = json!(room.uri);
         let chat = serde_json::from_value::<O>(value).map_err(serde_failure)?;
         let chat = self.insert_shown(&id, chat).await?;
         Ok((id, chat))
@@ -540,7 +535,7 @@ impl AgentChat {
     async fn create_direct_chat<O: SetObject + Send + Sync>(
         &self,
         id: Id,
-        mut value: Value,
+        value: Value,
     ) -> Result<(Id, O), BackendSetError<MemoryError>> {
         let contact: Id = serde_json::from_value(value["contactId"].clone()).map_err(|_| {
             BackendSetError::SetError(Box::new(
@@ -579,7 +574,6 @@ impl AgentChat {
         if let Some(seconds) = value["messageExpirySeconds"].as_u64() {
             self.store.set_message_expiry(&room.key, Some(seconds));
         }
-        value[ROOM_ID] = json!(room.uri);
         let chat = serde_json::from_value::<O>(value).map_err(serde_failure)?;
         let chat = self.insert_shown(&id, chat).await?;
         Ok((id, chat))
@@ -1424,11 +1418,6 @@ fn unsupported_type(type_name: &str) -> BackendSetError<MemoryError> {
     )))
 }
 
-/// Whether `chat` is bound to a MIMI room.
-fn room_bound(chat: &Chat) -> bool {
-    chat.extra.contains_key(ROOM_ID)
-}
-
 impl JmapAccounts for AgentChat {
     type Error = MemoryError;
     type CallerCtx = Id;
@@ -1711,9 +1700,11 @@ impl ChatStore for AgentChat {
 impl ChatEvents for AgentChat {}
 
 impl ChatRestrictions for AgentChat {
-    /// draft-atwood-jmap-chat-mimi-00 §Chat.roomId: a room's name,
-    /// description and avatar are MLS group state that the agent does not
-    /// change, so a client may not set them on a room-bound Chat. Member
+    /// A room's name, description and avatar are MLS group state that
+    /// the agent does not change, so a client may not set them on a Chat
+    /// bound to a room (draft-atwood-jmap-chat-mimi-00 §Conventions and
+    /// Definitions: the Chat the converting party stores the room's
+    /// Messages in; here, the Chat whose id is a room record's key). Member
     /// roles go to the room (`update_room_chat`; decision mimid-1wgh.62).
     async fn may_update_chat(
         &self,
@@ -1728,7 +1719,7 @@ impl ChatRestrictions for AgentChat {
             .map(|k| k.split('/').next().unwrap_or(k))
             .find(|k| ROOM_STATE.contains(k));
         Ok(match refused {
-            Some(key) if room_bound(chat) => Err(set_error(
+            Some(key) if self.room_of_chat(&chat.id).is_some() => Err(set_error(
                 SetErrorType::Forbidden,
                 format!("{key} of a MIMI room cannot be changed here"),
             )

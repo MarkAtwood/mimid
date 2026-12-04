@@ -143,7 +143,7 @@ async fn jmap_ids(running: &Running, c: &Client, uri: &str) -> (String, Value) {
         c.get("Chat", None)
             .await
             .into_iter()
-            .find(|chat| chat["roomId"] == json!(uri))
+            .find(|chat| common::bound_to(&running.store, chat, uri))
     })
     .await["id"]
         .as_str()
