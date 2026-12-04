@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.326",
   "title": "Decision: opening and closing open join edits role 0 only, in one Commit with no participant list change",
   "description": "PENDING Mark. INVENTED, NOT FROM SPEC. room-policy-04 §8.1.1 (canOpenJoin on role 0 needs an entry from 0) and §3 (a roles_list update 'is not valid if it appear in the same commit as any Participant List change'). Proposed: opening adds canOpenJoin to role 0 and, if role 0 has no from-0 entry, the entry (0 -\u003e [member role]) as decision row 18; in a room whose roles_list is not mimid's default and whose role 0 has no from-0 entry the agent refuses rather than guess a target. Closing removes canOpenJoin and role 0's from-0 entry, so a closed room's role 0 is again default_roles'. Other roles are not touched. A change of both flags is one Commit carrying both AppDataUpdates and nothing else. Alternative: closing leaves the entry (harmless without canOpenJoin); rejected so that open and closed each have one encoding to test. Design: docs/design/room-catalogue.md; bead mimid-7n7n.41. §7.2.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T21:27:48.511505001Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T21:27:48.511505001Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-04T21:35:00.115144292Z",
+  "closed_at": "2026-12-04T21:35:00.115144292Z",
+  "close_reason": "Mark 2026-12-04: accepted as proposed.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.326",
