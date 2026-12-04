@@ -11,11 +11,13 @@
 //! (§5.3). [`queue`] takes this device's own changes to the self room
 //! (§5.3, §6.2). [`own_leaves`] tells the user of a leaf of their own that
 //! may not write under did:webvh (§8.1).
+//! [`snapshot`] sends the whole table to a device that
+//! joins, folds a second self room into the first, and has a device that
+//! rejoins or is switched back on take another's (§4.3, §4.5, §5.4).
 //!
 //! # Limitations
 //!
-//! - Snapshots and two self rooms are plan step 8 (bead
-//!   mimid-7n7n.23.8); read sharing, step 9 (bead mimid-7n7n.23.9).
+//! - Read sharing is plan step 9 (bead mimid-7n7n.23.9).
 
 pub mod apply;
 pub mod codec;
@@ -23,3 +25,4 @@ pub mod merge;
 pub mod own_leaves;
 pub mod queue;
 pub mod receive;
+pub mod snapshot;

@@ -81,6 +81,10 @@ pub struct State {
     /// self room, oldest first, until the agent's outbox takes them
     /// ([`crate::self_state::queue`]; bead mimid-7n7n.23.7).
     pub self_state_queue: Vec<crate::self_state::queue::QueuedSelfState>,
+    /// What this device knows of its self rooms' leaves, and the snapshot
+    /// it owes or waits for ([`crate::self_state::snapshot`]; bead
+    /// mimid-7n7n.23.8).
+    pub self_room_watch: crate::self_state::snapshot::SnapshotWatch,
     /// The indexes over the records.
     indexes: Indexes,
 }

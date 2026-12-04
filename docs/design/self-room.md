@@ -316,6 +316,14 @@ idempotent (§5), and both rooms are on the same hub, so their
 `accepted_at` values compare. Every device reaches the same state
 whichever room it saw first.
 
+Built (bead mimid-7n7n.23.8) in mimid-agent-store's
+`self_state::snapshot` and `Agent::abandon_self_room`. No Commit is sent
+to leave the other room: every device leaves it the same way. A device
+only in the other room still joins the kept one, an accepted Chat, and
+then does the same. The rest of the readings, among them that the
+snapshot goes first and the room is left only once the agent's outbox
+holds nothing for it, are decision mimid-1wgh.250 item 6.
+
 ### 4.4 Losing a device
 
 `Store::forget_device` (action.rs:1972-1986) removes the lost device's
@@ -351,6 +359,28 @@ A device whose journal gap exceeds the provider's `messageRetention`
 cannot follow the group and rejoins by external Commit
 (binary-live-stream.md §6.6). It is then a new device for this purpose,
 with one difference covered in §5.4.
+
+Built (bead mimid-7n7n.23.8) in mimid-agent-store's
+`self_state::snapshot`, with these readings (decision mimid-1wgh.250):
+
+- A new leaf is an HPKE encryption key, among the self room's leaves
+  other than this device's, that the last sync round did not see. That
+  covers a join, a rejoin (which keeps the signature key), and any
+  Commit by another device that replaces its leaf, the last costing one
+  snapshot that changes nothing. The keys and the due time are kept with
+  the records, so a device stopped when the leaf came sends when it runs
+  again (the second test of §10).
+- A snapshot is cut into messages of at most `MAX_OPS_PER_MESSAGE`
+  entries and 64 KiB (less under a small `maxMlsObjectSize`); the
+  watermark is in the last, and the receiver takes it after that
+  message's entries (§5.4).
+- A device that rejoined after a gap, or was switched back on, sends no
+  snapshot until it has had one: its partial table would stand in for
+  the one the others owe it.
+- A device switched back on after `[self_room] enabled` was false, that
+  dropped self-state messages meanwhile (decision mimid-1wgh.245),
+  sends an empty Commit into the self room, which replaces its leaf, so
+  the others send it a snapshot.
 
 ## 5. Conflict resolution
 
@@ -471,10 +501,11 @@ evicted, so the watermark does not apply to them (decision
 mimid-1wgh.242). The watermark is kept in the store's database beside
 the registers, in the one-row `self_state_watermark` table
 (crates/mimid-agent-store/src/db.rs), and can travel in a snapshot
-(§6.2; decision mimid-1wgh.241). Taking a received snapshot's watermark
-is step 8's: taking it while the same snapshot's other chunks are still
-arriving would drop live entries at or below it, so the merge does not
-take it yet.
+(§6.2; decision mimid-1wgh.241). Taking it while the same snapshot's
+other messages are still arriving would drop live entries at or below
+it, so a snapshot carries it in its last message only, and the receiver
+takes it, as the greater of its own and the sender's, once that
+message's entries are merged (decision mimid-1wgh.250 item 4).
 
 A device rejoining after a gap longer than `messageRetention` (§4.5)
 may still hold entries whose tombstones were dropped elsewhere. It
@@ -608,8 +639,8 @@ most `MAX_UNKNOWN_OP_DEPTH` (8) levels deep and deterministically
 encoded throughout; `MAX_OPS_PER_MESSAGE` bounding a snapshot's entries
 too; and a `Contact` with `present` false carrying a null name only.
 The snapshot's optional `watermark` is the eviction watermark of
-decision mimid-1wgh.239 (§5.4), placed by decision mimid-1wgh.241; when
-to send it is step 8's.
+decision mimid-1wgh.239 (§5.4), placed by decision mimid-1wgh.241, and
+sent in a snapshot's last message (decision mimid-1wgh.250 item 4).
 
 ### 6.3 Where operations are accepted
 
