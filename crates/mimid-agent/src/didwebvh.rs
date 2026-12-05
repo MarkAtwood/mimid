@@ -41,26 +41,43 @@
 //!
 //! # The file watch
 //!
-//! With `log_file` set, each turn of the sync loop compares the length and
-//! modification time of `log_file` and `witness_file` with what it saw
-//! last, and when either moved, the SHA-256 of their contents. Changed
-//! contents go through `apply_log`; a log the agent refuses is logged
-//! once per content (`agent_did_webvh_log_refused`) and tried again only
-//! when the files change again. A file that cannot be read is logged
-//! (`agent_did_webvh_log_unreadable`) and tried at the next turn.
+//! With `log_file` set, the directories holding `log_file` and
+//! `witness_file` are watched with inotify, and either file written and
+//! closed (`IN_CLOSE_WRITE`) or renamed into place (`IN_MOVED_TO`) wakes
+//! the sync loop at once (bead mimid-67e0.1; the `watch` submodule says
+//! how a lost watch or a missing directory is recovered). Before that
+//! sync, and before every other, the length and modification time of
+//! both files are compared with what was seen last, and when either
+//! moved, the SHA-256 of their contents. Changed contents go through
+//! `apply_log`; a log the agent refuses is logged once per content
+//! (`agent_did_webvh_log_refused`) and tried again only when the files
+//! change again. A file that cannot be read is logged
+//! (`agent_did_webvh_log_unreadable`) and tried at the next change or
+//! turn.
 //!
 //! # Limitations
 //!
-//! - The watch polls on the sync interval; a controller that writes the
-//!   log in place may be read half-written, which is refused (it does not
-//!   verify) and taken at the next change. Writing the file and renaming
-//!   it into place avoids that.
+//! - A controller that writes the log in place may be read half-written:
+//!   a sync turn, woken for any reason, can fall between its writes, and
+//!   so can a close if it writes through more than one open of the file.
+//!   A half-written log is refused (it does not verify) and
+//!   the next change is taken. Writing the file and renaming it into
+//!   place avoids that.
+//! - Linux only (inotify). A directory that cannot be watched (no
+//!   permission, the per-user limit `fs.inotify.max_user_watches`) is
+//!   logged once (`agent_did_webvh_watch_failed`); its files are then
+//!   looked at only at each sync turn, at most `sync_interval_ms` apart,
+//!   and each turn tries the watch again.
+//! - A change made between `Agent::open` reading the file at start and
+//!   the watch being set up is taken only at the next change.
 //! - A Commit the hub refuses is not retried, nor turned into a proposal;
 //!   the room is listed in `failed`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
+
+mod watch;
 
 use axum::Json;
 use axum::body::Body;
@@ -75,6 +92,7 @@ use mimid_agent_store::Store;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 use crate::http::{Endpoint, is_json, read_capped};
 
@@ -242,6 +260,28 @@ pub(crate) struct LogWatch {
     stamps: (Stamp, Stamp),
     /// SHA-256 of the contents last handled (taken or refused).
     digest: Option<[u8; 32]>,
+    /// The inotify watch of the files' directories, until
+    /// [`LogWatch::events`] takes it to run; `None` when it could not be
+    /// made.
+    events: Option<watch::Watches>,
+    /// Told at each turn, so a directory that could not be watched is
+    /// tried again.
+    retry: Arc<Notify>,
+}
+
+/// The inotify watch of a [`LogWatch`]'s files, to run beside the sync
+/// loop ([`LogEvents::run`]).
+pub(crate) struct LogEvents {
+    watches: watch::Watches,
+    retry: Arc<Notify>,
+}
+
+impl LogEvents {
+    /// Wakes `wake` (the store's `Store::sync_wanted`) whenever the
+    /// files may have changed, until `stop` turns `true`.
+    pub(crate) async fn run(self, wake: Arc<Notify>, stop: tokio::sync::watch::Receiver<bool>) {
+        self.watches.run(wake, self.retry, stop).await;
+    }
 }
 
 fn stamp(path: &Path) -> Stamp {
@@ -261,19 +301,46 @@ impl mimid_agent_store::runner::BeforeSync for LogWatch {
 
 impl LogWatch {
     /// A watch of `log` and `witness`, starting from what is there now:
-    /// `Agent::open` has just read it.
+    /// `Agent::open` has just read it. The inotify watch is in place when
+    /// this returns, so a change from then on is queued for
+    /// [`LogEvents::run`] even before it runs.
     pub(crate) fn new(log: PathBuf, witness: Option<PathBuf>) -> Self {
+        let files: Vec<&Path> = std::iter::once(log.as_path())
+            .chain(witness.as_deref())
+            .collect();
+        let events = match watch::Watches::new(&files) {
+            Ok(watches) => Some(watches),
+            Err(error) => {
+                tracing::warn!(
+                    name: "agent_did_webvh_watch_failed",
+                    error = &error as &dyn std::error::Error,
+                    "the did:webvh log watch cannot be set up; the files are looked at each sync turn"
+                );
+                None
+            }
+        };
         let mut watch = Self {
             stamps: (None, None),
             digest: None,
             log,
             witness,
+            events,
+            retry: Arc::new(Notify::new()),
         };
         watch.stamps = watch.stamps();
         if let Ok((_, digest)) = watch.read() {
             watch.digest = Some(digest);
         }
         watch
+    }
+
+    /// The inotify watch, to run beside the sync loop; `None` after the
+    /// first call, or when it could not be made.
+    pub(crate) fn events(&mut self) -> Option<LogEvents> {
+        self.events.take().map(|watches| LogEvents {
+            watches,
+            retry: Arc::clone(&self.retry),
+        })
     }
 
     fn stamps(&self) -> (Stamp, Stamp) {
@@ -301,8 +368,11 @@ impl LogWatch {
         Ok((credential, digest))
     }
 
-    /// Takes the files' log if they changed since the last look.
+    /// Takes the files' log if they changed since the last look. Run
+    /// before every sync, whether inotify woke the loop or not, so the
+    /// files are still looked at when a watch is lost.
     pub(crate) async fn check(&mut self, store: &Store) {
+        self.retry.notify_one();
         let stamps = self.stamps();
         if stamps == self.stamps {
             return;

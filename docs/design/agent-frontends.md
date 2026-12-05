@@ -2932,8 +2932,8 @@ Added on 2026-11-20:
     certificate at a `[tls]` path, which Modern names as rehash material
     ("This may include other data, such as modules or TLS certificates")
     and which `Tls::reload_loop` re-reads on a poll; not the
-    `[did_webvh]` log and witness files, which `LogWatch` re-reads before
-    each sync. Both are re-read while the daemon runs, by something else,
+    `[did_webvh]` log and witness files, which `LogWatch` re-reads when
+    inotify says they changed (bead mimid-67e0.1). Both are re-read while the daemon runs, by something else,
     and bead mimid-1wgh.140.9 is where whether a client may make the
     daemon do it on demand is decided: `files` and `local-ca` stay on
     this machine, but `tailscale` asks tailscaled and `acme` can talk to
