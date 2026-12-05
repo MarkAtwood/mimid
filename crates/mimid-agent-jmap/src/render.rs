@@ -818,6 +818,9 @@ mod tests {
             direct: false,
             parent: None,
             call: false,
+            discoverable: false,
+            open_join: false,
+            access_set: None,
             ext: Default::default(),
         });
         let message = |key: &str, seq, sender: &str, id: &str, body: &str| MessageRecord {

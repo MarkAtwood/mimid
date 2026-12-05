@@ -109,6 +109,12 @@ fn state() -> State {
         direct: true,
         parent: None,
         call: false,
+        discoverable: true,
+        open_join: true,
+        access_set: Some(SubjectSet {
+            by: Some(BOB.to_owned()),
+            at: 1_700_000_100_000,
+        }),
         ext: BTreeMap::from([("jmap".to_owned(), json!({"members": [], "unreadCount": 3}))]),
     });
     state.insert_person(Person {

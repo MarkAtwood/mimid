@@ -85,6 +85,9 @@ fn room(key: &str, uri: &str, status: RoomStatus) -> Room {
         direct: false,
         parent: None,
         call: false,
+        discoverable: false,
+        open_join: false,
+        access_set: None,
         ext: BTreeMap::new(),
     }
 }

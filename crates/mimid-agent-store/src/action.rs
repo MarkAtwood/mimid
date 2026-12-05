@@ -21,6 +21,7 @@
 //! | Invite, remove, change roles, leave | [`Store::change_members`] | `invite`, `remove`, `change_role`, `leave` |
 //! | Leave a room | [`Store::leave`] | `leave` |
 //! | Set a room's subject | [`Store::set_subject`] | `set_room_subject` |
+//! | Set a room's access | [`Store::set_room_access`] | `set_room_access` |
 //! | Delete a room here, with its messages | [`Store::forget_room`], [`Store::delete_blobs`] | none |
 //! | Send, reply | [`Store::send`], [`Store::send_with`], [`Store::send_message`] | `send_message`, `send_message_with` |
 //! | Disappearing messages | [`Store::mark_read`], [`Store::set_message_expiry`], [`Store::expire_due`] | none |
@@ -816,6 +817,8 @@ impl Store {
         let direct = agent.is_direct(&uri).unwrap_or(false);
         let parent = agent.parent_room(&uri).unwrap_or_default();
         let call = agent.is_call_room(&uri).unwrap_or(false);
+        let discoverable = agent.is_discoverable(&uri).unwrap_or(false);
+        let open_join = agent.is_open_join(&uri).unwrap_or(false);
         let room = Room {
             key,
             name: agent.room_name(&uri).ok().flatten(),
@@ -830,6 +833,9 @@ impl Store {
             direct,
             parent,
             call,
+            discoverable,
+            open_join,
+            access_set: None,
             ext: BTreeMap::new(),
         };
         self.state().insert_room(room.clone());
@@ -1257,6 +1263,38 @@ impl Store {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;
         let result = agent.set_room_subject(&uri, subject).await;
+        self.want_sync();
+        Ok(update_outcome(result)?)
+    }
+
+    /// Changes the access of room `key` (docs/design/room-catalogue.md
+    /// §7.2): `discoverable`, if given, its room-policy-04 §5
+    /// `base_room_policy.discoverable`; `open_join`, if given, whether
+    /// role 0 holds §8.1.1 `canOpenJoin`. Both in one Commit, which the
+    /// hub checks against §8.6 `canChangeRoomMembershipStyle` and
+    /// `canChangeRoleDefinitions` (`Agent::set_room_access`; decisions
+    /// mimid-1wgh.325, mimid-1wgh.326). Members who joined while the room
+    /// was open stay (decision mimid-1wgh.327). The record's
+    /// [`Room::discoverable`], [`Room::open_join`] and
+    /// [`Room::access_set`] change at the sync that reads the change back,
+    /// as for a change by another member (decision mimid-1wgh.328).
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`]:
+    /// `AgentError::NotPermitted` naming the capability the user's role
+    /// lacks, `AgentError::Invalid` for a change the room cannot take,
+    /// else the agent's or the hub's refusal. A change the agent queued is
+    /// [`Outcome::Queued`].
+    pub async fn set_room_access(
+        &self,
+        key: &str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
+    ) -> Result<Outcome, ActionError> {
+        let uri = self.room_uri(key)?;
+        let mut agent = self.agent.lock().await;
+        let result = agent.set_room_access(&uri, discoverable, open_join).await;
         self.want_sync();
         Ok(update_outcome(result)?)
     }
