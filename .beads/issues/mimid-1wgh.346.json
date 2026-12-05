@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.346",
+  "title": "Front-end socket: a History page carries a too-large message's stub; how a reader tells it from an image",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-wmdj.1.13; decision mimid-1wgh.275 item 4; decision mimid-1wgh.330; docs/design/agent-frontend-protocol.md §4.3, §4.4.\n\nA History page (HistoryPage.messages) now carries a message too large for one frame as its RecordStub, as Load and Changed do, instead of leaving it out. The CDDL becomes HistoryPage = {messages: [* (record-image / RecordStub)], more: bool, unknown}. Three readings had to be chosen.\n\n1. How a reader tells a stub from an image in `messages`. A Records entry has {type, record} around its image, so a stub there is told apart by its `tooLarge` member (decision mimid-1wgh.330 item 1). A History entry is the bare image.\n   COMPETING READINGS: (a) the same rule: an entry that is a map with a `tooLarge` member is a stub, anything else an image; (b) wrap each entry as Records does ({type, record} / stub), which changes the shape of every page; (c) a second array beside `messages`, which loses the page's order.\n   CHOSEN: (a). WHY: one rule for both places, so the C library's mfe_stub_entry reads both; no page that holds no stub changes by one octet; a Message record (mimid-agent-store record::Message) has no `tooLarge` member, and its serde form denies unknown fields, so no image is mistaken for a stub. A map with `tooLarge` that is not a valid stub is refused (wrong type, tooLarge false, a `record` member, a key out of 1..=MAX_KEY_LEN), never read as an image.\n\n2. Whether a History stub must have type \"Message\".\n   COMPETING READINGS: require \"Message\" (a page holds only messages) versus any record-type (the CDDL's RecordStub as written).\n   CHOSEN: any record-type, as RecordStub reads in Records and Changed. WHY: one reader, one rule; the agent only ever puts \"Message\" there, and a front end that reads a stub of another type has a key and a size, nothing it could misuse. Mark to confirm or require \"Message\".\n\n3. ActionResult.record (an action's answer) stays images only, the record left out and logged (WARN frontend_record_too_large) when it does not fit. WHY: the action's Changed carries the stub, so a front end following the feed learns of it; changing ActionResult's shape touches every action's answer. Bead mimid-wmdj.1.13's description allows this.\n\nThe C library gains mfe_history_page(result, \u0026messages, \u0026more, err), which checks an Answer's result as mimid-frontend's HistoryPage::from_payload does, refusing for the same reason in the same order; entries are read with mfe_stub_entry (a stub) or used as the image. The agent cuts a page to one frame counting a stub's own size (STUB_OVERHEAD + key + room), and a message whose key is too long for a stub (a key of more than MAX_KEY_LEN octets, which only an in-process front end could have chosen) is left out and logged, as in Load.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T12:08:23.531263848Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T12:08:31.625213756Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.346",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-05T12:08:23.58578472Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
