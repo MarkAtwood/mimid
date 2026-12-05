@@ -45,11 +45,12 @@
 //!   hands them to [`crate::IrcFrontEnd::enable_web_push`], so
 //!   [`NameStore::push_subscriptions`] answers only what it was given.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use mimid_agent_store::State;
 use mimid_agent_store::push::{PushError, PushSubscriptions};
-use mimid_agent_store::record::{CatalogueRoom, Ext, Person, Room};
+use mimid_agent_store::record::{CatalogueRoom, Ext, Key, Person, Room};
 use serde_json::{Map, Value, json};
 
 use crate::names::{EXT_KEY, Had, MAX_NICK_HISTORY};
@@ -224,6 +225,49 @@ pub trait NameStore: std::fmt::Debug + Send {
     fn forget_catalogue_channel(&mut self, uri: &str) -> Result<(), NameStoreError> {
         let _ = uri;
         Ok(())
+    }
+
+    /// Drops what is kept for every person whose record key is not in
+    /// `people`, every room whose key is not in `rooms` and every
+    /// catalogue room whose URI (in normal form) is not in `catalogue`:
+    /// called with what a complete load of the records holds, for the
+    /// records forgotten while no change could say so (bead
+    /// mimid-wmdj.1.12). All or nothing. Returns how many people, rooms
+    /// and catalogue rooms lost their rows. By default nothing: a store
+    /// that keeps names in the records loses them with the records.
+    ///
+    /// # Errors
+    ///
+    /// [`NameStoreError`] if the store could not write it; nothing is
+    /// changed then.
+    fn prune(
+        &mut self,
+        people: &BTreeSet<Key>,
+        rooms: &BTreeSet<Key>,
+        catalogue: &BTreeSet<String>,
+    ) -> Result<Pruned, NameStoreError> {
+        let _ = (people, rooms, catalogue);
+        Ok(Pruned::default())
+    }
+}
+
+/// What [`NameStore::prune`] dropped: how many people, rooms and
+/// catalogue rooms lost what was kept for them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pruned {
+    /// People.
+    pub people: usize,
+    /// Rooms.
+    pub rooms: usize,
+    /// Catalogue rooms.
+    pub catalogue: usize,
+}
+
+impl Pruned {
+    /// Whether nothing was dropped.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
 }
 

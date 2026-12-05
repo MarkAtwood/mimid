@@ -52,18 +52,20 @@
 //! - Everything is read into memory at [`DbNames::open`] and written
 //!   through, one transaction per change; the IRC front end writes a name
 //!   rarely, when it is first given.
-//! - The rows of a record forgotten while this process was not running
-//!   (out of process, while the agent ran without it) stay until it
-//!   notes that record's key again, which it never will: a few rows per
-//!   record, not read by anything. A catalogue room the agent forgot or
-//!   evicted meanwhile keeps its row the same way, until the room is met
-//!   again and takes its old name back.
+//! - The rows of a record forgotten while this process was not
+//!   connected, which no change told it of, go when a load of the
+//!   records ends complete without that record's key
+//!   ([`NameStore::prune`], in one transaction; bead mimid-wmdj.1.12),
+//!   and so does the row of a catalogue room no longer in the catalogue.
+//!   Until then they stay, not read by anything. A load that ends early
+//!   prunes nothing, nor does one holding a person, room or catalogue
+//!   room this build could not read.
 //! - The file's rows are not bounded beyond the records that caused
 //!   them: it is this process's own file, never a peer's.
 //! - Two processes opening one file would both write it; the state lock
 //!   of the IRC process (bead mimid-wmdj.1.7) is what keeps it to one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -73,7 +75,7 @@ use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::record::{CatalogueRoom, Key, Person, Room};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::name_store::{NameStore, NameStoreError, RoomName};
+use crate::name_store::{NameStore, NameStoreError, Pruned, RoomName};
 use crate::names::{Had, MAX_NICK_HISTORY};
 
 /// The database file in the IRC process's state directory.
@@ -635,6 +637,74 @@ impl NameStore for DbNames {
         self.catalogue.remove(uri);
         Ok(())
     }
+
+    fn prune(
+        &mut self,
+        people: &BTreeSet<Key>,
+        rooms: &BTreeSet<Key>,
+        catalogue: &BTreeSet<String>,
+    ) -> Result<Pruned, NameStoreError> {
+        let gone_people: BTreeSet<Key> = self
+            .nicks
+            .keys()
+            .chain(self.history.keys())
+            .filter(|key| !people.contains(*key))
+            .cloned()
+            .collect();
+        let gone_rooms: Vec<Key> = self
+            .rooms
+            .keys()
+            .filter(|key| !rooms.contains(*key))
+            .cloned()
+            .collect();
+        let gone_catalogue: Vec<String> = self
+            .catalogue
+            .keys()
+            .filter(|uri| !catalogue.contains(*uri))
+            .cloned()
+            .collect();
+        let pruned = Pruned {
+            people: gone_people.len(),
+            rooms: gone_rooms.len(),
+            catalogue: gone_catalogue.len(),
+        };
+        if pruned.is_empty() {
+            return Ok(pruned);
+        }
+        let sql = sql_error(&self.path);
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(&sql)?;
+        for key in &gone_people {
+            tx.execute("DELETE FROM nicks WHERE person = ?1", [key])
+                .map_err(&sql)?;
+            tx.execute("DELETE FROM nick_history WHERE person = ?1", [key])
+                .map_err(&sql)?;
+        }
+        for key in &gone_rooms {
+            tx.execute("DELETE FROM channels WHERE room = ?1", [key])
+                .map_err(&sql)?;
+            tx.execute("DELETE FROM hidden WHERE room = ?1", [key])
+                .map_err(&sql)?;
+        }
+        for uri in &gone_catalogue {
+            tx.execute("DELETE FROM catalogue_channels WHERE uri = ?1", [uri])
+                .map_err(&sql)?;
+        }
+        tx.commit().map_err(&sql)?;
+        for key in &gone_people {
+            self.nicks.remove(key);
+            self.history.remove(key);
+        }
+        for key in &gone_rooms {
+            self.rooms.remove(key);
+        }
+        for uri in &gone_catalogue {
+            self.catalogue.remove(uri);
+        }
+        Ok(pruned)
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +861,74 @@ INSERT INTO channels (room, channel) VALUES ('R1', '#kept');
         drop(names);
         let names = DbNames::open(&path).unwrap();
         assert_eq!(names.catalogue_channel(&catalogue_room(CLUB)), None);
+    }
+
+    /// Pruning drops every row of a person, room or catalogue room not
+    /// among those given (a nick and its history, a channel and a closed
+    /// query), keeps the others' rows and the system Chat marks, and
+    /// says how many went; the file read anew agrees (bead
+    /// mimid-wmdj.1.12).
+    #[test]
+    fn pruning_drops_the_rows_of_what_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        drop(DbNames::open(&path).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO nicks (person, nick, since) VALUES ('P-gone', 'gone', 1), \
+                 ('P-kept', 'kept', 1);
+                 INSERT INTO nick_history (person, position, nick, since, until) VALUES \
+                 ('P-gone', 0, 'old', NULL, 1), ('P-history', 0, 'older', NULL, 1), \
+                 ('P-kept', 0, 'was', NULL, 1);
+                 INSERT INTO channels (room, channel) VALUES ('R-gone', '#gone'), \
+                 ('R-kept', '#kept');
+                 INSERT INTO hidden (room, at) VALUES ('R-hidden', 5);
+                 INSERT INTO system_shown (login, seq) VALUES ('credential:1', 3);
+                 INSERT INTO catalogue_channels (uri, channel) VALUES \
+                 ('mimi://b/r/gone', '#cgone'), ('mimi://b/r/kept', '#ckept');",
+            )
+            .unwrap();
+        let mut names = DbNames::open(&path).unwrap();
+        let set = |keys: &[&str]| {
+            keys.iter()
+                .map(|k| (*k).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        let pruned = names
+            .prune(
+                &set(&["P-kept", "P-absent"]),
+                &set(&["R-kept"]),
+                &set(&["mimi://b/r/kept"]),
+            )
+            .unwrap();
+        assert_eq!(
+            pruned,
+            Pruned {
+                people: 2,
+                rooms: 2,
+                catalogue: 1
+            }
+        );
+        let again = names.prune(
+            &set(&["P-kept"]),
+            &set(&["R-kept"]),
+            &set(&["mimi://b/r/kept"]),
+        );
+        assert!(again.unwrap().is_empty());
+        drop(names);
+        let names = DbNames::open(&path).unwrap();
+        assert_eq!(names.nicks.keys().collect::<Vec<_>>(), ["P-kept"]);
+        assert_eq!(names.history.keys().collect::<Vec<_>>(), ["P-kept"]);
+        assert_eq!(
+            names.rooms.into_iter().collect::<Vec<_>>(),
+            [("R-kept".to_owned(), RoomName::Channel("#kept".to_owned()))]
+        );
+        assert_eq!(
+            names.catalogue.into_iter().collect::<Vec<_>>(),
+            [("mimi://b/r/kept".to_owned(), "#ckept".to_owned())]
+        );
+        assert_eq!(names.shown.get("credential:1"), Some(&3));
     }
 
     /// A room slot holding both a channel and a closed query was not

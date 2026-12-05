@@ -4,11 +4,11 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use mimid_agent_store::api::{ApiFuture, Authenticator, StoreApi};
-use mimid_agent_store::{Change, Frontend, Store};
-use mimid_frontend_client::{ChangeHook, Client};
+use mimid_agent_store::{Change, Frontend, State, Store};
+use mimid_frontend_client::{ChangeHook, Client, LoadedKeys};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -83,6 +83,26 @@ impl Frontend for IrcExt {
 #[derive(Default)]
 struct RemoteNames {
     names: OnceLock<Arc<Mutex<Names>>>,
+    /// The keys of the last complete load the hook saw before the names
+    /// were set, for [`IrcFrontEnd::connect`] to prune against once it
+    /// has set them. Written and taken under the state lock.
+    pending: Mutex<Option<LoadedKeys>>,
+}
+
+/// Prunes `names`' store against `loaded`, the keys of a complete load,
+/// and `state` (bead mimid-wmdj.1.12); nothing if the load held a person,
+/// room or catalogue room this build could not read, whose key is then
+/// unknown.
+fn prune(names: &mut Names, state: &State, loaded: &LoadedKeys) {
+    if !loaded.is_whole() {
+        tracing::warn!(
+            name: "agent_irc_names_not_pruned",
+            unreadable = loaded.unreadable,
+            "records this build cannot read were loaded; the IRC names of forgotten records are kept"
+        );
+        return;
+    }
+    names.prune(state, &loaded.people, &loaded.rooms, &loaded.catalogue);
 }
 
 impl ChangeHook for RemoteNames {
@@ -100,15 +120,24 @@ impl ChangeHook for RemoteNames {
     }
 
     /// Any record may have come or gone, and no change says which: every
-    /// person and active room the mirror now holds is named, as at bind.
-    fn on_reload<'a>(&'a self, client: &'a Client) -> ApiFuture<'a, ()> {
-        if let Some(names) = self.names.get() {
-            let locks = StoreLocks {
-                store: client,
-                names,
-            };
-            let mut state = locks.state();
-            locks.names().load(&mut state);
+    /// person and active room the mirror now holds is named, as at bind,
+    /// and what is kept for any the load did not hold is dropped
+    /// (`loaded`; bead mimid-wmdj.1.12). Before the names are set, the
+    /// keys wait for [`IrcFrontEnd::connect`].
+    fn on_reload<'a>(&'a self, client: &'a Client, loaded: &'a LoadedKeys) -> ApiFuture<'a, ()> {
+        // The state lock first (crate::locks), so that connect, which
+        // sets the names under it, sees either the names unset and the
+        // keys pending, or the names set here.
+        let mut state = client.state();
+        match self.names.get() {
+            Some(names) => {
+                let mut names = names.lock().unwrap_or_else(PoisonError::into_inner);
+                names.load(&mut state);
+                prune(&mut names, &state, loaded);
+            }
+            None => {
+                *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(loaded.clone());
+            }
         }
         Box::pin(std::future::ready(()))
     }
@@ -287,10 +316,17 @@ impl IrcFrontEnd {
             // applied before this is in what `load` reads, and one after
             // it waits for the lock and then finds the names set.
             let mut state = client.state();
-            names
+            let mut held = names.lock().unwrap_or_else(PoisonError::into_inner);
+            held.load(&mut state);
+            let loaded = hook
+                .pending
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .load(&mut state);
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(loaded) = loaded {
+                prune(&mut held, &state, &loaded);
+            }
+            drop(held);
             let _ = hook.names.set(Arc::clone(&names));
         }
         let store: Arc<dyn StoreApi> = Arc::new(client.clone());

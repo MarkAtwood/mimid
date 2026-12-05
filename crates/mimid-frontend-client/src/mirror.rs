@@ -24,6 +24,8 @@ use mimid_frontend::{
 };
 use serde::de::DeserializeOwned;
 
+use crate::LoadedKeys;
+
 /// The records the agent sent only as stubs, by type and key: each
 /// stub's size and room (decision mimid-1wgh.330).
 pub(crate) type Stubs = HashMap<(RecordType, String), TooLarge>;
@@ -190,24 +192,42 @@ pub(crate) fn adopt(state: &mut State, record: Typed) {
 /// state with only what the agent sends a front end (decision
 /// mimid-1wgh.261), and the stubs sent in place of records too large for
 /// a frame. A record whose image is not this build's is left out and
-/// counted.
-pub(crate) fn load(user: &str, records: &[RecordEntry]) -> (State, Stubs, usize) {
+/// counted. Beside them, the keys of the people, rooms and catalogue
+/// rooms the load sent ([`LoadedKeys`]), whole or as stubs, and whether
+/// or not the mirror kept them.
+pub(crate) fn load(user: &str, records: &[RecordEntry]) -> (State, Stubs, usize, LoadedKeys) {
     let mut state = State::new(user);
     let mut stubs = Stubs::new();
     let mut unreadable = 0;
+    let mut keys = LoadedKeys::default();
     for record in records {
         let record = match record {
             RecordEntry::Record(record) => record,
             RecordEntry::Stub(stub) => {
+                keys.note(stub.record_type, &stub.key);
                 note_stub(&mut stubs, stub);
                 continue;
             }
             _ => continue,
         };
         match typed_record(record.record_type, &record.record) {
-            Some(Ok(typed)) => put(&mut state, typed),
+            Some(Ok(typed)) => {
+                match &typed {
+                    Typed::Person(p) => keys.note(RecordType::Person, &p.key),
+                    Typed::Room(r) => keys.note(RecordType::Room, &r.key),
+                    Typed::Catalogue(c) => keys.note(RecordType::Catalogue, &c.room.uri),
+                    _ => {}
+                }
+                put(&mut state, typed);
+            }
             Some(Err(error)) => {
                 unreadable += 1;
+                if matches!(
+                    record.record_type,
+                    RecordType::Person | RecordType::Room | RecordType::Catalogue
+                ) {
+                    keys.unreadable += 1;
+                }
                 tracing::debug!(
                     error = &error as &dyn std::error::Error,
                     "a loaded record is not this build's"
@@ -217,7 +237,7 @@ pub(crate) fn load(user: &str, records: &[RecordEntry]) -> (State, Stubs, usize)
         }
     }
     state.reindex();
-    (state, stubs, unreadable)
+    (state, stubs, unreadable, keys)
 }
 
 /// The store's change for the protocol's.
@@ -701,7 +721,7 @@ mod tests {
             }),
             RecordEntry::Stub(stub(RecordType::Message, "M1", Some("R1"))),
         ];
-        let (state, stubs, unreadable) = load("mimi://a/u/a", &entries);
+        let (state, stubs, unreadable, _) = load("mimi://a/u/a", &entries);
         assert_eq!(unreadable, 0);
         assert!(state.read_positions.contains_key("RP1"));
         assert!(state.messages.is_empty());
@@ -709,6 +729,39 @@ mod tests {
             stubs.get(&(RecordType::Message, "M1".to_owned())),
             Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
         );
+    }
+
+    /// A load's keys count a person or room sent as a stub, which the
+    /// state does not hold, and count, without a key, a Person image
+    /// this build cannot read; an unreadable record of another type is
+    /// not counted there (bead mimid-wmdj.1.12).
+    #[test]
+    fn a_loads_keys_count_stubs_and_unreadable_people() {
+        let unreadable = |record_type| {
+            RecordEntry::Record(mimid_frontend::Record {
+                record_type,
+                record: RecordImage::new(Value::Map(vec![(text("key"), text("X"))])).unwrap(),
+                extra: Vec::new(),
+            })
+        };
+        let entries = [
+            RecordEntry::Stub(stub(RecordType::Person, "P1", None)),
+            RecordEntry::Stub(stub(RecordType::Room, "R1", None)),
+            RecordEntry::Stub(stub(RecordType::Message, "M1", Some("R1"))),
+            unreadable(RecordType::Message),
+        ];
+        let (state, _, unread, keys) = load("mimi://a/u/a", &entries);
+        assert!(state.people.is_empty() && state.rooms.is_empty());
+        assert_eq!(unread, 1);
+        assert_eq!(keys.people, ["P1".to_owned()].into());
+        assert_eq!(keys.rooms, ["R1".to_owned()].into());
+        assert!(keys.catalogue.is_empty());
+        assert!(keys.is_whole(), "{keys:?}");
+
+        let (_, _, unread, keys) = load("mimi://a/u/a", &[unreadable(RecordType::Person)]);
+        assert_eq!(unread, 1);
+        assert_eq!(keys.unreadable, 1);
+        assert!(!keys.is_whole());
     }
 
     /// The hand-encoded fixture `name` of mimid-frontend's tests, decoded.
@@ -745,8 +798,11 @@ mod tests {
         else {
             panic!("not Records");
         };
-        let (mut state, mut stubs, unreadable) = load("mimi://a/u/a", &records.records);
+        let (mut state, mut stubs, unreadable, keys) = load("mimi://a/u/a", &records.records);
         assert_eq!(unreadable, 0);
+        assert_eq!(keys.catalogue, [CLUB.to_owned()].into());
+        assert!(keys.people.is_empty() && keys.rooms.is_empty());
+        assert_eq!(keys.unreadable, 0);
         let entry = state.catalogue_entry(CLUB).expect("loaded");
         assert_eq!(entry.sightings.len(), 1);
         assert_eq!(

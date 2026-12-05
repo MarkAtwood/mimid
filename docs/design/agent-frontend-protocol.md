@@ -168,7 +168,12 @@ any room.
    newer one refused), and part `push`, the same push tables
    `PushSubscriptions` keeps in the agent's database, opened on this
    file. Its rows are by record key, read whole at open and written
-   through. Both pass one test suite. Lazy assignment needs nothing new:
+   through. The rows of a person, room or catalogue room forgotten
+   while the IRC process was away go after a load that ended with
+   `Loaded`, against the keys that load sent
+   (`ChangeHook::on_reload`'s `LoadedKeys`), in one transaction; a load
+   cut short prunes nothing (bead mimid-wmdj.1.12). Both pass one test
+   suite. Lazy assignment needs nothing new:
    a record not yet named is named when it is first noted, as in
    process.
 2. **Blob roots.** `named_blobs` is how the blob store learns which

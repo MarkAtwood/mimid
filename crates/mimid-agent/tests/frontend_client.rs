@@ -90,7 +90,11 @@ impl ChangeHook for Seen {
         Box::pin(std::future::ready(()))
     }
 
-    fn on_reload<'a>(&'a self, _client: &'a Client) -> ApiFuture<'a, ()> {
+    fn on_reload<'a>(
+        &'a self,
+        _client: &'a Client,
+        _loaded: &'a mimid_frontend_client::LoadedKeys,
+    ) -> ApiFuture<'a, ()> {
         self.reloads.fetch_add(1, Ordering::SeqCst);
         Box::pin(std::future::ready(()))
     }
