@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.8",
+  "title": "irc_catalogue: the_catalogue_on_irc_across_two_providers hung once in a full run",
+  "description": "During the 67e0.1 full workspace run (2026-12-05) crates/mimid-agent/tests/irc_catalogue.rs::the_catalogue_on_irc_across_two_providers hung until the outer timeout killed it. It does not configure did:webvh. It passed 7 times alone (~1 s each) and in the full rerun. Find the missed wake-up; the test waits must stay change-signal based with no per-wait timeout (mimid-67e0).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T20:46:08.728083936Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T20:46:08.728083936Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.8",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-05T20:46:08.779511378Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
