@@ -2816,6 +2816,8 @@ dependencies = [
  "tokio",
  "tracing",
  "ulid 3.0.0",
+ "unicode-normalization",
+ "unicode-properties",
 ]
 
 [[package]]
