@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.340",
   "title": "Front-end WebSocket's own listener (wmdj.1.15): one key for both mounts, Host names, 404 before checks",
   "description": "INVENTED, NOT FROM SPEC. Bead mimid-wmdj.1.15; decision mimid-1wgh.334 item 7 as Mark revised it (choice B); docs/design/agent-frontend-protocol.md §4.\n\nThe readings the build took where the revision left a choice.\n\n1. What turns the [jmap] listen_tls mount on. Readings: (a) [frontend] websocket = \u003caddr\u003e turns on both mounts, its own listener and, when [jmap] listen_tls is on, the path there; (b) the JMAP mount is always on with [jmap] listen_tls; (c) a second key for the JMAP mount. Chosen (a): one key, every transport off by default as before; without websocket the path is routed nowhere. Cost: the WebSocket cannot be offered on [jmap] listen_tls alone, without a listener of its own.\n2. The names the own listener's Host check accepts. Readings: (a) exactly the [tls] names at its port; (b) those, the listener's address literal and the loopback names, as [jmap] listen_tls accepts (http.rs host_allowed with daemon.rs https_endpoint's names). Chosen (b): one Host rule for both mounts, and a program front end that connects by address sends that address as its Host; neither is a rebinding hole, since a page served from another name cannot make a browser send an address or a loopback name as Host for it.\n3. Order of checks on the own listener. Every path but /mimid/frontend, and every method but GET on it, is 404 with the RFC 7807 body before any check (the guard is a layer of that one route), so the same route, guard and handler mount unchanged on [jmap] listen_tls, outside the JMAP guard: there the path no longer gets the JMAP guard's CORS headers (a WebSocket upgrade has no use for them), and its 403 keeps Vary: Origin. Cost: a request for another path on the own listener with a wrong Host is 404, not 421; it names nothing that exists.\n4. The bool is refused as a parse error (serde: a boolean is no socket address), not with a message of its own: a clean break, as [frontend_socket] was (item 1).\n5. A public address gets the start WARN (agent_listener_public, front_end \"frontend-websocket\"), as listen_tls.\n\nCode: crates/mimid-agent/src/config.rs (FrontendSetting::websocket), src/http.rs (frontend_router, frontend_guard, get_frontend), src/daemon.rs (the listener).\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-05T06:27:21.651328085Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-05T06:27:21.651328085Z",
+  "updated_at": "2026-12-05T08:21:54.765422555Z",
+  "closed_at": "2026-12-05T08:21:54.765422555Z",
+  "close_reason": "Accepted by Mark 2026-12-05",
   "labels": [
     "human",
     "agent"

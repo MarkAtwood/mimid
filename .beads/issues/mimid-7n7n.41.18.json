@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.18",
+  "title": "Catalogue: a typed URI's Requested sighting only when its look-up returns the room (decision .338 item 3, B)",
+  "description": "Per Mark on decision mimid-1wgh.338 item 3 (2026-12-05). Store::lookup_room (crates/mimid-agent-store/src/catalogue/lookup.rs, catalogue_or_request) on a room URI the catalogue does not hold: send the request without recording; on details, record the Requested sighting and the details row together under one hold of the state lock (re-check the room is still not held); on a refusal or any failure keep nothing and return the error. Rooms already held: unchanged (refusals kept, .337 item 1). Store::join_catalogue_room (step 6) records Requested before joining as now unless the join fails — check .339 item 3 and keep join consistent: a failed join of an unheld URI keeps nothing. Tests: update bob_looks_up_rooms_he_typed (noSuchRoom and armed failure now keep nothing; a retry is sent); join of an unheld URI that fails keeps nothing; successful look-up still records one Requested. Update docs/design/room-catalogue.md §3.5, §5.1, §10 row 28.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T08:18:02.996910823Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T08:18:02.996910823Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.18",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-05T08:18:03.094132231Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.19",
+  "title": "Catalogue: open_join with caller roles uses the room's own role 0 entry (decision .341, reading c)",
+  "description": "Per Mark on decision mimid-1wgh.341 (2026-12-05). Agent::host_room: HostOptions::open_join together with HostOptions::roles no longer refuses outright; it applies the same rule as Agent::set_room_access (decision mimid-1wgh.342): canOpenJoin added to the caller's role 0 when that role 0 has an authorized_role_changes entry from 0 to a non-zero role; otherwise AgentError::Invalid naming the missing entry. Share one function with set_room_access so creation and change cannot differ. Tests: caller roles with a role 0 entry from 0 -\u003e open-join room the hub accepts and a second user joins into the declared target; caller roles without one -\u003e refused, nothing hosted; default roles unchanged (fixture still byte-identical). Update docs/design/room-catalogue.md §7.1 and §10 row 30. After step 8 (mimid-7n7n.41.8) merges.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T08:24:21.919429418Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T08:24:21.919429418Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.19",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-05T08:24:23.670464085Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
