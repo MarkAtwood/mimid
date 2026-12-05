@@ -617,11 +617,19 @@ mod tests {
         }
     }
 
+    /// The stale socket is bound and never listened on, as one whose
+    /// daemon was killed answers: refused. A dropped listener is not: a
+    /// test of this binary that spawns a process forks a copy of its
+    /// descriptor, which listens until the child's exec closes it, and
+    /// 332 of 5000 probes made beside four threads spawning `/bin/true`
+    /// were answered (bead mimid-9kfv).
     #[test]
     fn a_socket_is_cleared_and_anything_else_refused() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("s");
-        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let stale = tokio::net::UnixSocket::new_stream().unwrap();
+        stale.bind(&socket).unwrap();
+        drop(stale);
         clear(&socket).unwrap();
         assert!(!socket.exists());
         clear(&socket).unwrap();

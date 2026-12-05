@@ -862,27 +862,34 @@ async fn deletions_survive_a_restart_and_a_failed_save() {
         changes,
         ..
     } = pair(&server, dir.path()).await;
-    // "soon" must reach bob before its time and fall due soon after, so
-    // its time is set from how long "later" took to reach him: four
-    // round trips, at least two seconds, rounded up to the whole second
-    // that is sent. A fixed margin, rounded down, left as little as one
-    // second, which a loaded machine overran (bead mimid-1wgh.177.1.33).
-    let later = (now_ms() + 120_000) / 1000 * 1000;
-    let started = now_ms();
+    // "soon" is deleted a second after bob reads it, at a read time the
+    // test sets once the message is stored. A deadline of the sender's
+    // would have to be far enough off for the message to reach bob
+    // first, and a sync past it never stores the message, which a
+    // loaded machine made happen (beads mimid-1wgh.177.1.33,
+    // mimid-67e0.4). "later" is a day off, past any run of the test.
+    let later = (now_ms() + 86_400_000) / 1000 * 1000;
     alice
         .send_with(alice.new_key(), &room_a, "later", &[], at(later))
         .await
         .unwrap();
     alice.save().await.unwrap();
     sync_until_stored(&bob, &changes, "later").await;
-    let round_trip = now_ms().saturating_sub(started);
-    let soon = (now_ms() + (4 * round_trip).max(2_000)).div_ceil(1000) * 1000;
+    let after_read = MessageExpiry {
+        expires_after_read_seconds: Some(1),
+        ..MessageExpiry::default()
+    };
     alice
-        .send_with(alice.new_key(), &room_a, "soon", &[], at(soon))
+        .send_with(alice.new_key(), &room_a, "soon", &[], after_read)
         .await
         .unwrap();
     alice.save().await.unwrap();
-    sync_until_stored(&bob, &changes, "soon").await;
+    let key_soon = sync_until_stored(&bob, &changes, "soon").await;
+    let read = now_ms();
+    assert!(bob.mark_read(&key_soon, read));
+    bob.save().await.unwrap();
+    let soon = read + 1_000;
+    assert_eq!(bob.next_expiry(), Some(soon));
     drop((bob, bob_saves));
 
     // Stopped past "soon". Here the clock is the event: bob's store is
