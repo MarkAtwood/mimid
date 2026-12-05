@@ -1,0 +1,7 @@
+{
+  "id": "1796479182410731343-1",
+  "issue_id": "mimid-1wgh.290",
+  "author": "Mark Atwood",
+  "text": "Item 2 amended by bead mimid-wmdj.1.12 (commit a7f01f67): rows of records forgotten while the IRC process was away are now pruned, but only against the keys of a Load that ended with Loaded (and the current mirror), never against a partial mirror.",
+  "created_at": "2026-12-05T13:59:42.410731343Z"
+}

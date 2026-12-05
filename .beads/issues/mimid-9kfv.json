@@ -2,11 +2,15 @@
   "id": "mimid-9kfv",
   "title": "Flaky: frontend_socket::tests::a_socket_is_cleared_and_anything_else_refused saw InUse once",
   "description": "In a full workspace run (cargo test --workspace --all-features, 2026-12-05, branch of bead mimid-7n7n.41.12 at main 55460e65 plus that work, which does not touch frontend_socket/mod.rs) the unit test panicked at crates/mimid-agent/src/frontend_socket/mod.rs:625: clear() of a socket whose listener was just dropped returned Err(InUse { path: \"/data/tmp/.tmphlSXrk/s\" }), i.e. the probe connect found something answering. Five runs of the test alone and a later full --no-fail-fast run passed. Not investigated: whether clear's probe can race the dropped listener's close, or a path is reused under the shared /data/tmp.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-05T11:59:13.62214513Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-05T11:59:13.62214513Z"
+  "updated_at": "2026-12-05T13:59:29.035941978Z",
+  "started_at": "2026-12-05T13:25:10.264953037Z",
+  "closed_at": "2026-12-05T13:59:29.035941978Z",
+  "close_reason": "Cause: the test made its stale socket by binding a UnixListener and dropping it; a process spawned by another test in the same binary (acme's hook test) forks a copy of the listener fd, which listens until the child's exec closes it, so clear()'s probe connected and got InUse. Not a temp-path reuse. Reproduced: 332 InUse of 5000 bind/drop/clear cycles beside four threads spawning /bin/true. Fix (commit 2a8e5967, test only): bind with tokio::net::UnixSocket and drop without listen(), refused whoever holds the fd (0 of 5000 in the same repro). Same change to tests/frontend_socket.rs a_stale_socket_is_replaced_and_removed_at_shutdown. 20/20 each."
 }

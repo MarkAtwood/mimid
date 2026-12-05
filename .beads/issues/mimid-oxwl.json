@@ -1,0 +1,12 @@
+{
+  "id": "mimid-oxwl",
+  "title": "Flaky: mimid-agent provider_down queued_edits_reactions_and_retractions_the_hub_refuses_are_undone saw two reactions",
+  "description": "Seen 2026-12-05 in a full workspace run (cargo test --workspace --all-features --no-fail-fast, main 11675e63 plus the test-only commits of beads mimid-67e0.4 and mimid-9kfv, which do not touch provider_down.rs or the code under it). Panic at crates/mimid-agent/tests/provider_down.rs:898: after the four refusals were told, message keys[0] ('to edit') carried two 👍 reactions from alice (keys 01M937M1VH5E..., accepted_at ...2145, and 01M937M1VDY3...), not liked_before. 5 runs alone passed. Not investigated: whether a refused reaction's undo can race a resend or a second copy of the reaction arrives.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T13:59:20.42343387Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T13:59:20.42343387Z"
+}
