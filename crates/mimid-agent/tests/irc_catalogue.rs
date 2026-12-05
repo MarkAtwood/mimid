@@ -100,15 +100,20 @@ async fn list(irc: &mut Irc, line: &str) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The text of the `*mimid` NOTICEs answering `command`.
+/// The text of the `*mimid` NOTICEs answering `command`. Every other
+/// line that came before the PONG is left to be read: what a command
+/// sets going (the JOIN of a room it made or joined, the MODE line of an
+/// access change) comes with a sync of the agent's, which may finish
+/// before the PONG or after it (bead mimid-67e0.8).
 async fn service(irc: &mut Irc, command: &str) -> Vec<String> {
     irc.send(&format!("PRIVMSG *mimid :{command}")).await;
-    irc.sync()
+    let (said, other): (Vec<Msg>, Vec<Msg>) = irc
+        .sync()
         .await
-        .iter()
-        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
-        .map(|m| m.text().to_owned())
-        .collect()
+        .into_iter()
+        .partition(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"));
+    irc.unread(other);
+    said.iter().map(|m| m.text().to_owned()).collect()
 }
 
 /// The 322 of `channel` in `rows`.
@@ -473,6 +478,51 @@ async fn the_catalogue_on_irc_across_two_providers() {
     drop(irc);
     bob.stop().await;
     alice.stop().await;
+}
+
+/// [`service`] leaves the lines that are not its answer to be read, so
+/// a JOIN the command set going is found by the wait after it whether
+/// it came before the PONG or after. It came before once under load,
+/// when the agent's sync finished before the front end read the PING,
+/// and `the_catalogue_on_irc_across_two_providers` waited for a JOIN
+/// that `service` had dropped (bead mimid-67e0.8).
+///
+/// Oracle: the order is forced. A server of the test's own answers the
+/// PING with the service's NOTICE, the JOIN and its 366, then the PONG,
+/// the order the daemon wrote when its sync won the race.
+#[tokio::test]
+async fn a_line_before_the_pong_is_left_for_the_wait_after() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let Some(token) = line.strip_prefix("PING :") else {
+                continue;
+            };
+            let answer = format!(
+                ":*mimid!mimid@mimid.invalid NOTICE bob :hosted \"pub\"\r\n\
+                 :bob!bob@b.example JOIN #pub\r\n\
+                 :mimid.invalid 366 bob #pub :End of /NAMES list\r\n\
+                 :mimid.invalid PONG mimid.invalid :{token}\r\n"
+            );
+            write.write_all(answer.as_bytes()).await.unwrap();
+        }
+    });
+    let mut irc = Irc::connect(addr).await;
+    let said = service(&mut irc, "create #pub public").await;
+    assert_eq!(said, ["hosted \"pub\""]);
+    let join = irc.waiting().expect("the JOIN is left to be read");
+    assert_eq!(
+        (join.command.as_str(), &join.params[..]),
+        ("JOIN", &["#pub".to_owned()][..])
+    );
+    assert_eq!(irc.waiting().map(|m| m.command), Some("366".to_owned()));
+    drop(irc);
+    server.await.unwrap();
 }
 
 /// A `mimid-irc` program for `config`'s daemon, its state under `dir`,

@@ -1,7 +1,7 @@
 //! A minimal IRC client over raw TCP, with its own line parser (not the
 //! front end's), for the tests that drive the daemon's IRC front end.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -92,6 +92,9 @@ pub struct Irc {
     lines: UnboundedReceiver<String>,
     write: Writer,
     reader: tokio::task::JoinHandle<()>,
+    /// Lines read and handed back with [`Irc::unread`], read again
+    /// before any line from the socket.
+    unread: VecDeque<Msg>,
     /// Every line received, in order.
     pub seen: Vec<Msg>,
 }
@@ -145,6 +148,7 @@ impl Irc {
             lines: received,
             write,
             reader,
+            unread: VecDeque::new(),
             seen: Vec::new(),
         }
     }
@@ -181,6 +185,9 @@ impl Irc {
 
     /// [`Irc::next`], naming `what` in the line printed while waiting.
     async fn next_for(&mut self, what: &str) -> Option<Msg> {
+        if let Some(msg) = self.unread.pop_front() {
+            return Some(msg);
+        }
         eprintln!(
             "waiting for {what}; {} seen, last {:?}",
             self.seen.len(),
@@ -207,10 +214,27 @@ impl Irc {
     /// serving; on its own, nothing waiting means nothing more than
     /// nothing waiting at this instant.
     pub fn waiting(&mut self) -> Option<Msg> {
+        if let Some(msg) = self.unread.pop_front() {
+            return Some(msg);
+        }
         let line = self.lines.try_recv().ok()?;
         let msg = Msg::parse(line.trim_end_matches("\r\n"));
         self.seen.push(msg.clone());
         Some(msg)
+    }
+
+    /// Hands `lines`, read before, back to be read again, in order and
+    /// before any line not read yet; [`Irc::seen`] keeps them once.
+    ///
+    /// For a line that comes when the server gets round to it, not in
+    /// answer to the line sent: it may come before the PONG of an
+    /// [`Irc::sync`] or after it, and a wait for it after the sync has to
+    /// find it either way. A line the sync took and dropped would be
+    /// waited for and never come (bead mimid-67e0.8).
+    pub fn unread(&mut self, lines: Vec<Msg>) {
+        for msg in lines.into_iter().rev() {
+            self.unread.push_front(msg);
+        }
     }
 
     /// The next line; panics at the end of the connection.
