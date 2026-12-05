@@ -117,6 +117,22 @@ pub fn room_uris_of_message(body: &str, part: &NestedPart, own_room: &str) -> Ve
     found
 }
 
+/// The room `uri` names, normalized, if the whole of `uri` is a room URI
+/// by the rules of the module documentation, with no query or fragment;
+/// `None` otherwise. The form the catalogue keeps a room under, whatever
+/// its source.
+#[must_use]
+pub fn room_uri(uri: &str) -> Option<String> {
+    let bytes = uri.as_bytes();
+    let starts = bytes
+        .get(..START.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(START));
+    if !starts || candidate_end(bytes, 0) != bytes.len() || uri.contains(['?', '#']) {
+        return None;
+    }
+    room_of(uri)
+}
+
 /// Whether media type `content_type` is `text/uri-list`, with any
 /// parameters, in any case (RFC 2045 §5.1).
 fn is_uri_list(content_type: &str) -> bool {
@@ -465,6 +481,29 @@ mod tests {
             r4 = rooms[4],
         );
         assert_eq!(one(&text), rooms[..MAX_ROOM_URIS_PER_MESSAGE].to_vec());
+    }
+
+    #[test]
+    fn room_uri_takes_a_whole_room_uri_only() {
+        assert_eq!(room_uri(CLUBHOUSE), Some(CLUBHOUSE.to_owned()));
+        assert_eq!(
+            room_uri("MIMI://A.Example/r/%41b"),
+            Some("mimi://a.example/r/Ab".to_owned())
+        );
+        for not in [
+            "",
+            "mimi:/",
+            "mimi://a.example/r/x?y",
+            "mimi://a.example/r/x#y",
+            "mimi://a.example/r/x y",
+            " mimi://a.example/r/x",
+            "mimi://a.example/r/x\u{200B}",
+            "mimi://a.example/r/x\0",
+            "mimi://a.example/u/x",
+            "see mimi://a.example/r/x",
+        ] {
+            assert_eq!(room_uri(not), None, "{not:?}");
+        }
     }
 
     #[test]

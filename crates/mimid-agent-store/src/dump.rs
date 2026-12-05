@@ -50,10 +50,14 @@ use serde_json::{Map, Value, json};
 /// `push_subscriptions` and a subscription's auth secret, and every
 /// table of OpenMLS's, which hold the private keys and the epoch
 /// secrets. `agent_state` is in it because its row is documented to
-/// hold no private key.
-pub const PLAIN: [&str; 14] = [
+/// hold no private key. The room catalogue's tables are in it: room URIs,
+/// who showed them and when.
+pub const PLAIN: [&str; 17] = [
     "agent_state",
     "bans",
+    "catalogue_details",
+    "catalogue_rooms",
+    "catalogue_sightings",
     "clients",
     "credential_meta",
     "journal",

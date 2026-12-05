@@ -116,4 +116,10 @@ pub enum Change {
     ReadPositionMoved(Key),
     /// A read position was removed.
     ReadPositionForgotten(Key),
+    /// A catalogue room, named by its room URI, was met for the first
+    /// time or again, given details, evicted or forgotten
+    /// ([`crate::catalogue`]; docs/design/room-catalogue.md §4): the front
+    /// end reads it again ([`crate::Store::catalogue_room`]), and `None`
+    /// means it is gone.
+    CatalogueChanged(String),
 }

@@ -1575,3 +1575,222 @@ mod tests {
         assert!(!room.may_send(BANNED));
     }
 }
+
+/// How a catalogue room was met (docs/design/room-catalogue.md §3, §4.1):
+/// the kind of a [`Sighting`], stored as its number
+/// ([`SightingKind::number`]). INVENTED, NOT FROM SPEC: decision
+/// mimid-1wgh.323.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum SightingKind {
+    /// The user is in the room and its `base_room_policy` has
+    /// `discoverable` true (§3.1). Number 1.
+    Member,
+    /// A received message named the room (§3.2). Number 2.
+    Message,
+    /// The user declined an invite to the room (§3.3). Number 3.
+    Declined,
+    /// An invite to the room left the agent without being accepted or
+    /// declined (§3.3). Number 4.
+    Lapsed,
+    /// Reserved for a provider directory's listing (§3.4,
+    /// mimid-1wgh.288); no source makes it yet. Number 5.
+    Directory,
+}
+
+impl SightingKind {
+    /// The number `catalogue_sightings.kind` stores.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Member => 1,
+            Self::Message => 2,
+            Self::Declined => 3,
+            Self::Lapsed => 4,
+            Self::Directory => 5,
+        }
+    }
+
+    /// The kind stored as `number`, or `None` for any other.
+    #[must_use]
+    pub fn from_number(number: i64) -> Option<Self> {
+        Some(match number {
+            1 => Self::Member,
+            2 => Self::Message,
+            3 => Self::Declined,
+            4 => Self::Lapsed,
+            5 => Self::Directory,
+            _ => return None,
+        })
+    }
+}
+
+/// One room of the catalogue (docs/design/room-catalogue.md §4.1): a row
+/// of `catalogue_rooms`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogueRoom {
+    /// The room URI, in the form [`crate::catalogue::scan::room_uri`]
+    /// gives.
+    pub uri: String,
+    /// The time of its earliest sighting, in seconds since the UNIX
+    /// epoch.
+    pub first_met: u64,
+    /// The time of its latest sighting, in seconds.
+    pub last_met: u64,
+    /// Front-end extensions (IRC keeps the channel name it gave the room).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ext: Ext,
+}
+
+/// One time a catalogue room was met (docs/design/room-catalogue.md
+/// §4.1): a row of `catalogue_sightings`. Never changed once written;
+/// only the bound and [`crate::Store::forget_catalogue_room`] delete one
+/// (decision mimid-1wgh.312).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Sighting {
+    /// The row id, unique in the catalogue.
+    pub id: u64,
+    /// The room URI.
+    pub uri: String,
+    /// How the room was met.
+    pub kind: SightingKind,
+    /// When, in seconds since the UNIX epoch.
+    pub at: u64,
+    /// The user URI who showed the room to the user: the authenticated
+    /// MLS sender of a message, the inviter of an invite; `None` for
+    /// [`SightingKind::Member`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The store key of the message, for [`SightingKind::Message`]. The
+    /// message may be gone since: its deletion leaves the sighting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Key>,
+    /// The room name the source carried, at most
+    /// [`crate::catalogue::MAX_CATALOGUE_NAME`] octets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Where a catalogue room's details came from: stored as its number in
+/// `catalogue_details.source`. INVENTED, NOT FROM SPEC: decision
+/// mimid-1wgh.331.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum DetailsSource {
+    /// A sync of the room while the user was in it. Number 1.
+    Member,
+    /// A look-up the user asked for. Number 2.
+    Fetched,
+}
+
+impl DetailsSource {
+    /// The number `catalogue_details.source` stores.
+    #[must_use]
+    pub fn number(self) -> u8 {
+        match self {
+            Self::Member => 1,
+            Self::Fetched => 2,
+        }
+    }
+
+    /// The source stored as `number`, or `None` for any other.
+    #[must_use]
+    pub fn from_number(number: i64) -> Option<Self> {
+        match number {
+            1 => Some(Self::Member),
+            2 => Some(Self::Fetched),
+            _ => None,
+        }
+    }
+}
+
+/// Why the hub would not show a room that was looked up
+/// (docs/design/room-catalogue.md §4.1). INVENTED, NOT FROM SPEC:
+/// decision mimid-1wgh.331.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum LookupRefusal {
+    /// protocol-07 §5.6 `notAuthorized`: the room does not let outsiders
+    /// in.
+    NotAuthorized,
+    /// The hub holds no such room.
+    NoSuchRoom,
+    /// The answer would be larger than mimid takes (decision
+    /// mimid-1wgh.81).
+    TooLarge,
+}
+
+/// What one GroupInfo, or one sync of a room the user is in, said about a
+/// catalogue room at one epoch, or the hub's refusal to say: the
+/// `record` of a `catalogue_details` row. Counts, never the participants
+/// (decision mimid-1wgh.313).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, tag = "outcome")]
+#[non_exhaustive]
+pub enum DetailsRecord {
+    /// The hub refused the look-up; the row's epoch is 0.
+    Refused {
+        /// Why.
+        refusal: LookupRefusal,
+    },
+    /// What the room said.
+    Room(RoomFacts),
+}
+
+/// What a room said about itself at one epoch (docs/design/room-catalogue.md
+/// §4.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomFacts {
+    /// `room_name` (protocol-07 §7.6), at most
+    /// [`crate::catalogue::MAX_CATALOGUE_NAME`] octets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_name: Option<String>,
+    /// `room_subject`, at most [`crate::catalogue::MAX_CATALOGUE_TEXT`]
+    /// octets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_subject: Option<String>,
+    /// The first `room_descriptions` entry whose media type is empty or
+    /// `text/plain`, at most [`crate::catalogue::MAX_CATALOGUE_TEXT`]
+    /// octets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// How many users the participant list holds (protocol-07 §7.5).
+    pub users: u64,
+    /// How many leaves the ratchet tree holds.
+    pub leaves: u64,
+    /// room-policy-04 §5 `discoverable`.
+    pub discoverable: bool,
+    /// Whether role 0 holds `canOpenJoin`.
+    pub open_join: bool,
+    /// Role 0's target roles, at most
+    /// [`crate::catalogue::MAX_CATALOGUE_TARGET_ROLES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_join_targets: Vec<u32>,
+    /// Whether the room has room policy at all (an open room has none,
+    /// decision mimid-1wgh.52).
+    pub room_policy: bool,
+}
+
+/// A catalogue room's details (docs/design/room-catalogue.md §4.1, §4.2):
+/// a row of `catalogue_details`, at most
+/// [`crate::catalogue::MAX_DETAILS_PER_ROOM`] per room.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogueDetails {
+    /// The room URI.
+    pub uri: String,
+    /// The MLS epoch the details are of; 0 for a refusal.
+    pub epoch: u64,
+    /// When they were read, in seconds since the UNIX epoch.
+    pub fetched_at: u64,
+    /// Where they came from.
+    pub source: DetailsSource,
+    /// What they say.
+    pub record: DetailsRecord,
+}
