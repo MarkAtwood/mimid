@@ -224,7 +224,12 @@ async fn a_stale_socket_is_replaced_and_removed_at_shutdown() {
     let config = socket_config(&server, dir.path());
     make_state_dir(&config);
     let path = socket_path(&config);
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    // Bound and never listened on, not a dropped listener, whose
+    // descriptor a process forked meanwhile would keep listening until
+    // its exec (bead mimid-9kfv).
+    let stale = tokio::net::UnixSocket::new_stream().unwrap();
+    stale.bind(&path).unwrap();
+    drop(stale);
     // Stale: a socket nobody listens on. (Its inode number is no oracle:
     // the file system may give the new socket the same one.)
     assert_eq!(
