@@ -210,6 +210,12 @@ pub struct HostOptions {
     /// Only with every other option at its [`HostOptions::self_room`]
     /// value. A hub that requires franking refuses to host it.
     pub self_room: bool,
+    /// A discoverable room: its `base_room_policy` has `discoverable`
+    /// true (room-policy-04 §5), so every member's room catalogue keeps
+    /// it (docs/design/room-catalogue.md §3.1, §7.1). Not with `open`,
+    /// which has no `base_room_policy` to say it in. Who may join it from
+    /// outside is not changed by this: that is role 0's `canOpenJoin`.
+    pub discoverable: bool,
 }
 
 impl HostOptions {
@@ -225,6 +231,7 @@ impl HostOptions {
             parent: None,
             call: false,
             self_room: false,
+            discoverable: false,
         }
     }
 
@@ -1001,6 +1008,9 @@ pub enum FailPoint {
     /// In [`Agent::invite_details`], before the Welcome is staged: as a
     /// Welcome that cannot be read.
     ReadInvite,
+    /// In [`Agent::join`], before the Welcome is used: as a Welcome that
+    /// cannot be joined from, for good.
+    JoinWelcome,
     /// In [`Agent::host_room`]'s transaction, after the MLS group is
     /// created and before its first Commit: as a crash in the middle of
     /// building a new room's group.
@@ -2202,6 +2212,11 @@ impl Agent {
                 "a one-to-one room has a room policy; it cannot be open".to_owned(),
             ));
         }
+        if options.discoverable && options.open {
+            return Err(AgentError::Invalid(
+                "an open room has no base_room_policy; it cannot be discoverable".to_owned(),
+            ));
+        }
         if options.call && options.parent.is_none() {
             return Err(AgentError::Invalid(
                 "a call's room is a parent-dependent room; it needs a parent".to_owned(),
@@ -2675,6 +2690,8 @@ impl Agent {
             .iter()
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
+        #[cfg(feature = "fail-points")]
+        self.fail_at(FailPoint::JoinWelcome)?;
         let (welcome, tree) = self.invite_material(number)?;
         // A group this device left before, perhaps under an earlier
         // version that kept its state: OpenMLS refuses the Welcome while
@@ -4318,6 +4335,76 @@ impl Agent {
         Ok(self
             .base_room_policy(room)?
             .is_some_and(|base| bool::from(base.fixed_membership) && base.max_users == Some(2)))
+    }
+
+    /// Whether `room` is discoverable: its `base_room_policy` has
+    /// `discoverable` true (room-policy-04 §5: "the room is searchable in
+    /// some way"). False for a room without one, an open room, or one
+    /// whose policy does not decode. The room catalogue keeps such a room
+    /// the user is in (docs/design/room-catalogue.md §3.1).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn is_discoverable(&self, room: &str) -> Result<bool, AgentError> {
+        Ok(self
+            .base_room_policy(room)?
+            .is_some_and(|base| bool::from(base.discoverable)))
+    }
+
+    /// The target roles of role 0's `authorized_role_changes` entry from
+    /// role 0 itself, in an active room's `roles_list` (room-policy-04 §3,
+    /// §8.1.1: the roles a user who adds itself by `canOpenJoin` may take),
+    /// in the order the entry lists them; empty for a room without a
+    /// `roles_list`, without role 0, or without that entry.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn open_join_targets(&self, room: &str) -> Result<Vec<u32>, AgentError> {
+        Ok(self
+            .member(room)?
+            .component(ROLES_LIST)
+            .and_then(|data| RoleData::tls_deserialize_exact(data).ok())
+            .and_then(|roles| roles.roles.into_iter().find(|r| r.role_index == 0))
+            .and_then(|role| {
+                role.authorized_role_changes
+                    .into_iter()
+                    .find(|change| change.from_role_index == 0)
+            })
+            .map(|change| change.target_role_indexes)
+            .unwrap_or_default())
+    }
+
+    /// The first of an active room's `room_descriptions` (protocol-07
+    /// §7.6) that is plain text: its `media_type` empty (which §7.6 makes
+    /// `text/plain;charset=utf-8`) or `text/plain` with any parameters,
+    /// compared without ASCII case, and its content UTF-8. `None` if there
+    /// is none, or the room has no `room_metadata` or it does not decode.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn room_description(&self, room: &str) -> Result<Option<String>, AgentError> {
+        let plain = |media_type: &[u8]| {
+            let essence = media_type
+                .split(|b| *b == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii();
+            essence.is_empty() || essence.eq_ignore_ascii_case(b"text/plain")
+        };
+        Ok(self
+            .member(room)?
+            .component(ROOM_METADATA)
+            .and_then(|data| RoomMetaData::tls_deserialize_exact(data).ok())
+            .and_then(|metadata| {
+                metadata
+                    .room_descriptions
+                    .into_iter()
+                    .filter(|d| plain(&d.media_type))
+                    .find_map(|d| String::from_utf8(d.description_content).ok())
+            }))
     }
 
     /// The room URI of `room`'s parent room, if `room` is a
@@ -7110,6 +7197,7 @@ fn base_policy(options: &HostOptions) -> Result<BaseRoomPolicy, AgentError> {
     } else {
         default_base_policy()
     };
+    base.discoverable = Bool::from(options.discoverable);
     if let Some(parent) = &options.parent {
         base.parent_dependant = Bool::True;
         base.parent_room = vec![

@@ -1,7 +1,8 @@
 # The room catalogue: every room the user has met, served without leaking
 
 Design note, 2026-12-04, for bead mimid-7n7n.41. Partly built: plan
-steps 1 to 3 (§9; the recognizer, §3.2; the tables, §4). Mark
+steps 1 to 4 (§9; the recognizer, §3.2; the tables, §4; the sources,
+§3.1 to §3.3). Mark
 approved the plan on 2026-12-04 with his answers to eight questions
 (the bead's notes, Q1 to Q8), which this revision applies: only an
 explicit request looks a room up (Q2), JOIN of a catalogued channel
@@ -301,6 +302,30 @@ A blocked sender's messages are dropped before they are stored
 A refused invite (the invite policy refused it, `Invite::refused`)
 stays pending, so it is not yet a sighting; it becomes one when the user
 declines it.
+
+**As built** (plan step 4, bead mimid-7n7n.41.4): crates/mimid-agent-store
+`catalogue::sources`, with `Agent::is_discoverable`,
+`Agent::open_join_targets`, `Agent::room_description` and
+`HostOptions::discoverable` (the `base_room_policy` flag alone; step 7
+adds open join and the rest of §7.1). The readings §3.1 to §3.3 left
+open are decision mimid-1wgh.335. A message is scanned whatever its
+sender, the user's own included, so each of the user's devices records
+the same links (§1.2): what a sync stores as a new record, at its
+`received_at`, and this device's own message or edit when the hub's
+acceptance comes back, at that time; an edit received is met when it
+arrives. A room has one `Member` sighting for as long as the catalogue
+holds one of it, however many syncs, restarts or rejoins see it
+discoverable. Its details row is written at each epoch the sync sees
+(the sync reads them when some room's epoch moved, as it reads leaves),
+for each room the user is in that is discoverable or that the
+catalogue holds already, so a room that stops being discoverable is
+shown as it is now. `Lapsed` is `Store::accept_invite` failing because
+the Welcome cannot be joined from (an MLS, decoding or no-room error),
+once per room, inviter and name; the sync's own join of an invite the
+policy allows only reports its failure, as before. Nothing in it is a
+request: the tests (crates/mimid-agent-store/tests/catalogue_sources.rs)
+count the agent's `FetchGroupInfo` requests, with the next one armed to
+fail, and find none.
 
 ### 3.4 Later: provider directories
 

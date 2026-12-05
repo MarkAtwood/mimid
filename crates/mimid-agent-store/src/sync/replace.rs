@@ -134,6 +134,19 @@ impl Store {
                          a Message's attachments are set when it is created"
                     ));
                 }
+                // An edit's new text is scanned as a new message is, and
+                // its rooms are met now (room-catalogue.md §3.2).
+                crate::catalogue::sight_links(
+                    &mut state,
+                    uri,
+                    &text,
+                    &content.nested_part,
+                    &received.sender,
+                    &key,
+                    crate::catalogue::seconds(super::now_ms()),
+                    changes,
+                    &mut report.problems,
+                );
                 // What is reported is what is shown: the latest version.
                 let kept = keep_reportable(received, report);
                 state.edit_message(&key, text, body_type, at);

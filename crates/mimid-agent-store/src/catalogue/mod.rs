@@ -3,7 +3,9 @@
 //! discoverable, the room URIs in the messages they receive, and the
 //! invites they declined or that lapsed.
 //!
-//! [`scan`] finds room URIs in message text (§3.2). [`Catalogue`] holds
+//! [`scan`] finds room URIs in message text (§3.2), and `sources` records
+//! what a sync, a declined invite and an invite that cannot be joined
+//! show (§3.1 to §3.3). [`Catalogue`] holds
 //! the rooms met (§4): for each, its [`CatalogueRoom`], its
 //! [`Sighting`]s and at most one [`CatalogueDetails`], kept in
 //! [`crate::State::catalogue`] and saved in three tables of
@@ -39,8 +41,10 @@
 //!
 //! # Limitations
 //!
-//! - No source writes to it yet, and nothing looks a room up (plan steps
-//!   4 and 5).
+//! - Nothing looks a room up yet (plan step 5).
+//! - The sources (`sources`, §3.1 to §3.3) record what this device
+//!   receives: a room met only on another of the user's devices is not
+//!   here.
 //! - The whole catalogue is held in memory, as every other record is.
 //! - The catalogue is this device's: another device of the user's has
 //!   its own (§11 item 11).
@@ -51,6 +55,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::record::{CatalogueDetails, CatalogueRoom, DetailsRecord, Key, Sighting, SightingKind};
 
 pub mod scan;
+mod sources;
+
+pub(crate) use sources::{seconds, sight, sight_links, welcome_unusable};
 
 /// The most sightings a catalogue room keeps. INVENTED, NOT FROM SPEC:
 /// decision mimid-1wgh.308.
@@ -368,6 +375,12 @@ impl Catalogue {
         })
     }
 
+    /// The sightings of room `uri` (normalized), earliest first, if it is
+    /// held.
+    pub(crate) fn sightings(&self, uri: &str) -> Option<&[Sighting]> {
+        self.entries.get(uri).map(|e| e.sightings.as_slice())
+    }
+
     /// The rows by room, for [`crate::db`].
     pub(crate) fn rows(&self) -> &BTreeMap<String, Entry> {
         &self.entries
@@ -504,21 +517,9 @@ impl crate::Store {
     ///
     /// Those of [`Catalogue::add_sighting`]; nothing is then changed.
     pub fn record_sighting(&self, new: NewSighting) -> Result<Added, Refused> {
-        let added = self.state().add_sighting(new)?;
-        match &added {
-            Added::NewRoom { uri, evicted } => {
-                self.record(
-                    evicted
-                        .iter()
-                        .chain([uri])
-                        .map(|u| crate::Change::CatalogueChanged(u.clone())),
-                );
-            }
-            Added::Sighting { uri } => {
-                self.record([crate::Change::CatalogueChanged(uri.clone())]);
-            }
-            Added::Unchanged => {}
-        }
+        let mut changes = Vec::new();
+        let added = sight(&mut self.state(), new, &mut changes)?;
+        self.record(changes);
         Ok(added)
     }
 
