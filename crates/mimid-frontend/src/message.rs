@@ -1485,7 +1485,7 @@ impl RecordStub {
 
     /// The members after `type`, in this order: `tooLarge`, which must be
     /// true; no `record`; `key`, `size`, `room`.
-    fn read_rest(record_type: RecordType, mut f: Fields) -> Result<Self, DecodeError> {
+    pub(crate) fn read_rest(record_type: RecordType, mut f: Fields) -> Result<Self, DecodeError> {
         if !f.bool("tooLarge")? {
             return Err(DecodeError::Invalid("tooLarge"));
         }

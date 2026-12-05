@@ -23,7 +23,7 @@
 use mimid_live::cbor::Value;
 
 use crate::fields::{Extra, Fields, Writer};
-use crate::message::{RecordStub, names};
+use crate::message::{RecordStub, RecordType, names};
 use crate::payload::{Payload, RecordImage};
 use crate::{BLOB_CHUNK_LEN, DecodeError};
 
@@ -82,18 +82,25 @@ pub struct HistoryPage {
 pub enum HistoryEntry {
     /// The message's image.
     Message(RecordImage),
-    /// `{type, key, tooLarge, size, ? room}`, in place of the image.
+    /// `{type, key, tooLarge, size, ? room}`, in place of the image; its
+    /// `type` is always `Message`.
     Stub(RecordStub),
 }
 
 impl HistoryEntry {
     /// An entry: a stub if it is a map with a `tooLarge` member, as a
-    /// `Records` entry is; else an image (decision mimid-1wgh.346).
+    /// `Records` entry is; else an image (decision mimid-1wgh.346). A
+    /// page holds only messages, so a stub's `type` must be `Message`,
+    /// checked before its other members (decision mimid-1wgh.346 item 2).
     fn read(value: Value) -> Result<Self, DecodeError> {
         let stub = matches!(&value, Value::Map(entries)
             if entries.iter().any(|(k, _)| matches!(k, Value::Text(t) if t == "tooLarge")));
         if stub {
-            RecordStub::read("messages", value).map(Self::Stub)
+            let mut f = Fields::of("messages", value)?;
+            if RecordType::read(&mut f, "type")? != RecordType::Message {
+                return Err(DecodeError::Invalid("type"));
+            }
+            RecordStub::read_rest(RecordType::Message, f).map(Self::Stub)
         } else {
             RecordImage::new(value).map(Self::Message)
         }

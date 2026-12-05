@@ -419,7 +419,9 @@ bool mfe_stub_entry(const mfe_value *entry, mfe_record_stub *stub);
  * (mimid-frontend's HistoryPage), with the same refusals. *messages (if
  * not NULL) is its array, oldest first, pointing into result: each entry
  * a message's image, or, if mfe_stub_entry reads it, the stub of a
- * message too large for a frame (decision mimid-1wgh.346). *more (if not
+ * message too large for a frame, whose type is always
+ * MFE_RECORD_MESSAGE: a stub of any other type is refused (decision
+ * mimid-1wgh.346 item 2). *more (if not
  * NULL) says whether there are more beyond the page. MFE_OK, MFE_EPROTO
  * (err, if not NULL, says why) or MFE_EINVAL for a NULL result. */
 int mfe_history_page(const mfe_value *result, const mfe_value **messages,
