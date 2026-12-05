@@ -1,12 +1,14 @@
 //! A room looked up on the user's explicit request
 //! (docs/design/room-catalogue.md §5; beads mimid-7n7n.41.5,
-//! mimid-7n7n.41.17): [`crate::Store::lookup_room`] records a room the
-//! catalogue does not hold with a [`SightingKind::Requested`] sighting
-//! (§3.5), applies §5.1's rules 3 and 4, asks the agent
+//! mimid-7n7n.41.17, mimid-7n7n.41.18): [`crate::Store::lookup_room`]
+//! applies §5.1's rules 3 and 4, asks the agent
 //! ([`mimid_agent_core::Agent::room_details`]), and keeps what the room's
-//! GroupInfo said, or the hub's refusal, as the room's details row; and
-//! [`crate::Store::join_catalogue_room`] joins a room by external Commit
-//! (§5.3; bead mimid-7n7n.41.6), recording it the same way first.
+//! GroupInfo said, or the hub's refusal, as the room's details row, a
+//! room the catalogue did not hold being recorded with a
+//! [`SightingKind::Requested`] sighting (§3.5) only when its details come
+//! back; and [`crate::Store::join_catalogue_room`] joins a room by
+//! external Commit (§5.3; bead mimid-7n7n.41.6), recording a room it did
+//! not hold the same way once the join succeeds.
 //!
 //! Nothing here runs unless a front end calls it for a user who asked
 //! (§5.1 rule 2; decision mimid-1wgh.314): no sync, listing, sighting or
@@ -67,16 +69,17 @@ impl Store {
     /// Looks room `uri` (in any spelling) up, on the user's explicit
     /// request of this one room (docs/design/room-catalogue.md §5.1;
     /// decision mimid-1wgh.314), and keeps the answer as its details row,
-    /// of source [`DetailsSource::Fetched`]. A room the catalogue does not
-    /// hold is first recorded with a [`SightingKind::Requested`] sighting,
-    /// met now, which stays whatever the answer (§3.5; decision
-    /// mimid-1wgh.338); a room it holds gets none, so asking again adds
-    /// nothing. The details row is what the room's verified
+    /// of source [`DetailsSource::Fetched`]: what the room's verified
     /// GroupInfo says at its epoch, or the hub's refusal at epoch 0
-    /// (decision mimid-1wgh.331). Returns the room's entry as it then
-    /// stands, with [`crate::Change::CatalogueChanged`] recorded if the
-    /// row changed it, which the next save publishes. A row of an epoch no later than the one held
-    /// changes nothing.
+    /// (decision mimid-1wgh.331). A room the catalogue does not hold is
+    /// asked for with nothing recorded first; only if the answer is the
+    /// room's details is it recorded, with a [`SightingKind::Requested`]
+    /// sighting, met now, and the details row together (§3.5; decision
+    /// mimid-1wgh.338 item 3, as Mark changed it). A room held gets no
+    /// sighting, so asking again adds none. Returns the room's entry as it
+    /// then stands, with [`crate::Change::CatalogueChanged`] recorded if
+    /// the answer changed it, which the next save publishes. A row of an
+    /// epoch no later than the one held changes nothing.
     ///
     /// The request tells the user's provider and the room's hub that the
     /// user asked about the room (§5.2); the front end says so before the
@@ -84,20 +87,32 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Before anything is sent or recorded: [`ActionError::NotARoomUri`].
-    /// Before anything is sent: [`ActionError::NotCatalogued`] for a room
-    /// the catalogue does not hold and cannot take, because every room it
-    /// holds is one the user is in (decision mimid-1wgh.331 item 2), and,
-    /// without `again`,
+    /// Before anything is sent or recorded: [`ActionError::NotARoomUri`];
+    /// [`ActionError::NotCatalogued`] for a room the catalogue does not
+    /// hold and cannot take, because every room it holds is one the user
+    /// is in (decision mimid-1wgh.331 item 2); and, without `again`,
     /// [`ActionError::ClosedWhenLookedUp`] for a room whose last look-up
     /// was refused, or whose last details say role 0 lacks `canOpenJoin`
-    /// while the user is not in it (§5.1 rule 3). After:
+    /// while the user is not in it (§5.1 rule 3). After, with nothing
+    /// kept: [`ActionError::LookupRefused`] for a refusal of a room the
+    /// catalogue did not hold, which a retry asks again;
     /// [`ActionError::Agent`] for the provider's errors and for an answer
-    /// that fails the agent's checks, and then nothing is kept.
+    /// that fails the agent's checks; and [`ActionError::NotCatalogued`]
+    /// for a room forgotten, or a catalogue filled, while the agent asked.
     pub async fn lookup_room(&self, uri: &str, again: bool) -> Result<CatalogueEntry, ActionError> {
         let room = scan::room_uri(uri).ok_or_else(|| ActionError::NotARoomUri(uri.to_owned()))?;
-        let entry = self.catalogue_or_request(&room)?;
-        if !again && closed(entry.details.as_ref(), entry.joined) {
+        let held = {
+            let state = self.state();
+            let held = state.catalogue_entry(&room);
+            if held.is_none() && !state.catalogue.can_take(&state.joined_room_uris()) {
+                return Err(ActionError::NotCatalogued(room));
+            }
+            held
+        };
+        if let Some(entry) = &held
+            && !again
+            && closed(entry.details.as_ref(), entry.joined)
+        {
             return Err(ActionError::ClosedWhenLookedUp(room));
         }
         let lookup = self.agent.lock().await.room_details(&room).await?;
@@ -110,19 +125,31 @@ impl Store {
                 source: DetailsSource::Fetched,
                 record: DetailsRecord::Room(facts(&details)),
             },
-            RoomLookup::Refused(refusal) => CatalogueDetails {
-                uri: room.clone(),
-                epoch: 0,
-                fetched_at,
-                source: DetailsSource::Fetched,
-                record: DetailsRecord::Refused {
-                    refusal: match refusal {
-                        RoomRefusal::NotAuthorized => LookupRefusal::NotAuthorized,
-                        RoomRefusal::TooLarge => LookupRefusal::TooLarge,
-                        _ => LookupRefusal::NoSuchRoom,
-                    },
-                },
-            },
+            RoomLookup::Refused(refusal) => {
+                let refusal = match refusal {
+                    RoomRefusal::NotAuthorized => LookupRefusal::NotAuthorized,
+                    RoomRefusal::TooLarge => LookupRefusal::TooLarge,
+                    _ => LookupRefusal::NoSuchRoom,
+                };
+                if held.is_none() {
+                    // Decision mimid-1wgh.338 item 3 (B): a refusal of a
+                    // room not held keeps nothing.
+                    tracing::info!(
+                        name: "catalogue_room_lookup_refused",
+                        room_id = room.as_str(),
+                        refusal = ?refusal,
+                        "a room the user asked to look up was refused and is not recorded"
+                    );
+                    return Err(ActionError::LookupRefused { room, refusal });
+                }
+                CatalogueDetails {
+                    uri: room.clone(),
+                    epoch: 0,
+                    fetched_at,
+                    source: DetailsSource::Fetched,
+                    record: DetailsRecord::Refused { refusal },
+                }
+            }
             _ => {
                 return Err(ActionError::Agent(mimid_agent_core::AgentError::Invalid(
                     "an outcome of a look-up this store does not know".to_owned(),
@@ -135,9 +162,13 @@ impl Store {
             refused = matches!(details.record, DetailsRecord::Refused { .. }),
             "looked a catalogue room up on the user's request"
         );
-        // The room may have been forgotten while the agent asked.
-        self.record_catalogue_details(details)
-            .map_err(|_| ActionError::NotCatalogued(room.clone()))?;
+        if held.is_some() {
+            // The room may have been forgotten while the agent asked.
+            self.record_catalogue_details(details)
+                .map_err(|_| ActionError::NotCatalogued(room.clone()))?;
+        } else {
+            self.record_requested(&room, Some(details))?;
+        }
         // The next save, the sync's, publishes the change.
         self.want_sync();
         self.catalogue_room(&room)
@@ -155,13 +186,14 @@ impl Store {
     /// with it the catalogue entry's `joined`, come with the next
     /// [`Store::sync`], as for an accepted invite.
     ///
-    /// A room the catalogue does not hold, that the user is not in, is
-    /// first recorded with a [`SightingKind::Requested`] sighting, as a
-    /// look-up records it, and kept whatever the join's outcome; a
-    /// catalogue too full to take it does not stop the join (decision
-    /// mimid-1wgh.339 item 3). A join is not a look-up (item 4): §5.1's
-    /// rule 3 does not hold it back, and the GroupInfo it reads is not
-    /// kept as a details row.
+    /// A room the catalogue does not hold, that the user was not in, is
+    /// recorded with a [`SightingKind::Requested`] sighting, as a look-up
+    /// records it, once the join succeeds, and not if it fails (decision
+    /// mimid-1wgh.339 item 3, as Mark adjusted it for decision
+    /// mimid-1wgh.338 item 3); a catalogue too full to take it does not
+    /// undo the join. A join is not a look-up (item 4): §5.1's rule 3
+    /// does not hold it back, and the GroupInfo it reads is not kept as a
+    /// details row.
     ///
     /// Joining tells every member of the room, its hub and the user's
     /// provider that the user joined (§5.3); the front end says so in its
@@ -174,43 +206,50 @@ impl Store {
     /// (`AgentError::Refused`), the room's policy
     /// (`AgentError::NotPermitted` naming `canOpenJoin`), or any other of
     /// [`mimid_agent_core::Agent::join_open`]'s errors. Then nothing is
-    /// joined and nothing waits in the outbox, except after
+    /// joined or recorded, and nothing waits in the outbox, except after
     /// `AgentError::UpdateQueued`, when the next sync sends the Commit
-    /// again.
+    /// again; a room that Commit joins is not recorded by this call.
     pub async fn join_catalogue_room(&self, uri: &str) -> Result<String, ActionError> {
         let room = scan::room_uri(uri).ok_or_else(|| ActionError::NotARoomUri(uri.to_owned()))?;
         let mut agent = self.agent.lock().await;
         // A room the agent is in is the agent's to refuse, and gets no
         // sighting for it.
-        if agent.epoch(&room).is_err() {
-            // Decision mimid-1wgh.339 item 3: a full catalogue keeps
-            // nothing, and the join goes on.
-            if let Err(error) = self.catalogue_or_request(&room) {
-                tracing::info!(
-                    name: "catalogue_room_not_recorded",
-                    room_id = room.as_str(),
-                    error = &error as &dyn std::error::Error,
-                    "a room the user asked to join is not recorded in the catalogue"
-                );
-            }
-        }
+        let was_in = agent.epoch(&room).is_ok();
         agent.join_open(&room).await?;
         drop(agent);
+        // Decision mimid-1wgh.339 item 3: a full catalogue keeps nothing,
+        // and the join stands.
+        if !was_in && let Err(error) = self.record_requested(&room, None) {
+            tracing::info!(
+                name: "catalogue_room_not_recorded",
+                room_id = room.as_str(),
+                error = &error as &dyn std::error::Error,
+                "a room the user joined is not recorded in the catalogue"
+            );
+        }
         // The room's record comes with the sync.
         self.want_sync();
         Ok(room)
     }
 
-    /// Catalogue room `room` (normalized), recorded first with a
-    /// [`SightingKind::Requested`] sighting if the catalogue does not hold
-    /// it (§3.5; decision mimid-1wgh.338). The check and the sighting are
-    /// under one hold of the state, so a sighting that arrives meanwhile
-    /// cannot make a held room get a second one.
-    fn catalogue_or_request(&self, room: &str) -> Result<CatalogueEntry, ActionError> {
+    /// Records room `room` (normalized) with a [`SightingKind::Requested`]
+    /// sighting if the catalogue does not hold it, and `details`, if any,
+    /// as its details row (§3.5; decision mimid-1wgh.338). All of it is
+    /// under one hold of the state: whether the room is held is checked
+    /// there, so a room a sync sighted while the agent asked gets no
+    /// Requested sighting, and a save cannot write the sighting without
+    /// the row.
+    fn record_requested(
+        &self,
+        room: &str,
+        details: Option<CatalogueDetails>,
+    ) -> Result<(), ActionError> {
+        let not_catalogued = |_| ActionError::NotCatalogued(room.to_owned());
         let mut changes = Vec::new();
-        let entry = {
+        let requested = {
             let mut state = self.state();
-            if state.catalogue_entry(room).is_none() {
+            let requested = state.catalogue_entry(room).is_none();
+            if requested {
                 let new = NewSighting {
                     uri: room.to_owned(),
                     kind: SightingKind::Requested,
@@ -219,22 +258,29 @@ impl Store {
                     message: None,
                     name: None,
                 };
-                sight(&mut state, new, &mut changes)
-                    .map_err(|_| ActionError::NotCatalogued(room.to_owned()))?;
+                sight(&mut state, new, &mut changes).map_err(not_catalogued)?;
             }
-            state.catalogue_entry(room)
+            if let Some(details) = details
+                && state
+                    .catalogue
+                    .write_details(details)
+                    .map_err(not_catalogued)?
+            {
+                changes.push(crate::Change::CatalogueChanged(room.to_owned()));
+            }
+            requested
         };
-        if !changes.is_empty() {
+        if requested {
             tracing::info!(
                 name: "catalogue_room_requested",
                 room_id = room,
-                "recorded a room the user asked to look up or join"
+                "recorded a room the user looked up or joined"
             );
-            self.record(changes);
-            // The next save, the sync's, writes the sighting.
-            self.want_sync();
         }
-        entry.ok_or_else(|| ActionError::NotCatalogued(room.to_owned()))
+        if !changes.is_empty() {
+            self.record(changes);
+        }
+        Ok(())
     }
 }
 

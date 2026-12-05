@@ -358,6 +358,18 @@ pub enum ActionError {
     /// mimid-1wgh.314). Nothing was sent.
     #[error("{0} was closed when last looked up; ask again to look it up once more")]
     ClosedWhenLookedUp(String),
+    /// A look-up of a room the room catalogue did not hold that the hub,
+    /// or the user's provider, refused. Nothing was kept, so asking again
+    /// sends the request again (docs/design/room-catalogue.md §5.1;
+    /// decision mimid-1wgh.338 item 3). A refusal of a room the catalogue
+    /// holds is kept as its details row instead.
+    #[error("the look-up of {room} was refused ({refusal:?})")]
+    LookupRefused {
+        /// The room URI, normalized.
+        room: String,
+        /// Why.
+        refusal: crate::record::LookupRefusal,
+    },
 }
 
 impl ActionError {

@@ -1651,8 +1651,9 @@ pub enum SightingKind {
     /// Reserved for a provider directory's listing (§3.4,
     /// mimid-1wgh.288); no source makes it yet. Number 5.
     Directory,
-    /// The user asked to look up a room the catalogue did not hold
-    /// ([`crate::Store::lookup_room`], §5.1). Number 6.
+    /// The user looked up a room the catalogue did not hold and got its
+    /// details ([`crate::Store::lookup_room`], §5.1), or joined it
+    /// ([`crate::Store::join_catalogue_room`], §5.3). Number 6.
     Requested,
 }
 

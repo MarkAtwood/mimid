@@ -5,9 +5,11 @@
 //! what it says, or the hub's refusal, as the room's details row, and
 //! applies §5.1's rule 3: a room that refused, or said it is not open, is
 //! not asked again without `again`. A room the catalogue does not hold
-//! is recorded with one `Requested` sighting and then looked up (bead
-//! mimid-7n7n.41.17; decision mimid-1wgh.338). Nothing is asked for what
-//! is no room URI, nor when the catalogue is listed or a sync runs.
+//! is looked up with nothing recorded, and is recorded with one
+//! `Requested` sighting only when its details come back (beads
+//! mimid-7n7n.41.17, mimid-7n7n.41.18; decision mimid-1wgh.338). Nothing
+//! is asked for what is no room URI, nor when the catalogue is listed or
+//! a sync runs.
 //!
 //! Oracles: what alice made each room with (its name, `discoverable`,
 //! role 0's `canOpenJoin` and its target role, one participant and one
@@ -299,14 +301,14 @@ fn kinds(entry: &CatalogueEntry) -> Vec<SightingKind> {
     entry.sightings.iter().map(|s| s.kind).collect()
 }
 
-/// bob types room URIs he never met (decision mimid-1wgh.338). Each is
-/// recorded with one `Requested` sighting, from no one, before it is
-/// asked for, and then looked up as a catalogue room is: alice's open
-/// room gives its details, a room the hub does not have is kept as
-/// `noSuchRoom`, and a request that fails keeps the sighting and no
-/// details. Asking again adds no sighting. A URI that names no room is
-/// refused with nothing recorded or asked; listing and syncing ask for
-/// nothing; the rows are as loaded after a restart.
+/// bob types room URIs he never met (decision mimid-1wgh.338, item 3 as
+/// Mark changed it). Alice's open room gives its details, and is recorded
+/// with them and one `Requested` sighting, from no one; asking again adds
+/// no sighting. A room the hub does not have is refused with nothing
+/// kept, and a request that fails keeps nothing either, so each retry is
+/// sent. A URI that names no room is refused with nothing recorded or
+/// asked; listing and syncing ask for nothing; the rows are as loaded
+/// after a restart.
 #[tokio::test]
 async fn bob_looks_up_rooms_he_typed() {
     let dir = tempfile::tempdir().unwrap();
@@ -382,44 +384,48 @@ async fn bob_looks_up_rooms_he_typed() {
     assert_eq!(requests(&bob), 2);
     assert_eq!(again.sightings, [sighting]);
 
-    // A room the hub does not have: recorded, and kept as refused.
-    let entry = bob.lookup_room(missing, false).await.unwrap();
-    assert_eq!(requests(&bob), 3);
-    assert_eq!(kinds(&entry), [SightingKind::Requested]);
-    assert_eq!(
-        details(&entry).2,
-        DetailsRecord::Refused {
-            refusal: LookupRefusal::NoSuchRoom
-        }
-    );
+    // A room the hub does not have: refused, and nothing kept, so rule 3
+    // does not hold back a retry, which is asked again.
+    for asked in [3, 4] {
+        let refused = bob.lookup_room(missing, false).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ActionError::LookupRefused { room, refusal: LookupRefusal::NoSuchRoom })
+                    if room == missing
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(requests(&bob), asked);
+        assert_eq!(bob.catalogue_room(missing), None, "nothing kept");
+    }
 
-    // A request that fails: the sighting stays, with no details.
+    // A request that fails on the way: nothing kept either; the retry is
+    // sent, and the hub's refusal keeps nothing.
     bob.provider().fail_next_request(OpKind::FetchGroupInfo);
     assert!(matches!(
         bob.lookup_room(unanswered, false).await,
         Err(ActionError::Agent(_))
     ));
-    assert_eq!(requests(&bob), 4);
-    let entry = bob.catalogue_room(unanswered).expect("recorded");
-    assert_eq!(kinds(&entry), [SightingKind::Requested]);
-    assert_eq!(entry.details, None);
-    // Asked again, it is a catalogue room: no second sighting.
-    let entry = bob.lookup_room(unanswered, false).await.unwrap();
     assert_eq!(requests(&bob), 5);
-    assert_eq!(kinds(&entry), [SightingKind::Requested]);
-    assert_eq!(
-        details(&entry).2,
-        DetailsRecord::Refused {
-            refusal: LookupRefusal::NoSuchRoom
-        }
-    );
+    assert_eq!(bob.catalogue_room(unanswered), None, "nothing kept");
+    assert!(matches!(
+        bob.lookup_room(unanswered, false).await,
+        Err(ActionError::LookupRefused {
+            refusal: LookupRefusal::NoSuchRoom,
+            ..
+        })
+    ));
+    assert_eq!(requests(&bob), 6);
+    assert_eq!(bob.catalogue_room(unanswered), None, "nothing kept");
 
     // Listing and syncing ask for nothing.
-    assert_eq!(bob.catalogue().len(), 3);
+    assert_eq!(bob.catalogue().len(), 1);
     bob.sync().await.unwrap();
-    assert_eq!(requests(&bob), 5);
+    assert_eq!(requests(&bob), 6);
 
-    // Saved as kind 6, and loaded so after a restart.
+    // One sighting, of kind 6, and one details row are saved, and loaded
+    // so after a restart.
     bob.save().await.unwrap();
     let held = bob.catalogue();
     let database = rusqlite::Connection::open(bob.database_path()).unwrap();
@@ -430,13 +436,15 @@ async fn bob_looks_up_rooms_he_typed() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    let mut expected = vec![
-        (typed.clone(), 6),
-        (missing.to_owned(), 6),
-        (unanswered.to_owned(), 6),
-    ];
-    expected.sort();
-    assert_eq!(rows, expected);
+    assert_eq!(rows, [(typed.clone(), 6)]);
+    let rows: Vec<String> = database
+        .prepare("SELECT uri FROM catalogue_details")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, [typed]);
     drop(database);
     drop(bob);
 
