@@ -22,15 +22,16 @@
 //! message whose own `Event::Sent` is read late need no such check: the
 //! record keeps its index entry, so that sync only settles it.
 //!
-//! A retraction the hub takes is retracted at the hub's time once the
-//! sync reads its `Event::Sent` ([`State::change_sent`]), so that a
-//! peer's reaction the hub accepted before it, which that sync reads
-//! after it, is dropped as the peers' retraction dropped it
-//! ([`crate::sync`]; bead mimid-mvq7; decision mimid-1wgh.347). A peer's
-//! reaction read while the retraction is still queued, which happens in
-//! the sync that reads the hub's refusal of it, is kept: the undo comes
-//! after every event of that sync, and the message it restores holds
-//! the reaction, as the peers' does.
+//! A retracted message holds no reactions, and a peer's reaction to one
+//! is dropped whenever it is read ([`crate::sync`]; decision
+//! mimid-1wgh.347). A peer's reaction read while this device's
+//! retraction of the message is still queued, as in the sync that reads
+//! the hub's refusal of it, is kept: the undo comes after every event of
+//! that sync, and the message it restores holds the reaction, as the
+//! peers' does. A retraction the hub takes is retracted again once the
+//! sync reads its `Event::Sent` ([`State::change_sent`]): at the hub's
+//! time, which is the `deletedAt` the peers have (decision
+//! mimid-1wgh.65), and without any reaction kept while it was queued.
 //!
 //! An unban queued so removes the ban record at once. Its record is kept
 //! here too ([`crate::State::lifted_bans`]): if the room still holds the
@@ -224,10 +225,10 @@ impl State {
     }
 
     /// Drops the queued change whose message is `id`: the hub took it, at
-    /// `accepted_at`. A retraction's record is then retracted at the
-    /// hub's time, as the peers have it, not at the time it was queued
-    /// (module documentation); its key is returned, the record having
-    /// changed.
+    /// `accepted_at`. A retraction's record is then retracted again at
+    /// the hub's time, as the peers have it, not at the time it was
+    /// queued, and loses any reaction kept while it was queued (module
+    /// documentation); its key is returned if the record changed.
     pub fn change_sent(&mut self, id: &MessageId, accepted_at: u64) -> Option<Key> {
         let mut retracted = None;
         self.queued_changes.retain(|q| {
@@ -240,13 +241,14 @@ impl State {
             false
         });
         let key = retracted?;
-        match &mut self.messages.get_mut(&key)?.deleted {
-            Some(deletion) if deletion.for_all && deletion.at != accepted_at => {
-                deletion.at = accepted_at;
-                Some(key)
+        let message = self.messages.get(&key)?;
+        let changed = match message.deleted {
+            Some(deletion) if deletion.for_all => {
+                deletion.at != accepted_at || !message.reactions.is_empty()
             }
-            _ => None,
-        }
+            _ => false,
+        };
+        (changed && self.retract_message(&key, accepted_at)).then_some(key)
     }
 
     /// Whether a retraction of message `key` is queued.

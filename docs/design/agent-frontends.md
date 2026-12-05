@@ -2258,11 +2258,14 @@ Added on 2026-11-20:
       refused (§9.3); an edit of a reaction is not applied. A reaction to
       a message not stored here is skipped. At most
       `MAX_REACTIONS_PER_MESSAGE` (1024, INVENTED) per message. A
-      retraction of the message drops its reactions: those the hub
-      accepted before it, including one read after it, as the
-      retracting device reads its own retraction's answer before what
-      the hub delivered meanwhile; one accepted after it is kept
-      (decision mimid-1wgh.347, bead mimid-mvq7). `Store::react`
+      retracted message holds no reactions: the retraction drops them
+      all, and a reaction read later that names a retracted message is
+      skipped whenever the hub accepted it, so every device ends with
+      none whatever order it reads the two in. While this device's own
+      retraction of the message is queued, a reaction read is kept, so
+      the undo of a refusal restores the message with it; a queued
+      retraction the hub takes drops it then (decision mimid-1wgh.347,
+      beads mimid-mvq7, mimid-yp75). `Store::react`
       sends one, naming the version the user saw or else the latest, as
       a reply does (§7.26); the kept reaction keeps the version it names
       (`Reaction::in_reply_to`), and `Store::unreact` takes back one of
