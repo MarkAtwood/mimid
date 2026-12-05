@@ -871,7 +871,22 @@ impl JmapExt {
             // A direct Chat has no members (draft-atwood-jmap-chat-00
             // §Chat `members`: "Group chats only").
             Some(chat) if chat.kind == jmap_chat_types::ChatKind::Direct => return Ok(()),
-            Some(chat) => chat.members.unwrap_or_default(),
+            Some(chat) => {
+                // A group Chat made before it had one (bead mimid-1wgh.294).
+                if chat.history_visibility.is_none() {
+                    self.inner
+                        .update_object::<Chat>(
+                            &self.account,
+                            &self.account,
+                            &id,
+                            from_json(json!({
+                                "historyVisibility": crate::render::HISTORY_VISIBILITY,
+                            }))?,
+                        )
+                        .await?;
+                }
+                chat.members.unwrap_or_default()
+            }
         };
         let mut after = if changed {
             self.render(&store.state()).members(&room, &members, &now())

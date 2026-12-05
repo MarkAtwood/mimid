@@ -38,7 +38,7 @@
 
 use jmap_chat_types::{
     BodyType, Chat, ChatBan, ChatContact, ChatKind, ChatMember, ChatMemberRole, DeliveryState,
-    Message, ReadPosition, SenderAssignedId,
+    HistoryVisibility, Message, ReadPosition, SenderAssignedId,
 };
 use jmap_server::{Id, UTCDate};
 use mimid_agent_store::State;
@@ -89,6 +89,13 @@ fn object(value: Value) -> Map<String, Value> {
 pub(crate) fn reachable(person: &record::Person) -> bool {
     person.clients.is_some_and(|n| n > 0)
 }
+
+/// A group Chat's `historyVisibility` (draft-atwood-jmap-chat-00 §Chat;
+/// bead mimid-1wgh.294): `joined`. A new member of an MLS group gets no
+/// key to the epochs before its Welcome, and the agent keeps only what it
+/// decrypted, so it gives a member only the Messages from its joining
+/// onwards (decision mimid-1wgh.19).
+pub(crate) const HISTORY_VISIBILITY: HistoryVisibility = HistoryVisibility::Joined;
 
 /// A stored `senderMsgId` as the JMAP type (draft-atwood-jmap-chat-00
 /// §Message IDs: an opaque string of 1 to 255 octets). The store's ids
@@ -373,6 +380,7 @@ impl Render<'_> {
         } else {
             chat.name = Some(room.name.clone().unwrap_or_default());
             chat.members = Some(members);
+            chat.history_visibility = Some(HISTORY_VISIBILITY);
         }
         chat.message_expiry_seconds = room.message_expiry_seconds;
         chat

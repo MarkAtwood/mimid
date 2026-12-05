@@ -540,6 +540,9 @@ async fn two_accounts_chat_through_jmap() {
     );
     assert_eq!(chats[0]["name"], json!("planning"));
     assert_eq!(chats[0]["kind"], json!("group"));
+    // draft-atwood-jmap-chat-00 §Chat `historyVisibility` (bead
+    // mimid-1wgh.294): bob gets nothing from before his Welcome.
+    assert_eq!(chats[0]["historyVisibility"], json!("joined"));
     let contacts = bob.get("ChatContact", None).await;
     assert_eq!(contacts.len(), 1, "{contacts:?}");
     assert_eq!(contacts[0]["identity"], json!(ALICE));
