@@ -120,6 +120,9 @@ mimid-frontend-client = { path = "../mimid-frontend-client" }
 # program against this daemon's socket (bead mimid-wmdj.1.7). Dev only,
 # as above.
 mimid-irc = { path = "../mimid-irc" }
+# tests/irc_catalogue.rs counts the GroupInfo requests an agent sent
+# (`ProviderHandle::requests` takes the live stream's `OpKind`).
+mimid-live = { path = "../mimid-live" }
 mimid-server = { path = "../mimid-server" }
 tempfile = "=3.23.0"
 # A JMAP WebSocket client for the call-negotiation test (bead

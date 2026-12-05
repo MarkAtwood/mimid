@@ -27,8 +27,15 @@
 //! # Limitations
 //!
 //! - English only.
-//! - Rooms are made with JOIN and left with PART (§7.1), so the service
-//!   has no `create` or `leave`.
+//! - Rooms are left with PART (§7.1), so the service has no `leave`.
+//!   They are made with JOIN, or with `create` for a room that may be
+//!   found or joined from outside (docs/design/room-catalogue.md §7.1).
+//! - Outside the agent's process the room catalogue's commands
+//!   (`catalogue`, `lookup`, `join`, `forget-room`, `create`, `access`)
+//!   run at the agent, a channel of a room shown here sent as its URI;
+//!   they answer with URIs, and a number from `catalogue` is refused
+//!   there, since the agent keeps no listing per front end (decision
+//!   mimid-1wgh.343 item 10).
 //! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
 //!   neither MIMI operation carries one.
 
@@ -219,6 +226,22 @@ impl Session {
                         None => self.service_says(&format!("(no channel)  {state}  {uri}")),
                     }
                 }
+                // docs/design/room-catalogue.md §6.1, decision
+                // mimid-1wgh.319: the catalogue's count and the hint.
+                let met = self
+                    .shared
+                    .store
+                    .state()
+                    .catalogue_entries()
+                    .iter()
+                    .filter(|entry| !entry.joined)
+                    .count();
+                if met > 0 {
+                    self.service_says(&format!(
+                        "and {met} room(s) in the catalogue that you are not in: LIST shows \
+                         them, catalogue numbers them"
+                    ));
+                }
             }
             Command::Invites => {
                 let invites: Vec<Invite> = self.shared.store.state().invites.clone();
@@ -317,6 +340,42 @@ impl Session {
         text: &'a str,
     ) -> Option<Command<'a>> {
         let command = service::parse(text, &DIALECT);
+        // The room catalogue's commands run at the agent, which holds the
+        // catalogue; a channel of a room shown here is sent as its URI,
+        // and a number is the agent's to refuse, since it keeps no
+        // listing (decision mimid-1wgh.343 item 10).
+        // `Some(room)` for a catalogue command, the room it names if any.
+        let catalogue: Option<Option<&str>> = match &command {
+            Command::Lookup { room, .. }
+            | Command::Join(room)
+            | Command::ForgetRoom(room)
+            | Command::Access { room, .. } => Some(Some(*room)),
+            Command::Catalogue(_) | Command::Create { .. } => Some(None),
+            _ => None,
+        };
+        if let Some(room) = catalogue {
+            let sent = match room {
+                Some(room) if room.starts_with(['#', '&']) => {
+                    let Some(uri) = self.room_uri_named(room) else {
+                        self.service_says(&format!("{room}: no such channel here"));
+                        return None;
+                    };
+                    let verb = text.split_whitespace().next().unwrap_or_default();
+                    let rest = service::after_words(text, 2);
+                    format!("{verb} {uri} {rest}").trim_end().to_owned()
+                }
+                _ => text.to_owned(),
+            };
+            match client.service(&sent).await {
+                Ok(lines) => {
+                    for line in lines {
+                        self.service_says(&line);
+                    }
+                }
+                Err(error) => self.service_says(&agent_did_not_answer(&error)),
+            }
+            return None;
+        }
         let name = match &command {
             Command::Allow(name)
             | Command::Deny(name)
@@ -960,9 +1019,63 @@ impl Caller for InProcess<'_> {
     fn credential_label(&self) -> String {
         self.session.credential_label()
     }
+
+    fn room_named(&mut self, name: &str) -> Option<String> {
+        self.session.room_uri_named(name)
+    }
+
+    fn room_handle(&mut self, uri: &str) -> Option<String> {
+        channel_of_uri(&*self.session.shared, uri)
+    }
+
+    fn keep_numbers(&mut self, uris: Vec<String>) {
+        self.session.catalogue_numbers = uris;
+    }
+
+    fn numbered(&self, n: usize) -> Option<String> {
+        n.checked_sub(1)
+            .and_then(|at| self.session.catalogue_numbers.get(at))
+            .cloned()
+    }
+
+    fn warn_before_lookup(&mut self) -> bool {
+        !std::mem::replace(&mut self.session.lookup_warned, true)
+    }
+}
+
+/// The channel this front end shows room `uri` under, or holds for it in
+/// the room catalogue (docs/design/room-catalogue.md §6.1 "Names"). The
+/// state is locked before the names ([`crate::locks`]).
+fn channel_of_uri(locks: &impl Locks, uri: &str) -> Option<String> {
+    let normal = mimid_agent_store::catalogue::scan::room_uri(uri);
+    let state = locks.state();
+    let key = state
+        .rooms
+        .values()
+        .find(|room| room.uri == uri || normal.as_deref() == Some(room.uri.as_str()))
+        .map(|room| room.key.clone());
+    let names = locks.names();
+    key.and_then(|key| names.channel(&key).map(str::to_owned))
+        .or_else(|| names.catalogue_channel(uri).map(str::to_owned))
 }
 
 impl Session {
+    /// The room URI channel `name` stands for here: a room this front end
+    /// shows, or one a held name stands for (a pending invite's, a
+    /// catalogue room's).
+    fn room_uri_named(&self, name: &str) -> Option<String> {
+        let key = self.shared.names().room_of(name).cloned();
+        if let Some(key) = key {
+            return self
+                .shared
+                .store
+                .state()
+                .rooms
+                .get(&key)
+                .map(|room| room.uri.clone());
+        }
+        self.shared.names().held_room(name).map(str::to_owned)
+    }
     /// The user URI `name` names here, a nick, a user URI or
     /// `name@domain`; `None` after the service said why it names nobody.
     fn service_user(&mut self, name: &str) -> Option<String> {

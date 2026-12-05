@@ -710,6 +710,32 @@ decision mimid-1wgh.328.
 `n` is the number `catalogue` printed, for JMAP, where there are no
 channel names.
 
+**As built** (plan step 9, bead mimid-7n7n.41.9): a catalogue room the
+user is not in holds its channel name in `Names` (crates/mimid-agent-irc
+names.rs, `Held::Catalogue`), kept in the catalogue room's `ext["irc"]`
+through the name store; the room takes it when it arrives and the
+catalogue holds it again when the room is left. `LIST` (command.rs) adds
+the 322s from the stored rows and asks nothing, which
+crates/mimid-agent/tests/irc_catalogue.rs shows by counting the agent's
+GroupInfo requests; a details row with neither subject nor description
+gives the marker alone. JOIN of a held name calls
+`Store::join_catalogue_room`, answering 473 for the hub's refusal or a
+closed role 0 and 403 for any other failure. 324 is `+inst` for a room
+neither discoverable nor open, `CHANMODES=b,,,inst`; `MODE ±s±i` is one
+`Store::set_room_access` call, and the MODE line is the difference the
+room record shows when the change is read back, from `access_set`'s
+committer (render.rs). The service commands are
+crates/mimid-agent-store/src/service/catalogue.rs, run by `service::run`
+for every front end; a front end that keeps a listing (IRC, per
+connection) resolves `n`, and one that names rooms (IRC channels)
+resolves its names, through `Caller`. `StoreApi` gained
+`set_room_access` and `join_catalogue_room`, which the front-end client
+refuses as `NotOverTheSocket` until step 12; out of process the service
+commands go to the agent as `Service`. The readings the decisions left
+open (what `n` is, what `catalogue` prints, the `Requested` marker, the
+mode string, the JOIN numerics, the look-up warning once per connection)
+are decision mimid-1wgh.343.
+
 ### 6.2 JMAP
 
 **What jmap-chat has.** A Space has `isPublic` and

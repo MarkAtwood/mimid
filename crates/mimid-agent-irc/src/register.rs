@@ -89,7 +89,9 @@ pub fn isupport() -> Vec<String> {
         "CASEMAPPING=ascii".to_owned(),
         "CHANTYPES=#&".to_owned(),
         "PREFIX=(o)@".to_owned(),
-        "CHANMODES=b,,,nt".to_owned(),
+        // `i` and `s` in type D: a room's open join and discoverable
+        // (decision mimid-1wgh.318).
+        "CHANMODES=b,,,inst".to_owned(),
         format!("NICKLEN={NICKLEN}"),
         format!("CHANNELLEN={CHANNELLEN}"),
         // `MONITOR:` with no limit: Modern §"TARGMAX Parameter" says a
@@ -134,7 +136,7 @@ pub fn isupport() -> Vec<String> {
 }
 
 /// The 004 channel modes: `CHANMODES` and `PREFIX` together.
-const CHANNEL_MODES: &str = "bnot";
+const CHANNEL_MODES: &str = "binost";
 
 /// The 004 channel modes that take a parameter.
 const PARAMETER_MODES: &str = "bo";
@@ -753,7 +755,7 @@ mod tests {
             "CASEMAPPING=ascii",
             "CHANTYPES=",
             "PREFIX=(o)@",
-            "CHANMODES=b,,,nt",
+            "CHANMODES=b,,,inst",
             "NICKLEN=30",
             "CHANNELLEN=64",
             "TARGMAX=",
@@ -762,7 +764,7 @@ mod tests {
         ] {
             assert!(tokens.iter().any(|t| t.starts_with(prefix)), "{prefix}");
         }
-        let mut from_005: Vec<char> = "bnt".chars().chain("o".chars()).collect();
+        let mut from_005: Vec<char> = "binst".chars().chain("o".chars()).collect();
         from_005.sort_unstable();
         let mut from_004: Vec<char> = CHANNEL_MODES.chars().collect();
         from_004.sort_unstable();

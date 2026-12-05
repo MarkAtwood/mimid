@@ -272,6 +272,30 @@ pub trait StoreApi: Send + Sync {
         key: &'a str,
         subject: &'a str,
     ) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::set_room_access`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::set_room_access`]; over the socket,
+    /// [`RemoteError::NotOverTheSocket`] until the front-end protocol
+    /// carries it (bead mimid-7n7n.41.12).
+    fn set_room_access<'a>(
+        &'a self,
+        key: &'a str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>>;
+    /// [`Store::join_catalogue_room`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::join_catalogue_room`]; over the socket,
+    /// [`RemoteError::NotOverTheSocket`] until the front-end protocol
+    /// carries it (bead mimid-7n7n.41.12).
+    fn join_catalogue_room<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> ApiFuture<'a, Result<String, ActionError>>;
     /// [`Store::leave`].
     fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<Outcome, ActionError>>;
     /// [`Store::kick`].
@@ -497,6 +521,22 @@ impl StoreApi for Store {
         subject: &'a str,
     ) -> ApiFuture<'a, Result<Outcome, ActionError>> {
         Box::pin(Store::set_subject(self, key, subject))
+    }
+
+    fn set_room_access<'a>(
+        &'a self,
+        key: &'a str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
+    ) -> ApiFuture<'a, Result<Outcome, ActionError>> {
+        Box::pin(Store::set_room_access(self, key, discoverable, open_join))
+    }
+
+    fn join_catalogue_room<'a>(
+        &'a self,
+        uri: &'a str,
+    ) -> ApiFuture<'a, Result<String, ActionError>> {
+        Box::pin(Store::join_catalogue_room(self, uri))
     }
 
     fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<Outcome, ActionError>> {

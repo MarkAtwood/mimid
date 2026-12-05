@@ -44,6 +44,12 @@
 //! | `version` | this front end's version | yes |
 //! | `whoami` | which agent this is: the user, where its state lives, the binding, this front end | yes |
 //! | `sync` | syncs now, and says what the sync did | yes |
+//! | `catalogue [<text>]` | lists the room catalogue, newest first, numbered, from what is stored ([`catalogue`]; docs/design/room-catalogue.md §6.1) | runs; its help entry is step 10's |
+//! | `lookup <room> [again]` | asks the room's hub about one room (`Store::lookup_room`, §5) | runs |
+//! | `join <room>` | joins a room by external Commit (`Store::join_catalogue_room`) | runs |
+//! | `forget-room <room>` | deletes a room from the catalogue (`Store::forget_catalogue_room`) | runs |
+//! | `create <#name> [discoverable] [open] [public]` | hosts a room with that access (`Store::create_room_with`, §7.1) | runs |
+//! | `access <room> [discoverable or private] [open or invite] [public]` | shows or changes a room's access (`Store::set_room_access`, §7.2) | runs |
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
@@ -75,6 +81,7 @@
 //!   ([`IRC_ONLY`]): JMAP Chat names rooms and messages by id and has
 //!   methods of its own for each.
 
+pub mod catalogue;
 pub mod identity;
 
 use std::sync::Arc;
@@ -82,6 +89,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::Store;
+use crate::action::RoomAccess;
 use crate::change::Change;
 use crate::convert::MessageRef;
 use crate::credentials::Credentials;
@@ -148,6 +156,17 @@ pub const HELP: &[&str] = &[
     "  whoami        which agent this is: your user, your provider, where its",
     "                state lives, and which binding it speaks",
     "  sync          sync now, and say what the last one did",
+    "  catalogue [<text>]  list the rooms you have met, newest first and",
+    "                numbered: links in messages, invites declined or lapsed,",
+    "                discoverable rooms you are in, rooms you looked up",
+    "  lookup <room> [again]  ask the room's hub what the room is now; the hub",
+    "                learns that you asked; again asks a room that was closed",
+    "  join <room>   join a room from outside at once, if it is open",
+    "  forget-room <room>  delete a room from the catalogue",
+    "  create #name [discoverable] [open] [public]  host a room that anyone may",
+    "                find, join, or both (public)",
+    "  access <room> [discoverable|private] [open|invite] [public]  show or",
+    "                change whether a room you are in can be found and joined",
     "  remove #channel <nick> [<reason>]  take someone out of the room, as",
     "                KICK does: only a new invite brings them back",
     "  kick #channel <nick> [<reason>]  take someone's devices out of the room;",
@@ -165,7 +184,12 @@ pub const HELP: &[&str] = &[
     "                message, to open in a browser; it expires",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
-    "Rooms: JOIN #name hosts a new room; PART leaves a room for good;",
+    "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
+    "catalogue printed.",
+    "Rooms: LIST shows your rooms, then the catalogue's; JOIN of a catalogue",
+    "room's #channel joins it; MODE #channel -s makes a room discoverable and",
+    "-i open, +s and +i the reverse;",
+    "JOIN #name hosts a new room; PART leaves a room for good;",
     "INVITE <user> #channel invites someone; KICK #channel <nick> removes",
     "someone from the room; TOPIC #channel :text sets the",
     "room's subject, if your role may. No private messages.",
@@ -350,6 +374,39 @@ pub enum Command<'a> {
     Tailnet,
     /// `tailnet deny <node>`.
     TailnetDeny(&'a str),
+    /// `catalogue [<text>]`: the text, if any, filters the listing
+    /// (docs/design/room-catalogue.md §6.1).
+    Catalogue(Option<&'a str>),
+    /// `lookup <room> [again]` (§5).
+    Lookup {
+        /// The room as typed: a front end's name for it, a room URI or a
+        /// number `catalogue` printed.
+        room: &'a str,
+        /// Whether `again` was given (§5.1 rule 3).
+        again: bool,
+    },
+    /// `join <room>` (§6.1 JOIN).
+    Join(&'a str),
+    /// `forget-room <room>` (§4.4).
+    ForgetRoom(&'a str),
+    /// `create <#name> [discoverable] [open] [public]` (§7.1).
+    Create {
+        /// The room's name, a leading `#` dropped.
+        name: &'a str,
+        /// The access asked for.
+        access: RoomAccess,
+    },
+    /// `access <room> [discoverable or private] [open or invite]
+    /// [public]` (§7.2; decision mimid-1wgh.328): with neither flag, a
+    /// question.
+    Access {
+        /// The room as typed.
+        room: &'a str,
+        /// `discoverable` true, `private` false.
+        discoverable: Option<bool>,
+        /// `open` true, `invite` false.
+        open_join: Option<bool>,
+    },
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -494,8 +551,104 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             ),
         },
         ("tailnet", _) => Command::Tailnet,
+        // docs/design/room-catalogue.md §6.1; decisions mimid-1wgh.319,
+        // mimid-1wgh.328.
+        ("catalogue", _) => {
+            let filter = after_words(text, 1).trim();
+            Command::Catalogue((!filter.is_empty()).then_some(filter))
+        }
+        ("lookup", Some(room)) => {
+            let rest: Vec<&str> = words.collect();
+            match rest.as_slice() {
+                [] => Command::Lookup { room, again: false },
+                [again] if again.eq_ignore_ascii_case("again") => {
+                    Command::Lookup { room, again: true }
+                }
+                _ => Command::Usage(LOOKUP_USAGE.to_owned()),
+            }
+        }
+        ("lookup", None) => Command::Usage(LOOKUP_USAGE.to_owned()),
+        ("join", Some(room)) if words.next().is_none() => Command::Join(room),
+        ("join", _) => Command::Usage(JOIN_USAGE.to_owned()),
+        ("forget-room", Some(room)) if words.next().is_none() => Command::ForgetRoom(room),
+        ("forget-room", _) => Command::Usage(FORGET_ROOM_USAGE.to_owned()),
+        ("create", Some(name)) => {
+            let name = name.strip_prefix('#').unwrap_or(name);
+            match access_words(words) {
+                Some((discoverable, open_join)) if !name.is_empty() => Command::Create {
+                    name,
+                    access: RoomAccess {
+                        discoverable: discoverable.unwrap_or(false),
+                        open_join: open_join.unwrap_or(false),
+                    },
+                },
+                _ => Command::Usage(CREATE_USAGE.to_owned()),
+            }
+        }
+        ("create", None) => Command::Usage(CREATE_USAGE.to_owned()),
+        ("access", Some(room)) => match access_words(words) {
+            Some((discoverable, open_join)) => Command::Access {
+                room,
+                discoverable,
+                open_join,
+            },
+            None => Command::Usage(ACCESS_USAGE.to_owned()),
+        },
+        ("access", None) => Command::Usage(ACCESS_USAGE.to_owned()),
         _ => Command::Unknown(command),
     }
+}
+
+/// The usage of `lookup`.
+pub const LOOKUP_USAGE: &str = "usage: lookup <room> [again]; a room is #channel, a room URI \
+     (mimi://<domain>/r/<id>) or the number catalogue printed";
+
+/// The usage of `join`.
+pub const JOIN_USAGE: &str = "usage: join <room>; a room is #channel, a room URI or the number \
+     catalogue printed";
+
+/// The usage of `forget-room`.
+pub const FORGET_ROOM_USAGE: &str = "usage: forget-room <room>; a room is #channel, a room URI \
+     or the number catalogue printed";
+
+/// The usage of `create`.
+pub const CREATE_USAGE: &str = "usage: create #name [discoverable] [open] [public]; public is both";
+
+/// The usage of `access`.
+pub const ACCESS_USAGE: &str = "usage: access <room> [discoverable or private] [open or invite] \
+     [public]; public is discoverable and open; with neither, the room's access is shown";
+
+/// The flags `words` ask for: `discoverable` or `private`, `open` or
+/// `invite`, and `public` for discoverable and open, in any order and
+/// ASCII case (decisions mimid-1wgh.319, mimid-1wgh.328). `None` for any
+/// other word, or for two words that contradict each other; a word given
+/// twice is taken once.
+fn access_words<'a>(words: impl Iterator<Item = &'a str>) -> Option<(Option<bool>, Option<bool>)> {
+    fn set(flag: &mut Option<bool>, to: bool) -> bool {
+        match flag {
+            Some(was) if *was != to => false,
+            _ => {
+                *flag = Some(to);
+                true
+            }
+        }
+    }
+    let mut discoverable = None;
+    let mut open_join = None;
+    for word in words {
+        let taken = match word.to_ascii_lowercase().as_str() {
+            "discoverable" => set(&mut discoverable, true),
+            "private" => set(&mut discoverable, false),
+            "open" => set(&mut open_join, true),
+            "invite" => set(&mut open_join, false),
+            "public" => set(&mut discoverable, true) && set(&mut open_join, true),
+            _ => false,
+        };
+        if !taken {
+            return None;
+        }
+    }
+    Some((discoverable, open_join))
 }
 
 /// The command word of `text`, in ASCII lowercase, if it is one of
@@ -604,6 +757,39 @@ pub trait Caller {
     /// Who a credential made or revoked from here was changed by, for
     /// the credential table.
     fn credential_label(&self) -> String;
+    /// The room URI that `name`, this front end's own name of a room (an
+    /// IRC channel), stands for, a room the user is in or a catalogue
+    /// room; `None` if it names none here, the default for a front end
+    /// that names rooms only by URI (docs/design/room-catalogue.md §6.1).
+    fn room_named(&mut self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+    /// What a line the user may type back calls room `uri` here (an IRC
+    /// channel), if this front end has a name for it; `None` by default.
+    fn room_handle(&mut self, uri: &str) -> Option<String> {
+        let _ = uri;
+        None
+    }
+    /// Keeps the room URIs the last `catalogue` listing numbered, the
+    /// first numbered 1, so that a later command's `n` names one
+    /// (decision mimid-1wgh.343 item 1). The default keeps nothing.
+    fn keep_numbers(&mut self, uris: Vec<String>) {
+        let _ = uris;
+    }
+    /// The room URI the last `catalogue` listing kept here numbered `n`;
+    /// `None` by default, for a front end that keeps no listing.
+    fn numbered(&self, n: usize) -> Option<String> {
+        let _ = n;
+        None
+    }
+    /// Whether to tell the user what a look-up reveals before this one
+    /// (docs/design/room-catalogue.md §5.1 rule 5): once per connection
+    /// where there is one, so the default, for a front end without
+    /// connections, is every time.
+    fn warn_before_lookup(&mut self) -> bool {
+        true
+    }
 }
 
 /// Runs `command` if it means the same on every front end, answering
@@ -684,6 +870,17 @@ pub async fn run<'a, C: Caller + Send>(
                 Err(error) => caller.say(&format!("password revoke failed: {error}")),
             }
         }
+        // docs/design/room-catalogue.md §6.1 (the `catalogue` module).
+        Command::Catalogue(filter) => catalogue::list(caller, filter),
+        Command::Lookup { room, again } => catalogue::lookup(caller, room, again).await,
+        Command::Join(room) => catalogue::join(caller, room).await,
+        Command::ForgetRoom(room) => catalogue::forget(caller, room),
+        Command::Create { name, access } => catalogue::create(caller, name, access).await,
+        Command::Access {
+            room,
+            discoverable,
+            open_join,
+        } => catalogue::access(caller, room, discoverable, open_join).await,
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(

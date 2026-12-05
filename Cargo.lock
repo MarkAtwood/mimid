@@ -2678,6 +2678,7 @@ dependencies = [
  "mimid-frontend",
  "mimid-frontend-client",
  "mimid-irc",
+ "mimid-live",
  "mimid-server",
  "mimid-telemetry",
  "p256",

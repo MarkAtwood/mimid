@@ -130,6 +130,8 @@ pub(crate) fn note_changes(locks: &impl Locks, changes: &[Change]) {
                 names.note_room(&mut state, key);
             }
             Change::RoomForgotten { key, .. } => names.room_forgotten(key),
+            // docs/design/room-catalogue.md §6.1 "Names".
+            Change::CatalogueChanged(uri) => names.note_catalogue(&mut state, uri),
             Change::PersonForgotten(key) => names.person_forgotten(key),
             Change::InvitePending(number) => {
                 if let Some(invite) = state.invites.iter().find(|i| i.number == *number) {
