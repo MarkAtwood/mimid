@@ -566,6 +566,14 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (answer, waiting) = oneshot::channel();
         lock(&self.shared.pending).insert(id, (op.kind(), answer));
+        // The reader marks the connection dead before it fails what is
+        // outstanding, so a request entered after that is seen here and
+        // not left for nothing to answer until the timeout (bead
+        // mimid-67e0.6).
+        if !self.alive() {
+            lock(&self.shared.pending).remove(&id);
+            return Err(stream_error(what, "the connection is closed"));
+        }
         let frame = ClientMessage::Request(Request {
             v: VERSION,
             id,
@@ -1935,6 +1943,28 @@ pub(crate) mod tests {
         };
         send(&mut socket, ack(request.id, result)).await;
         call.await.unwrap().unwrap();
+        stream.close().await;
+    }
+
+    /// Bead mimid-67e0.6: a request made on a connection whose reader
+    /// has already ended fails at once. Its reader failed what was
+    /// outstanding when it ended, so nothing would answer this one, and
+    /// the caller (the sync loop) would wait [`TIMEOUT`] for it, with no
+    /// reconnection attempt in the meantime.
+    #[tokio::test]
+    async fn a_call_on_a_connection_already_lost_fails_at_once() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        stream.keeper.abort();
+        let connection = Arc::clone(&*stream.link.connection.lock().await);
+        drop(accepted.recv().await.unwrap());
+        let lost = stream.link.lost().await;
+        assert!(Arc::ptr_eq(&lost, &connection));
+        let error = connection
+            .call("Chat/get", Op::ListChats)
+            .await
+            .expect_err("nothing can answer on a lost connection");
+        assert!(!error.to_string().contains("timed out"), "{error}");
         stream.close().await;
     }
 
