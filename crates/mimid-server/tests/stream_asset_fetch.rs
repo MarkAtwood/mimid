@@ -113,7 +113,7 @@ async fn start(
 ) -> Provider {
     let dir = tempfile::tempdir().unwrap();
     let own = domain(own);
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &own)
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &own)
         .await
         .unwrap();
     let base_url = BaseUrl::try_from(base.clone()).unwrap();

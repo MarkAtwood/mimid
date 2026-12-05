@@ -153,7 +153,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     let addr = listener.local_addr().unwrap();
     let base_text = format!("http://{addr}");
     let base = BaseUrl::try_from(base_text.clone()).unwrap();
-    let store = mimid_server::store::Store::open(&dir.join("mimid.sqlite"), &domain)
+    let store = mimid_server::store::Store::open_without_fsync(&dir.join("mimid.sqlite"), &domain)
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

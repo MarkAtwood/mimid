@@ -13,6 +13,9 @@
 //!   one of them, rather than for a connection to be opened. Each is held
 //!   for one query or one read transaction, so the wait is a query's
 //!   length.
+//! - Every commit waits for an fsync of the `-wal` file
+//!   (`synchronous = FULL`), so the store's write rate is the disk's
+//!   flush rate (bead mimid-67e0.7).
 
 mod accepted;
 mod accounts;
@@ -40,7 +43,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 
 use crate::config::Domain;
 
@@ -134,11 +137,41 @@ impl Store {
     /// [`StoreError::DomainMismatch`] if the database was created for a
     /// different domain.
     pub async fn open(path: &Path, domain: &Domain) -> Result<Self, StoreError> {
+        // FULL, not NORMAL as the agent's stores (decision mimid-usfy): in
+        // WAL mode NORMAL can lose the last commits to a power loss, and a
+        // hub that loses a Commit it has answered and fanned out forks the
+        // room (bead mimid-67e0.7). Set here rather than left to sqlx's
+        // default, so that a change of that default cannot weaken it.
+        Self::open_with(path, domain, SqliteSynchronous::Full).await
+    }
+
+    /// Test only (feature `test-no-fsync`): as [`Store::open`], with
+    /// `synchronous = OFF`, so that no commit waits for the disk. A crash of
+    /// the process still leaves every committed transaction in place; a
+    /// power loss or OS crash can corrupt the database. The `mimid` binary
+    /// never calls it (bead mimid-67e0.7).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    #[doc(hidden)]
+    pub async fn open_without_fsync(path: &Path, domain: &Domain) -> Result<Self, StoreError> {
+        Self::open_with(path, domain, SqliteSynchronous::Off).await
+    }
+
+    /// [`Store::open`] with `synchronous` on every connection.
+    async fn open_with(
+        path: &Path,
+        domain: &Domain,
+        synchronous: SqliteSynchronous,
+    ) -> Result<Self, StoreError> {
         create_private(path)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .busy_timeout(BUSY_TIMEOUT)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .synchronous(synchronous);
         // The writer keeps its connection open for the pool's lifetime, so
         // the `-wal` and `-shm` files the read-only connections need exist.
         let pool = SqlitePoolOptions::new()
@@ -324,6 +357,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, [(1, "a.example".to_owned())]);
+        store.close().await;
+    }
+
+    /// `PRAGMA synchronous` on one connection of `pool`: 0 is OFF, 1 NORMAL,
+    /// 2 FULL (SQLite's pragma documentation).
+    async fn synchronous(pool: &SqlitePool) -> i64 {
+        sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    // Bead mimid-67e0.7: the path the `mimid` binary takes commits with
+    // synchronous = FULL, so that an answered Commit survives a power loss.
+    #[tokio::test]
+    async fn open_commits_with_synchronous_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("mimid.sqlite"), &domain("a.example"))
+            .await
+            .unwrap();
+        assert_eq!(synchronous(&store.pool).await, 2);
+        assert_eq!(synchronous(&store.reader).await, 2);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn open_without_fsync_commits_with_synchronous_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let store = Store::open_without_fsync(&path, &domain("a.example"))
+            .await
+            .unwrap();
+        assert_eq!(synchronous(&store.pool).await, 0);
+        assert_eq!(synchronous(&store.reader).await, 0);
+        store.close().await;
+        // The setting belongs to the connection, not the file: the same
+        // database opened by Store::open is FULL again.
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        assert_eq!(synchronous(&store.pool).await, 2);
         store.close().await;
     }
 

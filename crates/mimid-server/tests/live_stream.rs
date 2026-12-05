@@ -58,7 +58,7 @@ async fn server_pinged(keepalive: Keepalive) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_text = format!("http://{}", listener.local_addr().unwrap());
     let base = BaseUrl::try_from(base_text.clone()).unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

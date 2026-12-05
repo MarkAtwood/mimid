@@ -1211,9 +1211,10 @@ async fn the_follower_view_says_where_it_is_and_what_is_missing() {
 
     let (_dir, _hub, app) = fixture().await;
     let dir = tempfile::tempdir().unwrap();
-    let store = mimid_server::store::Store::open(&dir.path().join("mimid.sqlite"), &domain())
-        .await
-        .unwrap();
+    let store =
+        mimid_server::store::Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain())
+            .await
+            .unwrap();
     let room = "mimi://b.example/r/followed";
     let hub = mimid_server::config::Domain::try_from("b.example".to_owned()).unwrap();
     let fanout = |bytes: &'static [u8]| {

@@ -73,7 +73,7 @@ pub fn domain() -> Domain {
 
 /// Opens the store at `path` and starts a hub on it.
 pub async fn open_hub(path: &Path) -> (Store, Hub) {
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     let hub = Hub::open(
         store.clone(),
         domain(),

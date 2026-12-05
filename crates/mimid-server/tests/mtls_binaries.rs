@@ -1450,7 +1450,7 @@ async fn record(State(seen): State<Seen>, request: Request, next: Next) -> Respo
 async fn dane_authenticates_a_binary_by_its_tlsa_records() {
     let dir = tempfile::tempdir().unwrap();
     // a.example, as main.rs wires it, with DANE the only mechanism.
-    let store = Store::open(&dir.path().join("a-lib.sqlite"), &domain("a.example"))
+    let store = Store::open_without_fsync(&dir.path().join("a-lib.sqlite"), &domain("a.example"))
         .await
         .unwrap();
     let requesters: [&[u8]; 5] = [

@@ -70,7 +70,7 @@ fn a_example() -> Domain {
 /// The vectors' hub, hosting their room, speaking `profiles`.
 async fn hub(path: &std::path::Path, profiles: BTreeMap<Domain, WireProfile>) -> (Store, Hub) {
     let setup = vectors()["setup"].clone();
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     let key = |name: &str| <[u8; 32]>::try_from(unhex(&setup[name])).unwrap();
     let wanted = StoredHubSecret {
         signature_private_key: key("hub_signature_private_key"),

@@ -565,7 +565,7 @@ async fn create_room_rejects_bad_ids_and_duplicates() {
 /// key, the key the ciphersuite fixtures name (`tests/fixtures/suite`), and
 /// starts a hub on it.
 async fn open_suite_fixture_hub(path: &Path) -> (Store, Hub) {
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     store
         .hub_secret_or_insert(|| {
             Ok::<_, StoreError>(StoredHubSecret {

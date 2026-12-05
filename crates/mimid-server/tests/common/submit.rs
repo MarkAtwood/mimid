@@ -61,7 +61,7 @@ impl Clock for SteppingClock {
 
 /// Opens the store at `path` and starts a hub with a [`SteppingClock`].
 pub async fn open_stepping_hub(path: &Path, start_ms: u64) -> (Store, Hub) {
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     let hub = Hub::open(
         store.clone(),
         domain(),

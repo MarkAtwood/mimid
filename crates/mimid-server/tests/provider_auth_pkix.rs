@@ -64,7 +64,7 @@ struct Target {
 /// b.example over TLS, trusting the test CA for PKIX client certificates.
 async fn target() -> Target {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain("b.example"))
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain("b.example"))
         .await
         .unwrap();
     store

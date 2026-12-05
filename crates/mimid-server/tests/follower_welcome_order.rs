@@ -116,7 +116,7 @@ impl Provider {
         let dir = tempfile::tempdir().unwrap();
         let domain = common::domain();
         let path = dir.path().join("mimid.sqlite");
-        let store = Store::open(&path, &domain).await.unwrap();
+        let store = Store::open_without_fsync(&path, &domain).await.unwrap();
         let db = update::connect(&path).await;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let peers = || PeerClient::new(&domain, BTreeMap::<Domain, _>::new()).unwrap();

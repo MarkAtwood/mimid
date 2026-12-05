@@ -120,7 +120,7 @@ impl Provider {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
         let own = domain_of(own_domain);
-        let store = Store::open(&path, &own).await.unwrap();
+        let store = Store::open_without_fsync(&path, &own).await.unwrap();
         let clock = Arc::new(FixedClock(NOW_MS));
         let hub = Hub::open(store.clone(), own.clone(), clock.clone())
             .await

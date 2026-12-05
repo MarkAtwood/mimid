@@ -73,7 +73,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_text = format!("http://{}", listener.local_addr().unwrap());
     let base = BaseUrl::try_from(base_text.clone()).unwrap();
-    let store = mimid_server::store::Store::open(&dir.join("mimid.sqlite"), &domain)
+    let store = mimid_server::store::Store::open_without_fsync(&dir.join("mimid.sqlite"), &domain)
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

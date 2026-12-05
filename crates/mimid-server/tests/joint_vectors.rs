@@ -556,7 +556,7 @@ struct Provider {
 async fn provider() -> Provider {
     let dir = tempfile::tempdir().unwrap();
     let domain = Domain::try_from("b.example".to_owned()).unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
         .await
         .unwrap();
     store

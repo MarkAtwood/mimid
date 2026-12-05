@@ -157,7 +157,7 @@ async fn serve(
         text,
         listener,
     } = bound;
-    let store = Store::open(&dir.join(format!("{domain}.sqlite")), &domain)
+    let store = Store::open_without_fsync(&dir.join(format!("{domain}.sqlite")), &domain)
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

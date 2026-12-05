@@ -54,7 +54,7 @@ mimi-content = { path = "../mimi-content" }
 mimi-mls = { path = "../mimi-mls" }
 mimi-protocol = { path = "../mimi-protocol" }
 mimi-room-policy = { path = "../mimi-room-policy" }
-mimid-server = { path = "../mimid-server" }
+mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 # A live stream client of the server, for the tests that drive it
 # without an agent (tests/common/live.rs); the versions mimid-server's
 # tests use.

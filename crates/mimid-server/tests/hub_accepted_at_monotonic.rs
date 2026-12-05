@@ -64,7 +64,7 @@ impl Clock for ManualClock {
 }
 
 async fn open(path: &Path, clock: Arc<ManualClock>) -> (Store, Hub) {
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     let hub = Hub::open(store.clone(), domain(), clock).await.unwrap();
     (store, hub)
 }
