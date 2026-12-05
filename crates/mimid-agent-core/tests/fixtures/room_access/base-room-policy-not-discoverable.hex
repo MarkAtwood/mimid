@@ -1,0 +1,16 @@
+; BaseRoomPolicy (room-policy-04 §5) of a room made not discoverable
+; again by Agent::set_room_access: mimid's default base policy, with
+; discoverable false. The update field of the base_room_policy
+; AppDataUpdate (mls-extensions-11 §4.7), which room-policy-04 §5 calls
+; BaseRoomUpdate. 12 octets.
+00          ; fixed_membership: false(0)
+00          ; parent_dependant: false(0)
+00          ; parent_room<V>: length 0, no Uri
+01          ; multi_device: true(1)
+00          ; max_clients: optional, absent
+00          ; max_users: optional, absent
+00          ; pseudonyms_allowed: false(0)
+01          ; persistent_room: true(1)
+00          ; discoverable: false(0)
+02          ; policy_component_ids<V>: length 2, one Component (uint16)
+00 25       ;   roles_list, component ID 0x0025 (room-policy-04 §10.1.2)

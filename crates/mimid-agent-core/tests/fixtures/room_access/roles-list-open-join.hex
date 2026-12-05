@@ -1,0 +1,125 @@
+; RoleData (room-policy-04 §3) of a room opened to join by
+; Agent::set_room_access (decision mimid-1wgh.326): role 0 holding
+; canOpenJoin with the entry (0 -> [2]) (decision mimid-1wgh.321),
+; then mimid's default roles banned (1), member (2) and admin (3)
+; (decision mimid-1wgh.56; bug mimid-y2hi). The update field of the
+; roles_list AppDataUpdate (mls-extensions-11 §4.7), which room-policy-04
+; §3 calls RoleUpdate. 258 octets: a 2-octet length, then 36 + 24 + 60 +
+; 136 octets of roles.
+;
+; Capability values from room-policy-04 §10.2: canAddParticipant 0x0000,
+; canRemoveParticipant 0x0001, canAddOwnClient 0x0002, canRemoveOwnClient
+; 0x0003, canOpenJoin 0x0004, canRemoveSelf 0x0006, canBan 0x000a,
+; canUnBan 0x000b, canKick 0x000c, canChangeUserRole 0x000f,
+; canSendMessage 0x0100, canReceiveMessage 0x0101, canReportAbuse 0x0103,
+; canReplyToMessage 0x0104, canReactToMessage 0x0105, canChangeRoomName
+; 0x0300, canChangeRoomDescription 0x0301, canChangeRoomAvatar 0x0302,
+; canChangeRoomSubject 0x0303, canChangeRoomMood 0x0304,
+; canChangeRoomMembershipStyle 0x0502, canChangeRoleDefinitions 0x0503,
+; canChangePreauthorizedUserList 0x0504.
+41 00                   ; roles<V>: length 256, two-octet varint (0x4000 | 256)
+; --- role 0, 36 octets: as role-zero-open-join.hex
+00 00 00 00             ; role_index: uint32 0
+07                      ; role_name<V>: length 7
+6e 6f 5f 72 6f 6c 65    ;   "no_role"
+00                      ; role_description<V>: length 0
+02                      ; role_capabilities<V>: length 2
+00 04                   ;   canOpenJoin
+00 00 00 00             ; minimum_participants_constraint: 0
+00                      ; maximum_participants_constraint: absent
+00 00 00 00             ; minimum_active_participants_constraint: 0
+00                      ; maximum_active_participants_constraint: absent
+09                      ; authorized_role_changes<V>: length 9
+00 00 00 00             ;   from_role_index: 0
+04                      ;   target_role_indexes<V>: length 4
+00 00 00 02             ;     2
+; --- role 1, 24 octets
+00 00 00 01             ; role_index: uint32 1
+06                      ; role_name<V>: length 6
+62 61 6e 6e 65 64       ;   "banned"
+00                      ; role_description<V>: length 0
+00                      ; role_capabilities<V>: length 0
+00 00 00 00             ; minimum_participants_constraint: 0
+00                      ; maximum_participants_constraint: absent
+00 00 00 00             ; minimum_active_participants_constraint: 0
+00                      ; maximum_active_participants_constraint: absent
+00                      ; authorized_role_changes<V>: length 0
+; --- role 2, 60 octets
+00 00 00 02             ; role_index: uint32 2
+06                      ; role_name<V>: length 6
+6d 65 6d 62 65 72       ;   "member"
+00                      ; role_description<V>: length 0
+12                      ; role_capabilities<V>: length 18, nine capabilities
+00 00                   ;   canAddParticipant
+00 02                   ;   canAddOwnClient
+00 06                   ;   canRemoveSelf
+00 03                   ;   canRemoveOwnClient
+01 00                   ;   canSendMessage
+01 01                   ;   canReceiveMessage
+01 04                   ;   canReplyToMessage
+01 05                   ;   canReactToMessage
+01 03                   ;   canReportAbuse
+00 00 00 00             ; minimum_participants_constraint: 0
+00                      ; maximum_participants_constraint: absent
+00 00 00 00             ; minimum_active_participants_constraint: 0
+00                      ; maximum_active_participants_constraint: absent
+12                      ; authorized_role_changes<V>: length 18, two entries
+00 00 00 00             ;   from_role_index: 0
+04                      ;   target_role_indexes<V>: length 4
+00 00 00 02             ;     2
+00 00 00 02             ;   from_role_index: 2
+04                      ;   target_role_indexes<V>: length 4
+00 00 00 00             ;     0
+; --- role 3, 136 octets
+00 00 00 03             ; role_index: uint32 3
+05                      ; role_name<V>: length 5
+61 64 6d 69 6e          ;   "admin"
+00                      ; role_description<V>: length 0
+2c                      ; role_capabilities<V>: length 44, 22 capabilities
+00 00                   ;   canAddParticipant
+00 02                   ;   canAddOwnClient
+00 06                   ;   canRemoveSelf
+00 03                   ;   canRemoveOwnClient
+01 00                   ;   canSendMessage
+01 01                   ;   canReceiveMessage
+01 04                   ;   canReplyToMessage
+01 05                   ;   canReactToMessage
+01 03                   ;   canReportAbuse
+00 01                   ;   canRemoveParticipant
+00 0c                   ;   canKick
+00 0a                   ;   canBan
+00 0b                   ;   canUnBan
+00 0f                   ;   canChangeUserRole
+03 00                   ;   canChangeRoomName
+03 01                   ;   canChangeRoomDescription
+03 02                   ;   canChangeRoomAvatar
+03 03                   ;   canChangeRoomSubject
+03 04                   ;   canChangeRoomMood
+05 02                   ;   canChangeRoomMembershipStyle
+05 03                   ;   canChangeRoleDefinitions
+05 04                   ;   canChangePreauthorizedUserList
+00 00 00 00             ; minimum_participants_constraint: 0
+00                      ; maximum_participants_constraint: absent
+00 00 00 00             ; minimum_active_participants_constraint: 0
+00                      ; maximum_active_participants_constraint: absent
+40 44                   ; authorized_role_changes<V>: length 68, two-octet varint, four entries
+00 00 00 00             ;   from_role_index: 0
+0c                      ;   target_role_indexes<V>: length 12
+00 00 00 01             ;     1
+00 00 00 02             ;     2
+00 00 00 03             ;     3
+00 00 00 01             ;   from_role_index: 1
+0c                      ;   target_role_indexes<V>: length 12
+00 00 00 00             ;     0
+00 00 00 02             ;     2
+00 00 00 03             ;     3
+00 00 00 02             ;   from_role_index: 2
+0c                      ;   target_role_indexes<V>: length 12
+00 00 00 00             ;     0
+00 00 00 01             ;     1
+00 00 00 03             ;     3
+00 00 00 03             ;   from_role_index: 3
+0c                      ;   target_role_indexes<V>: length 12
+00 00 00 00             ;     0
+00 00 00 01             ;     1
+00 00 00 02             ;     2
