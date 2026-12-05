@@ -25,17 +25,21 @@ mod common;
 use common::{ALICE, BOB_B, Running, config, two_providers, until_store};
 use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 use mimid_agent_core::{AgentError, HostOptions};
+use mimid_agent_store::action::RoomAccess;
 use mimid_agent_store::catalogue::NewSighting;
 use mimid_agent_store::record::{Participant, Sender, SightingKind};
 use mimid_agent_store::{ActionError, Store};
 use serde_json::Value;
 
-/// The role an open joiner takes.
+/// The role an open joiner takes: the member role of mimid's default
+/// roles (decision mimid-1wgh.321).
 const MEMBER: u32 = 2;
 
-/// Role 0 holds `canOpenJoin` with a (0 -> [2]) entry; the creator is
-/// role 3. The member role takes at most `members` participants.
-fn open_join_roles(members: Option<u32>) -> RoleData {
+/// The roles of an open-join room whose member role takes no
+/// participant: role 0 holds `canOpenJoin` with a (0 -> [2]) entry, the
+/// creator is role 3, and role 2's `maximum_participants_constraint` is
+/// 0, which `HostOptions::open_join` cannot say.
+fn full_roles() -> RoleData {
     let change = |from: u32, to: &[u32]| SingleSourceRoleChangeTargets {
         from_role_index: from,
         target_role_indexes: to.to_vec(),
@@ -59,7 +63,7 @@ fn open_join_roles(members: Option<u32>) -> RoleData {
     let mut admin = member.clone();
     admin.push(Capability::CAN_ADD_PARTICIPANT);
     let mut member_role = role(MEMBER, "member", member, vec![change(MEMBER, &[0])]);
-    member_role.maximum_participants_constraint = members;
+    member_role.maximum_participants_constraint = Some(0);
     RoleData {
         roles: vec![
             role(
@@ -75,9 +79,24 @@ fn open_join_roles(members: Option<u32>) -> RoleData {
     }
 }
 
-/// alice hosts a room named `name` with `roles` (mimid's default roles
-/// for `None`).
-async fn host(alice: &Running, name: &str, roles: Option<RoleData>) -> String {
+/// alice makes a discoverable room named `name` through her store, open
+/// to join if `open_join` (`Store::create_room_with`, which hosts it with
+/// `HostOptions::open_join`; bead mimid-7n7n.41.7).
+async fn create(alice: &Running, name: &str, open_join: bool) -> String {
+    let access = RoomAccess {
+        discoverable: true,
+        open_join,
+    };
+    alice
+        .store
+        .create_room_with(alice.store.new_key(), name, access, &[])
+        .await
+        .unwrap()
+        .uri
+}
+
+/// alice hosts a discoverable room named `name` with `roles`.
+async fn host(alice: &Running, name: &str, roles: RoleData) -> String {
     alice
         .store
         .agent()
@@ -85,7 +104,7 @@ async fn host(alice: &Running, name: &str, roles: Option<RoleData>) -> String {
         .await
         .host_room(&HostOptions {
             discoverable: true,
-            roles,
+            roles: Some(roles),
             ..HostOptions::named(name)
         })
         .await
@@ -170,7 +189,7 @@ async fn a_user_of_another_provider_joins_an_open_room_from_the_catalogue() {
     let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
     let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
 
-    let open = host(&alice, "Open house", Some(open_join_roles(None))).await;
+    let open = create(&alice, "Open house", true).await;
     met(&bob.store, &open);
     assert!(!bob.store.catalogue_room(&open).unwrap().joined);
 
@@ -242,8 +261,8 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
     let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
     let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
 
-    let closed = host(&alice, "Back office", None).await;
-    let full = host(&alice, "Full house", Some(open_join_roles(Some(0)))).await;
+    let closed = create(&alice, "Back office", false).await;
+    let full = host(&alice, "Full house", full_roles()).await;
     met(&bob.store, &closed);
     met(&bob.store, &full);
 
@@ -307,8 +326,8 @@ async fn a_room_from_a_requested_sighting_joins_the_same_way() {
     let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
     let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
 
-    let typed = host(&alice, "Typed in", Some(open_join_roles(None))).await;
-    let unseen = host(&alice, "Never shown", Some(open_join_roles(None))).await;
+    let typed = create(&alice, "Typed in", true).await;
+    let unseen = create(&alice, "Never shown", true).await;
 
     let entry = bob.store.lookup_room(&typed, false).await.unwrap();
     let kinds = |uri: &str| -> Vec<SightingKind> {

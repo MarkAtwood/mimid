@@ -16,55 +16,15 @@
 mod common;
 
 use common::{ALICE, BOB_B, Running, config, two_providers};
-use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 use mimid_agent_core::HostOptions;
 use mimid_agent_store::catalogue::NewSighting;
 use mimid_agent_store::record::{
     DetailsRecord, DetailsSource, LookupRefusal, RoomFacts, SightingKind,
 };
 
-/// The role an open joiner takes.
+/// The role an open joiner takes: role 0's one target in a
+/// `HostOptions::open_join` room, the member role of the default roles.
 const MEMBER: u32 = 2;
-
-/// Role 0 holds `canOpenJoin` with a (0 -> [2]) entry; the creator is
-/// role 3.
-fn open_join_roles() -> RoleData {
-    let change = |from: u32, to: &[u32]| SingleSourceRoleChangeTargets {
-        from_role_index: from,
-        target_role_indexes: to.to_vec(),
-    };
-    let role = |role_index: u32, name: &str, caps: Vec<Capability>, changes| Role {
-        role_index,
-        role_name: name.to_owned(),
-        role_description: String::new(),
-        role_capabilities: caps,
-        minimum_participants_constraint: 0,
-        maximum_participants_constraint: None,
-        minimum_active_participants_constraint: 0,
-        maximum_active_participants_constraint: None,
-        authorized_role_changes: changes,
-    };
-    let member = vec![
-        Capability::CAN_REMOVE_SELF,
-        Capability::CAN_SEND_MESSAGE,
-        Capability::CAN_RECEIVE_MESSAGE,
-    ];
-    let mut admin = member.clone();
-    admin.push(Capability::CAN_ADD_PARTICIPANT);
-    RoleData {
-        roles: vec![
-            role(
-                0,
-                "no_role",
-                vec![Capability::CAN_OPEN_JOIN],
-                vec![change(0, &[MEMBER])],
-            ),
-            role(1, "banned", vec![], vec![]),
-            role(MEMBER, "member", member, vec![change(MEMBER, &[0])]),
-            role(3, "admin", admin, vec![change(0, &[MEMBER])]),
-        ],
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_user_of_another_provider_looks_up_an_open_room_and_a_closed_one() {
@@ -78,7 +38,7 @@ async fn a_user_of_another_provider_looks_up_an_open_room_and_a_closed_one() {
         let open = agent
             .host_room(&HostOptions {
                 discoverable: true,
-                roles: Some(open_join_roles()),
+                open_join: true,
                 ..HostOptions::named("Open house")
             })
             .await

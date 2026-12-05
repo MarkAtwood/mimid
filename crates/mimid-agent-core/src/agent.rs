@@ -35,7 +35,7 @@ use mimi_protocol::{
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{
-    BANNED_ROLE_INDEX, BaseRoomPolicy, Bool, Capability, Role, RoleData,
+    BANNED_ROLE_INDEX, BaseRoomPolicy, Bool, Capability, NO_ROLE_INDEX, Role, RoleData,
     SingleSourceRoleChangeTargets, Uri,
 };
 
@@ -213,10 +213,25 @@ pub struct HostOptions {
     pub self_room: bool,
     /// A discoverable room: its `base_room_policy` has `discoverable`
     /// true (room-policy-04 §5), so every member's room catalogue keeps
-    /// it (docs/design/room-catalogue.md §3.1, §7.1). Not with `open`,
-    /// which has no `base_room_policy` to say it in. Who may join it from
-    /// outside is not changed by this: that is role 0's `canOpenJoin`.
+    /// it (docs/design/room-catalogue.md §3.1, §7.1). Who may join it
+    /// from outside is not changed by this: that is
+    /// [`HostOptions::open_join`].
+    ///
+    /// Not with `open`, which has no `base_room_policy` to say it in, nor
+    /// with `direct`, `self_room` or `call` (decision mimid-1wgh.320).
     pub discoverable: bool,
+    /// An open-join room: the default roles gain a role 0 entry holding
+    /// `canOpenJoin` only, with an `authorized_role_changes` entry from 0
+    /// to the member role (2), so any user not in the participant list
+    /// may add themselves as a member by external Commit (room-policy-04
+    /// §8.1.1; decision mimid-1wgh.321). Whether the room is listed
+    /// anywhere is not changed by this: that is
+    /// [`HostOptions::discoverable`].
+    ///
+    /// Not with `open`, `direct`, `self_room` or `call` (decision
+    /// mimid-1wgh.320), nor with `roles`, which would say role 0 itself
+    /// (decision mimid-1wgh.341).
+    pub open_join: bool,
 }
 
 impl HostOptions {
@@ -233,6 +248,7 @@ impl HostOptions {
             call: false,
             self_room: false,
             discoverable: false,
+            open_join: false,
         }
     }
 
@@ -2213,8 +2229,10 @@ impl Agent {
     ///
     /// # Errors
     ///
-    /// [`AgentError::Invalid`] for a name of more than 255 octets, the
-    /// errors of building the group, and the server's refusal.
+    /// [`AgentError::Invalid`] for a name of more than 255 octets or for
+    /// options that contradict each other (each field of [`HostOptions`]
+    /// says which it is refused with), the errors of building the group,
+    /// and the server's refusal.
     #[tracing::instrument(
         level = "debug",
         name = "agent_host_room",
@@ -2233,9 +2251,38 @@ impl Agent {
                 "a one-to-one room has a room policy; it cannot be open".to_owned(),
             ));
         }
-        if options.discoverable && options.open {
+        // decision mimid-1wgh.320: an open room has no policy to say either
+        // flag in; a one-to-one room, a self room and a call are for the
+        // people they were made with.
+        for (flag, word) in [
+            (options.discoverable, "discoverable"),
+            (options.open_join, "open to join"),
+        ] {
+            if !flag {
+                continue;
+            }
+            let refusal = if options.open {
+                "an open room has no room policy"
+            } else if options.direct {
+                "a one-to-one room has fixed membership"
+            } else if options.self_room {
+                "a self room is its user's alone"
+            } else if options.call {
+                "a call's room is for the people of its parent room"
+            } else {
+                continue;
+            };
+            return Err(AgentError::Invalid(format!(
+                "{refusal}; it cannot be {word}"
+            )));
+        }
+        // decision mimid-1wgh.341: roles of the caller's own say role 0
+        // themselves.
+        if options.open_join && options.roles.is_some() {
             return Err(AgentError::Invalid(
-                "an open room has no base_room_policy; it cannot be discoverable".to_owned(),
+                "a room given its own roles says role 0 in them; open_join adds it only to the \
+                 default roles"
+                    .to_owned(),
             ));
         }
         if options.call && options.parent.is_none() {
@@ -2332,6 +2379,8 @@ impl Agent {
                     encode(&options.roles.clone().unwrap_or_else(|| {
                         if options.direct {
                             direct_roles()
+                        } else if options.open_join {
+                            open_join_roles()
                         } else {
                             default_roles()
                         }
@@ -7327,6 +7376,37 @@ fn default_roles() -> RoleData {
             ),
         ],
     }
+}
+
+/// The role 0 entry of an open-join room ([`HostOptions::open_join`];
+/// decision mimid-1wgh.321): "no_role", the name room-policy-04
+/// Appendix A gives role 0, holding `canOpenJoin` only, with no
+/// constraints and one `authorized_role_changes` entry, from 0 to the
+/// member role [`ROLE`], so a user who adds itself joins as a member and
+/// nothing more (§8.1.1).
+fn open_join_role() -> Role {
+    Role {
+        role_index: NO_ROLE_INDEX,
+        role_name: "no_role".to_owned(),
+        role_description: String::new(),
+        role_capabilities: vec![Capability::CAN_OPEN_JOIN],
+        minimum_participants_constraint: 0,
+        maximum_participants_constraint: None,
+        minimum_active_participants_constraint: 0,
+        maximum_active_participants_constraint: None,
+        authorized_role_changes: vec![SingleSourceRoleChangeTargets {
+            from_role_index: NO_ROLE_INDEX,
+            target_role_indexes: vec![ROLE],
+        }],
+    }
+}
+
+/// The roles of an open-join room ([`HostOptions::open_join`]):
+/// [`open_join_role`] first, then [`default_roles`] unchanged.
+fn open_join_roles() -> RoleData {
+    let mut roles = default_roles();
+    roles.roles.insert(0, open_join_role());
+    roles
 }
 
 /// The base_room_policy a hosted room starts with: open membership,

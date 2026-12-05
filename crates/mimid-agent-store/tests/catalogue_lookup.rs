@@ -24,7 +24,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::catalogue::{CatalogueEntry, NewSighting};
 use mimid_agent_store::record::{
@@ -45,7 +44,8 @@ use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://a.example/u/bob";
-/// The role an open joiner takes: role 0's (0 -> targets) entry.
+/// The role an open joiner takes: role 0's one target in a
+/// `HostOptions::open_join` room, the member role of the default roles.
 const MEMBER: u32 = 2;
 
 /// A running server: its base URL and a token per user.
@@ -129,47 +129,6 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
     .unwrap()
 }
 
-/// The roles of an open-join room as mimid-server's
-/// tests/stream_two_providers.rs has them: role 0 holds `canOpenJoin`,
-/// with a (0 -> [2]) entry; the creator is role 3.
-fn open_join_roles() -> RoleData {
-    let change = |from: u32, to: &[u32]| SingleSourceRoleChangeTargets {
-        from_role_index: from,
-        target_role_indexes: to.to_vec(),
-    };
-    let role = |role_index: u32, name: &str, caps: Vec<Capability>, changes| Role {
-        role_index,
-        role_name: name.to_owned(),
-        role_description: String::new(),
-        role_capabilities: caps,
-        minimum_participants_constraint: 0,
-        maximum_participants_constraint: None,
-        minimum_active_participants_constraint: 0,
-        maximum_active_participants_constraint: None,
-        authorized_role_changes: changes,
-    };
-    let member = vec![
-        Capability::CAN_REMOVE_SELF,
-        Capability::CAN_SEND_MESSAGE,
-        Capability::CAN_RECEIVE_MESSAGE,
-    ];
-    let mut admin = member.clone();
-    admin.push(Capability::CAN_ADD_PARTICIPANT);
-    RoleData {
-        roles: vec![
-            role(
-                0,
-                "no_role",
-                vec![Capability::CAN_OPEN_JOIN],
-                vec![change(0, &[MEMBER])],
-            ),
-            role(1, "banned", vec![], vec![]),
-            role(MEMBER, "member", member, vec![change(MEMBER, &[0])]),
-            role(3, "admin", admin, vec![change(0, &[MEMBER])]),
-        ],
-    }
-}
-
 /// bob met `uri` in a message of alice's.
 fn met(bob: &Store, uri: &str) {
     bob.record_sighting(NewSighting {
@@ -209,7 +168,7 @@ async fn bob_looks_rooms_up_only_when_he_asks() {
     let open = alice
         .host_room(&HostOptions {
             discoverable: true,
-            roles: Some(open_join_roles()),
+            open_join: true,
             ..HostOptions::named("Open house")
         })
         .await
@@ -359,7 +318,7 @@ async fn bob_looks_up_rooms_he_typed() {
     let typed = alice
         .host_room(&HostOptions {
             discoverable: true,
-            roles: Some(open_join_roles()),
+            open_join: true,
             ..HostOptions::named("Typed in")
         })
         .await

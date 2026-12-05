@@ -1,0 +1,33 @@
+# PROVENANCE: a created room's access (bead mimid-7n7n.41.7;
+# docs/design/room-catalogue.md §7.1; decisions mimid-1wgh.320,
+# mimid-1wgh.321)
+#
+# Source: hand-encoded on 2026-12-04 from the TLS presentation-language
+# text of draft-ietf-mimi-room-policy-04, byte by byte, with a comment on
+# each line. Nothing here was produced by the code under test
+# (crates/mimid-agent-core, crates/mimi-room-policy).
+#
+#   base-room-policy-discoverable.hex  §5 BaseRoomPolicy, the values of
+#                                      mimid's default base policy with
+#                                      discoverable true
+#   role-zero-open-join.hex            §3 Role, role 0 holding §8.1.1
+#                                      canOpenJoin with the entry (0 -> [2])
+#
+# Encoding rules: RFC 9420 §2.1.2 variable-length vector length prefix
+# (every length here is under 64, so one octet), and the optional<T> of
+# RFC 9420 §2.1.1 (one presence octet, 0 or 1, then the value).
+# room-policy-04 §5 bool is an enum of one octet, false(0) and true(1).
+# Component IDs from room-policy-04 §10.1 (roles_list 0x0025), capability
+# values from §10.2 (canOpenJoin 0x0004).
+#
+# Format: hex digits, whitespace ignored, ';' starts a comment.
+#
+# Read by: crates/mimid-agent-core/tests/room_access.rs (offline), which
+# decodes each fixture, compares it to the value written in the test,
+# re-encodes it byte for byte, and requires the hub's GroupContext of a
+# room hosted with HostOptions::discoverable and HostOptions::open_join to
+# carry the same octets.
+#
+# Sources (~/PROJECT/IETF/specs/):
+#   draft-ietf-mimi-room-policy-04.txt  sha256 b1ef890e7c858332d10143bbfdc28845c0395b7f3979d3ea2b307df11d5ea16f
+#   rfc9420.txt                         sha256 251ab11076c43fd4b8dc080a068a8caaf55e2fc5e6aa61d4274961627f32624b

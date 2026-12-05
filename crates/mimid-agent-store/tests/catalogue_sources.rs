@@ -22,7 +22,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::Outcome;
-use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 use mimid_agent_core::{Agent, AgentConfig, FailPoint, HostOptions};
 use mimid_agent_store::catalogue::CatalogueEntry;
 use mimid_agent_store::content::BodyType;
@@ -470,53 +469,9 @@ async fn a_blocked_senders_link_makes_nothing() {
     );
 }
 
-/// The member role alice's open room gives a user who joins it.
+/// The member role alice's open room gives a user who joins it, role
+/// 0's one target in a `HostOptions::open_join` room.
 const MEMBER: u32 = 2;
-
-/// A room's roles in which role 0 holds `canOpenJoin` with its entry from
-/// 0 to [`MEMBER`] (room-policy-04 §8.1.1), as the open room of
-/// mimid-server's tests/stream_two_providers.rs has them; the creator
-/// (role 3) may add members and set the subject.
-fn open_join_roles() -> RoleData {
-    let change = |from: u32, to: &[u32]| SingleSourceRoleChangeTargets {
-        from_role_index: from,
-        target_role_indexes: to.to_vec(),
-    };
-    let role = |role_index: u32, name: &str, caps: Vec<Capability>, changes| Role {
-        role_index,
-        role_name: name.to_owned(),
-        role_description: String::new(),
-        role_capabilities: caps,
-        minimum_participants_constraint: 0,
-        maximum_participants_constraint: None,
-        minimum_active_participants_constraint: 0,
-        maximum_active_participants_constraint: None,
-        authorized_role_changes: changes,
-    };
-    let member = vec![
-        Capability::CAN_REMOVE_SELF,
-        Capability::CAN_SEND_MESSAGE,
-        Capability::CAN_RECEIVE_MESSAGE,
-    ];
-    let mut admin = member.clone();
-    admin.extend([
-        Capability::CAN_ADD_PARTICIPANT,
-        Capability::CAN_CHANGE_ROOM_SUBJECT,
-    ]);
-    RoleData {
-        roles: vec![
-            role(
-                0,
-                "no_role",
-                vec![Capability::CAN_OPEN_JOIN],
-                vec![change(0, &[MEMBER])],
-            ),
-            role(1, "banned", vec![], vec![]),
-            role(MEMBER, "member", member, vec![change(MEMBER, &[0])]),
-            role(3, "admin", admin, vec![change(0, &[MEMBER])]),
-        ],
-    }
-}
 
 /// §3.1 and decision mimid-1wgh.335 items 2 and 3: bob in a room alice
 /// made discoverable has one `Member` sighting with its name and a
@@ -534,7 +489,7 @@ async fn a_discoverable_room_is_met_once_with_its_details() {
     let lobby = alice
         .host_room(&HostOptions {
             discoverable: true,
-            roles: Some(open_join_roles()),
+            open_join: true,
             ..HostOptions::named("lobby")
         })
         .await
