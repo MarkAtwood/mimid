@@ -27,8 +27,8 @@ use mimi_protocol::component_id::{
 };
 use mimi_protocol::{
     AbuseReport, AbuseType, AbusiveMessage, ClientKeyMaterial, FanoutEvent, FanoutMessage, Frank,
-    FrankingAgentData, GroupInfoOption, GroupInfoRequestTbs, GroupInfoResponse, HandshakeBundle,
-    IdentifierUri, KeyMaterialRequestTbs, KeyMaterialUserCode, MAX_UNVERIFIED_ABUSIVE_MESSAGES,
+    FrankingAgentData, GroupInfoOption, GroupInfoRequestTbs, HandshakeBundle, IdentifierUri,
+    KeyMaterialRequestTbs, KeyMaterialUserCode, MAX_UNVERIFIED_ABUSIVE_MESSAGES,
     ParticipantListData, ParticipantListUpdate, Protocol, RoomMetaData, UnverifiedAbusiveMessage,
     UnverifiedAbusiveMessages, UpdateRequest, UpdateResult, UserRolePair, UserindexRolePair,
     Utf8String, franking_tag,
@@ -46,6 +46,7 @@ use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capab
 use crate::frank::{self, VerifiedFrank};
 use crate::hello::SavedHello;
 use crate::journal::{self, Journaled, Receipt};
+use crate::lookup::{FetchFailure, Opened, RoomLookup};
 use crate::media::MediaSecret;
 use crate::outbox;
 use crate::provider::{
@@ -81,7 +82,7 @@ const SAFE_AAD: u16 = 0x0002;
 /// RFC 9420 §17.5 `basic` credential type.
 const BASIC_CREDENTIAL_TYPE: u16 = 0x0001;
 /// RFC 9420 §6 MLSMessage headers: mls10, then wire_format.
-const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
+pub(crate) const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
 const WELCOME_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 /// Joined Welcomes remembered, so a second copy is dropped.
 const MAX_CONSUMED_WELCOMES: usize = 16;
@@ -3154,44 +3155,18 @@ impl Agent {
         let later = |e: AgentError| (e, NotJoined::Later);
         let never = |e: AgentError| (e, NotJoined::Never);
         let skip = |e: AgentError| (e, NotJoined::Skip);
-        let (hpke_key, hpke_public) = mimi_mls::label::HpkePrivateKey::generate()
-            .map_err(|e| later(AgentError::mls("the groupInfoPublicKey", e)))?;
         // A key of its own: the request is for a group this device is not
         // in, and needs no tie to its leaves.
-        let pair = mimi_mls::label::SignatureKeyPair::generate()
-            .map_err(|e| later(AgentError::mls("the request key", e)))?;
-        let request = group_info_request(&self.me, &hpke_public, &pair).map_err(later)?;
-        let response = self
-            .provider
-            .group_info(room, &request)
+        let Opened { tbe, hub_sender } = self
+            .fetch_group_info(room, RequestKey::Fresh)
             .await
-            .map_err(later)?;
-        let success = match GroupInfoResponse::tls_deserialize_exact(&response[..]) {
-            Ok(GroupInfoResponse::Success(success)) => success,
-            Ok(other) => {
-                return Err(skip(AgentError::Refused {
-                    what: format!("GroupInfo/fetch for {room}"),
-                    reason: format!("{:?}", other.status()),
-                }));
-            }
-            Err(e) => return Err(later(AgentError::tls("a GroupInfoResponse", e))),
-        };
-        // protocol-07 §5.6; draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch.
-        success
-            .verify()
-            .map_err(|e| never(AgentError::encoding("the GroupInfoResponse signature", e)))?;
-        if success.tbs().room_id != room.as_bytes() {
-            return Err(never(AgentError::malformed(
-                "GroupInfo/fetch",
-                "the response is for another room",
-            )));
-        }
-        let tbe = mimi_protocol::decrypt_group_info(
-            &hpke_key,
-            room.as_bytes(),
-            &success.tbs().encrypted_groupinfo_and_tree,
-        )
-        .map_err(|e| never(AgentError::encoding("opening the GroupInfo", e)))?;
+            .map_err(|failure| match failure {
+                FetchFailure::Request(e)
+                | FetchFailure::Provider(e)
+                | FetchFailure::Undecodable(e) => later(e),
+                FetchFailure::Refused(_, e) => skip(e),
+                FetchFailure::Invalid(e) => never(e),
+            })?;
         // The hub refuses an external Commit while proposals are pending.
         if !tbe.pending_proposals.is_empty() {
             return Err(later(AgentError::Invalid(format!(
@@ -3246,7 +3221,7 @@ impl Agent {
                 )
                 .map_err(|e| AgentError::mls("joining by external Commit", e))?;
                 let tree = agent
-                    .check_external_join(room, &joined.member, &success.tbs().hub_sender, rejoin)
+                    .check_external_join(room, &joined.member, &hub_sender, rejoin)
                     .map_err(|(e, reason)| {
                         why = reason;
                         e
@@ -4366,13 +4341,7 @@ impl Agent {
             .member(room)?
             .component(ROLES_LIST)
             .and_then(|data| RoleData::tls_deserialize_exact(data).ok())
-            .and_then(|roles| roles.roles.into_iter().find(|r| r.role_index == 0))
-            .and_then(|role| {
-                role.authorized_role_changes
-                    .into_iter()
-                    .find(|change| change.from_role_index == 0)
-            })
-            .map(|change| change.target_role_indexes)
+            .map(|roles| crate::lookup::open_join_targets(&roles))
             .unwrap_or_default())
     }
 
@@ -4386,25 +4355,11 @@ impl Agent {
     ///
     /// [`AgentError::NoSuchRoom`].
     pub fn room_description(&self, room: &str) -> Result<Option<String>, AgentError> {
-        let plain = |media_type: &[u8]| {
-            let essence = media_type
-                .split(|b| *b == b';')
-                .next()
-                .unwrap_or_default()
-                .trim_ascii();
-            essence.is_empty() || essence.eq_ignore_ascii_case(b"text/plain")
-        };
         Ok(self
             .member(room)?
             .component(ROOM_METADATA)
             .and_then(|data| RoomMetaData::tls_deserialize_exact(data).ok())
-            .and_then(|metadata| {
-                metadata
-                    .room_descriptions
-                    .into_iter()
-                    .filter(|d| plain(&d.media_type))
-                    .find_map(|d| String::from_utf8(d.description_content).ok())
-            }))
+            .and_then(|metadata| crate::lookup::plain_description(&metadata)))
     }
 
     /// The room URI of `room`'s parent room, if `room` is a
@@ -6242,44 +6197,18 @@ impl Agent {
             chat_room,
         )
         .ok_or_else(|| never(AgentError::Invalid("the group has no room URI".to_owned())))?;
-        let (hpke_key, hpke_public) = mimi_mls::label::HpkePrivateKey::generate()
-            .map_err(|e| never(AgentError::mls("the groupInfoPublicKey", e)))?;
         // Signed with the identity's key, which is the new leaf's: that is
         // what entitles this device to the tree.
-        let request = group_info_request(&self.me, &hpke_public, &self.identity).map_err(never)?;
-        let response = self
-            .provider
-            .group_info(&room, &request)
+        let Opened { tbe, .. } = self
+            .fetch_group_info(&room, RequestKey::Identity)
             .await
-            .map_err(|e| {
-                let passing = may_pass(&e);
-                (e, passing)
+            .map_err(|failure| match failure {
+                FetchFailure::Provider(e) => {
+                    let passing = may_pass(&e);
+                    (e, passing)
+                }
+                other => never(other.into_error()),
             })?;
-        let success = match GroupInfoResponse::tls_deserialize_exact(&response[..]) {
-            Ok(GroupInfoResponse::Success(success)) => success,
-            Ok(other) => {
-                return Err(never(AgentError::Refused {
-                    what: format!("GroupInfo/fetch for {room}"),
-                    reason: format!("{:?}", other.status()),
-                }));
-            }
-            Err(e) => return Err(never(AgentError::tls("a GroupInfoResponse", e))),
-        };
-        success
-            .verify()
-            .map_err(|e| never(AgentError::encoding("the GroupInfoResponse signature", e)))?;
-        if success.tbs().room_id != room.as_bytes() {
-            return Err(never(AgentError::malformed(
-                "GroupInfo/fetch",
-                "the response is for another room",
-            )));
-        }
-        let tbe = mimi_protocol::decrypt_group_info(
-            &hpke_key,
-            room.as_bytes(),
-            &success.tbs().encrypted_groupinfo_and_tree,
-        )
-        .map_err(|e| never(AgentError::encoding("opening the GroupInfo", e)))?;
         // The tree must be the one of the Welcome's group and epoch; the
         // join checks it against the Welcome's tree hash in any case.
         let group_info = encode(&tbe.group_info).map_err(never)?;
@@ -6306,6 +6235,78 @@ impl Agent {
                     "the response does not carry the full ratchet tree",
                 ))
             })
+    }
+
+    /// Asks `room`'s hub for its GroupInfo and ratchet tree (protocol-07
+    /// §5.6), through this agent's provider, with a fresh HPKE key and the
+    /// request signed with `key`, and checks the answer
+    /// ([`crate::lookup`]): what [`Agent::join_external`],
+    /// [`Agent::fetch_tree`] and [`Agent::room_details`] share. The
+    /// failure says where it failed, for each caller to judge.
+    ///
+    /// `&mut self`, though it changes nothing: the agent is not `Sync`, so
+    /// only a unique borrow may be held across the request's await.
+    async fn fetch_group_info(
+        &mut self,
+        room: &str,
+        key: RequestKey,
+    ) -> Result<Opened, FetchFailure> {
+        let (hpke_key, hpke_public) = mimi_mls::label::HpkePrivateKey::generate()
+            .map_err(|e| FetchFailure::Request(AgentError::mls("the groupInfoPublicKey", e)))?;
+        let request = match key {
+            RequestKey::Fresh => {
+                let pair = mimi_mls::label::SignatureKeyPair::generate()
+                    .map_err(|e| FetchFailure::Request(AgentError::mls("the request key", e)))?;
+                group_info_request(&self.me, &hpke_public, &pair)
+            }
+            RequestKey::Identity => group_info_request(&self.me, &hpke_public, &self.identity),
+        }
+        .map_err(FetchFailure::Request)?;
+        let response = self
+            .provider
+            .group_info(room, &request)
+            .await
+            .map_err(FetchFailure::Provider)?;
+        crate::lookup::open_response(room, &hpke_key, &response)
+    }
+
+    /// Looks `room` up without joining it (docs/design/room-catalogue.md
+    /// §5; bead mimid-7n7n.41.5): asks its hub for the GroupInfo and
+    /// ratchet tree (protocol-07 §5.6) as a join would, with a fresh
+    /// signature key, and reads what they say of the room once they are
+    /// verified ([`crate::lookup`]). Nothing is joined or kept, and no
+    /// group state is made.
+    ///
+    /// The request tells this user's provider and the room's hub that
+    /// this user asked about the room (the note's §5.2), so it is for an
+    /// explicit request of the user's, naming this one room, and nothing
+    /// else (decision mimid-1wgh.314).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NotReached`] without the provider; the provider's
+    /// errors, other than the refusals [`RoomLookup::Refused`] reports;
+    /// and [`AgentError::Malformed`], [`AgentError::Mls`] or
+    /// [`AgentError::Encoding`] for an answer that fails a check (a
+    /// hostile or broken hub).
+    #[tracing::instrument(
+        level = "debug",
+        name = "agent_room_details",
+        skip_all,
+        fields(room = room)
+    )]
+    pub async fn room_details(&mut self, room: &str) -> Result<RoomLookup, AgentError> {
+        self.require_provider("looking a room up")?;
+        let opened = match self.fetch_group_info(room, RequestKey::Fresh).await {
+            Ok(opened) => opened,
+            Err(failure) => {
+                return match crate::lookup::refusal(&failure) {
+                    Some(refusal) => Ok(RoomLookup::Refused(refusal)),
+                    None => Err(failure.into_error()),
+                };
+            }
+        };
+        crate::lookup::details_of(room, &opened).map(|details| RoomLookup::Room(Box::new(details)))
     }
 
     fn add_invite(
@@ -7431,6 +7432,18 @@ fn key_material_request(
     encode(&request)
 }
 
+/// The key a GroupInfo request ([`Agent::fetch_group_info`]) is signed
+/// with.
+#[derive(Debug, Clone, Copy)]
+enum RequestKey {
+    /// A fresh Ed25519 key of its own: for a group this device is not in
+    /// (decision mimid-1wgh.61 item 2).
+    Fresh,
+    /// The identity's, which is this device's new leaf's: what entitles
+    /// it to the tree of a Welcome's group (decision mimid-1wgh.81).
+    Identity,
+}
+
 /// A signed protocol-07 §5.6 GroupInfoRequest from `requester` asking
 /// for the answer to be encrypted to `group_info_public_key`, with a fresh
 /// Ed25519 key, as [`key_material_request`] (decision mimid-1wgh.61 item
@@ -7892,3 +7905,7 @@ mod didwebvh_tests;
 #[cfg(test)]
 #[path = "agent_policy_tests.rs"]
 mod policy_tests;
+
+#[cfg(test)]
+#[path = "agent_lookup_tests.rs"]
+mod lookup_tests;

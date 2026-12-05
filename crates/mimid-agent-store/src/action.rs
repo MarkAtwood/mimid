@@ -326,6 +326,20 @@ pub enum ActionError {
     /// ([`crate::api::RemoteError`]). A [`Store`] never returns it.
     #[error(transparent)]
     Remote(#[from] crate::api::RemoteError),
+    /// A room to look up that is no room URI
+    /// ([`crate::catalogue::scan::room_uri`]).
+    #[error("{0:?} is not a room URI")]
+    NotARoomUri(String),
+    /// A room to look up that the room catalogue does not hold
+    /// (decision mimid-1wgh.337). Nothing was sent.
+    #[error("{0} is not in the room catalogue")]
+    NotCatalogued(String),
+    /// A room to look up whose last look-up was refused, or said it is
+    /// not open to the user, asked without `again`
+    /// (docs/design/room-catalogue.md §5.1 rule 3; decision
+    /// mimid-1wgh.314). Nothing was sent.
+    #[error("{0} was closed when last looked up; ask again to look it up once more")]
+    ClosedWhenLookedUp(String),
 }
 
 impl ActionError {

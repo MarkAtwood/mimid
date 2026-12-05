@@ -436,6 +436,23 @@ pub struct WelcomeDetails {
     pub group: WelcomeGroup,
 }
 
+/// What a GroupInfo says of its group, from [`Member::inspect_group_info`]:
+/// verified against its ratchet tree, without joining.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupInfoDetails {
+    /// The GroupContext's `group_id`, `epoch` and `app_data_dictionary`
+    /// entries.
+    pub group: WelcomeGroup,
+    /// How many leaves of the ratchet tree are not blank: the group's
+    /// clients.
+    pub leaves: usize,
+    /// The GroupContext's `external_senders` entries (RFC 9420
+    /// §12.1.8.1), each TLS-encoded, as [`Member::external_senders`]
+    /// gives them.
+    pub external_senders: Vec<Vec<u8>>,
+}
+
 /// The result of [`Member::join_external`].
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1175,6 +1192,88 @@ impl Member {
             return Err(MemberError::UnexpectedMessage);
         };
         Ok(required_lists(group_info.group_context().extensions())?.app_components)
+    }
+
+    /// What the GroupInfo `group_info` (a TLS-encoded `MLSMessage`, as
+    /// [`Member::join_external`] takes it) says of its group, verified
+    /// without joining: the ratchet tree (the GroupInfo's `ratchet_tree`
+    /// extension, else `ratchet_tree`) is checked leaf by leaf, the
+    /// GroupInfo's signature is verified against the key of its signer's
+    /// leaf in that tree (RFC 9420 §12.4.3.1), and the tree's hash must be
+    /// the GroupContext's `tree_hash`. The GroupContext's values are read
+    /// only after both checks, so they are what a member signed.
+    ///
+    /// Nothing is stored: the group is built in a throwaway in-memory
+    /// store, never the identity's, and no identity is needed. For a look
+    /// at a room one is not in (docs/design/room-catalogue.md §5). Leaf
+    /// lifetimes are not checked, as for a join (RFC 9420 §7.3; decision
+    /// mimid-1wgh.4.56).
+    ///
+    /// # Errors
+    ///
+    /// [`MemberError::Decode`] for malformed input,
+    /// [`MemberError::UnexpectedMessage`] if the message is not a
+    /// GroupInfo, [`MemberError::MissingRatchetTree`] if no tree is
+    /// available, and [`MemberError::InvalidGroupInfo`] if the group does
+    /// not use ciphersuite 1, a leaf or the tree is invalid, the signature
+    /// does not verify, or the tree hash is not the GroupContext's.
+    pub fn inspect_group_info(
+        group_info: &[u8],
+        ratchet_tree: Option<&[u8]>,
+    ) -> Result<GroupInfoDetails, MemberError> {
+        let message = MlsMessageIn::tls_deserialize_exact(group_info)
+            .map_err(|e| MemberError::Decode(e.into()))?;
+        let MlsMessageBodyIn::GroupInfo(group_info) = message.extract() else {
+            return Err(MemberError::UnexpectedMessage);
+        };
+        let given = ratchet_tree
+            .map(RatchetTreeIn::tls_deserialize_exact)
+            .transpose()
+            .map_err(|e| MemberError::Decode(e.into()))?;
+        // Decision mimid-1wgh.23.
+        if group_info.ciphersuite() != CIPHERSUITE {
+            return Err(MemberError::InvalidGroupInfo(
+                "the group does not use ciphersuite 1".into(),
+            ));
+        }
+        // The tree a join uses: the GroupInfo's own, else the one given.
+        let tree = group_info
+            .extensions()
+            .ratchet_tree()
+            .map(|extension| extension.ratchet_tree().clone())
+            .or(given)
+            .ok_or(MemberError::MissingRatchetTree)?;
+        let scratch = OpenMlsRustCrypto::default();
+        // valn1402 (the signature against the signer's leaf) and valn1405
+        // (the tree hash) are OpenMLS's, in from_external.
+        let (group, _) = PublicGroup::from_external_with_lifetime_policy(
+            scratch.crypto(),
+            scratch.storage(),
+            tree,
+            group_info,
+            ProposalStore::new(),
+            LeafNodeLifetimePolicy::Skip,
+        )
+        .map_err(|e| MemberError::InvalidGroupInfo(e.into()))?;
+        let context = group.group_context();
+        let external_senders = context.extensions().external_senders().map_or_else(
+            || Ok(Vec::new()),
+            |senders| {
+                senders
+                    .iter()
+                    .map(|sender| {
+                        sender
+                            .tls_serialize_detached()
+                            .map_err(|e| MemberError::Encode(e.into()))
+                    })
+                    .collect()
+            },
+        )?;
+        Ok(GroupInfoDetails {
+            group: group_of_context(context),
+            leaves: group.members().count(),
+            external_senders,
+        })
     }
 
     /// Joins a group by external Commit (RFC 9420 §12.4.3.2), from a
