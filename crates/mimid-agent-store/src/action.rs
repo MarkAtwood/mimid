@@ -13,7 +13,7 @@
 //!
 //! | Action | Method | Agent |
 //! |---|---|---|
-//! | Host a room and invite | [`Store::create_room`] | `host_room`, `invite` |
+//! | Host a room and invite | [`Store::create_room`], [`Store::create_room_with`] | `host_room`, `invite` |
 //! | Start a call | [`Store::start_call`] | `host_room` (`HostOptions::call_in`), `invite` |
 //! | A call's media key | [`Store::media_secret`] | `media_secret` |
 //! | Call signalling | [`Store::send_call_signal`] | `send_call_signal` |
@@ -186,6 +186,21 @@ impl Outcome {
             Self::Accepted
         }
     }
+}
+
+/// Who may find and join a room [`Store::create_room_with`] makes
+/// (docs/design/room-catalogue.md §7; decision mimid-1wgh.320): two
+/// flags, all four combinations allowed. A front end that offers
+/// `public` sets both. The default is neither, a room as
+/// [`Store::create_room`] makes it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoomAccess {
+    /// room-policy-04 §5 `base_room_policy.discoverable`
+    /// ([`HostOptions::discoverable`]).
+    pub discoverable: bool,
+    /// room-policy-04 §8.1.1 `canOpenJoin` on role 0
+    /// ([`HostOptions::open_join`]).
+    pub open_join: bool,
 }
 
 /// The outcome of an agent call that sends a Commit or proposals: one
@@ -718,9 +733,33 @@ impl Store {
         name: &str,
         invite: &[String],
     ) -> Result<Room, ActionError> {
-        let mut agent = self.agent.lock().await;
-        self.host(&mut agent, key, &HostOptions::named(name), invite)
+        self.create_room_with(key, name, RoomAccess::default(), invite)
             .await
+    }
+
+    /// [`Store::create_room`] with the room's `access`: whether it is
+    /// discoverable and whether anyone may join it
+    /// (docs/design/room-catalogue.md §7.1; decision mimid-1wgh.320),
+    /// passed to the agent as [`HostOptions::discoverable`] and
+    /// [`HostOptions::open_join`].
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::Agent`] if hosting or an invite fails.
+    pub async fn create_room_with(
+        &self,
+        key: Key,
+        name: &str,
+        access: RoomAccess,
+        invite: &[String],
+    ) -> Result<Room, ActionError> {
+        let options = HostOptions {
+            discoverable: access.discoverable,
+            open_join: access.open_join,
+            ..HostOptions::named(name)
+        };
+        let mut agent = self.agent.lock().await;
+        self.host(&mut agent, key, &options, invite).await
     }
 
     /// [`Store::create_room`] with `options`, under the caller's lock of

@@ -812,6 +812,16 @@ contradictions now.
 
 `Store::create_room_with` passes them through.
 
+**As built** (bead mimid-7n7n.41.7): role 0 is named `no_role`, as
+room-policy-04 Appendix A names it, with no constraints, and comes
+first in the roles list, before the default roles unchanged.
+`open_join` is also refused with `roles`, since a caller's own roles
+say role 0 themselves (decision mimid-1wgh.341, open). The store takes
+the two flags as `RoomAccess` (`Store::create_room_with`). The encodings
+are fixtures, hand-encoded, in
+crates/mimid-agent-core/tests/fixtures/room_access, checked against the
+hub's GroupContext by tests/room_access.rs.
+
 **Front ends** (decision mimid-1wgh.319):
 
 - IRC: `/msg *mimid create #name discoverable open`, either word, both,
@@ -1193,6 +1203,7 @@ open, pending Mark.
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
 | 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
 | 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (open, step 6) |
+| 30 | `HostOptions::open_join` with the caller's own `roles` (§7.1) | refused; the caller writes role 0 into its roles | mimid-1wgh.341 (open, step 7) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
