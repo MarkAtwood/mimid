@@ -1002,6 +1002,45 @@ impl Names {
         logged(kept, "forgotten room");
     }
 
+    /// A complete load of the records holds the people `people`, the
+    /// rooms `rooms` and the catalogue rooms `catalogue` (their URIs, in
+    /// any spelling), and `state`, which may have moved on since: the
+    /// store drops what it kept for every other one, in one transaction
+    /// ([`NameStore::prune`]; bead mimid-wmdj.1.12). What this run named
+    /// is in `state` and stays.
+    pub fn prune(
+        &mut self,
+        state: &State,
+        people: &BTreeSet<Key>,
+        rooms: &BTreeSet<Key>,
+        catalogue: &BTreeSet<String>,
+    ) {
+        let people: BTreeSet<Key> = people.iter().chain(state.people.keys()).cloned().collect();
+        let rooms: BTreeSet<Key> = rooms.iter().chain(state.rooms.keys()).cloned().collect();
+        let catalogue: BTreeSet<String> = catalogue
+            .iter()
+            .filter_map(|uri| room_uri(uri))
+            .chain(catalogue.iter().cloned())
+            .chain(state.catalogue.uris().map(str::to_owned))
+            .collect();
+        match self.kept.prune(&people, &rooms, &catalogue) {
+            Ok(pruned) if pruned.is_empty() => {}
+            Ok(pruned) => tracing::info!(
+                name: "agent_irc_names_pruned",
+                people = pruned.people,
+                rooms = pruned.rooms,
+                catalogue = pruned.catalogue,
+                "the IRC names of records forgotten while the front end was away were dropped"
+            ),
+            Err(error) => tracing::warn!(
+                name: "agent_irc_name_not_kept",
+                what = "pruning",
+                error = &error as &dyn std::error::Error,
+                "the IRC name store could not keep a name"
+            ),
+        }
+    }
+
     /// The Web Push subscriptions the name store keeps, if it keeps its
     /// own ([`NameStore::push_subscriptions`]).
     #[must_use]

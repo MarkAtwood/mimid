@@ -361,10 +361,56 @@ pub trait ChangeHook: Send + Sync {
 
     /// The mirror was loaded anew (the first load, a new run of the
     /// agent, or a feed that no longer reached back): any record may have
-    /// come, gone or changed, and no change says which. None by default.
-    fn on_reload<'a>(&'a self, client: &'a Client) -> ApiFuture<'a, ()> {
-        let _ = client;
+    /// come, gone or changed, and no change says which. `loaded` holds
+    /// the keys that load sent. It runs only after a `Load` that ended
+    /// with `Loaded`: a connection that ends during one runs nothing.
+    /// None by default.
+    fn on_reload<'a>(&'a self, client: &'a Client, loaded: &'a LoadedKeys) -> ApiFuture<'a, ()> {
+        let _ = (client, loaded);
         Box::pin(std::future::ready(()))
+    }
+}
+
+/// The keys of the people, rooms and catalogue rooms one `Load` sent,
+/// complete since it ended with `Loaded`: what a front end that keeps
+/// something per record in a store of its own prunes that store against
+/// (bead mimid-wmdj.1.12). A record sent as a stub counts, as does a
+/// catalogue room the mirror's catalogue refused: the agent holds both.
+/// INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LoadedKeys {
+    /// The people's record keys.
+    pub people: BTreeSet<String>,
+    /// The rooms' record keys.
+    pub rooms: BTreeSet<String>,
+    /// The catalogue rooms' URIs, as the agent sent them.
+    pub catalogue: BTreeSet<String>,
+    /// How many Person, Room or Catalogue images this build could not
+    /// read, so whose keys are not here.
+    pub unreadable: usize,
+}
+
+impl LoadedKeys {
+    /// Whether every person, room and catalogue room the load sent has
+    /// its key here: a front end prunes nothing against keys that are
+    /// not.
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.unreadable == 0
+    }
+
+    /// Notes the key of a record of `record_type`, if it is one of the
+    /// three kept.
+    pub(crate) fn note(&mut self, record_type: mimid_frontend::RecordType, key: &str) {
+        use mimid_frontend::RecordType as T;
+        let set = match record_type {
+            T::Person => &mut self.people,
+            T::Room => &mut self.rooms,
+            T::Catalogue => &mut self.catalogue,
+            _ => return,
+        };
+        set.insert(key.to_owned());
     }
 }
 
@@ -602,7 +648,7 @@ async fn reload(
         while pushed.changes.try_recv().is_ok() {}
         let (records, seq) = link.load().await?;
         let count = records.len();
-        let (state, stubs, unreadable) = mirror::load(&shared.user, &records);
+        let (state, stubs, unreadable, keys) = mirror::load(&shared.user, &records);
         if unreadable > 0 {
             tracing::warn!(
                 name: "frontend_client_record_unreadable",
@@ -630,7 +676,7 @@ async fn reload(
             "the mirror of the agent's records was loaded"
         );
         if let Some(hook) = &shared.hook {
-            hook.on_reload(&Client::hook_handle(shared)).await;
+            hook.on_reload(&Client::hook_handle(shared), &keys).await;
         }
         let _ = shared.ticks.send(last);
         return Ok(subscription);
