@@ -47,3 +47,9 @@ zeroize = "1.9.1"
 # acknowledging fail, for the crash tests of the agent and its store
 # (bead mimid-1vul.10). Never enabled by a build that ships.
 fail-points = []
+
+[dev-dependencies]
+axum.workspace = true
+mimid-server = { path = "../mimid-server" }
+tempfile = "=3.23.0"
+tokio.workspace = true
