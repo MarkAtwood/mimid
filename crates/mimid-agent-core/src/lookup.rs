@@ -20,6 +20,7 @@ use mimi_mls::wire::ExternalSender;
 use mimi_protocol::component_id::{PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{
     GroupInfoCode, GroupInfoRatchetTreeTbe, GroupInfoResponse, ParticipantListData, RoomMetaData,
+    UserRolePair,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{BaseRoomPolicy, RoleData};
@@ -166,6 +167,16 @@ pub(crate) fn open_response(
 /// room, verified as the module docs say. Pending proposals are not
 /// applied: the details are of the GroupInfo's epoch.
 pub(crate) fn details_of(room: &str, opened: &Opened) -> Result<RoomDetails, AgentError> {
+    verified(room, opened).map(|(details, _)| details)
+}
+
+/// [`details_of`], with the participant list itself beside its count:
+/// what [`crate::Agent::join_open`] needs to tell whether the user is in
+/// it already. A look-up does not keep it (decision mimid-1wgh.313).
+pub(crate) fn verified(
+    room: &str,
+    opened: &Opened,
+) -> Result<(RoomDetails, Vec<UserRolePair>), AgentError> {
     let tree = opened
         .tbe
         .ratchet_tree_option
@@ -236,22 +247,24 @@ pub(crate) fn details_of(room: &str, opened: &Opened) -> Result<RoomDetails, Age
     let roles_list = component(ROLES_LIST, "roles_list")?
         .map(|data| RoleData::tls_deserialize_exact(data).map_err(|e| decode("roles_list", e)))
         .transpose()?;
-    let users = component(PARTICIPANT_LIST, "participant_list")?
+    let participants = component(PARTICIPANT_LIST, "participant_list")?
         .map(|data| {
             ParticipantListData::tls_deserialize_exact(data)
                 .map_err(|e| decode("participant_list", e))
         })
         .transpose()?
-        .map_or(0, |list| list.participants.len());
-    Ok(RoomDetails {
+        .map(|list| list.participants)
+        .unwrap_or_default();
+    let details = RoomDetails {
         room: room.to_owned(),
         epoch: group.epoch,
         room_metadata,
         base_room_policy,
         roles_list,
-        users,
+        users: participants.len(),
         leaves,
-    })
+    };
+    Ok((details, participants))
 }
 
 /// The refusal a GroupInfo/fetch `failure` for a look-up stands for, if
@@ -338,6 +351,22 @@ pub fn open_join_targets(roles: &RoleData) -> Vec<u32> {
         })
         .map(|change| change.target_role_indexes.clone())
         .unwrap_or_default()
+}
+
+/// The role a user who adds itself to a room with `roles` by
+/// `canOpenJoin` asks for (room-policy-04 §8.1.1: "The holder can add
+/// itself with any non-zero target_role_indexes from that entry"): the
+/// first non-zero index in role 0's entry from role 0
+/// ([`open_join_targets`]). INVENTED, NOT FROM SPEC: the draft lets the
+/// joiner take any of them, and the agent takes the first without asking
+/// the user (decision mimid-1wgh.322). `None` when role 0 does not hold
+/// `canOpenJoin` or its entry names no non-zero role.
+#[must_use]
+pub fn open_join_target(roles: &RoleData) -> Option<u32> {
+    if !can_open_join(roles) {
+        return None;
+    }
+    open_join_targets(roles).into_iter().find(|role| *role != 0)
 }
 
 /// Whether role 0 of `roles` holds `canOpenJoin` (room-policy-04

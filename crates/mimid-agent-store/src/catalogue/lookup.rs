@@ -4,7 +4,9 @@
 //! catalogue does not hold with a [`SightingKind::Requested`] sighting
 //! (§3.5), applies §5.1's rules 3 and 4, asks the agent
 //! ([`mimid_agent_core::Agent::room_details`]), and keeps what the room's
-//! GroupInfo said, or the hub's refusal, as the room's details row.
+//! GroupInfo said, or the hub's refusal, as the room's details row; and
+//! [`crate::Store::join_catalogue_room`] joins a room by external Commit
+//! (§5.3; bead mimid-7n7n.41.6), recording it the same way first.
 //!
 //! Nothing here runs unless a front end calls it for a user who asked
 //! (§5.1 rule 2; decision mimid-1wgh.314): no sync, listing, sighting or
@@ -142,6 +144,63 @@ impl Store {
             .ok_or(ActionError::NotCatalogued(room))
     }
 
+    /// Joins room `uri` (in any spelling) by external Commit, on the
+    /// user's explicit request of this one room
+    /// (docs/design/room-catalogue.md §5.3, §6.1 JOIN; bead
+    /// mimid-7n7n.41.6), and returns the room URI in normal form. No
+    /// confirmation is asked (decision mimid-1wgh.317): the agent asks the
+    /// room's hub for its GroupInfo, adds the user to the participant list
+    /// in role 0's target role, and sends the Commit
+    /// ([`mimid_agent_core::Agent::join_open`]). The room's record, and
+    /// with it the catalogue entry's `joined`, come with the next
+    /// [`Store::sync`], as for an accepted invite.
+    ///
+    /// A room the catalogue does not hold, that the user is not in, is
+    /// first recorded with a [`SightingKind::Requested`] sighting, as a
+    /// look-up records it, and kept whatever the join's outcome; a
+    /// catalogue too full to take it does not stop the join (decision
+    /// mimid-1wgh.339 item 3). A join is not a look-up (item 4): §5.1's
+    /// rule 3 does not hold it back, and the GroupInfo it reads is not
+    /// kept as a details row.
+    ///
+    /// Joining tells every member of the room, its hub and the user's
+    /// provider that the user joined (§5.3); the front end says so in its
+    /// answer.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NotARoomUri`], before anything is sent or recorded;
+    /// [`ActionError::Agent`] with the agent's refusal: the hub's
+    /// (`AgentError::Refused`), the room's policy
+    /// (`AgentError::NotPermitted` naming `canOpenJoin`), or any other of
+    /// [`mimid_agent_core::Agent::join_open`]'s errors. Then nothing is
+    /// joined and nothing waits in the outbox, except after
+    /// `AgentError::UpdateQueued`, when the next sync sends the Commit
+    /// again.
+    pub async fn join_catalogue_room(&self, uri: &str) -> Result<String, ActionError> {
+        let room = scan::room_uri(uri).ok_or_else(|| ActionError::NotARoomUri(uri.to_owned()))?;
+        let mut agent = self.agent.lock().await;
+        // A room the agent is in is the agent's to refuse, and gets no
+        // sighting for it.
+        if agent.epoch(&room).is_err() {
+            // Decision mimid-1wgh.339 item 3: a full catalogue keeps
+            // nothing, and the join goes on.
+            if let Err(error) = self.catalogue_or_request(&room) {
+                tracing::info!(
+                    name: "catalogue_room_not_recorded",
+                    room_id = room.as_str(),
+                    error = &error as &dyn std::error::Error,
+                    "a room the user asked to join is not recorded in the catalogue"
+                );
+            }
+        }
+        agent.join_open(&room).await?;
+        drop(agent);
+        // The room's record comes with the sync.
+        self.want_sync();
+        Ok(room)
+    }
+
     /// Catalogue room `room` (normalized), recorded first with a
     /// [`SightingKind::Requested`] sighting if the catalogue does not hold
     /// it (§3.5; decision mimid-1wgh.338). The check and the sighting are
@@ -169,7 +228,7 @@ impl Store {
             tracing::info!(
                 name: "catalogue_room_requested",
                 room_id = room,
-                "recorded a room the user asked to look up"
+                "recorded a room the user asked to look up or join"
             );
             self.record(changes);
             // The next save, the sync's, writes the sighting.

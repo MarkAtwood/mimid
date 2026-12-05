@@ -732,6 +732,25 @@ enum NotJoined {
     Skip,
 }
 
+/// What this device joins a room as by external Commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinAs {
+    /// A new client of a participant (room-policy-04 §8.1.1
+    /// `canAddOwnClient`): a room of the user's own
+    /// ([`Agent::join_own_rooms`]), or, with `rejoin`, one whose group
+    /// fell behind ([`Agent::recover_gaps`]).
+    OwnClient {
+        /// The group this device has for the room is replaced.
+        rejoin: bool,
+    },
+    /// A user not in the participant list, who adds itself to it in
+    /// `role` (§8.1.1 `canOpenJoin`; [`Agent::join_open`]).
+    Open {
+        /// The target role, from role 0's entry from role 0.
+        role: u32,
+    },
+}
+
 /// What [`Agent::poll`] (and [`Agent::join`]'s replay of held messages)
 /// found, for the caller to turn into its own objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2909,23 +2928,9 @@ impl Agent {
         if rooms.is_empty() {
             return Ok(());
         }
-        // The groups of this device's own pending invites: joining one of
-        // them is the invite's business (Agent::join), not this.
-        let invited: std::collections::BTreeSet<Vec<u8>> = self
-            .state
-            .invites
-            .iter()
-            .filter_map(|invite| {
-                let (welcome, tree) = self.invite_material(invite.number).ok()?;
-                Member::welcome_group_id(&self.identity, &welcome, tree.as_deref()).ok()
-            })
-            .chain(self.state.awaiting_tree.iter().filter_map(|welcome| {
-                let welcome = hex::decode(welcome).ok()?;
-                Member::welcome_group(&self.identity, &welcome)
-                    .ok()
-                    .map(|group| group.group_id)
-            }))
-            .collect();
+        // Joining a group this device has a pending invite to is the
+        // invite's business (Agent::join), not this.
+        let invited = self.invited_groups();
         for room in rooms {
             match self.join_external(&room, &invited, false).await {
                 Ok(()) => {
@@ -3153,21 +3158,171 @@ impl Agent {
         invited: &std::collections::BTreeSet<Vec<u8>>,
         rejoin: bool,
     ) -> Result<(), (AgentError, NotJoined)> {
-        let later = |e: AgentError| (e, NotJoined::Later);
-        let never = |e: AgentError| (e, NotJoined::Never);
-        let skip = |e: AgentError| (e, NotJoined::Skip);
         // A key of its own: the request is for a group this device is not
         // in, and needs no tie to its leaves.
-        let Opened { tbe, hub_sender } = self
+        let opened = self
             .fetch_group_info(room, RequestKey::Fresh)
             .await
             .map_err(|failure| match failure {
                 FetchFailure::Request(e)
                 | FetchFailure::Provider(e)
-                | FetchFailure::Undecodable(e) => later(e),
-                FetchFailure::Refused(_, e) => skip(e),
-                FetchFailure::Invalid(e) => never(e),
+                | FetchFailure::Undecodable(e) => (e, NotJoined::Later),
+                FetchFailure::Refused(_, e) => (e, NotJoined::Skip),
+                FetchFailure::Invalid(e) => (e, NotJoined::Never),
             })?;
+        self.join_opened(room, opened, invited, JoinAs::OwnClient { rejoin })
+            .await
+    }
+
+    /// Joins `room`, a room the user found in the room catalogue
+    /// (docs/design/room-catalogue.md §5.3, §9 step 6; bead
+    /// mimid-7n7n.41.6), by external Commit (protocol-07 §5.6, then §5.3).
+    ///
+    /// The room's GroupInfo is asked for as a look-up asks
+    /// ([`Agent::room_details`]: a fresh signature key, the answer
+    /// verified against its tree, the hub one of the group's external
+    /// senders, `room_metadata` naming the room). A user not in its
+    /// participant list adds itself to it in the same Commit (an
+    /// AppDataUpdate inline in the external Commit, mls-extensions-11
+    /// §4.7), in the first non-zero target of role 0's entry from role 0
+    /// (room-policy-04 §8.1.1 `canOpenJoin`; decision mimid-1wgh.322). A
+    /// user already in it joins as a new client of its own, with no
+    /// change to the list (§8.1.1 `canAddOwnClient`), as
+    /// [`Agent::join_own_rooms`] does (decision mimid-1wgh.339 item 1).
+    /// A user not in it, of a room whose role 0 does not hold
+    /// `canOpenJoin`, is refused before any Commit is made (item 2). The
+    /// Commit goes through the outbox as every external Commit does, and
+    /// the room is joined when the hub accepts it: [`Event::MembersChanged`]
+    /// follows, the provider binds a Chat for the room, and the next
+    /// [`Agent::join_own_rooms`] marks it accepted so the user's other
+    /// devices join it too.
+    ///
+    /// No confirmation is asked (decision mimid-1wgh.317): the call is the
+    /// user's request. Every member sees the user arrive, the hub records
+    /// it, and the user's provider binds the room to the account (§5.3).
+    ///
+    /// # Errors
+    ///
+    /// Before anything is sent: [`AgentError::NotReached`] without the
+    /// provider; [`AgentError::Invalid`] for a room this device is in or
+    /// leaving, or whose external Commit is already waiting in the outbox.
+    /// After the GroupInfo request, with nothing joined and nothing in the
+    /// outbox: [`AgentError::Refused`] for the hub's `notAuthorized` or
+    /// `noSuchRoom`; the provider's errors ([`AgentError::Method`] for a
+    /// room it cannot reach); [`AgentError::Malformed`],
+    /// [`AgentError::Mls`] or [`AgentError::Encoding`] for an answer that
+    /// fails a check; [`AgentError::NotPermitted`] naming `canOpenJoin`
+    /// when the user is not a participant and role 0 does not hold it, or
+    /// names no non-zero target role; [`AgentError::Invalid`] for pending
+    /// proposals in the room, or a pending invite of this device to its
+    /// group. After the Commit is sent: [`AgentError::Refused`] if the
+    /// hub refuses it, and its group is then deleted and the outbox entry
+    /// dropped; [`AgentError::UpdateQueued`] if its answer was lost, and
+    /// the next [`Agent::receive`] sends it again.
+    #[tracing::instrument(
+        level = "debug",
+        name = "agent_join_open",
+        skip_all,
+        fields(room = room)
+    )]
+    pub async fn join_open(&mut self, room: &str) -> Result<(), AgentError> {
+        self.require_provider("joining a room")?;
+        if let Some(status) = self.state.rooms.get(room).map(|r| r.status)
+            && status != RoomStatus::Left
+        {
+            return Err(AgentError::Invalid(format!(
+                "this device is in {room} already"
+            )));
+        }
+        let waiting = outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.kind == outbox::Kind::ExternalCommit && entry.room == room);
+        if waiting {
+            return Err(AgentError::Invalid(format!(
+                "a join of {room} is waiting for its answer"
+            )));
+        }
+        let opened = self
+            .fetch_group_info(room, RequestKey::Fresh)
+            .await
+            .map_err(FetchFailure::into_error)?;
+        let (details, participants) = crate::lookup::verified(room, &opened)?;
+        let me = normalized_uri(&self.me);
+        let participant = participants
+            .iter()
+            .any(|pair| normalized_uri(&String::from_utf8_lossy(&pair.user)) == me);
+        // Decision mimid-1wgh.339 items 1 and 2.
+        let join_as = if participant {
+            JoinAs::OwnClient { rejoin: false }
+        } else {
+            let role = details
+                .roles_list
+                .as_ref()
+                .and_then(crate::lookup::open_join_target)
+                .ok_or_else(|| AgentError::NotPermitted {
+                    room: room.to_owned(),
+                    capability: "canOpenJoin",
+                })?;
+            JoinAs::Open { role }
+        };
+        let invited = self.invited_groups();
+        let joined = self
+            .join_opened(room, opened, &invited, join_as)
+            .await
+            .map_err(|(error, _)| error);
+        match &joined {
+            Ok(()) => tracing::info!(
+                name: "catalogue_room_joined",
+                room_id = room,
+                open = matches!(join_as, JoinAs::Open { .. }),
+                "joined a room from the catalogue by external Commit"
+            ),
+            Err(error) => tracing::info!(
+                name: "catalogue_room_not_joined",
+                room_id = room,
+                error = error as &dyn std::error::Error,
+                "a room from the catalogue was not joined"
+            ),
+        }
+        joined
+    }
+
+    /// The MLS group IDs of this device's pending invites, and of the
+    /// Welcomes waiting for their tree.
+    fn invited_groups(&self) -> std::collections::BTreeSet<Vec<u8>> {
+        self.state
+            .invites
+            .iter()
+            .filter_map(|invite| {
+                let (welcome, tree) = self.invite_material(invite.number).ok()?;
+                Member::welcome_group_id(&self.identity, &welcome, tree.as_deref()).ok()
+            })
+            .chain(self.state.awaiting_tree.iter().filter_map(|welcome| {
+                let welcome = hex::decode(welcome).ok()?;
+                Member::welcome_group(&self.identity, &welcome)
+                    .ok()
+                    .map(|group| group.group_id)
+            }))
+            .collect()
+    }
+
+    /// The external Commit of [`Agent::join_external`] and
+    /// [`Agent::join_open`], from the answer `opened` to their GroupInfo
+    /// request: made, kept in the outbox and sent. The error comes with
+    /// what it means for the room.
+    async fn join_opened(
+        &mut self,
+        room: &str,
+        opened: Opened,
+        invited: &std::collections::BTreeSet<Vec<u8>>,
+        join_as: JoinAs,
+    ) -> Result<(), (AgentError, NotJoined)> {
+        let later = |e: AgentError| (e, NotJoined::Later);
+        let never = |e: AgentError| (e, NotJoined::Never);
+        let skip = |e: AgentError| (e, NotJoined::Skip);
+        let Opened { tbe, hub_sender } = opened;
+        let rejoin = join_as == JoinAs::OwnClient { rejoin: true };
         // The hub refuses an external Commit while proposals are pending.
         if !tbe.pending_proposals.is_empty() {
             return Err(later(AgentError::Invalid(format!(
@@ -3198,6 +3353,14 @@ impl Agent {
             ))));
         }
         let leaf_components: &[u16] = if self_room { &[MIMID_SELF_ROOM] } else { &[] };
+        // room-policy-04 §8.1.1 canOpenJoin: the joiner "can add itself",
+        // which it does in its own external Commit (bead mimid-1wgh.4.80).
+        let app_updates = match join_as {
+            JoinAs::OwnClient { .. } => Vec::new(),
+            JoinAs::Open { role } => {
+                vec![list_change(vec![], &[self.me.as_str()], role).map_err(never)?]
+            }
+        };
         // One transaction: the group OpenMLS makes and keeps, and the
         // outbox entry with the external Commit and the room it joins
         // (module outbox). On an error it is rolled back, so nothing of the
@@ -3216,13 +3379,13 @@ impl Agent {
                     &agent.identity,
                     &group_info,
                     tbe.ratchet_tree_option.ratchet_tree(),
-                    &[],
+                    &app_updates,
                     leaf_components,
                     apply_commit_op,
                 )
                 .map_err(|e| AgentError::mls("joining by external Commit", e))?;
                 let tree = agent
-                    .check_external_join(room, &joined.member, &hub_sender, rejoin)
+                    .check_external_join(room, &joined.member, &hub_sender, join_as)
                     .map_err(|(e, reason)| {
                         why = reason;
                         e
@@ -3392,7 +3555,7 @@ impl Agent {
         room: &str,
         member: &Member,
         hub_sender: &mimi_mls::wire::ExternalSender,
-        rejoin: bool,
+        join_as: JoinAs,
     ) -> Result<Option<Vec<u8>>, (AgentError, NotJoined)> {
         let never = |e: AgentError| (e, NotJoined::Never);
         let skip = |e: AgentError| (e, NotJoined::Skip);
@@ -3418,10 +3581,11 @@ impl Agent {
             )));
         }
         // Decision mimid-1wgh.61 item 3: another client of this user is
-        // in the group. A rejoin replaces this device's own leaf.
+        // in the group. A rejoin replaces this device's own leaf, and an
+        // open join adds a user who has no client in it yet.
         let me = normalized_uri(&self.me);
         let own_leaf = member.own_leaf_index();
-        if !rejoin
+        if join_as == (JoinAs::OwnClient { rejoin: false })
             && !member.members().iter().any(|(leaf, user)| {
                 *leaf != own_leaf && normalized_uri(&String::from_utf8_lossy(user)) == me
             })

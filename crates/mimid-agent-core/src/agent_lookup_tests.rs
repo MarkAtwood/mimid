@@ -19,16 +19,18 @@ use mimi_protocol::component_id::{PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::components::apply_commit_op;
 use mimi_protocol::{
     GroupInfoCode, GroupInfoRatchetTreeTbe, GroupInfoResponse, GroupInfoResponseTbs, Protocol,
-    RoomMetaData, Utf8String, encrypt_group_info,
+    RoomMetaData, UserRolePair, Utf8String, encrypt_group_info,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
+use mimi_room_policy::{Capability, Role, RoleData, SingleSourceRoleChangeTargets};
 
 use super::{
     ADMIN_ROLE, AgentError, GROUP_INFO_HEADER, HostOptions, add_component_id, base_policy,
     default_roles, encode, participant_list, room_metadata,
 };
 use crate::lookup::{
-    FetchFailure, MAX_LOOKUP_COMPONENT_LEN, Opened, RoomRefusal, details_of, open_response, refusal,
+    FetchFailure, MAX_LOOKUP_COMPONENT_LEN, Opened, RoomRefusal, details_of, open_join_target,
+    open_response, refusal, verified,
 };
 
 const ROOM: &str = "mimi://a.example/r/lookup";
@@ -436,5 +438,77 @@ fn refusals_are_told_apart_from_failures() {
     assert_eq!(
         refusal(&FetchFailure::Invalid(AgentError::Invalid("x".to_owned()))),
         None
+    );
+}
+
+/// mimid's default roles with a role 0 holding `capabilities` and an
+/// entry from role 0 to `targets`.
+fn with_role_zero(capabilities: Vec<Capability>, targets: &[u32]) -> RoleData {
+    let mut roles = default_roles();
+    roles.roles.insert(
+        0,
+        Role {
+            role_index: 0,
+            role_name: "no_role".to_owned(),
+            role_description: String::new(),
+            role_capabilities: capabilities,
+            minimum_participants_constraint: 0,
+            maximum_participants_constraint: None,
+            minimum_active_participants_constraint: 0,
+            maximum_active_participants_constraint: None,
+            authorized_role_changes: vec![SingleSourceRoleChangeTargets {
+                from_role_index: 0,
+                target_role_indexes: targets.to_vec(),
+            }],
+        },
+    );
+    roles
+}
+
+/// Decision mimid-1wgh.322, by hand from room-policy-04 §8.1.1 ("any
+/// non-zero target_role_indexes from that entry"): the first non-zero
+/// index of role 0's entry from role 0, in the order the entry lists
+/// them; none without `canOpenJoin` on role 0, with no non-zero target,
+/// or with no role 0 at all.
+#[test]
+fn an_open_join_asks_for_the_first_non_zero_target() {
+    let open = || vec![Capability::CAN_OPEN_JOIN];
+    assert_eq!(open_join_target(&with_role_zero(open(), &[2])), Some(2));
+    assert_eq!(
+        open_join_target(&with_role_zero(open(), &[0, 3, 2])),
+        Some(3),
+        "the first non-zero, not the lowest"
+    );
+    assert_eq!(open_join_target(&with_role_zero(open(), &[0])), None);
+    assert_eq!(open_join_target(&with_role_zero(open(), &[])), None);
+    assert_eq!(
+        open_join_target(&with_role_zero(vec![], &[2])),
+        None,
+        "an entry without canOpenJoin"
+    );
+    assert_eq!(open_join_target(&default_roles()), None, "no role 0");
+}
+
+/// The participant list `verified` gives beside the details is the
+/// room's, roles and all: alice, the admin, alone.
+#[test]
+fn a_verified_answer_gives_the_participant_list() {
+    let hub = SignatureKeyPair::generate().unwrap();
+    let g = group(&hub, &components(|_| {}));
+    let built = answer(&Build {
+        group_info: &g.group_info,
+        tree: Some(&g.tree),
+        room_id: ROOM,
+        signer: &hub,
+    });
+    let opened = open_response(ROOM, &built.hpke_key, &built.response).unwrap();
+    let (details, participants) = verified(ROOM, &opened).unwrap();
+    assert_eq!(details.users, 1);
+    assert_eq!(
+        participants,
+        [UserRolePair {
+            user: ALICE.as_bytes().to_vec(),
+            role_index: ADMIN_ROLE,
+        }]
     );
 }

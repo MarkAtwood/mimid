@@ -576,6 +576,23 @@ account. That is what joining means. A join from the catalogue is not
 confirmed first (Mark, Q3): IRC's JOIN joins at once, and the front end
 says what it revealed after, in the answer to the join, not before it.
 
+**As built** (plan step 6, bead mimid-7n7n.41.6):
+`Store::join_catalogue_room(uri)` (mimid-agent-store
+`catalogue::lookup`) calls `Agent::join_open(room)`, which asks for the
+GroupInfo as a look-up does and verifies it the same way
+(`lookup::verified`), then makes the external Commit through
+`join_opened`, the path `join_external` shares, with an inline
+participant-list add in `lookup::open_join_target`'s role (decision
+mimid-1wgh.322), kept in the outbox and sent as every external Commit
+is. A user already in the participant list joins as a client of its
+own with no add; a user not in it, of a room whose role 0 does not hold
+`canOpenJoin`, gets `NotPermitted` before any Commit; a URI the
+catalogue does not hold is recorded `Requested` first; and a join is
+not a look-up, so rule 3 does not hold it back and no details row is
+written (decision mimid-1wgh.339, pending Mark). A refusal, by the hub's
+GroupInfo answer or of the Commit, leaves nothing joined and the outbox
+empty. The tests are crates/mimid-agent/tests/catalogue_join_two_providers.rs.
+
 ### 5.4 What the catalogue itself reveals
 
 It is in `mimid.sqlite`, with the messages it came from, under the same
@@ -1175,6 +1192,7 @@ open, pending Mark.
 | 26 | The recognizer as built (§3.2): whitespace, controls and format controls (Cf) end a URI; trailing non-ASCII punctuation (P*) is stripped like `.,;:!?`; an IRI is mapped to its URI by RFC 3987 §3.1 (NFC, non-ASCII L*/N*/M*/P* percent-encoded), and a non-ASCII symbol or host makes it no room; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated; Mark's second review replaced cutting, then dropping, with the IRI mapping | mimid-1wgh.329 (closed; bugs mimid-7n7n.41.14, mimid-7n7n.41.15) |
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
 | 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
+| 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (open, step 6) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
@@ -1202,7 +1220,8 @@ is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
    add (today `join_external` passes none) and skip the check that
    another client of the user is already in the group
    (`check_external_join`, decision mimid-1wgh.61 item 3), which is what
-   confines `join_external` to the user's own rooms. Past the hub's
+   confines `join_external` to the user's own rooms. Step 6 does both
+   (bead mimid-7n7n.41.6; §5.3 "As built"). Past the hub's
    acceptance, nothing is particular to an open join:
    `joined_externally` makes the room active, the store mints a room
    record for any room the agent is active in (`room_for`), so JMAP and
