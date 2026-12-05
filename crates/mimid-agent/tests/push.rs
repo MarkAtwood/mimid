@@ -25,6 +25,7 @@
 mod common;
 
 use common::{ALICE, BOB, Client, Running, Server, config, server};
+use mimid_agent_core::{RETRY_MIN, Reconnection};
 use serde_json::json;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -145,22 +146,51 @@ async fn a_lost_stream_is_opened_again() {
     bob.stop().await;
 }
 
-/// Refusals closer together than this are one sync's: a sync that finds
-/// the stream down opens it again for each request it makes.
-const BURST: Duration = Duration::from_millis(300);
-
-/// The start of each run of `times` (in order) closer together than
-/// [`BURST`].
-fn bursts(times: &[Instant]) -> Vec<Instant> {
-    let mut starts: Vec<Instant> = Vec::new();
-    let mut last: Option<Instant> = None;
-    for &at in times {
-        if last.is_none_or(|last| at.duration_since(last) > BURST) {
-            starts.push(at);
+/// The first loss the reconnection task saw at or after its step `from`:
+/// its index among the steps, when it was seen and the delay drawn.
+///
+/// A delay that was running when a new connection opened still runs out
+/// and wakes the sync, so a step before the loss may be such a wake.
+async fn next_loss(
+    provider: &mimid_agent_core::ProviderHandle,
+    from: usize,
+) -> (usize, Instant, Duration) {
+    let mut count = from + 1;
+    loop {
+        let steps = provider.reconnections(count).await;
+        let lost = steps
+            .iter()
+            .enumerate()
+            .skip(from)
+            .find_map(|(i, step)| match step {
+                Reconnection::Lost { at, delay } => Some((i, *at, *delay)),
+                Reconnection::Woke { .. } => None,
+            });
+        if let Some(lost) = lost {
+            return lost;
         }
-        last = Some(at);
+        count = steps.len() + 1;
     }
-    starts
+}
+
+/// Cuts every connection to `server` while a sync of `running`'s waits
+/// for its agent, and lets the sync go once the agent has seen the
+/// loss, so that the sync opens the stream at once, as any call does
+/// while it is down. Returns the loss ([`next_loss`]).
+///
+/// This is how a loss looks when it comes in the middle of a sync, as
+/// one does in a loaded test run, where the syncs that follow the first
+/// connection are still going a second after it opened (bead
+/// mimid-67e0.6).
+async fn cut_during_a_sync(running: &Running, server: &Server) -> (usize, Instant, Duration) {
+    let provider = running.store.provider();
+    let from = provider.reconnections(0).await.len();
+    let agent = running.store.agent().lock().await;
+    running.store.sync_wanted().notify_one();
+    server.push.cut();
+    let lost = next_loss(provider, from).await;
+    drop(agent);
+    lost
 }
 
 /// With the poll an hour away, a lost stream that the server refuses is
@@ -169,9 +199,11 @@ fn bursts(times: &[Instant]) -> Vec<Instant> {
 /// been spoken on, its next loss is tried again after the shortest
 /// delay, not the grown one (bead mimid-1wgh.177.1.13).
 ///
-/// Real time, as the daemon's sockets need it; every bound leaves a
-/// second or more of slack on a delay of its own, and the ones that
-/// separate the cases are a factor of two apart.
+/// A sync is in progress at the first loss ([`cut_during_a_sync`]) and
+/// tries the stream at once; that does not move the delays. So they are
+/// timed from the loss the agent's reconnection task saw
+/// ([`Reconnection`]), not from the refusals, and each delay drawn is
+/// checked against the schedule as well as the time it took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_stream_is_tried_again_after_growing_delays() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,51 +211,64 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
     let mut alice = config(&server, ALICE, dir.path(), "from-allowed");
     alice.sync_interval_ms = HOUR_MS;
     let alice = Running::start(&alice).await;
+    let provider = alice.store.provider();
     server.push.until("stream opened", 1, |p| p.opened()).await;
-    // The first sync's Subscribe is answered at once; this leaves room
-    // for it, so the connection lost below is one the server spoke on.
-    tokio::time::sleep(Duration::from_secs(1)).await;
 
     server.push.refuse(true);
-    let cut = Instant::now();
-    server.push.cut();
+    let (lost, lost_at, delay) = cut_during_a_sync(&alice, &server).await;
     // Bounded, unlike the waits of the other tests: an agent that waits
     // for its poll would otherwise hang here for the hour, and the
     // bound, at least four times the sum of the three delays, is what
     // this test is about.
-    let tried = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let tried = bursts(&server.push.refused_at());
-            if tried.len() >= 3 {
-                break tried;
-            }
-            let n = server.push.refused();
-            server
-                .push
-                .until("another refusal", n + 1, |p| p.refused())
-                .await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "tried again only {} times in 30 s, with the poll an hour away",
-            bursts(&server.push.refused_at()).len()
-        )
-    });
-    let first = tried[0].duration_since(cut);
-    let second = tried[1].duration_since(tried[0]);
-    let third = tried[2].duration_since(tried[1]);
-    eprintln!("tried again after {first:?}, then {second:?}, then {third:?}");
-    // 1 s, jittered to [0.5 s, 1 s]: not at once, and not at the poll.
-    assert!(first >= Duration::from_millis(450), "{first:?}");
-    assert!(first <= Duration::from_secs(3), "{first:?}");
-    // 2 s, jittered to [1 s, 2 s].
-    assert!(second >= Duration::from_millis(950), "{second:?}");
-    // 4 s, jittered to [2 s, 4 s]: longer than the first in any draw.
-    assert!(third >= Duration::from_millis(1950), "{third:?}");
-    assert!(third > first, "{third:?} after {first:?}");
-    assert!(third <= Duration::from_secs(6), "{third:?}");
+    let steps = tokio::time::timeout(Duration::from_secs(30), provider.reconnections(lost + 4))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("not woken three times in 30 s after the loss, with the poll an hour away")
+        });
+    let woke: Vec<(Instant, Duration)> = steps[lost + 1..]
+        .iter()
+        .map(|step| match step {
+            Reconnection::Woke { at, next } => (*at, *next),
+            Reconnection::Lost { .. } => panic!("lost again with no connection open: {steps:?}"),
+        })
+        .collect();
+    eprintln!(
+        "delays drawn: {delay:?}, then {:?}",
+        woke.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    // 1 s, jittered to [0.5 s, 1 s]; then 2 s, 4 s, 8 s, likewise.
+    let mut ceiling = RETRY_MIN;
+    for drawn in std::iter::once(delay).chain(woke.iter().map(|w| w.1)) {
+        assert!(
+            drawn >= ceiling / 2 && drawn <= ceiling,
+            "{drawn:?} of {ceiling:?}"
+        );
+        ceiling *= 2;
+    }
+    // Each wait is the one drawn, at least: not at once, and the
+    // refusals of the sync in progress at the loss did not cut it short.
+    let mut since = (lost_at, delay);
+    for &(at, next) in &woke {
+        assert!(
+            at.duration_since(since.0) >= since.1,
+            "{:?} for {:?}",
+            at.duration_since(since.0),
+            since.1
+        );
+        since = (at, next);
+    }
+    // The sync each delay woke tried the stream again.
+    for (i, &(at, _)) in woke.iter().enumerate() {
+        server
+            .push
+            .until(&format!("a refusal after wake {i}"), 1, |p| {
+                p.refused_at()
+                    .iter()
+                    .filter(|&&refused| refused >= at)
+                    .count()
+            })
+            .await;
+    }
 
     // Let in at the next delay (8 s, jittered to [4 s, 8 s]), still
     // long before the poll.
@@ -234,27 +279,25 @@ async fn a_refused_stream_is_tried_again_after_growing_delays() {
         .until("the stream let in", opened + 1, |p| p.opened())
         .await;
     assert!(
-        cut.elapsed() < Duration::from_secs(30),
+        lost_at.elapsed() < Duration::from_secs(30),
         "{:?}",
-        cut.elapsed()
+        lost_at.elapsed()
     );
 
-    // The new connection is spoken on (the Subscribe of the sync that
-    // opened it), then lost: tried again after 1 s, jittered to [0.5 s,
-    // 1 s], where without the reset the delay would be 16 s, jittered
-    // to at least 8 s.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The provider speaks on the new connection (the Ack of a request
+    // of the test's own), which is then lost: the delay drawn is the
+    // first, 1 s jittered to [0.5 s, 1 s], where without the reset it
+    // would be 16 s, jittered to at least 8 s.
+    provider.chats().await.unwrap();
+    let from = provider.reconnections(0).await.len();
     let opened = server.push.opened();
-    let cut = Instant::now();
     server.push.cut();
+    let (_, _, delay) = next_loss(provider, from).await;
+    assert!(delay >= RETRY_MIN / 2 && delay <= RETRY_MIN, "{delay:?}");
     server
         .push
         .until("the stream opened again", opened + 1, |p| p.opened())
         .await;
-    let again = cut.elapsed();
-    eprintln!("opened again after {again:?}");
-    assert!(again >= Duration::from_millis(450), "{again:?}");
-    assert!(again < Duration::from_secs(4), "{again:?}");
     alice.stop().await;
 }
 
