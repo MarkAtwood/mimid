@@ -2,21 +2,26 @@
 /*
  * Frames (crates/mimid-frontend/src/frame.rs) and the connection: the
  * hello, request ids and the matching of answers to them, and the two
- * calls that touch the caller's descriptor, each once.
+ * calls that touch the caller's descriptor, each once, which are built
+ * only where MFE_HAVE_FD is 1 (mimidfe.h): no POSIX header is included
+ * elsewhere, so the file builds against the Windows headers.
  */
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "internal.h"
+
+#if MFE_HAVE_FD
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
-
-#include "internal.h"
+#endif
 
 int mfe_checked_frame(const mfe_value *map, mfe_msg_type want, uint8_t **frame,
                       size_t *len, mfe_decode_error *err);
@@ -370,6 +375,7 @@ void mfe_conn_consumed(mfe_conn *c, size_t n)
     memset(c->out + c->out_len, 0, n);
 }
 
+#if MFE_HAVE_FD
 int mfe_conn_write_fd(mfe_conn *c, int fd)
 {
     ssize_t n;
@@ -392,6 +398,7 @@ int mfe_conn_write_fd(mfe_conn *c, int fd)
     mfe_conn_consumed(c, (size_t)n);
     return MFE_OK;
 }
+#endif
 
 size_t mfe_conn_wanted(const mfe_conn *c)
 {
@@ -405,6 +412,7 @@ int mfe_conn_feed(mfe_conn *c, const uint8_t *bytes, size_t len)
     return mfe_frames_push(&c->in, bytes, len);
 }
 
+#if MFE_HAVE_FD
 int mfe_conn_read_fd(mfe_conn *c, int fd)
 {
     uint8_t buf[65536];
@@ -425,6 +433,7 @@ int mfe_conn_read_fd(mfe_conn *c, int fd)
         return MFE_ECLOSED;
     return mfe_frames_push(&c->in, buf, (size_t)n);
 }
+#endif
 
 static int unexpected(mfe_conn *c, mfe_decode_error *err, const char *what,
                       const mfe_message *m)

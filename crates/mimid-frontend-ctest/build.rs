@@ -3,8 +3,9 @@
 //! and AddressSanitizer and UndefinedBehaviorSanitizer are on where the
 //! compiler has them and a program built with them runs. Nothing is
 //! linked into a Rust crate: the programs are written to OUT_DIR and
-//! named to the tests through `MFE_TOOL` and `MFE_LIVE`, and what the
-//! sanitizer probe found through `MFE_SANITIZERS`.
+//! named to the tests through `MFE_TOOL` and `MFE_LIVE`, what the
+//! sanitizer probe found through `MFE_SANITIZERS`, and the compiler
+//! through `MFE_CC`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -159,6 +160,9 @@ fn main() {
         assert!(status.success(), "linking {program} failed");
         println!("cargo:rustc-env={var}={}", path.display());
     }
+    // tests/portability.rs compiles the library again, as for a target
+    // without POSIX, with the same compiler.
+    println!("cargo:rustc-env=MFE_CC={}", compiler.path().display());
     println!("cargo:rustc-env=MFE_SANITIZERS={which}");
     println!("cargo:rustc-env=MFE_ASAN_OPTIONS={asan_options}");
 }

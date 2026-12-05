@@ -29,6 +29,11 @@
  * and the tunnels that serve a front end with no TLS of its own. Nothing
  * blocks unless the caller's connection does.
  *
+ * The two descriptor calls exist only where MFE_HAVE_FD is 1, which is
+ * on POSIX systems (below). On Windows (MSVC, MinGW) they are neither
+ * declared nor defined, and the library includes no POSIX header, so it
+ * builds against the Windows headers with the rest of it unchanged.
+ *
  * Every frame read is checked as strictly as the agent's Rust decoder
  * checks it (crates/mimid-frontend), with the same refusals; every frame
  * written is in the core deterministic encoding, keys sorted, and is
@@ -53,6 +58,21 @@
 #include <stdint.h>
 
 #include "mimidfe_limits.h"
+
+/* 1 where mfe_conn_read_fd and mfe_conn_write_fd exist, 0 where they do
+ * not. It is 1 where the compiler says the target is Unix (__unix__ or
+ * __unix: Linux, the BSDs, Solaris, Cygwin and MSYS2) or macOS (__APPLE__
+ * and __MACH__), and 0 elsewhere, Windows (MSVC, MinGW) among them. A
+ * build may define it itself, 1 for a POSIX target the test misses, 0 to
+ * leave the descriptor calls out; it must then be the same for the
+ * library and for every program that includes this header. */
+#ifndef MFE_HAVE_FD
+#if defined(__unix__) || defined(__unix) || (defined(__APPLE__) && defined(__MACH__))
+#define MFE_HAVE_FD 1
+#else
+#define MFE_HAVE_FD 0
+#endif
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -509,21 +529,26 @@ int mfe_conn_ping(mfe_conn *c, void *data, uint64_t *id);
 bool mfe_conn_want_write(const mfe_conn *c);
 size_t mfe_conn_output(const mfe_conn *c, const uint8_t **bytes);
 void mfe_conn_consumed(mfe_conn *c, size_t n);
+#if MFE_HAVE_FD
 /* One send(2) (MSG_NOSIGNAL where there is one) of the queued bytes to
  * `fd`, a POSIX descriptor (a Unix or TCP socket; not a Winsock SOCKET,
  * and not a TLS connection, whose caller writes mfe_conn_output's bytes
  * itself): MFE_OK (EAGAIN and EINTR count as having written nothing) or
  * MFE_EIO. */
 int mfe_conn_write_fd(mfe_conn *c, int fd);
+#endif
 
 /* Input: at most how many octets to read next (mfe_frames_wanted), bytes
  * read by the caller (over TLS, the plaintext), or one read(2) of at most
  * that many from `fd`, a POSIX descriptor as for mfe_conn_write_fd:
  * MFE_OK (EAGAIN and EINTR read nothing), MFE_ECLOSED at end of file,
- * MFE_EIO. */
+ * MFE_EIO. mfe_conn_read_fd, like mfe_conn_write_fd, exists only where
+ * MFE_HAVE_FD is 1. */
 size_t mfe_conn_wanted(const mfe_conn *c);
 int mfe_conn_feed(mfe_conn *c, const uint8_t *bytes, size_t len);
+#if MFE_HAVE_FD
 int mfe_conn_read_fd(mfe_conn *c, int fd);
+#endif
 
 /* The next message received: 1 and *out (free with mfe_message_free),
  * 0 if no whole frame is in, or an error, after which the connection is

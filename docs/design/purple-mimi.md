@@ -1030,9 +1030,9 @@ agent's `[frontend]` transports serve it:
 The TLS path is what makes a Windows Pidgin possible (§10.3, §13 step
 9): libpurple's TLS runs on a Winsock socket, and the plugin uses only
 `mfe_conn_feed`, `mfe_conn_output` and `mfe_conn_consumed`. The
-library's `src/conn.c` does not yet build against the Windows headers
-(it includes `<sys/socket.h>` and `<unistd.h>` for the two descriptor
-calls; the library's README), so that build needs them left out first.
+library leaves the two descriptor calls and their POSIX headers out
+where `MFE_HAVE_FD` is 0, which it is with MSVC and MinGW (the
+library's README; bead mimid-wmdj.1.16).
 A plugin user with no TLS in reach can be given a local endpoint by a
 tunnel (stunnel, `socat`'s `OPENSSL:`, `ssh -L`; the README); the
 WebSocket is not for C.
