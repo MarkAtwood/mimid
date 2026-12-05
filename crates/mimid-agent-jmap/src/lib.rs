@@ -228,7 +228,11 @@
 //!   NOT FROM SPEC: the paragraph.
 //! - **Invites**: [`Options::invites`] decides which Welcomes `sync`
 //!   joins; by default only those sent by a user this user allowed
-//!   (`Agent::allow`).
+//!   (`Agent::allow`). One it leaves pending is a group Chat in which
+//!   the owner's ChatMember has `membership` `invited`
+//!   (draft-atwood-jmap-chat-00 §Invitations; decision mimid-1wgh.333):
+//!   `acceptInvitation` joins it, and the Chat becomes the room's under
+//!   the same id; destroying it declines.
 //! - **Abuse reports** ([`report`]; decisions mimid-1wgh.59,
 //!   mimid-1wgh.60): each received Message keeps its content as received
 //!   and its frank, if any, and `Message/reportAbuse`
@@ -347,8 +351,10 @@
 //!   reaches the wire, because MIMI has nowhere to put it (bead
 //!   mimid-1wgh.155; docs/design/agent-frontends.md §7.42). The sender
 //!   stays in the room and the count is [`SyncReport::blocked`].
-//! - Invites the policy refuses stay pending in the agent; JMAP Chat has
-//!   no object for them.
+//! - An invite to a sub-room is not shown as an invited Chat, and an
+//!   invite accepted just before a restart may leave its invited Chat
+//!   behind, with the room's Chat under a new id (decision
+//!   mimid-1wgh.333).
 //! - Without [`AgentChat::persisted`] the store is in memory: after a
 //!   restart, `sync` makes new Chats (with new ids) for the rooms the
 //!   agent is in, without earlier Messages. With it, objects come back

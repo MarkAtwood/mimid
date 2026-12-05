@@ -38,7 +38,7 @@
 
 use jmap_chat_types::{
     BodyType, Chat, ChatBan, ChatContact, ChatKind, ChatMember, ChatMemberRole, DeliveryState,
-    HistoryVisibility, Message, ReadPosition, SenderAssignedId,
+    HistoryVisibility, Membership, Message, ReadPosition, SenderAssignedId,
 };
 use jmap_server::{Id, UTCDate};
 use mimid_agent_store::State;
@@ -264,6 +264,10 @@ impl Render<'_> {
                 Some(m) => {
                     let mut m = m.clone();
                     m.role = role;
+                    // A participant of the room has joined: an invited
+                    // Chat whose invite was accepted (decision
+                    // mimid-1wgh.333) loses the owner's `membership`.
+                    m.membership = None;
                     m
                 }
                 None => ChatMember::new(id, role, joined_at.clone()),
@@ -514,6 +518,44 @@ impl Render<'_> {
                 .find(|u| *u != self.user)
         })?;
         self.known_id(peer)
+    }
+
+    /// A pending invite as the Chat the invited owner sees
+    /// (draft-atwood-jmap-chat-00 §Invitations; decision mimid-1wgh.333):
+    /// a group Chat under [`record::invite_key`], named by the Welcome's
+    /// room name (empty without one), whose only member is the owner,
+    /// with `membership` `invited` and `invitedBy` the inviter's
+    /// ChatContact when there is one. `None` for an invite this front
+    /// end does not show: one whose Welcome names no room, or a
+    /// sub-room's.
+    pub(crate) fn invited_chat(
+        &self,
+        invite: &record::Invite,
+        created_at: UTCDate,
+    ) -> Option<Chat> {
+        if invite.room.is_none() || invite.parent.is_some() {
+            return None;
+        }
+        let mut owner = ChatMember::new(
+            self.account.clone(),
+            ChatMemberRole::Member,
+            created_at.clone(),
+        );
+        owner.membership = Some(Membership::Invited);
+        owner.invited_by = invite.inviter.as_deref().and_then(|u| self.known_id(u));
+        let mut chat = Chat::new(
+            Id::from(record::invite_key(invite.number)),
+            ChatKind::Group,
+            created_at,
+            0,
+            vec![],
+            false,
+            true,
+        );
+        chat.name = Some(invite.room_name.clone().unwrap_or_default());
+        chat.members = Some(vec![owner]);
+        chat.history_visibility = Some(HISTORY_VISIBILITY);
+        Some(chat)
     }
 
     /// A room as a Chat, without the `members` of a group Chat.

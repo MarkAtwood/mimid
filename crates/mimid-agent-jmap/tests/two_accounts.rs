@@ -519,14 +519,18 @@ async fn two_accounts_chat_through_jmap() {
         assert_eq!(agent.participants(&room).unwrap(), [ALICE, BOB]);
     }
 
-    // bob has not allowed alice: the invite stays pending, no Chat.
+    // bob has not allowed alice: the invite stays pending, shown as a
+    // Chat he is invited to (draft-atwood-jmap-chat-00 §Invitations).
     let report = bob
         .sync_until(|r| async move { (!r.pending_invites.is_empty()).then_some(r) })
         .await;
     assert!(report.joined.is_empty(), "{report:?}");
-    assert!(bob.get("Chat", None).await.is_empty());
+    let invited = bob.get("Chat", None).await;
+    assert_eq!(invited.len(), 1, "{invited:?}");
+    assert_eq!(invited[0]["members"][0]["membership"], json!("invited"));
 
-    // Once he does, the next sync joins and makes the Chat.
+    // Once he allows alice, the next sync joins by the policy: the
+    // invited Chat goes, and the room's Chat comes.
     bob.chat.agent().lock().await.allow(ALICE).await.unwrap();
     let report = bob.chat.sync().await.unwrap();
     assert_eq!(report.joined, std::slice::from_ref(&room), "{report:?}");
@@ -765,6 +769,163 @@ async fn a_restart_keeps_chats_and_messages() {
         let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
+}
+
+/// Pending MIMI invites as invited Chats (draft-atwood-jmap-chat-00
+/// §Invitations; bead mimid-1wgh.298, decision mimid-1wgh.333): bob,
+/// who has not allowed alice, sees each of her two rooms as a group Chat
+/// whose one member is himself, `membership` `invited`, `invitedBy` her
+/// ChatContact. He cannot post in one or change it; `acceptInvitation`
+/// joins the first, which keeps its id and loses `membership`;
+/// destroying the second declines it, and the agent has no invite left.
+///
+/// Oracles: the agent's own pending invites and participant list,
+/// read without the JMAP layer, and the draft's text for the Chat's
+/// shape and the errors.
+#[tokio::test]
+async fn invites_are_chats_to_accept_or_destroy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Client::new(&server, ALICE, "alice", dir.path()).await;
+    let bob = Client::new(&server, BOB, "bob", dir.path()).await;
+    let bob_contact = alice.create("ChatContact", json!({"identity": BOB})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut rooms = Vec::new();
+    for name in ["accepted", "declined"] {
+        let chat = alice
+            .create(
+                "Chat",
+                json!({"kind": "group", "name": name, "memberIds": [bob_contact]}),
+            )
+            .await;
+        rooms.push(
+            alice
+                .chat
+                .room_of_chat(&Id::from(chat["id"].as_str().unwrap()))
+                .unwrap(),
+        );
+    }
+    bob.sync_until(|r| async move { (r.pending_invites.len() == 2).then_some(r) })
+        .await;
+    let chats = bob.get("Chat", None).await;
+    assert_eq!(chats.len(), 2, "{chats:?}");
+    let alice_contact = bob.get("ChatContact", None).await;
+    let alice_contact = alice_contact
+        .iter()
+        .find(|c| c["identity"] == json!(ALICE))
+        .map(|c| c["id"].clone());
+    let named = |name: &str| {
+        chats
+            .iter()
+            .find(|c| c["name"] == json!(name))
+            .unwrap_or_else(|| panic!("no Chat {name}: {chats:?}"))
+            .clone()
+    };
+    let (accepted, declined) = (named("accepted"), named("declined"));
+    for chat in [&accepted, &declined] {
+        assert_eq!(chat["kind"], json!("group"), "{chat}");
+        assert_eq!(chat["historyVisibility"], json!("joined"), "{chat}");
+        let members = chat["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1, "{chat}");
+        assert_eq!(members[0]["id"], json!("bob"), "{chat}");
+        assert_eq!(members[0]["membership"], json!("invited"), "{chat}");
+        if let Some(alice_contact) = &alice_contact {
+            assert_eq!(&members[0]["invitedBy"], alice_contact, "{chat}");
+        }
+    }
+    let accepted_id = accepted["id"].as_str().unwrap().to_owned();
+    let declined_id = declined["id"].as_str().unwrap().to_owned();
+
+    // While invited: no Message, and nothing of the Chat changes.
+    let refused = bob
+        .refused_create(
+            "Message",
+            json!({"chatId": accepted_id, "body": "early", "sentAt": SENT_AT}),
+        )
+        .await;
+    assert_eq!(refused["type"], json!("forbidden"), "{refused}");
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"update": {&accepted_id: {"name": "renamed"}}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notUpdated"][&accepted_id]["type"],
+        json!("forbidden"),
+        "{answer}"
+    );
+    // acceptInvitation takes `true` only (crate-jmap); nothing is joined.
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"update": {&accepted_id: {"acceptInvitation": false}}}),
+        )
+        .await;
+    assert_eq!(
+        answer["notUpdated"][&accepted_id]["type"],
+        json!("invalidProperties"),
+        "{answer}"
+    );
+    assert_eq!(bob.chat.agent().lock().await.invites().len(), 2);
+
+    // Accepting joins: the same Chat, bob a member without `membership`.
+    let answer = bob
+        .call(
+            "Chat/set",
+            json!({"update": {&accepted_id: {"acceptInvitation": true}}}),
+        )
+        .await;
+    assert!(answer["updated"].get(&accepted_id).is_some(), "{answer}");
+    // The join was the agent's; the next sync makes the room's record,
+    // under the invited Chat's id.
+    let report = bob.chat.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(report.pending_invites.len(), 1, "{report:?}");
+    assert_eq!(
+        bob.chat.room_of_chat(&Id::from(accepted_id.as_str())),
+        Some(rooms[0].clone())
+    );
+    {
+        let agent = bob.chat.agent().lock().await;
+        assert!(
+            agent
+                .participants(&rooms[0])
+                .unwrap()
+                .contains(&BOB.to_owned())
+        );
+    }
+    let joined = &bob.get("Chat", Some(vec![&accepted_id])).await[0];
+    let me = joined["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == json!("bob"))
+        .unwrap_or_else(|| panic!("{joined}"));
+    assert!(me.get("membership").is_none_or(Value::is_null), "{joined}");
+    assert_eq!(member_ids(joined).len(), 2, "{joined}");
+
+    // Destroying the other declines it: no invite, no Chat, no room.
+    let answer = bob
+        .call("Chat/set", json!({"destroy": [&declined_id]}))
+        .await;
+    assert_eq!(answer["destroyed"], json!([&declined_id]), "{answer}");
+    assert!(bob.chat.agent().lock().await.invites().is_empty());
+    bob.chat.sync().await.unwrap();
+    let ids: Vec<Value> = bob
+        .get("Chat", None)
+        .await
+        .iter()
+        .map(|c| c["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(accepted_id)]);
+    assert!(
+        bob.chat
+            .room_of_chat(&Id::from(declined_id.as_str()))
+            .is_none()
+    );
 }
 
 /// SHA-256("abc"), FIPS 180-2 Appendix B.1.

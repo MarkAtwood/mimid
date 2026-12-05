@@ -1396,9 +1396,45 @@ pub struct Invite {
     pub refused: bool,
 }
 
+/// The key of an object a front end shows for pending invite `number`,
+/// and of the room record its acceptance makes
+/// ([`Store::accept_invite_as`](crate::Store::accept_invite_as)): a ULID
+/// with timestamp 0 and `number` as its random part. Invite numbers are
+/// never reused, so the key is stable across restarts, and no key
+/// [`Store::new_key`](crate::Store::new_key) mints has timestamp 0, so
+/// it is no other record's. INVENTED, NOT FROM SPEC: decision
+/// mimid-1wgh.333.
+#[must_use]
+pub fn invite_key(number: u64) -> Key {
+    ulid::Ulid::from_parts(0, u128::from(number)).to_string()
+}
+
+/// The invite number of `key`, if it is an [`invite_key`].
+#[must_use]
+pub fn invite_number(key: &str) -> Option<u64> {
+    let ulid = ulid::Ulid::from_string(key).ok()?;
+    if ulid.timestamp_ms() != 0 {
+        return None;
+    }
+    u64::try_from(ulid.random()).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Oracle: Crockford base32 of the 128-bit value by hand: 1 is 25
+    /// zeros and a 1; 32 is "10" in the last two places.
+    #[test]
+    fn invite_keys_have_timestamp_zero_and_round_trip() {
+        assert_eq!(invite_key(1), "00000000000000000000000001");
+        assert_eq!(invite_key(32), "00000000000000000000000010");
+        assert_eq!(invite_number(&invite_key(u64::MAX)), Some(u64::MAX));
+        assert_eq!(invite_number("00000000000000000000000001"), Some(1));
+        // A minted key has a timestamp; nonsense is not a key.
+        assert_eq!(invite_number("01HF7YAT01041061050R3GG28A"), None);
+        assert_eq!(invite_number("invite-1"), None);
+    }
 
     /// docs/design/identity-trust.md §2.3, the table row by row, each
     /// row first where it applies and beaten by the rows above it. The

@@ -341,6 +341,19 @@ impl AgentChat {
             .map(|room| room.uri.clone())
     }
 
+    /// The number of the pending invite whose invited Chat is `chat`
+    /// (draft-atwood-jmap-chat-00 §Invitations; decision
+    /// mimid-1wgh.333), if `chat` is one: an
+    /// [`record::invite_key`](mimid_agent_store::record::invite_key) that
+    /// no room record has yet and whose invite is still pending.
+    pub(crate) fn invite_of_chat(&self, chat: &Id) -> Option<u64> {
+        let number = mimid_agent_store::record::invite_number(chat.as_ref())?;
+        let state = self.store.state();
+        (!state.rooms.contains_key(chat.as_ref())
+            && state.invites.iter().any(|i| i.number == number))
+        .then_some(number)
+    }
+
     /// `result`, after saving the store when it is a success.
     async fn saved<T, E>(&self, result: Result<T, E>) -> Result<T, E> {
         if result.is_ok() {
@@ -842,6 +855,20 @@ impl AgentChat {
                 .destroy_object::<O>(caller, account_id, id)
                 .await?;
             self.store.forget_system_chat();
+            self.save_or_log().await;
+            return Ok(());
+        }
+        // An invited Chat: destroying it declines (draft-atwood-jmap-chat-00
+        // §Invitations; decision mimid-1wgh.333). Nothing is sent; the
+        // Welcome is dropped, as IRC's decline drops it.
+        if let Some(number) = self.invite_of_chat(id) {
+            self.store
+                .decline_invite(number)
+                .await
+                .map_err(action_failure)?;
+            self.inner
+                .destroy_object::<O>(caller, account_id, id)
+                .await?;
             self.save_or_log().await;
             return Ok(());
         }
@@ -1578,7 +1605,21 @@ impl ChatStore for AgentChat {
         }
         match O::TYPE_NAME {
             "Chat" => {
-                if self.room_of_chat(id).is_some() {
+                // An invited Chat: may_update_chat let through only
+                // `acceptInvitation`, which crate-jmap has checked and
+                // turned into the owner's entry without `membership`.
+                // Joining is the agent's processing of the Welcome; a
+                // failure refuses the acceptance (draft-atwood-jmap-chat-00
+                // §Chat/set: `forbidden` "when the group's authority
+                // refuses the acceptance"; decision mimid-1wgh.333).
+                if let Some(number) = self.invite_of_chat(id) {
+                    self.store
+                        .accept_invite_as(number, id.as_ref().to_owned())
+                        .await
+                        .map_err(|e| {
+                            forbidden(&format!("the invitation could not be accepted: {e}"))
+                        })?;
+                } else if self.room_of_chat(id).is_some() {
                     let value = serde_json::to_value(&patch).map_err(serde_failure)?;
                     self.update_room_chat(id, &value)
                         .await
@@ -1715,6 +1756,31 @@ impl ChatRestrictions for AgentChat {
         chat: &Chat,
         patch_keys: &[&str],
     ) -> Result<Result<(), SetError>, MemoryError> {
+        // An invited Chat takes `acceptInvitation` alone; the group
+        // behind it is not joined, so nothing else of it can change
+        // (decision mimid-1wgh.333). `update_object` does the join, once
+        // crate-jmap has checked the value. An invite that is no longer
+        // pending (declined on IRC, joined by a sync) has no invited Chat
+        // to accept.
+        if mimid_agent_store::record::invite_number(chat.id.as_ref()).is_some()
+            && self.room_of_chat(&chat.id).is_none()
+        {
+            if self.invite_of_chat(&chat.id).is_none() {
+                return Ok(Err(set_error(
+                    SetErrorType::Forbidden,
+                    "the invitation is no longer pending",
+                )));
+            }
+            if let Some(key) = patch_keys.iter().find(|k| **k != "acceptInvitation") {
+                let key = key.split('/').next().unwrap_or(key);
+                return Ok(Err(set_error(
+                    SetErrorType::Forbidden,
+                    format!("{key} of a Chat the owner is invited to cannot be changed"),
+                )
+                .with_properties([key])));
+            }
+            return Ok(Ok(()));
+        }
         const ROOM_STATE: &[&str] = &["name", "description", "avatarBlobId"];
         let refused = patch_keys
             .iter()
