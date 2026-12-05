@@ -29,7 +29,8 @@ mimid-agent = { path = "../mimid-agent" }
 mimid-agent-core = { path = "../mimid-agent-core", features = ["fail-points"] }
 mimid-agent-irc = { path = "../mimid-agent-irc" }
 mimid-agent-store = { path = "../mimid-agent-store" }
-mimid-server = { path = "../mimid-server" }
+# Test hubs open their stores without fsync (bead mimid-67e0.7).
+mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 axum.workspace = true
 getrandom = "=0.3.4"
 hmac.workspace = true
