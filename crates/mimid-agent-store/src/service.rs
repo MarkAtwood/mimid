@@ -44,12 +44,12 @@
 //! | `version` | this front end's version | yes |
 //! | `whoami` | which agent this is: the user, where its state lives, the binding, this front end | yes |
 //! | `sync` | syncs now, and says what the sync did | yes |
-//! | `catalogue [<text>]` | lists the room catalogue, newest first, numbered, from what is stored ([`catalogue`]; docs/design/room-catalogue.md §6.1) | runs; its help entry is step 10's |
-//! | `lookup <room> [again]` | asks the room's hub about one room (`Store::lookup_room`, §5) | runs |
-//! | `join <room>` | joins a room by external Commit (`Store::join_catalogue_room`) | runs |
-//! | `forget-room <room>` | deletes a room from the catalogue (`Store::forget_catalogue_room`) | runs |
-//! | `create <#name> [discoverable] [open] [public]` | hosts a room with that access (`Store::create_room_with`, §7.1) | runs |
-//! | `access <room> [discoverable or private] [open or invite] [public]` | shows or changes a room's access (`Store::set_room_access`, §7.2) | runs |
+//! | `catalogue [<text>]` | lists the room catalogue, newest first, numbered, from what is stored ([`catalogue`]; docs/design/room-catalogue.md §6.1) | yes |
+//! | `lookup <room> [again]` | asks the room's hub about one room (`Store::lookup_room`, §5) | yes |
+//! | `join <room>` | joins a room by external Commit (`Store::join_catalogue_room`) | yes |
+//! | `forget-room <room>` | deletes a room from the catalogue (`Store::forget_catalogue_room`) | yes |
+//! | `create <#name> [discoverable] [open] [public]` | hosts a room with that access (`Store::create_room_with`, §7.1) | yes, its name free text ([`RoomName::Text`]; decision mimid-1wgh.344) |
+//! | `access <room> [discoverable or private] [open or invite] [public]` | shows or changes a room's access (`Store::set_room_access`, §7.2) | yes |
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
@@ -198,7 +198,8 @@ pub const HELP: &[&str] = &[
 /// The [`HELP`] entries the system Chat shows: the heading, and each
 /// command entry, with its continuation lines, of a command it takes.
 /// Not the IRC prose at the end, nor `password add` (decision
-/// mimid-1wgh.221).
+/// mimid-1wgh.221). `create` shows [`SYSTEM_CHAT_CREATE_HELP`] in place
+/// of IRC's entry, whose name is a `#channel` (decision mimid-1wgh.344).
 #[must_use]
 pub fn help_for_system_chat() -> Vec<&'static str> {
     const TAKEN: &[&str] = &[
@@ -215,6 +216,11 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "version",
         "whoami",
         "sync",
+        "catalogue",
+        "lookup",
+        "join",
+        "forget-room",
+        "access",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -224,11 +230,17 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
             lines.push(*line);
         } else if indent == 2 {
             let entry = line.trim_start();
-            keep = TAKEN.iter().any(|taken| {
+            let names = |word: &str| {
                 entry
-                    .strip_prefix(taken)
+                    .strip_prefix(word)
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
-            });
+            };
+            if names("create") {
+                lines.extend_from_slice(SYSTEM_CHAT_CREATE_HELP);
+                keep = false;
+                continue;
+            }
+            keep = TAKEN.iter().any(|taken| names(taken));
             if keep {
                 lines.push(line);
             }
@@ -243,6 +255,14 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
     lines
 }
 
+/// The system Chat's help entry for `create`, whose name is free text
+/// there ([`RoomName::Text`]; decision mimid-1wgh.344).
+pub const SYSTEM_CHAT_CREATE_HELP: &[&str] = &[
+    "  create <name> [discoverable] [open] [public]  host a room that anyone",
+    "                may find, join, or both (public); its name is every word",
+    "                before those, as typed",
+];
+
 /// The answer to `call` without a URL. It says a URL is REQUIRED rather
 /// than only showing the syntax, because a user who typed `call #chat`
 /// meaning "start a call" needs to learn that this front end cannot host
@@ -252,8 +272,8 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
 /// which is what this command sends, needs somewhere to point.
 pub const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
 
-/// How a front end names a user in the usage lines of the commands that
-/// take one.
+/// How a front end names a user and a room in the usage lines of the
+/// commands that take one, and how its `create` reads a room's name.
 #[derive(Debug, Clone, Copy)]
 pub struct Dialect {
     /// What a command taking a user takes, in full: on IRC `nick, user URI
@@ -261,6 +281,28 @@ pub struct Dialect {
     pub user: &'static str,
     /// The placeholder for a user in a longer usage line: on IRC `nick`.
     pub short: &'static str,
+    /// What a command taking a `<room>` takes, in full: on IRC
+    /// [`IRC_ROOM`].
+    pub room: &'static str,
+    /// How `create` reads the new room's name.
+    pub room_name: RoomName,
+}
+
+/// What a `<room>` is on IRC, in a usage line: a channel, a room URI or a
+/// number (decisions mimid-1wgh.319, mimid-1wgh.343).
+pub const IRC_ROOM: &str = "#channel, a room URI (mimi://<domain>/r/<id>) or the number \
+     catalogue printed";
+
+/// How `create` reads the new room's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RoomName {
+    /// One word, a leading `#` dropped, as IRC names a channel (decision
+    /// mimid-1wgh.343 item 8).
+    Channel,
+    /// Free text: every word before the trailing flag words, as typed,
+    /// with at least one word (decision mimid-1wgh.344 item 3).
+    Text,
 }
 
 /// One command, as [`parse`] read it. The words are slices of the text.
@@ -564,17 +606,20 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
                 [again] if again.eq_ignore_ascii_case("again") => {
                     Command::Lookup { room, again: true }
                 }
-                _ => Command::Usage(LOOKUP_USAGE.to_owned()),
+                _ => Command::Usage(lookup_usage(dialect)),
             }
         }
-        ("lookup", None) => Command::Usage(LOOKUP_USAGE.to_owned()),
+        ("lookup", None) => Command::Usage(lookup_usage(dialect)),
         ("join", Some(room)) if words.next().is_none() => Command::Join(room),
-        ("join", _) => Command::Usage(JOIN_USAGE.to_owned()),
+        ("join", _) => Command::Usage(join_usage(dialect)),
         ("forget-room", Some(room)) if words.next().is_none() => Command::ForgetRoom(room),
-        ("forget-room", _) => Command::Usage(FORGET_ROOM_USAGE.to_owned()),
+        ("forget-room", _) => Command::Usage(forget_room_usage(dialect)),
         ("create", Some(name)) => {
-            let name = name.strip_prefix('#').unwrap_or(name);
-            match access_words(words) {
+            let (name, flags) = match dialect.room_name {
+                RoomName::Text => name_and_flags(after_words(text, 1)),
+                RoomName::Channel => (name.strip_prefix('#').unwrap_or(name), words.collect()),
+            };
+            match access_words(flags.into_iter()) {
                 Some((discoverable, open_join)) if !name.is_empty() => Command::Create {
                     name,
                     access: RoomAccess {
@@ -582,10 +627,10 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
                         open_join: open_join.unwrap_or(false),
                     },
                 },
-                _ => Command::Usage(CREATE_USAGE.to_owned()),
+                _ => Command::Usage(create_usage(dialect)),
             }
         }
-        ("create", None) => Command::Usage(CREATE_USAGE.to_owned()),
+        ("create", None) => Command::Usage(create_usage(dialect)),
         ("access", Some(room)) => match access_words(words) {
             Some((discoverable, open_join)) => Command::Access {
                 room,
@@ -599,20 +644,55 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
     }
 }
 
-/// The usage of `lookup`.
-pub const LOOKUP_USAGE: &str = "usage: lookup <room> [again]; a room is #channel, a room URI \
-     (mimi://<domain>/r/<id>) or the number catalogue printed";
+/// The usage of `lookup` on a front end that speaks `dialect`.
+#[must_use]
+pub fn lookup_usage(dialect: &Dialect) -> String {
+    format!("usage: lookup <room> [again]; a room is {}", dialect.room)
+}
 
-/// The usage of `join`.
-pub const JOIN_USAGE: &str = "usage: join <room>; a room is #channel, a room URI or the number \
-     catalogue printed";
+/// The usage of `join` on a front end that speaks `dialect`.
+#[must_use]
+pub fn join_usage(dialect: &Dialect) -> String {
+    format!("usage: join <room>; a room is {}", dialect.room)
+}
 
-/// The usage of `forget-room`.
-pub const FORGET_ROOM_USAGE: &str = "usage: forget-room <room>; a room is #channel, a room URI \
-     or the number catalogue printed";
+/// The usage of `forget-room` on a front end that speaks `dialect`.
+#[must_use]
+pub fn forget_room_usage(dialect: &Dialect) -> String {
+    format!("usage: forget-room <room>; a room is {}", dialect.room)
+}
 
-/// The usage of `create`.
-pub const CREATE_USAGE: &str = "usage: create #name [discoverable] [open] [public]; public is both";
+/// The usage of `create` on a front end that speaks `dialect`.
+#[must_use]
+pub fn create_usage(dialect: &Dialect) -> String {
+    match dialect.room_name {
+        RoomName::Text => "usage: create <name> [discoverable] [open] [public]; the name is \
+                           every word before those; public is both"
+            .to_owned(),
+        RoomName::Channel => {
+            "usage: create #name [discoverable] [open] [public]; public is both".to_owned()
+        }
+    }
+}
+
+/// `rest`, the text after `create`, as a free-text name and the flag
+/// words after it (decision mimid-1wgh.344 item 3): the trailing words
+/// that are flags, in ASCII case, are taken off the end while a word is
+/// left, and the name is what remains, its inner spacing as typed.
+fn name_and_flags(rest: &str) -> (&str, Vec<&str>) {
+    const FLAGS: &[&str] = &["discoverable", "private", "open", "invite", "public"];
+    let mut name = rest.trim();
+    let mut flags = Vec::new();
+    while let Some((head, last)) = name.rsplit_once(char::is_whitespace) {
+        if !FLAGS.iter().any(|flag| last.eq_ignore_ascii_case(flag)) {
+            break;
+        }
+        flags.push(last);
+        name = head.trim_end();
+    }
+    flags.reverse();
+    (name, flags)
+}
 
 /// The usage of `access`.
 pub const ACCESS_USAGE: &str = "usage: access <room> [discoverable or private] [open or invite] \
@@ -770,6 +850,18 @@ pub trait Caller {
     fn room_handle(&mut self, uri: &str) -> Option<String> {
         let _ = uri;
         None
+    }
+    /// What room `uri` is called, for a line to read beside its URI where
+    /// this front end has no [`Caller::room_handle`] for it: peer text,
+    /// which the answer quotes. `None` by default.
+    fn room_title(&mut self, uri: &str) -> Option<String> {
+        let _ = uri;
+        None
+    }
+    /// What a `<room>` may be here, for the line answering a word that
+    /// names none (decision mimid-1wgh.344 item 1).
+    fn room_forms(&self) -> &'static str {
+        "a room URI (mimi://<domain>/r/<id>) or the number catalogue printed"
     }
     /// Keeps the room URIs the last `catalogue` listing numbered, the
     /// first numbered 1, so that a later command's `n` names one
@@ -964,6 +1056,8 @@ pub const MAX_SOCKET_ANSWER_LINES: usize = 512;
 pub const SOCKET_DIALECT: Dialect = Dialect {
     user: "user URI or name@domain",
     short: "user",
+    room: IRC_ROOM,
+    room_name: RoomName::Channel,
 };
 
 /// The front end of a command that came over the agent's socket

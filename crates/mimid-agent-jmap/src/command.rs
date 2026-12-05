@@ -21,6 +21,14 @@
 //!   `AppPassword/set` and the CLI make one and keep no copy.
 //! - The owner's request stays in the Chat as their Message, above its
 //!   answer (decision mimid-1wgh.222).
+//! - The room catalogue's commands (docs/design/room-catalogue.md §6.2;
+//!   decision mimid-1wgh.344): a `<room>` is a room URI, the id of its
+//!   Chat, or the number the last `catalogue` listing here printed; an
+//!   answer names a room by URI and what it is called; `create` takes a
+//!   name of free text. The numbers and whether the look-up warning was
+//!   said are kept per system Chat for the agent's run
+//!   ([`CatalogueMemory`]), for every client of the account, since the
+//!   listing is one notice that each of them reads.
 //!
 //! # Limitations
 //!
@@ -28,13 +36,19 @@
 //!   cut, and says so.
 //! - Each line is data on one line ([`one_line_data`]): a control
 //!   character a user name or a peer's text brought into it is a space.
+//! - The catalogue's numbers and the look-up warning are kept in memory:
+//!   after the agent restarts there are no numbers until the next
+//!   `catalogue`, and the warning is said again before the next look-up.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use mimid_agent_store::Store;
+use mimid_agent_store::catalogue::scan;
 use mimid_agent_store::credentials::Credentials;
+use mimid_agent_store::record::Key;
 use mimid_agent_store::service::{
-    self, Caller, Command, Dialect, IRC_ONLY, one_line_data, parse_user_address, parse_user_uri,
+    self, Caller, Command, Dialect, IRC_ONLY, RoomName, one_line_data, parse_user_address,
+    parse_user_uri,
 };
 
 /// This front end's name and version, as `version` and `whoami` say it.
@@ -50,7 +64,13 @@ pub const MAX_ANSWER_LINES: usize = 512;
 const DIALECT: Dialect = Dialect {
     user: "user URI or name@domain",
     short: "user",
+    room: ROOM_FORMS,
+    room_name: RoomName::Text,
 };
+
+/// What a `<room>` is here (decision mimid-1wgh.344 item 1).
+const ROOM_FORMS: &str = "a room URI (mimi://<domain>/r/<id>), the id of its Chat, or the number \
+     the last catalogue listing printed";
 
 /// The lines that close `help` here, in place of IRC's prose.
 const HELP_HERE: &[&str] = &[
@@ -58,6 +78,8 @@ const HELP_HERE: &[&str] = &[
      leaves this agent.",
     "A <user> is a user URI (mimi://domain/u/name) or name@domain, which stands for \
      mimi://domain/u/name.",
+    "A <room> is a room URI (mimi://domain/r/id), the id of its Chat, or the number the last \
+     catalogue listing here printed.",
     "The room commands (invites, rooms, expire, burn, call, report, remove, kick, link, dcc, \
      xdcc) and tailnet are IRC's: your client does each with the room's Chat.",
     "password add is not taken here: make an app password with AppPassword/set or \
@@ -71,10 +93,25 @@ const NO_PASSWORD_ADD: &str = "password add is not taken here: its answer would 
      `mimid-agent <config> app-password add`, or /msg *mimid password add from IRC; each \
      shows it once and keeps no copy.";
 
+/// What the system Chat keeps between requests for the catalogue's
+/// commands (decision mimid-1wgh.344 items 4 and 5): the room URIs the
+/// last `catalogue` listing numbered, and whether the look-up warning was
+/// said, both for the system Chat they were answered in.
+#[derive(Debug, Default)]
+pub(crate) struct CatalogueMemory {
+    /// The system Chat the rest is for; another one starts afresh.
+    chat: Option<Key>,
+    /// The last listing's rooms, the first numbered 1.
+    numbers: Vec<String>,
+    /// Whether the look-up warning was said in that Chat.
+    warned: bool,
+}
+
 /// The system Chat as the commands' [`Caller`]: it collects the answer.
 struct SystemChat {
     store: Arc<Store>,
     credentials: Option<Arc<Credentials>>,
+    memory: Arc<Mutex<CatalogueMemory>>,
     lines: Vec<String>,
     /// Whether lines past [`MAX_ANSWER_LINES`] were dropped.
     cut: bool,
@@ -123,6 +160,59 @@ impl Caller for SystemChat {
         // mimid-agent).
         "jmap".to_owned()
     }
+
+    /// The id of a room's Chat, which is the room record's key
+    /// (decision mimid-1wgh.344 item 1).
+    fn room_named(&mut self, name: &str) -> Option<String> {
+        self.store
+            .state()
+            .rooms
+            .get(name)
+            .and_then(|room| scan::room_uri(&room.uri))
+    }
+
+    /// The room record's name, which its Chat shows, for a room the user
+    /// has a Chat for; else the catalogue's best name for it.
+    fn room_title(&mut self, uri: &str) -> Option<String> {
+        let from_room = self
+            .store
+            .state()
+            .rooms
+            .values()
+            .find(|room| scan::room_uri(&room.uri).as_deref() == Some(uri))
+            .and_then(|room| room.name.clone())
+            .filter(|name| !name.is_empty());
+        from_room.or_else(|| {
+            self.store
+                .catalogue_room(uri)
+                .as_ref()
+                .and_then(service::catalogue::best_name)
+                .map(str::to_owned)
+        })
+    }
+
+    fn room_forms(&self) -> &'static str {
+        ROOM_FORMS
+    }
+
+    fn keep_numbers(&mut self, uris: Vec<String>) {
+        self.memory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .numbers = uris;
+    }
+
+    fn numbered(&self, n: usize) -> Option<String> {
+        let memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        n.checked_sub(1)
+            .and_then(|i| memory.numbers.get(i))
+            .cloned()
+    }
+
+    fn warn_before_lookup(&mut self) -> bool {
+        let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        !std::mem::replace(&mut memory.warned, true)
+    }
 }
 
 /// `user` as `name@domain` if that stands for it
@@ -137,16 +227,29 @@ pub(crate) fn address_of(user: &str) -> String {
     user.to_owned()
 }
 
-/// Runs `text`, a request the owner wrote in the system Chat, and returns
-/// the lines of its answer.
+/// Runs `text`, a request the owner wrote in the system Chat `chat`, and
+/// returns the lines of its answer. `memory` is what that Chat kept from
+/// earlier requests; kept for another Chat, it is cleared first.
 pub(crate) async fn answer(
     store: Arc<Store>,
     credentials: Option<Arc<Credentials>>,
+    memory: Arc<Mutex<CatalogueMemory>>,
+    chat: &str,
     text: &str,
 ) -> Vec<String> {
+    {
+        let mut kept = memory.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.chat.as_deref() != Some(chat) {
+            *kept = CatalogueMemory {
+                chat: Some(chat.to_owned()),
+                ..CatalogueMemory::default()
+            };
+        }
+    }
     let mut chat = SystemChat {
         store,
         credentials,
+        memory,
         lines: Vec::new(),
         cut: false,
     };

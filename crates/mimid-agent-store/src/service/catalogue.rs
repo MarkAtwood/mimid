@@ -160,18 +160,20 @@ fn room_of<C: Caller + Send>(caller: &mut C, name: &str) -> Option<String> {
     if let Some(uri) = caller.room_named(name) {
         return Some(uri);
     }
-    caller.say(&format!(
-        "{name:?} names no room here; give a room URI (mimi://<domain>/r/<id>) or the number \
-         catalogue printed"
-    ));
+    let forms = caller.room_forms();
+    caller.say(&format!("{name:?} names no room here; give {forms}"));
     None
 }
 
-/// How a line names room `uri`: the front end's name and the URI, or the
+/// How a line names room `uri`: the front end's name and the URI; else
+/// the URI and what the room is called, quoted as peer text; else the
 /// URI alone.
 fn label<C: Caller + Send>(caller: &mut C, uri: &str) -> String {
-    match caller.room_handle(uri) {
-        Some(handle) => format!("{handle} {uri}"),
+    if let Some(handle) = caller.room_handle(uri) {
+        return format!("{handle} {uri}");
+    }
+    match caller.room_title(uri) {
+        Some(title) => format!("{uri} {title:?}"),
         None => uri.to_owned(),
     }
 }
