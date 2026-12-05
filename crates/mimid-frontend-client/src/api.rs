@@ -44,6 +44,11 @@ use crate::{Client, lock};
 /// Why `send_call` is refused (decisions mimid-1wgh.286, mimid-1wgh.301).
 const NO_CALL_REQUEST: &str = "a call link has no request over the front-end socket: send it from a client of the agent's own JMAP endpoint";
 
+/// Why `set_room_access` and `join_catalogue_room` are refused: the
+/// front-end protocol has no request for either until the catalogue's
+/// step 12 (bead mimid-7n7n.41.12; docs/design/room-catalogue.md §6.3).
+const NO_CATALOGUE_REQUEST: &str = "a room's access and a join from the room catalogue have no request over the front-end socket yet: the service commands access and join run at the agent";
+
 /// Why `send_message` with extensions is refused.
 const NO_EXTENSIONS: &str =
     "Send over the front-end socket carries no mimi-content extensions (note §4.3)";
@@ -542,6 +547,28 @@ impl StoreApi for Client {
             room: key.to_owned(),
             subject: subject.to_owned(),
         }))
+    }
+
+    fn set_room_access<'a>(
+        &'a self,
+        _key: &'a str,
+        _discoverable: Option<bool>,
+        _open_join: Option<bool>,
+    ) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
+        Box::pin(std::future::ready(Err(RemoteError::NotOverTheSocket(
+            NO_CATALOGUE_REQUEST,
+        )
+        .into())))
+    }
+
+    fn join_catalogue_room<'a>(
+        &'a self,
+        _uri: &'a str,
+    ) -> ApiFuture<'a, Result<String, ActionError>> {
+        Box::pin(std::future::ready(Err(RemoteError::NotOverTheSocket(
+            NO_CATALOGUE_REQUEST,
+        )
+        .into())))
     }
 
     fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {

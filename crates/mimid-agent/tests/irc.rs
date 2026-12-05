@@ -381,7 +381,7 @@ async fn registration_queries_and_refusals() {
     let v004 = numerics(&burst, "004");
     assert_eq!(v004.len(), 1);
     assert_eq!(v004[0].params[1], SERVER);
-    assert_eq!(v004[0].params[4], "bnot");
+    assert_eq!(v004[0].params[4], "binost");
     let tokens: Vec<&str> = numerics(&burst, "005")
         .iter()
         .flat_map(|m| m.params[1..m.params.len() - 1].iter().map(String::as_str))
@@ -390,7 +390,7 @@ async fn registration_queries_and_refusals() {
         "CASEMAPPING=ascii",
         "CHANTYPES=#&",
         "PREFIX=(o)@",
-        "CHANMODES=b,,,nt",
+        "CHANMODES=b,,,inst",
         "NICKLEN=30",
         "CHANNELLEN=64",
         "TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:,PART:,KICK:1,WHOIS:1,MONITOR:",
@@ -578,7 +578,7 @@ async fn registration_queries_and_refusals() {
     let answers = irc.sync().await;
     let codes: Vec<&str> = answers.iter().map(|m| m.command.as_str()).collect();
     assert_eq!(codes, ["324", "368", "349", "347", "368"], "{answers:#?}");
-    assert_eq!(answers[0].params[1..], ["#lobby", "+nt"]);
+    assert_eq!(answers[0].params[1..], ["#lobby", "+inst"]);
     // §7.14: with no subject set, TOPIC reads 332 alone: no setter or
     // time is known, so no 333; the JOIN burst had none either.
     assert!(numerics(&irc.seen, "333").is_empty(), "{:#?}", irc.seen);

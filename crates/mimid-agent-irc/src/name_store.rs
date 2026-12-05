@@ -9,6 +9,11 @@
 //!   before ([`crate::names`]; bead mimid-1wgh.140.8);
 //! - each room's channel name, or, for a one-to-one room, when its query
 //!   was closed (`PART <nick>`; bead mimid-2vcw);
+//! - each room catalogue room's channel name, held while the user is
+//!   not in it (docs/design/room-catalogue.md §6.1 "Names"); only
+//!   [`ExtNames`] keeps it, in the catalogue room's `ext["irc"]`, since no
+//!   catalogue reaches a front end out of process yet (bead
+//!   mimid-7n7n.41.12);
 //! - for each login, the highest system notice it was shown
 //!   (the system Chat; decision mimid-1wgh.217);
 //! - the Web Push subscriptions and the VAPID key (soju.im/webpush).
@@ -44,7 +49,7 @@ use std::sync::Arc;
 
 use mimid_agent_store::State;
 use mimid_agent_store::push::{PushError, PushSubscriptions};
-use mimid_agent_store::record::{Ext, Person, Room};
+use mimid_agent_store::record::{CatalogueRoom, Ext, Person, Room};
 use serde_json::{Map, Value, json};
 
 use crate::names::{EXT_KEY, Had, MAX_NICK_HISTORY};
@@ -181,6 +186,32 @@ pub trait NameStore: std::fmt::Debug + Send {
     /// it keeps them itself ([`crate::IrcFrontEnd::enable_web_push`]
     /// takes them).
     fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>>;
+
+    /// The channel name kept for catalogue room `room`, if any, as it was
+    /// written (docs/design/room-catalogue.md §6.1 "Names"). None by
+    /// default: a store that keeps no catalogue names, such as one out of
+    /// process, where no catalogue arrives yet (bead mimid-7n7n.41.12).
+    fn catalogue_channel(&self, room: &CatalogueRoom) -> Option<String> {
+        let _ = room;
+        None
+    }
+
+    /// Keeps `channel` as catalogue room `uri`'s channel name, in
+    /// `state`'s catalogue or apart. By default nothing is kept, and the
+    /// name holds in memory for the run.
+    ///
+    /// # Errors
+    ///
+    /// [`NameStoreError`] if the store could not write it.
+    fn set_catalogue_channel(
+        &mut self,
+        state: &mut State,
+        uri: &str,
+        channel: &str,
+    ) -> Result<(), NameStoreError> {
+        let _ = (state, uri, channel);
+        Ok(())
+    }
 }
 
 /// The in-process name store: `ext["irc"]` of each record and of the
@@ -330,6 +361,24 @@ impl NameStore for ExtNames {
 
     fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
         self.push.clone()
+    }
+
+    fn catalogue_channel(&self, room: &CatalogueRoom) -> Option<String> {
+        kept(&room.ext, "channel")
+    }
+
+    fn set_catalogue_channel(
+        &mut self,
+        state: &mut State,
+        uri: &str,
+        channel: &str,
+    ) -> Result<(), NameStoreError> {
+        // A room the catalogue no longer holds has nothing to keep it in;
+        // its hold goes with the change that dropped it.
+        state
+            .catalogue
+            .set_ext(uri, EXT_KEY, json!({ "channel": channel }));
+        Ok(())
     }
 }
 

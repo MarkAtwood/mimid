@@ -251,10 +251,64 @@ pub(crate) struct RoomShown {
     /// Who set the subject and when, in seconds, if both are known.
     pub(crate) topic_set: Option<(Identity, u64)>,
     pub(crate) members: Vec<(Identity, bool)>,
+    /// Whether the room is discoverable and whether it is open
+    /// ([`mimid_agent_store::record::Room::discoverable`],
+    /// [`mimid_agent_store::record::Room::open_join`]).
+    pub(crate) access: (bool, bool),
+    /// Who last changed them, if the record says.
+    pub(crate) access_by: Option<Identity>,
     /// For a second one-to-one room with a user, shown as a channel
     /// ([`crate::names::second_direct`]; bead mimid-7n7n.22), the NOTICE
     /// that says so when the channel is joined.
     pub(crate) second: Option<String>,
+}
+
+/// The modes 324 RPL_CHANNELMODEIS shows for a room whose access is
+/// `(discoverable, open_join)` (decision mimid-1wgh.318): `+nt` always,
+/// `s` when it is not discoverable and `i` when it is not open, the
+/// letters in ASCII order (decision mimid-1wgh.343 item 4).
+pub(crate) fn channel_modes((discoverable, open_join): (bool, bool)) -> String {
+    let mut modes = String::from("+");
+    if !open_join {
+        modes.push('i');
+    }
+    modes.push('n');
+    if !discoverable {
+        modes.push('s');
+    }
+    modes.push('t');
+    modes
+}
+
+/// The MODE string that takes a channel shown with access `was` to
+/// access `now`, each `(discoverable, open_join)`: `+s` for a room no
+/// longer discoverable, `-i` for one now open, grouped by sign (`+s-i`,
+/// `-is`); `None` if nothing changed (decisions mimid-1wgh.318,
+/// mimid-1wgh.343 item 6).
+pub(crate) fn access_modes(was: (bool, bool), now: (bool, bool)) -> Option<String> {
+    let mut plus = String::new();
+    let mut minus = String::new();
+    // `i` first, as 324 orders them.
+    for (letter, before, after) in [('i', was.1, now.1), ('s', was.0, now.0)] {
+        match (before, after) {
+            (true, false) => plus.push(letter),
+            (false, true) => minus.push(letter),
+            _ => {}
+        }
+    }
+    if plus.is_empty() && minus.is_empty() {
+        return None;
+    }
+    let mut modes = String::new();
+    if !plus.is_empty() {
+        modes.push('+');
+        modes.push_str(&plus);
+    }
+    if !minus.is_empty() {
+        modes.push('-');
+        modes.push_str(&minus);
+    }
+    Some(modes)
 }
 
 /// The provider part of room URI `uri` (`mimi://<domain>/...`), which
@@ -528,11 +582,17 @@ impl Session {
             .subject_set
             .as_ref()
             .and_then(|set| Some((names.identity(set.by.as_deref()?), set.at / 1000)));
+        let access_by = room
+            .access_set
+            .as_ref()
+            .and_then(|set| Some(names.identity(set.by.as_deref()?)));
         Some(RoomShown {
             channel,
             topic: topic_of(room),
             topic_set,
             members,
+            access: (room.discoverable, room.open_join),
+            access_by,
             second,
         })
     }
@@ -620,12 +680,27 @@ impl Session {
             }
             self.send_cut(out);
         }
+        // Decisions mimid-1wgh.318, mimid-1wgh.328: every member's
+        // clients see the change from whoever committed it
+        // (mimid-1wgh.343 item 6).
+        if let Some(modes) = access_modes(view.access, shown.access) {
+            let source = shown
+                .access_by
+                .as_ref()
+                .map_or_else(|| server.clone(), Identity::mask);
+            let mut out = Out::new(&source, "MODE", vec![channel.clone(), modes]);
+            if let Some(who) = &shown.access_by {
+                out.tags.extend(account_tag(who, self.caps.account_tag));
+            }
+            self.send(&out);
+        }
         self.channels.insert(
             key.to_owned(),
             ChannelView {
                 name: channel,
                 topic: shown.topic,
                 members: now.into_iter().map(|(w, op)| (w.uri, op)).collect(),
+                access: shown.access,
             },
         );
     }
@@ -669,6 +744,7 @@ impl Session {
                     .iter()
                     .map(|(w, op)| (w.uri.clone(), *op))
                     .collect(),
+                access: shown.access,
             },
         );
     }
@@ -1407,6 +1483,38 @@ mod tests {
         assert_eq!(reply_text("bob-a", "bob-a, sure"), "bob-a, sure");
         assert_eq!(reply_text("bob-a", "bob-ab: x"), "bob-a: bob-ab: x");
         assert_eq!(reply_text("bob-a", "/me nods"), "/me bob-a: nods");
+    }
+
+    /// Oracle: decision mimid-1wgh.318: `s` is not discoverable and `i`
+    /// is not open, beside the `nt` every room has; and Modern's MODE
+    /// grammar, `+` or `-` then letters, for the change line.
+    #[test]
+    fn modes_say_the_rooms_access() {
+        assert_eq!(channel_modes((false, false)), "+inst");
+        assert_eq!(channel_modes((true, false)), "+int");
+        assert_eq!(channel_modes((false, true)), "+nst");
+        assert_eq!(channel_modes((true, true)), "+nt");
+        assert_eq!(access_modes((false, false), (false, false)), None);
+        assert_eq!(
+            access_modes((false, false), (true, true)),
+            Some("-is".to_owned())
+        );
+        assert_eq!(
+            access_modes((true, true), (false, false)),
+            Some("+is".to_owned())
+        );
+        assert_eq!(
+            access_modes((false, true), (true, false)),
+            Some("+i-s".to_owned())
+        );
+        assert_eq!(
+            access_modes((true, false), (true, true)),
+            Some("-i".to_owned())
+        );
+        assert_eq!(
+            access_modes((true, true), (false, true)),
+            Some("+s".to_owned())
+        );
     }
 
     #[test]

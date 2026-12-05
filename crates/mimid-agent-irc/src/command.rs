@@ -388,6 +388,11 @@ pub(crate) const OWN_DID_UNKNOWN: &str = "DID not known here: this IRC server ru
 /// replies arbitrarily".
 const MAX_WHO_MATCHES: usize = 200;
 
+/// The most catalogue rooms a `LIST` with no channel names shows, after
+/// the channels the user is in, newest `last_met` first. INVENTED, NOT
+/// FROM SPEC: decision mimid-1wgh.316.
+pub const MAX_LIST_CATALOGUE: usize = 200;
+
 /// What a connection may subscribe to, advertised as the capability's
 /// `max-subs` token. The spec bounds neither the list nor a key's
 /// length, so both bounds are this front end's.
@@ -1115,6 +1120,12 @@ impl Session {
                 return;
             }
             Some(Held::Joining) => return,
+            // docs/design/room-catalogue.md §6.1 JOIN; decision
+            // mimid-1wgh.317: a catalogue room's name joins it at once.
+            Some(Held::Catalogue(uri)) => {
+                self.join_catalogue(target, &uri).await;
+                return;
+            }
             None => {}
         }
         if !is_channel_name(target) {
@@ -1138,6 +1149,52 @@ impl Session {
                     "403",
                     &[target, &one_line(&format!("Cannot host the room: {error}"))],
                 );
+            }
+        }
+    }
+
+    /// Joins catalogue room `uri`, which the user sent JOIN for as
+    /// `target`, by external Commit, with no question first
+    /// (docs/design/room-catalogue.md §5.3, §6.1; decision
+    /// mimid-1wgh.317). The room's JOIN comes when the room arrives,
+    /// under the name the catalogue held; a NOTICE says now what joining
+    /// revealed. The hub's refusal, or a room whose policy does not let
+    /// the user in, is 473 ERR_INVITEONLYCHAN with why; any other
+    /// failure 403 (decision mimid-1wgh.343 item 7).
+    async fn join_catalogue(&mut self, target: &str, uri: &str) {
+        self.shared.names().joining_catalogue(uri, true);
+        let store = self.store();
+        match store.join_catalogue_room(uri).await {
+            Ok(room) => {
+                self.server_notice(&format!(
+                    "mimid: joining {room}: its members, its hub and your provider now see \
+                     that you joined; {target} follows once the room arrives"
+                ));
+                self.save().await;
+            }
+            Err(error) => {
+                self.shared.names().joining_catalogue(uri, false);
+                let refused = matches!(
+                    &error,
+                    ActionError::Agent(
+                        mimid_agent_core::AgentError::Refused { .. }
+                            | mimid_agent_core::AgentError::NotPermitted { .. }
+                    )
+                );
+                if refused {
+                    self.numeric(
+                        "473",
+                        &[
+                            target,
+                            &one_line(&format!("Cannot join channel (+i): {error}")),
+                        ],
+                    );
+                } else {
+                    self.numeric(
+                        "403",
+                        &[target, &one_line(&format!("Cannot join: {error}"))],
+                    );
+                }
             }
         }
     }
@@ -1650,16 +1707,30 @@ impl Session {
         let channel = self.channels[&key].name.clone();
         let Some(modes) = line.param(1) else {
             // No 329: the agent knows no creation time that every member
-            // would agree on (§7.15).
-            self.numeric("324", &[&channel, "+nt"]);
+            // would agree on (§7.15). `s` and `i` from the room's policy
+            // (decision mimid-1wgh.318).
+            let access = self
+                .shared
+                .store
+                .state()
+                .rooms
+                .get(&key)
+                .map_or((false, false), |room| (room.discoverable, room.open_join));
+            self.numeric("324", &[&channel, &crate::render::channel_modes(access)]);
             return;
         };
         let mut args = line.params[2..].iter();
         let mut sign = None;
+        // `+s`/`-s` and `+i`/`-i` of one line are one Commit (decision
+        // mimid-1wgh.318); the last of a letter given twice holds.
+        let mut discoverable = None;
+        let mut open_join = None;
         for mode in modes.chars() {
             match mode {
                 '+' => sign = Some(true),
                 '-' => sign = Some(false),
+                's' => discoverable = Some(!sign.unwrap_or(true)),
+                'i' => open_join = Some(!sign.unwrap_or(true)),
                 'b' | 'e' | 'I' => match args.next() {
                     None => self.list_query(&key, &channel, mode),
                     Some(mask) if mode == 'b' => {
@@ -1685,6 +1756,46 @@ impl Session {
                     self.numeric("472", &[&other, "is an unknown mode char to me"]);
                 }
             }
+        }
+        if discoverable.is_some() || open_join.is_some() {
+            self.access_mode(&key, &channel, discoverable, open_join)
+                .await;
+        }
+    }
+
+    /// `MODE #c ±s±i`: the room's access, in one Commit
+    /// (docs/design/room-catalogue.md §7.2; decision mimid-1wgh.318). The
+    /// MODE line comes with the room's change, to every member's
+    /// clients, this one's included; a role without the capability gets
+    /// 482 ERR_CHANOPRIVSNEEDED.
+    async fn access_mode(
+        &mut self,
+        key: &str,
+        channel: &str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
+    ) {
+        let store = self.store();
+        match store.set_room_access(key, discoverable, open_join).await {
+            Ok(outcome) => {
+                self.tell_if_change_queued(&format!("your mode change of {channel}"), outcome);
+                self.save().await;
+            }
+            Err(error) if let Some(capability) = error.missing_capability() => {
+                self.numeric(
+                    "482",
+                    &[
+                        channel,
+                        &format!(
+                            "Your role in this room may not change who can find or join it \
+                             ({capability})"
+                        ),
+                    ],
+                );
+            }
+            Err(error) => self.server_notice(&format!(
+                "mimid: the modes of {channel} were not changed: {error}"
+            )),
         }
     }
 
@@ -1872,6 +1983,13 @@ impl Session {
     /// support for that condition with the ELIST token"; this server
     /// advertises no ELIST, so one is ignored. 321 RPL_LISTSTART is a
     /// MAY and is not sent.
+    ///
+    /// Then the room catalogue's rooms the user is not in, each under the
+    /// channel name held for it, newest `last_met` first, at most
+    /// [`MAX_LIST_CATALOGUE`] without names, every one named with them
+    /// (docs/design/room-catalogue.md §6.1; decisions mimid-1wgh.315,
+    /// mimid-1wgh.316, mimid-1wgh.324): only what is stored, so neither
+    /// form asks any hub anything (§5.1 rule 2).
     fn list(&mut self, line: &Line) {
         let only: Vec<String> = line
             .param(0)
@@ -1890,7 +2008,94 @@ impl Session {
                 self.numeric_cut("322", &[&shown.channel, &count, &shown.topic]);
             }
         }
+        let mut listed = 0;
+        for (channel, count, topic) in self.catalogue_listing() {
+            if only.is_empty() {
+                if listed == MAX_LIST_CATALOGUE {
+                    break;
+                }
+            } else if !only.contains(&fold(&channel)) {
+                continue;
+            }
+            listed += 1;
+            self.numeric_cut("322", &[&channel, &count.to_string(), &topic]);
+        }
         self.numeric("323", &["End of /LIST"]);
+    }
+
+    /// The 322s of the catalogue rooms the user is not in, newest
+    /// `last_met` first, as (channel, count, topic) (decision
+    /// mimid-1wgh.315): the count is the details' users or 0; the topic
+    /// starts with `[not joined; <how> <date>]`, with `; private` when
+    /// the details say the room is not discoverable (decision
+    /// mimid-1wgh.324), then the subject, else the description, else a
+    /// hint to look it up, or when it was closed. A room with no held
+    /// name is left out.
+    fn catalogue_listing(&self) -> Vec<(String, u64, String)> {
+        use mimid_agent_store::record::DetailsRecord;
+        use mimid_agent_store::service::catalogue::{day, how_met, listing_order};
+        let state = self.shared.store.state();
+        let mut entries: Vec<_> = state
+            .catalogue_entries()
+            .into_iter()
+            .filter(|entry| !entry.joined)
+            .collect();
+        listing_order(&mut entries);
+        let mut names = self.shared.names();
+        let mut rows = Vec::new();
+        for entry in entries {
+            let Some(channel) = names.catalogue_channel(&entry.room.uri).map(str::to_owned) else {
+                continue;
+            };
+            let how = match entry.sightings.last() {
+                Some(last) => {
+                    let mut nick = |user: &str| {
+                        if names.may_name(user) {
+                            names.nick(user)
+                        } else {
+                            user.to_owned()
+                        }
+                    };
+                    format!("{} {}", how_met(last, &mut nick), day(last.at))
+                }
+                None => String::new(),
+            };
+            let (count, private, topic) = match entry.details.as_ref().map(|d| (d, &d.record)) {
+                Some((_, DetailsRecord::Room(facts))) => (
+                    facts.users,
+                    !facts.discoverable,
+                    // Details with neither text: the marker alone, not
+                    // the hint to look up (decision mimid-1wgh.343
+                    // item 2).
+                    Some(
+                        facts
+                            .room_subject
+                            .as_deref()
+                            .or(facts.description.as_deref())
+                            .filter(|t| !t.trim().is_empty())
+                            .map(|t| crate::render::no_ctcp(t).replace(['\r', '\n'], " "))
+                            .unwrap_or_default(),
+                    ),
+                ),
+                Some((details, DetailsRecord::Refused { .. })) => (
+                    0,
+                    false,
+                    Some(format!("(closed as of {})", day(details.fetched_at))),
+                ),
+                _ => (0, false, None),
+            };
+            let topic =
+                topic.unwrap_or_else(|| format!("(no details; /msg *mimid lookup {channel})"));
+            let private = if private { "; private" } else { "" };
+            let marker = format!("[not joined; {how}{private}]");
+            let topic = if topic.is_empty() {
+                marker
+            } else {
+                format!("{marker} {topic}")
+            };
+            rows.push((channel, count, topic));
+        }
+        rows
     }
 
     /// The visible users `mask` matches, each under the first channel

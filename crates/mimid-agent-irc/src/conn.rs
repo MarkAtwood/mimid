@@ -373,6 +373,9 @@ pub(crate) struct ChannelView {
     pub(crate) topic: String,
     /// Members shown, by user URI, with whether they are shown as `@`.
     pub(crate) members: BTreeMap<String, bool>,
+    /// The access shown: whether the room is discoverable and open
+    /// (`-s` and `-i`; decision mimid-1wgh.318).
+    pub(crate) access: (bool, bool),
 }
 
 /// What the session showed of a message.
@@ -464,6 +467,14 @@ pub(crate) struct Session {
     /// list, as a file-serving bot's pack list is: a later list
     /// renumbers it.
     pub(crate) packs: Vec<crate::service::Pack>,
+    /// The room URIs the last `*mimid catalogue` listing numbered, the
+    /// first numbered 1, which a later `lookup`, `join`, `forget-room` or
+    /// `access` with a number names (decision mimid-1wgh.343 item 1).
+    /// Per connection and per listing, as the packs are.
+    pub(crate) catalogue_numbers: Vec<String>,
+    /// Whether this connection was told what a look-up reveals
+    /// (docs/design/room-catalogue.md §5.1 rule 5): once per connection.
+    pub(crate) lookup_warned: bool,
     /// When the connection registered, in milliseconds.
     pub(crate) connected_at: u64,
     /// Received messages with a read rule whose lines are queued: once
@@ -523,6 +534,8 @@ impl Session {
             own_sends: HashSet::new(),
             too_large_shown: HashSet::new(),
             packs: Vec::new(),
+            catalogue_numbers: Vec::new(),
+            lookup_warned: false,
             connected_at: 0,
             delivered: Vec::new(),
             batches: 0,

@@ -47,6 +47,15 @@
 //!   arrives. A name is held by whichever comes first, a room or an
 //!   invite; the later one gets the collision suffix. An invite whose
 //!   Welcome could not be read is `&invite-<number>`.
+//! - **Catalogue rooms** (docs/design/room-catalogue.md §6.1 "Names";
+//!   decision mimid-1wgh.317): a room the room catalogue holds and the
+//!   user is not in holds a channel name as a pending invite does, made
+//!   from the best name known of it (its details' `room_name`, else its
+//!   latest sighting's) and kept in the name store (in process the
+//!   catalogue room's `ext["irc"]`). JOIN of it joins the room; the room
+//!   takes it when it arrives, and when the user leaves, the catalogue
+//!   holds it again. A room the catalogue forgets gives it up, unless an
+//!   invite shares it.
 //! - **When a nick was given**: a nick is stamped with the time it was
 //!   given, which is what WHOWAS answers ([`Names::whowas`], decision
 //!   mimid-1wgh.143). Nothing here is ever taken back or moved to
@@ -102,6 +111,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use mimid_agent_store::State;
+use mimid_agent_store::catalogue::scan::room_uri;
 use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::record::{Invite, Key, Person, Room, RoomStatus};
 use sha2::{Digest, Sha256};
@@ -557,10 +567,16 @@ struct InviteName {
 struct Hold {
     /// The name as shown.
     channel: String,
-    /// The room URI.
+    /// The room URI: as the invite's Welcome gave it, or as the
+    /// catalogue keeps it, normalized.
     room: String,
-    /// Whether the user accepted the invite: the room is being joined.
+    /// Whether the user accepted the invite or joined the catalogue
+    /// room: the room is being joined.
     accepted: bool,
+    /// Whether the room catalogue holds the room and the user is not in
+    /// it (docs/design/room-catalogue.md §6.1 "Names"; decision
+    /// mimid-1wgh.317).
+    catalogue: bool,
 }
 
 /// The most nicks a person's history keeps besides the one they have
@@ -603,13 +619,18 @@ pub struct Was {
 }
 
 /// What a held channel name stands for ([`Names::held`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Held {
     /// A pending invite, by number, which JOIN of the name accepts
     /// (§7.13).
     Invite(u64),
-    /// The room of an accepted invite, which has not arrived yet.
+    /// The room of an accepted invite, or of a catalogue room the user
+    /// joined, which has not arrived yet.
     Joining,
+    /// A catalogue room the user is not in, by its room URI, which JOIN
+    /// of the name joins (docs/design/room-catalogue.md §6.1; decision
+    /// mimid-1wgh.317).
+    Catalogue(String),
 }
 
 impl Names {
@@ -732,6 +753,12 @@ impl Names {
         }
         for invite in &state.invites {
             self.invite_channel(invite);
+        }
+        // After the rooms and the invites, which keep the names they had
+        // first (docs/design/room-catalogue.md §6.1 "Names").
+        let catalogue: Vec<String> = state.catalogue.uris().map(str::to_owned).collect();
+        for uri in catalogue {
+            self.note_catalogue(state, &uri);
         }
     }
 
@@ -861,10 +888,20 @@ impl Names {
     /// Every other gets a channel named after the user's nick (or the
     /// name its invite held, if it was joined by JOIN of that name), kept
     /// like any other channel name. See [`second_direct`].
+    ///
+    /// A room no longer active that the room catalogue holds has its
+    /// catalogue name held for it again ([`Names::note_catalogue`]).
     pub fn note_room(&mut self, state: &mut State, key: &str) {
         let second = second_direct(state, key);
-        if let Some(room) = state.rooms.get_mut(key) {
-            self.note_room_as(room, second.as_deref());
+        let Some(room) = state.rooms.get_mut(key) else {
+            return;
+        };
+        self.note_room_as(room, second.as_deref());
+        if room.status != RoomStatus::Active {
+            let uri = room.uri.clone();
+            if state.catalogue_entry(&uri).is_some() {
+                self.note_catalogue(state, &uri);
+            }
         }
     }
 
@@ -991,12 +1028,115 @@ impl Names {
         channel
     }
 
-    /// The folded name held for the room with URI `uri`.
+    /// The folded name held for the room with URI `uri`, in the spelling
+    /// given or in the normal form the catalogue keeps
+    /// ([`mimid_agent_store::catalogue::scan::room_uri`]).
     fn hold_of(&self, uri: &str) -> Option<String> {
+        let normal = room_uri(uri);
         self.held
             .iter()
-            .find(|(_, hold)| hold.room == uri)
+            .find(|(_, hold)| hold.room == uri || normal.as_deref() == Some(hold.room.as_str()))
             .map(|(folded, _)| folded.clone())
+    }
+
+    /// Gives catalogue room `uri` its channel name, held for it while the
+    /// user is not in it (docs/design/room-catalogue.md §6.1 "Names";
+    /// decision mimid-1wgh.317), and keeps it in the name store; a room
+    /// the catalogue no longer holds gives its hold up, unless an invite
+    /// shares it or the room is being joined.
+    ///
+    /// The name is the one the name store kept for it, if no other room
+    /// or hold has it, else one made by the rules a room's is from the
+    /// best name known (the details row's `room_name`, else the latest
+    /// sighting's), else from the URI. A room the user is in has the
+    /// name its record has and no hold; once it is left, the catalogue's
+    /// name is held for it again.
+    pub fn note_catalogue(&mut self, state: &mut State, uri: &str) {
+        let Some(entry) = state.catalogue_entry(uri) else {
+            self.drop_catalogue_hold(uri);
+            return;
+        };
+        let uri = entry.room.uri.clone();
+        if entry.joined {
+            // The room's record takes the name when it is noted, as a
+            // room joined from an invite does.
+            return;
+        }
+        if let Some(folded) = self.hold_of(&uri) {
+            if let Some(hold) = self.held.get_mut(&folded) {
+                hold.catalogue = true;
+            }
+            return;
+        }
+        let taken = |names: &Self, channel: &str| {
+            let folded = fold(channel);
+            names.rooms.contains_key(&folded) || names.held.contains_key(&folded)
+        };
+        let channel = match self.kept.catalogue_channel(&entry.room) {
+            Some(kept) if is_channel_name(&kept) && !taken(self, &kept) => kept,
+            _ => {
+                let name = mimid_agent_store::service::catalogue::best_name(&entry);
+                self.new_channel(name, &uri)
+            }
+        };
+        if self.kept.catalogue_channel(&entry.room).as_deref() != Some(channel.as_str()) {
+            let kept = self.kept.set_catalogue_channel(state, &uri, &channel);
+            logged(kept, "catalogue room");
+        }
+        self.held.insert(
+            fold(&channel),
+            Hold {
+                channel,
+                room: uri,
+                accepted: false,
+                catalogue: true,
+            },
+        );
+    }
+
+    /// Catalogue room `uri` is gone from the catalogue: its hold goes,
+    /// unless a pending invite shares it or the room is being joined.
+    fn drop_catalogue_hold(&mut self, uri: &str) {
+        let Some(folded) = self.hold_of(uri) else {
+            return;
+        };
+        let room = self.held[&folded].room.clone();
+        let shared = self
+            .invites
+            .values()
+            .any(|i| i.room.as_deref().is_some_and(|r| same_room(r, &room)));
+        match self.held.get_mut(&folded) {
+            Some(hold) if shared || hold.accepted => hold.catalogue = false,
+            Some(_) => {
+                self.held.remove(&folded);
+            }
+            None => {}
+        }
+    }
+
+    /// The channel name held for catalogue room `uri`, if it holds one.
+    #[must_use]
+    pub fn catalogue_channel(&self, uri: &str) -> Option<&str> {
+        let folded = self.hold_of(uri)?;
+        let hold = &self.held[&folded];
+        hold.catalogue.then_some(hold.channel.as_str())
+    }
+
+    /// The room URI a held channel name stands for, whatever holds it.
+    #[must_use]
+    pub fn held_room(&self, channel: &str) -> Option<&str> {
+        self.held.get(&fold(channel)).map(|hold| hold.room.as_str())
+    }
+
+    /// Marks the name held for catalogue room `uri` as its room's while
+    /// the user joins it ([`Held::Joining`]), or, with `joining` false,
+    /// as the catalogue's again (the join failed).
+    pub fn joining_catalogue(&mut self, uri: &str, joining: bool) {
+        if let Some(folded) = self.hold_of(uri)
+            && let Some(hold) = self.held.get_mut(&folded)
+        {
+            hold.accepted = joining;
+        }
     }
 
     /// A channel name that no room shown has and nothing holds, for a room
@@ -1044,6 +1184,7 @@ impl Names {
                             channel: channel.clone(),
                             room: uri.to_owned(),
                             accepted: false,
+                            catalogue: false,
                         },
                     );
                     channel
@@ -1062,7 +1203,9 @@ impl Names {
     }
 
     /// What held channel name `channel` stands for, if it is held: a
-    /// pending invite to accept, or a room being joined.
+    /// pending invite to accept, a room being joined, or a catalogue room
+    /// to join. An invite comes first: accepting it is how JOIN of its
+    /// name always answered (decision mimid-1wgh.343 item 7).
     #[must_use]
     pub fn held(&self, channel: &str) -> Option<Held> {
         let hold = self.held.get(&fold(channel))?;
@@ -1071,8 +1214,13 @@ impl Names {
         }
         self.invites
             .iter()
-            .find(|(_, name)| name.room.as_deref() == Some(hold.room.as_str()))
+            .find(|(_, name)| {
+                name.room
+                    .as_deref()
+                    .is_some_and(|r| same_room(r, &hold.room))
+            })
             .map(|(number, _)| Held::Invite(*number))
+            .or_else(|| hold.catalogue.then(|| Held::Catalogue(hold.room.clone())))
     }
 
     /// Marks the name of pending invite `number`, if it holds one, as its
@@ -1091,8 +1239,8 @@ impl Names {
     }
 
     /// Forgets pending invite `number`, gone from the store, and gives up
-    /// its held name unless its room is being joined or another pending
-    /// invite to the room shares it.
+    /// its held name unless its room is being joined, another pending
+    /// invite to the room shares it, or the catalogue holds the room.
     pub fn forget_invite(&mut self, number: u64) {
         let Some(gone) = self.invites.remove(&number) else {
             return;
@@ -1107,6 +1255,7 @@ impl Names {
         if let Some(folded) = self.hold_of(&uri)
             && !shared
             && !self.held[&folded].accepted
+            && !self.held[&folded].catalogue
         {
             self.held.remove(&folded);
         }
@@ -1144,6 +1293,12 @@ pub fn second_direct(state: &State, key: &str) -> Option<String> {
     }
     let peer = room.direct_peer(&state.user)?;
     (state.direct_room(peer).map(String::as_str) != Some(key)).then(|| peer.to_owned())
+}
+
+/// Whether room URIs `a` and `b` name one room: equal as given, or in
+/// the normal form the catalogue keeps them in.
+fn same_room(a: &str, b: &str) -> bool {
+    a == b || room_uri(a).is_some_and(|a| room_uri(b).as_deref() == Some(a.as_str()))
 }
 
 /// Whether `room` is a call's own room: one carrying the call marker
@@ -2101,5 +2256,108 @@ mod tests {
         assert_eq!(again.nick("mimi://b.example/u/bob"), "bob-b");
         assert_eq!(again.nick("mimi://b.example/u/carol"), "carol-b-cms5");
         assert_eq!(state, after_first, "a restart writes nothing");
+    }
+
+    /// `uri` met in a message from bob, the message carrying `name` as
+    /// the room's name if given, at `at` seconds.
+    fn met(state: &mut State, uri: &str, name: Option<&str>, at: u64) {
+        state
+            .add_sighting(mimid_agent_store::catalogue::NewSighting {
+                uri: uri.to_owned(),
+                kind: mimid_agent_store::record::SightingKind::Message,
+                at,
+                by: Some("mimi://b.example/u/bob".to_owned()),
+                message: Some("M1".to_owned()),
+                name: name.map(str::to_owned),
+            })
+            .unwrap();
+    }
+
+    /// Oracle: docs/design/room-catalogue.md §6.1 "Names" and decision
+    /// mimid-1wgh.317: a catalogue room the user is not in holds a name
+    /// made by the rules a room's is, kept in its `ext["irc"]`, which
+    /// JOIN of it joins; the room takes it when it arrives and the
+    /// catalogue holds it again when the user leaves; a room forgotten
+    /// gives it up; an invite to the same room shares it and comes first
+    /// (decision mimid-1wgh.343 item 7); a restart reads it back.
+    #[test]
+    fn a_catalogue_room_holds_its_channel_name() {
+        const CLUB: &str = "mimi://b.example/r/club";
+        let mut state = State::new(ME);
+        // Bidi, zero-width and CR-LF in a name a peer sent: none of it is
+        // a channel character, so none reaches the name.
+        met(&mut state, CLUB, Some("Club\u{202e}\u{200b}\r\nHouse"), 10);
+        met(&mut state, "MIMI://B.Example/r/bare", None, 11);
+        let mut names = Names::new(ME);
+        names.load(&mut state);
+        assert_eq!(names.catalogue_channel(CLUB), Some("#ClubHouse"));
+        assert_eq!(
+            names.held("#clubhouse"),
+            Some(Held::Catalogue(CLUB.to_owned()))
+        );
+        assert_eq!(names.held_room("#clubhouse"), Some(CLUB));
+        // No name: the id part of the URI, the URI kept normalized.
+        assert_eq!(
+            names.catalogue_channel("mimi://b.example/r/bare"),
+            Some("#bare")
+        );
+        assert_eq!(
+            state.catalogue_entry(CLUB).unwrap().room.ext["irc"],
+            json!({"channel": "#ClubHouse"})
+        );
+        // Nothing else takes it: a room named the same gets the suffix.
+        let mut other = room("R9", "mimi://a.example/r/other", Some("ClubHouse"));
+        names.note_room_as(&mut other, None);
+        assert_ne!(names.channel("R9"), Some("#ClubHouse"));
+
+        // Joining: a second JOIN of the name waits; a failed join gives
+        // it back to the catalogue.
+        names.joining_catalogue(CLUB, true);
+        assert_eq!(names.held("#ClubHouse"), Some(Held::Joining));
+        names.joining_catalogue(CLUB, false);
+        assert_eq!(
+            names.held("#ClubHouse"),
+            Some(Held::Catalogue(CLUB.to_owned()))
+        );
+
+        // The room arrives and takes the name; the catalogue no longer
+        // holds it.
+        state.insert_room(room("R1", CLUB, Some("renamed")));
+        names.note_room(&mut state, "R1");
+        names.note_catalogue(&mut state, CLUB);
+        assert_eq!(names.channel("R1"), Some("#ClubHouse"));
+        assert_eq!(names.held("#ClubHouse"), None);
+        assert_eq!(names.catalogue_channel(CLUB), None);
+
+        // Left: the catalogue holds the same name again.
+        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.channel("R1"), None);
+        assert_eq!(
+            names.held("#ClubHouse"),
+            Some(Held::Catalogue(CLUB.to_owned()))
+        );
+
+        // An invite to the same room shares the hold and comes first;
+        // when it goes, the catalogue keeps the name.
+        let pending = invite(7, Some(CLUB), Some("whatever"));
+        assert_eq!(names.invite_channel(&pending), "#ClubHouse");
+        assert_eq!(names.held("#ClubHouse"), Some(Held::Invite(7)));
+        names.forget_invite(7);
+        assert_eq!(
+            names.held("#ClubHouse"),
+            Some(Held::Catalogue(CLUB.to_owned()))
+        );
+
+        // A restart reads the kept name back.
+        let mut again = Names::new(ME);
+        again.load(&mut state);
+        assert_eq!(again.catalogue_channel(CLUB), Some("#ClubHouse"));
+
+        // Forgotten: the name is free.
+        state.catalogue.forget(CLUB);
+        names.note_catalogue(&mut state, CLUB);
+        assert_eq!(names.held("#ClubHouse"), None);
+        assert_eq!(names.catalogue_channel(CLUB), None);
     }
 }

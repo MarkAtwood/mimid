@@ -227,3 +227,173 @@ fn the_system_chat_help_lists_what_it_takes() {
         assert!(!text.contains(gone), "{gone}: {text}");
     }
 }
+
+/// Oracle: decisions mimid-1wgh.319 and mimid-1wgh.328, the words of
+/// each command; mimid-1wgh.343 item 8, contradictory or unknown words
+/// give the usage line.
+#[test]
+fn the_catalogue_commands_parse() {
+    assert_eq!(parse("catalogue", &IRC), Command::Catalogue(None));
+    assert_eq!(
+        parse("Catalogue  club house ", &IRC),
+        Command::Catalogue(Some("club house"))
+    );
+    assert_eq!(
+        parse("lookup #c", &IRC),
+        Command::Lookup {
+            room: "#c",
+            again: false
+        }
+    );
+    assert_eq!(
+        parse("lookup 3 AGAIN", &IRC),
+        Command::Lookup {
+            room: "3",
+            again: true
+        }
+    );
+    for usage in ["lookup", "lookup #c now", "lookup #c again again"] {
+        assert_eq!(
+            parse(usage, &IRC),
+            Command::Usage(LOOKUP_USAGE.to_owned()),
+            "{usage}"
+        );
+    }
+    assert_eq!(
+        parse("join mimi://a.example/r/x", &IRC),
+        Command::Join("mimi://a.example/r/x")
+    );
+    assert_eq!(parse("join", &IRC), Command::Usage(JOIN_USAGE.to_owned()));
+    assert_eq!(
+        parse("join #a #b", &IRC),
+        Command::Usage(JOIN_USAGE.to_owned())
+    );
+    assert_eq!(parse("forget-room 2", &IRC), Command::ForgetRoom("2"));
+    assert_eq!(
+        parse("forget-room", &IRC),
+        Command::Usage(FORGET_ROOM_USAGE.to_owned())
+    );
+    let both = RoomAccess {
+        discoverable: true,
+        open_join: true,
+    };
+    assert_eq!(
+        parse("create #pub public", &IRC),
+        Command::Create {
+            name: "pub",
+            access: both
+        }
+    );
+    assert_eq!(
+        parse("create pub OPEN discoverable open", &IRC),
+        Command::Create {
+            name: "pub",
+            access: both
+        }
+    );
+    assert_eq!(
+        parse("create #quiet", &IRC),
+        Command::Create {
+            name: "quiet",
+            access: RoomAccess::default()
+        }
+    );
+    for usage in [
+        "create",
+        "create #",
+        "create #x loud",
+        "create #x discoverable private",
+        "create #x public invite",
+    ] {
+        assert_eq!(
+            parse(usage, &IRC),
+            Command::Usage(CREATE_USAGE.to_owned()),
+            "{usage}"
+        );
+    }
+    assert_eq!(
+        parse("access #c", &IRC),
+        Command::Access {
+            room: "#c",
+            discoverable: None,
+            open_join: None
+        }
+    );
+    assert_eq!(
+        parse("access #c PRIVATE invite", &IRC),
+        Command::Access {
+            room: "#c",
+            discoverable: Some(false),
+            open_join: Some(false)
+        }
+    );
+    assert_eq!(
+        parse("access 4 open", &IRC),
+        Command::Access {
+            room: "4",
+            discoverable: None,
+            open_join: Some(true)
+        }
+    );
+    for usage in ["access", "access #c public private", "access #c everyone"] {
+        assert_eq!(
+            parse(usage, &IRC),
+            Command::Usage(ACCESS_USAGE.to_owned()),
+            "{usage}"
+        );
+    }
+    // None of them is IRC's alone (decision mimid-1wgh.220).
+    for word in [
+        "catalogue",
+        "lookup",
+        "join",
+        "forget-room",
+        "create",
+        "access",
+    ] {
+        assert_eq!(irc_only(word), None, "{word}");
+    }
+}
+
+/// Oracle: decision mimid-1wgh.315's words for each way a room is met,
+/// and mimid-1wgh.343 item 3 for one the user asked about; the date is
+/// UTC (1 000 000 000 s is 2001-09-09T01:46:40Z).
+#[test]
+fn how_a_room_was_met_is_said_as_decided() {
+    use crate::record::{Sighting, SightingKind};
+    let sighting = |kind, by: Option<&str>| Sighting {
+        id: 0,
+        uri: "mimi://a.example/r/x".to_owned(),
+        kind,
+        at: 1_000_000_000,
+        by: by.map(str::to_owned),
+        message: None,
+        name: None,
+    };
+    let mut nick = |user: &str| format!("<{user}>");
+    let bob = Some("mimi://b.example/u/bob");
+    for (kind, by, said) in [
+        (
+            SightingKind::Message,
+            bob,
+            "link from <mimi://b.example/u/bob>",
+        ),
+        (
+            SightingKind::Declined,
+            bob,
+            "invite from <mimi://b.example/u/bob> declined",
+        ),
+        (SightingKind::Lapsed, bob, "invite lapsed"),
+        (SightingKind::Member, None, "was in it"),
+        (SightingKind::Directory, None, "listed by a.example"),
+        (SightingKind::Requested, None, "asked about"),
+    ] {
+        assert_eq!(
+            catalogue::how_met(&sighting(kind, by), &mut nick),
+            said,
+            "{kind:?}"
+        );
+    }
+    assert_eq!(catalogue::day(1_000_000_000), "2001-09-09");
+    assert_eq!(catalogue::day(0), "1970-01-01");
+}

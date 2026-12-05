@@ -1,0 +1,470 @@
+//! The room catalogue on IRC (docs/design/room-catalogue.md §6.1, §7;
+//! §8 "Front ends", IRC; bead mimid-7n7n.41.9): LIST shows the catalogue
+//! rooms the user is not in, marked, and asks no hub anything; JOIN of a
+//! catalogue room's name joins it at once; 324 shows `+s` and `+i` from
+//! the room's policy, MODE changes them in one Commit or answers 482,
+//! and every member's client sees the MODE line; the `*mimid` service's
+//! catalogue commands. alice of a.example hosts the rooms; bob of
+//! b.example meets them.
+//!
+//! Oracles: decisions mimid-1wgh.315 to .319, .324 and .328 for the
+//! words, numerics and modes; mimid-1wgh.343 for the readings they left
+//! open; what alice set when she made each room; the count of GroupInfo
+//! requests bob's agent sent (feature `fail-points`), which is how "no
+//! look-up" is shown rather than taken on the front end's word; and
+//! Modern's 322, 324, 473 and 482.
+//!
+//! Every wait is on a line from the server or on the change feed, never
+//! on a clock (bead mimid-67e0).
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::irc::Irc;
+use common::{ALICE, BOB_B, Running, config, two_providers, until_store};
+use mimid_agent::Config;
+use mimid_agent::config::IrcSetting;
+use mimid_agent_store::Store;
+use mimid_agent_store::action::RoomAccess;
+use mimid_agent_store::catalogue::NewSighting;
+use mimid_agent_store::record::{
+    CatalogueDetails, DetailsRecord, DetailsSource, RoomFacts, SightingKind,
+};
+use mimid_live::OpKind;
+
+/// alice's nick and hostmask, the same on every daemon: the nick is made
+/// from the user URI alone (§7.3).
+const ALICE_NICK: &str = "alice-a-cr3p";
+const ALICE_MASK: &str = "alice-a-cr3p!alice@a.example";
+
+/// A room no hub serves, whose details bob's catalogue is given by hand,
+/// with hostile text in them.
+const HOSTILE: &str = "mimi://c.example/r/hostile";
+
+/// `config` with `[irc]` on a free loopback port.
+fn with_irc(mut config: Config) -> Config {
+    config.irc = Some(IrcSetting {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..IrcSetting::default()
+    });
+    config
+}
+
+/// How many GroupInfo requests `store`'s agent has sent.
+fn group_info_requests(store: &Store) -> u64 {
+    store.provider().requests(OpKind::FetchGroupInfo)
+}
+
+/// Now, in seconds.
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Today, `YYYY-MM-DD`, as the markers say it.
+fn today() -> String {
+    mimid_agent_store::service::catalogue::day(now_s())
+}
+
+/// The 322s of a LIST, by channel: (count, topic). Every line of the
+/// answer is a 322 or the 323 that ends it, so no peer text split one.
+async fn list(irc: &mut Irc, line: &str) -> Vec<(String, String, String)> {
+    irc.send(line).await;
+    let lines = irc.sync().await;
+    assert_eq!(
+        lines.last().map(|m| m.command.as_str()),
+        Some("323"),
+        "{lines:#?}"
+    );
+    lines
+        .iter()
+        .filter(|m| m.command != "323")
+        .map(|m| {
+            assert_eq!(m.command, "322", "{}", m.raw);
+            assert_eq!(m.params.len(), 4, "{}", m.raw);
+            (
+                m.params[1].clone(),
+                m.params[2].clone(),
+                m.params[3].clone(),
+            )
+        })
+        .collect()
+}
+
+/// The text of the `*mimid` NOTICEs answering `command`.
+async fn service(irc: &mut Irc, command: &str) -> Vec<String> {
+    irc.send(&format!("PRIVMSG *mimid :{command}")).await;
+    irc.sync()
+        .await
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+        .map(|m| m.text().to_owned())
+        .collect()
+}
+
+/// The 322 of `channel` in `rows`.
+fn row<'a>(rows: &'a [(String, String, String)], channel: &str) -> &'a (String, String, String) {
+    rows.iter()
+        .find(|(c, _, _)| c == channel)
+        .unwrap_or_else(|| panic!("no 322 of {channel}: {rows:#?}"))
+}
+
+/// The number the `catalogue` answer `lines` gave the room shown as
+/// `label`.
+fn number(lines: &[String], label: &str) -> String {
+    lines
+        .iter()
+        .find(|l| l.contains(label))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{label} in {lines:#?}"))
+        .to_owned()
+}
+
+/// Waits for `mask`'s JOIN of `channel` and the burst after it.
+async fn joined(irc: &mut Irc, mask: &str, channel: &str) {
+    irc.until(&format!("{mask} JOIN {channel}"), |m| {
+        m.command == "JOIN" && m.source == mask && m.params[0] == channel
+    })
+    .await;
+    irc.until_command("366").await;
+}
+
+/// Waits for the MODE line of `channel` from `mask`; its modes.
+async fn mode_line(irc: &mut Irc, mask: &str, channel: &str) -> String {
+    let m = irc
+        .until(&format!("MODE {channel} from {mask}"), |m| {
+            m.command == "MODE" && m.source == mask && m.params[0] == channel
+        })
+        .await;
+    m.params[1..].join(" ")
+}
+
+/// The 324 of `channel`'s modes.
+async fn modes(irc: &mut Irc, channel: &str) -> String {
+    irc.send(&format!("MODE {channel}")).await;
+    let answer = irc.until_command("324").await;
+    assert_eq!(answer.params[1], channel, "{}", answer.raw);
+    answer.params[2].clone()
+}
+
+/// The whole of §8 "Front ends", IRC, in one scenario across two
+/// providers: LIST and `catalogue` from what is stored, hostile text
+/// included; `lookup` once with its warning, refused and not asked again;
+/// JOIN of a catalogue name, refused and accepted; MODE as a member and
+/// as the admin, seen by both; `create ... public`, `access`,
+/// `forget-room` by number and `join` by URI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_catalogue_on_irc_across_two_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&with_irc(config(&a, ALICE, dir.path(), "any"))).await;
+    let bob = Running::start(&with_irc(config(&b, BOB_B, dir.path(), "any"))).await;
+
+    // alice's rooms: one open and not discoverable, one neither.
+    let open = alice
+        .store
+        .create_room_with(
+            alice.store.new_key(),
+            "Openhouse",
+            RoomAccess {
+                discoverable: false,
+                open_join: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    alice
+        .store
+        .set_subject(&open.key, "drop in any time")
+        .await
+        .unwrap();
+    let shut = alice
+        .store
+        .create_room_with(alice.store.new_key(), "Shut", RoomAccess::default(), &[])
+        .await
+        .unwrap();
+
+    // bob was shown both in a message from alice; and declined an invite
+    // to a third, whose details carry hostile text.
+    for (uri, name) in [(&open.uri, "Openhouse"), (&shut.uri, "Shut")] {
+        bob.store
+            .record_sighting(NewSighting {
+                uri: uri.clone(),
+                kind: SightingKind::Message,
+                at: now_s(),
+                by: Some(ALICE.to_owned()),
+                message: Some("M-test".to_owned()),
+                name: Some(name.to_owned()),
+            })
+            .unwrap();
+    }
+    bob.store
+        .record_sighting(NewSighting {
+            uri: HOSTILE.to_owned(),
+            kind: SightingKind::Declined,
+            at: now_s(),
+            by: Some(ALICE.to_owned()),
+            message: None,
+            name: Some("x\u{202e}\r\n:evil PRIVMSG".to_owned()),
+        })
+        .unwrap();
+    bob.store
+        .record_catalogue_details(CatalogueDetails {
+            uri: HOSTILE.to_owned(),
+            epoch: 3,
+            fetched_at: now_s(),
+            source: DetailsSource::Fetched,
+            record: DetailsRecord::Room(RoomFacts {
+                room_name: Some("Hostile\u{200b}Room\r\n".to_owned()),
+                room_subject: Some("line one\r\nQUIT :gone\0 \u{202e}txt.exe\u{200b}".to_owned()),
+                users: 4,
+                leaves: 4,
+                ..RoomFacts::default()
+            }),
+        })
+        .unwrap();
+    bob.store.save().await.unwrap();
+
+    let (mut irc, burst) = Irc::register(bob.irc.unwrap(), &bob.token(), "bob", &[]).await;
+    let bob_nick = burst.iter().find(|m| m.command == "001").unwrap().params[0].clone();
+    let bob_mask = format!("{bob_nick}!bob@b.example");
+    let asked = group_info_requests(&bob.store);
+
+    // LIST: no joined channel, then the three, marked; nothing asked.
+    let rows = list(&mut irc, "LIST").await;
+    let date = today();
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+    assert_eq!(
+        row(&rows, "#Openhouse"),
+        &(
+            "#Openhouse".to_owned(),
+            "0".to_owned(),
+            format!(
+                "[not joined; link from {ALICE_NICK} {date}] (no details; /msg *mimid lookup \
+                 #Openhouse)"
+            )
+        )
+    );
+    assert_eq!(row(&rows, "#Shut").1, "0");
+    // Hostile text: one 322, CR and LF spaces, NUL gone, bidi and
+    // zero-width kept for the client to render (AGENTS.md); the channel
+    // name has only channel characters.
+    let (_, count, topic) = row(&rows, "#HostileRoom");
+    assert_eq!(count, "4");
+    assert!(
+        topic.starts_with(&format!(
+            "[not joined; invite from {ALICE_NICK} declined {date}; private] line one  QUIT :gone"
+        )),
+        "{topic:?}"
+    );
+    assert!(
+        topic.contains('\u{202e}') && !topic.contains('\0'),
+        "{topic:?}"
+    );
+    let rows = list(&mut irc, "LIST #openhouse,#Shut").await;
+    let mut channels: Vec<&str> = rows.iter().map(|(c, _, _)| c.as_str()).collect();
+    channels.sort_unstable();
+    assert_eq!(channels, ["#Openhouse", "#Shut"]);
+
+    // The listing, numbered; the hostile subject escaped.
+    let lines = service(&mut irc, "catalogue").await;
+    assert_eq!(group_info_requests(&bob.store), asked, "no look-up yet");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&format!("#Openhouse {}", open.uri))
+                && l.contains(&format!("link from {ALICE_NICK} {date}; no details"))),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(r#""line one\r\nQUIT :gone\0 \u{202e}txt.exe\u{200b}""#)),
+        "{lines:#?}"
+    );
+    let filtered = service(&mut irc, "catalogue HOUSE").await;
+    assert_eq!(filtered.len(), 1, "{filtered:#?}");
+
+    // lookup by number: the warning first, once per connection.
+    let n = number(&lines, "#Openhouse");
+    let said = service(&mut irc, &format!("lookup {n}")).await;
+    assert_eq!(group_info_requests(&bob.store), asked + 1);
+    assert_eq!(
+        said,
+        [
+            mimid_agent_store::service::catalogue::LOOKUP_WARNING.to_owned(),
+            format!(
+                "#Openhouse {}: \"Openhouse\", 1 user(s), private, open, as of {date}",
+                open.uri
+            ),
+            "    \"drop in any time\"".to_owned(),
+        ]
+    );
+    let rows = list(&mut irc, "LIST #Openhouse").await;
+    assert_eq!(
+        rows,
+        [(
+            "#Openhouse".to_owned(),
+            "1".to_owned(),
+            format!("[not joined; link from {ALICE_NICK} {date}; private] drop in any time")
+        )]
+    );
+    let said = service(&mut irc, "lookup #Shut").await;
+    assert_eq!(
+        said,
+        [format!(
+            "#Shut {}: closed when looked up on {date} (notAuthorized)",
+            shut.uri
+        )]
+    );
+    let said = service(&mut irc, "lookup #Shut").await;
+    assert!(
+        said[0].contains("was closed when last looked up"),
+        "{said:#?}"
+    );
+    assert_eq!(
+        group_info_requests(&bob.store),
+        asked + 2,
+        "not asked again"
+    );
+    let rows = list(&mut irc, "LIST #Shut").await;
+    assert_eq!(
+        rows[0].2,
+        format!("[not joined; link from {ALICE_NICK} {date}] (closed as of {date})")
+    );
+
+    // JOIN of a closed catalogue room: 473, nothing joined.
+    irc.send("JOIN #Shut").await;
+    let refused = irc.until_command("473").await;
+    assert_eq!(refused.params[1], "#Shut", "{}", refused.raw);
+    // JOIN of the open one joins at once, and says what that revealed.
+    irc.send("JOIN #Openhouse").await;
+    let notice = irc
+        .until("the join's NOTICE", |m| {
+            m.command == "NOTICE" && m.text().starts_with("mimid: joining")
+        })
+        .await;
+    assert!(
+        notice
+            .text()
+            .contains("its members, its hub and your provider"),
+        "{}",
+        notice.raw
+    );
+    joined(&mut irc, &bob_mask, "#Openhouse").await;
+    let rows = list(&mut irc, "LIST").await;
+    assert_eq!(row(&rows, "#Openhouse").1, "2", "now a joined channel");
+    assert!(!row(&rows, "#Openhouse").2.starts_with("[not joined"));
+
+    // 324 from the policy; a member may not change it.
+    assert_eq!(modes(&mut irc, "#Openhouse").await, "+nst");
+    irc.send("MODE #Openhouse -s").await;
+    let denied = irc.until_command("482").await;
+    assert_eq!(denied.params[1], "#Openhouse");
+    assert!(
+        denied.text().contains("canChangeRoomMembershipStyle"),
+        "{}",
+        denied.raw
+    );
+
+    // The admin, on her own IRC client: one MODE line is one Commit,
+    // and both members' clients see it from her.
+    until_store("bob in alice's record of Openhouse", &alice.store, |s| {
+        s.state()
+            .rooms
+            .get(&open.key)
+            .is_some_and(|r| r.participants.iter().any(|p| p.user == BOB_B))
+    })
+    .await;
+    let (mut hers, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &[]).await;
+    let epoch = alice.store.agent().lock().await.epoch(&open.uri).unwrap();
+    hers.send("MODE #Openhouse -s+i").await;
+    assert_eq!(mode_line(&mut hers, ALICE_MASK, "#Openhouse").await, "+i-s");
+    assert_eq!(mode_line(&mut irc, ALICE_MASK, "#Openhouse").await, "+i-s");
+    assert_eq!(
+        alice.store.agent().lock().await.epoch(&open.uri).unwrap(),
+        epoch + 1,
+        "one Commit"
+    );
+    assert_eq!(modes(&mut hers, "#Openhouse").await, "+int");
+
+    // create ... public, then access shown and changed.
+    let said = service(&mut irc, "create #pub public").await;
+    assert!(said[0].starts_with("hosted \"pub\" at "), "{said:#?}");
+    joined(&mut irc, &bob_mask, "#pub").await;
+    assert_eq!(modes(&mut irc, "#pub").await, "+nt");
+    let said = service(&mut irc, "access #pub").await;
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(
+        said[0].starts_with("#pub mimi://b.example/r/")
+            && said[0]
+                .ends_with(": discoverable, open (anyone with its URI may join); as it was made"),
+        "{said:#?}"
+    );
+    let said = service(&mut irc, "access #pub private invite").await;
+    assert!(
+        said[0].ends_with("is now private (not discoverable), invite only; every member sees it at their next sync"),
+        "{said:#?}"
+    );
+    assert_eq!(mode_line(&mut irc, &bob_mask, "#pub").await, "+is");
+
+    // forget-room by the number catalogue printed.
+    let lines = service(&mut irc, "catalogue").await;
+    let n = number(&lines, "#Shut");
+    let said = service(&mut irc, &format!("forget-room {n}")).await;
+    assert_eq!(said.len(), 1, "{said:#?}");
+    assert!(
+        said[0].starts_with(&format!("forgot {}", shut.uri)),
+        "{said:#?}"
+    );
+    let rows = list(&mut irc, "LIST").await;
+    assert!(!rows.iter().any(|(c, _, _)| c == "#Shut"), "{rows:#?}");
+
+    // join by a room URI the catalogue does not hold.
+    let drop_in = alice
+        .store
+        .create_room_with(
+            alice.store.new_key(),
+            "Drop",
+            RoomAccess {
+                discoverable: false,
+                open_join: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let said = service(&mut irc, &format!("join {}", drop_in.uri)).await;
+    assert_eq!(
+        said,
+        [format!(
+            "joining {}: its members, its hub and your provider now see that you joined; the \
+             room follows at the next sync",
+            drop_in.uri
+        )]
+    );
+    let join = irc
+        .until("the JOIN of alice's third room", |m| {
+            m.command == "JOIN"
+                && m.source == bob_mask
+                && !["#Openhouse", "#pub"].contains(&m.params[0].as_str())
+        })
+        .await;
+    until_store("bob in Drop", &alice.store, |s| {
+        s.state()
+            .rooms
+            .get(&drop_in.key)
+            .is_some_and(|r| r.participants.iter().any(|p| p.user == BOB_B))
+    })
+    .await;
+    assert!(join.params[0].starts_with('#'), "{}", join.raw);
+
+    drop(hers);
+    drop(irc);
+    bob.stop().await;
+    alice.stop().await;
+}

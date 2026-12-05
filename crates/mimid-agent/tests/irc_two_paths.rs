@@ -448,6 +448,39 @@ async fn what_the_socket_does_not_carry_is_answered() {
         "the nick was turned into the URI before it was sent: {said:#?}"
     );
 
+    // The room catalogue's commands run at the agent, a channel of a room
+    // shown here sent as its URI (decision mimid-1wgh.343 item 10); a
+    // MODE of a room's access has no request over the socket yet (bead
+    // mimid-7n7n.41.12) and says so.
+    irc.send("PRIVMSG *mimid :catalogue").await;
+    irc.send("PRIVMSG *mimid :access #calls").await;
+    irc.send("MODE #calls -s").await;
+    let lines = irc.sync().await;
+    let said: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+        .map(Msg::text)
+        .collect();
+    assert_eq!(said.len(), 2, "{lines:#?}");
+    assert!(said[0].starts_with("the catalogue is empty"), "{said:#?}");
+    assert!(
+        said[1].starts_with("mimi://a.example/r/")
+            && said[1].ends_with(": private (not discoverable), invite only; as it was made"),
+        "{said:#?}"
+    );
+    let refused: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "NOTICE" && !m.source.starts_with("*mimid!"))
+        .map(Msg::text)
+        .collect();
+    assert!(
+        refused.iter().any(
+            |l| l.starts_with("mimid: the modes of #calls were not changed:")
+                && l.contains("no request over the front-end socket")
+        ),
+        "{lines:#?}"
+    );
+
     drop(irc);
     remote.stop().await;
     alice.stop().await;
