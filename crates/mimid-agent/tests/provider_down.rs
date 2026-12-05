@@ -995,23 +995,7 @@ async fn a_refused_take_back_of_a_reaction_read_back_late_leaves_one_reaction() 
     assert_eq!(liked_before.len(), 1, "{liked_before:#?}");
     assert_eq!(liked_before[0].key, liked, "{liked_before:#?}");
 
-    // The provider goes, and the agent's stream has seen it go; no sync
-    // runs, as one is what reconnects.
-    let provider = alice.store.provider();
-    let from = provider.reconnections(0).await.len();
-    a.push.refuse(true);
-    a.push.cut();
-    let mut count = from + 1;
-    loop {
-        let steps = provider.reconnections(count).await;
-        if steps[from..]
-            .iter()
-            .any(|step| matches!(step, Reconnection::Lost { .. }))
-        {
-            break;
-        }
-        count = steps.len() + 1;
-    }
+    provider_lost(&a, &alice).await;
     let (_, outcome) = alice
         .store
         .unreact(&key, &liked)
@@ -1028,6 +1012,226 @@ async fn a_refused_take_back_of_a_reaction_read_back_late_leaves_one_reaction() 
     let liked_after = alice.store.state().messages[&key].reactions.clone();
     assert_eq!(liked_after, liked_before);
     assert!(alice.store.state().queued_changes.is_empty());
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Cuts every connection to `server` and refuses new ones, and waits
+/// until `alice`'s agent's stream has seen its connection lost. No sync
+/// of hers runs for it, as one is what reconnects, so a sync she holds
+/// off stays held off.
+async fn provider_lost(server: &Server, alice: &Running) {
+    let provider = alice.store.provider();
+    let from = provider.reconnections(0).await.len();
+    server.push.refuse(true);
+    server.push.cut();
+    let mut count = from + 1;
+    loop {
+        let steps = provider.reconnections(count).await;
+        if steps[from..]
+            .iter()
+            .any(|step| matches!(step, Reconnection::Lost { .. }))
+        {
+            break;
+        }
+        count = steps.len() + 1;
+    }
+}
+
+/// The texts of the messages [`changes_read_back_late`] makes, in the
+/// order of its keys.
+const LATE: [&str; 4] = [
+    "late, to edit",
+    "late, to retract",
+    "late, to react to",
+    "late, liked, to retract",
+];
+
+/// The order of bead mimid-fl60, for each queued change of a message
+/// that has an undo: alice's syncs are held while she sends the four
+/// messages of [`LATE`] and likes the last (all accepted, and read by
+/// bob), and stay held, so no sync of hers reads the agent's
+/// `Event::Sent` for any of them, while the provider is cut and she
+/// edits the first, retracts the second, reacts to the third and
+/// retracts the fourth, all queued. Then her syncs are let go. Returns
+/// the messages' keys and the reactions the fourth held before its
+/// retraction.
+async fn changes_read_back_late(
+    a: &Server,
+    alice: &Running,
+    bob: &Running,
+    chat_a: &str,
+) -> (Vec<String>, Vec<mimid_agent_store::record::Reaction>) {
+    let held = alice.store.hold_syncs().await;
+    let options = SendOptions::new();
+    let mut keys = Vec::new();
+    for text in LATE {
+        let key = alice.store.new_key();
+        alice
+            .store
+            .send_message(key.clone(), chat_a, text, &[], &options)
+            .await
+            .unwrap();
+        keys.push(key);
+    }
+    alice
+        .store
+        .react(alice.store.new_key(), &keys[3], None, "👍")
+        .await
+        .unwrap();
+    until_store(
+        "bob to have the messages and the reaction",
+        &bob.store,
+        |s| {
+            LATE[..3].iter().all(|t| !records(s, t).is_empty())
+                && records(s, LATE[3])
+                    .first()
+                    .is_some_and(|m| m.reactions.len() == 1)
+        },
+    )
+    .await;
+    let liked_before = alice.store.state().messages[&keys[3]].reactions.clone();
+    assert_eq!(liked_before.len(), 1, "{liked_before:#?}");
+
+    provider_lost(a, alice).await;
+    let queued = [
+        alice
+            .store
+            .edit(&keys[0], "late, edited", BodyType::Plain)
+            .await
+            .expect("a queued edit is not an error")
+            .1,
+        alice
+            .store
+            .retract(&keys[1])
+            .await
+            .expect("a queued retraction is not an error")
+            .1,
+        alice
+            .store
+            .react(alice.store.new_key(), &keys[2], None, "🎉")
+            .await
+            .expect("a queued reaction is not an error")
+            .1,
+        alice
+            .store
+            .retract(&keys[3])
+            .await
+            .expect("a queued retraction is not an error")
+            .1,
+    ];
+    assert_eq!(queued, [Outcome::Queued; 4]);
+    drop(held);
+    (keys, liked_before)
+}
+
+/// Regression test for bead mimid-fl60: the order of
+/// [`changes_read_back_late`], each change refused by bob's hub when the
+/// agent sends it again. Each undo leaves one record of its message as
+/// it was before the change, with the reactions it had, and no copy the
+/// late `Event::Sent` added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_changes_refused_after_a_late_read_back_are_undone_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let (keys, liked_before) = changes_read_back_late(&a, &alice, &bob, &chat_a).await;
+
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_store("the four refusals told", &alice.store, |s| {
+        notices(s, REFUSED) == 4
+    })
+    .await;
+    for (key, text) in keys.iter().zip(LATE) {
+        let all = records(&alice.store, text);
+        assert_eq!(all.len(), 1, "{all:#?}");
+        let record = &all[0];
+        assert_eq!(&record.key, key, "{record:#?}");
+        assert_eq!(record.deleted, None, "{record:#?}");
+        assert!(record.aliases.is_empty(), "{record:#?}");
+        assert!(record.edit_history.is_empty(), "{record:#?}");
+        assert_eq!(record.edited_at, None, "{record:#?}");
+    }
+    {
+        let state = alice.store.state();
+        assert!(state.messages[&keys[2]].reactions.is_empty());
+        assert_eq!(state.messages[&keys[3]].reactions, liked_before);
+        assert!(state.queued_changes.is_empty());
+    }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Bead mimid-fl60: the order of [`changes_read_back_late`], each change
+/// taken by the hub. alice's records end as bob's: the late
+/// `Event::Sent` of a message or of its reaction brings back nothing a
+/// change took, so the retracted message that held a reaction holds
+/// none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_changes_taken_after_a_late_read_back_are_applied_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (_, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let (keys, _) = changes_read_back_late(&a, &alice, &bob, &chat_a).await;
+
+    a.push.refuse(false);
+    alice.store.sync_wanted().notify_one();
+    until_store("the queued changes answered", &alice.store, |s| {
+        s.state().queued_changes.is_empty()
+    })
+    .await;
+    let after = "sent after the late read-back";
+    alice
+        .store
+        .send_message(
+            alice.store.new_key(),
+            &chat_a,
+            after,
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    until_store("bob to receive the later message", &bob.store, |s| {
+        !records(s, after).is_empty()
+    })
+    .await;
+    for key in &keys {
+        let (mine, theirs) = both_of(&alice, &bob, key);
+        let theirs = theirs.expect("bob has the message");
+        assert_eq!(mine.body, theirs.body, "{mine:#?} {theirs:#?}");
+        assert_eq!(
+            mine.deleted.is_some(),
+            theirs.deleted.is_some(),
+            "{mine:#?} {theirs:#?}"
+        );
+        assert_eq!(mine.aliases, theirs.aliases, "{mine:#?} {theirs:#?}");
+        assert_eq!(
+            mine.edit_history.len(),
+            theirs.edit_history.len(),
+            "{mine:#?} {theirs:#?}"
+        );
+        assert_eq!(
+            mine.reactions.len(),
+            theirs.reactions.len(),
+            "{mine:#?} {theirs:#?}"
+        );
+    }
+    for text in ["late, edited", LATE[2]] {
+        let all = records(&alice.store, text);
+        assert_eq!(all.len(), 1, "{all:#?}");
+    }
+    {
+        let state = alice.store.state();
+        assert_eq!(state.messages[&keys[2]].reactions.len(), 1);
+        assert!(state.messages[&keys[3]].reactions.is_empty());
+    }
 
     alice.stop().await;
     bob.stop().await;
@@ -1051,6 +1255,21 @@ fn role_of(store: &Store, chat: &str, user: &str) -> Option<u32> {
 /// not as a ban mirrored from the room without them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_queued_unban_the_hub_refuses_keeps_its_reason() {
+    queued_unban_refused(false).await;
+}
+
+/// Bead mimid-fl60: as [`a_queued_unban_the_hub_refuses_keeps_its_reason`],
+/// with alice's syncs held from before her ban until her unban is
+/// queued, so the sync that reads the ban back comes after the unban took
+/// its record. One ban record comes back, hers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_unban_refused_after_the_ban_is_read_back_late_keeps_its_reason() {
+    queued_unban_refused(true).await;
+}
+
+/// The two unban tests above; with `late`, alice's syncs are held from
+/// before her ban until her unban is queued.
+async fn queued_unban_refused(late: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (a, b) = two_providers(dir.path(), &[ALICE, CAROL], &[BOB_B]).await;
     let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
@@ -1070,6 +1289,11 @@ async fn a_queued_unban_the_hub_refuses_keeps_its_reason() {
         role_of(s, &chat_a, ALICE) != member
     })
     .await;
+    let held = if late {
+        Some(alice.store.hold_syncs().await)
+    } else {
+        None
+    };
     let (ban, _) = alice
         .store
         .ban(
@@ -1086,18 +1310,25 @@ async fn a_queued_unban_the_hub_refuses_keeps_its_reason() {
     })
     .await;
 
-    provider_down(&a).await;
-    let lifted = alice
+    if late {
+        provider_lost(&a, &alice).await;
+    } else {
+        provider_down(&a).await;
+    }
+    let (_, outcome) = alice
         .store
         .unban(&ban.key)
         .await
-        .expect("a queued unban is not an error");
-    assert!(lifted.is_some());
+        .expect("a queued unban is not an error")
+        .expect("the ban's record");
+    assert_eq!(outcome, Outcome::Queued);
     assert!(!alice.store.state().bans.contains_key(&ban.key));
+    drop(held);
 
     refuse_on_resend(&a, &alice, &bob, &chat_b).await;
     until_store("the ban back", &alice.store, |s| {
-        s.state().bans.values().any(|b| b.user == CAROL)
+        let state = s.state();
+        state.lifted_bans.is_empty() && state.bans.values().any(|b| b.user == CAROL)
     })
     .await;
     let bans: Vec<_> = alice.store.state().bans.values().cloned().collect();

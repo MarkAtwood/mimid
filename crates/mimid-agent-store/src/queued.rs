@@ -11,12 +11,16 @@
 //! that says so ([`crate::notice::change_refused_notice`]). Front ends
 //! see the undoing as any other change of the record.
 //!
-//! A take-back of a reaction can be queued before the sync has read the
-//! agent's `Event::Sent` for the reaction itself. That sync does not add
-//! the reaction again while the take-back is queued
-//! ([`State::take_back_queued`]): the undo restores it under the key the
-//! user gave it, and a copy under the key the sync derives would make it
-//! two (bead mimid-oxwl).
+//! A take-back of a reaction, or a retraction of the message it is on,
+//! can be queued before the sync has read the agent's `Event::Sent` for
+//! the reaction itself. That sync does not add the reaction again while
+//! the change is queued ([`State::reactions_kept_for_undo`]): if the hub
+//! takes the change, the reaction stays gone, as it is for the peers; if
+//! it refuses, the undo restores it under the key the user gave it, and
+//! a copy under the key the sync derives would make it two (beads
+//! mimid-oxwl, mimid-fl60). An edit, a reaction and a retraction of a
+//! message whose own `Event::Sent` is read late need no such check: the
+//! record keeps its index entry, so that sync only settles it.
 //!
 //! An unban queued so removes the ban record at once. Its record is kept
 //! here too ([`crate::State::lifted_bans`]): if the room still holds the
@@ -192,14 +196,20 @@ impl State {
         self.queued_changes.push(change);
     }
 
-    /// Whether the take-back of the reaction message `id` is queued: the
-    /// reactions it took are kept for its undo, so the sync that reads
-    /// `id` itself afterwards must not add them again under other keys.
+    /// Whether a queued change took reactions of the reaction message
+    /// `id` off their message and keeps them for its undo: a take-back of
+    /// them, or a retraction of the message they are on. The sync that
+    /// reads `id` itself afterwards must not add them again under other
+    /// keys.
     #[must_use]
-    pub fn take_back_queued(&self, id: &MessageId) -> bool {
-        self.queued_changes.iter().any(|q| match &q.undo {
-            Undo::Unreaction { reactions } => reactions.iter().any(|r| r.mimi_id.0 == id.0),
-            _ => false,
+    pub fn reactions_kept_for_undo(&self, id: &MessageId) -> bool {
+        self.queued_changes.iter().any(|q| {
+            let kept = match &q.undo {
+                Undo::Unreaction { reactions } => reactions.as_slice(),
+                Undo::Retraction { before } => before.reactions.as_slice(),
+                Undo::Edit { .. } | Undo::Reaction => &[],
+            };
+            kept.iter().any(|r| r.mimi_id.0 == id.0)
         })
     }
 

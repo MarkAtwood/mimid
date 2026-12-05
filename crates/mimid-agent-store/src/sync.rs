@@ -1804,13 +1804,13 @@ impl Store {
                 }
                 return;
             }
-            // A reaction of this device's whose take-back is queued: the
-            // user took it back before this sync read it, so it does not
-            // come back now; if the hub refuses the take-back, the undo
-            // restores it under its key (bead mimid-oxwl).
+            // A reaction of this device's that a queued take-back or
+            // retraction took before this sync read it does not come back
+            // now; if the hub refuses the change, its undo restores it
+            // under its key (crate::queued; beads mimid-oxwl, mimid-fl60).
             if state.reaction_of_ref(&room, &reference).is_some()
                 || state.is_deleted(&room, &reference)
-                || (sent_here && state.take_back_queued(&received.message_id))
+                || (sent_here && state.reactions_kept_for_undo(&received.message_id))
             {
                 return;
             }
