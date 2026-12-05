@@ -1,0 +1,13 @@
+{
+  "id": "mimid-awnp",
+  "title": "Hang: didwebvh_log a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file",
+  "description": "crates/mimid-agent/tests/didwebvh_log.rs: a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file hung for over 23 minutes in a full workspace run (cargo test --workspace --all-features, 2026-12-05, worktree of bead mimid-5g13, whose change touched only crates/mimid-server/tests/mtls_binaries.rs). Load average was 0.5, so not starvation: all 29 threads parked in futex/epoll, the test binary holding a.example, d1, d2 and bob SQLite files and four inotify fds. Killed with SIGTERM; no output from the test beyond the 60 s notice. A wait with no deadline (mimid-67e0) waiting on an event that never came; find which.",
+  "notes": "Passed 3 of 3 alone afterwards (about 1 s each).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T22:56:58.231794047Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T23:02:48.56972523Z"
+}
