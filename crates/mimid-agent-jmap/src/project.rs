@@ -742,62 +742,41 @@ impl JmapExt {
     }
 
     /// Writes into ChatContact `id`, now `contact`, the [`CONTACT_PROJECTED`]
-    /// properties and `verified` of `projected` that differ.
+    /// properties and `verified` of `projected` that differ, as one patch.
     ///
-    /// crate-jmap's `MemoryBackend` holds every `ChatContact` update to
-    /// draft-atwood-jmap-chat-00 §Verifying a Contact, its own included:
-    /// a `verified: true` needs the stored `comparisonCode` echoed, and
-    /// `verified` either way moves its devices' `trust` by the backend's
-    /// own model, after which any update recomputes the summary from
-    /// them. So the record's properties go first, then `verified` with
-    /// the echo of the code just written, then the record's `trust` and
-    /// `devices` again over whatever the backend made of them. The
-    /// backend's summary agrees with [`crate::trust::summary`] wherever
-    /// it gives one, so the last write stands.
+    /// crate-jmap's `MemoryBackend` holds to draft-atwood-jmap-chat-00
+    /// §Verifying a Contact only the owner's verification patches, those
+    /// naming `verified` and no server-set trust property; one naming
+    /// `trust` is the backend's own write of what its end-to-end layer
+    /// computed and is stored as given. A change of `verified` therefore
+    /// carries the record's `trust` with it, whether or not that changed,
+    /// so that the backend records the store's view rather than
+    /// recomputing its own (bead mimid-1wgh.291).
     async fn write_contact(
         &self,
         id: &Id,
         contact: &ChatContact,
         projected: &Value,
     ) -> Result<(), SyncError> {
-        let update = |patch: Map<String, Value>| async move {
-            self.inner
-                .update_object::<ChatContact>(
-                    &self.account,
-                    &self.account,
-                    id,
-                    from_json(Value::Object(patch))?,
-                )
-                .await
-                .map_err(SyncError::from)
-        };
-        let patch = patch_of(&to_json(contact)?, projected, &CONTACT_PROJECTED);
-        if !patch.is_empty() {
-            update(patch).await?;
-        }
+        let mut patch = patch_of(&to_json(contact)?, projected, &CONTACT_PROJECTED);
         let verified = projected.get("verified").cloned().unwrap_or(json!(false));
-        if contact.verified == (verified == json!(true)) {
+        if contact.verified != (verified == json!(true)) {
+            patch.insert("verified".to_owned(), verified);
+            let trust = projected.get("trust").cloned().unwrap_or(Value::Null);
+            patch.insert("trust".to_owned(), trust);
+        }
+        if patch.is_empty() {
             return Ok(());
         }
-        let Some(now) = self.stored::<ChatContact>(id).await? else {
-            return Ok(());
-        };
-        let mut patch = Map::new();
-        if verified == json!(true) {
-            patch.insert(
-                "verifiedComparisonCode".to_owned(),
-                json!(now.comparison_code),
-            );
-        }
-        patch.insert("verified".to_owned(), verified);
-        update(patch).await?;
-        let Some(now) = self.stored::<ChatContact>(id).await? else {
-            return Ok(());
-        };
-        let patch = patch_of(&to_json(&now)?, projected, &["trust", "devices"]);
-        if !patch.is_empty() {
-            update(patch).await?;
-        }
+        self.inner
+            .update_object::<ChatContact>(
+                &self.account,
+                &self.account,
+                id,
+                from_json(Value::Object(patch))?,
+            )
+            .await
+            .map_err(SyncError::from)?;
         Ok(())
     }
 
