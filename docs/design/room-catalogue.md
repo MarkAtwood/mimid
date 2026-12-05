@@ -1,8 +1,8 @@
 # The room catalogue: every room the user has met, served without leaking
 
 Design note, 2026-12-04, for bead mimid-7n7n.41. Partly built: plan
-steps 1 to 4 (§9; the recognizer, §3.2; the tables, §4; the sources,
-§3.1 to §3.3). Mark
+steps 1 to 5 (§9; the recognizer, §3.2; the tables, §4; the sources,
+§3.1 to §3.3; the look-up, §5). Mark
 approved the plan on 2026-12-04 with his answers to eight questions
 (the bead's notes, Q1 to Q8), which this revision applies: only an
 explicit request looks a room up (Q2), JOIN of a catalogued channel
@@ -488,6 +488,25 @@ previews ("a desirable feature, but a potential privacy concern").
 5. **The user is told before the first look-up** what it reveals, once
    per front-end connection (IRC: a NOTICE; JMAP: the system Chat's
    answer).
+
+**As built** (plan step 5, bead mimid-7n7n.41.5): `Store::lookup_room(uri,
+again)` (mimid-agent-store `catalogue::lookup`) applies rules 3 and 4
+and keeps the answer as the room's details row, source `Fetched`;
+nothing else in the store calls it, and rule 5 is the front ends'.
+`Agent::room_details` (mimid-agent-core `lookup`) sends the request
+with a fresh signature key and believes the answer only after the
+response's signature and room, then the GroupInfo's signature against
+its tree and the tree hash against the GroupContext
+(`mimi_mls::Member::inspect_group_info`, which builds the group in a
+throwaway store and joins nothing), the hub as one of the group's
+external senders, and `room_metadata` naming the room. The four
+components are read through mimi-protocol's and mimi-room-policy's
+codecs, each capped at `MAX_LOOKUP_COMPONENT_LEN` (1 MiB); one too long
+or malformed fails the look-up and keeps nothing. Only a room the
+catalogue holds can be looked up. Which provider errors count as
+refusals, and those readings, are decision mimid-1wgh.337. The GroupInfo
+request, its answer's checks and decryption are one function that
+`join_external` and `fetch_tree` share with it.
 
 ### 5.2 What a look-up reveals, and to whom
 
