@@ -805,6 +805,8 @@ pub struct Client {
     pub account: String,
     api_url: String,
     event_source_url: String,
+    /// What [`Client::call`] names in `using` beside core and chat.
+    using: Vec<&'static str>,
 }
 
 impl Client {
@@ -830,7 +832,16 @@ impl Client {
             token: token.to_owned(),
             session,
             account,
+            using: Vec::new(),
         }
+    }
+
+    /// This client with `capabilities` named in the `using` of every
+    /// [`Client::call`] as well, as a client that supports them would.
+    #[must_use]
+    pub fn using(mut self, capabilities: &[&'static str]) -> Self {
+        self.using.extend_from_slice(capabilities);
+        self
     }
 
     /// POSTs `body` to the API with this client's token; the status and
@@ -860,6 +871,7 @@ impl Client {
     /// a method outside core and chat.
     pub async fn call_using(&self, capabilities: &[&str], method: &str, mut args: Value) -> Value {
         let mut using = vec!["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"];
+        using.extend_from_slice(&self.using);
         using.extend_from_slice(capabilities);
         args["accountId"] = json!(self.account);
         let (status, response) = self

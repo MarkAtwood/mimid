@@ -174,7 +174,7 @@ mod tests {
     fn message(body: &str) -> Message {
         Message::new(
             Id::from("m"),
-            Id::from("01HF7YAT01041061050R3GG28A"),
+            jmap_chat_types::SenderAssignedId::from(Id::from("01HF7YAT01041061050R3GG28A")),
             Id::from("alice"),
             Id::from("c"),
             body.to_owned(),

@@ -38,7 +38,7 @@
 
 use jmap_chat_types::{
     BodyType, Chat, ChatBan, ChatContact, ChatKind, ChatMember, ChatMemberRole, DeliveryState,
-    Message, ReadPosition,
+    Message, ReadPosition, SenderAssignedId,
 };
 use jmap_server::{Id, UTCDate};
 use mimid_agent_store::State;
@@ -88,6 +88,14 @@ fn object(value: Value) -> Map<String, Value> {
 /// draft makes `false`. Neither presence nor a count reaches the client.
 pub(crate) fn reachable(person: &record::Person) -> bool {
     person.clients.is_some_and(|n| n > 0)
+}
+
+/// A stored `senderMsgId` as the JMAP type (draft-atwood-jmap-chat-00
+/// §Message IDs: an opaque string of 1 to 255 octets). The store's ids
+/// are the MIMI derivation or a front end's own, so one outside the
+/// bounds is a fault, reported rather than truncated.
+pub(crate) fn sender_assigned_id(id: &str) -> Result<SenderAssignedId, String> {
+    SenderAssignedId::new(id).map_err(|e| format!("senderMsgId {id:?}: {e}"))
 }
 
 fn date(ms: u64) -> UTCDate {
@@ -181,7 +189,7 @@ impl Render<'_> {
             made,
             false,
         );
-        contact.reachable = false;
+        contact.reachable = Some(false);
         Ok(object(normal::<ChatContact>(
             serde_json::to_value(contact).map_err(|e| e.to_string())?,
         )?))
@@ -382,7 +390,7 @@ impl Render<'_> {
         let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
-            Id::from(message.sender_msg_id.as_str()),
+            sender_assigned_id(&message.sender_msg_id)?,
             sender,
             Id::from(message.room.as_str()),
             String::new(),
@@ -464,7 +472,7 @@ impl Render<'_> {
             seen,
             person.blocked,
         );
-        contact.reachable = reachable(person);
+        contact.reachable = Some(reachable(person));
         let mut value = object(serde_json::to_value(contact).map_err(|e| e.to_string())?);
         value.insert("displayName".to_owned(), json!(person.display_name));
         value.insert("did".to_owned(), json!(person.did));
@@ -528,7 +536,7 @@ impl Render<'_> {
         let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
-            Id::from(message.sender_msg_id.as_str()),
+            sender_assigned_id(&message.sender_msg_id)?,
             sender,
             Id::from(message.room.as_str()),
             String::new(),

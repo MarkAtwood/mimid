@@ -191,6 +191,20 @@ pub const CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
 /// advertises it.
 pub const CHAT_CAPABILITY: &str = jmap_chat_types::JMAP_CHAT_URI;
 
+/// draft-atwood-jmap-chat-00 §End-to-End Identity and Trust: the
+/// identity and trust properties, which the agent fills because it holds
+/// the MLS state (bead mimid-1wgh.279). A request sees them only when its
+/// `using` names this as well as [`CHAT_CAPABILITY`].
+pub const TRUST_CAPABILITY: &str = jmap_chat_types::JMAP_CHAT_TRUST_URI;
+
+/// The account's [`TRUST_CAPABILITY`] object for `own`, the
+/// `ownIdentity` mimid-agent-jmap computes, or `None` when that does not
+/// decode (the same value the backend's `ChatSettings::trust_capability`
+/// answers with, so the Session and the methods agree).
+pub(crate) fn trust_capability(own: &Value) -> Option<jmap_chat_types::ChatTrustCapability> {
+    serde_json::from_value(json!({ "ownIdentity": own })).ok()
+}
+
 /// Every capability the endpoint supports: the keys of the Session's
 /// `capabilities`, and the only URIs a request may name in `using`. The
 /// MIMI capability is not among them: the agent does the MLS, and its
@@ -201,9 +215,10 @@ pub const CHAT_CAPABILITY: &str = jmap_chat_types::JMAP_CHAT_URI;
 /// or not. It adds no methods: it only says `/jmap/ws` is there. The
 /// agent's own app-password capability is here for the opposite reason:
 /// it is nothing but its two methods (the `app_password` module).
-pub const CAPABILITIES: [&str; 4] = [
+pub const CAPABILITIES: [&str; 5] = [
     CORE_CAPABILITY,
     CHAT_CAPABILITY,
+    TRUST_CAPABILITY,
     jmap_websocket::CAPABILITY,
     crate::app_password::CAPABILITY,
 ];
@@ -395,17 +410,21 @@ impl Jmap {
 ///   (draft-atwood-jmap-chat-00 §Account-Level Capability Object; bead
 ///   mimid-7n7n.28). The system Chat is made at the first notice and may
 ///   be destroyed and made again under a new id;
-/// - `ownIdentity` `own` (§OwnIdentity; bead mimid-7n7n.10.9): the
-///   user's own half of a comparison code and their devices, which move
-///   when the user's identity or devices do.
+/// - `ownIdentity` `own` (§OwnIdentity; bead mimid-7n7n.10.9), in the
+///   account's [`TRUST_CAPABILITY`] (§End-to-End Identity and Trust;
+///   bead mimid-1wgh.279): the user's own half of a comparison code and
+///   their devices, which move when the user's identity or devices do.
 ///
 /// So the Session moves with either: a client sees a new `sessionState`
 /// and fetches it again (RFC 8620 §2).
 ///
-/// The capability goes through crate-jmap's `ChatCapability`, whose
-/// typed fields write both. [`session`] built the capability from that
-/// type, so it decodes again; if it did not, the Session goes out
-/// without them rather than with hand-written ones.
+/// The capabilities go through crate-jmap's `ChatCapability` and
+/// `ChatTrustCapability`, whose typed fields write them. [`session`]
+/// built the chat capability from that type, so it decodes again; if it
+/// did not, the Session goes out without `systemChatId` rather than with
+/// a hand-written one. An `own` that does not decode as an `OwnIdentity`
+/// leaves the trust capability out of the account, as a server without
+/// an end-to-end view would.
 pub(crate) fn with_account(
     session: &Value,
     account: &Id,
@@ -417,14 +436,25 @@ pub(crate) fn with_account(
         object.remove("state");
     }
     let account: &str = account.as_ref();
-    let slot = &mut session["accounts"][account]["accountCapabilities"][CHAT_CAPABILITY];
-    // ChatCapability and OwnIdentity are #[non_exhaustive]: decoded
-    // through serde (AGENTS.md), then the public fields set.
+    let capabilities = &mut session["accounts"][account]["accountCapabilities"];
+    let slot = &mut capabilities[CHAT_CAPABILITY];
+    // ChatCapability and ChatTrustCapability are #[non_exhaustive]:
+    // decoded through serde (AGENTS.md), then the public fields set.
     if let Ok(mut chat) = serde_json::from_value::<jmap_chat_types::ChatCapability>(slot.clone()) {
         chat.system_chat_id = system.cloned();
-        chat.own_identity = serde_json::from_value(own.clone()).ok();
         if let Ok(value) = serde_json::to_value(&chat) {
             *slot = value;
+        }
+    }
+    let trust = trust_capability(own).and_then(|t| serde_json::to_value(t).ok());
+    if let Some(object) = capabilities.as_object_mut() {
+        match trust {
+            Some(value) => {
+                object.insert(TRUST_CAPABILITY.to_owned(), value);
+            }
+            None => {
+                object.remove(TRUST_CAPABILITY);
+            }
         }
     }
     let digest = Sha256::digest(serde_json::to_vec(&session).unwrap_or_default());
@@ -625,6 +655,11 @@ pub(crate) fn session(
                 "collationAlgorithms": [],
             },
             CHAT_CAPABILITY: {},
+            // §End-to-End Identity and Trust: "The value of this property
+            // in the JMAP Session capabilities property is an empty
+            // object"; the account's carries `ownIdentity`, which
+            // [`with_account`] adds.
+            TRUST_CAPABILITY: {},
             // RFC 8887 §3: the capability carries the URL and whether
             // the server takes a push subscription on the socket. mimid
             // does not: a client that wants StateChange push uses the

@@ -10,14 +10,15 @@ use jmap_chat_server::{
     DelegateSpacePolicy,
 };
 use jmap_chat_types::{
-    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, Message, ReadPosition,
+    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, ChatTrustCapability, Message,
+    ReadPosition,
 };
 use jmap_server::{
     BackendSetError, Dispatcher, GetObject, Id, JmapAccounts, JmapObject, JmapReads, SetError,
     SetErrorType, SetObject, UTCDate,
 };
 use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::project::VTC;
@@ -730,7 +731,8 @@ impl AgentChat {
                 )
                 .await
                 .map_err(action_failure)?;
-            message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
+            message.sender_msg_id = crate::render::sender_assigned_id(&sent.sender_msg_id)
+                .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
             message.delivery_state = crate::project::delivery_state(sent.delivery);
             message.delivered_at = crate::project::delivered_at(&sent);
             let stored = self.insert_shown(&id, message).await?;
@@ -768,7 +770,8 @@ impl AgentChat {
             )
             .await
             .map_err(action_failure)?;
-        message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
+        message.sender_msg_id = crate::render::sender_assigned_id(&sent.sender_msg_id)
+            .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
         message.delivery_state = crate::project::delivery_state(sent.delivery);
         message.delivered_at = crate::project::delivered_at(&sent);
         let stored = self.insert_shown(&id, message).await?;
@@ -795,7 +798,8 @@ impl AgentChat {
         let Some(record) = self.store.record_system_request(key(&id), &message.body) else {
             return Err(forbidden("there is no system Chat"));
         };
-        message.sender_msg_id = Id::from(record.sender_msg_id.as_str());
+        message.sender_msg_id = crate::render::sender_assigned_id(&record.sender_msg_id)
+            .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
         message.delivery_state = crate::project::delivery_state(record.delivery);
         message.delivered_at = crate::project::delivered_at(&record);
         let lines = crate::command::answer(
@@ -1917,6 +1921,26 @@ impl ChatSettings for AgentChat {
         account_id: &Id,
     ) -> Result<Option<String>, MemoryError> {
         Ok((*account_id == self.account).then(|| self.user.clone()))
+    }
+
+    /// The agent holds the MLS state, so it has the end-to-end view
+    /// draft-atwood-jmap-chat-00 §End-to-End Identity and Trust asks of a
+    /// server advertising `urn:ietf:params:jmap:chat:trust` (bead
+    /// mimid-1wgh.279): its account has the capability, with
+    /// [`AgentChat::own_identity`]. The daemon advertises the same value
+    /// in the Session.
+    async fn trust_capability(
+        &self,
+        _caller: &Id,
+        account_id: &Id,
+    ) -> Result<Option<ChatTrustCapability>, MemoryError> {
+        if *account_id != self.account {
+            return Ok(None);
+        }
+        // ChatTrustCapability is #[non_exhaustive]: built through serde.
+        serde_json::from_value(json!({ "ownIdentity": self.own_identity() }))
+            .map(Some)
+            .map_err(|e| MemoryError::new(format!("ownIdentity: {e}")))
     }
 }
 

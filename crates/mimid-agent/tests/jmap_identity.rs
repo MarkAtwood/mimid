@@ -42,8 +42,10 @@ use mimid_agent_core::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
 use mimid_agent_core::{Agent, AgentConfig, HostOptions, RoomStatus};
 use serde_json::{Value, json};
 
-/// The account capability the Session carries `ownIdentity` in.
-const CHAT: &str = "urn:ietf:params:jmap:chat";
+/// The capability the identity and trust properties belong to, whose
+/// account capability carries `ownIdentity` (draft-atwood-jmap-chat-00
+/// §End-to-End Identity and Trust; bead mimid-1wgh.279).
+const TRUST: &str = "urn:ietf:params:jmap:chat:trust";
 
 /// `digits` in groups of five separated by single spaces, written here
 /// rather than taken from the code under test.
@@ -261,9 +263,9 @@ fn assert_refused(answer: &Value, id: &str, properties: &[&str]) {
 /// The `ownIdentity` of the Session `daemon` serves now, and the
 /// Session's state.
 async fn own_identity(daemon: &Running) -> (Value, String) {
-    let client = daemon.client().await;
+    let client = daemon.client().await.using(&[TRUST]);
     let own =
-        client.session["accounts"][&client.account]["accountCapabilities"][CHAT]["ownIdentity"]
+        client.session["accounts"][&client.account]["accountCapabilities"][TRUST]["ownIdentity"]
             .clone();
     (own, client.session["state"].as_str().unwrap().to_owned())
 }
@@ -307,8 +309,8 @@ async fn both_see_one_code_and_it_alone_verifies_and_own_identity_marks_this_dev
     let code = display(comparison_code(&alice_half, &bob_half).digits());
     assert_eq!(code.len(), 60 + 11);
 
-    let b = bob.client().await;
-    let a = alice.client().await;
+    let b = bob.client().await.using(&[TRUST]);
+    let a = alice.client().await.using(&[TRUST]);
     let alice_id = b.create("ChatContact", json!({"identity": ALICE})).await["id"]
         .as_str()
         .unwrap()
@@ -398,6 +400,35 @@ async fn both_see_one_code_and_it_alone_verifies_and_own_identity_marks_this_dev
     assert!(read.get("verifiedComparisonCode").is_none(), "{read}");
     assert_eq!(read["trust"], "verified", "{read}");
 
+    // The capability gates them (bead mimid-1wgh.279): the Session
+    // advertises it, with `ownIdentity` in the account's and not in the
+    // chat capability; a request whose `using` does not name it sees none
+    // of the trust properties, and its patch naming one is refused.
+    assert_eq!(b.session["capabilities"][TRUST], json!({}), "{}", b.session);
+    let account = &b.session["accounts"][&b.account]["accountCapabilities"];
+    assert!(account[TRUST]["ownIdentity"].is_object(), "{account}");
+    assert!(
+        account["urn:ietf:params:jmap:chat"]
+            .get("ownIdentity")
+            .is_none(),
+        "{account}"
+    );
+    let plain = bob.client().await;
+    let without = contact(&plain, ALICE).await.unwrap();
+    for property in [
+        "comparisonCode",
+        "comparisonCodeCovers",
+        "trust",
+        "verified",
+        "devices",
+    ] {
+        assert!(without.get(property).is_none(), "{property}: {without}");
+    }
+    assert_eq!(without["identity"], ALICE, "{without}");
+    let answer = update(&plain, &alice_id, json!({"verified": false})).await;
+    assert_refused(&answer, &alice_id, &["verified"]);
+    assert_eq!(contact(&b, ALICE).await.unwrap()["verified"], true);
+
     // A code covering only bob verifies nothing about dave, whom no
     // device of bob's has seen.
     let dave = b
@@ -484,7 +515,7 @@ async fn a_stale_echo_is_refused_and_the_new_code_accepts_and_messages_keep_thei
     let dir = dir.path();
     let server = server(dir, &[ALICE, BOB]).await;
     let bob = Running::start(&config(&server, BOB, dir, "bob", "")).await;
-    let b = bob.client().await;
+    let b = bob.client().await.using(&[TRUST]);
 
     // alice's first device, under her first controller.
     let mut a1 = device(&server, ALICE, dir, "alice-1").await;
@@ -597,6 +628,12 @@ async fn a_stale_echo_is_refused_and_the_new_code_accepts_and_messages_keep_thei
     assert_eq!(message(&b, "before").await["senderTrust"], "unverified");
     assert_eq!(message(&b, "after").await["senderTrust"], "verified");
     assert_eq!(message(&b, "changed").await["senderTrust"], "changed");
+    // A request whose `using` leaves out the trust capability sees
+    // neither Message property (§End-to-End Identity and Trust).
+    let plain = bob.client().await;
+    let without = message(&plain, "changed").await;
+    assert!(without.get("senderTrust").is_none(), "{without}");
+    assert!(without.get("senderDeviceId").is_none(), "{without}");
 
     drop((a1, a2));
     bob.stop().await;
@@ -608,7 +645,7 @@ async fn devices_verify_by_fingerprint_and_a_new_one_drops_the_summary() {
     let dir = dir.path();
     let server = server(dir, &[ALICE, BOB]).await;
     let bob = Running::start(&config(&server, BOB, dir, "bob", "")).await;
-    let b = bob.client().await;
+    let b = bob.client().await.using(&[TRUST]);
 
     // alice's BasicCredential device, and nothing per-user to compare.
     let mut a1 = device(&server, ALICE, dir, "alice-1").await;
