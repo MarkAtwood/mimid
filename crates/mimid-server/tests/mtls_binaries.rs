@@ -170,14 +170,38 @@ fn der(path: &str) -> Vec<u8> {
     STANDARD.decode(body).unwrap()
 }
 
-/// A free loopback port. Another process could take it before the server
-/// binds it; that would fail the test, not pass it wrongly.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// A loopback port picked for a `mimid` to bind, held until that `mimid`
+/// is gone (bead mimid-5g13).
+///
+/// The socket holding it is bound with `SO_REUSEADDR` and never listens,
+/// so `mimid`, whose listeners are bound with `SO_REUSEADDR` too, can
+/// bind and listen on the same address. Linux gives no other socket the
+/// port while it is held: a bind to port 0 counts the held address as a
+/// conflict, and the automatic bind of an outgoing connection skips
+/// every port with a bound socket. A port picked and then released, as
+/// this did before, could go to either in the seconds before `mimid`
+/// bound it.
+struct Port {
+    number: u16,
+    _held: tokio::net::TcpSocket,
+}
+
+impl std::fmt::Display for Port {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.number.fmt(f)
+    }
+}
+
+/// A free loopback port, held until the [`Mimid`] it is given to is
+/// dropped.
+fn free_port() -> Port {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    Port {
+        number: socket.local_addr().unwrap().port(),
+        _held: socket,
+    }
 }
 
 /// An HTTP client trusting the test CA, presenting `identity` (a
@@ -229,6 +253,9 @@ struct Mimid {
     logged: Arc<tokio::sync::Notify>,
     /// The local control listener's base URL.
     local: String,
+    /// The protocol and local listeners' ports, held while the process
+    /// runs.
+    _ports: [Port; 2],
 }
 
 impl Drop for Mimid {
@@ -245,11 +272,12 @@ impl Mimid {
     async fn start(
         dir: &Path,
         domain: &str,
-        listen_port: u16,
+        listen_port: Port,
         base_url: &str,
         tables: &str,
     ) -> Self {
-        let local = format!("127.0.0.1:{}", free_port());
+        let local_port = free_port();
+        let local = format!("127.0.0.1:{local_port}");
         let config = format!(
             "domain = \"{domain}\"\n\
              listen = \"127.0.0.1:{listen_port}\"\n\
@@ -288,6 +316,7 @@ impl Mimid {
             logs,
             logged,
             local: format!("http://{local}/local/v1"),
+            _ports: [listen_port, local_port],
         };
         // The binary logs its local listener's bind, so the first line
         // of that name says the socket is there to connect to. One
@@ -1589,4 +1618,30 @@ async fn dane_authenticates_a_binary_by_its_tlsa_records() {
     assert_eq!(rows, granted);
     let dane = ("b.example".to_owned(), Mechanism::Dane, B_KEY_ID.to_owned());
     assert_eq!(*seen.lock().unwrap(), [dane.clone(), dane]);
+}
+
+/// Bead mimid-5g13: a port this file picks for a `mimid` stays taken
+/// until that `mimid` binds it. Released early, it went to another
+/// socket while a.example started, and b.example logged its local
+/// listener, failed to bind its protocol listener with "Address already
+/// in use" and exited, so the test's first request was refused.
+///
+/// A socket that does not offer to share the address, as the automatic
+/// bind of an outgoing connection does not, is refused the port; `mimid`
+/// then binds it.
+#[tokio::test]
+async fn a_picked_port_stays_taken_until_mimid_binds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    other.set_reuseaddr(false).unwrap();
+    let error = other
+        .bind(format!("127.0.0.1:{port}").parse().unwrap())
+        .expect_err("another socket took the picked port");
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    drop(other);
+    let listen = format!("127.0.0.1:{port}");
+    let base = format!("http://{listen}");
+    let a = Mimid::start(dir.path(), "a.example", port, &base, "").await;
+    assert_eq!(a.events("mimid listening")[0]["listen"], listen);
 }
