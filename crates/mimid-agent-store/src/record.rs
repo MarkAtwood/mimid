@@ -1614,8 +1614,8 @@ mod tests {
 
 /// How a catalogue room was met (docs/design/room-catalogue.md §3, §4.1):
 /// the kind of a [`Sighting`], stored as its number
-/// ([`SightingKind::number`]). INVENTED, NOT FROM SPEC: decision
-/// mimid-1wgh.323.
+/// ([`SightingKind::number`]). INVENTED, NOT FROM SPEC: decisions
+/// mimid-1wgh.323 and, for [`SightingKind::Requested`], mimid-1wgh.338.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -1633,6 +1633,9 @@ pub enum SightingKind {
     /// Reserved for a provider directory's listing (§3.4,
     /// mimid-1wgh.288); no source makes it yet. Number 5.
     Directory,
+    /// The user asked to look up a room the catalogue did not hold
+    /// ([`crate::Store::lookup_room`], §5.1). Number 6.
+    Requested,
 }
 
 impl SightingKind {
@@ -1645,6 +1648,7 @@ impl SightingKind {
             Self::Declined => 3,
             Self::Lapsed => 4,
             Self::Directory => 5,
+            Self::Requested => 6,
         }
     }
 
@@ -1657,6 +1661,7 @@ impl SightingKind {
             3 => Self::Declined,
             4 => Self::Lapsed,
             5 => Self::Directory,
+            6 => Self::Requested,
             _ => return None,
         })
     }
@@ -1697,7 +1702,7 @@ pub struct Sighting {
     pub at: u64,
     /// The user URI who showed the room to the user: the authenticated
     /// MLS sender of a message, the inviter of an invite; `None` for
-    /// [`SightingKind::Member`].
+    /// [`SightingKind::Member`] and [`SightingKind::Requested`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// The store key of the message, for [`SightingKind::Message`]. The

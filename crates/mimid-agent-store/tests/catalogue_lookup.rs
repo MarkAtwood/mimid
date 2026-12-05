@@ -4,9 +4,10 @@
 //! room's hub for its GroupInfo (protocol-07 §5.6) once per call, keeps
 //! what it says, or the hub's refusal, as the room's details row, and
 //! applies §5.1's rule 3: a room that refused, or said it is not open, is
-//! not asked again without `again`. Nothing is asked for a room the
-//! catalogue does not hold, nor when the catalogue is listed or a sync
-//! runs.
+//! not asked again without `again`. A room the catalogue does not hold
+//! is recorded with one `Requested` sighting and then looked up (bead
+//! mimid-7n7n.41.17; decision mimid-1wgh.338). Nothing is asked for what
+//! is no room URI, nor when the catalogue is listed or a sync runs.
 //!
 //! Oracles: what alice made each room with (its name, `discoverable`,
 //! role 0's `canOpenJoin` and its target role, one participant and one
@@ -195,9 +196,8 @@ fn details(entry: &CatalogueEntry) -> (u64, DetailsSource, DetailsRecord) {
 /// closed one. The open one's row says what alice made it with; the
 /// closed one is `notAuthorized`, kept as a refusal, and not asked again
 /// without `again`. A room the hub does not have is `noSuchRoom`. Each
-/// look-up is one GroupInfo request; a refused rule, a room not in the
-/// catalogue, a listing and a sync are none. A failed request keeps
-/// nothing.
+/// look-up is one GroupInfo request; a refused rule, a URI that names no
+/// room, a listing and a sync are none. A failed request keeps nothing.
 #[tokio::test]
 async fn bob_looks_rooms_up_only_when_he_asks() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,11 +294,7 @@ async fn bob_looks_rooms_up_only_when_he_asks() {
         }
     );
 
-    // Not in the catalogue, or not a room URI: nothing asked.
-    assert!(matches!(
-        bob.lookup_room("mimi://a.example/r/never-met", false).await,
-        Err(ActionError::NotCatalogued(_))
-    ));
+    // Not a room URI: nothing asked.
     assert!(matches!(
         bob.lookup_room("mimi://a.example/u/alice", false).await,
         Err(ActionError::NotARoomUri(_))
@@ -337,4 +333,155 @@ async fn bob_looks_rooms_up_only_when_he_asks() {
     ];
     expected.sort();
     assert_eq!(rows, expected);
+}
+
+/// The kinds of `entry`'s sightings, earliest first.
+fn kinds(entry: &CatalogueEntry) -> Vec<SightingKind> {
+    entry.sightings.iter().map(|s| s.kind).collect()
+}
+
+/// bob types room URIs he never met (decision mimid-1wgh.338). Each is
+/// recorded with one `Requested` sighting, from no one, before it is
+/// asked for, and then looked up as a catalogue room is: alice's open
+/// room gives its details, a room the hub does not have is kept as
+/// `noSuchRoom`, and a request that fails keeps the sighting and no
+/// details. Asking again adds no sighting. A URI that names no room is
+/// refused with nothing recorded or asked; listing and syncing ask for
+/// nothing; the rows are as loaded after a restart.
+#[tokio::test]
+async fn bob_looks_up_rooms_he_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+
+    let typed = alice
+        .host_room(&HostOptions {
+            discoverable: true,
+            roles: Some(open_join_roles()),
+            ..HostOptions::named("Typed in")
+        })
+        .await
+        .unwrap();
+    let missing = "mimi://a.example/r/nosuchroom";
+    let unanswered = "mimi://a.example/r/unanswered";
+    bob.sync().await.unwrap();
+    assert!(bob.catalogue().is_empty());
+
+    // No room URI: nothing recorded, nothing asked.
+    assert!(matches!(
+        bob.lookup_room("mimi://a.example/u/alice", false).await,
+        Err(ActionError::NotARoomUri(_))
+    ));
+    assert!(bob.catalogue().is_empty(), "nothing recorded");
+    assert_eq!(requests(&bob), 0);
+
+    // A room he typed, in another spelling: recorded, then looked up.
+    let seq = bob.last_seq();
+    let entry = bob
+        .lookup_room(&typed.replacen("mimi://", "MIMI://", 1), false)
+        .await
+        .expect("the typed room");
+    assert_eq!(requests(&bob), 1);
+    bob.save().await.unwrap();
+    assert_eq!(entry.room.uri, typed);
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    let sighting = entry.sightings[0].clone();
+    assert_eq!(
+        (&sighting.by, &sighting.message, &sighting.name),
+        (&None, &None, &None),
+        "the user asked; no one showed it"
+    );
+    assert_eq!(
+        details(&entry),
+        (
+            alice.epoch(&typed).unwrap(),
+            DetailsSource::Fetched,
+            DetailsRecord::Room(RoomFacts {
+                room_name: Some("Typed in".to_owned()),
+                room_subject: None,
+                description: None,
+                users: 1,
+                leaves: 1,
+                discoverable: true,
+                open_join: true,
+                open_join_targets: vec![MEMBER],
+                room_policy: true,
+            })
+        )
+    );
+    assert!(
+        bob.changes_since(seq)
+            .unwrap()
+            .iter()
+            .any(|(_, c)| *c == Change::CatalogueChanged(typed.clone())),
+        "the feed says the catalogue changed"
+    );
+    // Asked again: asked again, and no second sighting.
+    let again = bob.lookup_room(&typed, false).await.unwrap();
+    assert_eq!(requests(&bob), 2);
+    assert_eq!(again.sightings, [sighting]);
+
+    // A room the hub does not have: recorded, and kept as refused.
+    let entry = bob.lookup_room(missing, false).await.unwrap();
+    assert_eq!(requests(&bob), 3);
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    assert_eq!(
+        details(&entry).2,
+        DetailsRecord::Refused {
+            refusal: LookupRefusal::NoSuchRoom
+        }
+    );
+
+    // A request that fails: the sighting stays, with no details.
+    bob.provider().fail_next_request(OpKind::FetchGroupInfo);
+    assert!(matches!(
+        bob.lookup_room(unanswered, false).await,
+        Err(ActionError::Agent(_))
+    ));
+    assert_eq!(requests(&bob), 4);
+    let entry = bob.catalogue_room(unanswered).expect("recorded");
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    assert_eq!(entry.details, None);
+    // Asked again, it is a catalogue room: no second sighting.
+    let entry = bob.lookup_room(unanswered, false).await.unwrap();
+    assert_eq!(requests(&bob), 5);
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    assert_eq!(
+        details(&entry).2,
+        DetailsRecord::Refused {
+            refusal: LookupRefusal::NoSuchRoom
+        }
+    );
+
+    // Listing and syncing ask for nothing.
+    assert_eq!(bob.catalogue().len(), 3);
+    bob.sync().await.unwrap();
+    assert_eq!(requests(&bob), 5);
+
+    // Saved as kind 6, and loaded so after a restart.
+    bob.save().await.unwrap();
+    let held = bob.catalogue();
+    let database = rusqlite::Connection::open(bob.database_path()).unwrap();
+    let rows: Vec<(String, i64)> = database
+        .prepare("SELECT uri, kind FROM catalogue_sightings ORDER BY uri")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut expected = vec![
+        (typed.clone(), 6),
+        (missing.to_owned(), 6),
+        (unanswered.to_owned(), 6),
+    ];
+    expected.sort();
+    assert_eq!(rows, expected);
+    drop(database);
+    drop(bob);
+
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    assert_eq!(bob.catalogue(), held, "loaded as saved");
 }
