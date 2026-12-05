@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.6",
+  "title": "Flaky: push.rs a_refused_stream_is_tried_again_after_growing_delays saw a retry 3.9 ms after the cut",
+  "description": "Full suite on main 5bd20ed6+ (2026-12-05), under load: first refusal burst 3.906 ms after server.push.cut(), then 845 ms, then 1.318 s; assert first \u003e= 450 ms failed at crates/mimid-agent/tests/push.rs:219. Passed 6 of 6 reruns alone. The unpushed changes touch no live-stream or reconnect code. Suspects: the test's tokio::time::sleep(1 s) 'leave room for the first Subscribe' is a clock guess (mimid-67e0 pattern): if that Subscribe is still outstanding at the cut, or a second connection attempt is already in flight, a refusal lands at once; or bursts() groups a pre-cut refusal. A regression test should first reproduce it (e.g. by delaying the first Subscribe answer) before any fix. Do not add per-wait timeouts (Mark's 67e0 decision).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T08:41:04.25467903Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T08:41:04.25467903Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.6",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-05T08:41:04.320532122Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
