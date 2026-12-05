@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.337",
+  "title": "Decision: room look-up: which provider answers are refusals, components fail closed, only catalogued rooms",
+  "description": "INVENTED, NOT FROM SPEC. Readings the room look-up (docs/design/room-catalogue.md §5; bead mimid-7n7n.41.5) needed beyond decisions mimid-1wgh.313, .314 and .331. protocol-07 §5.6 defines only the hub's GroupInfoCode (notAuthorized, noSuchRoom) and says nothing of what a requester checks or keeps; room-policy-04 says nothing of a look-up.\n\n1. Which answers are refusals (kept as a details row at epoch 0, and closing the room to a look-up without 'again', §5.1 rule 3). Readings: (a) only the hub's in-band notAuthorized and noSuchRoom; (b) also the live stream's errors from the user's provider that mean the room will not be served to this request. Chosen (b): mimid's provider answers invalidArguments for a room its hub does not host, for a remote hub's 4xx, and for a GroupInfo too large to send (decision mimid-1wgh.81), all of which mean 'not served', and (a) would leave the user free to ask the same hub again and again for a room that does not exist. invalidArguments is kept as noSuchRoom, except that a description saying 'too large' is kept as tooLarge (a WORKAROUND until the provider answers the live stream's tooLarge code, bead mimid-7n7n.41.16); the code tooLarge itself is tooLarge. Every other error (server unavailable, a lost connection, an answer that fails a check) keeps nothing.\n\n2. What a requester checks before believing a GroupInfo. Chosen: the response signature over the TBS as received and its room_id (as every GroupInfo/fetch of the agent); the GroupInfo signature against its signer's leaf and the tree hash against the GroupContext (RFC 9420 §12.4.3.1, through mimi_mls::Member::inspect_group_info, without joining); that the hub_sender is one of the GroupContext's external_senders and that room_metadata.room_uri, if present, is the room asked for (as decision mimid-1wgh.61 item 3 for a join). A response without the full ratchet tree fails: there is nothing to verify against. Pending proposals are not applied: the details are of the GroupInfo's epoch.\n\n3. Components. Readings: (a) drop a malformed or oversized component and show the rest, as AGENTS.md says for untrusted extensions; (b) fail the look-up. Chosen (b), fail closed: the hub validates every component on each Commit, so a GroupInfo whose room_metadata, base_room_policy, roles_list or participant_list does not decode strictly, trails bytes, or is longer than MAX_LOOKUP_COMPONENT_LEN = 1 MiB (a quarter of the 4 MiB a mimid hub's whole answer may be) did not come from a room a mimid hub keeps, and partial details (a room shown without its policy as 'not open', say) would mislead. Nothing is kept; the user is told.\n\n4. Which rooms may be looked up. Readings: (a) any room URI the user names; (b) only rooms the catalogue holds. Chosen (b): a details row belongs to a catalogue room (decision mimid-1wgh.331), there is no sighting kind for 'the user typed it' (decision mimid-1wgh.323), and rule 3 needs a row to apply to. A front end that wants (a) needs a new sighting kind, which is Mark's to add.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T04:24:22.841352999Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T04:24:22.841352999Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.337",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-05T04:24:22.913178678Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
