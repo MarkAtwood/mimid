@@ -29,15 +29,15 @@
 //! | Room | Chat, kind `group`, or `direct` with `contactId` for a one-to-one room (§7.29) | `name`, `members` (a group Chat), `messageExpirySeconds`; the Chat's id is the room record's key |
 //! | Message | Message | `senderId`, `chatId`, `replyTo`, `topicId`, `senderExpiresAt`, `burnOnRead`, `expiresAfterReadSeconds` (made only); `senderMsgId`, `sentAt`, `receivedAt`, `deliveryState`, `deliveredAt` (made, and again when the record's delivery changes: bead mimid-7n7n.19); `reactions`, `body`, `bodyType`, `attachments`, `actions` (the calls, §7.24), `editedAt`, `editHistory`, `deletedAt`, `deletedForAll`; `senderDeviceId`, `senderTrust` (made only: the snapshot at arrival) |
 //! | System Chat (bead mimid-7n7n.28) | Chat, kind `direct`, and the ChatContact it names, the server (`identity` the provider URI, `reachable` false) | all, made only; both destroyed with the record |
+//! | Pending invite (decision mimid-1wgh.333) | Chat, kind `group`, under `record::invite_key`, the owner its one member with `membership` `invited` | all, made only; destroyed when the invite is gone, unless accepting it made the room whose Chat it becomes |
 //! | Ban | ChatBan | all, made only; destroyed when the record is gone |
 //! | Read position | ReadPosition | `chatId` (made only), `lastReadMessageId`, `lastReadAt`; destroyed when the record is gone |
 //!
 //! A record deleted (a forgotten person, a deleted message, a room
 //! deleted with its messages and bans) destroys its object, if there is
 //! one; a message deleted at its expiry is hard-deleted
-//! (`ChatMessageLifecycle::expire_message`). Invites have no projection:
-//! JMAP Chat has no object for an invite. A Client record (a device) is
-//! no object of its own either: a change of one is a change of its
+//! (`ChatMessageLifecycle::expire_message`). A Client record (a device) is
+//! no object of its own: a change of one is a change of its
 //! person's ChatContact, whose `devices` and `trust` show it, or, for the
 //! user's own, of the Session's `ownIdentity`, which is computed when the
 //! Session is (bead mimid-7n7n.10.9). A read position
@@ -501,6 +501,7 @@ impl JmapExt {
         );
         let mut gone: Vec<(&'static str, String)> = Vec::new();
         let mut system_added = false;
+        let (mut invites_pending, mut invites_gone) = (Vec::new(), Vec::new());
         for change in changes.iter().cloned() {
             match change {
                 Change::PersonAdded(key) => people.added(key),
@@ -553,7 +554,9 @@ impl JmapExt {
                     }
                 }
                 Change::ClientForgotten(_) => {}
-                // Invites have no projection; Change is #[non_exhaustive].
+                Change::InvitePending(number) => invites_pending.push(number),
+                Change::InviteGone(number) => invites_gone.push(number),
+                // Change is #[non_exhaustive].
                 _ => {}
             }
         }
@@ -584,6 +587,8 @@ impl JmapExt {
         for key in &positions.keys {
             self.project_read_position(store, key).await?;
         }
+        self.project_invites(store, &invites_pending, &invites_gone)
+            .await?;
         for (type_name, key) in gone {
             match type_name {
                 "ChatContact" => self.destroy_unheld::<ChatContact>(&key).await,
@@ -652,6 +657,45 @@ impl JmapExt {
     /// Destroys object `key` of type `O`, whose record is gone, if the
     /// backend holds it; a failure is logged, since the record is gone
     /// already.
+    /// Pending invites as invited Chats (draft-atwood-jmap-chat-00
+    /// §Invitations; bead mimid-1wgh.298, decision mimid-1wgh.333): each
+    /// invite in `pending` that is still pending gets its Chat if it has
+    /// none ([`crate::render::Render::invited_chat`]); each in `gone`
+    /// loses it, unless its key now is, or is kept for, the record of the
+    /// room accepting it joined ([`Store::accept_invite_as`]), whose
+    /// Chat it becomes.
+    async fn project_invites(
+        &self,
+        store: &Store,
+        pending: &[u64],
+        gone: &[u64],
+    ) -> Result<(), SyncError> {
+        for number in pending {
+            let chat = {
+                let state = store.state();
+                let Some(invite) = state.invites.iter().find(|i| i.number == *number) else {
+                    continue;
+                };
+                self.render(&state).invited_chat(invite, now())
+            };
+            let Some(chat) = chat else { continue };
+            if self.stored::<Chat>(&chat.id).await?.is_none() {
+                self.inner.insert_object(&self.account, chat).await?;
+            }
+        }
+        for number in gone {
+            let key = record::invite_key(*number);
+            let joined = {
+                let state = store.state();
+                state.rooms.contains_key(&key) || state.invite_room_keys.values().any(|k| *k == key)
+            };
+            if !joined {
+                self.destroy_unheld::<Chat>(&key).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn destroy_unheld<O: SetObject + Send + Sync>(&self, key: &str) {
         match self
             .inner
@@ -742,62 +786,41 @@ impl JmapExt {
     }
 
     /// Writes into ChatContact `id`, now `contact`, the [`CONTACT_PROJECTED`]
-    /// properties and `verified` of `projected` that differ.
+    /// properties and `verified` of `projected` that differ, as one patch.
     ///
-    /// crate-jmap's `MemoryBackend` holds every `ChatContact` update to
-    /// draft-atwood-jmap-chat-00 §Verifying a Contact, its own included:
-    /// a `verified: true` needs the stored `comparisonCode` echoed, and
-    /// `verified` either way moves its devices' `trust` by the backend's
-    /// own model, after which any update recomputes the summary from
-    /// them. So the record's properties go first, then `verified` with
-    /// the echo of the code just written, then the record's `trust` and
-    /// `devices` again over whatever the backend made of them. The
-    /// backend's summary agrees with [`crate::trust::summary`] wherever
-    /// it gives one, so the last write stands.
+    /// crate-jmap's `MemoryBackend` holds to draft-atwood-jmap-chat-00
+    /// §Verifying a Contact only the owner's verification patches, those
+    /// naming `verified` and no server-set trust property; one naming
+    /// `trust` is the backend's own write of what its end-to-end layer
+    /// computed and is stored as given. A change of `verified` therefore
+    /// carries the record's `trust` with it, whether or not that changed,
+    /// so that the backend records the store's view rather than
+    /// recomputing its own (bead mimid-1wgh.291).
     async fn write_contact(
         &self,
         id: &Id,
         contact: &ChatContact,
         projected: &Value,
     ) -> Result<(), SyncError> {
-        let update = |patch: Map<String, Value>| async move {
-            self.inner
-                .update_object::<ChatContact>(
-                    &self.account,
-                    &self.account,
-                    id,
-                    from_json(Value::Object(patch))?,
-                )
-                .await
-                .map_err(SyncError::from)
-        };
-        let patch = patch_of(&to_json(contact)?, projected, &CONTACT_PROJECTED);
-        if !patch.is_empty() {
-            update(patch).await?;
-        }
+        let mut patch = patch_of(&to_json(contact)?, projected, &CONTACT_PROJECTED);
         let verified = projected.get("verified").cloned().unwrap_or(json!(false));
-        if contact.verified == (verified == json!(true)) {
+        if contact.verified != (verified == json!(true)) {
+            patch.insert("verified".to_owned(), verified);
+            let trust = projected.get("trust").cloned().unwrap_or(Value::Null);
+            patch.insert("trust".to_owned(), trust);
+        }
+        if patch.is_empty() {
             return Ok(());
         }
-        let Some(now) = self.stored::<ChatContact>(id).await? else {
-            return Ok(());
-        };
-        let mut patch = Map::new();
-        if verified == json!(true) {
-            patch.insert(
-                "verifiedComparisonCode".to_owned(),
-                json!(now.comparison_code),
-            );
-        }
-        patch.insert("verified".to_owned(), verified);
-        update(patch).await?;
-        let Some(now) = self.stored::<ChatContact>(id).await? else {
-            return Ok(());
-        };
-        let patch = patch_of(&to_json(&now)?, projected, &["trust", "devices"]);
-        if !patch.is_empty() {
-            update(patch).await?;
-        }
+        self.inner
+            .update_object::<ChatContact>(
+                &self.account,
+                &self.account,
+                id,
+                from_json(Value::Object(patch))?,
+            )
+            .await
+            .map_err(SyncError::from)?;
         Ok(())
     }
 
@@ -892,9 +915,26 @@ impl JmapExt {
             // A direct Chat has no members (draft-atwood-jmap-chat-00
             // §Chat `members`: "Group chats only").
             Some(chat) if chat.kind == jmap_chat_types::ChatKind::Direct => return Ok(()),
-            Some(chat) => chat.members.unwrap_or_default(),
+            Some(chat) => {
+                // A group Chat made before it had one (bead mimid-1wgh.294).
+                if chat.history_visibility.is_none() {
+                    self.inner
+                        .update_object::<Chat>(
+                            &self.account,
+                            &self.account,
+                            &id,
+                            from_json(json!({
+                                "historyVisibility": crate::render::HISTORY_VISIBILITY,
+                            }))?,
+                        )
+                        .await?;
+                }
+                chat.members.unwrap_or_default()
+            }
         };
-        let mut after = if changed {
+        // `added` with a Chat already there: the invited Chat of an invite
+        // accepted here, which becomes the room's (decision mimid-1wgh.333).
+        let mut after = if changed || (added && record::invite_number(key).is_some()) {
             self.render(&store.state()).members(&room, &members, &now())
         } else {
             members.clone()

@@ -2518,6 +2518,36 @@ impl Store {
         Ok(uri)
     }
 
+    /// [`Store::accept_invite`], with `key` the key the room's record
+    /// takes when the sync makes it ([`crate::State::invite_room_keys`]), so
+    /// that a front end that showed the invite as an object keeps its
+    /// id. The key must be one no record has; a room that already has a
+    /// record keeps its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::accept_invite`]; the key is then not kept.
+    pub async fn accept_invite_as(&self, number: u64, key: Key) -> Result<String, ActionError> {
+        let room = self
+            .state()
+            .invites
+            .iter()
+            .find(|i| i.number == number)
+            .and_then(|i| i.room.clone());
+        // Kept before the join, so a sync that runs as soon as the agent
+        // is free finds it.
+        if let Some(room) = &room {
+            self.state().invite_room_keys.insert(room.clone(), key);
+        }
+        let joined = self.accept_invite(number).await;
+        if joined.is_err()
+            && let Some(room) = &room
+        {
+            self.state().invite_room_keys.remove(room);
+        }
+        joined
+    }
+
     /// Declines pending invite `number` (`Agent::decline_invite`): its
     /// Welcome is dropped without joining, whatever the invite policy
     /// says, and it is no longer pending ([`Change::InviteGone`]). Nothing

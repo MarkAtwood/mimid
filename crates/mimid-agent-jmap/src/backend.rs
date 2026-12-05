@@ -10,14 +10,15 @@ use jmap_chat_server::{
     DelegateSpacePolicy,
 };
 use jmap_chat_types::{
-    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, Message, ReadPosition,
+    BodyType, Chat, ChatBan, ChatContact, ChatMember, ChatMemberRole, ChatTrustCapability, Message,
+    ReadPosition,
 };
 use jmap_server::{
     BackendSetError, Dispatcher, GetObject, Id, JmapAccounts, JmapObject, JmapReads, SetError,
     SetErrorType, SetObject, UTCDate,
 };
 use mimid_agent_core::{Agent, AgentError, MAX_TEXT_LEN};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::project::VTC;
@@ -287,12 +288,11 @@ impl AgentChat {
     }
 
     /// Registers the JMAP Chat methods (`Chat/*`, `Message/*`,
-    /// `ChatContact/*`, `ChatBan/*` and the rest of crate-jmap's set) and
-    /// `Message/reportAbuse` ([`crate::report`]) on `dispatcher`, served
-    /// by `this`.
+    /// `ChatContact/*`, `ChatBan/*`, `Message/reportAbuse`
+    /// ([`crate::report`]) and the rest of crate-jmap's set) on
+    /// `dispatcher`, served by `this`.
     pub fn register(this: &Arc<Self>, dispatcher: &mut Dispatcher<Id>) {
         jmap_chat_server::register_chat_handlers(dispatcher, Arc::clone(this));
-        crate::report::register(this, dispatcher);
         // Only with a subscription store: a client should see the type
         // as unsupported rather than as present and failing
         // ([`AgentChat::enable_push`]).
@@ -339,6 +339,19 @@ impl AgentChat {
             .rooms
             .get(chat.as_ref())
             .map(|room| room.uri.clone())
+    }
+
+    /// The number of the pending invite whose invited Chat is `chat`
+    /// (draft-atwood-jmap-chat-00 §Invitations; decision
+    /// mimid-1wgh.333), if `chat` is one: an
+    /// [`record::invite_key`](mimid_agent_store::record::invite_key) that
+    /// no room record has yet and whose invite is still pending.
+    pub(crate) fn invite_of_chat(&self, chat: &Id) -> Option<u64> {
+        let number = mimid_agent_store::record::invite_number(chat.as_ref())?;
+        let state = self.store.state();
+        (!state.rooms.contains_key(chat.as_ref())
+            && state.invites.iter().any(|i| i.number == number))
+        .then_some(number)
     }
 
     /// `result`, after saving the store when it is a success.
@@ -645,7 +658,7 @@ impl AgentChat {
             .into_iter()
             .zip(&changed)
             .map(|(user, (_, role))| {
-                let role = if *role == ChatMemberRole::Admin {
+                let role = if role.has_admin_authority() {
                     Role::Admin
                 } else {
                     Role::Member
@@ -730,7 +743,8 @@ impl AgentChat {
                 )
                 .await
                 .map_err(action_failure)?;
-            message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
+            message.sender_msg_id = crate::render::sender_assigned_id(&sent.sender_msg_id)
+                .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
             message.delivery_state = crate::project::delivery_state(sent.delivery);
             message.delivered_at = crate::project::delivered_at(&sent);
             let stored = self.insert_shown(&id, message).await?;
@@ -768,7 +782,8 @@ impl AgentChat {
             )
             .await
             .map_err(action_failure)?;
-        message.sender_msg_id = Id::from(sent.sender_msg_id.as_str());
+        message.sender_msg_id = crate::render::sender_assigned_id(&sent.sender_msg_id)
+            .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
         message.delivery_state = crate::project::delivery_state(sent.delivery);
         message.delivered_at = crate::project::delivered_at(&sent);
         let stored = self.insert_shown(&id, message).await?;
@@ -795,7 +810,8 @@ impl AgentChat {
         let Some(record) = self.store.record_system_request(key(&id), &message.body) else {
             return Err(forbidden("there is no system Chat"));
         };
-        message.sender_msg_id = Id::from(record.sender_msg_id.as_str());
+        message.sender_msg_id = crate::render::sender_assigned_id(&record.sender_msg_id)
+            .map_err(|e| BackendSetError::Other(MemoryError::new(e)))?;
         message.delivery_state = crate::project::delivery_state(record.delivery);
         message.delivered_at = crate::project::delivered_at(&record);
         let lines = crate::command::answer(
@@ -839,6 +855,20 @@ impl AgentChat {
                 .destroy_object::<O>(caller, account_id, id)
                 .await?;
             self.store.forget_system_chat();
+            self.save_or_log().await;
+            return Ok(());
+        }
+        // An invited Chat: destroying it declines (draft-atwood-jmap-chat-00
+        // §Invitations; decision mimid-1wgh.333). Nothing is sent; the
+        // Welcome is dropped, as IRC's decline drops it.
+        if let Some(number) = self.invite_of_chat(id) {
+            self.store
+                .decline_invite(number)
+                .await
+                .map_err(action_failure)?;
+            self.inner
+                .destroy_object::<O>(caller, account_id, id)
+                .await?;
             self.save_or_log().await;
             return Ok(());
         }
@@ -1575,7 +1605,21 @@ impl ChatStore for AgentChat {
         }
         match O::TYPE_NAME {
             "Chat" => {
-                if self.room_of_chat(id).is_some() {
+                // An invited Chat: may_update_chat let through only
+                // `acceptInvitation`, which crate-jmap has checked and
+                // turned into the owner's entry without `membership`.
+                // Joining is the agent's processing of the Welcome; a
+                // failure refuses the acceptance (draft-atwood-jmap-chat-00
+                // §Chat/set: `forbidden` "when the group's authority
+                // refuses the acceptance"; decision mimid-1wgh.333).
+                if let Some(number) = self.invite_of_chat(id) {
+                    self.store
+                        .accept_invite_as(number, id.as_ref().to_owned())
+                        .await
+                        .map_err(|e| {
+                            forbidden(&format!("the invitation could not be accepted: {e}"))
+                        })?;
+                } else if self.room_of_chat(id).is_some() {
                     let value = serde_json::to_value(&patch).map_err(serde_failure)?;
                     self.update_room_chat(id, &value)
                         .await
@@ -1712,6 +1756,31 @@ impl ChatRestrictions for AgentChat {
         chat: &Chat,
         patch_keys: &[&str],
     ) -> Result<Result<(), SetError>, MemoryError> {
+        // An invited Chat takes `acceptInvitation` alone; the group
+        // behind it is not joined, so nothing else of it can change
+        // (decision mimid-1wgh.333). `update_object` does the join, once
+        // crate-jmap has checked the value. An invite that is no longer
+        // pending (declined on IRC, joined by a sync) has no invited Chat
+        // to accept.
+        if mimid_agent_store::record::invite_number(chat.id.as_ref()).is_some()
+            && self.room_of_chat(&chat.id).is_none()
+        {
+            if self.invite_of_chat(&chat.id).is_none() {
+                return Ok(Err(set_error(
+                    SetErrorType::Forbidden,
+                    "the invitation is no longer pending",
+                )));
+            }
+            if let Some(key) = patch_keys.iter().find(|k| **k != "acceptInvitation") {
+                let key = key.split('/').next().unwrap_or(key);
+                return Ok(Err(set_error(
+                    SetErrorType::Forbidden,
+                    format!("{key} of a Chat the owner is invited to cannot be changed"),
+                )
+                .with_properties([key])));
+            }
+            return Ok(Ok(()));
+        }
         const ROOM_STATE: &[&str] = &["name", "description", "avatarBlobId"];
         let refused = patch_keys
             .iter()
@@ -1791,6 +1860,23 @@ impl ChatRestrictions for AgentChat {
 }
 
 impl ChatModeration for AgentChat {
+    /// `Message/reportAbuse` (draft-atwood-jmap-chat-00
+    /// §Message/reportAbuse) bound to MIMI ([`crate::report`]): one
+    /// AbuseReport to the room's hub through the agent.
+    async fn report_abuse(
+        &self,
+        _caller: &Id,
+        account_id: &Id,
+        request: &jmap_chat_types::ReportAbuseRequest,
+        _messages: &[Message],
+    ) -> Result<Result<jmap_chat_types::ReportAbuseResponse, jmap_server::JmapError>, MemoryError>
+    {
+        if *account_id != self.account {
+            return Ok(Err(jmap_server::JmapError::account_not_found()));
+        }
+        Ok(self.report_messages(request).await)
+    }
+
     /// [`crate::moderate`]: the ban is `Agent::ban`, one Commit that also
     /// removes the user's clients, in place of the default's
     /// `removeMembers` update.
@@ -1917,6 +2003,26 @@ impl ChatSettings for AgentChat {
         account_id: &Id,
     ) -> Result<Option<String>, MemoryError> {
         Ok((*account_id == self.account).then(|| self.user.clone()))
+    }
+
+    /// The agent holds the MLS state, so it has the end-to-end view
+    /// draft-atwood-jmap-chat-00 §End-to-End Identity and Trust asks of a
+    /// server advertising `urn:ietf:params:jmap:chat:trust` (bead
+    /// mimid-1wgh.279): its account has the capability, with
+    /// [`AgentChat::own_identity`]. The daemon advertises the same value
+    /// in the Session.
+    async fn trust_capability(
+        &self,
+        _caller: &Id,
+        account_id: &Id,
+    ) -> Result<Option<ChatTrustCapability>, MemoryError> {
+        if *account_id != self.account {
+            return Ok(None);
+        }
+        // ChatTrustCapability is #[non_exhaustive]: built through serde.
+        serde_json::from_value(json!({ "ownIdentity": self.own_identity() }))
+            .map(Some)
+            .map_err(|e| MemoryError::new(format!("ownIdentity: {e}")))
     }
 }
 

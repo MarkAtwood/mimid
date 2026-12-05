@@ -28,7 +28,7 @@
 //!   refused 422. `unfranked_reports_reach_the_hub_unverified` covers a
 //!   room without franking.
 //! - Room policy: the report in "denied" is refused 403
-//!   `report-not-allowed` by a.example, and bob sees `notAllowed`.
+//!   `report-not-allowed` by a.example, and bob sees `refused:notAllowed`.
 //! - Tampering: the accepted report's message with one bit of
 //!   `server_frank` flipped, or one octet of its content changed, is
 //!   refused 422 by a.example (`unverifiedMessage`).
@@ -288,7 +288,7 @@ impl Client {
         let (name, answer) = self
             .call(
                 "Message/reportAbuse",
-                json!({"messageIds": ids, "reasonCode": 7, "note": NOTE}),
+                json!({"messageIds": ids, "reason": "abuse", "reasonCode": 7, "note": NOTE}),
             )
             .await;
         assert_eq!(name, "Message/reportAbuse", "{answer}");
@@ -299,7 +299,10 @@ impl Client {
     /// `kind`.
     async fn refused(&self, ids: &[&str], kind: &str) {
         let (name, answer) = self
-            .call("Message/reportAbuse", json!({"messageIds": ids}))
+            .call(
+                "Message/reportAbuse",
+                json!({"messageIds": ids, "reason": "spam"}),
+            )
             .await;
         assert_eq!(name, "error", "{answer}");
         assert_eq!(answer["type"], json!(kind), "{answer}");
@@ -521,13 +524,15 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
     // 1. bob reports alice's message: a.example verifies its frank and
     // records the report.
     let answer = bob.report(&[&reported]).await;
-    assert_eq!(answer["responseCode"], json!("accepted"), "{answer}");
+    assert_eq!(answer["status"], json!("accepted"), "{answer}");
     let (report, status) = last_seen(&a);
     assert_eq!(status, 200);
     assert_eq!(report.reporting_user, uri(BOB));
     assert_eq!(report.alleged_abuser_uri, uri(ALICE));
     assert_eq!(report.reason_code, AbuseType(7));
-    assert_eq!(report.note, NOTE.as_bytes());
+    // draft-atwood-jmap-chat-mimi-00 §Reporting Abuse: the reason, a
+    // line feed and the note.
+    assert_eq!(report.note, format!("abuse\n{NOTE}").as_bytes());
     let [message] = &report.messages[..] else {
         panic!("one reported message: {report:?}");
     };
@@ -611,7 +616,7 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
 
     // 2. In "denied" bob's role lacks canReportAbuse: a.example refuses.
     let answer = bob.report(&[&in_denied]).await;
-    assert_eq!(answer["responseCode"], json!("notAllowed"), "{answer}");
+    assert_eq!(answer["status"], json!("refused:notAllowed"), "{answer}");
     let (_, status) = last_seen(&a);
     assert_eq!(status, 403);
 
@@ -667,14 +672,20 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
     bob.refused(&[&reported, &own], "invalidArguments").await;
     bob.refused(&[], "invalidArguments").await;
     // Limits, at and past each: the note, the number of messages, the
-    // reason code; and a message reported under another room.
+    // reason code; and a message reported under another room. The
+    // AbuseReport's note is the reason, a line feed and the note, so
+    // "abuse\n" (6 octets) and MAX_NOTE_LEN - 5 octets of note is one
+    // past the limit. A request without `reason` is refused
+    // (draft-atwood-jmap-chat-00 §Message/reportAbuse: it is required).
     for args in [
-        json!({"messageIds": [reported], "note": "n".repeat(MAX_NOTE_LEN + 1)}),
-        json!({"messageIds": (0..=MAX_REPORTED_MESSAGES).map(|i| format!("m{i}")).collect::<Vec<_>>()}),
-        json!({"messageIds": [reported], "reasonCode": 256}),
-        json!({"messageIds": [reported], "reasonCode": -1}),
-        json!({"messageIds": [reported, reported]}),
-        json!({"messageIds": [reported], "note": 5}),
+        json!({"messageIds": [reported], "reason": "abuse", "note": "n".repeat(MAX_NOTE_LEN - 5)}),
+        json!({"messageIds": (0..=MAX_REPORTED_MESSAGES).map(|i| format!("m{i}")).collect::<Vec<_>>(), "reason": "spam"}),
+        json!({"messageIds": [reported], "reason": "spam", "reasonCode": 256}),
+        json!({"messageIds": [reported], "reason": "spam", "reasonCode": -1}),
+        json!({"messageIds": [reported, reported], "reason": "spam"}),
+        json!({"messageIds": [reported], "reason": "spam", "note": 5}),
+        json!({"messageIds": [reported]}),
+        json!({"messageIds": [reported], "reason": 3}),
     ] {
         let (name, answer) = bob.call("Message/reportAbuse", args.clone()).await;
         assert_eq!(name, "error", "{args}: {answer}");
@@ -737,14 +748,24 @@ async fn reports_reach_the_hub_through_the_reporters_provider() {
     assert_eq!(a.seen.lock().unwrap().len(), seen_before);
 
     // 6. After a restart of bob's agent and account, the kept frank still
-    // reports.
+    // reports. This time with a `base:detail` reason and no note or
+    // reasonCode: the note is the reason as sent, the AbuseType 0.
     drop(bob);
     let bob = Client::open(&b, dir.path()).await;
-    let answer = bob.report(&[&reported]).await;
-    assert_eq!(answer["responseCode"], json!("accepted"), "{answer}");
+    let (name, answer) = bob
+        .call(
+            "Message/reportAbuse",
+            json!({"messageIds": [reported], "reason": "spam:bulk"}),
+        )
+        .await;
+    assert_eq!(name, "Message/reportAbuse", "{answer}");
+    assert_eq!(answer["status"], json!("accepted"), "{answer}");
+    assert!(answer.get("hubStatus").is_none(), "{answer}");
     let (again, status) = last_seen(&a);
     assert_eq!(status, 200);
     assert_eq!(again.messages, report.messages);
+    assert_eq!(again.note, b"spam:bulk");
+    assert_eq!(again.reason_code, AbuseType::RESERVED);
 }
 
 /// A room without franking (decision mimid-1wgh.52; a.example's operator
@@ -804,11 +825,7 @@ async fn unfranked_reports_reach_the_hub_unverified() {
     let reported = bob.message(&chat, text).await;
 
     let check = |bob_report: Value| {
-        assert_eq!(
-            bob_report["responseCode"],
-            json!("accepted"),
-            "{bob_report}"
-        );
+        assert_eq!(bob_report["status"], json!("accepted"), "{bob_report}");
         let (report, status) = last_seen(&a);
         assert_eq!(status, 200);
         assert_eq!(report.reporting_user, uri(BOB));

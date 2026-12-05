@@ -22,19 +22,22 @@ mimid-agent-store = { path = "../mimid-agent-store" }
 # the `export` feature, which only the binaries turn on.
 mimid-telemetry = { path = "../mimid-telemetry" }
 # The crate-jmap revision mimid-server uses.
-jmap-chat-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e", features = ["memory"] }
-jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e" }
-jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e" }
-jmap-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e" }
+jmap-chat-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
+jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+jmap-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
+# The MIMI binding of Message/reportAbuse: `reasonCode`, `hubStatus` and the
+# `refused:*` statuses (draft-atwood-jmap-chat-mimi-00 §Reporting Abuse).
+jmap-chat-mimi-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
 # VtcIceServer, for the relays the agent advertises to its own client
 # (src/vtc.rs). The VTC surface itself is bead mimid-1wgh.114.2.
-jmap-vtc-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e" }
+jmap-vtc-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
 # The VTC method handlers; AgentChat implements their VtcBackend over the
 # store (bead mimid-1wgh.114.2).
-jmap-vtc-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e", features = ["memory"] }
+jmap-vtc-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["memory"] }
 # RFC 8887: the extension-message seam a call signal reaches a client
 # through (src/vtc_stream.rs; bead mimid-1wgh.100).
-jmap-websocket = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "81464b8e", features = ["server"] }
+jmap-websocket = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f", features = ["server"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

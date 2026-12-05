@@ -38,7 +38,8 @@
 
 use jmap_chat_types::{
     BodyType, Chat, ChatBan, ChatContact, ChatKind, ChatMember, ChatMemberRole, DeliveryState,
-    Message, ReadPosition,
+    HistoryVisibility, Membership, Message, RECOMMENDED_CHAT_MEMBER_ROLES, ReadPosition,
+    SenderAssignedId,
 };
 use jmap_server::{Id, UTCDate};
 use mimid_agent_store::State;
@@ -88,6 +89,50 @@ fn object(value: Value) -> Map<String, Value> {
 /// draft makes `false`. Neither presence nor a count reaches the client.
 pub(crate) fn reachable(person: &record::Person) -> bool {
     person.clients.is_some_and(|n| n > 0)
+}
+
+/// A group Chat's `historyVisibility` (draft-atwood-jmap-chat-00 §Chat;
+/// bead mimid-1wgh.294): `joined`. A new member of an MLS group gets no
+/// key to the epochs before its Welcome, and the agent keeps only what it
+/// decrypted, so it gives a member only the Messages from its joining
+/// onwards (decision mimid-1wgh.19).
+pub(crate) const HISTORY_VISIBILITY: HistoryVisibility = HistoryVisibility::Joined;
+
+/// The ChatMember `role` of `participant` of `room` (decision
+/// mimid-1wgh.332; draft-atwood-jmap-chat-00 §ChatMember `role`): the
+/// room-policy-04 §3 `role_name` of their role when it is one of the
+/// draft's recommended names other than `banned` and the admin authority
+/// crate-jmap reads in it (`owner`, `admin`) agrees with the room's
+/// (`Room::is_moderator`: a moderation capability, decision
+/// mimid-1wgh.203 item 3); otherwise `admin` for a moderator and `member`
+/// for anyone else, as before. So a role named "owner" that may moderate
+/// is `owner`, one named "visitor" that may not is `visitor`, and one
+/// named "moderator" that may is `admin`, since crate-jmap gives
+/// `moderator` no admin authority.
+pub(crate) fn member_role(
+    room: &record::Room,
+    participant: &record::Participant,
+) -> ChatMemberRole {
+    let moderator = room.is_moderator(participant);
+    let named = participant
+        .role
+        .and_then(|index| room.role_names.get(&index))
+        .filter(|name| *name != "banned" && RECOMMENDED_CHAT_MEMBER_ROLES.contains(&name.as_str()))
+        .and_then(|name| serde_json::from_value::<ChatMemberRole>(json!(name)).ok())
+        .filter(|role| role.has_admin_authority() == moderator);
+    named.unwrap_or(if moderator {
+        ChatMemberRole::Admin
+    } else {
+        ChatMemberRole::Member
+    })
+}
+
+/// A stored `senderMsgId` as the JMAP type (draft-atwood-jmap-chat-00
+/// §Message IDs: an opaque string of 1 to 255 octets). The store's ids
+/// are the MIMI derivation or a front end's own, so one outside the
+/// bounds is a fault, reported rather than truncated.
+pub(crate) fn sender_assigned_id(id: &str) -> Result<SenderAssignedId, String> {
+    SenderAssignedId::new(id).map_err(|e| format!("senderMsgId {id:?}: {e}"))
 }
 
 fn date(ms: u64) -> UTCDate {
@@ -181,7 +226,7 @@ impl Render<'_> {
             made,
             false,
         );
-        contact.reachable = false;
+        contact.reachable = Some(false);
         Ok(object(normal::<ChatContact>(
             serde_json::to_value(contact).map_err(|e| e.to_string())?,
         )?))
@@ -220,11 +265,8 @@ impl Render<'_> {
 
     /// The ChatMembers of `room`, keeping the entries of `existing` for
     /// those already members; new entries are joined at `joined_at`. Each
-    /// one's role is the room's (decision mimid-1wgh.203 item 3, which
-    /// replaces mimid-1wgh.62 item 9): `admin` for a participant whose
-    /// role holds a moderation capability (`Room::is_moderator`), whatever
-    /// it is named, `member` otherwise; a banned participant (role 1,
-    /// "banned") is not a member, and neither is a user with no
+    /// one's role is the room's ([`member_role`]); a banned participant
+    /// (role 1, "banned") is not a member, and neither is a user with no
     /// ChatContact.
     pub(crate) fn members(
         &self,
@@ -237,11 +279,7 @@ impl Render<'_> {
             if room.is_banned(participant) {
                 continue;
             }
-            let role = if room.is_moderator(participant) {
-                ChatMemberRole::Admin
-            } else {
-                ChatMemberRole::Member
-            };
+            let role = member_role(room, participant);
             let Some(id) = self.known_id(&participant.user) else {
                 continue;
             };
@@ -249,6 +287,10 @@ impl Render<'_> {
                 Some(m) => {
                     let mut m = m.clone();
                     m.role = role;
+                    // A participant of the room has joined: an invited
+                    // Chat whose invite was accepted (decision
+                    // mimid-1wgh.333) loses the owner's `membership`.
+                    m.membership = None;
                     m
                 }
                 None => ChatMember::new(id, role, joined_at.clone()),
@@ -365,6 +407,7 @@ impl Render<'_> {
         } else {
             chat.name = Some(room.name.clone().unwrap_or_default());
             chat.members = Some(members);
+            chat.history_visibility = Some(HISTORY_VISIBILITY);
         }
         chat.message_expiry_seconds = room.message_expiry_seconds;
         chat
@@ -382,7 +425,7 @@ impl Render<'_> {
         let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
-            Id::from(message.sender_msg_id.as_str()),
+            sender_assigned_id(&message.sender_msg_id)?,
             sender,
             Id::from(message.room.as_str()),
             String::new(),
@@ -464,7 +507,7 @@ impl Render<'_> {
             seen,
             person.blocked,
         );
-        contact.reachable = reachable(person);
+        contact.reachable = Some(reachable(person));
         let mut value = object(serde_json::to_value(contact).map_err(|e| e.to_string())?);
         value.insert("displayName".to_owned(), json!(person.display_name));
         value.insert("did".to_owned(), json!(person.did));
@@ -500,6 +543,44 @@ impl Render<'_> {
         self.known_id(peer)
     }
 
+    /// A pending invite as the Chat the invited owner sees
+    /// (draft-atwood-jmap-chat-00 §Invitations; decision mimid-1wgh.333):
+    /// a group Chat under [`record::invite_key`], named by the Welcome's
+    /// room name (empty without one), whose only member is the owner,
+    /// with `membership` `invited` and `invitedBy` the inviter's
+    /// ChatContact when there is one. `None` for an invite this front
+    /// end does not show: one whose Welcome names no room, or a
+    /// sub-room's.
+    pub(crate) fn invited_chat(
+        &self,
+        invite: &record::Invite,
+        created_at: UTCDate,
+    ) -> Option<Chat> {
+        if invite.room.is_none() || invite.parent.is_some() {
+            return None;
+        }
+        let mut owner = ChatMember::new(
+            self.account.clone(),
+            ChatMemberRole::Member,
+            created_at.clone(),
+        );
+        owner.membership = Some(Membership::Invited);
+        owner.invited_by = invite.inviter.as_deref().and_then(|u| self.known_id(u));
+        let mut chat = Chat::new(
+            Id::from(record::invite_key(invite.number)),
+            ChatKind::Group,
+            created_at,
+            0,
+            vec![],
+            false,
+            true,
+        );
+        chat.name = Some(invite.room_name.clone().unwrap_or_default());
+        chat.members = Some(vec![owner]);
+        chat.history_visibility = Some(HISTORY_VISIBILITY);
+        Some(chat)
+    }
+
     /// A room as a Chat, without the `members` of a group Chat.
     pub(crate) fn room(&self, room: &record::Room) -> Result<Map<String, Value>, String> {
         let mut chat = Chat::new(
@@ -528,7 +609,7 @@ impl Render<'_> {
         let sender = self.sender_of(message);
         let mut jmap = Message::new(
             Id::from(message.key.as_str()),
-            Id::from(message.sender_msg_id.as_str()),
+            sender_assigned_id(&message.sender_msg_id)?,
             sender,
             Id::from(message.room.as_str()),
             String::new(),
@@ -877,6 +958,53 @@ mod tests {
     /// makes only the call marker (decision mimid-1wgh.205) a call. A
     /// sub-room without it is a Chat and no VTCCall; before the fix it
     /// was left out of Chat and shown as a call.
+    /// Decision mimid-1wgh.332, row by row. Oracle: the decision's text,
+    /// and room-policy-04 §10.2 for the capability values written here
+    /// by hand: canKick 0x000c (a moderation capability), canSendMessage
+    /// 0x0100 (not one).
+    #[test]
+    fn room_roles_show_a_recommended_name_only_where_its_authority_agrees() {
+        const KICK: u16 = 0x000c;
+        const SEND: u16 = 0x0100;
+        let mut room = records().rooms["R1"].clone();
+        let roles: [(u32, &str, &[u16]); 8] = [
+            (1, "banned", &[]),
+            (2, "owner", &[KICK, SEND]),
+            (3, "moderator", &[KICK, SEND]),
+            (4, "visitor", &[]),
+            (5, "owner", &[SEND]),
+            (6, "Speaker", &[SEND]),
+            (7, "Op", &[KICK]),
+            (8, "member", &[KICK]),
+        ];
+        room.role_names = roles
+            .iter()
+            .map(|(i, n, _)| (*i, (*n).to_owned()))
+            .collect();
+        room.role_capabilities = roles.iter().map(|(i, _, c)| (*i, c.to_vec())).collect();
+        let role = |index| {
+            let participant = Participant {
+                user: "mimi://a.example/u/alice".into(),
+                role: Some(index),
+            };
+            serde_json::to_value(member_role(&room, &participant)).unwrap()
+        };
+        // A recommended name whose authority agrees: kept.
+        assert_eq!(role(2), json!("owner"));
+        assert_eq!(role(4), json!("visitor"));
+        // `moderator` may moderate, which crate-jmap does not read in it.
+        assert_eq!(role(3), json!("admin"));
+        // `owner` without a moderation capability is not one here.
+        assert_eq!(role(5), json!("member"));
+        // Free-text names go by capability.
+        assert_eq!(role(6), json!("member"));
+        assert_eq!(role(7), json!("admin"));
+        // `member` that may moderate is admin.
+        assert_eq!(role(8), json!("admin"));
+        // Role 1 named banned is never shown by name.
+        assert_eq!(role(1), json!("member"));
+    }
+
     #[test]
     fn a_sub_room_that_is_not_a_call_is_a_chat() {
         let mut state = records();
@@ -925,6 +1053,7 @@ mod tests {
         assert_eq!(
             chat,
             json!({"id": "R1", "kind": "group", "createdAt": at, "unreadCount": 0,
+                   "historyVisibility": "joined",
                    "pinnedMessageIds": [], "muted": false, "receiveTypingIndicators": true,
                    "name": "kept",
                    "activeCallId": null, "activeCallAccountId": null,

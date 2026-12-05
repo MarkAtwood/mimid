@@ -873,7 +873,10 @@ impl Store {
                 self.person_for(&mut state, user, changes);
             }
         }
-        let key = self.mint();
+        let key = state
+            .invite_room_keys
+            .remove(uri)
+            .unwrap_or_else(|| self.mint());
         let participants = roles.participants(&participants);
         // room-policy-04 §5 fixed_membership with max_users 2 (§7.29).
         let direct = agent.is_direct(uri).unwrap_or(false);

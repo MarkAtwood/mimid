@@ -74,6 +74,14 @@ pub struct State {
     pub tombstone_generation: u64,
     /// Pending invites, read from the agent; not saved.
     pub invites: Vec<Invite>,
+    /// The keys the records of rooms joined from an invite take, by room
+    /// URI, from [`Store::accept_invite_as`](crate::Store::accept_invite_as)
+    /// until the sync that makes the record: a front end that showed the
+    /// invite as an object keeps that object's id for the room (the JMAP
+    /// front end's invited Chat, draft-atwood-jmap-chat-00 §Invitations;
+    /// decision mimid-1wgh.333). Not saved: after a restart in between,
+    /// the record takes a new key.
+    pub invite_room_keys: BTreeMap<String, Key>,
     /// The user's own did:webvh DID, read from their own leaves at each
     /// sync and not saved, as [`State::invites`] is.
     ///

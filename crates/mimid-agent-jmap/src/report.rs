@@ -1,7 +1,8 @@
 //! Abuse reports from a JMAP Chat client (bead mimid-oon0; decisions
-//! mimid-1wgh.59, mimid-1wgh.60). INVENTED, NOT FROM SPEC: neither
-//! draft-atwood-jmap-chat-00 nor draft-atwood-jmap-chat-mimi-00 defines a
-//! report method.
+//! mimid-1wgh.59, mimid-1wgh.60): `Message/reportAbuse` of
+//! draft-atwood-jmap-chat-00 §Message/reportAbuse, bound to MIMI as
+//! draft-atwood-jmap-chat-mimi-00 §Reporting Abuse says (bead
+//! mimid-1wgh.297).
 //!
 //! When [`AgentChat::sync`] stores a received message, the store keeps
 //! what a report needs with the room, in the message's record
@@ -14,25 +15,33 @@
 //! a restart; what was kept is dropped when its Message is destroyed. The
 //! user's own messages keep nothing.
 //!
-//! `Message/reportAbuse` takes:
+//! crate-jmap's handler decodes the request and refuses, with
+//! `invalidArguments`, a call naming no Message, one the account does not
+//! have, Messages of more than one Chat or one the owner sent; then
+//! [`ChatModeration::report_abuse`](jmap_chat_server::ChatModeration::report_abuse)
+//! comes here. The request:
 //!
-//! - `accountId`;
-//! - `messageIds`: 1 to [`MAX_REPORTED_MESSAGES`] ids of received Messages
-//!   of one Chat, sent by one user;
-//! - `reasonCode` (optional, default 0): the §5.9 `AbuseType`, 0 to 255
-//!   (the draft defines no codes yet, decision mimid-1wgh.5.32);
-//! - `note` (optional, default empty): at most [`MAX_NOTE_LEN`] octets.
+//! - `messageIds`: received Messages of one Chat, sent by one user; at
+//!   most [`MAX_REPORTED_MESSAGES`], each named once;
+//! - `reason`: `spam`, `abuse` or another value, carried as received in
+//!   the AbuseReport's `note`, since protocol-07 §5.9 assigns no
+//!   `AbuseType` beyond the reserved 0;
+//! - `note` (optional): after the `reason` and a line feed in the
+//!   AbuseReport's `note`, which together are at most [`MAX_NOTE_LEN`]
+//!   octets;
+//! - `reasonCode` (optional, default 0): the binding's own argument, the
+//!   §5.9 `AbuseType`, 0 to 255.
 //!
-//! A Message with nothing kept (not found, the user's own) is
+//! A Message with nothing kept (the user's own, a notice) is
 //! `invalidArguments` naming it, and nothing is sent. Otherwise the agent
 //! sends the report through the user's server to the room's hub
 //! ([`Agent::report_abuse`](mimid_agent_core::Agent::report_abuse)): the
 //! franked messages as `AbusiveMessage`s, the unfranked ones unverified in
-//! mimid's `abuse_extensions` component 0xF020. The answer is
-//! `{accountId, responseCode}` with `responseCode` `accepted`,
-//! `notAllowed` (the hub's room policy refused this user),
-//! `unverifiedMessage` (a frank did not verify at the hub), or `refused`
-//! with the hub's `status`. A server or hub that cannot be reached is
+//! mimid's `abuse_extensions` component 0xF020. The answer's `status` is
+//! `accepted`, `refused:notAllowed` (the hub's room policy refused this
+//! user), `refused:unverifiedMessage` (a frank did not verify at the hub),
+//! or `refused`, with `hubStatus` the HTTP status of the hub's answer when
+//! the server gave it. A server or hub that cannot be reached is
 //! `serverUnavailable`.
 //!
 //! # Limitations
@@ -44,36 +53,23 @@
 //! - Neither can a report without messages or an anonymous one be sent.
 //! - Messages stored before this version kept nothing if unfranked, and
 //!   their franks only if franked; those without cannot be reported.
-//! - The method is served under the JMAP Chat capability, which does not
-//!   define it.
+//! - `reasonCode` above 255 is refused: the §5.9 `AbuseType` is one octet,
+//!   where the binding allows any `UnsignedInt`.
 
-use std::sync::Arc;
-
-use jmap_server::{
-    CallContext, Dispatcher, HandlerFuture, HandlerOutput, Id, JmapError, JmapHandler,
+use jmap_chat_mimi_types::{
+    HUB_STATUS_ARGUMENT, STATUS_REFUSED_NOT_ALLOWED, STATUS_REFUSED_UNVERIFIED_MESSAGE,
+    report_reason_code,
 };
+use jmap_chat_types::{ReportAbuseRequest, ReportAbuseResponse};
+use jmap_server::{Id, JmapError};
 use mimid_agent_core::{AbuseType, AgentError, MAX_NOTE_LEN, MAX_REPORTED_MESSAGES, ReportOutcome};
 use mimid_agent_store::ActionError;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::backend::AgentChat;
 
 /// The method's name.
 pub const METHOD: &str = "Message/reportAbuse";
-
-/// Registers [`METHOD`] on `dispatcher`, served by `chat`.
-pub(crate) fn register(chat: &Arc<AgentChat>, dispatcher: &mut Dispatcher<Id>) {
-    dispatcher.register(METHOD, Arc::new(Handler(Arc::clone(chat))));
-}
-
-struct Handler(Arc<AgentChat>);
-
-impl JmapHandler<Id> for Handler {
-    fn call(&self, cx: CallContext<Id>) -> HandlerFuture {
-        let chat = Arc::clone(&self.0);
-        Box::pin(async move { chat.report_abuse(cx.args).await.map(HandlerOutput::new) })
-    }
-}
 
 fn invalid(why: impl Into<String>) -> JmapError {
     let why = why.into();
@@ -82,87 +78,99 @@ fn invalid(why: impl Into<String>) -> JmapError {
 }
 
 impl AgentChat {
-    async fn report_abuse(&self, args: Value) -> Result<Value, JmapError> {
-        let Value::Object(args) = args else {
-            return Err(invalid("arguments must be an object"));
-        };
-        match args.get("accountId") {
-            Some(Value::String(id)) if id == self.account.as_ref() => {}
-            Some(Value::String(_)) => return Err(JmapError::account_not_found()),
-            _ => return Err(invalid("accountId is required")),
-        }
-        let ids = message_ids(&args)?;
-        let reason = match args.get("reasonCode") {
-            None | Some(Value::Null) => AbuseType::RESERVED,
-            Some(value) => value
-                .as_u64()
-                .and_then(|code| u8::try_from(code).ok())
+    /// [`ChatModeration::report_abuse`](jmap_chat_server::ChatModeration::report_abuse)
+    /// for this account: the request, which crate-jmap has checked
+    /// against the core rules, sent as one AbuseReport (module docs).
+    pub(crate) async fn report_messages(
+        &self,
+        request: &ReportAbuseRequest,
+    ) -> Result<ReportAbuseResponse, JmapError> {
+        let ids = message_ids(&request.message_ids)?;
+        let reason = match report_reason_code(&request.extra) {
+            Ok(None) => AbuseType::RESERVED,
+            Ok(Some(code)) => u8::try_from(code)
                 .map(AbuseType)
-                .ok_or_else(|| invalid("reasonCode is an integer from 0 to 255"))?,
+                .map_err(|_| invalid("reasonCode is an integer from 0 to 255"))?,
+            Err(_) => return Err(invalid("reasonCode is an integer from 0 to 255")),
         };
-        let note = match args.get("note") {
-            None | Some(Value::Null) => "",
-            Some(Value::String(note)) if note.len() <= MAX_NOTE_LEN => note.as_str(),
-            Some(Value::String(_)) => {
-                return Err(invalid(format!("note is over {MAX_NOTE_LEN} octets")));
-            }
-            Some(_) => return Err(invalid("note is a string")),
-        };
+        let note = abuse_report_note(request)?;
         let keys: Vec<String> = ids.iter().map(crate::backend::key).collect();
         let reported = self
             .store
-            .report(&keys, reason, note)
+            .report(&keys, reason, &note)
             .await
             .map_err(action_error)?;
-        let code = match reported.outcome {
+        let mut answer = json!({ "accountId": self.account });
+        let status = match reported.outcome {
             ReportOutcome::Accepted => "accepted",
-            ReportOutcome::NotAllowed => "notAllowed",
-            ReportOutcome::UnverifiedMessage => "unverifiedMessage",
+            ReportOutcome::NotAllowed => STATUS_REFUSED_NOT_ALLOWED,
+            ReportOutcome::UnverifiedMessage => STATUS_REFUSED_UNVERIFIED_MESSAGE,
             ReportOutcome::Refused { status } => {
-                let mut answer = json!({
-                    "accountId": self.account,
-                    "responseCode": "refused",
-                });
                 // findings log F8: present only when the server gave it.
                 if let Some(status) = status {
-                    answer["status"] = json!(status);
+                    answer[HUB_STATUS_ARGUMENT] = json!(status);
                 }
-                return Ok(answer);
+                "refused"
             }
             // ReportOutcome is #[non_exhaustive].
             _ => "refused",
         };
+        answer["status"] = json!(status);
         tracing::info!(
             name: "abuse_report_sent",
             room_id = reported.room,
             messages = keys.len(),
-            outcome = code,
+            outcome = status,
             "abuse report sent"
         );
-        Ok(json!({ "accountId": self.account, "responseCode": code }))
+        // ReportAbuseResponse is #[non_exhaustive]: built through serde.
+        serde_json::from_value(answer).map_err(|e| {
+            tracing::error!(
+                name: "abuse_report_failed",
+                method = METHOD,
+                error = &e as &dyn std::error::Error,
+                "abuse report answer does not encode"
+            );
+            JmapError::server_fail("internal error")
+        })
     }
 }
 
-/// `messageIds`: 1 to [`MAX_REPORTED_MESSAGES`] distinct ids.
-fn message_ids(args: &Map<String, Value>) -> Result<Vec<Id>, JmapError> {
-    let Some(Value::Array(values)) = args.get("messageIds") else {
-        return Err(invalid("messageIds is required"));
+/// The AbuseReport's `note` (draft-atwood-jmap-chat-mimi-00 §Reporting
+/// Abuse): "the `reason`, followed, when the request has a `note`, by a
+/// line feed (U+000A) and that `note`", at most [`MAX_NOTE_LEN`] octets.
+/// The `reason` is the string as the client sent it, `base:detail`
+/// included.
+fn abuse_report_note(request: &ReportAbuseRequest) -> Result<String, JmapError> {
+    let reason = match serde_json::to_value(&request.reason) {
+        Ok(Value::String(reason)) => reason,
+        _ => return Err(invalid("reason is a string")),
     };
-    if values.is_empty() || values.len() > MAX_REPORTED_MESSAGES {
+    let note = match &request.note {
+        Some(note) => format!("{reason}\n{note}"),
+        None => reason,
+    };
+    if note.len() > MAX_NOTE_LEN {
+        return Err(invalid(format!(
+            "reason and note together are over {MAX_NOTE_LEN} octets"
+        )));
+    }
+    Ok(note)
+}
+
+/// `messageIds`: at most [`MAX_REPORTED_MESSAGES`] distinct ids.
+/// crate-jmap has refused an empty list already; it is checked again so
+/// the limit stands on its own.
+fn message_ids(ids: &[Id]) -> Result<&[Id], JmapError> {
+    if ids.is_empty() || ids.len() > MAX_REPORTED_MESSAGES {
         return Err(invalid(format!(
             "messageIds has 1 to {MAX_REPORTED_MESSAGES} ids"
         )));
     }
-    let mut ids: Vec<Id> = Vec::with_capacity(values.len());
-    for value in values {
-        let id = value
-            .as_str()
-            .map(|id| Id::from(id.to_owned()))
-            .ok_or_else(|| invalid("messageIds holds strings"))?;
-        if ids.contains(&id) {
+    for (at, id) in ids.iter().enumerate() {
+        if ids[..at].contains(id) {
             return Err(invalid(format!("Message {id} is named twice")));
         }
-        ids.push(id);
     }
     Ok(ids)
 }
