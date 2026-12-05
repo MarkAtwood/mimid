@@ -383,7 +383,10 @@ async fn agent_down_is_told_and_every_write_is_refused() {
 /// (decision mimid-1wgh.286): a call says it cannot be sent from here,
 /// WHOIS of the user's own nick says their DID is not known here rather
 /// than "none", and a service command that runs at the agent comes back
-/// with the agent's answer, the nick it named turned into the URI.
+/// with the agent's answer, the nick it named turned into the URI. A
+/// room's access is carried (decision mimid-1wgh.345 item 8): MODE -s
+/// changes it and the MODE line comes back; a catalogue number is not,
+/// and is answered with what to give instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_socket_does_not_carry_is_answered() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,12 +452,9 @@ async fn what_the_socket_does_not_carry_is_answered() {
     );
 
     // The room catalogue's commands run at the agent, a channel of a room
-    // shown here sent as its URI (decision mimid-1wgh.343 item 10); a
-    // MODE of a room's access has no request over the socket yet (bead
-    // mimid-7n7n.41.12) and says so.
+    // shown here sent as its URI (decision mimid-1wgh.343 item 10).
     irc.send("PRIVMSG *mimid :catalogue").await;
     irc.send("PRIVMSG *mimid :access #calls").await;
-    irc.send("MODE #calls -s").await;
     let lines = irc.sync().await;
     let said: Vec<&str> = lines
         .iter()
@@ -468,16 +468,43 @@ async fn what_the_socket_does_not_carry_is_answered() {
             && said[1].ends_with(": private (not discoverable), invite only; as it was made"),
         "{said:#?}"
     );
-    let refused: Vec<&str> = lines
+
+    // A room's access goes over the socket as SetRoomAccess (decision
+    // mimid-1wgh.345 item 8): the MODE line comes back when the change
+    // is read back, as in process, and the agent's record has it.
+    irc.send("MODE #calls -s").await;
+    let mode = irc
+        .until("the MODE line of #calls", |m| {
+            m.command == "MODE" && m.source == ALICE_MASK && m.params[0] == "#calls"
+        })
+        .await;
+    assert_eq!(mode.params[1..].join(" "), "-s");
+    assert!(
+        alice
+            .store
+            .state()
+            .rooms
+            .values()
+            .any(|r| r.discoverable && !r.open_join),
+        "the agent's record of #calls is discoverable"
+    );
+
+    // A catalogue number is still the front end's alone: the agent runs
+    // each Service request on its own and keeps no listing (decision
+    // mimid-1wgh.345 item 8; mimid-1wgh.343 item 1).
+    irc.send("PRIVMSG *mimid :join 1").await;
+    let lines = irc.sync().await;
+    let said: Vec<&str> = lines
         .iter()
-        .filter(|m| m.command == "NOTICE" && !m.source.starts_with("*mimid!"))
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
         .map(Msg::text)
         .collect();
-    assert!(
-        refused.iter().any(
-            |l| l.starts_with("mimid: the modes of #calls were not changed:")
-                && l.contains("no request over the front-end socket")
-        ),
+    assert_eq!(
+        said,
+        [
+            "1 is no number of a catalogue listing here; run catalogue, or give the room URI \
+          (mimi://<domain>/r/<id>)"
+        ],
         "{lines:#?}"
     );
 

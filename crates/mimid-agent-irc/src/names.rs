@@ -1054,6 +1054,10 @@ impl Names {
     pub fn note_catalogue(&mut self, state: &mut State, uri: &str) {
         let Some(entry) = state.catalogue_entry(uri) else {
             self.drop_catalogue_hold(uri);
+            if let Some(normal) = room_uri(uri) {
+                let kept = self.kept.forget_catalogue_channel(&normal);
+                logged(kept, "catalogue room");
+            }
             return;
         };
         let uri = entry.room.uri.clone();

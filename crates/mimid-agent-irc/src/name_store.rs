@@ -10,10 +10,10 @@
 //! - each room's channel name, or, for a one-to-one room, when its query
 //!   was closed (`PART <nick>`; bead mimid-2vcw);
 //! - each room catalogue room's channel name, held while the user is
-//!   not in it (docs/design/room-catalogue.md §6.1 "Names"); only
-//!   [`ExtNames`] keeps it, in the catalogue room's `ext["irc"]`, since no
-//!   catalogue reaches a front end out of process yet (bead
-//!   mimid-7n7n.41.12);
+//!   not in it (docs/design/room-catalogue.md §6.1 "Names"), by room URI:
+//!   [`ExtNames`] in the catalogue room's `ext["irc"]`,
+//!   [`crate::names_db::DbNames`] in a table of its own (decision
+//!   mimid-1wgh.345 item 9);
 //! - for each login, the highest system notice it was shown
 //!   (the system Chat; decision mimid-1wgh.217);
 //! - the Web Push subscriptions and the VAPID key (soju.im/webpush).
@@ -189,8 +189,7 @@ pub trait NameStore: std::fmt::Debug + Send {
 
     /// The channel name kept for catalogue room `room`, if any, as it was
     /// written (docs/design/room-catalogue.md §6.1 "Names"). None by
-    /// default: a store that keeps no catalogue names, such as one out of
-    /// process, where no catalogue arrives yet (bead mimid-7n7n.41.12).
+    /// default: a store that keeps no catalogue names.
     fn catalogue_channel(&self, room: &CatalogueRoom) -> Option<String> {
         let _ = room;
         None
@@ -210,6 +209,20 @@ pub trait NameStore: std::fmt::Debug + Send {
         channel: &str,
     ) -> Result<(), NameStoreError> {
         let _ = (state, uri, channel);
+        Ok(())
+    }
+
+    /// Catalogue room `uri` (in normal form) is gone from the catalogue:
+    /// drops the channel name kept for it, so that a room met again is
+    /// named afresh (decision mimid-1wgh.345 item 9). By default nothing:
+    /// a store that keeps the name in the catalogue's own row loses it
+    /// with the row.
+    ///
+    /// # Errors
+    ///
+    /// [`NameStoreError`] if the store could not write it.
+    fn forget_catalogue_channel(&mut self, uri: &str) -> Result<(), NameStoreError> {
+        let _ = uri;
         Ok(())
     }
 }
