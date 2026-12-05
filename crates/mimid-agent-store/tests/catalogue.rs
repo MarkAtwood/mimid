@@ -679,7 +679,7 @@ fn a_version_14_database_gains_the_catalogue_tables() {
 #[test]
 fn rows_that_break_a_rule_are_refused_at_load() {
     let cases: [(&str, &str); 7] = [
-        ("unknown kind", "UPDATE catalogue_sightings SET kind = 6"),
+        ("unknown kind", "UPDATE catalogue_sightings SET kind = 7"),
         ("kind zero", "UPDATE catalogue_sightings SET kind = 0"),
         (
             "unnormalized uri",

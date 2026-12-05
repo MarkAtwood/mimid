@@ -1,9 +1,10 @@
-//! A catalogue room looked up on the user's explicit request
-//! (docs/design/room-catalogue.md §5; bead mimid-7n7n.41.5):
-//! [`crate::Store::lookup_room`] applies §5.1's rules 3 and 4, asks the
-//! agent ([`mimid_agent_core::Agent::room_details`]), and keeps what the
-//! room's GroupInfo said, or the hub's refusal, as the room's details
-//! row.
+//! A room looked up on the user's explicit request
+//! (docs/design/room-catalogue.md §5; beads mimid-7n7n.41.5,
+//! mimid-7n7n.41.17): [`crate::Store::lookup_room`] records a room the
+//! catalogue does not hold with a [`SightingKind::Requested`] sighting
+//! (§3.5), applies §5.1's rules 3 and 4, asks the agent
+//! ([`mimid_agent_core::Agent::room_details`]), and keeps what the room's
+//! GroupInfo said, or the hub's refusal, as the room's details row.
 //!
 //! Nothing here runs unless a front end calls it for a user who asked
 //! (§5.1 rule 2; decision mimid-1wgh.314): no sync, listing, sighting or
@@ -13,9 +14,11 @@ use mimid_agent_core::lookup::{
     RoomDetails, RoomLookup, RoomRefusal, can_open_join, open_join_targets, plain_description,
 };
 
-use super::{CatalogueEntry, scan};
+use super::{CatalogueEntry, NewSighting, scan, sight};
 use crate::action::ActionError;
-use crate::record::{CatalogueDetails, DetailsRecord, DetailsSource, LookupRefusal, RoomFacts};
+use crate::record::{
+    CatalogueDetails, DetailsRecord, DetailsSource, LookupRefusal, RoomFacts, SightingKind,
+};
 use crate::store::Store;
 
 /// Whether `details`, a room's last details, keep it from being looked up
@@ -59,10 +62,14 @@ fn facts(details: &RoomDetails) -> RoomFacts {
 }
 
 impl Store {
-    /// Looks catalogue room `uri` (in any spelling) up, on the user's
-    /// explicit request of this one room (docs/design/room-catalogue.md
-    /// §5.1; decision mimid-1wgh.314), and keeps the answer as its details
-    /// row, of source [`DetailsSource::Fetched`]: what the room's verified
+    /// Looks room `uri` (in any spelling) up, on the user's explicit
+    /// request of this one room (docs/design/room-catalogue.md §5.1;
+    /// decision mimid-1wgh.314), and keeps the answer as its details row,
+    /// of source [`DetailsSource::Fetched`]. A room the catalogue does not
+    /// hold is first recorded with a [`SightingKind::Requested`] sighting,
+    /// met now, which stays whatever the answer (§3.5; decision
+    /// mimid-1wgh.338); a room it holds gets none, so asking again adds
+    /// nothing. The details row is what the room's verified
     /// GroupInfo says at its epoch, or the hub's refusal at epoch 0
     /// (decision mimid-1wgh.331). Returns the room's entry as it then
     /// stands, with [`crate::Change::CatalogueChanged`] recorded if the
@@ -75,9 +82,11 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Before anything is sent: [`ActionError::NotARoomUri`],
-    /// [`ActionError::NotCatalogued`] for a room the catalogue does not
-    /// hold (decision mimid-1wgh.337), and, without `again`,
+    /// Before anything is sent or recorded: [`ActionError::NotARoomUri`].
+    /// Before anything is sent: [`ActionError::NotCatalogued`] for a room
+    /// the catalogue does not hold and cannot take, because every room it
+    /// holds is one the user is in (decision mimid-1wgh.331 item 2), and,
+    /// without `again`,
     /// [`ActionError::ClosedWhenLookedUp`] for a room whose last look-up
     /// was refused, or whose last details say role 0 lacks `canOpenJoin`
     /// while the user is not in it (§5.1 rule 3). After:
@@ -85,9 +94,7 @@ impl Store {
     /// that fails the agent's checks, and then nothing is kept.
     pub async fn lookup_room(&self, uri: &str, again: bool) -> Result<CatalogueEntry, ActionError> {
         let room = scan::room_uri(uri).ok_or_else(|| ActionError::NotARoomUri(uri.to_owned()))?;
-        let entry = self
-            .catalogue_room(&room)
-            .ok_or_else(|| ActionError::NotCatalogued(room.clone()))?;
+        let entry = self.catalogue_or_request(&room)?;
         if !again && closed(entry.details.as_ref(), entry.joined) {
             return Err(ActionError::ClosedWhenLookedUp(room));
         }
@@ -134,6 +141,42 @@ impl Store {
         self.catalogue_room(&room)
             .ok_or(ActionError::NotCatalogued(room))
     }
+
+    /// Catalogue room `room` (normalized), recorded first with a
+    /// [`SightingKind::Requested`] sighting if the catalogue does not hold
+    /// it (§3.5; decision mimid-1wgh.338). The check and the sighting are
+    /// under one hold of the state, so a sighting that arrives meanwhile
+    /// cannot make a held room get a second one.
+    fn catalogue_or_request(&self, room: &str) -> Result<CatalogueEntry, ActionError> {
+        let mut changes = Vec::new();
+        let entry = {
+            let mut state = self.state();
+            if state.catalogue_entry(room).is_none() {
+                let new = NewSighting {
+                    uri: room.to_owned(),
+                    kind: SightingKind::Requested,
+                    at: super::seconds(crate::sync::now_ms()),
+                    by: None,
+                    message: None,
+                    name: None,
+                };
+                sight(&mut state, new, &mut changes)
+                    .map_err(|_| ActionError::NotCatalogued(room.to_owned()))?;
+            }
+            state.catalogue_entry(room)
+        };
+        if !changes.is_empty() {
+            tracing::info!(
+                name: "catalogue_room_requested",
+                room_id = room,
+                "recorded a room the user asked to look up"
+            );
+            self.record(changes);
+            // The next save, the sync's, writes the sighting.
+            self.want_sync();
+        }
+        entry.ok_or_else(|| ActionError::NotCatalogued(room.to_owned()))
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +192,21 @@ mod tests {
             source: DetailsSource::Fetched,
             record,
         }
+    }
+
+    /// The stored numbers (decisions mimid-1wgh.323, mimid-1wgh.338):
+    /// `Requested` is 6, after the reserved `Directory`, and each number
+    /// reads back as its kind.
+    #[test]
+    fn requested_is_six() {
+        assert_eq!(SightingKind::Requested.number(), 6);
+        assert_eq!(SightingKind::Directory.number(), 5);
+        for n in 1..=6 {
+            let kind = SightingKind::from_number(n).expect("a kind");
+            assert_eq!(i64::from(kind.number()), n);
+        }
+        assert_eq!(SightingKind::from_number(7), None);
+        assert_eq!(SightingKind::from_number(0), None);
     }
 
     /// §5.1 rule 3, by hand: unknown openness is looked up; a refusal is

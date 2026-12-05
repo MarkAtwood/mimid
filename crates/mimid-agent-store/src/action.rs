@@ -330,8 +330,10 @@ pub enum ActionError {
     /// ([`crate::catalogue::scan::room_uri`]).
     #[error("{0:?} is not a room URI")]
     NotARoomUri(String),
-    /// A room to look up that the room catalogue does not hold
-    /// (decision mimid-1wgh.337). Nothing was sent.
+    /// A room to look up that the room catalogue does not hold and
+    /// cannot take, because every room it holds is one the user is in
+    /// (decisions mimid-1wgh.331 item 2, mimid-1wgh.338), or that was
+    /// forgotten while it was looked up.
     #[error("{0} is not in the room catalogue")]
     NotCatalogued(String),
     /// A room to look up whose last look-up was refused, or said it is

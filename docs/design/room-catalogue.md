@@ -2,7 +2,8 @@
 
 Design note, 2026-12-04, for bead mimid-7n7n.41. Partly built: plan
 steps 1 to 5 (§9; the recognizer, §3.2; the tables, §4; the sources,
-§3.1 to §3.3; the look-up, §5). Mark
+§3.1 to §3.3; the look-up, §5), and the `Requested` sighting of a room
+the user asks to look up (§3.5; bead mimid-7n7n.41.17). Mark
 approved the plan on 2026-12-04 with his answers to eight questions
 (the bead's notes, Q1 to Q8), which this revision applies: only an
 explicit request looks a room up (Q2), JOIN of a catalogued channel
@@ -341,6 +342,28 @@ An expired or withdrawn listing is a further sighting, not an edit,
 which is the shape append-only already has. Nothing in §4 has to change
 for it; the kind is reserved now so the table's values do not move.
 
+### 3.5 Rooms the user asks about
+
+Mark, on decision mimid-1wgh.337 item 4 (2026-12-04): any room URI the
+user names in a look-up can be looked up, not only one the catalogue
+holds. A look-up (§5.1) of a room URI the catalogue does not hold first
+records a sighting of kind `Requested`, met now, with no `by`, `message`
+or `name`: the user asked, and no one showed it. It is made only from
+the user's explicit request of that one room (decision mimid-1wgh.314),
+never from a listing or a sync, and is append-only as every sighting is
+(decision mimid-1wgh.312). A room the catalogue holds already gets no
+`Requested` sighting, so asking again about the same room adds nothing
+and cannot push its `Message` sightings, which say who showed it, past
+`MAX_SIGHTINGS_PER_ROOM`; only after `forget-room` or eviction does a
+new request make one again. The sighting is recorded before the request
+is sent and stays whatever comes back: a refusal is kept as the room's
+details row, which needs the room held, and a request that fails on the
+way leaves the room held with no details, which the user can ask about
+again. The cost is that a mistyped room URI stays in the catalogue until
+`forget-room` or eviction. A URI that names no room is refused with
+nothing recorded or sent. These readings, and the number 6, are decision
+mimid-1wgh.338.
+
 ## 4. The record
 
 ### 4.1 Shape
@@ -365,9 +388,10 @@ catalogue_details   (uri TEXT, epoch INTEGER, fetched_at INTEGER,
   bound (§4.4) and `LIST` need no scan; `ext`, the per-front-end map
   every record has (agent-frontends.md §2 "Front-end extensions"), where
   IRC keeps the channel name it gave the room.
-- **Sighting**: `kind` is `Member`, `Message`, `Declined`, `Lapsed` or
-  (later) `Directory`; `at` the time in seconds; `by` the user URI who
-  showed it to us (sender, inviter; none for `Member`); `message` the
+- **Sighting**: `kind` is `Member`, `Message`, `Declined`, `Lapsed`,
+  `Requested` or (later) `Directory`; `at` the time in seconds; `by` the
+  user URI who showed it to us (sender, inviter; none for `Member` and
+  `Requested`); `message` the
   store key of the message, for `Message`; `name` the room name the
   source carried, for `Declined` (from the Welcome) and `Member`.
 - **Details**: what one GroupInfo, or one sync of a room the user is
@@ -502,9 +526,17 @@ throwaway store and joins nothing), the hub as one of the group's
 external senders, and `room_metadata` naming the room. The four
 components are read through mimi-protocol's and mimi-room-policy's
 codecs, each capped at `MAX_LOOKUP_COMPONENT_LEN` (1 MiB); one too long
-or malformed fails the look-up and keeps nothing. Only a room the
-catalogue holds can be looked up. Which provider errors count as
-refusals, and those readings, are decision mimid-1wgh.337. The GroupInfo
+or malformed fails the look-up and keeps nothing. Which provider errors
+count as refusals, and those readings, are decision mimid-1wgh.337.
+Any room URI can be looked up (bead mimid-7n7n.41.17): one the
+catalogue does not hold is first recorded with a `Requested` sighting
+(§3.5), under the same hold of the store's state as the check, and then
+looked up as a catalogue room is; when the catalogue is full of rooms
+the user is in, `NotCatalogued` answers and nothing is sent. The tests
+(crates/mimid-agent-store/tests/catalogue_lookup.rs) count the
+`FetchGroupInfo` requests: none for a URI that names no room, which
+records nothing, and none for a listing or a sync after the sightings;
+the `Requested` rows load as saved after a restart. The GroupInfo
 request, its answer's checks and decryption are one function that
 `join_external` and `fetch_tree` share with it.
 
@@ -1134,7 +1166,7 @@ open, pending Mark.
 | 17 | `discoverable` and `open_join` as two flags | yes; front ends may offer `public` for both (Mark, Q6) | mimid-1wgh.320 |
 | 18 | The open-join role 0 entry: `canOpenJoin` only, `(0 → [2])` | yes | mimid-1wgh.321 |
 | 19 | The target role `join_open` asks for | the first non-zero index in role 0's `(0 → targets)` entry | mimid-1wgh.322 |
-| 20 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5 | mimid-1wgh.323 |
+| 20 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5; `Requested`=6 (row 28) | mimid-1wgh.323 |
 | 21 | A non-discoverable room the user was given a link to is listed | yes, marked `private` (Mark, Q8) | mimid-1wgh.324 |
 | 22 | Who may change each flag | `discoverable` `canChangeRoomMembershipStyle` (decision mimid-1wgh.6.43), open join `canChangeRoleDefinitions` (mimid-1wgh.6.2); checked by the agent first | mimid-1wgh.325 (open) |
 | 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 (open) |
@@ -1142,6 +1174,7 @@ open, pending Mark.
 | 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 (open) |
 | 26 | The recognizer as built (§3.2): whitespace, controls and format controls (Cf) end a URI; trailing non-ASCII punctuation (P*) is stripped like `.,;:!?`; an IRI is mapped to its URI by RFC 3987 §3.1 (NFC, non-ASCII L*/N*/M*/P* percent-encoded), and a non-ASCII symbol or host makes it no room; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated; Mark's second review replaced cutting, then dropping, with the IRI mapping | mimid-1wgh.329 (closed; bugs mimid-7n7n.41.14, mimid-7n7n.41.15) |
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
+| 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).

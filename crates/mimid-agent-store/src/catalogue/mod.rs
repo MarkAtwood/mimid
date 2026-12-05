@@ -1,12 +1,13 @@
 //! The room catalogue (docs/design/room-catalogue.md, bead mimid-7n7n.41):
 //! every room the user has met, from the rooms they are in that are
 //! discoverable, the room URIs in the messages they receive, and the
-//! invites they declined or that lapsed.
+//! invites they declined or that lapsed, and the rooms they asked to look
+//! up.
 //!
 //! [`scan`] finds room URIs in message text (§3.2), `sources` records
 //! what a sync, a declined invite and an invite that cannot be joined
 //! show (§3.1 to §3.3), and `lookup` asks a room's hub about it when the
-//! user asks (§5). [`Catalogue`] holds
+//! user asks (§5), recording a room it did not hold (§3.5). [`Catalogue`] holds
 //! the rooms met (§4): for each, its [`CatalogueRoom`], its
 //! [`Sighting`]s and at most one [`CatalogueDetails`], kept in
 //! [`crate::State::catalogue`] and saved in three tables of
@@ -42,8 +43,11 @@
 //!
 //! # Limitations
 //!
-//! - A room is looked up ([`crate::Store::lookup_room`], `lookup`, §5)
-//!   only if the catalogue holds it already (decision mimid-1wgh.337).
+//! - A room the user asks to look up ([`crate::Store::lookup_room`],
+//!   `lookup`, §5) that the catalogue does not hold is recorded with a
+//!   [`SightingKind::Requested`] sighting before it is asked for, and
+//!   keeps it if the look-up fails (decision mimid-1wgh.338): a mistyped
+//!   room URI stays until `forget-room` or eviction.
 //! - The sources (`sources`, §3.1 to §3.3) record what this device
 //!   receives: a room met only on another of the user's devices is not
 //!   here.
