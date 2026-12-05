@@ -661,6 +661,16 @@ impl ProviderHandle {
         self.stream().requests(kind)
     }
 
+    /// Test only (feature `fail-points`): the steps of the stream's
+    /// reconnection task so far, once there are at least `count`: each
+    /// loss it saw with the delay it drew, and each delay that ran out
+    /// and woke the sync.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub async fn reconnections(&self, count: usize) -> Vec<crate::stream::Reconnection> {
+        self.stream().reconnections(count).await
+    }
+
     /// Test only (feature `fail-points`): parks the next request of
     /// `kind`, the agent's or a handle's, before it is sent, until the
     /// returned hold is released or dropped.

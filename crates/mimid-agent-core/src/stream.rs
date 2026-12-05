@@ -566,6 +566,14 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (answer, waiting) = oneshot::channel();
         lock(&self.shared.pending).insert(id, (op.kind(), answer));
+        // The reader marks the connection dead before it fails what is
+        // outstanding, so a request entered after that is seen here and
+        // not left for nothing to answer until the timeout (bead
+        // mimid-67e0.6).
+        if !self.alive() {
+            lock(&self.shared.pending).remove(&id);
+            return Err(stream_error(what, "the connection is closed"));
+        }
         let frame = ClientMessage::Request(Request {
             v: VERSION,
             id,
@@ -826,14 +834,43 @@ async fn reap(link: Arc<Link>, connection: Arc<Connection>) {
 /// Test only (feature `fail-points`): how many requests of each kind the
 /// stream sent, the requests a test asked to hold before they are sent
 /// ([`Stream::hold_next`]), so a test can see what was asked of the
-/// provider and fix the order of two tasks' requests, and the kinds whose
-/// next request fails unsent ([`Stream::fail_next_request`]).
+/// provider and fix the order of two tasks' requests, the kinds whose
+/// next request fails unsent ([`Stream::fail_next_request`]), and what
+/// the reconnection task did ([`Stream::reconnections`]).
 #[cfg(feature = "fail-points")]
 #[derive(Default)]
 struct FailPoints {
     counts: Mutex<HashMap<OpKind, u64>>,
     holds: Mutex<HashMap<OpKind, Hold>>,
     fails: Mutex<std::collections::HashSet<OpKind>>,
+    reconnections: Mutex<Vec<Reconnection>>,
+    /// Notified at each entry of `reconnections`.
+    reconnected: Notify,
+}
+
+/// Test only (feature `fail-points`): one step of the reconnection task
+/// ([`keep`]), as [`Stream::reconnections`] lists them, so a test can
+/// time the delays from the loss the task saw rather than from when it
+/// cut the connection, and wait for the loss to be seen.
+#[cfg(feature = "fail-points")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reconnection {
+    /// A connection was found lost.
+    Lost {
+        /// When.
+        at: tokio::time::Instant,
+        /// The delay drawn before the sync is woken.
+        delay: Duration,
+    },
+    /// A delay ran out and the sync was woken.
+    Woke {
+        /// When.
+        at: tokio::time::Instant,
+        /// The delay drawn before it is woken again, if the connection
+        /// stays down.
+        next: Duration,
+    },
 }
 
 /// For a kind held: the sender that says the request has arrived, and
@@ -860,6 +897,12 @@ impl FailPoints {
             ));
         }
         Ok(())
+    }
+
+    /// Records a step of the reconnection task.
+    fn reconnected(&self, step: Reconnection) {
+        lock(&self.reconnections).push(step);
+        self.reconnected.notify_waiters();
     }
 }
 
@@ -1060,7 +1103,13 @@ async fn keep(link: Arc<Link>) {
                 failures = 1;
             }
             let wait = RECONNECT.delay(failures, None);
-            due = tokio::time::Instant::now() + wait;
+            let now = tokio::time::Instant::now();
+            due = now + wait;
+            #[cfg(feature = "fail-points")]
+            link.points.reconnected(Reconnection::Lost {
+                at: now,
+                delay: wait,
+            });
             tracing::info!(
                 name: "agent_stream_lost",
                 retry_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
@@ -1077,7 +1126,11 @@ async fn keep(link: Arc<Link>) {
                 // cannot; while it stays down, again after the next delay.
                 link.wake.notify_one();
                 failures = failures.saturating_add(1);
-                due = tokio::time::Instant::now() + RECONNECT.delay(failures, None);
+                let next = RECONNECT.delay(failures, None);
+                let now = tokio::time::Instant::now();
+                due = now + next;
+                #[cfg(feature = "fail-points")]
+                link.points.reconnected(Reconnection::Woke { at: now, next });
             }
             // A connection opened in the meantime has gone too: look
             // again at which.
@@ -1339,6 +1392,28 @@ impl Stream {
             .get(&kind)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Test only: the reconnection task's steps so far, in order, once
+    /// there are at least `count` of them. Woken by each step, not by a
+    /// clock.
+    #[cfg(feature = "fail-points")]
+    pub async fn reconnections(&self, count: usize) -> Vec<Reconnection> {
+        let points = &self.link.points;
+        loop {
+            // Registered before the look, so a step between the two
+            // still wakes this.
+            let stepped = points.reconnected.notified();
+            tokio::pin!(stepped);
+            stepped.as_mut().enable();
+            {
+                let steps = lock(&points.reconnections);
+                if steps.len() >= count {
+                    return steps.clone();
+                }
+            }
+            stepped.await;
+        }
     }
 
     /// Test only: parks the next request of `kind` before it is sent,
@@ -1868,6 +1943,28 @@ pub(crate) mod tests {
         };
         send(&mut socket, ack(request.id, result)).await;
         call.await.unwrap().unwrap();
+        stream.close().await;
+    }
+
+    /// Bead mimid-67e0.6: a request made on a connection whose reader
+    /// has already ended fails at once. Its reader failed what was
+    /// outstanding when it ended, so nothing would answer this one, and
+    /// the caller (the sync loop) would wait [`TIMEOUT`] for it, with no
+    /// reconnection attempt in the meantime.
+    #[tokio::test]
+    async fn a_call_on_a_connection_already_lost_fails_at_once() {
+        let (base, mut accepted) = fake_provider().await;
+        let stream = Stream::open(&base, "token").await.unwrap();
+        stream.keeper.abort();
+        let connection = Arc::clone(&*stream.link.connection.lock().await);
+        drop(accepted.recv().await.unwrap());
+        let lost = stream.link.lost().await;
+        assert!(Arc::ptr_eq(&lost, &connection));
+        let error = connection
+            .call("Chat/get", Op::ListChats)
+            .await
+            .expect_err("nothing can answer on a lost connection");
+        assert!(!error.to_string().contains("timed out"), "{error}");
         stream.close().await;
     }
 
