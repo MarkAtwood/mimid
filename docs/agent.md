@@ -412,6 +412,51 @@ For the two loopback providers in [operating.md](operating.md#example-two-federa
 - **JMAP Chat abuse reports**: `Message/reportAbuse` (draft-atwood-jmap-chat-00, bound to MIMI by draft-atwood-jmap-chat-mimi-00 §Reporting Abuse) takes `messageIds` (received Messages of one Chat and one sender, at most 16), `reason` (`spam`, `abuse`, or `base:detail`), an optional `note` and an optional `reasonCode` (0 to 255). The hub receives one AbuseReport whose note is the `reason`, a line feed and the `note`. The answer's `status` is `accepted`, `refused:notAllowed`, `refused:unverifiedMessage` or `refused`, the last with `hubStatus`, the HTTP status of the hub's answer, when the server gave it. Before this version the method took `reasonCode` alone and answered `responseCode`.
 - **IRC**: connect to the `[irc]` `listen` address, or with TLS to `listen_tls`, and send a credential with SASL or `PASS`. With `[tailnet] identity = true`, a connection from a tailnet node the agent recognises needs no credential at all (see `[tailnet]`). The same holds for a `mimid-irc` program's listeners (below).
 
+## Rooms you are not in: the catalogue
+
+MIMI has no way to search for rooms. The agent instead remembers every room you have met, in `mimid.sqlite`, as its room catalogue (docs/design/room-catalogue.md). A room is met when:
+
+- a message you receive or send contains its room URI, `mimi://<domain>/r/<id>`, in its text or in a `text/uri-list` part (at most 4 rooms per message; no other link form is recognised);
+- you decline an invite to it, or accepting one fails because the invite cannot be joined from;
+- you are in it and it is discoverable;
+- you look it up or join it by its URI.
+
+Each meeting is kept with when it happened and who showed you the room. Nothing is ever edited: the catalogue holds at most 1024 rooms and 16 meetings per room (the first always kept), and past that the oldest are dropped, never a room you are in. **A message being deleted does not remove what it told the catalogue.** When a message is retracted, expires or is burned after reading, the catalogue still says that this room was linked, by whom and when, though never the message's text. Only `forget-room` (below) removes it. Each device keeps its own catalogue from what it received; they are not synchronised.
+
+**Nothing is fetched by itself.** Receiving a link, listing the catalogue, and IRC's `LIST` (even `LIST #one-channel`) send nothing anywhere: they show only what is stored. The agent asks about a room only when you name that one room in `lookup` or `join`.
+
+**What a look-up reveals.** A look-up asks the room's hub for the room's GroupInfo, through your own provider, under your own user URI; there is no anonymous look-up. Your provider and the room's hub both learn that you asked about that room, and when, whether or not the room lets you in. The room's members are not told by the protocol, but whoever runs the hub is often the room's owner, or the provider of whoever showed you the link, and can tell them that you looked: it is the tracking-pixel problem. Your provider cannot read the answer, which is encrypted to the agent. What comes back is the room's name, subject, description, number of users and devices, and whether it is discoverable and open, as of that moment; the agent keeps the counts, not the member list. Before the first look-up the agent says so: *"a look-up asks the room's hub about the room: your provider and the hub learn that you asked, and whoever runs the hub can tell the room's owner, or whoever showed you the room, that you looked"*. On IRC this comes once per connection; in the JMAP system Chat once per system Chat each time the agent starts; through `mimid-irc` before every look-up.
+
+**What a join reveals.** Joining adds you to the room's participant list: its members see you arrive, its hub records it, and your provider adds the room to your account. A join is not confirmed first; the answer says what it revealed.
+
+**A room that said no.** A room whose look-up was refused, or whose last details say it is not open, is not asked again unless you add `again`. A look-up of a room URI the catalogue does not hold keeps nothing unless the room answers with its details, so a mistyped URI leaves no trace. A join always asks the hub, whatever the catalogue says.
+
+**Commands**, the same in IRC's `*mimid` and the JMAP system Chat:
+
+| Command | Does |
+|---|---|
+| `catalogue [<text>]` | Lists every room in the catalogue, newest first and numbered: how and when it was last met, and what its details say (`no details`, `closed when looked up on <date>`, or its name, users, discoverable or private, open or invite only). `<text>` keeps only rooms whose URI, name, subject or description contains it. Sends nothing. |
+| `lookup <room> [again]` | Looks one room up, as above. |
+| `join <room>` | Joins one room from outside, at once. The join first asks the hub for the room as a look-up does, so it reveals the same, and then more (above). A room whose policy does not let outsiders in is refused before you are added. |
+| `forget-room <room>` | Deletes the room and everything kept about it from the catalogue. It comes back if it is shown to you again. Forgetting a room you are in does not leave it. |
+| `create <name> [discoverable] [open] [public]` | Hosts a new room that may be found (`discoverable`), joined by anyone with its URI (`open`), or both (`public`). |
+| `access <room> [discoverable or private] [open or invite] [public]` | With no flag, shows a room's access and who last changed it; with flags, changes it in one Commit. Only for a room you are in. |
+
+A `<room>` is a room URI or the number the last `catalogue` printed. On IRC it may also be a `#channel`, and `create` takes `#name`; in the system Chat it may be the id of the room's Chat, and `create`'s name is every word before the flags, as typed. Numbers are kept per IRC connection, and per system Chat until the agent stops; `mimid-irc` refuses them, so give the channel or URI there.
+
+**Discoverable and open** are two separate flags of the room's policy (room-policy-04): a discoverable room says it may be found, and an open room lets anyone who is not a participant add themselves as a member. A room made with IRC's plain `JOIN #name`, or by a JMAP client, is neither. Changing `discoverable` needs the role capability `canChangeRoomMembershipStyle` and changing open join `canChangeRoleDefinitions`; in rooms mimid made, both belong to the admin role, which the creator has. A room whose roles do not say which role an open joiner gets cannot be made open. Closing a room does not remove the people who joined while it was open.
+
+**On IRC:**
+
+- `LIST` shows your channels, then up to 200 catalogue rooms you are not in, newest first. Each catalogue room holds a channel name of its own, and its topic starts `[not joined; <how> <date>]`, where `<how>` is `link from <nick>`, `invite from <nick> declined`, `invite lapsed`, `was in it` or `asked about`, with `; private` added when its details say it is not discoverable. Then its subject or description, `(closed as of <date>)` for a room that refused a look-up, or `(no details; /msg *mimid lookup <channel>)`. The user count is 0 when unknown.
+- `JOIN` of a catalogue room's channel joins the room at once; the channel follows when the room arrives. A refusal by the hub or by the room's policy is 473, any other failure 403. `JOIN` of a name no room holds still hosts a new room.
+- `MODE #channel` answers with `+s` for a room that is not discoverable and `+i` for one that is not open (`CHANMODES=b,,,inst`). `MODE #channel -s` makes it discoverable and `-i` open, `+s` and `+i` the reverse; one MODE line is one Commit. A role without the capability gets 482. Every member's IRC clients see the MODE line, from whoever made the change.
+- `/msg *mimid rooms` ends with the number of catalogue rooms you are not in, if there are any.
+
+**On JMAP**, the system Chat's commands are the only way: there is no JMAP Chat property for discoverable or open yet (it waits for a jmap-chat draft to name one, bead mimid-1wgh.302), so a change made on IRC or in the system Chat does not show on the Chat object. Use `access <room>` to see it.
+
+Not supported: join codes, and rooms whose GroupInfo is too large for the hub to send in one answer, which can be neither looked up nor joined.
+
 ## IRC out of the agent's process: `mimid-irc`
 
 `mimid-irc` is the IRC front end as a program of its own. It serves IRC exactly as `[irc]` does, every line the same, but it reaches the agent over the front-end socket instead of running inside it. The agent's in-process `[irc]` stays the default; run `mimid-irc` when you want IRC restarted, upgraded or supervised apart from the agent, or a second IRC server with names of its own.
@@ -463,7 +508,7 @@ Clients log in with the agent token or an app password, exactly as with `[irc]`:
 
 **Running several.** The agent's in-process `[irc]` and any number of `mimid-irc` programs may run against one agent at once, each with its own `state_dir` and `instance`. They name people and rooms independently, each in its own store: the same room can be `#lobby` on one and `#lobby-x7q2` on another if their names were given in a different order, a query closed on one stays open on the other, and each shows the system notices its own logins have not seen. Give each its own `listen` port.
 
-What `mimid-irc` cannot do that `[irc]` can: send a call (`*mimid call`; send it from a JMAP client of the agent), show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list.
+What `mimid-irc` cannot do that `[irc]` can: send a call (`*mimid call`; send it from a JMAP client of the agent), show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list. The room catalogue's commands work there, but a number from `catalogue` is refused (give the channel or the room URI), and a change of `MODE ±s±i` or a catalogue `JOIN` that the room's policy refuses is answered with a NOTICE or 403 instead of 482 or 473 (bead mimid-ltf0).
 
 ## Goguma
 

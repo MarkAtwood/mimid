@@ -1276,7 +1276,9 @@ its own store.
 | Role without canSendMessage | A PRIVMSG or DCC SEND to the room is answered at once with 404 `Cannot send to channel: your role in this room may not send messages (canSendMessage)`, from the room record (`Room::may_send`), and nothing is queued (decision mimid-1wgh.203 item 4). |
 | Bans | `MODE #c b` lists the room's banned users as 367 `nick!*@domain`, then 368. `MODE #c +b nick` (or `nick!*@*`) is `Store::ban`, `-b` is `unban`. Other masks are refused with a NOTICE and change nothing. |
 | Kick | `KICK #c nick :reason` removes the user (`Store::change_members`, `Agent::remove`; room-policy-04 §8.1.2 `canRemoveParticipant`): off the participant list, their clients out, in one Commit, so only a new invite brings them back, as an IRC user expects of KICK. The reason is not sent; MIMI carries none (§7.16). `/msg *mimid remove #c nick` does the same, and `/msg *mimid kick #c nick` is the MIMI kick, `Store::kick` (`canKick`: the user's clients leave; they stay a participant). Decision mimid-1wgh.182. |
-| Channel modes | `CHANMODES=b,,,nt`; 324 answers `+nt`, which is true: only members send, and the room policy says who sets the topic (§7.14). No 329 (§7.15). 004 lists the same modes. |
+| Channel modes | `CHANMODES=b,,,inst`; 324 answers `+nt`, which is true: only members send, and the room policy says who sets the topic (§7.14), with `+s` when the room is not discoverable and `+i` when role 0 lacks `canOpenJoin`, in ASCII order (`+inst`). No 329 (§7.15). 004 lists the same modes with `o`. |
+| Room access | `MODE #c ±s±i` is one `Store::set_room_access` Commit; 482 for a role without `canChangeRoomMembershipStyle` (`s`) or `canChangeRoleDefinitions` (`i`). A change by anyone reaches every member's clients as `:<nick> MODE #c <modes>` from the committer (`Room::access_set`). room-catalogue.md §6.1, §7.2; decisions mimid-1wgh.318, mimid-1wgh.343. |
+| Catalogue room (not joined) | Holds a channel name as a pending invite does (`Held::Catalogue`, kept in the catalogue room's `ext["irc"]`). `LIST` shows it after the joined channels, from what is stored, marked `[not joined; <how> <date>]`; JOIN of its name is `Store::join_catalogue_room`, an external Commit at once, 473 when refused. room-catalogue.md §6.1; decisions mimid-1wgh.315 to mimid-1wgh.317. |
 | Message | PRIVMSG from the sender's hostmask, with `time` (`accepted_at`) and `msgid` (`senderMsgId`). A body with newlines, or longer than one line, is split on line breaks and UTF-8 boundaries; only the first line carries `msgid`. |
 | Own message sent elsewhere (JMAP, another IRC connection) | PRIVMSG from the user's own hostmask. Whether every client shows those well without echo-message is *unverified*. |
 | Reply | The text addressed `<nick>: ` to the replied-to sender, unless it starts so already, and `+draft/reply=<msgid of the target>` when message-tags is on (§7.26). |
@@ -1393,7 +1395,7 @@ notifications for four capabilities this front end does not have. (IRC v2 adds `
 be honoured at all, each for a reason in §7.40.)
 
 ISUPPORT (005): `CASEMAPPING=ascii`, `CHANTYPES=#&`, `PREFIX=(o)@`,
-`CHANMODES=b,,,nt`, `NICKLEN=30`, `CHANNELLEN=64`, `TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:,PART:,KICK:1,WHOIS:1`,
+`CHANMODES=b,,,nt` (`b,,,inst` since the room catalogue, room-catalogue.md §6.1), `NICKLEN=30`, `CHANNELLEN=64`, `TARGMAX=PRIVMSG:1,NOTICE:1,JOIN:,PART:,KICK:1,WHOIS:1`,
 `LINELEN=512`, `UTF8ONLY`, `NETWORK=mimid`. Invalid UTF-8 from the client
 is refused with a NOTICE saying the line was not sent; a client with
 `standard-replies` gets `FAIL * INVALID_UTF8` instead (§7.40). This is
@@ -1427,8 +1429,9 @@ From docs/irc-lessons.md "Must do":
 - **Channels**: `JOIN`, `PART` (question 1), `TOPIC` (read; set is the
   room's subject, §7.14), `NAMES`, `MODE` (queries answer 324, no 329
   (§7.15), then 367/368, 348/349 empty, 346/347 empty; never 482 for a
-  query; `+o -o +b -b`), `KICK`, `INVITE`, `LIST` (322 per room, then
-  323).
+  query; `+o -o +b -b`; `+s -s +i -i` since the room catalogue,
+  room-catalogue.md §7.2), `KICK`, `INVITE`, `LIST` (322 per room, then
+  323; the catalogue's rooms after them, room-catalogue.md §6.1).
 - **Users**: `WHO` (always ends 315), `WHOIS` (always ends 318, with 401
   first for an unknown nick), `WHOWAS` (class 1 below; always ends 369,
   with 406 first for a nick this run has not given), `ISON`, `USERHOST`,
@@ -1461,9 +1464,13 @@ From docs/irc-lessons.md "Must do":
   help`. The parser and the handlers of the commands both front ends
   take live there; IRC keeps the rest. The
   `join <number>`, `create <name>` and `leave #c` that this bullet listed
-  before §7 were never built, since §7 gave each to an IRC verb: JOIN of
-  an unknown name hosts the room and PART leaves it (§7.1), and JOIN of
-  `#<channel>` or `&invite-<number>` accepts an invite (§7.5, §7.13).
+  before §7 were not built as listed, since §7 gave each to an IRC verb:
+  JOIN of an unknown name hosts the room and PART leaves it (§7.1), and
+  JOIN of `#<channel>` or `&invite-<number>` accepts an invite (§7.5,
+  §7.13). The room catalogue added `join <room>`, of a room the user is
+  not in, and `create #name [discoverable] [open] [public]`, for a room
+  that may be found or joined from outside, with `catalogue`, `lookup`,
+  `forget-room` and `access` (room-catalogue.md §6.1).
   `remove #c <nick> [reason]`, for taking someone off the participant
   list, is built and does what KICK does, and `kick #c <nick> [reason]`
   is the MIMI kick, which takes their clients out and leaves them a
@@ -2006,6 +2013,14 @@ Added on 2026-11-20:
       its emptied record goes at the same time. An edit or retraction that
       arrives after the message is gone here is dropped as one of a
       message not stored.
+    - **The room catalogue.** A room URI in the message was recorded as
+      a sighting when the message was stored, and the deletion leaves it:
+      the catalogue still says that the room was linked, by whom and
+      when, though not the text (room-catalogue.md §3.2, "No
+      withdrawal" and "The cost"; decision mimid-1wgh.312). The same
+      holds for §7.21's and §7.22's deletions and for a retraction.
+      Test: mimid-agent-store `tests/catalogue_sources.rs`
+      `links_make_sightings_and_no_deletion_takes_them_back`.
     - Tests: mimid-agent-store `tests/expiry.rs`
       `the_senders_time_deletes_every_copy_and_its_blobs`,
       `edits_and_retractions_keep_the_expiry`,
@@ -2021,7 +2036,8 @@ Added on 2026-11-20:
     message older than that many seconds, counted from its arrival here
     (`receivedAt`, §7.18), is deleted by the same path as §7.20,
     notices included; the sender's time still applies, and whichever comes
-    first wins. It is set by `Chat/set` create or update of a room-bound
+    first wins, and a deleted message's room catalogue sightings stay,
+    as §7.20 says. It is set by `Chat/set` create or update of a room-bound
     Chat (null or 0 clears it), and from IRC by `/msg *mimid expire #c
     <duration>` (`90s`, `30m`, `12h`, `7d`, `2w`, at most a year; `off`
     clears it; without a duration it is shown). A change made from one
@@ -2055,7 +2071,8 @@ Added on 2026-11-20:
     - **Whose copy.** The receiver's only; the sender's copy, on any of
       the sender's devices, is not affected (draft-atwood-jmap-chat-00
       §Message). `burnOnRead` deletes at the read,
-      `expiresAfterReadSeconds` so many seconds after it; burn wins.
+      `expiresAfterReadSeconds` so many seconds after it; burn wins. The
+      message's room catalogue sightings stay, as §7.20 says.
     - **What a read is.** The store keeps the first read
       (`Message::read_at`, only for a received message with a read rule;
       `Store::mark_read`). On JMAP: the owner's `readAt` on the Message

@@ -87,7 +87,7 @@ Never offered, because nothing behind them exists: `away-notify`,
 |---|---|---|
 | `CASEMAPPING` | `draft-hardy-irc-isupport-00.txt` | `ascii`: A–Z fold and nothing else, not the rfc1459 pairs |
 | `CHANTYPES` | the same | `#&`; `&` names a pending invite (§7.13) |
-| `PREFIX`, `CHANMODES` | the same | `(o)@` and `b,,,nt` |
+| `PREFIX`, `CHANMODES` | the same | `(o)@` and `b,,,inst`: `i` and `s` are a room's access (room-catalogue.md §6.1; decision mimid-1wgh.318) |
 | `NICKLEN`, `CHANNELLEN` | the same | 30 and 64 |
 | `TARGMAX` | the same | one target per PRIVMSG, NOTICE, KICK and WHOIS; JOIN and PART unlimited |
 | `LINELEN` | the same | 512 |
@@ -111,7 +111,7 @@ Messaging and rooms, each with its MIMI form.
 | `PRIVMSG` to a nick | Modern, `client-survey.md` §10 S2 | the one-to-one room with that user (`direct` in the store), opened if there is none |
 | `NOTICE` | Modern "NOTICE message" | the same send; never answered with an error |
 | `TAGMSG` | `ircv3-message-tags.md` | a reaction when it carries `+draft/react`, nothing otherwise |
-| `JOIN #name` | Modern "JOIN message" | an existing room shown under that channel name, or a room hosted with that name |
+| `JOIN #name` | Modern "JOIN message" | an existing room shown under that channel name; a pending invite's name, accepting it; a catalogue room's name, `Store::join_catalogue_room`: an external Commit at once, 473 when the hub or the room's policy refuses (room-catalogue.md §5.3, §6.1); otherwise a room hosted with that name |
 | `JOIN &invite-<n>` | `agent-frontends.md` §7.13 | accepting that pending invite |
 | `PART` | Modern | `Store::leave`: the hub removes the user |
 | `INVITE` | Modern | `Store::invite` by user URI or `user@domain`; the hub's room policy decides |
@@ -121,6 +121,7 @@ Messaging and rooms, each with its MIMI form.
 | `MODE +o`/`-o` | Modern "MODE message" | the participant's role: admin and member in room-policy-04 terms |
 | `MODE +b`/`-b` | Modern | the banned role; `MODE #chan b` lists it |
 | `MODE n`, `MODE t` | Modern | nothing to set: a notice says so, since MIMI has no such room flag |
+| `MODE +s`/`-s`, `+i`/`-i` | Modern "Secret Channel Mode", "Invite-Only Channel Mode" | the room's access: `s` is `base_room_policy.discoverable` false, `i` role 0 without `canOpenJoin` (room-policy-04 §5, §8.1.1); one MODE line is one `Store::set_room_access` Commit, 482 for a role without the capability; 324 shows both (room-catalogue.md §7.2) |
 | `MARKREAD` | `ircv3-read-marker.md` | `Store::set_read_position`, which may delete a burn-on-read message |
 | `REDACT` | `ircv3-message-redaction.md` | `Store::retract`; only the sender may, per mimi-content-10 §9.3 |
 | `CHATHISTORY` | `ircv3-chathistory.md` | `Store::history`, in hub order, ≤1000 per page; `TARGETS` lists the rooms shown |
@@ -139,7 +140,7 @@ Questions about users and the server.
 | `WHOWAS` | Modern, RFC 2812 §3.6.3 | one 314/312 pair per nick the person held, newest first, from the history in `ext["irc"]` |
 | `WHO` | Modern "WHO message" | a channel's members, an exact nick, or a mask over the visible users (`names::mask_matches`), bounded |
 | `USERHOST`, `ISON` | Modern | the nicks this run has given |
-| `LIST` | Modern "LIST message" | the channels this connection shows, or only those its first parameter names |
+| `LIST` | Modern "LIST message" | the channels this connection shows, then up to 200 room catalogue rooms not joined, marked `[not joined; <how> <date>]` (room-catalogue.md §6.1); or only those its first parameter names. From what is stored: no `LIST` asks a hub anything |
 | `NAMES` without a channel | Modern | every channel shown |
 | `VERSION` | Modern | 351 and the ISUPPORT replies |
 | `ADMIN` | Modern, decision `mimid-1wgh.142` | the user's URI, their provider's domain, and their MIMI address in 259 where Modern wants an email address |
