@@ -1006,8 +1006,8 @@ async fn replay(socket: &mut Socket) -> (Vec<String>, String) {
 
 /// Bead mimid-e64f.21: past the account's key material limit, the
 /// stream answers `rateLimited` with `retryAfter`, before the request is
-/// checked. Oracle: draft-atwood-jmap-chat-mimi-00 §capability
-/// (jmap-chat-spec 43ee02c) and the limit the server was given (2, then
+/// checked. Oracle: docs/design/binary-live-stream.md §5.6 and the limit
+/// the server was given (2, then
 /// one an hour).
 #[tokio::test]
 async fn key_material_over_the_limit_is_rate_limited() {

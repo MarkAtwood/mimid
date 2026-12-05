@@ -1,5 +1,5 @@
-//! What the room operations share (draft-atwood-jmap-chat-mimi-00
-//! §Rooms): the size check, the bound-Chat rule, and how a relay failure
+//! What the room operations share (docs/design/binary-live-stream.md
+//! §8): the size check, the bound-Chat rule, and how a relay failure
 //! maps to an operation error (decision JM-6).
 
 use crate::follower::FollowerError;
@@ -42,7 +42,7 @@ pub(crate) fn check_mls_object(
 
 /// Requires a Chat of `caller`'s account with `room_id`. With `bound`, it
 /// must be bound to the room; otherwise any Chat with that `roomId` will
-/// do (§Room/unbind).
+/// do (binary-live-stream.md §8.7, §8.8).
 pub(crate) async fn require_chat(
     method: &'static str,
     store: &Store,
@@ -74,7 +74,7 @@ pub(crate) async fn require_chat(
 /// Requires `room_id` to be a MIMI room URI, without requiring a Chat of
 /// the account for it: GroupInfo/fetch and the external Commit of
 /// Room/update reach a room the account is not in yet
-/// (draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch, §Room/update; bead
+/// (docs/design/binary-live-stream.md §8.5, §8.9; bead
 /// mimid-1wgh.12.46).
 pub(crate) fn require_room_uri(method: &'static str, room_id: &str) -> Result<(), OpError> {
     if crate::hub::room_uri_domain(room_id).is_some() {

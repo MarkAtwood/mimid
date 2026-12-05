@@ -1,6 +1,6 @@
 ; Send = {"v": 2, "t": "Send", "id": 300, "room": "mimi://a.example/r/x",
 ;         "message": h'000102', "silent": true}
-; (draft-atwood-jmap-chat-mimi-00 §Room/send silent; bead mimid-e64f.20)
+; (docs/design/binary-live-stream.md §8.6 silent; bead mimid-e64f.20)
 ; Keys by length, then bytes: t, v, id, room, silent, message.
 a6                                  ; map, 6 pairs
 61 74                               ; "t"

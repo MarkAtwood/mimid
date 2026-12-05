@@ -86,8 +86,8 @@
 //!
 //! A refusal after a proposal was stored rebuilds the room from its stored
 //! state. Every refusal is `notAllowed` (decision mimid-1wgh.6.55), with
-//! the check that failed in `errorDescription` (draft-atwood-jmap-chat-mimi-00
-//! §capability and §Room/update, jmap-chat-spec 735503c; clean-room
+//! the check that failed in `errorDescription` (protocol-07 §5.3;
+//! docs/design/binary-live-stream.md §5.3, §8.5; clean-room
 //! finding C5, amending bead mimid-1wgh.49, which sent it empty). A Commit
 //! or proposal that is not valid MLS is told apart from a policy refusal
 //! there: its description starts "the commit is not valid MLS" or "a
@@ -700,7 +700,7 @@ fn stage_commit(
                 error = &error as &dyn std::error::Error,
                 "commit failed MLS validation"
             );
-            // draft-atwood-jmap-chat-mimi-00 §Room/update: not valid MLS,
+            // docs/design/binary-live-stream.md §8.5: not valid MLS,
             // rather than refused by policy (clean-room finding C5).
             return refuse_with(room_id, "the commit is not valid MLS", &error, false);
         }

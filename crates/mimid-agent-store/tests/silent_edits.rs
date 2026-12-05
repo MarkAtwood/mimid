@@ -1,5 +1,5 @@
 //! Edits and retractions go with Room/send `silent`
-//! (draft-atwood-jmap-chat-mimi-00 §Room/send: a message recipients need
+//! (docs/design/binary-live-stream.md §8.6: a message recipients need
 //! but need not be woken for, "such as ... an edit"), as the store's
 //! option says (`Store::set_silent_edits`, on by default), and a plain
 //! message does not; a send again after a crash keeps it.

@@ -670,7 +670,7 @@ async fn two_providers_over_the_stream_only() {
         reply,
     );
 
-    // 4. A silent message (draft-atwood-jmap-chat-mimi-00 §Room/send;
+    // 4. A silent message (docs/design/binary-live-stream.md §8.6;
     // bead mimid-e64f.20): accepted and stored like any other, and the
     // recipient reads it as before (mimid has no push to skip; a
     // subscription still delivers it).
@@ -813,7 +813,7 @@ async fn two_providers_over_the_stream_only() {
     )
     .await;
 
-    // 5a. §Clients (jmap-chat-spec bde5330; bead mimid-e64f.22): the
+    // 5a. binary-live-stream.md §8.5, §10 (bead mimid-e64f.22): the
     // accepted external Commit bound bob2's key to bob's account at b, so
     // b lists two Clients for bob. A third client's external Commit is past
     // maxClients (2 here): refused with forbidden before it reaches the
@@ -926,7 +926,7 @@ async fn two_providers_over_the_stream_only() {
     alice_client.assert_empty().await;
     bob_client.assert_empty().await;
 
-    // 7. alice, removed, unbinds her Chat (draft §Chat.roomId). With no
+    // 7. alice, removed, unbinds her Chat (binary-live-stream.md §8.1). With no
     // bound Chat her account may send only an external Commit (bead
     // mimid-1wgh.12.46): a proposal is refused before it reaches the hub.
     assert_eq!(

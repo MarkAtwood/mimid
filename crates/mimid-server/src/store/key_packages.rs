@@ -48,7 +48,7 @@ pub enum KeyPackageInsert {
     /// mimid-1wgh.12.27).
     OverQuota,
     /// The client is new and the user has the most clients allowed
-    /// (draft-atwood-jmap-chat-mimi-00 `maxClients`).
+    /// (docs/design/binary-live-stream.md §4.2 `maxClients`).
     TooManyClients,
 }
 
@@ -57,12 +57,12 @@ pub enum KeyPackageInsert {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct InsertOptions {
     /// Replace the client's last-resort KeyPackage instead of refusing a
-    /// second one (draft-atwood-jmap-chat-mimi-00 §KeyPackage/set).
+    /// second one (docs/design/binary-live-stream.md §9.1).
     pub replace_last_resort: bool,
     /// The most KeyPackages the user may have stored, if limited.
     pub max_key_packages: Option<u64>,
     /// The most clients (bound signature keys) the user may have, if
-    /// limited (draft-atwood-jmap-chat-mimi-00 `maxClients`).
+    /// limited (docs/design/binary-live-stream.md §4.2 `maxClients`).
     pub max_clients: Option<u64>,
 }
 
@@ -164,7 +164,7 @@ impl Store {
                 .await?;
             }
             // The first KeyPackage of a signature key binds it, and makes
-            // its Client record (draft-atwood-jmap-chat-mimi-00 §Clients).
+            // its Client record (docs/design/binary-live-stream.md §9.1, §10).
             None => {
                 if let Some(maximum) = options.max_clients {
                     let clients: i64 =

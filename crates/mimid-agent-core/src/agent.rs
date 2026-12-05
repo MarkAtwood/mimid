@@ -155,7 +155,7 @@ pub struct HostOptions {
     /// Whether the room carries `room_metadata` (protocol-07 §7.6). A room
     /// with it requires every member to support the component
     /// (mls-extensions-11 §5), so a room for users of providers that do
-    /// not can leave it out (draft-atwood-jmap-chat-mimi-00 §Room/create).
+    /// not can leave it out (docs/design/binary-live-stream.md §8.4).
     pub metadata: bool,
     /// An open room: no franking and no room policy, only the participant
     /// list (decision mimid-1wgh.52). A mimid hub refuses to host it
@@ -858,8 +858,8 @@ pub enum Event {
     },
     /// Messages of `room` could not be delivered: the group missed
     /// Commits that the provider no longer has (deleted after its
-    /// `messageRetention`, or by its operator; draft-atwood-jmap-chat-mimi-00
-    /// §capability; decision mimid-1wgh.83), so the application messages
+    /// `messageRetention`, or by its operator; docs/design/binary-live-stream.md
+    /// §6.6; decision mimid-1wgh.83), so the application messages
     /// between `from` and `to` (hub acceptance times, milliseconds since
     /// the UNIX epoch; `from` is `None` when nothing came before) are lost
     /// to this device. Reported once per gap, when the device has rejoined
@@ -883,7 +883,7 @@ pub enum Event {
 }
 
 /// One of the user's clients as the server lists it: a signature key
-/// bound to the account (draft-atwood-jmap-chat-mimi-00 §Clients).
+/// bound to the account (docs/design/binary-live-stream.md §10).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Device {
@@ -946,7 +946,7 @@ pub struct Agent {
     /// memory only.
     key_package_sequences: BTreeMap<String, u64>,
     /// The `roomId` of each Chat a Message came from, `None` for a Chat
-    /// without one (draft-atwood-jmap-chat-mimi-00 §Chat.roomId), so that
+    /// without one (docs/design/binary-live-stream.md §8.1), so that
     /// a Welcome is known by the room it was stored for (bead
     /// mimid-6vsz). Read with Chat/get when a Message comes from a Chat
     /// not in it.
@@ -1692,7 +1692,7 @@ impl Agent {
 
     /// The user's clients as the server lists them, this device among
     /// them once it has published a KeyPackage
-    /// (draft-atwood-jmap-chat-mimi-00 §Clients).
+    /// (docs/design/binary-live-stream.md §10.1).
     ///
     /// # Errors
     ///
@@ -1705,10 +1705,11 @@ impl Agent {
     /// Forgets another client of this user, such as a lost device: its
     /// Client record is destroyed, which unbinds its key and destroys its
     /// KeyPackages, and then its leaves are removed by Commit from every
-    /// room this device shares with it (§Client/set: "A client that
-    /// destroys the record of another of the owner's clients ... removes
-    /// that client's leaves, with `Room/update`, from the rooms they
-    /// share"). The user stays a participant of each room. A room whose
+    /// room this device shares with it (docs/design/binary-live-stream.md
+    /// §10.2: "A client that destroys the record of another of the user's
+    /// clients, such as a lost device, removes that client's leaves with
+    /// `Update` from the rooms they share"). The user stays a participant
+    /// of each room. A room whose
     /// Commit fails is in [`ForgottenDevice::failed`], not an error; the
     /// leaves can be removed later by another Commit.
     ///
@@ -2181,8 +2182,8 @@ impl Agent {
     /// Has the server host a new room (Room/create) with this user as its
     /// only participant, and returns the room URI. The room ID is the
     /// server's `roomIdPrefix` and the base32 of 16 random octets, the MLS
-    /// group ID 16 more random octets (draft-atwood-jmap-chat-mimi-00
-    /// §Room/create). The server accepts the room only from a signature key
+    /// group ID 16 more random octets (docs/design/binary-live-stream.md
+    /// §8.4). The server accepts the room only from a signature key
     /// bound to the account, which the first KeyPackage/set does; if this
     /// identity never published one, one is published first.
     ///
@@ -2791,8 +2792,8 @@ impl Agent {
     /// Joins, by external Commit, every room of this user that this
     /// device is not in (decision mimid-1wgh.61): a new device of a user
     /// ends up in the user's rooms (protocol-07 §3.6). The rooms are the
-    /// `roomId`s of the account's Chats (draft-atwood-jmap-chat-mimi-00
-    /// §Chat.roomId); each one this device does not know gets
+    /// `roomId`s of the account's Chats (docs/design/binary-live-stream.md
+    /// §8.1, §8.2); each one this device does not know gets
     /// GroupInfo/fetch (protocol-07 §5.6) and an external Commit through
     /// Room/update. A room joins only if a device of the user accepted it
     /// (bead mimid-f2rn; decision mimid-1wgh.63): its Chat's
@@ -3243,9 +3244,9 @@ impl Agent {
     }
 
     /// Rejoins, by external Commit, each room whose group fell behind
-    /// (decision mimid-1wgh.83; draft-atwood-jmap-chat-mimi-00
-    /// §capability `messageRetention`: "Such a client MAY rejoin the room
-    /// by external join"). A room the hub lets back in is joined at its
+    /// (decision mimid-1wgh.83; docs/design/binary-live-stream.md §6.6:
+    /// such a client "MAY rejoin the room by external Commit"). A room the
+    /// hub lets back in is joined at its
     /// current epoch ([`Agent::joined_externally`] reports the lost
     /// messages); one it refuses, or that cannot be joined, is left, with
     /// an [`Event::Problem`] saying it needs a new invite and an
@@ -3535,8 +3536,8 @@ impl Agent {
     /// the NestedPart); [`Agent::send_edit_with`] gives an edit of a reply
     /// its `inReplyTo`.
     /// With `silent`, it goes with Room/send `silent`: recipients need it
-    /// but need not be woken for it (draft-atwood-jmap-chat-mimi-00
-    /// §Room/send).
+    /// but need not be woken for it (docs/design/binary-live-stream.md
+    /// §8.6).
     ///
     /// # Errors
     ///
@@ -3958,7 +3959,7 @@ impl Agent {
 
     /// [`Agent::send_content`], with Room/send `silent` when `silent`: the
     /// server may skip push notifications for it
-    /// (draft-atwood-jmap-chat-mimi-00 §Room/send), as for a message the
+    /// (docs/design/binary-live-stream.md §8.6), as for a message the
     /// recipients need but need not be woken for, such as an edit.
     ///
     /// # Errors
@@ -7480,8 +7481,8 @@ fn group_info_request(
 /// The room of the MLS group `group_id` with the `room_metadata` component
 /// `metadata`, whose Welcome the server stored in a Chat bound to
 /// `chat_room`: the metadata's room_uri when the group has one, else
-/// `chat_room` (draft-atwood-jmap-chat-mimi-00 §Fanout Messages; room
-/// metadata is optional, §Room/create, and a Room/create room's group ID
+/// `chat_room` (docs/design/binary-live-stream.md §6.1 rule 2; room
+/// metadata is optional, §8.4, and a `CreateRoom` room's group ID
 /// is random; bead mimid-6vsz), else the group ID if it is a URI.
 fn room_of_group(
     group_id: &[u8],

@@ -32,7 +32,7 @@
 //! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) | no |
 //! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | no |
 //! | `call <#channel> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) | no |
-//! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; draft-atwood-jmap-chat-mimi-00 §Clients), each with its fingerprint; or a contact's, with fingerprint, credential and trust ([`identity`]) | yes |
+//! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; docs/design/binary-live-stream.md §10.1), each with its fingerprint; or a contact's, with fingerprint, credential and trust ([`identity`]) | yes |
 //! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) | yes |
 //! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust ([`identity`]) | yes |
 //! | `verify <user> code <check>` | verifies the person, `<check>` being the digits `identity` printed in the line to type, so only a code the user was shown can be confirmed ([`identity`], "Verifying what was shown") | yes |

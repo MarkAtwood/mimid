@@ -1,4 +1,4 @@
-//! `Send` (draft-atwood-jmap-chat-mimi-00 §Room/send; bead
+//! `Send` (docs/design/binary-live-stream.md §8.6; bead
 //! mimid-1wgh.12.7).
 //!
 //! It carries `room` and `message`, an MLSMessage of wire format

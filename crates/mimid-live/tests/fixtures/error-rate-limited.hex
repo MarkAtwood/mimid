@@ -1,5 +1,5 @@
 ; Error = {"v": 2, "t": "Error", "id": 7, "code": "rateLimited", "retryAfter": 2}
-; (draft-atwood-jmap-chat-mimi-00 §capability retryAfter; bead mimid-e64f.21)
+; (docs/design/binary-live-stream.md §5.3, §5.6; bead mimid-e64f.21)
 ; Keys: t, v, id, code, retryAfter.
 a5                                  ; map, 5 pairs
 61 74                               ; "t"

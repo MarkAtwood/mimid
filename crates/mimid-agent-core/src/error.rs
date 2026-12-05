@@ -100,7 +100,7 @@ pub enum AgentError {
     /// KeyPackage (`credentialTypes` of `ProviderHello`), and this
     /// identity's is not one of them, so the agent publishes no
     /// KeyPackage: the provider would refuse it
-    /// (draft-atwood-jmap-chat-mimi-00 §capability; bead
+    /// (docs/design/binary-live-stream.md §4.2, §9.1; bead
     /// mimid-1wgh.177.1.6). Trying again does not help; another
     /// identity, or a provider that accepts this type, does.
     #[error(

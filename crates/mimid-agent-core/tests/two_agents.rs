@@ -563,8 +563,8 @@ async fn a_room_without_metadata_and_a_lone_leave() {
 
 /// A Welcome into a room without `room_metadata` is an invite like any
 /// other: the room is the `roomId` of the Chat the server stored the
-/// Welcome in (draft-atwood-jmap-chat-mimi-00 §Fanout Messages; room
-/// metadata is optional, §Room/create), and it has no name. Before the
+/// Welcome in (docs/design/binary-live-stream.md §6.1 rule 2; room
+/// metadata is optional, §8.4), and it has no name. Before the
 /// fix the agent refused to join it: "the group has no room URI" (bead
 /// mimid-6vsz, clean-room findings C14).
 ///

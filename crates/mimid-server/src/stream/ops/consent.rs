@@ -1,6 +1,6 @@
 //! The Consent operations, `ListConsent`, `CreateConsent`,
-//! `UpdateConsent` and `DestroyConsent` (draft-atwood-jmap-chat-mimi-00
-//! §Consent; bead mimid-1wgh.12.43).
+//! `UpdateConsent` and `DestroyConsent` (docs/design/binary-live-stream.md
+//! §11; bead mimid-1wgh.12.43).
 //!
 //! A Consent record is one of the account's [`ConsentRecord`]s: one
 //! ConsentScope (protocol-07 §5.7) in which the account's user is the
@@ -11,7 +11,7 @@
 //! Each change is delivered through [`Follower::send_consent`] before it
 //! is stored: a `request` or `cancel` when the user is the requester, a
 //! `grant` or `revoke` when the user is the target. mimid sends revokes:
-//! the draft lets a server skip them, and a requester that is told can
+//! the note (§11.4) lets a provider skip them, and a requester that is told can
 //! stop asking. An unknown other user is `invalidProperties` naming that
 //! user's URI; an entry another provider did not take is
 //! `consentNotSent`, and the record does not change.

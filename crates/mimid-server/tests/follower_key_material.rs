@@ -583,8 +583,8 @@ async fn by_default_a_lone_last_resort_key_package_is_handed_out_once() {
     assert_eq!(p.claims().await.len(), 1);
 }
 
-/// With reuse on (mls-extensions-11 §6.4; draft-atwood-jmap-chat-mimi-00
-/// §Handing Out KeyPackages; clean-room finding C7, scenario s6): a client
+/// With reuse on (mls-extensions-11 §6.4; docs/design/binary-live-stream.md
+/// §9.4 rule 4; clean-room finding C7, scenario s6): a client
 /// that published only a last-resort KeyPackage gets it handed out in
 /// every response, and it stays stored.
 #[tokio::test]
@@ -601,8 +601,8 @@ async fn with_reuse_a_lone_last_resort_key_package_is_handed_out_and_kept() {
     assert_eq!(p.listed().await, BTreeSet::from([reference(&last_resort)]));
 }
 
-/// draft-atwood-jmap-chat-mimi-00 §Handing Out KeyPackages (jmap-chat-spec
-/// 735503c; clean-room finding C7): when every client is exhausted, which
+/// docs/design/binary-live-stream.md §9.4 rule 5 (clean-room finding
+/// C7): when every client is exhausted, which
 /// happens only when none has a last-resort KeyPackage, userStatus is
 /// noCompatibleMaterial and each client is listed as
 /// keyMaterialExhausted; with one client served it is partialSuccess.

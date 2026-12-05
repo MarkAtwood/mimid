@@ -1,7 +1,7 @@
 //! An agent that was away longer than its server's message retention, or
 //! whose server's operator deleted messages by hand (decisions
-//! mimid-1wgh.82, mimid-1wgh.83; draft-atwood-jmap-chat-mimi-00
-//! §capability `messageRetention`): it missed a Commit the server no
+//! mimid-1wgh.82, mimid-1wgh.83; docs/design/binary-live-stream.md §4.2
+//! `messageRetention`, §6.6): it missed a Commit the server no
 //! longer has, finds that its group fell behind at the next message,
 //! rejoins the room by external Commit, reports the lost messages once,
 //! and then exchanges messages again.

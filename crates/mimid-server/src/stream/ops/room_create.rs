@@ -1,4 +1,4 @@
-//! `CreateRoom` (draft-atwood-jmap-chat-mimi-00 §Room/create; bead
+//! `CreateRoom` (docs/design/binary-live-stream.md §8.4; bead
 //! mimid-1wgh.12.4).
 //!
 //! It carries `room`, `groupInfo` (an MLSMessage of wire format
@@ -225,7 +225,7 @@ pub(crate) async fn create_core(
         Err(error) => return Err(server_fail(&error)),
     }
 
-    // The creator's Chat, bound from now (§Chat.roomId).
+    // The creator's Chat, bound from now (binary-live-stream.md §8.1).
     let since = store
         .follower_next_seq()
         .await

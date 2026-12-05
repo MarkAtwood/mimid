@@ -1,5 +1,5 @@
 //! `credentialTypes` of `ProviderHello` (bead mimid-1wgh.177.1.6;
-//! draft-atwood-jmap-chat-mimi-00 §capability): an agent whose credential
+//! docs/design/binary-live-stream.md §4.2): an agent whose credential
 //! type the provider does not list publishes no KeyPackage and says why;
 //! one whose type is listed, or a provider that lists none, publishes as
 //! before.

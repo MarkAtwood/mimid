@@ -48,8 +48,8 @@
 //!    `success` if every client got a KeyPackage, `partialSuccess` if some
 //!    did, and `noCompatibleMaterial`, with the clients listed, if none did,
 //!    including when every client is `keyMaterialExhausted`, for which
-//!    protocol-07 §5.2 has no code (draft-atwood-jmap-chat-mimi-00
-//!    §Handing Out KeyPackages, jmap-chat-spec 735503c).
+//!    protocol-07 §5.2 has no code (docs/design/binary-live-stream.md
+//!    §9.4 rule 5).
 //!
 //! A request refused at steps 2 to 6 gets `noConsent` with no clients,
 //! §5.2's catch-all, and nothing is written.
@@ -62,7 +62,7 @@
 //!   `keyMaterialExhausted` until it publishes more. With
 //!   `reuse_last_resort_key_packages` on, it is served again in later
 //!   responses, as mls-extensions-11 §6.4 allows and
-//!   draft-atwood-jmap-chat-mimi-00 permits (jmap-chat-spec 4ccf72c), but
+//!   docs/design/binary-live-stream.md §9.4 rule 4 permits, but
 //!   against §5.2 (bead mimid-fl1i; wg item mimid-1dzo).
 //! - The target-side checks are consistency checks, not security: the
 //!   requester's credential is a BasicCredential that nothing binds to its
@@ -191,9 +191,9 @@ fn base32(bytes: &[u8]) -> String {
 }
 
 /// The default `maxClients`: signature keys one account may bind
-/// (draft-atwood-jmap-chat-mimi-00 §capability, §Clients; bead
-/// mimid-e64f.22). INVENTED VALUE, NOT FROM SPEC: the draft leaves it to
-/// the server; ten devices of one person.
+/// (docs/design/binary-live-stream.md §4.2, §10; bead
+/// mimid-e64f.22). INVENTED VALUE, NOT FROM SPEC: the note leaves it to
+/// the provider; ten devices of one person.
 pub const DEFAULT_MAX_CLIENTS: u64 = 10;
 
 /// RFC 9420 §17.5: the `basic` credential type, which an upload accepts
@@ -263,7 +263,7 @@ impl KeyPackages {
     }
 
     /// Sets `maxClients`, the most signature keys one user may bind
-    /// (draft-atwood-jmap-chat-mimi-00 §Clients), or `None` for no limit.
+    /// (docs/design/binary-live-stream.md §4.2, §10), or `None` for no limit.
     /// Without this, [`DEFAULT_MAX_CLIENTS`].
     #[must_use]
     pub fn with_max_clients(mut self, max_clients: Option<u64>) -> Self {
@@ -282,8 +282,8 @@ impl KeyPackages {
     /// the configured code points ([`KeyPackages::with_did_webvh`]). Any
     /// other type fails [`KeyPackages::upload_key_package_with`]'s
     /// identity check. Stated as `ProviderHello`'s `credentialTypes`
-    /// (draft-atwood-jmap-chat-mimi-00 §capability, which says a server
-    /// SHOULD advertise them; bead mimid-1wgh.177.1.6).
+    /// (docs/design/binary-live-stream.md §4.2; §9.1 says a provider
+    /// SHOULD list them; bead mimid-1wgh.177.1.6).
     #[must_use]
     pub fn credential_types(&self) -> Vec<u16> {
         let mut types = vec![BASIC_CREDENTIAL_TYPE, self.did_webvh.credential_type()];
@@ -315,7 +315,8 @@ impl KeyPackages {
     }
 
     /// Unbinds `user`'s client `client_uri`: its KeyPackages are destroyed
-    /// and it no longer counts toward `maxClients` (§Client/set). Returns
+    /// and it no longer counts toward `maxClients`
+    /// (docs/design/binary-live-stream.md §10.2). Returns
     /// whether there was one.
     ///
     /// # Errors
@@ -399,7 +400,8 @@ impl KeyPackages {
     }
 
     /// Whether an external Commit of `user` with the leaf signature key
-    /// `signature_key` may go to the hub (§Room/update): `Ok` when the key
+    /// `signature_key` may go to the hub (docs/design/binary-live-stream.md
+    /// §8.5): `Ok` when the key
     /// is bound to `user` or can be, else why not ([`ClientBinding`]).
     ///
     /// # Errors
@@ -425,7 +427,8 @@ impl KeyPackages {
     }
 
     /// Binds `signature_key` to `user`, after the hub accepted an external
-    /// Commit with it (§Room/update), and makes its Client record.
+    /// Commit with it (docs/design/binary-live-stream.md §8.5), and makes
+    /// its Client record.
     ///
     /// # Errors
     ///
@@ -464,8 +467,8 @@ impl KeyPackages {
     /// requires ("MUST NOT be provided in any other response"; bead
     /// mimid-gunw). On, it is served whenever its client has no other, as
     /// mls-extensions-11 §6.4 allows ("used more than once") and
-    /// draft-atwood-jmap-chat-mimi-00 §Handing Out KeyPackages permits (a
-    /// server MAY reuse it; jmap-chat-spec 4ccf72c; bead mimid-fl1i). The
+    /// docs/design/binary-live-stream.md §9.4 rule 4 permits (a provider
+    /// MAY return it again; bead mimid-fl1i). The
     /// conflict is wg item mimid-1dzo.
     #[must_use]
     pub fn with_last_resort_reuse(mut self, reuse: bool) -> Self {
@@ -515,7 +518,7 @@ impl KeyPackages {
     /// As [`KeyPackages::upload_key_package`], with the store's `options`:
     /// a last-resort KeyPackage can replace the client's previous one, and
     /// the user's KeyPackage count can be limited
-    /// (draft-atwood-jmap-chat-mimi-00 §KeyPackage/set).
+    /// (docs/design/binary-live-stream.md §9.1).
     ///
     /// # Errors
     ///
@@ -694,7 +697,7 @@ impl KeyPackages {
         if identity_domain(tbs.room_id.as_str().as_bytes()).as_ref() != Some(from) {
             return refuse(target_user, "From domain is not the roomId authority");
         }
-        // draft-atwood-jmap-chat-mimi-00 §Consent (bead mimid-1wgh.12.43).
+        // docs/design/binary-live-stream.md §11.7 (bead mimid-1wgh.12.43).
         if let Some(code) = consent::refusal(&self.store, tbs).await? {
             return refuse_with(target_user, code, "the target user refused consent");
         }

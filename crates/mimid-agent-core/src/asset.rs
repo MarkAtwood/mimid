@@ -120,10 +120,9 @@ impl Sealed {
 
 /// The ExternalPart `expires` (mimi-content-10 §4.5) of content uploaded
 /// at `uploaded_at` (seconds since the UNIX epoch) to a server that keeps
-/// it `lifetime` seconds, its mimi capability's `assetLifetime`
-/// (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object,
-/// jmap-chat-spec 120db2c: a client MAY set `expires` to the upload time
-/// plus `assetLifetime`).
+/// it `lifetime` seconds, its `ProviderHello`'s `assetLifetime`
+/// (docs/design/binary-live-stream.md §12.1: a client MAY set `expires`
+/// to the upload time plus `assetLifetime`).
 ///
 /// `None` (no limit stated) is 0, "does not expire". The sum saturates at
 /// `u32::MAX`, the largest `uint .size 4`, so a lifetime past 2106 reads

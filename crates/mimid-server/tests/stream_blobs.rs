@@ -265,8 +265,8 @@ async fn assets_serve_without_auth_and_404_an_unknown_id() {
 
 /// `ProviderHello` says the server stores and fetches attachments, and
 /// states `assetLifetime` only when one is configured
-/// (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object,
-/// jmap-chat-spec 120db2c: "Absent if the server states no limit").
+/// (docs/design/binary-live-stream.md §4.2 `assetLifetime`: "absent if the
+/// provider states no limit").
 #[tokio::test]
 async fn the_hello_states_the_asset_lifetime_when_configured() {
     let f = fixture().await;

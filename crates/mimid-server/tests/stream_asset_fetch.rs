@@ -1,6 +1,6 @@
-//! The live stream's `FetchAsset` (bead mimid-1wgh.14; the
-//! `assetDownloadUrl` of draft-atwood-jmap-chat-mimi-00 §Account-Level
-//! Capability Object): a user's fetch of an attachment from any provider.
+//! The live stream's `FetchAsset` (bead mimid-1wgh.14;
+//! docs/design/binary-live-stream.md §12.2): a user's fetch of an
+//! attachment from any provider.
 //! The attachments are uploaded with `Upload` and served at the
 //! unauthenticated `/assets/{blobId}`.
 //!

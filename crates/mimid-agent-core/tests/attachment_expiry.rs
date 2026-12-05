@@ -5,9 +5,8 @@
 //!
 //! Oracles:
 //!
-//! - draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object
-//!   (jmap-chat-spec 120db2c): a client MAY set `expires` to the upload
-//!   time plus `assetLifetime`; mimi-content-10 §4.5: `expires` is
+//! - docs/design/binary-live-stream.md §12.1: a client MAY set `expires`
+//!   to the upload time plus `assetLifetime`; mimi-content-10 §4.5: `expires` is
 //!   seconds since the UNIX epoch, 0 if the content does not expire.
 //! - The upload time is bracketed by the test's own clock read before
 //!   the send and after it.

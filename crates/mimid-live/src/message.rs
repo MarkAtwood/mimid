@@ -90,8 +90,8 @@ pub enum Op {
         /// The MLSMessage.
         message: Vec<u8>,
         /// `silent`: the provider may skip push notifications for the
-        /// Messages it stores for it (draft-atwood-jmap-chat-mimi-00
-        /// §Room/send); `None` is `false`.
+        /// Messages it stores for it (docs/design/binary-live-stream.md
+        /// §8.6); `None` is `false`.
         silent: Option<bool>,
     },
     /// `Update`: Room/update.
@@ -150,8 +150,7 @@ pub enum Op {
         /// The KeyPackageRef, as its TLS encoding.
         key_package_ref: Vec<u8>,
     },
-    /// `ListClients`: Client/get (draft-atwood-jmap-chat-mimi-00
-    /// §Clients).
+    /// `ListClients` (docs/design/binary-live-stream.md §10.1).
     ListClients,
     /// `DestroyClient`: Client/set destroy.
     DestroyClient {
@@ -701,8 +700,9 @@ pub enum ProviderMessage {
     Changed(Changed),
 }
 
-/// `ProviderHello`: what draft-atwood-jmap-chat-mimi-00's mimi capability
-/// said (§capability), and the limits.
+/// `ProviderHello` (docs/design/binary-live-stream.md §4.2): what
+/// draft-atwood-jmap-chat-mimi-00's mimi capability said before
+/// jmap-chat-spec ff79fbd removed it, and the limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderHello {
     /// The negotiated version.
@@ -718,7 +718,7 @@ pub struct ProviderHello {
     /// `credentialTypes`: the MLS credential types (RFC 9420 §17.5) the
     /// provider accepts in a KeyPackage's leaf; `None` if it does not
     /// say, when a client learns which it accepts only by offering one
-    /// (draft-atwood-jmap-chat-mimi-00 §capability; bead
+    /// (docs/design/binary-live-stream.md §4.2; bead
     /// mimid-1wgh.177.1.6). Each is a `uint16`, so a larger value fails
     /// the hello.
     pub credential_types: Option<Vec<u16>>,
@@ -726,7 +726,7 @@ pub struct ProviderHello {
     pub max_key_packages: u64,
     /// `maxKeyPackageLifetime`, seconds: the longest leaf node lifetime the
     /// provider accepts in a KeyPackage; `None` if it states no limit
-    /// (draft-atwood-jmap-chat-mimi-00 §capability; clean-room finding C4).
+    /// (docs/design/binary-live-stream.md §4.2; clean-room finding C4).
     pub max_key_package_lifetime: Option<u64>,
     /// `maxClients`: the most signature keys the account binds; `None`
     /// if the provider states no limit (bead mimid-e64f.22).
@@ -744,7 +744,7 @@ pub struct ProviderHello {
     pub asset_lifetime: Option<u64>,
     /// `messageRetention`, seconds: how long the provider keeps a stored
     /// Message; `None` if it states no limit
-    /// (draft-atwood-jmap-chat-mimi-00 §capability; decision
+    /// (docs/design/binary-live-stream.md §4.2, §6.6; decision
     /// mimid-1wgh.82).
     pub message_retention: Option<u64>,
     /// Whether `FetchAsset` works (`assetDownloadUrl`).
@@ -893,7 +893,7 @@ pub struct KeyPackageEntry {
     pub extra: Extra,
 }
 
-/// One Client record (draft-atwood-jmap-chat-mimi-00 §Clients).
+/// One Client record (docs/design/binary-live-stream.md §10.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientEntry {
     /// `clientId`, the record's id.
@@ -964,8 +964,8 @@ pub struct ErrorMessage {
     /// The existing record, for `alreadyExists`.
     pub existing_id: Option<String>,
     /// For `rateLimited`: the seconds after which the provider expects
-    /// the request can succeed (draft-atwood-jmap-chat-mimi-00
-    /// §capability `retryAfter`).
+    /// the request can succeed (docs/design/binary-live-stream.md §5.3,
+    /// §5.6).
     pub retry_after: Option<u64>,
     /// Members the CDDL does not name.
     pub extra: Extra,

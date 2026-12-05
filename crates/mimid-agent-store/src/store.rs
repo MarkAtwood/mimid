@@ -280,7 +280,7 @@ impl Store {
 
     /// Whether [`Store::edit`] and [`Store::retract`] send with Room/send
     /// `silent`, so that the server may skip push notifications for them
-    /// (draft-atwood-jmap-chat-mimi-00 §Room/send: "such as a message
+    /// (docs/design/binary-live-stream.md §8.6: "such as a message
     /// status report or an edit"). On by default: recipients need an
     /// edit but need not be woken for it. Every front end's edits follow
     /// it.

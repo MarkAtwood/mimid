@@ -1,4 +1,4 @@
-//! `Update` (draft-atwood-jmap-chat-mimi-00 §Room/update; bead
+//! `Update` (docs/design/binary-live-stream.md §8.5; bead
 //! mimid-1wgh.12.6).
 //!
 //! It carries `room` and `request`, an UpdateRequest (protocol-07 §5.3).
@@ -67,7 +67,7 @@ pub(crate) async fn update_core(
             "the external Commit joins a user other than this account's",
         ));
     }
-    // §Room/update (jmap-chat-spec bde5330; bead mimid-e64f.22): an
+    // binary-live-stream.md §8.5 (bead mimid-e64f.22): an
     // external Commit binds its signature key once the hub accepts it; a
     // key of another account is refused, and so is a new key past
     // maxClients, before anything is submitted.

@@ -1,7 +1,8 @@
 //! Consent (protocol-07 §5.7): the check made before serving key material
 //! (§5.2 `noConsent`), the receiving side of the requestConsent and
-//! updateConsent endpoints, and the sending side used by `Consent/set`
-//! (draft-atwood-jmap-chat-mimi-00 §Consent; bead mimid-1wgh.12.43).
+//! updateConsent endpoints, and the sending side used by the live
+//! stream's Consent operations (docs/design/binary-live-stream.md §11.6,
+//! §11.7; bead mimid-1wgh.12.43).
 //!
 //! A received entry is checked and stored: a requestConsent `request` is
 //! kept until a `cancel` with the same scope deletes it, and the latest

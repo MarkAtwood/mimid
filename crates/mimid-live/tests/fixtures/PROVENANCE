@@ -72,6 +72,15 @@
 # subscribe-from-now.hex likewise, from Subscribe's fromNow (bead
 # mimid-1wgh.177.1.38).
 #
+# On 2026-12-04 the comment lines of eight files that cited sections
+# jmap-chat-spec ff79fbd removed from draft-atwood-jmap-chat-mimi-00 were
+# made to cite docs/design/binary-live-stream.md instead (bead
+# mimid-7n7n.42): ack-list-clients, error-rate-limited,
+# provider-hello-credential-types, provider-hello-max-clients,
+# provider-hello-max-kp-lifetime, provider-hello-retention, send-silent
+# and update-consent. Their hex bytes are unchanged; only the comments and
+# the SHA-256 below moved.
+#
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes; for a frame to
 # be refused, it requires the decoder's refusal instead.
@@ -80,7 +89,7 @@
 #   73f178eef8ed33c865f55ec0f2855371f04521fd5b2f80a4b2be32b548ebc05d  ack-create-consent.hex
 #   f7dd793e67b7f0c14406a2ef7637172e58c702cf4cd6c36af0700cf49d3a67c7  ack-list-chats.hex
 #   b8df3d162f5e3e61fe0c9733a78ab24b3fe2ec9e93d8b93afdf3b253c5eb0d8b  barrier.hex
-#   4947f7d02ad78b4c6adda2daa16d135cab882254a80534b710bcdf0993dc6b62  ack-list-clients.hex
+#   46e98a1c13e97a1433cf8877d6d3f72f41dfda3eb6a2140370ce0135a89de75c  ack-list-clients.hex
 #   864421e0edce2aff3fde075f9a4bc6e563710b83655ee3f3d2bbcf8189572cb1  ack-send.hex
 #   e5cf6d86bae933de2ad1caa33fd9227bb5c020fcfebcd8a7868ce0d52205f666  ack-send-message-ids.hex
 #   35e4cb99f38eb33b34ab5002b5a837bdc11dda20ce11db48c2961b2fe195018f  changed.hex
@@ -88,20 +97,20 @@
 #   13ce074117c1a1257106cd18e30dac5b2804a559c86b75755ca59ec8ae285fdf  client-hello-keepalive.hex
 #   53036a2d47e95722dc2593b19a31359bc9411c4509c7b4dfa8501044ada5a51a  deliver.hex
 #   e68e4d74350418c20d038f11d4b38ddb7f6db123faac339f7b52bb3feee1620b  error-epoch-too-old.hex
-#   0abafc412c32e3de13c522833c67a4bf99463795480b330f14ceb40f7db7840a  error-rate-limited.hex
+#   27358eace32cdea6214fdb75257f37977904619aa8a314b0b7de76e6ee2cfdc6  error-rate-limited.hex
 #   aae8e1ba73fcc41d5bf493e07a7f66526e5cf531e7664ab8e5abf2beab1fbf89  list-chats-integer-key.hex
 #   dfadeaffe0834c89484125fb92cc0f07b8a693dc42cacd95bff71c8ccd6d5360  position-unknown-member.hex
 #   12eae7287aa0b802731320434c6020f4516ec51e4374fc70486bc587bbbab3af  provider-hello.hex
 #   0a44c142eb9b22e5c5276c3c94729e56e4ccdd4af5020f47d71981f648f12b13  provider-hello-keepalive.hex
-#   15328ceee98946a0d3d61317c8957af26d4a8b80bd8e30cc7d8d1ffc00826608  provider-hello-credential-types.hex
-#   38831155dd165e5505d703638917335f0b455088a43e90db7dc4796f9fea0638  provider-hello-max-clients.hex
-#   fa22a70823ded903c750e26e98ff74e1147ebc107a007cb37dbac772dbe450c7  provider-hello-max-kp-lifetime.hex
-#   14f7167f3f7c59358640ab9120f86c285216e5c0c29695478c25c1102e1066e0  provider-hello-retention.hex
+#   168db1a4e4722009bdc01de75ec5e39636859cd6b211991d4c894b01f7e97650  provider-hello-credential-types.hex
+#   3f3c94242a2e661ae330697597f51ab2e6cda83ba489d30ea074460ad8b0cb88  provider-hello-max-clients.hex
+#   056e96f3eb7a5be808904c4ccd7028ba28f933f77cabe8982f320feb92091430  provider-hello-max-kp-lifetime.hex
+#   2e5abf3f2269532a4e62b76da4d558b64c9bd9fb6fbe8ab953b550d8859c8fbd  provider-hello-retention.hex
 #   c2c3f3b61dd0e398f5bd063192b8affc1b1cc0842aec03df6b6da0da8c976363  send.hex
-#   6015d1aa6deb08f5d7152afe1ff24b18e552d7278d947be0b8cccb29577bf426  send-silent.hex
+#   95c370a4795ab47bf752308a3dd8bf7feea92d55894c9b5df30a07291dd1e2a3  send-silent.hex
 #   1b8cb18b90e57a39030120e5d65747ca84805439bb3f19cd7a9c14c822304b8c  subscribe.hex
 #   621d72a7acaaaac744e1705123d9ae5733c6fecfaa599f9997e81ae746638ad1  subscribe-after.hex
 #   8cc571bfc53ce5644cc746c4faffd9c184fab6bb8d279edf39add8866e63009e  subscribe-from-now.hex
-#   7edfcc14826051d9652aa42963e790f8e6add2808fa6fea605df1a9aab3f50dd  update-consent.hex
+#   9483dcb72fe15542553632cbd38f097e690e6e7d8583513acc36d078dab819b3  update-consent.hex
 #   03c559c084749c2f31a9c584e740fc646fd0e94e450a683b58c91edade53b125  oracle/cbor2_check.py
 #   4e17e556d992ba68c3d262949b8d8be984139f052ff416f1b257bd1f4f53b541  oracle/cbor2_check.out

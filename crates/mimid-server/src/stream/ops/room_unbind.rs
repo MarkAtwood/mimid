@@ -1,4 +1,4 @@
-//! `Unbind` (draft-atwood-jmap-chat-mimi-00 §Room/unbind; decision
+//! `Unbind` (docs/design/binary-live-stream.md §8.7; decision
 //! mimid-1wgh.41, client-driven unbind).
 //!
 //! It carries `room`. It is `invalidArguments` if no Chat of the account

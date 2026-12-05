@@ -14,8 +14,9 @@
 //! - the expected FanoutMessages hand-assembled from the protocol-07 §5.5
 //!   text around the MLS messages sent (mimi-mls Member and mls-rs
 //!   output), compared with the bytes read straight from the database;
-//! - `senderMsgId` built here from the draft-atwood-jmap-chat-mimi-00
-//!   rule with `sha2`.
+//! - `senderMsgId` built here with `sha2` from the rule of
+//!   draft-atwood-jmap-chat-mimi-00 as of jmap-chat-spec cda0d12
+//!   (§fanout-messages, since removed).
 
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
@@ -106,7 +107,8 @@ fn varint(len: usize) -> Vec<u8> {
     }
 }
 
-/// The draft-atwood-jmap-chat-mimi-00 `senderMsgId` of `fanout` in its
+/// The `senderMsgId` of `fanout` (draft-atwood-jmap-chat-mimi-00 as of
+/// jmap-chat-spec cda0d12, §fanout-messages, since removed) in its
 /// 16-byte binary ULID form: the low 48 bits of the timestamp, big-endian,
 /// then the first 10 octets of SHA-256 of the FanoutMessage octets.
 fn sender_msg_id(fanout: &[u8]) -> Vec<u8> {
@@ -307,7 +309,7 @@ async fn accepted_commit_is_stored_without_an_echo() {
 }
 
 /// Accepted proposals are stored with `moreProposals` copied from the
-/// request (draft-atwood-jmap-chat-mimi-00 Room/update).
+/// request (docs/design/binary-live-stream.md §8.5).
 #[tokio::test]
 async fn accepted_proposals_are_stored_with_more_proposals() {
     let client = update::mls_rs_client(BOB_URI.as_bytes());
@@ -467,8 +469,9 @@ async fn inner_message_dedup_is_per_room_on_both_paths() {
 }
 
 /// Each stored event records its `senderMsgId`, and the schema refuses a
-/// second event in the room with the same one (draft-atwood-jmap-chat-
-/// mimi-00 §fanout-messages). A real collision needs equal SHA-256
+/// second event in the room with the same one (draft-atwood-jmap-chat-mimi-00
+/// as of jmap-chat-spec cda0d12, §fanout-messages, since removed). A real
+/// collision needs equal SHA-256
 /// prefixes, so the second row is written directly.
 #[tokio::test]
 async fn sender_msg_id_is_recorded_and_unique_per_room() {

@@ -1,4 +1,4 @@
-//! Client records (draft-atwood-jmap-chat-mimi-00 §Clients; bead
+//! Client records (docs/design/binary-live-stream.md §10; bead
 //! mimid-e64f.22): the `client` rows that carry a signature key, and the
 //! `client_change` log their triggers write (migration 0015).
 //!

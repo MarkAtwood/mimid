@@ -98,7 +98,7 @@ pub struct RoomClient {
     pub did: Option<String>,
     /// The leaf's SignaturePublicKey octets, without the length prefix:
     /// what names the client across rooms
-    /// (draft-atwood-jmap-chat-mimi-00 §Clients), where the leaf index
+    /// (docs/design/binary-live-stream.md §10), where the leaf index
     /// names it only within one.
     pub signature_key: Vec<u8>,
     /// How the leaf's key is bound to `user` now

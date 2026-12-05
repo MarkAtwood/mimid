@@ -1,5 +1,5 @@
 ; ProviderHello as provider-hello.hex, with "maxClients": 10
-; (draft-atwood-jmap-chat-mimi-00 §capability; bead mimid-e64f.22).
+; (docs/design/binary-live-stream.md §4.2; bead mimid-e64f.22).
 ; Keys by length, then bytes: as provider-hello.hex, with maxClients (10
 ; bytes) after hubSender (9).
 af                                  ; map, 15 pairs

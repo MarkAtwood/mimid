@@ -1,6 +1,7 @@
 ; UpdateConsent = {"v": 2, "t": "UpdateConsent", "id": 2, "consentId": "c1",
 ;                  "decision": null}
-; decision null: go back to the server's policy (draft §Consent/set).
+; decision null: go back to the server's policy
+; (docs/design/binary-live-stream.md §11.4).
 ; Keys: t, v, id, decision, consentId.
 a5                                  ; map, 5 pairs
 61 74                               ; "t"
