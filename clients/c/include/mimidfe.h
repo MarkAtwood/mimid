@@ -4,20 +4,30 @@
  * C99 (docs/design/agent-frontend-protocol.md §4; decision
  * mimid-1wgh.271).
  *
- * A front end connects to the agent's Unix socket, says FrontEndHello
- * with a credential and is answered AgentHello; it loads the records
- * (Load: Records frames, then Loaded), subscribes to the change feed
+ * A front end opens a connection to the agent, says FrontEndHello with
+ * a credential and is answered AgentHello; it loads the records (Load:
+ * Records frames, then Loaded), subscribes to the change feed
  * (Subscribe: Changed frames) and sends the user's actions as requests,
  * each answered by Answer or Error with the same id.
  *
+ * The connection is the caller's (decision mimid-1wgh.336): the agent's
+ * Unix socket, plain TCP to its loopback [frontend] listen, or TLS to its
+ * [frontend] listen_tls through the caller's own TLS. The library opens
+ * nothing and has no TLS and no WebSocket.
+ *
  * The library does no I/O of its own beyond the two calls that make one
- * read(2) or one send(2) on a descriptor the caller owns, and it starts
- * no threads. The caller watches the descriptor (poll(2), a GIOChannel,
- * libpurple's purple_input_add) and, when it is readable, calls
- * mfe_conn_read_fd (or reads itself and calls mfe_conn_feed), then takes
- * messages with mfe_conn_next until there is none; when
- * mfe_conn_want_write is true and the descriptor is writable, it calls
- * mfe_conn_write_fd. Nothing blocks unless the caller's descriptor does.
+ * read(2) or one send(2) on a POSIX descriptor the caller owns, a Unix or
+ * TCP socket, and it starts no threads. The caller watches the
+ * connection (poll(2), a GIOChannel, libpurple's purple_input_add) and,
+ * when it is readable, calls mfe_conn_read_fd (or reads itself and calls
+ * mfe_conn_feed), then takes messages with mfe_conn_next until there is
+ * none; while mfe_conn_want_write is true and it is writable, it calls
+ * mfe_conn_write_fd (or writes what mfe_conn_output gives itself and
+ * calls mfe_conn_consumed). Over TLS, and on Windows, the caller does
+ * the reading and writing and uses only mfe_conn_feed, mfe_conn_output
+ * and mfe_conn_consumed; the README has a worked example over OpenSSL
+ * and the tunnels that serve a front end with no TLS of its own. Nothing
+ * blocks unless the caller's connection does.
  *
  * Every frame read is checked as strictly as the agent's Rust decoder
  * checks it (crates/mimid-frontend), with the same refusals; every frame
@@ -479,12 +489,15 @@ bool mfe_conn_want_write(const mfe_conn *c);
 size_t mfe_conn_output(const mfe_conn *c, const uint8_t **bytes);
 void mfe_conn_consumed(mfe_conn *c, size_t n);
 /* One send(2) (MSG_NOSIGNAL where there is one) of the queued bytes to
- * `fd`: MFE_OK (EAGAIN and EINTR count as having written nothing) or
+ * `fd`, a POSIX descriptor (a Unix or TCP socket; not a Winsock SOCKET,
+ * and not a TLS connection, whose caller writes mfe_conn_output's bytes
+ * itself): MFE_OK (EAGAIN and EINTR count as having written nothing) or
  * MFE_EIO. */
 int mfe_conn_write_fd(mfe_conn *c, int fd);
 
 /* Input: at most how many octets to read next (mfe_frames_wanted), bytes
- * read by the caller, or one read(2) of at most that many from `fd`:
+ * read by the caller (over TLS, the plaintext), or one read(2) of at most
+ * that many from `fd`, a POSIX descriptor as for mfe_conn_write_fd:
  * MFE_OK (EAGAIN and EINTR read nothing), MFE_ECLOSED at end of file,
  * MFE_EIO. */
 size_t mfe_conn_wanted(const mfe_conn *c);

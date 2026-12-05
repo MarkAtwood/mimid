@@ -234,8 +234,9 @@ mimid-wmdj.1.10; decision mimid-1wgh.334 has the readings):
 
 Over all three the hello's credential is the only gate: there is no
 peer uid. The conversation, the limits and the checks after the
-connection are the socket's (§4.1, §4.5). A tunnel (`ssh -L`, `socat`)
-still works and is still the operator's.
+connection are the socket's (§4.1, §4.5). A tunnel (`ssh -L`, `socat`,
+stunnel) still works and is still the operator's; for a C front end
+with no TLS of its own it is the documented fallback (§4.2).
 
 Two practical notes. A socket path fits in 108 octets on Linux and 104
 on macOS (`sun_path`), so the path is the state directory's and short
@@ -243,7 +244,8 @@ on macOS (`sun_path`), so the path is the state directory's and short
 refuses a path that will not fit, rather than truncating it. The path
 may be configured (`[frontend] path`) into another directory,
 which must then be 0700 and the agent user's own. Windows has no
-socket of this kind to reach: a front end there uses TLS (above). And
+socket of this kind to reach: a front end there uses TLS (above), or
+plain TCP to an agent on the same machine. And
 the socket is in the filesystem and not in the abstract namespace,
 because the abstract namespace has no permissions and permissions are
 part of the authorization.
@@ -321,10 +323,21 @@ carries is bounded by the frame or by its own limit below.
 
 **The C library** is `clients/c/` (libmimidfe, Apache-2.0, C99; bead
 mimid-wmdj.1.8; its README). It has no threads and does no blocking
-I/O: the caller owns the socket and feeds the library what it reads and
-writes what the library queues (one `read(2)` or `send(2)` per call if
-the library is asked to do it), so a poll loop, a `GIOChannel` or
-libpurple's `purple_input_add` drives it. It frames, says the hello
+I/O: the caller owns the connection and feeds the library what it reads
+and writes what the library queues (one `read(2)` or `send(2)` per call
+if the library is asked to do it, on a POSIX descriptor), so a poll
+loop, a `GIOChannel` or libpurple's `purple_input_add` drives it. The
+connection is any of three transports (decision mimid-1wgh.336): the
+Unix socket and plain TCP to a loopback `[frontend] listen` through
+those two descriptor calls on POSIX, and TLS to `[frontend]
+listen_tls` through the caller's own TLS (OpenSSL, libpurple's
+`PurpleSslConnection`, Schannel), which reads into `mfe_conn_feed` and
+writes what `mfe_conn_output` gives. The library has no TLS, opens no
+connection, and has no WebSocket client; a front end with no TLS of its
+own is given a local endpoint by a tunnel (stunnel, `socat`'s
+`OPENSSL:`, `ssh -L`). On Windows only the feed and output calls apply,
+and the descriptor calls' file does not yet build there. The README
+has the worked TLS example and the tunnels. It frames, says the hello
 with a credential, gives each request the next free id and matches each
 answer to its request, and hands record images to the caller as maps
 read by key, and a record's stub through `mfe_stub_entry`. Every frame it writes goes through vendored TinyCBOR v7.1
@@ -762,7 +775,7 @@ lands.
   (decision mimid-1wgh.334). What a C front end uses to reach TLS is
   settled by decision mimid-1wgh.336: the caller's own TLS through
   `mfe_conn_feed` and `mfe_conn_output`, a tunnel as the fallback, no
-  WebSocket in C; its documentation is bead mimid-wmdj.1.10's.
+  WebSocket in C, documented in `clients/c/README.md` (§4.2).
 - ~~Whether blob roots need a request at all~~ (§3.3 item 2). Settled
   by decision mimid-1wgh.268 and built in bead mimid-wmdj.1.3: no
   request. The IRC front end names no blobs (only the JMAP front end

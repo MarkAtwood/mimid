@@ -549,7 +549,10 @@ thread hand-off for every event, and vendoring.
 > 2026-11-29 drop of this design (epic mimid-s4oy), purple-mimi returns in
 > another shape: a plain-C plugin that is a client of a running
 > mimid-agent over the front-end protocol (decision mimid-1wgh.173,
-> agent-frontend-protocol.md), CBOR over a Unix socket. P1 (embedded
+> agent-frontend-protocol.md), CBOR over a connection to the agent: its
+> Unix socket, or TLS to its `[frontend] listen_tls` through libpurple's
+> own TLS, which makes a Windows Pidgin possible (§5.8; decision
+> mimid-1wgh.336). P1 (embedded
 > core), P3 (C glue over a Rust C ABI) and P6 (state lock and takeover)
 > no longer apply; the libpurple glue of §8 still does. §5 and §6
 > describe the embedded design and are kept as its record; §5.8 is the
@@ -631,7 +634,9 @@ PQ7 is the recommendation its question made.
   `PURPLE_MESSAGE_SEND` on received lines; the `purple-3` pkg-config
   name; Homebrew's libpurple loading `.so` plugins on macOS; GLib
   versions in Debian 12 and 13; libpurple 2 on Windows watching only
-  sockets.
+  sockets; where libpurple 2 keeps the CA certificates its verifier
+  trusts, and that its Windows build's TLS is NSS; libpurple 3 having
+  dropped `PurpleSslConnection` for GIO's TLS (§5.8).
 - Not checked in libpurple 3 (2.98.0): whether the conversation view
   redraws an edited `PurpleMessage`; whether closing a tab calls
   `leave_conversation_async`; where `purple_data_dir()` points; whether
@@ -993,19 +998,56 @@ embedded design; this section is what the plain-C plugin of decision
 mimid-1wgh.200 links instead of the Rust library and C ABI of §5.5:
 `clients/c/` in the mimid repository, libmimidfe (Apache-2.0, C99, with
 TinyCBOR vendored; its README; agent-frontend-protocol.md §4.2). It is
-a client of a running mimid-agent over the front-end socket, so
+a client of a running mimid-agent over the front-end protocol, so
 everything §5.1 says the plugin would embed stays in the agent.
+
+**The transport** (bead mimid-wmdj.1.10; decision mimid-1wgh.336). The
+library opens no connection and has no TLS; the plugin makes the
+connection and the library sees a descriptor or bytes. Two of the
+agent's `[frontend]` transports serve it:
+
+- **The Unix socket**, `<state_dir>/frontend.sock` (or `[frontend]
+  path`), when Pidgin runs as the agent's user on the agent's machine,
+  on Linux or macOS. The library's descriptor calls do the I/O.
+- **TLS**, `[frontend] listen_tls`, on any address, with the agent's
+  `[tls]` certificate: a Pidgin on another machine, or on Windows. The
+  TLS is libpurple's own. On libpurple 2, `purple_ssl_connect` gives a
+  `PurpleSslConnection`, watched with `purple_ssl_input_add`; what
+  `purple_ssl_read` returns goes to `mfe_conn_feed`, and what
+  `mfe_conn_output` gives goes to `purple_ssl_write`, followed by
+  `mfe_conn_consumed` with what it took. The certificate is checked by
+  libpurple's verifier, so an agent whose `[tls] source` is
+  `local-ca` needs its CA (from `/mimid/ca`) added to libpurple's
+  certificate store; one with `acme` or `tailscale` needs nothing
+  (*from memory*, not checked: where libpurple 2 keeps CA certificates,
+  and that its Windows build's TLS plugin is NSS). libpurple 3 dropped
+  `PurpleSslConnection` for GIO (*from memory*): a `GSocketClient` with
+  TLS on gives a `GIOStream` whose input and output streams move the
+  same bytes. Plain TCP to a loopback `[frontend] listen` also works,
+  with the descriptor calls on Linux and macOS; it adds nothing the
+  socket does not give there.
+
+The TLS path is what makes a Windows Pidgin possible (§10.3, §13 step
+9): libpurple's TLS runs on a Winsock socket, and the plugin uses only
+`mfe_conn_feed`, `mfe_conn_output` and `mfe_conn_consumed`. The
+library's `src/conn.c` does not yet build against the Windows headers
+(it includes `<sys/socket.h>` and `<unistd.h>` for the two descriptor
+calls; the library's README), so that build needs them left out first.
+A plugin user with no TLS in reach can be given a local endpoint by a
+tunnel (stunnel, `socat`'s `OPENSSL:`, `ssh -L`; the README); the
+WebSocket is not for C.
 
 What the glue of §8 and §9 gets from it:
 
 - **No runtime and no threads** (replacing §5.4). The plugin connects
-  to `<state_dir>/frontend.sock` itself, makes the descriptor
-  non-blocking and watches it with `purple_input_add` on libpurple 2 or
-  a `GIOChannel` on libpurple 3; on each wake-up it calls
-  `mfe_conn_read_fd` and then `mfe_conn_next` until there is no
-  message, and `mfe_conn_write_fd` while `mfe_conn_want_write` is true.
-  Every call returns at once on the main thread; there is no pipe of
-  events to drain.
+  itself, makes the socket non-blocking and watches it with
+  `purple_input_add` (or `purple_ssl_input_add` over TLS) on libpurple 2
+  or a `GIOChannel` on libpurple 3; on each wake-up it calls
+  `mfe_conn_read_fd` (over TLS, reads and calls `mfe_conn_feed`) and
+  then `mfe_conn_next` until there is no message, and
+  `mfe_conn_write_fd` (over TLS, writes `mfe_conn_output`'s bytes)
+  while `mfe_conn_want_write` is true. Every call returns at once on the
+  main thread; there is no pipe of events to drain.
 - **Connecting** (replacing §6 and §7). `mfe_conn_hello` with
   `frontEnd` "purple", an instance per account, and the agent token or
   an app password as the credential (§12.2 and §12.3 are then about
@@ -1019,7 +1061,7 @@ What the glue of §8 and §9 gets from it:
   Records are maps read by key (`mfe_get(record, "body")`), the serde
   JSON names of mimid-agent-store's records. What §5.6 kept in
   `ext["purple"]` (what was last reported, the `[n]` message numbers of
-  §8.7) the plugin keeps itself: `ext` does not cross the socket.
+  §8.7) the plugin keeps itself: `ext` does not cross the connection.
 - **Actions** (replacing §5.5's calls). Each is a request built with
   `mfe_request_new` and `mfe_put_*` under the CDDL of
   agent-frontend-protocol.md §4.3 and sent with
