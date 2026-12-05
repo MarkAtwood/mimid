@@ -471,6 +471,9 @@ impl Store {
             if moved {
                 self.refresh_dids(&agent, None, &mut changes);
                 self.refresh_clients(&agent, &mut changes);
+                // Discoverable rooms, and the catalogue's rooms the user
+                // is in, as of their epochs now (room-catalogue.md §3.1).
+                self.sight_member_rooms(&agent, &mut changes, &mut report.problems);
             }
             // The pins and the user's own SCID move without an epoch (an
             // identity change seen, an accept), and reading them is a few
@@ -1717,6 +1720,22 @@ impl Store {
         {
             let mut state = self.state();
             if let Some(key) = state.message_of_ref(&room, &reference).cloned() {
+                // This device's own message or edit, back from the hub:
+                // its room URIs are met at its acceptance, so a delivery
+                // of it again adds nothing (room-catalogue.md §3.2).
+                if sent_here {
+                    crate::catalogue::sight_links(
+                        &mut state,
+                        &received.room,
+                        received.text.as_deref().unwrap_or_default(),
+                        &received.content.nested_part,
+                        &received.sender,
+                        &key,
+                        crate::catalogue::seconds(received.accepted_at),
+                        changes,
+                        &mut report.problems,
+                    );
+                }
                 if self.settle(&mut state, &key, &received) {
                     changes.push(Change::MessageChanged(key));
                 }
@@ -1876,6 +1895,24 @@ impl Store {
                 .is_some_and(|r| r.message_expiry_seconds.is_some());
         let key = self.mint();
         let seq = state.take_seq();
+        let received_at = if sent_here {
+            received.accepted_at
+        } else {
+            now_ms()
+        };
+        // The room URIs in what is stored, met when it arrived
+        // (room-catalogue.md §3.2; decision mimid-1wgh.305).
+        crate::catalogue::sight_links(
+            &mut state,
+            &received.room,
+            &text,
+            &content.nested_part,
+            &received.sender,
+            &key,
+            crate::catalogue::seconds(received_at),
+            changes,
+            &mut report.problems,
+        );
         state.insert_message(Message {
             key: key.clone(),
             room,
@@ -1884,11 +1921,7 @@ impl Store {
             mimi_id: Some(Octets(received.message_id.0)),
             aliases: Vec::new(),
             accepted_at: received.accepted_at,
-            received_at: if sent_here {
-                received.accepted_at
-            } else {
-                now_ms()
-            },
+            received_at,
             sender_msg_id: sender_msg_id(received.accepted_at, &received.message_id),
             body: text,
             body_type: crate::content::body_type(content),

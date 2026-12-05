@@ -2506,11 +2506,25 @@ impl Store {
     /// (`Agent::join`), and returns the room's URI. The room's record and
     /// messages come with the next [`Store::sync`].
     ///
+    /// A join that fails because the Welcome cannot be joined from
+    /// leaves the invite pending and records the room in the catalogue
+    /// as [`crate::record::SightingKind::Lapsed`] (docs/design/room-catalogue.md
+    /// §3.3; decision mimid-1wgh.335). Nothing is sent.
+    ///
     /// # Errors
     ///
     /// [`ActionError::Agent`] if there is no such invite or joining fails.
     pub async fn accept_invite(&self, number: u64) -> Result<String, ActionError> {
-        let uri = self.agent.lock().await.join(number)?;
+        let joined = self.agent.lock().await.join(number);
+        let uri = match joined {
+            Ok(uri) => uri,
+            Err(e) => {
+                if crate::catalogue::welcome_unusable(&e) {
+                    self.sight_invite(number, crate::record::SightingKind::Lapsed);
+                }
+                return Err(e.into());
+            }
+        };
         self.state().invites.retain(|i| i.number != number);
         self.record([Change::InviteGone(number)]);
         // The room's record and messages come with the sync.
@@ -2555,12 +2569,18 @@ impl Store {
     /// the group until a member removes it. Declining a user's invites
     /// for good is [`Store::deny`].
     ///
+    /// Before its record goes, the invite's room is recorded in the
+    /// catalogue as [`crate::record::SightingKind::Declined`], with its
+    /// inviter and the name its Welcome carried, unless the Welcome could
+    /// not be read (docs/design/room-catalogue.md §3.3).
+    ///
     /// # Errors
     ///
     /// [`ActionError::Agent`] if there is no such invite or the agent's
     /// state cannot be saved.
     pub async fn decline_invite(&self, number: u64) -> Result<(), ActionError> {
         self.agent.lock().await.decline_invite(number)?;
+        self.sight_invite(number, crate::record::SightingKind::Declined);
         self.state().invites.retain(|i| i.number != number);
         self.record([Change::InviteGone(number)]);
         // The next save, the sync's, publishes the change.
