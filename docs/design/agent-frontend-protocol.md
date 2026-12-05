@@ -160,8 +160,10 @@ any room.
    were: records' `ext["irc"]`, the store's `ext["irc"]` and the
    agent's push tables. `DbNames` (`names_db.rs`) keeps them in
    `irc.sqlite` in the IRC process's own state directory: part
-   `irc-names` of its `schema_version` table at version 1 (tables
-   `nicks`, `nick_history`, `channels`, `hidden`, `system_shown`; older
+   `irc-names` of its `schema_version` table at version 2 (tables
+   `nicks`, `nick_history`, `channels`, `hidden`, `system_shown`, and
+   `catalogue_channels`, the channel names held for catalogue rooms by
+   room URI, which version 2 added; bead mimid-7n7n.41.12; older
    versions brought up by a list of migrations in one transaction, a
    newer one refused), and part `push`, the same push tables
    `PushSubscriptions` keeps in the agent's database, opened on this
@@ -421,9 +423,12 @@ StoreAction = CreateRoom / OpenDirect / ChangeMembers / SetSubject /
   AddPerson / RenamePerson / BlockPerson / ForgetPerson /
   SetReadPosition / ForgetReadPosition / SetMessageExpiry / MarkRead /
   Allow / Deny / Consents / Devices / ForgetDevice / AcceptInvite /
-  DeclineInvite / StartCall / SendCallSignal
+  DeclineInvite / StartCall / SendCallSignal / LookupRoom /
+  JoinCatalogueRoom / ForgetCatalogueRoom / SetRoomAccess
 
-CreateRoom = {t: "CreateRoom", key: key, name: tstr, invite: list<uri>, req}
+; Store::create_room_with; an absent flag is false.
+CreateRoom = {t: "CreateRoom", key: key, name: tstr, invite: list<uri>,
+              ? discoverable: bool, ? openJoin: bool, req}
 OpenDirect = {t: "OpenDirect", key: key, user: uri, req}
 ChangeMembers = {t: "ChangeMembers", room: key, ? invite: list<uri>,
                  ? remove: list<uri>, ? roles: list<RoleChange>,
@@ -476,6 +481,14 @@ DeclineInvite = {t: "DeclineInvite", number: uint, req}
 StartCall = {t: "StartCall", key: key, parent: key, ? among: list<uri>, req}
 SendCallSignal = {t: "SendCallSignal", room: key, kind: signal-kind,
                   sdp: tstr, req}
+; The room catalogue and a room's access (room-catalogue.md §5, §7.2;
+; decision mimid-1wgh.345). A room URI, in any spelling, is a uri and not
+; a key: the catalogue keeps one of up to 512 octets.
+LookupRoom = {t: "LookupRoom", uri: uri, ? again: bool, req}
+JoinCatalogueRoom = {t: "JoinCatalogueRoom", uri: uri, req}
+ForgetCatalogueRoom = {t: "ForgetCatalogueRoom", uri: uri, req}
+SetRoomAccess = {t: "SetRoomAccess", room: key, ? discoverable: bool,
+                 ? openJoin: bool, req}         ; absent: unchanged
 
 Records = {t: "Records", id: uint, records: [* (Record / RecordStub)],
            unknown}
@@ -488,10 +501,16 @@ Record = {type: record-type, record: record-image, unknown}
 RecordStub = {type: record-type, key: key, tooLarge: true, size: uint,
               ? room: key, unknown}
 record-type = "Account" / "Room" / "Message" / "Person" / "Client" /
-              "Ban" / "SystemChat" / "ReadPosition" / "Invite"
+              "Ban" / "SystemChat" / "ReadPosition" / "Invite" /
+              "Catalogue"
 ; The CBOR image of the record's serde JSON form in mimid-agent-store,
 ; with no top-level "ext", no byte string, at most 13 levels deep
-; (decision mimid-1wgh.261).
+; (decision mimid-1wgh.261). A Catalogue record is one catalogue room,
+; catalogue::CatalogueRecord {room, sightings, ? details}, its room's ext
+; left out too, keyed by its room URI; whether the user is in it follows
+; from the Room records (decision mimid-1wgh.345 item 2). Its rows are
+; bounded, so it fits a frame; one that did not, with a URI longer than
+; a key, would be left out and logged rather than stubbed (item 4).
 record-image = {* tstr => json}
 json = int / tstr / bool / null / [* json] / {* tstr => json}
 Loaded = {t: "Loaded", id: uint, seq: uint, unknown}
@@ -508,7 +527,8 @@ change-body = (change: keyed-change, key: key) //
    messages: [* key]) //
   (change: "CallSignal", room: key, sender: uri, kind: signal-kind,
    sdp: tstr) //
-  (change: "InvitePending" / "InviteGone", number: uint)
+  (change: "InvitePending" / "InviteGone", number: uint) //
+  (change: "CatalogueChanged", uri: uri)  ; no record: forgotten or evicted
 keyed-change = "PersonAdded" / "PersonChanged" / "PersonForgotten" /
   "ClientAdded" / "ClientChanged" / "ClientForgotten" / "RoomAdded" /
   "RoomChanged" / "RoomLeft" / "SystemChatAdded" / "MessageAdded" /
@@ -526,7 +546,13 @@ CredentialRevoked = {t: "CredentialRevoked", credential: int, unknown}
 ```
 
 The error codes are mimid-live's where one fits (decision
-mimid-1wgh.272); `busy` is this protocol's own. `Send` carries no
+mimid-1wgh.272); `busy` is this protocol's own. A room URI that is none
+is `invalidArguments`; a room the catalogue cannot take, or one closed
+when last looked up and asked again without `again`, is `forbidden`
+(decision mimid-1wgh.345 item 6). The catalogue's record, change and
+requests were added on 2026-12-05 (bead mimid-7n7n.41.12) without a new
+`v`, since no reader of the version before them was released (item 5);
+the next addition to a closed set takes one. `Send` carries no
 mimi-content-10 §4.3 extensions of the front end's: no front end out of
 process needs one yet.
 
@@ -565,7 +591,10 @@ peer the password rules apply to. For the other Store actions,
 |---|---|
 | `CreateRoom`, `StartCall` | `record` (the Room) |
 | `OpenDirect` | `record` (the Room), `changed` (a room was made) |
-| `ChangeMembers`, `SetSubject`, `Leave`, `Kick` | `outcome` |
+| `ChangeMembers`, `SetSubject`, `Leave`, `Kick`, `SetRoomAccess` | `outcome` |
+| `LookupRoom` | `record` (the Catalogue record as the look-up left it) |
+| `JoinCatalogueRoom` | `value`: the room's URI in normal form |
+| `ForgetCatalogueRoom` | `changed` (the catalogue held the room) |
 | `Send`, `AddPerson`, `SetReadPosition` | `record` |
 | `Edit`, `Retract`, `React`, `Unreact`, `Ban` | `record`, `outcome` |
 | `Unban` | `record` and `outcome`, or neither for no such ban |
@@ -651,7 +680,8 @@ front end's `source` given to the limiter; the credentials a
 connection was told of are pushed as `CredentialRevoked` when revoked,
 and the revocation of the hello's own closes the connection (decision
 mimid-1wgh.274). Every Store action is followed by a save, as the
-in-process front ends do.
+in-process front ends do, and so is every `Service` request, whose
+commands (`create`, `forget-room`, `access`) change the store too.
 
 ### 4.6 The front end's side
 
