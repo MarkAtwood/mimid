@@ -152,7 +152,7 @@ struct Run {
 async fn run(limit: Option<usize>) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
-    let store = Store::open(&path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(&path, &domain()).await.unwrap();
     let mut hub = Hub::open(store.clone(), domain(), Arc::new(FixedClock(NOW)))
         .await
         .unwrap();

@@ -62,7 +62,7 @@ async fn fixture() -> Fixture {
 /// A fixture whose configured peers are `peers`.
 async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain())
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain())
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

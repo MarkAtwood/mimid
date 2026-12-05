@@ -50,6 +50,6 @@ fail-points = []
 
 [dev-dependencies]
 axum.workspace = true
-mimid-server = { path = "../mimid-server" }
+mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 tempfile = "=3.23.0"
 tokio.workspace = true

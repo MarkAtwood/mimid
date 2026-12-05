@@ -503,7 +503,7 @@ impl Provider {
         local: &RecordingLocal,
         fanout_clock: &Arc<ManualClock>,
     ) -> Self {
-        let store = Store::open(path, &domain()).await.unwrap();
+        let store = Store::open_without_fsync(path, &domain()).await.unwrap();
         let worker = Fanout::new(
             store.clone(),
             domain(),

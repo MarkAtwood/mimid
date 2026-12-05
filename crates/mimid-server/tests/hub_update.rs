@@ -315,7 +315,7 @@ async fn policy_denied_commit_leaves_epoch_open() {
 async fn welcome_goes_to_added_users_domains_with_full_tree() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
-    let store = Store::open(&path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(&path, &domain()).await.unwrap();
     let clock = Arc::new(FixedClock(NOW));
     let local = RecordingLocal::default();
     let worker = Fanout::new(

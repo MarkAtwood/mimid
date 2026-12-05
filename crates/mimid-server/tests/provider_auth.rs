@@ -65,7 +65,7 @@ async fn target(auth: &str) -> Target {
 /// [`target`], with DNS key records from `dns`.
 async fn target_with_dns(auth: &str, dns: Option<Arc<dyn TxtResolver>>) -> Target {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain("b.example"))
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain("b.example"))
         .await
         .unwrap();
     store

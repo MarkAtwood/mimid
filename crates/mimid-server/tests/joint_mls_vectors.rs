@@ -568,7 +568,7 @@ async fn generate_leave() -> Value {
 
 /// A hub with the setup's keys hosting the setup's room.
 async fn setup_hub(setup: &Value, path: &std::path::Path) -> (Store, Hub) {
-    let store = Store::open(path, &domain()).await.unwrap();
+    let store = Store::open_without_fsync(path, &domain()).await.unwrap();
     let wanted = StoredHubSecret {
         signature_private_key: array32(&setup["hub_signature_private_key"]),
         signature_public_key: array32(&setup["hub_signature_public_key"]),

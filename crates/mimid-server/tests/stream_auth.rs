@@ -45,7 +45,7 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain())
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain())
         .await
         .unwrap();
     let alice_id = store.create_account(&domain(), ALICE, 1).await.unwrap();
@@ -96,7 +96,7 @@ async fn wrong_token_is_rejected() {
         "never issued"
     );
     let other_store_dir = tempfile::tempdir().unwrap();
-    let other = Store::open(&other_store_dir.path().join("mimid.sqlite"), &domain())
+    let other = Store::open_without_fsync(&other_store_dir.path().join("mimid.sqlite"), &domain())
         .await
         .unwrap();
     let id = other.create_account(&domain(), ALICE, 1).await.unwrap();

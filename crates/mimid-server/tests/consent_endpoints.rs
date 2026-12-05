@@ -77,7 +77,7 @@ struct Provider {
 async fn provider(domain: &str, local_users: &[&str], peers: &[&str]) -> Provider {
     let dir = tempfile::tempdir().unwrap();
     let domain = Domain::try_from(domain.to_owned()).unwrap();
-    let store = Store::open(&dir.path().join("mimid.sqlite"), &domain)
+    let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain)
         .await
         .unwrap();
     for (n, user) in local_users.iter().enumerate() {

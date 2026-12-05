@@ -173,7 +173,7 @@ impl Provider {
     pub async fn boot(&mut self, peers: &BTreeMap<Domain, BaseUrl>) {
         assert!(self.stack.is_none(), "{} already running", self.domain);
         let domain = &self.domain;
-        let store = Store::open(&self.path, domain).await.unwrap();
+        let store = Store::open_without_fsync(&self.path, domain).await.unwrap();
         install_outbox_capture(&self.path).await;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let peer_client = || PeerClient::new(domain, peers.clone()).unwrap();

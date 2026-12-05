@@ -2935,6 +2935,7 @@ dependencies = [
  "mimi-protocol",
  "mimi-room-policy",
  "mimid-live",
+ "mimid-server",
  "mimid-telemetry",
  "mls-rs",
  "mls-rs-crypto-rustcrypto",

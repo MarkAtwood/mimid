@@ -106,7 +106,9 @@ impl Provider {
     async fn open_with(reuse: Option<bool>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        let store = Store::open(&path, &domain("b.example")).await.unwrap();
+        let store = Store::open_without_fsync(&path, &domain("b.example"))
+            .await
+            .unwrap();
         let mut key_packages = KeyPackages::new(
             store.clone(),
             domain("b.example"),

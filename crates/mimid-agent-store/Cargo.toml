@@ -75,6 +75,6 @@ mimid-agent-core = { path = "../mimid-agent-core", features = ["fail-points"] }
 # The request kinds the stream counts and holds (tests/provider_lists.rs).
 mimid-live = { path = "../mimid-live" }
 # The hub the crash tests' agents talk to.
-mimid-server = { path = "../mimid-server" }
+mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
 tempfile = "=3.23.0"
 tokio.workspace = true

@@ -9,6 +9,16 @@ description = "MIMI provider server (hub and follower roles) for the mimid refer
 name = "mimid"
 path = "src/main.rs"
 
+[features]
+# Tests only: Store::open_without_fsync, which opens the database with
+# synchronous = OFF so that a test's commits do not wait for the disk
+# (bead mimid-67e0.7). Enabled only from dev-dependencies, by this
+# crate's own and by the agent crates' tests. Never enabled by a build
+# that ships: the `mimid` binary opens its store with Store::open, which
+# commits with synchronous = FULL, and no configuration key reaches the
+# other constructor.
+test-no-fsync = []
+
 [dependencies]
 anyhow.workspace = true
 # ws: the live stream (docs/design/binary-live-stream.md); its
@@ -79,6 +89,9 @@ zeroize = "1.9.1"
 ulid = "=3.0.0"
 
 [dev-dependencies]
+# This crate again, so that its integration tests reach
+# Store::open_without_fsync (feature `test-no-fsync`).
+mimid-server = { path = ".", features = ["test-no-fsync"] }
 # The in-memory metric exporter the metrics test reads back through.
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "testing"] }
 # `logging::testing`, the JSON capture the unit tests assert on.
