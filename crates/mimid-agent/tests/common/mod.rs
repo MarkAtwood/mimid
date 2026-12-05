@@ -734,6 +734,9 @@ pub struct Running {
     /// The front-end protocol's TLS address, with `[frontend]
     /// listen_tls`.
     pub frontend_tls: Option<SocketAddr>,
+    /// The front-end WebSocket's own TLS listener's address, with
+    /// `[frontend] websocket`.
+    pub frontend_ws: Option<SocketAddr>,
     pub state_dir: PathBuf,
     /// The daemon's store.
     pub store: Arc<mimid_agent_store::Store>,
@@ -757,6 +760,7 @@ impl Running {
         let ca_bootstrap = daemon.ca_bootstrap_addr();
         let frontend_tcp = daemon.frontend_tcp_addr();
         let frontend_tls = daemon.frontend_tls_addr();
+        let frontend_ws = daemon.frontend_websocket_addr();
         let store = Arc::clone(daemon.store());
         let credentials = Arc::clone(daemon.credentials());
         let pushes = daemon.push_subscriptions().map(Arc::clone);
@@ -772,6 +776,7 @@ impl Running {
             ca_bootstrap,
             frontend_tcp,
             frontend_tls,
+            frontend_ws,
             state_dir: config.state_dir.clone(),
             store,
             pushes,

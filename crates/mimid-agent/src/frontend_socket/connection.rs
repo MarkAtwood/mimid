@@ -55,8 +55,8 @@ pub(crate) enum Peer {
     Tcp(SocketAddr),
     /// TLS, past its handshake.
     Tls(SocketAddr),
-    /// A WebSocket upgrade on the `[jmap] listen_tls` listener, past the
-    /// endpoint's Host and Origin checks.
+    /// A WebSocket upgrade, on its own listener or on `[jmap]
+    /// listen_tls`, past the Host and Origin checks.
     WebSocket(SocketAddr),
 }
 
@@ -274,8 +274,8 @@ fn refused(peer: Peer, reason: &'static str) {
 /// Admits a connection that came as `peer`, and serves it until it
 /// closes or `stop` is raised. The order of the checks is the module
 /// documentation's; this is the one place they are made, for every
-/// transport (a WebSocket's Host and Origin are the HTTP endpoint's,
-/// before the upgrade).
+/// transport (a WebSocket's Host and Origin are checked before the
+/// upgrade, by the `websocket` module).
 pub(crate) async fn admit(
     input: Input,
     output: Output,

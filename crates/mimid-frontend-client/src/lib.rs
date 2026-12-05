@@ -176,9 +176,10 @@ pub enum Transport {
         /// The trust anchors and the rest of the TLS settings.
         config: Arc<tokio_rustls::rustls::ClientConfig>,
     },
-    /// A WebSocket (`[frontend] websocket`): a `wss:` URL on the agent's
-    /// `[jmap] listen_tls` listener, the only one that serves it; its
-    /// path is `/mimid/frontend` (decision mimid-1wgh.334 item 7).
+    /// A WebSocket (`[frontend] websocket`): a `wss:` URL on the
+    /// agent's WebSocket listener or its `[jmap] listen_tls` listener,
+    /// the two that serve it; its path is `/mimid/frontend` (decision
+    /// mimid-1wgh.334 item 7 as Mark revised it).
     WebSocket {
         /// The URL, `wss:`.
         url: String,
