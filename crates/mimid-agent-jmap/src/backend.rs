@@ -288,12 +288,11 @@ impl AgentChat {
     }
 
     /// Registers the JMAP Chat methods (`Chat/*`, `Message/*`,
-    /// `ChatContact/*`, `ChatBan/*` and the rest of crate-jmap's set) and
-    /// `Message/reportAbuse` ([`crate::report`]) on `dispatcher`, served
-    /// by `this`.
+    /// `ChatContact/*`, `ChatBan/*`, `Message/reportAbuse`
+    /// ([`crate::report`]) and the rest of crate-jmap's set) on
+    /// `dispatcher`, served by `this`.
     pub fn register(this: &Arc<Self>, dispatcher: &mut Dispatcher<Id>) {
         jmap_chat_server::register_chat_handlers(dispatcher, Arc::clone(this));
-        crate::report::register(this, dispatcher);
         // Only with a subscription store: a client should see the type
         // as unsupported rather than as present and failing
         // ([`AgentChat::enable_push`]).
@@ -1795,6 +1794,23 @@ impl ChatRestrictions for AgentChat {
 }
 
 impl ChatModeration for AgentChat {
+    /// `Message/reportAbuse` (draft-atwood-jmap-chat-00
+    /// §Message/reportAbuse) bound to MIMI ([`crate::report`]): one
+    /// AbuseReport to the room's hub through the agent.
+    async fn report_abuse(
+        &self,
+        _caller: &Id,
+        account_id: &Id,
+        request: &jmap_chat_types::ReportAbuseRequest,
+        _messages: &[Message],
+    ) -> Result<Result<jmap_chat_types::ReportAbuseResponse, jmap_server::JmapError>, MemoryError>
+    {
+        if *account_id != self.account {
+            return Ok(Err(jmap_server::JmapError::account_not_found()));
+        }
+        Ok(self.report_messages(request).await)
+    }
+
     /// [`crate::moderate`]: the ban is `Agent::ban`, one Commit that also
     /// removes the user's clients, in place of the default's
     /// `removeMembers` update.

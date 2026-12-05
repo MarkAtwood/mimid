@@ -231,9 +231,11 @@
 //!   (`Agent::allow`).
 //! - **Abuse reports** ([`report`]; decisions mimid-1wgh.59,
 //!   mimid-1wgh.60): each received Message keeps its content as received
-//!   and its frank, if any, and `Message/reportAbuse` (INVENTED, NOT FROM
-//!   SPEC) reports Messages to the room's hub through the agent, unfranked
-//!   ones as unverified.
+//!   and its frank, if any, and `Message/reportAbuse`
+//!   (draft-atwood-jmap-chat-00 §Message/reportAbuse, as
+//!   draft-atwood-jmap-chat-mimi-00 §Reporting Abuse binds it) reports
+//!   Messages to the room's hub through the agent, unfranked ones as
+//!   unverified.
 //! - **Disappearing messages** (docs/design/agent-frontends.md §7.20 to
 //!   §7.23; [`mimid_agent_store::expiry`]): `Message/set` create takes
 //!   `senderExpiresAt` (sent as the MIMI `expires`, absolute, in whole

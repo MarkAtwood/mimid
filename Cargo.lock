@@ -1918,6 +1918,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jmap-chat-mimi-types"
+version = "0.6.2"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
+dependencies = [
+ "jmap-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jmap-chat-server"
 version = "0.6.2"
 source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
@@ -2750,6 +2760,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "getrandom 0.3.4",
+ "jmap-chat-mimi-types",
  "jmap-chat-server",
  "jmap-chat-types",
  "jmap-server",
