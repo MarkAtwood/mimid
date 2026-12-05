@@ -831,6 +831,30 @@ pub enum Event {
         /// the `accepted_timestamp` of this device's own Commit, §5.3).
         accepted_at: u64,
     },
+    /// A Commit changed the room's access (docs/design/room-catalogue.md
+    /// §7.2; decision mimid-1wgh.328, INVENTED, NOT FROM SPEC): whether
+    /// its `base_room_policy` has `discoverable` true (room-policy-04 §5)
+    /// or whether role 0 holds `canOpenJoin` (§8.1.1), or both. Reported
+    /// for a Commit of any member, this device's included, and whatever
+    /// implementation built it; follows the Commit's
+    /// [`Event::MembersChanged`] and [`Event::RoomMetadataChanged`].
+    RoomAccessChanged {
+        /// The room URI.
+        room: String,
+        /// `discoverable` after the Commit ([`Agent::is_discoverable`]).
+        discoverable: bool,
+        /// Whether role 0 holds `canOpenJoin` after the Commit
+        /// ([`Agent::is_open_join`]).
+        open_join: bool,
+        /// The Commit's sender, as [`Event::MembersChanged`] names its
+        /// committer: the authenticated MLS sender, never a field of the
+        /// update.
+        by: Option<String>,
+        /// The hub's acceptance time of the Commit (decision
+        /// mimid-1wgh.342 item 4), as
+        /// [`Event::RoomMetadataChanged`] has it.
+        accepted_at: u64,
+    },
     /// Another member proposed something (protocol-07 §3.5: a leave).
     Proposal {
         /// The room URI.
@@ -1051,6 +1075,9 @@ pub enum FailPoint {
     /// created and before its first Commit: as a crash in the middle of
     /// building a new room's group.
     FirstCommit,
+    /// In [`Agent::set_room_access`], the user's role is not checked: as
+    /// an agent that does not check, so that the hub's refusal is seen.
+    RoleCheck,
 }
 
 impl std::fmt::Debug for Agent {
@@ -2026,6 +2053,164 @@ impl Agent {
             .await?;
         tracing::info!(name: "room_subject_changed", "subject change Commit accepted");
         self.save()
+    }
+
+    /// Changes `room`'s access (docs/design/room-catalogue.md §7.2):
+    /// `discoverable`, if given, sets `base_room_policy.discoverable`
+    /// (room-policy-04 §5), every other field unchanged; `open_join`, if
+    /// given, opens or closes the room to users who add themselves
+    /// (§8.1.1 `canOpenJoin` on role 0), every role but role 0 unchanged.
+    /// Each changed component is an AppDataUpdate carrying it whole (§3:
+    /// the update "completely replaces" the data), in one Commit with
+    /// nothing else, since §3 makes a `roles_list` update in a Commit
+    /// with any participant list change invalid (decision mimid-1wgh.326).
+    ///
+    /// Opening gives role 0 `canOpenJoin` and, if it has none, an
+    /// `authorized_role_changes` entry from 0 to the member role (2), the
+    /// role 0 of [`HostOptions::open_join`] (decision mimid-1wgh.321);
+    /// closing takes away both, and role 0 too when nothing else is left
+    /// in it, so a closed room's roles are what they were before it was
+    /// opened. Members who joined while the room was open stay (decision
+    /// mimid-1wgh.327). A flag that already has the value asked for is
+    /// not sent; if neither changes, no Commit is sent at all.
+    ///
+    /// The user's role is checked first, against the room's own
+    /// `roles_list`, for the capability each changed component needs
+    /// (§8.6; decision mimid-1wgh.325), as the hub checks it again:
+    /// `canChangeRoomMembershipStyle` for `discoverable`,
+    /// `canChangeRoleDefinitions` for open join. Once the hub accepts, an
+    /// [`Event::RoomAccessChanged`] for the next [`Agent::poll`].
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`]; [`AgentError::Invalid`] if neither
+    /// flag is given, for a self room, a one-to-one room or a call
+    /// (decision mimid-1wgh.320), for a room without the component the
+    /// change is in (an open room has neither), and for opening a room
+    /// whose role 0 has no entry from role 0 and whose other roles are not
+    /// this agent's default roles, where no target role is known (decision
+    /// mimid-1wgh.326); [`AgentError::NotPermitted`] naming the missing
+    /// capability, with nothing sent; [`AgentError::Refused`] if the hub
+    /// refuses; [`AgentError::UpdateQueued`] if the Commit is queued; and
+    /// the errors of building it.
+    pub async fn set_room_access(
+        &mut self,
+        room: &str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
+    ) -> Result<(), AgentError> {
+        if discoverable.is_none() && open_join.is_none() {
+            return Err(AgentError::Invalid(
+                "an access change names discoverable, open join or both".to_owned(),
+            ));
+        }
+        if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Err(AgentError::NoSuchRoom(room.to_owned()));
+        }
+        // decision mimid-1wgh.320, as host_room refuses them (decision
+        // mimid-1wgh.342 item 1).
+        let refusal = if self.is_self_room(room)? {
+            Some("a self room is its user's alone")
+        } else if self.is_direct(room)? {
+            Some("a one-to-one room has fixed membership")
+        } else if self.is_call_room(room)? {
+            Some("a call's room is for the people of its parent room")
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Err(AgentError::Invalid(format!(
+                "{refusal}; its access cannot change"
+            )));
+        }
+        let mut changes: Vec<(AppDataUpdate, Capability, &'static str)> = Vec::new();
+        if let Some(wanted) = discoverable {
+            let mut base = self.base_room_policy(room)?.ok_or_else(|| {
+                AgentError::Invalid(format!(
+                    "{room} has no base_room_policy, so it cannot be made discoverable or not"
+                ))
+            })?;
+            if bool::from(base.discoverable) != wanted {
+                base.discoverable = if wanted { Bool::True } else { Bool::False };
+                changes.push((
+                    AppDataUpdate::Update {
+                        component_id: BASE_ROOM_POLICY,
+                        update: encode(&base)?,
+                    },
+                    Capability::CAN_CHANGE_ROOM_MEMBERSHIP_STYLE,
+                    "canChangeRoomMembershipStyle",
+                ));
+            }
+        }
+        let roles = self
+            .member(room)?
+            .component(ROLES_LIST)
+            .and_then(|data| RoleData::tls_deserialize_exact(data).ok());
+        if let Some(wanted) = open_join {
+            let current = roles.as_ref().ok_or_else(|| {
+                AgentError::Invalid(format!(
+                    "{room} has no roles_list, so it cannot be opened or closed to join"
+                ))
+            })?;
+            let changed = if wanted {
+                opened(current).map_err(|why| AgentError::Invalid(format!("{room}: {why}")))?
+            } else {
+                closed(current)
+            };
+            if let Some(changed) = changed {
+                changes.push((
+                    AppDataUpdate::Update {
+                        component_id: ROLES_LIST,
+                        update: encode(&changed)?,
+                    },
+                    Capability::CAN_CHANGE_ROLE_DEFINITIONS,
+                    "canChangeRoleDefinitions",
+                ));
+            }
+        }
+        // Nothing to change: no Commit (decision mimid-1wgh.342 item 2).
+        if changes.is_empty() {
+            return Ok(());
+        }
+        #[cfg(feature = "fail-points")]
+        let check = self.fail_at(FailPoint::RoleCheck).is_ok();
+        #[cfg(not(feature = "fail-points"))]
+        let check = true;
+        // A room with a base_room_policy and no roles_list has no roles to
+        // hold the capability; the hub decides then.
+        if let (true, Some(roles)) = (check, roles.as_ref()) {
+            let me = normalized_uri(&self.me);
+            let role = participant_list_of(self.member(room)?)?
+                .participants
+                .iter()
+                .find(|p| normalized_uri(&String::from_utf8_lossy(&p.user)) == me)
+                .map_or(0, |p| p.role_index);
+            for (_, capability, name) in &changes {
+                if roles.authorize_capability(role, *capability).is_err() {
+                    return Err(AgentError::NotPermitted {
+                        room: room.to_owned(),
+                        capability: name,
+                    });
+                }
+            }
+        }
+        let updates: Vec<AppDataUpdate> = changes.into_iter().map(|(update, ..)| update).collect();
+        self.commit(room, &[], &[], &updates, "access change")
+            .await?;
+        tracing::info!(name: "room_access_changed", "access change Commit accepted");
+        self.save()
+    }
+
+    /// Whether role 0 of an active room's `roles_list` holds
+    /// `canOpenJoin` (room-policy-04 §8.1.1): whether a user not in the
+    /// participant list may add itself. False for a room without a
+    /// `roles_list` (an open room), or one that does not decode.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`].
+    pub fn is_open_join(&self, room: &str) -> Result<bool, AgentError> {
+        Ok(room_access(self.member(room)?).1)
     }
 
     /// The Welcomes waiting for [`Agent::join`].
@@ -6051,6 +6236,7 @@ impl Agent {
             .get_mut(room)
             .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
         let metadata = member.component(ROOM_METADATA).map(<[u8]>::to_vec);
+        let access = room_access(member);
         member
             .merge_pending_commit(&self.identity)
             .map_err(|e| AgentError::mls("merging this device's Commit", e))?;
@@ -6077,6 +6263,16 @@ impl Agent {
             events.push(Event::RoomMetadataChanged {
                 room: room.to_owned(),
                 committer: Some(self.me.clone()),
+                accepted_at,
+            });
+        }
+        let (discoverable, open_join) = room_access(member);
+        if (discoverable, open_join) != access {
+            events.push(Event::RoomAccessChanged {
+                room: room.to_owned(),
+                discoverable,
+                open_join,
+                by: Some(self.me.clone()),
                 accepted_at,
             });
         }
@@ -6660,14 +6856,17 @@ impl Agent {
         self.state.last_seen.insert(room.clone(), accepted_at);
         // The leaves before a Commit, to name the clients it removes, and
         // its room metadata, to tell whether it changed.
-        let (before, metadata_before) = if message.content_type() == Some(ContentType::Commit) {
-            (
-                leaf_users(member),
-                member.component(ROOM_METADATA).map(<[u8]>::to_vec),
-            )
-        } else {
-            (Vec::new(), None)
-        };
+        // And its access (decision mimid-1wgh.328).
+        let (before, metadata_before, access_before) =
+            if message.content_type() == Some(ContentType::Commit) {
+                (
+                    leaf_users(member),
+                    member.component(ROOM_METADATA).map(<[u8]>::to_vec),
+                    room_access(member),
+                )
+            } else {
+                (Vec::new(), None, (false, false))
+            };
         let own_leaf = member.own_leaf_index();
         let result = member.process(&self.identity, &bytes, apply_commit_op);
         let out_of_sync = member.out_of_sync().map(|o| (o.epoch, o.reason.clone()));
@@ -6791,6 +6990,11 @@ impl Agent {
                         .members
                         .get(&room)
                         .is_some_and(|m| m.component(ROOM_METADATA) != metadata_before.as_deref());
+                    let access = self
+                        .members
+                        .get(&room)
+                        .map(room_access)
+                        .filter(|access| *access != access_before);
                     events.push(Event::MembersChanged {
                         room: room.clone(),
                         epoch: summary.epoch,
@@ -6799,8 +7003,17 @@ impl Agent {
                     });
                     if metadata_changed {
                         events.push(Event::RoomMetadataChanged {
+                            room: room.clone(),
+                            committer: committer.clone(),
+                            accepted_at,
+                        });
+                    }
+                    if let Some((discoverable, open_join)) = access {
+                        events.push(Event::RoomAccessChanged {
                             room,
-                            committer,
+                            discoverable,
+                            open_join,
+                            by: committer,
                             accepted_at,
                         });
                     }
@@ -7399,6 +7612,117 @@ fn open_join_role() -> Role {
             target_role_indexes: vec![ROLE],
         }],
     }
+}
+
+/// A room's access as its GroupContext says it (decision
+/// mimid-1wgh.328): whether its `base_room_policy` has `discoverable`
+/// true (room-policy-04 §5), and whether role 0 of its `roles_list` holds
+/// `canOpenJoin` (§8.1.1). Either is false when its component is absent
+/// or does not decode.
+fn room_access(member: &Member) -> (bool, bool) {
+    let discoverable = member
+        .component(BASE_ROOM_POLICY)
+        .and_then(|data| BaseRoomPolicy::tls_deserialize_exact(data).ok())
+        .is_some_and(|base| bool::from(base.discoverable));
+    let open_join = member
+        .component(ROLES_LIST)
+        .and_then(|data| RoleData::tls_deserialize_exact(data).ok())
+        .is_some_and(|roles| holds_open_join(&roles));
+    (discoverable, open_join)
+}
+
+/// Whether role 0 of `roles` holds `canOpenJoin` (room-policy-04 §8.1.1).
+fn holds_open_join(roles: &RoleData) -> bool {
+    roles.roles.iter().any(|role| {
+        role.role_index == NO_ROLE_INDEX
+            && role.role_capabilities.contains(&Capability::CAN_OPEN_JOIN)
+    })
+}
+
+/// Whether `roles`, role 0 left out, are [`default_roles`]: the roles of
+/// a room this agent hosts without roles of the caller's own.
+fn is_default_roles(roles: &RoleData) -> bool {
+    roles
+        .roles
+        .iter()
+        .filter(|role| role.role_index != NO_ROLE_INDEX)
+        .eq(default_roles().roles.iter())
+}
+
+/// `roles` opened to join ([`Agent::set_room_access`]; decision
+/// mimid-1wgh.326): role 0 given `canOpenJoin` and, without one, an entry
+/// from 0 to the member role [`ROLE`]; roles without a role 0 get
+/// [`open_join_role`] first, where [`HostOptions::open_join`] puts it.
+/// `None` if role 0 holds `canOpenJoin` already.
+///
+/// # Errors
+///
+/// Why not, in English, when role 0 has no entry from 0 and the other
+/// roles are not [`default_roles`], so the member role is not known.
+fn opened(roles: &RoleData) -> Result<Option<RoleData>, String> {
+    if holds_open_join(roles) {
+        return Ok(None);
+    }
+    let mut roles = roles.clone();
+    let zero = roles
+        .roles
+        .iter()
+        .position(|role| role.role_index == NO_ROLE_INDEX);
+    let has_entry = zero.is_some_and(|at| {
+        roles.roles[at]
+            .authorized_role_changes
+            .iter()
+            .any(|change| change.from_role_index == NO_ROLE_INDEX)
+    });
+    if !has_entry && !is_default_roles(&roles) {
+        return Err(
+            "role 0 has no entry from role 0 and the roles are not this agent's, so the role \
+             a user who joins would take is not known"
+                .to_owned(),
+        );
+    }
+    match zero {
+        Some(at) => {
+            let zero = &mut roles.roles[at];
+            zero.role_capabilities.push(Capability::CAN_OPEN_JOIN);
+            if !has_entry {
+                zero.authorized_role_changes
+                    .push(SingleSourceRoleChangeTargets {
+                        from_role_index: NO_ROLE_INDEX,
+                        target_role_indexes: vec![ROLE],
+                    });
+            }
+        }
+        None => roles.roles.insert(0, open_join_role()),
+    }
+    Ok(Some(roles))
+}
+
+/// `roles` closed to join ([`Agent::set_room_access`]; decision
+/// mimid-1wgh.326): role 0 without `canOpenJoin` and without its entries
+/// from role 0, and gone altogether if that leaves it [`open_join_role`]
+/// with neither, since a room this agent hosts closed has no role 0
+/// (decision mimid-1wgh.342 item 3).
+/// `None` if role 0 does not hold `canOpenJoin`.
+fn closed(roles: &RoleData) -> Option<RoleData> {
+    if !holds_open_join(roles) {
+        return None;
+    }
+    let mut roles = roles.clone();
+    let mut bare = open_join_role();
+    bare.role_capabilities.clear();
+    bare.authorized_role_changes.clear();
+    roles.roles.retain_mut(|role| {
+        if role.role_index != NO_ROLE_INDEX {
+            return true;
+        }
+        role.role_capabilities
+            .retain(|capability| *capability != Capability::CAN_OPEN_JOIN);
+        role.authorized_role_changes
+            .retain(|change| change.from_role_index != NO_ROLE_INDEX);
+        *role != bare
+    });
+    Some(roles)
 }
 
 /// The roles of an open-join room ([`HostOptions::open_join`]):

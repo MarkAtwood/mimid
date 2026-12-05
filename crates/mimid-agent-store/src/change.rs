@@ -37,8 +37,11 @@ pub enum Change {
     ClientForgotten(Key),
     /// A room was joined, hosted or found.
     RoomAdded(Key),
-    /// A room's participants or roles changed, or may have: the front end
-    /// shows them again from the record.
+    /// A room's participants or roles changed, or may have, or its name,
+    /// subject or access ([`crate::record::Room::discoverable`],
+    /// [`crate::record::Room::open_join`], with who changed it in
+    /// [`crate::record::Room::access_set`]): the front end shows them
+    /// again from the record.
     RoomChanged(Key),
     /// This user is out of the room, or leaving it.
     RoomLeft(Key),

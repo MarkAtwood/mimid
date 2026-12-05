@@ -471,6 +471,9 @@ impl Store {
             if moved {
                 self.refresh_dids(&agent, None, &mut changes);
                 self.refresh_clients(&agent, &mut changes);
+                // Each room's access as its epoch now says it, for a
+                // record made before it was kept (decision mimid-1wgh.328).
+                self.refresh_access(&agent, &mut changes);
                 // Discoverable rooms, and the catalogue's rooms the user
                 // is in, as of their epochs now (room-catalogue.md §3.1).
                 self.sight_member_rooms(&agent, &mut changes, &mut report.problems);
@@ -737,6 +740,39 @@ impl Store {
         }
     }
 
+    /// Sets [`Room::discoverable`] and [`Room::open_join`] of every room
+    /// the agent is active in to what its group says now, with a
+    /// [`Change::RoomChanged`] for each record that differed. The
+    /// [`Event::RoomAccessChanged`] of a change sets them already, with
+    /// who made it; this keeps a record written before they were kept,
+    /// which no event will ever correct, and is a no-op otherwise
+    /// (decision mimid-1wgh.342 item 6).
+    fn refresh_access(&self, agent: &Agent, changes: &mut Vec<Change>) {
+        let mut state = self.state();
+        for room in agent.rooms() {
+            if room.status != RoomStatus::Active {
+                continue;
+            }
+            let Some(key) = state.room_of_uri(&room.uri).cloned() else {
+                continue;
+            };
+            let (Ok(discoverable), Ok(open_join)) = (
+                agent.is_discoverable(&room.uri),
+                agent.is_open_join(&room.uri),
+            ) else {
+                continue;
+            };
+            let Some(record) = state.rooms.get_mut(&key) else {
+                continue;
+            };
+            if (record.discoverable, record.open_join) != (discoverable, open_join) {
+                record.discoverable = discoverable;
+                record.open_join = open_join;
+                changes.push(Change::RoomChanged(key));
+            }
+        }
+    }
+
     /// Settles the tombstones of rooms deleted here
     /// (docs/design/agent-frontends.md §7.9), right after the agent's
     /// delivery was read. A room the agent is active in again was joined
@@ -902,6 +938,9 @@ impl Store {
             direct,
             parent,
             call,
+            discoverable: agent.is_discoverable(uri).unwrap_or(false),
+            open_join: agent.is_open_join(uri).unwrap_or(false),
+            access_set: None,
             ext: BTreeMap::new(),
         });
         changes.push(Change::RoomAdded(key.clone()));
@@ -1101,6 +1140,27 @@ impl Store {
                 committer,
                 accepted_at,
             } => self.set_metadata(agent, &room, committer, accepted_at, changes),
+            Event::RoomAccessChanged {
+                room,
+                discoverable,
+                open_join,
+                by,
+                accepted_at,
+            } => {
+                let Some(key) = self.room_for(agent, &room, changes) else {
+                    return;
+                };
+                let mut state = self.state();
+                if let Some(record) = state.rooms.get_mut(&key) {
+                    record.discoverable = discoverable;
+                    record.open_join = open_join;
+                    record.access_set = Some(SubjectSet {
+                        by,
+                        at: accepted_at,
+                    });
+                    changes.push(Change::RoomChanged(key));
+                }
+            }
             Event::Problem { room, description } => {
                 report.problems.push(match room {
                     Some(room) => format!("{room}: {description}"),

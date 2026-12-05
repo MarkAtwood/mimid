@@ -786,6 +786,9 @@ async fn the_self_room_appears_in_no_frame() {
             direct: false,
             parent: None,
             call: false,
+            discoverable: false,
+            open_join: false,
+            access_set: None,
             ext: Default::default(),
         },
     );

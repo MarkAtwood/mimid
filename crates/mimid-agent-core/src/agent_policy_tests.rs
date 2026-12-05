@@ -23,7 +23,7 @@ use mimi_protocol::component_id::{PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_protocol::{
     ParticipantListData, ParticipantListUpdate, RoomMetaData, UserRolePair, Utf8String,
 };
-use mimi_room_policy::component_id::ROLES_LIST;
+use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{
     BaseRoomPolicy, Capability, Denied as RoomDenied, MembershipAction, PreAuthData, RoleData,
 };
@@ -33,8 +33,8 @@ use mimid_server::hub::policy::{
 };
 
 use super::{
-    ADMIN_ROLE, ROLE, default_base_policy, default_roles, participant_list, room_metadata,
-    self_base_policy, self_roles,
+    ADMIN_ROLE, ROLE, closed, default_base_policy, default_roles, open_join_role, open_join_roles,
+    opened, participant_list, room_metadata, self_base_policy, self_roles,
 };
 
 const ALICE: &[u8] = b"mimi://a.example/u/alice";
@@ -556,4 +556,142 @@ fn an_own_device_joins_the_self_room() {
         did_webvh_required_removes: BTreeSet::new(),
     };
     authorize_commit(&room, &join).unwrap();
+}
+
+/// A base_room_policy update of the hosted room with `discoverable`.
+fn discoverable_update(discoverable: bool) -> ProposalKind {
+    let mut base = default_base_policy();
+    base.discoverable = mimi_room_policy::Bool::from(discoverable);
+    ProposalKind::AppDataUpdate {
+        component_id: BASE_ROOM_POLICY,
+        op: AppDataOp::Update(base.tls_serialize_detached().unwrap()),
+    }
+}
+
+/// A roles_list update to `roles`.
+fn roles_update(roles: &RoleData) -> ProposalKind {
+    ProposalKind::AppDataUpdate {
+        component_id: ROLES_LIST,
+        op: AppDataOp::Update(roles.tls_serialize_detached().unwrap()),
+    }
+}
+
+/// Decision mimid-1wgh.326: opening the default roles gives exactly the
+/// roles `HostOptions::open_join` hosts with, and closing them gives the
+/// default roles back; opening an open room and closing a closed one
+/// change nothing.
+#[test]
+fn opening_and_closing_the_default_roles_round_trip() {
+    let open = opened(&default_roles()).unwrap().unwrap();
+    assert_eq!(open, open_join_roles());
+    open.validate(false).unwrap();
+    assert_eq!(closed(&open), Some(default_roles()));
+    assert_eq!(opened(&open), Ok(None));
+    assert_eq!(closed(&default_roles()), None);
+}
+
+/// Decision mimid-1wgh.326 for roles this agent did not write. A role 0
+/// that has an entry from 0 gains `canOpenJoin` alone, and closing takes
+/// the entry too; role 0's other capabilities stay through both, so it
+/// is not removed. Roles that are not the default and a role 0 with no
+/// entry from 0 are refused: no target role is known. The default roles
+/// with a bare role 0 of their own gain the entry to the member role.
+#[test]
+fn opening_and_closing_other_roles() {
+    let mut roles = default_roles();
+    roles.roles[1].role_name = "participant".to_owned();
+    let mut zero = open_join_role();
+    zero.role_name = "outsider".to_owned();
+    zero.role_capabilities = vec![Capability::CAN_JOIN_IF_PREAUTHORIZED];
+    zero.authorized_role_changes[0].target_role_indexes = vec![ADMIN_ROLE];
+    roles.roles.push(zero.clone());
+
+    let open = opened(&roles).unwrap().unwrap();
+    let open_zero = open.role(0).unwrap();
+    assert_eq!(
+        open_zero.role_capabilities,
+        [
+            Capability::CAN_JOIN_IF_PREAUTHORIZED,
+            Capability::CAN_OPEN_JOIN
+        ]
+    );
+    assert_eq!(
+        open_zero.authorized_role_changes,
+        zero.authorized_role_changes
+    );
+    let shut = closed(&open).unwrap();
+    let shut_zero = shut.role(0).unwrap();
+    assert_eq!(
+        shut_zero.role_capabilities,
+        [Capability::CAN_JOIN_IF_PREAUTHORIZED]
+    );
+    assert!(shut_zero.authorized_role_changes.is_empty());
+    assert_eq!(shut.roles.len(), roles.roles.len(), "role 0 stays");
+
+    let mut no_entry = roles.clone();
+    no_entry
+        .roles
+        .last_mut()
+        .unwrap()
+        .authorized_role_changes
+        .clear();
+    assert!(opened(&no_entry).unwrap_err().contains("role 0"));
+    let mut no_zero = roles;
+    no_zero.roles.pop();
+    assert!(opened(&no_zero).unwrap_err().contains("role 0"));
+
+    let mut bare = default_roles();
+    let mut bare_zero = open_join_role();
+    bare_zero.role_capabilities.clear();
+    bare_zero.authorized_role_changes.clear();
+    bare.roles.push(bare_zero);
+    let open = opened(&bare).unwrap().unwrap();
+    assert_eq!(open.role(0), Some(&open_join_role()));
+    assert_eq!(closed(&open), Some(default_roles()), "a bare role 0 goes");
+}
+
+/// Decision mimid-1wgh.325 under the hub's own check (room-policy-04
+/// §8.6; decisions mimid-1wgh.6.2, mimid-1wgh.6.43): the admin's Commit
+/// carrying both updates is accepted; a member's is refused for
+/// `canChangeRoomMembershipStyle` with the base policy update and for
+/// `canChangeRoleDefinitions` with the roles update. With an add in the
+/// same Commit even the admin's roles update is refused (§3), which is
+/// why the access Commit carries nothing else.
+#[test]
+fn the_admin_may_change_the_access_and_a_member_may_not() {
+    let room = hosted_room();
+    let open = opened(&default_roles()).unwrap().unwrap();
+    authorize_commit(
+        &room,
+        &commit_by(
+            L_ALICE,
+            vec![discoverable_update(true), roles_update(&open)],
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        authorize_commit(&room, &commit_by(L_BOB, vec![discoverable_update(true)])).map(drop),
+        Err(Denied::Capability(missing(
+            ROLE,
+            Capability::CAN_CHANGE_ROOM_MEMBERSHIP_STYLE
+        )))
+    );
+    assert_eq!(
+        authorize_commit(&room, &commit_by(L_BOB, vec![roles_update(&open)])).map(drop),
+        Err(Denied::Capability(missing(
+            ROLE,
+            Capability::CAN_CHANGE_ROLE_DEFINITIONS
+        )))
+    );
+    assert_eq!(
+        authorize_commit(
+            &room,
+            &commit_by(
+                L_ALICE,
+                vec![roles_update(&open), participant_update(&[I_BOB], &[])]
+            )
+        )
+        .map(drop),
+        Err(Denied::PolicyMixedWithParticipantChange(ROLES_LIST))
+    );
 }

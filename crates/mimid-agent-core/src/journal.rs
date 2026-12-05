@@ -98,6 +98,14 @@ pub(crate) enum Journaled {
         committer: Option<String>,
         accepted_at: u64,
     },
+    /// [`Event::RoomAccessChanged`] (decision mimid-1wgh.328).
+    RoomAccessChanged {
+        room: String,
+        discoverable: bool,
+        open_join: bool,
+        by: Option<String>,
+        accepted_at: u64,
+    },
     Proposal {
         room: String,
         sender: Option<String>,
@@ -177,6 +185,19 @@ impl Journaled {
             } => Self::RoomMetadataChanged {
                 room,
                 committer,
+                accepted_at,
+            },
+            Event::RoomAccessChanged {
+                room,
+                discoverable,
+                open_join,
+                by,
+                accepted_at,
+            } => Self::RoomAccessChanged {
+                room,
+                discoverable,
+                open_join,
+                by,
                 accepted_at,
             },
             Event::Proposal { room, sender } => Self::Proposal { room, sender },
@@ -260,6 +281,19 @@ impl Journaled {
             } => Event::RoomMetadataChanged {
                 room,
                 committer,
+                accepted_at,
+            },
+            Self::RoomAccessChanged {
+                room,
+                discoverable,
+                open_join,
+                by,
+                accepted_at,
+            } => Event::RoomAccessChanged {
+                room,
+                discoverable,
+                open_join,
+                by,
                 accepted_at,
             },
             Self::Proposal { room, sender } => Event::Proposal { room, sender },
@@ -551,6 +585,49 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
+    }
+
+    /// A `roomAccessChanged` entry (decision mimid-1wgh.328), written by
+    /// hand in the journal's form, with and without its committer.
+    #[test]
+    fn room_access_changed_entries_round_trip() {
+        let entry = concat!(
+            r#"{"kind":"roomAccessChanged","room":"mimi://a.example/r/one","#,
+            r#""discoverable":true,"openJoin":false,"by":"mimi://a.example/u/alice","#,
+            r#""acceptedAt":1700000000000}"#
+        );
+        let event = serde_json::from_str::<Journaled>(entry).unwrap().event();
+        assert_eq!(
+            event,
+            Event::RoomAccessChanged {
+                room: "mimi://a.example/r/one".to_owned(),
+                discoverable: true,
+                open_join: false,
+                by: Some("mimi://a.example/u/alice".to_owned()),
+                accepted_at: 1_700_000_000_000,
+            }
+        );
+        assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
+
+        let unknown = concat!(
+            r#"{"kind":"roomAccessChanged","room":"mimi://a.example/r/one","#,
+            r#""discoverable":false,"openJoin":true,"by":null,"acceptedAt":5}"#
+        );
+        let event = serde_json::from_str::<Journaled>(unknown).unwrap().event();
+        assert_eq!(
+            event,
+            Event::RoomAccessChanged {
+                room: "mimi://a.example/r/one".to_owned(),
+                discoverable: false,
+                open_join: true,
+                by: None,
+                accepted_at: 5,
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Journaled::of(event)).unwrap(),
+            unknown
+        );
     }
 
     /// An `unsent` entry (bead mimid-7n7n.19), written by hand in the

@@ -974,6 +974,9 @@ mod tests {
             direct: false,
             parent: None,
             call: false,
+            discoverable: false,
+            open_join: false,
+            access_set: None,
             ext: Ext::new(),
         }
     }

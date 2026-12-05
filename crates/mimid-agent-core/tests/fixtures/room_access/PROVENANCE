@@ -1,6 +1,7 @@
-# PROVENANCE: a created room's access (bead mimid-7n7n.41.7;
+# PROVENANCE: a room's access, at creation (bead mimid-7n7n.41.7;
 # docs/design/room-catalogue.md §7.1; decisions mimid-1wgh.320,
-# mimid-1wgh.321)
+# mimid-1wgh.321) and changed (bead mimid-7n7n.41.8; §7.2; decision
+# mimid-1wgh.326)
 #
 # Source: hand-encoded on 2026-12-04 from the TLS presentation-language
 # text of draft-ietf-mimi-room-policy-04, byte by byte, with a comment on
@@ -13,8 +14,18 @@
 #   role-zero-open-join.hex            §3 Role, role 0 holding §8.1.1
 #                                      canOpenJoin with the entry (0 -> [2])
 #
+# Hand-encoded on 2026-12-05 the same way, for bead mimid-7n7n.41.8:
+#
+#   base-room-policy-not-discoverable.hex  §5 BaseRoomUpdate: the default
+#                                          base policy, discoverable false
+#   roles-list-open-join.hex               §3 RoleUpdate: role 0 as above,
+#                                          then mimid's default roles
+#                                          (decision mimid-1wgh.56),
+#                                          capability values from §10.2
+#
 # Encoding rules: RFC 9420 §2.1.2 variable-length vector length prefix
-# (every length here is under 64, so one octet), and the optional<T> of
+# (one octet for a length under 64; two, 0x4000 | length, for 64 to
+# 16383, as roles-list-open-join.hex has twice), and the optional<T> of
 # RFC 9420 §2.1.1 (one presence octet, 0 or 1, then the value).
 # room-policy-04 §5 bool is an enum of one octet, false(0) and true(1).
 # Component IDs from room-policy-04 §10.1 (roles_list 0x0025), capability
@@ -26,8 +37,11 @@
 # decodes each fixture, compares it to the value written in the test,
 # re-encodes it byte for byte, and requires the hub's GroupContext of a
 # room hosted with HostOptions::discoverable and HostOptions::open_join to
-# carry the same octets.
+# carry the same octets; and by tests/room_access_change.rs, which
+# requires the hub's GroupContext after each Agent::set_room_access
+# Commit to carry the update's octets as these fixtures give them.
 #
 # Sources (~/PROJECT/IETF/specs/):
 #   draft-ietf-mimi-room-policy-04.txt  sha256 b1ef890e7c858332d10143bbfdc28845c0395b7f3979d3ea2b307df11d5ea16f
+#   draft-ietf-mls-extensions-11.txt    sha256 27b7ab16237ac63ca706ab9cc8815e3f0bfb37959c9cc01cf96453610a1fef99
 #   rfc9420.txt                         sha256 251ab11076c43fd4b8dc080a068a8caaf55e2fc5e6aa61d4274961627f32624b

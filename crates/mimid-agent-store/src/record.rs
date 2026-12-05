@@ -179,6 +179,23 @@ pub struct Room {
     /// chat (bead mimid-7n7n.12).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub call: bool,
+    /// The room is discoverable: its `base_room_policy` has
+    /// `discoverable` true (room-policy-04 §5; `Agent::is_discoverable`).
+    /// Read when the record is made and kept at every sync that sees it
+    /// change (decision mimid-1wgh.328); a record written before it was
+    /// kept has it false until the next sync of an active room.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discoverable: bool,
+    /// The room is open to join: role 0 holds `canOpenJoin`
+    /// (room-policy-04 §8.1.1; `Agent::is_open_join`), so a user not in
+    /// it may add themselves. Kept as [`Room::discoverable`] is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_join: bool,
+    /// Who last changed [`Room::discoverable`] or [`Room::open_join`],
+    /// and when, if a change was seen (`Event::RoomAccessChanged`);
+    /// `None` for the access the room had when the record was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_set: Option<SubjectSet>,
     /// Front-end extensions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ext: Ext,
@@ -293,7 +310,8 @@ pub fn is_moderation(capabilities: &[u16]) -> bool {
     MODERATION.iter().any(|c| capabilities.contains(&c.0))
 }
 
-/// A change of a room's subject: the Commit that made it.
+/// A change of a room's subject ([`Room::subject_set`]) or access
+/// ([`Room::access_set`]): the Commit that made it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubjectSet {

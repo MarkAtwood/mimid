@@ -688,7 +688,7 @@ JMAP system Chat takes them too, §6.2):
 | `rooms` | as now, plus a count of catalogue rooms and the `catalogue` hint |
 
 The words are decision mimid-1wgh.319, except `access`, which is
-decision mimid-1wgh.328 (pending Mark).
+decision mimid-1wgh.328.
 
 `n` is the number `catalogue` printed, for JMAP, where there are no
 channel names.
@@ -853,13 +853,12 @@ closed room's role 0 is `default_roles`' again. In a room whose
 0, the agent refuses to open it rather than guess a target role.
 Changing both is one Commit with both updates. §3 forbids a
 `roles_list` update in the same Commit as any participant list change,
-so the Commit carries nothing else. (Decision mimid-1wgh.326, pending
-Mark.) `Agent::set_room_access(room, discoverable: Option<bool>,
+so the Commit carries nothing else. (Decision mimid-1wgh.326.) `Agent::set_room_access(room, discoverable: Option<bool>,
 open_join: Option<bool>)`, built as `Agent::set_room_subject` is: the
 room must be active, the role checked first, the Commit through
 `commit`, `NotPermitted` naming the missing capability.
 
-**Who may change it** (decision mimid-1wgh.325, pending Mark).
+**Who may change it** (decision mimid-1wgh.325).
 room-policy-04 §8.6: `canChangeRoomMembershipStyle` lets its holder
 "modify the base room membership style", and `canChangeRoleDefinitions`
 lets its holder "make changes to the definitions of the Roles
@@ -874,8 +873,8 @@ it builds the Commit. In mimid's default roles both belong to the admin
 took `canChangeRoleDefinitions` away from members). In a room hosted by
 another implementation, whatever its roles say.
 
-**Members who joined while it was open** (decision mimid-1wgh.327,
-pending Mark). They stay, in the role they joined with. Nothing in
+**Members who joined while it was open** (decision mimid-1wgh.327).
+They stay, in the role they joined with. Nothing in
 room-policy-04 removes a participant when `roles_list` or
 `base_room_policy` changes, and neither update touches the participant
 list (protocol-07 §7.5). Closing stops new open joins only; removing
@@ -884,8 +883,8 @@ Making a room non-discoverable likewise withdraws nothing: other users'
 catalogues keep their sightings and details (§4.2), and only their
 next look-up shows the change.
 
-**How other members' agents learn of it** (decision mimid-1wgh.328,
-pending Mark). Every member's agent applies the Commit and reads
+**How other members' agents learn of it** (decision mimid-1wgh.328).
+Every member's agent applies the Commit and reads
 `base_room_policy.discoverable` and role 0's `canOpenJoin` from the new
 GroupContext; a change, whoever made it, is a new journal event
 `RoomAccessChanged { room, discoverable, open_join, by }`, `by` the
@@ -900,6 +899,27 @@ the feed.
 
 **What it reveals.** Nothing new: the update is in the room's
 GroupContext, which every member and the hub already read.
+
+**As built** (bead mimid-7n7n.41.8): `Agent::set_room_access` and
+`Agent::is_open_join` in crates/mimid-agent-core/src/agent.rs, the
+roles built by `opened` and `closed` there; `Event::RoomAccessChanged`
+also carries the hub's acceptance time, and the store keeps it with
+`by` as `Room::access_set`; `Store::set_room_access` in action.rs. A
+self room, a one-to-one room and a call's room are refused as at
+creation; a flag that already has the value asked for is not sent, and
+a call that changes nothing sends no Commit; closing drops role 0 when
+nothing but the bare `no_role` is left of it, so a mimid room closed
+again has `default_roles` byte for byte; each sync whose epochs moved
+also reads both flags of every active room again, so a record written
+before they were kept is corrected. These readings are decision
+mimid-1wgh.342 (open). The `Member` sighting and details row needed
+no new code: §3.1's sync pass runs whenever an epoch moves, which the
+access Commit does. The Commit's updates are fixtures in
+crates/mimid-agent-core/tests/fixtures/room_access
+(`base-room-policy-not-discoverable.hex`, `roles-list-open-join.hex`),
+checked against the hub's GroupContext by tests/room_access_change.rs;
+crates/mimid-agent/tests/room_access_two_providers.rs runs the change
+across two providers through the stores.
 
 ## 8. Tests
 
@@ -1000,7 +1020,7 @@ sub-issue of mimid-7n7n.41, named after it. The decision beads for the
 INVENTED values (§10) were filed with this revision, not as a step:
 filing them first lets every step's bead cite its decisions by id. The
 values Mark approved are closed decisions; the four this revision added
-for §7.2 are open, pending Mark, and step 8 depends on them. Other
+for §7.2 were decided by Mark on 2026-12-04, before step 8. Other
 agents may still be working in crates/mimid-agent-irc and
 crates/mimid-agent-jmap, so steps 9 and 10 wait for that work to land.
 
@@ -1107,7 +1127,7 @@ crates/mimid-agent-jmap, so steps 9 and 10 wait for that work to land.
    crates/mimid-agent-store/src/sync.rs, action.rs, record.rs,
    change.rs, catalogue/mod.rs.
    Tests: §8 Agent and protocol, Access.
-   Depends on: 3, 7 (the role 0 entry), and the open decisions
+   Depends on: 3, 7 (the role 0 entry), and the decisions
    mimid-1wgh.325 to mimid-1wgh.328.
 
 9. **IRC (§6.1)** (mimid-7n7n.41.9).
@@ -1169,8 +1189,9 @@ crates/mimid-agent-jmap, so steps 9 and 10 wait for that work to land.
 ## 10. INVENTED values and their decision beads
 
 Rows 1 to 21 were approved by Mark on 2026-12-04 with the plan and are
-closed decisions. Rows 22 to 25 come from this revision's §7.2 and are
-open, pending Mark.
+closed decisions. Rows 22 to 25 come from §7.2 and were decided by
+Mark on 2026-12-04; the readings step 8 needed beyond them are decision
+mimid-1wgh.342 (open).
 
 | # | Value | Chosen | Decision |
 |---|---|---|---|
@@ -1195,10 +1216,10 @@ open, pending Mark.
 | 19 | The target role `join_open` asks for | the first non-zero index in role 0's `(0 → targets)` entry | mimid-1wgh.322 |
 | 20 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5; `Requested`=6 (row 28) | mimid-1wgh.323 |
 | 21 | A non-discoverable room the user was given a link to is listed | yes, marked `private` (Mark, Q8) | mimid-1wgh.324 |
-| 22 | Who may change each flag | `discoverable` `canChangeRoomMembershipStyle` (decision mimid-1wgh.6.43), open join `canChangeRoleDefinitions` (mimid-1wgh.6.2); checked by the agent first | mimid-1wgh.325 (open) |
-| 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 (open) |
-| 24 | Members who joined while the room was open | stay; closing is not retroactive | mimid-1wgh.327 (open) |
-| 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 (open) |
+| 22 | Who may change each flag | `discoverable` `canChangeRoomMembershipStyle` (decision mimid-1wgh.6.43), open join `canChangeRoleDefinitions` (mimid-1wgh.6.2); checked by the agent first | mimid-1wgh.325 |
+| 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 |
+| 24 | Members who joined while the room was open | stay; closing is not retroactive | mimid-1wgh.327 |
+| 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 |
 | 26 | The recognizer as built (§3.2): whitespace, controls and format controls (Cf) end a URI; trailing non-ASCII punctuation (P*) is stripped like `.,;:!?`; an IRI is mapped to its URI by RFC 3987 §3.1 (NFC, non-ASCII L*/N*/M*/P* percent-encoded), and a non-ASCII symbol or host makes it no room; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated; Mark's second review replaced cutting, then dropping, with the IRI mapping | mimid-1wgh.329 (closed; bugs mimid-7n7n.41.14, mimid-7n7n.41.15) |
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
 | 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
@@ -1262,8 +1283,9 @@ is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
 7. ~~Listing non-discoverable rooms.~~ Settled by Mark, Q8: listed,
    marked `private` (decision mimid-1wgh.324).
 8. ~~Changing discoverability later.~~ Settled by Mark, Q7: in this
-   plan (§7.2, step 8). What is still open is in decisions
-   mimid-1wgh.325 to mimid-1wgh.328.
+   plan (§7.2, step 8). Decisions mimid-1wgh.325 to mimid-1wgh.328
+   were decided by Mark on 2026-12-04 and step 8 built them (bead
+   mimid-7n7n.41.8); its further readings are decision mimid-1wgh.342.
 9. **Join codes.** Out of scope (§1.2). If a draft defines a join link
    with a code, §3.2 would keep the query, the sighting would carry the
    code (a secret, redacted in `Debug`), and the look-up would send it.
