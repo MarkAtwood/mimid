@@ -1,5 +1,5 @@
-//! `FetchKeyMaterial` (draft-atwood-jmap-chat-mimi-00 §KeyMaterial/fetch;
-//! bead mimid-1wgh.12.5).
+//! `FetchKeyMaterial` (docs/design/binary-live-stream.md §9.5; bead
+//! mimid-1wgh.12.5).
 //!
 //! It carries `room` and `request`, a KeyMaterialRequest (protocol-07
 //! §5.2) the client signed. It is `invalidArguments` if `request` does
@@ -22,9 +22,9 @@
 //!
 //! An account that calls it more often than the server's limit allows
 //! gets `rateLimited` with `retryAfter`, before anything is checked or
-//! relayed (draft-atwood-jmap-chat-mimi-00 §capability and §Security
-//! Considerations, "Servers SHOULD rate-limit key material requests per
-//! requester"; [`crate::stream::rate`]; bead mimid-e64f.21).
+//! relayed (docs/design/binary-live-stream.md §5.6 and §15, "A provider
+//! SHOULD rate-limit key material requests per requester";
+//! [`crate::stream::rate`]; bead mimid-e64f.21).
 
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::KeyMaterialRequest;

@@ -2445,7 +2445,7 @@ impl Store {
     }
 
     /// The user's devices as the server lists them (`Agent::devices`;
-    /// draft-atwood-jmap-chat-mimi-00 §Clients), asked through the
+    /// docs/design/binary-live-stream.md §10.1), asked through the
     /// provider handle without holding the agent across the request.
     ///
     /// # Errors

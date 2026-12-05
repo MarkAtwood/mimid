@@ -3,7 +3,9 @@
 //! mimid server's live stream (crate `mimid_live`; decision
 //! mimid-1wgh.177), the only protocol between agent and server. The
 //! operations below are named by the draft-atwood-jmap-chat-mimi-00
-//! methods they began as. The device does
+//! methods they began as, which jmap-chat-spec ff79fbd removed from that
+//! draft (docs/design/binary-live-stream.md Appendix C.6 maps each to its
+//! stream message). The device does
 //! the MLS work (mimi-mls) and keeps its keys; the server hosts rooms,
 //! relays to other providers and stores what arrives.
 //!

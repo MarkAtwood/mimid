@@ -1,5 +1,5 @@
-//! Message retention (decision mimid-1wgh.82; draft-atwood-jmap-chat-mimi-00
-//! §capability `messageRetention`).
+//! Message retention (decision mimid-1wgh.82; docs/design/binary-live-stream.md
+//! §4.2 `messageRetention`, §6.6).
 //!
 //! mimid-server keeps the events of its logs, the follower log a
 //! subscription delivers from and the hub log of the rooms it hosts, for
@@ -14,7 +14,7 @@
 //! transaction, letting other tasks run between batches, so a large
 //! backlog never holds the database for long. Deleting is by the hub's
 //! acceptance time (the FanoutMessage `timestamp`, the hub log's
-//! `accepted_at`), as the draft counts retention from storing. What
+//! `accepted_at`), as the note counts retention from storing. What
 //! depends on a deleted row is described in [`crate::store`]'s retention
 //! module; rows deleted by an operator are handled the same way (decision
 //! mimid-1wgh.83).
@@ -37,8 +37,8 @@ use crate::hub::Clock;
 use crate::store::{ExpiredEvents, Store, StoreError};
 
 /// The default retention, 7 days in seconds (Mark, 2026-11-21; decision
-/// mimid-1wgh.82). INVENTED, NOT FROM SPEC: the draft leaves it to the
-/// server.
+/// mimid-1wgh.82). INVENTED, NOT FROM SPEC: the note leaves it to the
+/// provider.
 pub const DEFAULT_MESSAGE_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// The shortest retention the configuration file accepts, one hour.

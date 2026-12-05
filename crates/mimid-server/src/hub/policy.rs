@@ -430,8 +430,8 @@ impl RoomState {
     ///   rooms) have the list of participants specified when they are
     ///   created. While clients of existing participants can be added,
     ///   other users cannot be added". The room is created by
-    ///   Room/create with its creator alone (draft-atwood-jmap-chat-mimi-00
-    ///   §Room/create rule 4), so the creator's first Commit specifies the
+    ///   `CreateRoom` with its creator alone (docs/design/binary-live-stream.md
+    ///   §8.4 condition 4), so the creator's first Commit specifies the
     ///   others: while `actor` is the list's only entry it may add other
     ///   users, in a defined role other than 0 and 1, with no capability
     ///   (§5 forbids `canAddParticipant` on every non-zero role). No other

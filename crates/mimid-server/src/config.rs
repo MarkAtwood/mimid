@@ -126,7 +126,7 @@ pub struct Config {
     pub peers: BTreeMap<Domain, BaseUrl>,
     /// The most KeyPackage records the server stores per account, advertised
     /// as `maxKeyPackages` in the live stream's `ProviderHello`
-    /// (draft-atwood-jmap-chat-mimi-00 L166). Defaults to
+    /// (docs/design/binary-live-stream.md §4.2). Defaults to
     /// [`DEFAULT_MAX_KEY_PACKAGES`].
     #[serde(default = "default_max_key_packages")]
     pub max_key_packages: u64,
@@ -134,9 +134,8 @@ pub struct Config {
     /// response. Off by default: it is served once, as protocol-07 §5.2
     /// asks and as Mark promised the editors (bead mimid-gunw). On, it is
     /// served again whenever its client has no other, as mls-extensions-11
-    /// §6.4 allows and draft-atwood-jmap-chat-mimi-00 §Handing Out
-    /// KeyPackages permits (a server MAY reuse it; jmap-chat-spec 4ccf72c;
-    /// bead mimid-fl1i).
+    /// §6.4 allows and docs/design/binary-live-stream.md §9.4 rule 4
+    /// permits (a provider MAY return it again; bead mimid-fl1i).
     #[serde(default = "default_reuse_last_resort")]
     pub reuse_last_resort_key_packages: bool,
     /// The loopback address of the local control listener

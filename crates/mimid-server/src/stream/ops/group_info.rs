@@ -1,5 +1,5 @@
-//! `FetchGroupInfo` (draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch;
-//! bead mimid-1wgh.12.8).
+//! `FetchGroupInfo` (docs/design/binary-live-stream.md §8.9; bead
+//! mimid-1wgh.12.8).
 //!
 //! It carries `room` and `request`, a GroupInfoRequest (protocol-07 §5.6)
 //! the client signed. It is `invalidArguments` if `request` does not

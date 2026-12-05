@@ -1,12 +1,11 @@
 //! Per-account rate limits on the stream's operations, as
-//! draft-atwood-jmap-chat-mimi-00 put them for its methods
-//! (jmap-chat-spec 43ee02c, §capability: "A server that limits how often
-//! an account calls the methods of this document answers a call over its
-//! limit with the method-level error `rateLimited` ... MAY include
-//! `retryAfter`"; bead mimid-e64f.21).
+//! docs/design/binary-live-stream.md §5.6 puts them ("A provider MAY limit
+//! how often an account makes a request. It answers a request over its
+//! limit with `Error` `rateLimited`, and SHOULD include `retryAfter`";
+//! bead mimid-e64f.21).
 //!
-//! mimid limits `KeyMaterial/fetch`, which the draft's Security
-//! Considerations ask for ("Servers SHOULD rate-limit key material
+//! mimid limits `FetchKeyMaterial`, which the note's Security
+//! Considerations (§15) ask for ("A provider SHOULD rate-limit key material
 //! requests per requester"): every request hands out one of each target
 //! client's KeyPackages, and so brings them closer to their last-resort
 //! ones. Each account has a token bucket of [`RateLimit::burst`] tokens,
@@ -27,8 +26,8 @@ use crate::hub::Clock;
 use crate::stream::OpError;
 
 /// The default `KeyMaterial/fetch` limit: a burst of 30, then one a
-/// second. INVENTED, NOT FROM SPEC: the draft leaves the limit to the
-/// server; room for adding thirty users at once, and for a client that
+/// second. INVENTED, NOT FROM SPEC: the note leaves the limit to the
+/// provider; room for adding thirty users at once, and for a client that
 /// retries.
 pub const DEFAULT_KEY_MATERIAL_LIMIT: RateLimit = RateLimit {
     burst: 30,

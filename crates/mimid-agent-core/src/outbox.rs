@@ -24,8 +24,8 @@
 //! bytes, never encrypted or built again (which would use a ratchet
 //! generation twice or skip one, or put a second leaf of this device in
 //! the group): the provider answers a request its hub already accepted
-//! with the earlier answer (draft-atwood-jmap-chat-mimi-00 §Room/send,
-//! §Room/update; findings log F11) and the ids of the stored copies
+//! with the earlier answer (docs/design/binary-live-stream.md §5.7, §8.5,
+//! §8.6; findings log F11) and the ids of the stored copies
 //! (findings log F18).
 //!
 //! # Limitations

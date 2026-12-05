@@ -51,7 +51,7 @@ pub const DATABASE_FILE: &str = "mimid.sqlite";
 /// the first in SQLite; the state was `state.json` before. Version 2 adds
 /// the outbox (docs/design/agent-frontends.md §3 step 10), version 3
 /// its proposals and external Commits (§7.19), and version 4 whether a
-/// message goes `silent` (draft-atwood-jmap-chat-mimi-00 §Room/send).
+/// message goes `silent` (docs/design/binary-live-stream.md §8.6).
 pub const SCHEMA_VERSION: i64 = 4;
 
 /// This crate's row in `schema_version`.
@@ -128,7 +128,7 @@ pub(crate) struct Invite {
     /// invites come and go.
     pub number: u64,
     /// The `roomId` of the Chat the Welcome was stored in
-    /// (draft-atwood-jmap-chat-mimi-00 §Fanout Messages), when the server
+    /// (docs/design/binary-live-stream.md §6.1 rule 2), when the server
     /// gave one: the room of a group without `room_metadata` (bead
     /// mimid-6vsz).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,12 +214,12 @@ pub(crate) struct State {
     pub key_package_state: Option<String>,
     /// Whether the server has accepted a KeyPackage of this identity, which
     /// binds its signature key to the account; Room/create refuses a leaf
-    /// whose key is not bound (draft-atwood-jmap-chat-mimi-00 §KeyPackage/set).
+    /// whose key is not bound (docs/design/binary-live-stream.md §8.4
+    /// condition 2, §9.1).
     #[serde(default)]
     pub signature_key_bound: bool,
     /// MLS group ID (hex) to room URI. Rooms made with Room/create have a
-    /// random 16-octet group ID (draft-atwood-jmap-chat-mimi-00
-    /// §Room/create).
+    /// random 16-octet group ID (docs/design/binary-live-stream.md §8.4).
     #[serde(default)]
     pub group_rooms: BTreeMap<String, String>,
     /// The JMAP Message state read up to, or none before the first poll.
@@ -239,7 +239,8 @@ pub(crate) struct State {
     #[serde(default)]
     pub in_progress: Option<(String, usize)>,
     /// Digests of the MLSMessages this user sent, newest last, so their
-    /// stored copies are skipped when polling (draft §Room/update). Saved
+    /// stored copies are skipped when polling
+    /// (docs/design/binary-live-stream.md §6.1 rule 4, §8.5). Saved
     /// before each one leaves.
     #[serde(default)]
     pub sent: Vec<u64>,

@@ -1,5 +1,5 @@
-//! Idle Client records are unbound (draft-atwood-jmap-chat-mimi-00
-//! §Client/set, jmap-chat-spec 735503c; clean-room finding C6;
+//! Idle Client records are unbound (docs/design/binary-live-stream.md
+//! §10; clean-room finding C6;
 //! `mimid_server::client_idle`), with an idle period of two days on a
 //! clock the test moves, as the live stream's Client and KeyPackage
 //! operations show them.

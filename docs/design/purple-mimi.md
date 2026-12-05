@@ -1782,8 +1782,8 @@ AGENTS.md gives JMAP clients are purple-mimi's to keep:
 ### 12.5 Devices and file permissions
 
 - Each Pidgin profile is a device with a Client record, made when its
-  first KeyPackage is published (P5; draft-atwood-jmap-chat-mimi-00
-  §Clients). It joins the user's accepted rooms by external Commit and
+  first KeyPackage is published (P5; binary-live-stream.md §9.1, §10).
+  It joins the user's accepted rooms by external Commit and
   reads only messages from its join on (`join_own_rooms` limitations).
   While Pidgin is closed it receives nothing and its KeyPackages may run
   out; the provider keeps what arrives.

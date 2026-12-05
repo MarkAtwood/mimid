@@ -12,7 +12,8 @@
 //! must come from the room's hub. Its FanoutMessages are stored exactly as
 //! received, in arrival order. A room never stores two FanoutMessages with
 //! byte-identical inner `message`s (decision mimid-1wgh.7.30), nor two with
-//! the same draft-atwood-jmap-chat-mimi-00 `senderMsgId`, and refuses a
+//! the same `senderMsgId` (draft-atwood-jmap-chat-mimi-00 as of
+//! jmap-chat-spec cda0d12, §fanout-messages, since removed), and refuses a
 //! `timestamp` above [`notify::MAX_FANOUT_TIMESTAMP`] (decision
 //! mimid-1wgh.12.26). A Welcome makes members of the local users holding a
 //! claim on one of its KeyPackageRefs (decision mimid-1wgh.7.7), from just
@@ -38,8 +39,8 @@
 //! A relayed SubmitMessage or update the hub accepted is recorded with the
 //! hub's response ([`Store::record_accepted`]), and the same bytes from the
 //! same user for the same room are answered from that record without
-//! reaching the hub again (draft-atwood-jmap-chat-mimi-00 §Room/send,
-//! §Room/update; findings log F11), so a client that lost the answer can
+//! reaching the hub again (docs/design/binary-live-stream.md §5.7, §8.5,
+//! §8.6; findings log F11), so a client that lost the answer can
 //! send again safely.
 //!
 //! # Limitations

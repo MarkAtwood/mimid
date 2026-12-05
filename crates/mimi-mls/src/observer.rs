@@ -1106,7 +1106,7 @@ impl Observer {
 
     /// The current members' leaf signature keys, as (leaf index, key), for
     /// binding a leaf to the account that published KeyPackages with that
-    /// key (draft-atwood-jmap-chat-mimi-00 §Room/create rule 2).
+    /// key (docs/design/binary-live-stream.md §8.4 condition 2).
     pub fn member_signature_keys(&self) -> Vec<(u32, Vec<u8>)> {
         self.group
             .members()

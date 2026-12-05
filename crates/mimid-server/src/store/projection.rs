@@ -394,7 +394,7 @@ impl Store {
     /// The ids of the Messages `user_uri` may see in the room `room_id`
     /// whose FanoutMessage carries the MLSMessage with SHA-256
     /// `message_hash`: the user's own accepted message or handshake as
-    /// stored (draft-atwood-jmap-chat-mimi-00 §Room/send, §Room/update;
+    /// stored (docs/design/binary-live-stream.md §8.5, §8.6;
     /// findings log F18). A room stores one such Message at most (decision
     /// mimid-1wgh.7.30), so there is at most one id.
     ///

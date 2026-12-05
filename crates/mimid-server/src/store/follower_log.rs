@@ -65,8 +65,10 @@ pub struct NewFanout<'a> {
     /// SHA-256 of the FanoutMessage's inner `message` octets (decision
     /// mimid-1wgh.7.30).
     pub message_hash: [u8; 32],
-    /// The draft-atwood-jmap-chat-mimi-00 `senderMsgId` as a 16-byte
-    /// binary ULID: the 48-bit `timestamp`, big-endian, then `hash[..10]`.
+    /// The `senderMsgId` of draft-atwood-jmap-chat-mimi-00 as of
+    /// jmap-chat-spec cda0d12 (§fanout-messages, since removed) as a
+    /// 16-byte binary ULID: the 48-bit `timestamp`, big-endian, then
+    /// `hash[..10]`.
     pub sender_msg_id: [u8; 16],
     /// The FanoutMessage `timestamp`, milliseconds since the UNIX epoch.
     pub hub_timestamp: u64,
@@ -170,8 +172,11 @@ impl Store {
     ///   is set from the first message carrying one if it has none;
     /// - each message is inserted in order unless the room already has one
     ///   with a byte-identical inner `message` (decision mimid-1wgh.7.30)
-    ///   or the same `senderMsgId` (draft-atwood-jmap-chat-mimi-00
-    ///   §fanout-messages), per room (decision mimid-1wgh.12.24);
+    ///   or the same `senderMsgId` (draft-atwood-jmap-chat-mimi-00 as of
+    ///   jmap-chat-spec cda0d12, §fanout-messages, since removed; the
+    ///   byte-identical rule of docs/design/binary-live-stream.md §6.1
+    ///   rule 6 is what the stream promises), per room (decision
+    ///   mimid-1wgh.12.24);
     /// - a new Welcome's KeyPackageRefs are recorded, and every local user
     ///   holding a claim on one of them who is not a member of the room
     ///   becomes one from that Welcome on (decision mimid-1wgh.7.7).

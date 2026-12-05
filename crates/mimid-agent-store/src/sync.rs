@@ -1405,7 +1405,7 @@ impl Store {
         // every shared room: a device in five shared rooms is one client,
         // not five (bead mimid-1wgh.151). The leaf index names a client
         // only within its group; the signature key names it everywhere
-        // (draft-atwood-jmap-chat-mimi-00 §Clients).
+        // (docs/design/binary-live-stream.md §10).
         let mut counted: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
         for (_, clients) in &leaves {
             for client in clients.iter() {

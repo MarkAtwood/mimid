@@ -12,8 +12,9 @@
 //! - `FetchAsset` (`fetch_asset_core`): a user's fetch of an attachment,
 //!   which may live at any provider. Only for a current member of a room
 //!   this provider follows (else `notFound`, as for an unknown room;
-//!   draft-atwood-jmap-chat-mimi-00: "The server MUST refuse a `roomId`
-//!   that no Chat of the account has"). This server's own asset URL
+//!   docs/design/binary-live-stream.md §12.2: "The provider MUST refuse a
+//!   `room` for which the account has no Chat, or whose Chat is
+//!   unbound"). This server's own asset URL
 //!   (`{base}/assets/{blobId}`) is served from the store. Any other URL
 //!   goes through the room's hub: when this server is the hub, after
 //!   [`crate::hub::assets::check_url`], as for a peer's proxyDownload;
@@ -218,9 +219,9 @@ pub(super) async fn fetch_asset_core(
 ) -> Result<Vec<u8>, Refused> {
     let inner = &state.0;
     // Only for a member of a room this provider follows
-    // (draft-atwood-jmap-chat-mimi-00 §Account-Level Capability Object:
-    // "The server MUST refuse a `roomId` that no Chat of the account
-    // has"). A room the user is not in looks like one this provider does
+    // (docs/design/binary-live-stream.md §12.2: "The provider MUST refuse
+    // a `room` for which the account has no Chat, or whose Chat is
+    // unbound"). A room the user is not in looks like one this provider does
     // not know.
     let access = match inner
         .store

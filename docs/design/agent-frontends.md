@@ -830,7 +830,7 @@ step runs the full check list in AGENTS.md before its commit.
      INVITE them", §7.2); to an unknown nick 401.
    - The service has `help`, `allow`, `deny` and `invites`, and since
      bead mimid-e64f.23 `devices` and `forget-device <id>`
-     (draft-atwood-jmap-chat-mimi-00 §Clients: list the clients bound to
+     (binary-live-stream.md §10: list the clients bound to
      the account, and forget a lost one, which removes its leaves from
      the rooms this device shares with it). JOIN and PART make and leave
      rooms (§7.1), and JOIN of a pending invite's name accepts it
@@ -2344,10 +2344,10 @@ Added on 2026-11-20:
       `canAddOwnClient`, `canRemoveOwnClient`, send, receive, reply,
       react and report abuse, no `canAddParticipant`, no `canRemoveSelf`,
       no role changes and no metadata or policy capability.
-    - **Creation.** draft-atwood-jmap-chat-mimi-00 §Room/create makes a
+    - **Creation.** binary-live-stream.md §8.4 (`CreateRoom`) makes a
       room whose group and participant list hold the creator alone
-      (rules 2 and 4), so "specified when they are created" is read as:
-      Room/create, then the creator's first Commit, which adds the other
+      (conditions 2 and 4), so "specified when they are created" is read as:
+      `CreateRoom`, then the creator's first Commit, which adds the other
       user's clients and the participant-list entry and sends them a
       Welcome (`Agent::invite`, as for any invite). The KeyMaterial
       request of that Commit goes through the target's provider as

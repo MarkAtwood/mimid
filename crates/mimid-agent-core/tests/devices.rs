@@ -1,5 +1,5 @@
-//! A user's devices (draft-atwood-jmap-chat-mimi-00 §Clients,
-//! jmap-chat-spec bde5330; bead mimid-e64f.23): alice's second device
+//! A user's devices (docs/design/binary-live-stream.md §10; bead
+//! mimid-e64f.23): alice's second device
 //! joins her room by external Commit, which binds its key to her account
 //! (a Client record); her first device lists both, forgets the second as
 //! lost, and so removes its leaf from the room they share.

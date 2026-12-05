@@ -333,7 +333,7 @@ fn joins_mls_rs_group_and_all_agree() {
             "{case}"
         );
         // And the joining leaf's signature key, which a provider binds to
-        // the account (draft-atwood-jmap-chat-mimi-00 §Clients).
+        // the account (docs/design/binary-live-stream.md §8.5, §10).
         assert_eq!(
             commit_message.external_commit_signature_key(),
             Some(carol.signature_public_key()),

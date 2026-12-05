@@ -1,8 +1,8 @@
 //! The `accepted_request` table: requests of local users that a room's hub
 //! accepted, with the hub's response, so that a client that lost the
 //! answer can send the same bytes again and get the same answer, without
-//! the request reaching the hub twice (draft-atwood-jmap-chat-mimi-00
-//! §Room/send, §Room/update; findings log F11, a SHOULD).
+//! the request reaching the hub twice (docs/design/binary-live-stream.md
+//! §5.7, §8.5, §8.6; findings log F11, a SHOULD).
 //!
 //! # Limitations
 //!

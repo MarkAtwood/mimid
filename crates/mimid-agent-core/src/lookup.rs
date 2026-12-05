@@ -140,7 +140,7 @@ pub(crate) fn open_response(
             )));
         }
     };
-    // protocol-07 §5.6; draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch.
+    // protocol-07 §5.6; docs/design/binary-live-stream.md §8.9.
     success.verify().map_err(|e| {
         FetchFailure::Invalid(AgentError::encoding("the GroupInfoResponse signature", e))
     })?;

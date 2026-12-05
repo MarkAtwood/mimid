@@ -1,6 +1,5 @@
 //! The Client operations, `ListClients` and `DestroyClient`
-//! (draft-atwood-jmap-chat-mimi-00 §Clients, jmap-chat-spec bde5330; bead
-//! mimid-e64f.22).
+//! (docs/design/binary-live-stream.md §10; bead mimid-e64f.22).
 //!
 //! A Client record is one signature key bound to the account
 //! ([`KeyPackages::clients`]). Its signature key is the TLS-encoded

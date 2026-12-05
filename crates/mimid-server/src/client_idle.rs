@@ -1,7 +1,7 @@
-//! Idle Client records (draft-atwood-jmap-chat-mimi-00 §Clients,
-//! jmap-chat-spec 735503c: "A server MAY unbind a signature key that has
-//! had no KeyPackage record and has sent nothing through this capability
-//! for a period it chooses"; clean-room finding C6).
+//! Idle Client records (docs/design/binary-live-stream.md §10: "A
+//! provider MAY unbind a signature key that has had no KeyPackage record
+//! and has sent nothing through the provider for a period it chooses";
+//! clean-room finding C6).
 //!
 //! mimid-server unbinds a signature key, and destroys its Client record as
 //! a Client/set destroy does (so Client/changes lists it as destroyed and
@@ -15,7 +15,7 @@
 //! - it has done nothing the server can attribute to it in the period.
 //!
 //! What counts as activity is what the server can tie to one signature
-//! key (INVENTED, NOT FROM SPEC; the draft says "sent nothing"):
+//! key (INVENTED, NOT FROM SPEC; the note says "sent nothing"):
 //!
 //! - a `KeyPackage/set` create of a KeyPackage with that key;
 //! - a `Room/update` the hub accepted whose Commit carries an UpdatePath
@@ -40,7 +40,7 @@
 //!   is never idle, so a dead client's last-resort KeyPackage keeps it
 //!   bound until that KeyPackage expires and the period passes.
 //! - Unbinding does not remove the client from any room
-//!   (draft-atwood-jmap-chat-mimi-00 §Client/set).
+//!   (docs/design/binary-live-stream.md §10.2).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,7 +51,7 @@ use crate::follower::key_packages::KeyPackages;
 use crate::store::StoreError;
 
 /// The default idle period, 90 days in seconds (Mark, 2026-11-21).
-/// INVENTED, NOT FROM SPEC: the draft leaves the period to the server.
+/// INVENTED, NOT FROM SPEC: the note leaves the period to the provider.
 pub const DEFAULT_CLIENT_IDLE_SECS: u64 = 90 * 24 * 60 * 60;
 
 /// The shortest idle period the configuration file accepts, one day.

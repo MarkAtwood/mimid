@@ -1,6 +1,6 @@
 ; Ack of a ListClients = {"v": 2, "t": "Ack", "id": 5, "state": "s1",
 ;   "clients": [{"clientId": "c1", "signatureKey": h'0102'}]}
-; (draft-atwood-jmap-chat-mimi-00 §Clients; bead mimid-e64f.22)
+; (docs/design/binary-live-stream.md §10.1; bead mimid-e64f.22)
 ; Keys: t, v, id, state, clients; inside: clientId, signatureKey.
 a5                                  ; map, 5 pairs
 61 74                               ; "t"

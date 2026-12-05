@@ -1,5 +1,5 @@
-//! `rateLimited` with `retryAfter` (draft-atwood-jmap-chat-mimi-00
-//! §capability, jmap-chat-spec 43ee02c; bead mimid-e64f.21): the agent
+//! `rateLimited` with `retryAfter` (docs/design/binary-live-stream.md
+//! §5.6; bead mimid-e64f.21): the agent
 //! waits as the server says and calls again, instead of failing.
 //!
 //! Oracle: the draft's "A client that receives `rateLimited` waits before

@@ -1,4 +1,4 @@
-//! JMAP Consent records (draft-atwood-jmap-chat-mimi-00 §Consent; bead
+//! Consent records (docs/design/binary-live-stream.md §11.1; bead
 //! mimid-1wgh.12.43): the `consent_record` and `consent_destroyed` tables
 //! (migration 0008).
 //!

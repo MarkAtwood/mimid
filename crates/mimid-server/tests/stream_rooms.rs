@@ -1,5 +1,5 @@
 //! `CreateRoom`, `Update`, `Send`, `Unbind` and `FetchGroupInfo`
-//! (draft-atwood-jmap-chat-mimi-00 §Rooms; beads mimid-1wgh.12.4,
+//! (docs/design/binary-live-stream.md §8; beads mimid-1wgh.12.4,
 //! mimid-1wgh.12.6 to mimid-1wgh.12.8) over the live stream: alice
 //! publishes a KeyPackage, builds a one-member group with mimi-mls, has
 //! this server host it, renames it, sends to it and unbinds it.
@@ -306,9 +306,9 @@ async fn a_one_member_group_becomes_a_hosted_room_and_a_bound_chat() {
     );
 }
 
-/// §Client/set (jmap-chat-spec bde5330; bead mimid-e64f.22): destroying
+/// binary-live-stream.md §10.2 (bead mimid-e64f.22): destroying
 /// the Client record of the key unbinds it, and `CreateRoom` then
-/// refuses a group whose leaf has that key. Oracle: the draft's text, and
+/// refuses a group whose leaf has that key. Oracle: the note's text, and
 /// the record id computed here from the identity's key (base32 of the
 /// SHA-256 of the SignaturePublicKey's octets, the one-octet length 32
 /// first: decision mimid-1wgh.7.8, amended by bead mimid-1wgh.177.1.26).

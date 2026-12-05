@@ -299,7 +299,8 @@ async fn a_join_below_the_position_is_delivered() {
 }
 
 /// Leaving hides later events but keeps the Chat and its Messages
-/// (mimi-00 §Chat.roomId), unbound (findings log F4); rejoining finds the
+/// (docs/design/binary-live-stream.md §8.1), unbound (findings log F4);
+/// rejoining finds the
 /// same Chat, bound again.
 #[tokio::test]
 async fn leaving_keeps_the_chat_and_rejoining_finds_it() {

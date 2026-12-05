@@ -1,5 +1,5 @@
 //! The KeyPackage operations, `PublishKeyPackage`, `ListKeyPackages` and
-//! `DestroyKeyPackage` (draft-atwood-jmap-chat-mimi-00 §KeyPackages; bead
+//! `DestroyKeyPackage` (docs/design/binary-live-stream.md §9; bead
 //! mimid-1wgh.12.3).
 //!
 //! A KeyPackage record is one of the account's stored KeyPackages
@@ -139,8 +139,8 @@ pub(crate) async fn create_one(
         .await
     {
         Ok(entry) => Ok(Ok(entry)),
-        // §KeyPackage/set: past maxKeyPackages, or a new signature key past
-        // maxClients (bead mimid-e64f.22).
+        // binary-live-stream.md §9.1: past maxKeyPackages, or a new
+        // signature key past maxClients (bead mimid-e64f.22).
         Err(UploadError::OverQuota) => Ok(Err(set_error(
             "overQuota",
             None,
@@ -166,9 +166,9 @@ pub(crate) async fn create_one(
     }
 }
 
-/// The `description` of a refused upload (draft-atwood-jmap-chat-mimi-00
-/// §capability: a server MAY say which check failed; clean-room finding
-/// C5): the error and its sources, or, for a lifetime past
+/// The `description` of a refused upload (docs/design/binary-live-stream.md
+/// §5.3, §9.1: sent as the `detail` naming the check that failed;
+/// clean-room finding C5): the error and its sources, or, for a lifetime past
 /// `maxKeyPackageLifetime`, that limit (clean-room finding C4).
 fn upload_refusal(error: &UploadError) -> String {
     if let UploadError::Invalid(KeyPackageError::LifetimeTooLong) = error {

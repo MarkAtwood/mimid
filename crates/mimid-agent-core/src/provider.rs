@@ -110,8 +110,8 @@ pub(crate) struct HubSender {
     pub identity: String,
 }
 
-/// One Chat of the account with a room (draft-atwood-jmap-chat-mimi-00
-/// §Chat.roomId), and whether a device of the user recorded the room as
+/// One Chat of the account with a room (docs/design/binary-live-stream.md
+/// §8.1), and whether a device of the user recorded the room as
 /// accepted (decision mimid-1wgh.63).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnChat {
@@ -123,8 +123,8 @@ pub(crate) struct OwnChat {
     pub accepted: bool,
 }
 
-/// One Consent record of the account (draft-atwood-jmap-chat-mimi-00
-/// §Consent).
+/// One Consent record of the account (docs/design/binary-live-stream.md
+/// §11.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsentRecord {
     /// The record's id.

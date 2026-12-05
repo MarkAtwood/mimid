@@ -1,5 +1,5 @@
-//! `FetchKeyMaterial` (draft-atwood-jmap-chat-mimi-00 §KeyMaterial/fetch;
-//! bead mimid-1wgh.12.5), over the live stream, for a room this server
+//! `FetchKeyMaterial` (docs/design/binary-live-stream.md §9.5; bead
+//! mimid-1wgh.12.5), over the live stream, for a room this server
 //! hosts: a local target is served from the KeyPackage store, an
 //! unreachable target provider is `serverUnavailable`, and requests that
 //! do not fit the operation are `invalidArguments`.

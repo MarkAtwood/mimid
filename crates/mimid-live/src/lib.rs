@@ -5,7 +5,8 @@
 //! The stream is the only protocol between a mimid agent and its
 //! provider (decision mimid-1wgh.177). Its operations began as a binding
 //! of draft-atwood-jmap-chat-mimi-00's provider capability (decision
-//! mimid-1wgh.72) and keep that draft's names where it had them. Each
+//! mimid-1wgh.72), which jmap-chat-spec ff79fbd removed from that draft,
+//! and keep its names where it had them (the note's Appendix C.6). Each
 //! frame is one CBOR map (RFC 8949) as the note's CDDL defines. Every name and value here is INVENTED, NOT FROM
 //! SPEC (decisions mimid-1wgh.77, mimid-1wgh.78, mimid-1wgh.79).
 //!
@@ -115,7 +116,8 @@ pub const MAX_IDLE: Duration = Duration::from_secs(120);
 pub const PATH: &str = "/mimid/live";
 
 /// The `Error` codes (decision mimid-1wgh.79). The stream's own codes, and
-/// those named as in RFC 8620 or draft-atwood-jmap-chat-mimi-00.
+/// those named as in RFC 8620 or draft-ietf-mimi-protocol-07
+/// (docs/design/binary-live-stream.md §5.4).
 pub mod code {
     #![allow(missing_docs, reason = "each is the code of the same name")]
     pub const BAD_MESSAGE: &str = "badMessage";

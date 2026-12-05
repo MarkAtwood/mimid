@@ -228,7 +228,7 @@ fn provider_hello() {
 }
 
 /// Bead mimid-1wgh.177.1.6: `credentialTypes`, basic and did_webvh's
-/// suggested code point (draft-atwood-jmap-chat-mimi-00 §capability).
+/// suggested code point (docs/design/binary-live-stream.md §4.2).
 #[test]
 fn provider_hello_with_credential_types() {
     provider(

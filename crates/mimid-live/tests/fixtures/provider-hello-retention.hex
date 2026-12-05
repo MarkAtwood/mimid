@@ -1,5 +1,5 @@
 ; ProviderHello as provider-hello.hex, with "messageRetention": 604800
-; (draft-atwood-jmap-chat-mimi-00 §capability; decision mimid-1wgh.82).
+; (docs/design/binary-live-stream.md §4.2; decision mimid-1wgh.82).
 ; Keys by length, then bytes: as provider-hello.hex, then messageRetention
 ; (16 bytes) last.
 af                                  ; map, 15 pairs

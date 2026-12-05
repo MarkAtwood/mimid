@@ -790,8 +790,8 @@ async fn a_stuck_request_delays_sigterm_only_by_the_grace_period() {
 }
 
 /// The `ProviderHello`'s `assetLifetime` is the config file's
-/// `blob_lifetime_secs` (draft-atwood-jmap-chat-mimi-00 §Account-Level
-/// Capability Object, jmap-chat-spec 120db2c; bead mimid-1wgh.14.6). The
+/// `blob_lifetime_secs` (docs/design/binary-live-stream.md §4.2, §12.1;
+/// bead mimid-1wgh.14.6). The
 /// stream answers on the `listen` address, beside the MIMI directory and
 /// protocol routes, and needs no client certificate (decision
 /// mimid-1wgh.177: no listener of its own).

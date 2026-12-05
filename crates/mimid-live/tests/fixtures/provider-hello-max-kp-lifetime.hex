@@ -1,5 +1,5 @@
 ; ProviderHello as provider-hello.hex, with "maxKeyPackageLifetime":
-; 31539600 (draft-atwood-jmap-chat-mimi-00 §capability; clean-room
+; 31539600 (docs/design/binary-live-stream.md §4.2; clean-room
 ; finding C4). Keys by length, then bytes: as provider-hello.hex, with
 ; maxKeyPackageLifetime (21 bytes) last.
 af                                  ; map, 15 pairs

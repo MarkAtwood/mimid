@@ -2473,7 +2473,8 @@ impl Member {
     /// The TLS-encoded entries of the GroupContext's `external_senders`
     /// extension (RFC 9420 §12.1.8.1), in the order it lists them; empty
     /// if the group has none. A joiner compares them with the hub's
-    /// `hub_sender` (draft-atwood-jmap-chat-mimi-00 §GroupInfo/fetch).
+    /// `hub_sender` (docs/design/binary-live-stream.md §4.2 `hubSender`,
+    /// §8.9).
     ///
     /// # Errors
     ///
@@ -2572,7 +2573,7 @@ impl Member {
 
     /// The current members as (leaf index, leaf signature key): the
     /// SignaturePublicKey octets of each leaf, without the length prefix,
-    /// which name the client (draft-atwood-jmap-chat-mimi-00 §Clients).
+    /// which name the client (docs/design/binary-live-stream.md §10).
     pub fn member_signature_keys(&self) -> Vec<(u32, Vec<u8>)> {
         self.group
             .members()

@@ -1,6 +1,6 @@
 //! The live stream's Consent operations, `ListConsent`, `CreateConsent`,
-//! `UpdateConsent` and `DestroyConsent` (draft-atwood-jmap-chat-mimi-00
-//! §Consent; bead mimid-1wgh.12.43), between two local users and toward a
+//! `UpdateConsent` and `DestroyConsent` (docs/design/binary-live-stream.md
+//! §11; bead mimid-1wgh.12.43), between two local users and toward a
 //! provider this server cannot reach: a request reaches the target's
 //! record, the target's decision reaches the requester's record and
 //! decides `FetchKeyMaterial`, and bad creates and updates get the

@@ -54,8 +54,8 @@ use auth::Authenticator;
 use bus::ChangeBus;
 
 /// `error` and each of its sources, joined by `": "`: the `detail` of a
-/// refusal, saying which check failed (draft-atwood-jmap-chat-mimi-00
-/// §capability; clean-room finding C5). Only for errors that carry no
+/// refusal, saying which check failed (docs/design/binary-live-stream.md
+/// §5.3; clean-room finding C5). Only for errors that carry no
 /// secret and no store detail.
 pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
@@ -118,7 +118,7 @@ pub const ASSET_URL_TEMPLATE: &str = "/assets/{blobId}";
 /// only (decision mimid-1wgh.23).
 pub const CIPHER_SUITES: [u16; 1] = [1];
 
-/// `maxKeyPackageLifetime` (draft-atwood-jmap-chat-mimi-00 §capability;
+/// `maxKeyPackageLifetime` (docs/design/binary-live-stream.md §4.2;
 /// clean-room finding C4): the longest leaf node lifetime, in seconds,
 /// that `PublishKeyPackage` accepts, which is
 /// [`mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS`] (365 days and one
@@ -126,8 +126,8 @@ pub const CIPHER_SUITES: [u16; 1] = [1];
 pub const MAX_KEY_PACKAGE_LIFETIME: u64 = mimi_mls::wire::MAX_KEY_PACKAGE_LIFETIME_SECONDS;
 
 /// The default `maxKeyPackages`, used when the config file sets none.
-/// INVENTED VALUE, NOT FROM SPEC: draft-atwood-jmap-chat-mimi-00 L166
-/// leaves the number to the server. Mark chose 97, the largest prime below
+/// INVENTED VALUE, NOT FROM SPEC: docs/design/binary-live-stream.md §4.2
+/// leaves the number to the provider. Mark chose 97, the largest prime below
 /// 100 (mimid-1wgh.11.2).
 pub const DEFAULT_MAX_KEY_PACKAGES: u64 = 97;
 
@@ -237,7 +237,7 @@ impl Refusal {
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct StreamOptions {
-    /// `maxKeyPackages` (draft-atwood-jmap-chat-mimi-00 L166), stated in
+    /// `maxKeyPackages` (docs/design/binary-live-stream.md §4.2), stated in
     /// `ProviderHello`.
     pub max_key_packages: u64,
     /// Becomes `true` when the server starts shutting down: open

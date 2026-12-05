@@ -32,8 +32,9 @@ use crate::store::{FanoutKind, NewFanout};
 const WELCOME_MESSAGE_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 
 /// The largest FanoutMessage `timestamp` stored: 2^48 - 1 ms, the largest
-/// time a ULID `senderMsgId` holds (draft-atwood-jmap-chat-mimi-00
-/// §fanout-messages; decision mimid-1wgh.12.26).
+/// time a ULID `senderMsgId` holds (draft-atwood-jmap-chat-mimi-00 as of
+/// jmap-chat-spec cda0d12, §fanout-messages, since removed;
+/// docs/design/binary-live-stream.md Appendix B; decision mimid-1wgh.12.26).
 pub const MAX_FANOUT_TIMESTAMP: u64 = (1 << 48) - 1;
 
 /// One FanoutMessage of a `/notify` body.
@@ -79,8 +80,9 @@ impl Received<'_> {
 
 /// The `senderMsgId` of a FanoutMessage with `timestamp` and SHA-256
 /// `hash`, as a 16-byte binary ULID: the low 48 bits of `timestamp`,
-/// big-endian, then `hash[..10]` (draft-atwood-jmap-chat-mimi-00
-/// §fanout-messages). `timestamp` must not exceed
+/// big-endian, then `hash[..10]` (draft-atwood-jmap-chat-mimi-00 as of
+/// jmap-chat-spec cda0d12, §fanout-messages, since removed). `timestamp`
+/// must not exceed
 /// [`MAX_FANOUT_TIMESTAMP`].
 fn sender_msg_id(timestamp: u64, hash: &[u8; 32]) -> [u8; 16] {
     let mut id = [0; 16];

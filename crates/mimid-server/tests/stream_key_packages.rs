@@ -1,6 +1,6 @@
 //! `PublishKeyPackage`, `ListKeyPackages` and `DestroyKeyPackage`, and
-//! the Client operations (draft-atwood-jmap-chat-mimi-00 §KeyPackages,
-//! §Clients; beads mimid-1wgh.12.3, mimid-e64f.22), over the live stream
+//! the Client operations (docs/design/binary-live-stream.md §9, §10;
+//! beads mimid-1wgh.12.3, mimid-e64f.22), over the live stream
 //! with KeyPackages made by mls-rs.
 
 #![allow(
@@ -313,7 +313,7 @@ fn signature_key(key_package: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// §Clients (jmap-chat-spec bde5330; bead mimid-e64f.22): each signature
+/// binary-live-stream.md §9.1, §10 (bead mimid-e64f.22): each signature
 /// key a KeyPackage binds is one Client record; past maxClients a new
 /// key is overQuota; `DestroyClient` unbinds the key with its
 /// KeyPackages and frees the place, and moves the Client state.
