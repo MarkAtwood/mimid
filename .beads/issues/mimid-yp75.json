@@ -1,0 +1,12 @@
+{
+  "id": "mimid-yp75",
+  "title": "A retracted message holds no reactions (decision .347 B)",
+  "description": "Per Mark on decision mimid-1wgh.347 (2026-12-05): reading B. store_reactions (crates/mimid-agent-store/src/sync.rs) drops any reaction whose target message is retracted, whatever its accepted_at, replacing mimid-mvq7's accepted_at comparison (commit aced2d57); exception: while this device's own retraction of that message is queued (State in queued.rs), keep it so the refusal's undo restores the message with its reactions. Keep the mvq7 tests passing (adjust the 'taken' expectation if needed) and add: a reaction accepted after a retraction is dropped on every device (peer and sender); a refused queued retraction restores the message with a peer reaction that arrived meanwhile. Update agent-frontends.md (the retraction paragraph) and decision mimid-1wgh.65's note if it says otherwise. Remove the same-millisecond gap note from the code.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T16:36:51.332735415Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T16:36:51.332735415Z"
+}

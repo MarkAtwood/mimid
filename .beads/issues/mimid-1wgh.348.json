@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.348",
+  "title": "Decision: the front-end protocol's Error names the missing capability and the hub's refusal",
+  "description": "INVENTED, NOT FROM SPEC. How the front-end protocol's Error carries a refusal by room policy or by the hub, so that a front end outside the agent's process answers as one inside it (bead mimid-ltf0; docs/design/agent-frontend-protocol.md §4.3; decisions mimid-1wgh.276 item 2, mimid-1wgh.343 item 7, mimid-1wgh.345 item 5). No draft speaks of the agent-to-front-end protocol (decision mimid-1wgh.173).\n\nThe problem. Decision .276 maps AgentError::NotPermitted and FixedMembership to notAllowed, and the hub's refusal (AgentError::Refused, AgentError::Method) and LookupRefused to refused. IRC answers 482 for NotPermitted, naming the capability (MODE ±s±i, TOPIC), and 473 for a catalogue JOIN the hub (Refused) or the policy (NotPermitted) refuses, 403 for any other failure (.343 item 7). Over the socket the client has only the code and text, so it answered a NOTICE and 403. A code cannot tell them apart: notAllowed is also FixedMembership, and refused is also Method, whose kind may itself be \"refused\" (provider.rs method_error).\n\nReadings:\n(a) Two optional members of Error: capability (tstr, at most MAX_CAPABILITY_LEN = 64 octets), the room-policy-04 capability the user's role lacks, with notAllowed only (AgentError::NotPermitted); and hub (true), with refused only, when the room's hub refused the update (AgentError::Refused). The client keeps both in RemoteError::Refused, and ActionError::missing_capability and a new ActionError::refused_by_hub_or_policy answer alike for both paths.\n(b) New codes (e.g. hubRefused, roleLacks): an addition to a closed set, which §4.1 says takes a new v, and it changes .276's settled mapping of Refused.\n(c) Map by code alone in IRC (notAllowed -\u003e 482 with the agent's text, refused -\u003e 473): FixedMembership would get 482 and a Method refusal 473, unlike in process; and the 482 cannot name the capability.\n(d) Leave it.\n\nChosen (a). Optional members are no addition to a closed set, so the v question of .345 item 5 does not arise: a reader of v 1 that does not know them keeps them as unknown members (§4.1) and reads the code as before. Strict decoding: capability with a code other than notAllowed, hub with a code other than refused, hub false, a capability over 64 octets or empty, are each refused as invalid, so each Error has one encoding. The C library reads both (mfe_message.capability, .hub) and checks them the same way; MFE_MAX_CAPABILITY_LEN is the Rust constant. RemoteError::Refused gains capability: Option\u003cString\u003e and hub: bool; ActionError::missing_capability returns Option\u003c\u0026str\u003e (it was \u0026'static str), since over the socket the name is the agent's text.\n\nCode: crates/mimid-frontend (message.rs, lib.rs), crates/mimid-agent (frontend_socket/request.rs), crates/mimid-agent-store (api.rs, action.rs), crates/mimid-frontend-client (link.rs), crates/mimid-agent-irc (command.rs), clients/c.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T15:51:36.78238618Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T15:51:36.78238618Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.348",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-05T15:51:36.855525603Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

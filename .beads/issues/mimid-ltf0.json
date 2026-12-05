@@ -2,13 +2,17 @@
   "id": "mimid-ltf0",
   "title": "IRC out of process: policy refusals over the socket answer as NOTICE/403, not 482/473",
   "description": "Out of process (mimid-irc over the front-end socket), a refusal by room policy reaches IRC as ActionError::Remote(RemoteError::Refused { code: \"notAllowed\" | \"refused\", text }), not as ActionError::Agent(AgentError::NotPermitted { capability, .. }) or AgentError::Refused. So ActionError::missing_capability() is None and IRC answers differently from in process:\n\n- MODE ±s±i by a member who lacks canChangeRoomMembershipStyle: NOTICE \"mimid: the modes of #c were not changed: ...\" instead of 482 (crates/mimid-agent-irc/src/command.rs set_access).\n- TOPIC by a member lacking canChangeRoomSubject: the same, NOTICE instead of 482 (pre-existing, same cause).\n- JOIN of a catalogue room the hub or policy refuses: 403 instead of 473 (command.rs join_catalogue, decision mimid-1wgh.343 item 7).\n\nReadings to decide: (a) carry the capability name in the Error (a new member, e.g. \"capability\", in the front-end protocol's Error for notAllowed) and have RemoteError keep it, so missing_capability() answers for both paths; (b) map by code alone in IRC (notAllowed → 482 with the agent's text, refused → 473) without the capability name; (c) leave it. Found while building bead mimid-7n7n.41.12 (decision mimid-1wgh.345); tests/irc_catalogue.rs the_catalogue_through_mimid_irc_out_of_process covers the success paths only.\n",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-05T11:30:51.626637744Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-05T11:30:51.626637744Z",
+  "updated_at": "2026-12-05T15:48:10.210272807Z",
+  "started_at": "2026-12-05T15:48:10.210272807Z",
+  "lease_expires_at": "2026-12-05T15:53:10.210272807Z",
+  "heartbeat_at": "2026-12-05T15:48:10.210272807Z",
   "labels": [
     "human"
   ]

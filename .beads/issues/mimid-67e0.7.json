@@ -1,0 +1,25 @@
+{
+  "id": "mimid-67e0.7",
+  "title": "mimid-server Store commits with synchronous = FULL: fsync dominates its tests under disk load",
+  "description": "Found while working mimid-67e0.5. mimid-server's Store::open (crates/mimid-server/src/store/mod.rs) sets journal_mode = WAL and leaves synchronous at sqlx's default, FULL, so every commit fsyncs the -wal file. The agent's stores chose NORMAL (decision mimid-usfy); the server has no decision either way.\n\nMeasured on stream_two_providers (strace -f -T -e fsync): 250 fsyncs per run of two_providers_over_the_stream_only, 0.69 s of wall time idle on ext4 against 0.003 s on tmpfs. Under load, 36 concurrent copies of the binary (load ~50), median per binary:\n- unoptimised crypto: tmpfs 17.0 s, disk 52.3 s\n- crypto at opt-level 3 (the mimid-67e0.5 fix): tmpfs 7.9 s, disk 27.5 s\nSo with the CPU cost gone, fsync is most of what is left when the disk is busy (the gate builds write tens of GB).\n\nQuestion for Mark: should the server commit with synchronous = NORMAL as the agent does? NORMAL in WAL keeps every transaction atomic and survives a process crash; it can lose the last commits to a power loss or OS crash. For a hub that has answered a Commit and fanned it out, losing that Commit after a power loss is a fork, which is the argument for keeping FULL in production. If FULL stays, the alternative is a test-only way to open the store without fsync (or the tests' temp dirs on tmpfs), which is a production API change for tests and needs a decision too.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T16:22:14.299632216Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T16:22:14.299632216Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.7",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-05T16:22:14.37360763Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

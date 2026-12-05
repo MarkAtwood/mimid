@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.342",
   "title": "Decision: the readings Agent::set_room_access needed beyond mimid-1wgh.325 to .328",
   "description": "INVENTED, NOT FROM SPEC. room-policy-04 §3 (RoleUpdate replaces roles_list), §5 (BaseRoomUpdate), §8.1.1 (canOpenJoin on role 0), §8.6; docs/design/room-catalogue.md §7.2; bead mimid-7n7n.41.8. Readings chosen while building step 8, each open to Mark: (1) set_room_access refuses a self room, a one-to-one room and a call's room, as host_room refuses either flag for them (decision mimid-1wgh.320); alternative: let whoever holds the capability change them. (2) A flag asked for that the room already has is not sent, and a call that changes nothing sends no Commit and succeeds; alternative: refuse it as Invalid. (3) Closing drops role 0 altogether when, without canOpenJoin and its entries from 0, it is exactly the no_role of HostOptions::open_join with nothing in it, so a room mimid hosted closed again has default_roles byte for byte (mimid-1wgh.326 'role 0 is default_roles again'); a role 0 with anything else (another capability, a name, a constraint) stays. (4) Event::RoomAccessChanged carries accepted_at besides room, discoverable, open_join and by, as RoomMetadataChanged does, and the store keeps it with by as Room::access_set (a SubjectSet), so a front end can say who changed the access and when. (5) When both flags change and the role lacks both capabilities, NotPermitted names canChangeRoomMembershipStyle. (6) Room::discoverable and Room::open_join are also re-read from the group for every active room at each sync whose epochs moved, so a record written before they were kept is corrected without an event; that refresh sets no access_set. (7) The local role check is skipped only by the test-only fail point FailPoint::RoleCheck (feature fail-points), which is how the hub's refusal is tested end to end. Code: crates/mimid-agent-core/src/agent.rs set_room_access, opened, closed; crates/mimid-agent-store/src/sync.rs refresh_access.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-05T07:38:58.745930414Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-05T07:38:58.745930414Z",
+  "updated_at": "2026-12-05T16:24:30.581793447Z",
+  "closed_at": "2026-12-05T16:24:30.581793447Z",
+  "close_reason": "Accepted by Mark 2026-12-05",
   "labels": [
     "human"
   ],
