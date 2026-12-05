@@ -217,6 +217,7 @@ mod hello;
 mod journal;
 pub mod latency;
 mod lock;
+pub mod lookup;
 pub mod media;
 mod outbox;
 mod provider;
