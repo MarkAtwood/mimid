@@ -26,6 +26,9 @@ getrandom = "=0.3.4"
 iri-string.workspace = true
 mimid-agent-core = { path = "../mimid-agent-core" }
 mimi-content = { path = "../mimi-content" }
+# Room URIs found in message text must be RFC 3986 URIs
+# (catalogue::scan), checked as mimi-protocol checks an IdentifierUri.
+mimi-protocol = { path = "../mimi-protocol" }
 # The room-policy-04 §10.2 capability values a room record's roles keep
 # (bug mimid-7n7n.13).
 mimi-room-policy = { path = "../mimi-room-policy" }

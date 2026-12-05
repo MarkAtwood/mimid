@@ -1,7 +1,7 @@
 //! The store's SQLite database (docs/design/agent-frontends.md §7.10):
 //! every record reads back as it was written, including users and rooms
 //! that are not known and tombstones; a save writes only what changed; a
-//! database of version 12 or 13 is brought to version 14, and one of
+//! database of version 12, 13 or 14 is brought to version 15, and one of
 //! another user or any other schema version is refused.
 //!
 //! Oracle: the records written. The database is the store's own format,
@@ -601,8 +601,9 @@ INSERT INTO people (key, user, record) VALUES ('P1', 'mimi://a.example/u/alice',
 ";
 
 /// Bead mimid-7n7n.10.5: a store of version 12 opens, is brought to
-/// version 14 with an empty `clients` table and empty self-state tables
-/// (bead mimid-7n7n.23.4), reads back its records, and saves Client
+/// version 15 with an empty `clients` table, empty self-state tables
+/// (bead mimid-7n7n.23.4) and empty catalogue tables (bead
+/// mimid-7n7n.41.3), reads back its records, and saves Client
 /// records from then on.
 #[test]
 fn a_version_12_store_opens_and_gains_the_clients_table() {
@@ -627,9 +628,10 @@ fn a_version_12_store_opens_and_gains_the_clients_table() {
         )
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 14);
+    assert_eq!(SCHEMA_VERSION, 15);
     drop(connection);
     assert!(db.load_self_state().unwrap().is_empty());
+    assert!(read.catalogue.is_empty());
 
     let client = state().clients.into_values().next().unwrap();
     read.clients.insert(client.key.clone(), client);
@@ -637,14 +639,14 @@ fn a_version_12_store_opens_and_gains_the_clients_table() {
     // leaves out (`ext`, `tombstoneGeneration`).
     assert_eq!(db.save(&read).unwrap(), 3);
     drop(db);
-    // Opened again it is version 14 already, and reads the client back.
+    // Opened again it is version 15 already, and reads the client back.
     let again = database_at(&path).load(BOB).unwrap().unwrap();
     assert_eq!(again, read);
 }
 
 /// Bead mimid-7n7n.23.4: a store of version 13 (version 12's tables and
-/// `clients`) opens, is brought to version 14 with empty self-state
-/// tables, and keeps its records.
+/// `clients`) opens, is brought to version 15 with empty self-state and
+/// catalogue tables, and keeps its records.
 #[test]
 fn a_version_13_store_opens_and_gains_the_self_state_tables() {
     let dir = tempfile::tempdir().unwrap();

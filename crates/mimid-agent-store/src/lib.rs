@@ -8,7 +8,8 @@
 //! front end shows a message under ([`convert`]), the agent's own notices
 //! ([`notice`]), body types and safe file names ([`content`]), and what a
 //! message keeps for an abuse report ([`report`]), and attachment links a
-//! front end can hand any client ([`links`]). A room's history comes a
+//! front end can hand any client ([`links`]), and the rooms the user has
+//! met, strictly append-only ([`catalogue`]). A room's history comes a
 //! page at a time ([`history`]). Everything the database holds reads
 //! back out of it for an operator looking at their own agent
 //! ([`dump`]). mimid-agent-jmap's JMAP
@@ -101,6 +102,7 @@
 pub mod action;
 pub mod api;
 pub mod blobs;
+pub mod catalogue;
 mod change;
 pub mod content;
 pub mod convert;

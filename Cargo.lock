@@ -2798,6 +2798,7 @@ dependencies = [
  "hmac 0.13.0",
  "iri-string",
  "mimi-content",
+ "mimi-protocol",
  "mimi-room-policy",
  "mimid-agent-core",
  "mimid-live",

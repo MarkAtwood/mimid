@@ -1,6 +1,7 @@
 # The room catalogue: every room the user has met, served without leaking
 
-Design note, 2026-12-04, for bead mimid-7n7n.41. Not built. Mark
+Design note, 2026-12-04, for bead mimid-7n7n.41. Partly built: plan
+steps 1 to 3 (§9; the recognizer, §3.2; the tables, §4). Mark
 approved the plan on 2026-12-04 with his answers to eight questions
 (the bead's notes, Q1 to Q8), which this revision applies: only an
 explicit request looks a room up (Q2), JOIN of a catalogued channel
@@ -224,6 +225,22 @@ sent in is not a sighting (a message naming its own room is a citation,
 not a meeting). No other form is recognized: not `im:` (no draft gives
 `im:` a room form), not an `https` page that might describe a room.
 
+**As built** (plan step 2, bead mimid-7n7n.41.2):
+`catalogue::scan::room_uris(text, own_room)` and
+`room_uris_of_message(body, nested_part, own_room)` in
+crates/mimid-agent-store. Three readings this section left open are
+decision mimid-1wgh.329: a URI also ends at any other non-ASCII
+character and at any ASCII control (NUL, DEL), so the bidi and
+zero-width rule is one case of it, and what is left before it is taken
+if it is a room URI by itself; the room is kept in the store's RFC 3986
+normal form (`normalized_uri`, decision mimid-1wgh.52), so an encoded
+unreserved character in the ID is decoded and the ID's case is kept;
+and a `text/uri-list` part that is not UTF-8 is not scanned. The host
+is ASCII letters, digits, `-` and `.`; the length limit is on the URI
+as written, query included; `xmimi://` and the like are another
+scheme's. The body is scanned before the `text/uri-list` parts, which
+are taken depth first, and the limit counts across them all.
+
 **No withdrawal** (Mark, 2026-12-04, Q4; decision mimid-1wgh.312). A
 sighting outlives the message it came from. When the message is
 deleted for any reason the store handles (a retraction by its sender,
@@ -333,6 +350,25 @@ octets (the cap `host_room` puts on `room_name`), a subject and a
 description at `MAX_CATALOGUE_TEXT` octets, cut at a character boundary.
 Bidi and zero-width characters stay; rendering them safely is the front
 end's (AGENTS.md: "Rendering safety ... is the JMAP client's job").
+
+**As built** (plan step 3, bead mimid-7n7n.41.3): the three tables at
+schema version 15 (`MIGRATE_FROM_14` only adds them, empty), with
+`NOT NULL` on every column but `by`, `message` and `name`; the records
+`CatalogueRoom`, `Sighting` (`SightingKind`), `CatalogueDetails`
+(`DetailsSource`, and a `record` that is either a `LookupRefusal` or
+`RoomFacts`) in record.rs; the `Catalogue` in `State::catalogue`, with
+`add_sighting`, `write_details`, `forget` and `set_ext`; on the
+`Store`, `catalogue`, `catalogue_room`, `record_sighting`,
+`record_catalogue_details` and `forget_catalogue_room`, each recording
+`Change::CatalogueChanged(uri)`, which the front-end protocol does not
+carry yet (step 12). A save writes only the rooms that differ from the
+last one read or written, and a sighting row is inserted or deleted,
+never rewritten; a load refuses rows that break a bound, an unknown
+kind or source, a URI not in normal form, or a `first_met` or
+`last_met` that is not its sightings'. `dump` shows the tables. The
+readings this section and §4.4 left open (which sighting is the first,
+a full catalogue of joined rooms, which details row wins, the codes,
+`MAX_CATALOGUE_TARGET_ROLES` = 16) are decision mimid-1wgh.331.
 
 ### 4.2 Append-only, and why it suits
 
@@ -1040,6 +1076,8 @@ open, pending Mark.
 | 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 (open) |
 | 24 | Members who joined while the room was open | stay; closing is not retroactive | mimid-1wgh.327 (open) |
 | 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 (open) |
+| 26 | The recognizer as built (§3.2): any non-ASCII character or control ends a URI; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated | mimid-1wgh.329 (open, step 2) |
+| 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).

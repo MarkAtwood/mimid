@@ -40,6 +40,15 @@
 //! integers are `i64`: the columns hold the same 64 bits, so one past
 //! `i64::MAX` reads as negative by hand; the entry is authoritative.
 //!
+//! The room catalogue ([`crate::catalogue`]; docs/design/room-catalogue.md
+//! §4.1) has three tables of its own, with a column per field rather than
+//! a record as JSON: `catalogue_rooms` by room URI, `catalogue_sightings`
+//! by row id, and `catalogue_details` by room URI and epoch. A save
+//! compares the catalogue with the one last read or written, room by room,
+//! and writes only the rooms that differ; a sighting row is inserted or
+//! deleted, never rewritten. Loading checks the rows against the
+//! catalogue's bounds and refuses a database that breaks one.
+//!
 //! # Limitations
 //!
 //! - Each save serializes every record to find what changed: no disk work
@@ -67,7 +76,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::record::{Ban, Client, Key, Message, Person, ReadPosition, Room, Tombstone};
+use crate::catalogue::Catalogue;
+use crate::record::{
+    Ban, CatalogueDetails, CatalogueRoom, Client, DetailsSource, Key, Message, Person,
+    ReadPosition, Room, Sighting, SightingKind, Tombstone,
+};
 use crate::retry::PendingAttachment;
 use crate::self_state::codec::{SelfState, Snapshot, Version, VersionedEntry};
 use crate::self_state::merge::{Key as SelfStateKey, SelfStateTable};
@@ -109,10 +122,13 @@ pub enum FileError {
     Acknowledge(#[source] mimid_agent_core::AgentError),
 }
 
-/// The schema this version reads and writes. A database of version 13
-/// is brought to it by adding the empty self-state tables, one of version
-/// 12 by adding those and the empty `clients` table; one of any other
-/// version is refused (§7.10: no conversions). Version 14 adds the
+/// The schema this version reads and writes. A database of version 14
+/// is brought to it by adding the empty catalogue tables, one of version
+/// 13 by adding those and the empty self-state tables, one of version 12
+/// by adding those and the empty `clients` table; one of any other
+/// version is refused (§7.10: no conversions). Version 15 adds the
+/// `catalogue_rooms`, `catalogue_sightings` and `catalogue_details`
+/// tables of [`crate::catalogue`] (bead mimid-7n7n.41.3). Version 14 adds the
 /// `self_state` and `self_state_watermark` tables of
 /// [`crate::self_state::merge`] (bead mimid-7n7n.23.4). Version 13 adds the `clients` table
 /// of [`crate::record::Client`] records, and the
@@ -137,7 +153,7 @@ pub enum FileError {
 /// version in its `schema_version` table; version 2 (bead mimid-1vul.11),
 /// in `chat.sqlite` under `user_version`, names every participant, sender,
 /// banned user and banner by URI; version 1 also allowed an unknown one.
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// What brings a database of version 12 to version 13: the `clients`
 /// table, empty. Every record of version 12 reads as it is in version 13,
@@ -150,9 +166,9 @@ CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record 
 UPDATE schema_version SET version = 13 WHERE part = 'store';
 ";
 
-/// What brings a database of version 13 to [`SCHEMA_VERSION`]: the
-/// self-state tables, empty. Nothing else changed, so nothing is
-/// rewritten.
+/// What brings a database of version 13 to version 14: the self-state
+/// tables, empty. Nothing else changed, so nothing is rewritten.
+/// [`MIGRATE_FROM_14`] then takes it on.
 const MIGRATE_FROM_13: &str = "
 CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
                          accepted_at INTEGER NOT NULL, message_id BLOB NOT NULL,
@@ -161,6 +177,22 @@ CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0
                                    accepted_at INTEGER NOT NULL,
                                    message_id BLOB NOT NULL);
 UPDATE schema_version SET version = 14 WHERE part = 'store';
+";
+
+/// What brings a database of version 14 to [`SCHEMA_VERSION`]: the
+/// catalogue tables, empty (docs/design/room-catalogue.md §4.1). Nothing
+/// else changed, so nothing is rewritten, and the catalogue starts empty:
+/// nothing received before is scanned again.
+const MIGRATE_FROM_14: &str = "
+CREATE TABLE catalogue_rooms (uri TEXT PRIMARY KEY NOT NULL, first_met INTEGER NOT NULL,
+                              last_met INTEGER NOT NULL, ext TEXT NOT NULL);
+CREATE TABLE catalogue_sightings (id INTEGER PRIMARY KEY NOT NULL, uri TEXT NOT NULL,
+                                  kind INTEGER NOT NULL, at INTEGER NOT NULL,
+                                  by TEXT, message TEXT, name TEXT);
+CREATE TABLE catalogue_details (uri TEXT NOT NULL, epoch INTEGER NOT NULL,
+                                fetched_at INTEGER NOT NULL, source INTEGER NOT NULL,
+                                record TEXT NOT NULL, PRIMARY KEY (uri, epoch));
+UPDATE schema_version SET version = 15 WHERE part = 'store';
 ";
 
 /// The store's row in `schema_version`.
@@ -195,6 +227,14 @@ CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
 CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0),
                                    accepted_at INTEGER NOT NULL,
                                    message_id BLOB NOT NULL);
+CREATE TABLE catalogue_rooms (uri TEXT PRIMARY KEY NOT NULL, first_met INTEGER NOT NULL,
+                              last_met INTEGER NOT NULL, ext TEXT NOT NULL);
+CREATE TABLE catalogue_sightings (id INTEGER PRIMARY KEY NOT NULL, uri TEXT NOT NULL,
+                                  kind INTEGER NOT NULL, at INTEGER NOT NULL,
+                                  by TEXT, message TEXT, name TEXT);
+CREATE TABLE catalogue_details (uri TEXT NOT NULL, epoch INTEGER NOT NULL,
+                                fetched_at INTEGER NOT NULL, source INTEGER NOT NULL,
+                                record TEXT NOT NULL, PRIMARY KEY (uri, epoch));
 ";
 
 /// The tables, each with the columns beside `key` and `record`.
@@ -418,6 +458,8 @@ pub struct Database {
     connection: Connection,
     /// The rows as last read or written.
     saved: Rows,
+    /// The catalogue as last read or written.
+    saved_catalogue: Catalogue,
 }
 
 impl std::fmt::Debug for Database {
@@ -508,19 +550,17 @@ impl Database {
                 tx.commit().map_err(database)?;
             }
             Some(SCHEMA_VERSION) => drop(tx),
-            Some(12) => {
-                tx.execute_batch(MIGRATE_FROM_12).map_err(database)?;
-                tx.execute_batch(MIGRATE_FROM_13).map_err(database)?;
-                tx.commit().map_err(database)?;
-            }
-            Some(13) => {
-                tx.execute_batch(MIGRATE_FROM_13).map_err(database)?;
+            Some(version @ 12..=14) => {
+                let steps = [MIGRATE_FROM_12, MIGRATE_FROM_13, MIGRATE_FROM_14];
+                for step in &steps[usize::try_from(version - 12).unwrap_or_default()..] {
+                    tx.execute_batch(step).map_err(database)?;
+                }
                 tx.commit().map_err(database)?;
             }
             Some(other) => {
                 return Err(malformed(format!(
                     "schema version {other}; this agent reads only version \
-                     {SCHEMA_VERSION}, and converts only one of version 12 or 13"
+                     {SCHEMA_VERSION}, and converts only one of version 12, 13 or 14"
                 )));
             }
         }
@@ -528,6 +568,7 @@ impl Database {
             path: path.to_owned(),
             connection,
             saved: Rows::new(),
+            saved_catalogue: Catalogue::default(),
         })
     }
 
@@ -649,10 +690,12 @@ impl Database {
             let t: Tombstone = from_json("tombstones", key, &row.record)?;
             state.tombstones.insert(t);
         }
+        state.catalogue = self.read_catalogue()?;
         state.reindex();
         // What is saved is what this state writes, so a record written
         // in another form is written again at the next save.
         self.saved = rows;
+        self.saved_catalogue = state.catalogue.clone();
         Ok(Some(state))
     }
 
@@ -724,9 +767,13 @@ impl Database {
                 }
             }
         }
+        written += write_catalogue(&tx, &self.saved_catalogue, &state.catalogue)?;
         also(&tx)?;
         tx.commit().map_err(database)?;
         self.saved = rows;
+        if self.saved_catalogue != state.catalogue {
+            self.saved_catalogue = state.catalogue.clone();
+        }
         Ok(written)
     }
 
@@ -885,6 +932,216 @@ pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<
         }
         .map_err(sql)?;
         written += 1;
+    }
+    Ok(written)
+}
+
+/// One row of `catalogue_sightings`, as SQLite gives it.
+type SightingRow = (
+    i64,
+    String,
+    i64,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+impl Database {
+    /// The catalogue's three tables, checked as strictly as the rules that
+    /// wrote them ([`Catalogue`]).
+    fn read_catalogue(&self) -> Result<Catalogue, FileError> {
+        let rooms = self
+            .query_rows(
+                "SELECT uri, first_met, last_met, ext FROM catalogue_rooms",
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )?
+            .into_iter()
+            .map(|(uri, first, last, ext)| {
+                Ok(CatalogueRoom {
+                    ext: from_json("catalogue_rooms", &uri, &ext)?,
+                    uri,
+                    first_met: first.cast_unsigned(),
+                    last_met: last.cast_unsigned(),
+                })
+            })
+            .collect::<Result<Vec<_>, FileError>>()?;
+        let sightings = self
+            .query_rows(
+                "SELECT id, uri, kind, at, by, message, name FROM catalogue_sightings",
+                |row| -> rusqlite::Result<SightingRow> {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )?
+            .into_iter()
+            .map(|(id, uri, kind, at, by, message, name)| {
+                Ok(Sighting {
+                    id: u64::try_from(id)
+                        .map_err(|_| malformed(format!("catalogue sighting id {id}")))?,
+                    kind: SightingKind::from_number(kind).ok_or_else(|| {
+                        malformed(format!("catalogue sighting {id}: kind {kind}"))
+                    })?,
+                    uri,
+                    at: at.cast_unsigned(),
+                    by,
+                    message,
+                    name,
+                })
+            })
+            .collect::<Result<Vec<_>, FileError>>()?;
+        let details = self
+            .query_rows(
+                "SELECT uri, epoch, fetched_at, source, record FROM catalogue_details",
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )?
+            .into_iter()
+            .map(|(uri, epoch, fetched_at, source, record)| {
+                Ok(CatalogueDetails {
+                    source: DetailsSource::from_number(source).ok_or_else(|| {
+                        malformed(format!("catalogue details of {uri}: source {source}"))
+                    })?,
+                    record: from_json("catalogue_details", &uri, &record)?,
+                    uri,
+                    epoch: epoch.cast_unsigned(),
+                    fetched_at: fetched_at.cast_unsigned(),
+                })
+            })
+            .collect::<Result<Vec<_>, FileError>>()?;
+        Catalogue::from_rows(rooms, sightings, details).map_err(malformed)
+    }
+
+    /// Every row `sql` selects, each as `read` makes it.
+    fn query_rows<T>(
+        &self,
+        sql: &str,
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, FileError> {
+        let mut statement = self.connection.prepare(sql).map_err(self.error())?;
+        let rows = statement.query_map([], read).map_err(self.error())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(self.error())
+    }
+}
+
+/// Writes in `tx` what differs between `before`, the catalogue as last
+/// read or written, and `now`, and returns how many rows it wrote or
+/// deleted. A room equal in both is passed over without a write. Of one
+/// that is not, a changed room row is replaced, sightings are inserted
+/// and deleted by id (a sighting is never rewritten), and a changed
+/// details row is replaced. A room gone takes its rows with it.
+fn write_catalogue(
+    tx: &Transaction<'_>,
+    before: &Catalogue,
+    now: &Catalogue,
+) -> Result<usize, FileError> {
+    let sql = |e: rusqlite::Error| malformed(format!("writing the catalogue: {e}"));
+    let (before, now) = (before.rows(), now.rows());
+    let mut written = 0;
+    for uri in before.keys().filter(|uri| !now.contains_key(*uri)) {
+        for table in [
+            "catalogue_rooms",
+            "catalogue_sightings",
+            "catalogue_details",
+        ] {
+            written += tx
+                .execute(&format!("DELETE FROM {table} WHERE uri = ?1"), [uri])
+                .map_err(sql)?;
+        }
+    }
+    for (uri, entry) in now {
+        let old = before.get(uri);
+        if old == Some(entry) {
+            continue;
+        }
+        if old.map(|o| &o.room) != Some(&entry.room) {
+            tx.execute(
+                "INSERT OR REPLACE INTO catalogue_rooms (uri, first_met, last_met, ext) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    uri,
+                    entry.room.first_met.cast_signed(),
+                    entry.room.last_met.cast_signed(),
+                    json(&entry.room.ext)?
+                ],
+            )
+            .map_err(sql)?;
+            written += 1;
+        }
+        let old_sightings: BTreeMap<u64, &Sighting> = old
+            .map(|o| o.sightings.iter().map(|s| (s.id, s)).collect())
+            .unwrap_or_default();
+        let new_ids: std::collections::BTreeSet<u64> =
+            entry.sightings.iter().map(|s| s.id).collect();
+        for id in old_sightings.keys().filter(|id| !new_ids.contains(*id)) {
+            written += tx
+                .execute(
+                    "DELETE FROM catalogue_sightings WHERE id = ?1",
+                    [id.cast_signed()],
+                )
+                .map_err(sql)?;
+        }
+        for s in &entry.sightings {
+            if old_sightings.get(&s.id) == Some(&s) {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO catalogue_sightings \
+                 (id, uri, kind, at, by, message, name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    s.id.cast_signed(),
+                    s.uri,
+                    s.kind.number(),
+                    s.at.cast_signed(),
+                    s.by,
+                    s.message,
+                    s.name
+                ],
+            )
+            .map_err(sql)?;
+            written += 1;
+        }
+        if old.and_then(|o| o.details.as_ref()) != entry.details.as_ref() {
+            written += tx
+                .execute("DELETE FROM catalogue_details WHERE uri = ?1", [uri])
+                .map_err(sql)?;
+            if let Some(d) = &entry.details {
+                tx.execute(
+                    "INSERT INTO catalogue_details (uri, epoch, fetched_at, source, record) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        uri,
+                        d.epoch.cast_signed(),
+                        d.fetched_at.cast_signed(),
+                        d.source.number(),
+                        json(&d.record)?
+                    ],
+                )
+                .map_err(sql)?;
+                written += 1;
+            }
+        }
     }
     Ok(written)
 }

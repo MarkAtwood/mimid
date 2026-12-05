@@ -13,7 +13,7 @@ use crate::convert::MessageRef;
 use crate::queued::QueuedChange;
 use crate::record::{
     Ban, Client, Deletion, Ext, Invite, Key, Message, Octets, Person, Reaction, ReadPosition,
-    Revision, Room, Sender, SystemChat, Tombstone,
+    Revision, Room, RoomStatus, Sender, SystemChat, Tombstone,
 };
 use crate::retry::PendingAttachment;
 use crate::sync::MAX_EDIT_HISTORY;
@@ -121,6 +121,11 @@ pub struct State {
     /// merged for the key is not applied to the records
     /// ([`State::op_pending`]; decisions mimid-1wgh.258, mimid-1wgh.259).
     pub unechoed_ops: BTreeMap<String, String>,
+    /// The rooms the user has met ([`crate::catalogue`];
+    /// docs/design/room-catalogue.md §4): saved in tables of their own,
+    /// strictly append-only (decision mimid-1wgh.312), so nothing that
+    /// deletes a message or a room here touches it.
+    pub catalogue: crate::catalogue::Catalogue,
     /// The indexes over the records.
     indexes: Indexes,
 }
@@ -147,6 +152,45 @@ impl State {
             next_seq: 1,
             ..Self::default()
         }
+    }
+
+    /// The room URIs the user is in, normalized as the catalogue keeps
+    /// them ([`crate::catalogue::scan::room_uri`]): those of the room
+    /// records that are active or leaving.
+    #[must_use]
+    pub fn joined_room_uris(&self) -> BTreeSet<String> {
+        self.rooms
+            .values()
+            .filter(|r| matches!(r.status, RoomStatus::Active | RoomStatus::Leaving))
+            .filter_map(|r| crate::catalogue::scan::room_uri(&r.uri))
+            .collect()
+    }
+
+    /// Adds `new` to the catalogue ([`crate::catalogue::Catalogue::add_sighting`]),
+    /// never evicting a room the user is in.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`crate::catalogue::Catalogue::add_sighting`].
+    pub fn add_sighting(
+        &mut self,
+        new: crate::catalogue::NewSighting,
+    ) -> Result<crate::catalogue::Added, crate::catalogue::Refused> {
+        let joined = self.joined_room_uris();
+        self.catalogue.add_sighting(new, &joined)
+    }
+
+    /// Every catalogue room, in URI order.
+    #[must_use]
+    pub fn catalogue_entries(&self) -> Vec<crate::catalogue::CatalogueEntry> {
+        self.catalogue.entries(&self.joined_room_uris())
+    }
+
+    /// Catalogue room `uri`, in any spelling, if the catalogue holds it.
+    #[must_use]
+    pub fn catalogue_entry(&self, uri: &str) -> Option<crate::catalogue::CatalogueEntry> {
+        let uri = crate::catalogue::scan::room_uri(uri)?;
+        self.catalogue.entry(&uri, &self.joined_room_uris())
     }
 
     /// Rebuilds the indexes from the records.

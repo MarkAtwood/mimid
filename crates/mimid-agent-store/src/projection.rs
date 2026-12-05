@@ -163,7 +163,9 @@ pub enum Projected {
     Gone,
     /// It is about a hidden room: send nothing.
     Hidden,
-    /// It names no record and carries what it says ([`Change::CallSignal`]).
+    /// It names no record and carries what it says ([`Change::CallSignal`]),
+    /// or names one the protocol does not carry yet
+    /// ([`Change::CatalogueChanged`]).
     NoRecord,
 }
 
@@ -272,6 +274,9 @@ pub fn change(state: &State, change: &Change, hidden: &HiddenRooms) -> Projected
         Change::BanAdded(key) | Change::BanChanged(key) => (Kind::Ban, key.clone()),
         Change::ReadPositionMoved(key) => (Kind::ReadPosition, key.clone()),
         Change::InvitePending(number) => (Kind::Invite, number.to_string()),
+        // Not yet in the front-end protocol (docs/design/room-catalogue.md
+        // §6.3, plan step 12): no record goes out for it.
+        Change::CatalogueChanged(_) => return Projected::NoRecord,
         Change::CallSignal { room, .. } => {
             return if hidden.has_key(state, room) {
                 Projected::Hidden
