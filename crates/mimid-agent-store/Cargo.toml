@@ -36,6 +36,11 @@ mimi-room-policy = { path = "../mimi-room-policy" }
 # cannot set the log's size (bead mimid-sami). No exporter: that is
 # the `export` feature, which only the binaries turn on.
 mimid-telemetry = { path = "../mimid-telemetry" }
+# A room URI candidate ends cleanly at a Unicode format control (Cf:
+# the bidi and zero-width characters; catalogue::scan, decision
+# mimid-1wgh.329); the version already in the lockfile through
+# stringprep.
+unicode-properties = { version = "=0.1.4", default-features = false, features = ["general-category"] }
 # The self-state payload's encoder (self_state::codec), as mimi-content's.
 minicbor.workspace = true
 # The store's database: the rusqlite openmls_sqlite_storage (mimi-mls's

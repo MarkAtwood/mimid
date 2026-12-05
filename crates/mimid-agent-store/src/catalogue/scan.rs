@@ -9,14 +9,19 @@
 //! is fetched, looked up or written.
 //!
 //! A candidate starts at `mimi://`, in any case, that is not the tail of a
-//! longer scheme (`xmimi://` is not one). It ends at the first character
-//! that cannot be part of it as written in prose: whitespace, one of
-//! `<>()[]{}"'` or a backtick, any other ASCII control character (NUL
-//! among them), or any non-ASCII character, which covers the bidi and
-//! zero-width characters (decision mimid-1wgh.329). It then loses any
-//! trailing `.,;:!?`, so prose, Markdown links (`[x](...)`) and autolinks
-//! (`<...>`) all work. What is left is a room URI only if:
+//! longer scheme (`xmimi://` is not one). It ends cleanly at the first
+//! character that ends a URI written in prose: Unicode whitespace, one of
+//! `<>()[]{}"'` or a backtick, a control character (NUL, DEL and C1
+//! among them), or a format control (general category Cf, which covers
+//! the bidi and zero-width characters). It then loses any trailing
+//! `.,;:!?`, so prose, Markdown links (`[x](...)`) and autolinks
+//! (`<...>`) all work. Any other character a URI cannot hold does not end
+//! it but stays in it, so that it is no room URI: a URI that runs into a
+//! non-ASCII letter, digit, mark, symbol or punctuation mark is dropped
+//! whole, never cut to a prefix that names another room (decision
+//! mimid-1wgh.329). What is left is a room URI only if:
 //!
+//! - it contains no non-ASCII character;
 //! - it is at most [`MAX_ROOM_URI_LEN`] octets as written, query and
 //!   fragment included (decision mimid-1wgh.306);
 //! - it is an RFC 3986 `URI` ([`mimi_protocol::IdentifierUri::new`]);
@@ -39,10 +44,13 @@
 //! - Only the protocol-07 §2.1 room URI is recognized: not `im:` URIs,
 //!   which no draft gives a room form, and not an `https` page about a
 //!   room (room-catalogue.md §11 items 9 and 10).
-//! - A URI broken by a character that ends it (a line break, a bidi or
-//!   zero-width character, a non-ASCII letter) is cut there, and what is
-//!   left before it is taken if it is a room URI by itself: an
+//! - A URI broken by a character that ends it cleanly (a line break, a
+//!   bidi or zero-width character) is cut there, and what is left before
+//!   it is taken if it is a room URI by itself: an
 //!   `mimi://a.example/r/club\u{202E}x` names `club`.
+//! - A URI followed directly by non-ASCII punctuation is dropped: one in
+//!   curly quotes or guillemets, or ended by a CJK full stop, is no
+//!   sighting. A space before the mark keeps it.
 //! - Two room URIs joined without a separator (`...r/a,mimi://...`) are
 //!   one candidate, and it is no room URI.
 //! - A `text/uri-list` part is scanned as text, comment lines included;
@@ -53,6 +61,7 @@
 
 use mimi_content::{NestedPart, Part};
 use mimid_agent_core::uri::normalized_uri;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 /// The longest room URI taken from a message, in octets as written,
 /// query and fragment included; a longer one is not a sighting.
@@ -127,7 +136,7 @@ pub fn room_uri(uri: &str) -> Option<String> {
     let starts = bytes
         .get(..START.len())
         .is_some_and(|s| s.eq_ignore_ascii_case(START));
-    if !starts || candidate_end(bytes, 0) != bytes.len() || uri.contains(['?', '#']) {
+    if !starts || candidate_end(uri, 0) != (uri.len(), false) || uri.contains(['?', '#']) {
         return None;
     }
     room_of(uri)
@@ -156,10 +165,12 @@ fn scan(text: &str, own: &str, found: &mut Vec<String>) {
             i += 1;
             continue;
         }
-        let end = candidate_end(bytes, i);
+        // `i` starts an ASCII match, so it is a character boundary.
+        let (end, tainted) = candidate_end(text, i);
         // `xmimi://` is another scheme's URI, not this one's.
         let lookalike = i > 0 && is_scheme_char(bytes[i - 1]);
         if !lookalike
+            && !tainted
             && let Some(room) = room_of(trim_trailing(&text[i..end]))
             && room != own
             && !found.contains(&room)
@@ -176,24 +187,37 @@ fn is_scheme_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
 }
 
-/// The index of the first octet at or after `start` that ends a
-/// candidate: ASCII whitespace or control (NUL among them), DEL, one of
-/// `<>()[]{}"'` or a backtick, or the first octet of a non-ASCII
-/// character (all of Unicode's other whitespace, and the bidi and
-/// zero-width characters); or the length of `bytes`. Every octet before
-/// it is ASCII, so it is a character boundary.
-fn candidate_end(bytes: &[u8], start: usize) -> usize {
-    bytes[start..]
-        .iter()
-        .position(|&b| {
-            b <= b' '
-                || b >= 0x7F
-                || matches!(
-                    b,
-                    b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b'`'
-                )
-        })
-        .map_or(bytes.len(), |n| start + n)
+/// Where the candidate that starts at index `start` of `text` ends: the
+/// index of the first character that [`ends_cleanly`], or the length of
+/// `text`; and whether a non-ASCII character comes before that, which
+/// taints the candidate so that it is no room URI (decision
+/// mimid-1wgh.329). `start` is a character boundary.
+fn candidate_end(text: &str, start: usize) -> (usize, bool) {
+    let mut tainted = false;
+    for (n, c) in text[start..].char_indices() {
+        if ends_cleanly(c) {
+            return (start + n, tainted);
+        }
+        tainted |= !c.is_ascii();
+    }
+    (text.len(), tainted)
+}
+
+/// Whether `c` ends a candidate cleanly: Unicode whitespace, a control
+/// character (ASCII's, NUL and DEL among them, and C1), a format control
+/// (general category Cf: the bidi and zero-width characters), or one of
+/// `<>()[]{}"'` and backtick. Every other character a URI cannot hold
+/// stays in the candidate and makes it no room URI: a non-ASCII one
+/// taints it ([`candidate_end`]), an ASCII one (`|`, `^`, `\`) fails
+/// [`mimi_protocol::IdentifierUri::new`] (decision mimid-1wgh.329).
+fn ends_cleanly(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || c.general_category() == GeneralCategory::Format
+        || matches!(
+            c,
+            '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+        )
 }
 
 /// `candidate` without its trailing `.,;:!?`, which end a sentence
@@ -329,8 +353,7 @@ mod tests {
 
     #[test]
     fn a_non_ascii_host_is_not_a_room() {
-        // The non-ASCII letter ends the candidate at `mimi://b`, which has
-        // no path.
+        // The non-ASCII letter taints the candidate.
         assert_eq!(one("mimi://bücher.example/r/x"), Vec::<String>::new());
         // An IDN in A-label form is ASCII and is taken.
         assert_eq!(
@@ -417,7 +440,8 @@ mod tests {
             '\u{FEFF}', // ZERO WIDTH NO-BREAK SPACE
             '\u{00A0}', // NO-BREAK SPACE
             '\u{3000}', // IDEOGRAPHIC SPACE
-            '\0', '\u{1}', '\u{7F}', '\u{85}', 'é',
+            '\u{00AD}', // SOFT HYPHEN, a format control (Cf)
+            '\0', '\u{1}', '\u{7F}', '\u{85}',
         ] {
             // What is left before the character is a room URI by itself.
             let text = format!("{CLUBHOUSE}{cut}evil");
@@ -429,6 +453,118 @@ mod tests {
             assert_eq!(one(&text), Vec::<String>::new(), "{text:?}");
             let text = format!("mi{cut}mi://a.example/r/clubhouse");
             assert_eq!(one(&text), Vec::<String>::new(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_uri_running_into_a_non_ascii_character_is_dropped() {
+        // Bug mimid-7n7n.41.14; decision mimid-1wgh.329 as changed: the
+        // candidate is dropped whole, never cut to a prefix that names
+        // another room. A letter, a digit, a mark and symbols, each
+        // outside ASCII.
+        for taint in [
+            'é',
+            'ß',
+            '\u{4E2D}',
+            '\u{0663}',
+            '\u{00B2}',
+            '\u{0301}',
+            '\u{20AC}',
+            '\u{1F600}',
+        ] {
+            for text in [
+                format!("mimi://a.example/r/club{taint}"),
+                format!("join mimi://a.example/r/club{taint} today"),
+                format!("mimi://a.example/r/club{taint}house"),
+                format!("mimi://a.example/r/club.{taint}"),
+                format!("<mimi://a.example/r/club{taint}>"),
+            ] {
+                assert_eq!(one(&text), Vec::<String>::new(), "{text:?}");
+            }
+            // The scan goes on past the dropped candidate.
+            let text = format!("mimi://a.example/r/club{taint} {ENGINEERING}");
+            assert_eq!(one(&text), vec![ENGINEERING.to_owned()], "{text:?}");
+        }
+        // A non-ASCII punctuation mark is not in the end set either, so a
+        // URI in curly quotes is dropped. The cost of the rule, kept as
+        // decision mimid-1wgh.329 records it.
+        assert_eq!(
+            one(&format!("\u{201C}{CLUBHOUSE}\u{201D}")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_uri_ending_cleanly_before_a_non_ascii_character_is_kept() {
+        let club = "mimi://a.example/r/club";
+        // Whitespace, delimiters, bidi and zero-width characters and other
+        // controls end it, even with a non-ASCII letter right after.
+        for end in [
+            " ",
+            "\u{3000}",
+            "<",
+            ">",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            "\"",
+            "'",
+            "`",
+            "\u{202E}",
+            "\u{2067}",
+            "\u{200E}",
+            "\u{200B}",
+            "\u{2060}",
+            "\u{FEFF}",
+            "\u{00AD}",
+            "\u{E0001}",
+            "\0",
+            "\u{85}",
+        ] {
+            let text = format!("{club}{end}\u{e9}t\u{e9}");
+            assert_eq!(one(&text), vec![club.to_owned()], "{text:?}");
+        }
+        // Trailing punctuation is stripped once something ends it; run
+        // straight into a non-ASCII letter it is still part of the
+        // candidate, which is dropped.
+        for punct in [".", ",", ";", ":", "!", "?", "?!."] {
+            for after in ["", " \u{e9}t\u{e9}", "\n", ")", "\u{200B}\u{e9}"] {
+                let text = format!("{club}{punct}{after}");
+                assert_eq!(one(&text), vec![club.to_owned()], "{text:?}");
+            }
+            let text = format!("{club}{punct}\u{e9}t\u{e9}");
+            assert_eq!(one(&text), Vec::<String>::new(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn percent_encoded_non_ascii_is_a_room() {
+        // RFC 3986 §2.1: what a URI holds of a non-ASCII character is its
+        // UTF-8 octets, percent-encoded; §6.2.2.1: the hex in uppercase.
+        assert_eq!(
+            one("mimi://a.example/r/club%c3%a9 here"),
+            vec!["mimi://a.example/r/club%C3%A9".to_owned()]
+        );
+        assert_eq!(
+            one("mimi://a.example/r/club%C3%A9."),
+            vec!["mimi://a.example/r/club%C3%A9".to_owned()]
+        );
+    }
+
+    #[test]
+    fn an_ascii_character_a_uri_cannot_hold_taints_the_candidate() {
+        // `|`, `^` and `\` are not in RFC 3986's grammar and not in the
+        // end set: the candidate runs through them and is not a URI.
+        for c in ['|', '^', '\\'] {
+            for text in [
+                format!("mimi://a.example/r/club{c}"),
+                format!("mimi://a.example/r/club{c} today"),
+            ] {
+                assert_eq!(one(&text), Vec::<String>::new(), "{text:?}");
+            }
         }
     }
 
