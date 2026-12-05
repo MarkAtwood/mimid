@@ -3,13 +3,15 @@
   "title": "jmap-chat: directed invitations with consent",
   "description": "draft-atwood-jmap-chat-00 §Chat/set addMembers, §ChatMember, §ChatInvite, §Join Approval. addMembers adds without consent and ChatInvite is a code, not an invitation to a named person. Add an optional 'invited' membership state the invitee accepts or declines, so Matrix invites/knocks and XMPP mediated invitations (XEP-0045) map; §Join Approval pending already covers the knock half.\n\nFrom mimid-1wgh.280 (jmap-chat 'will it fit' reading against Slack/Discord, Matrix, XMPP), ranked change 8. Writes to jmap-chat-spec need Mark's OK.",
   "notes": "Mark 2026-12-04: APPROVED (A): optional 'invited' membership state the invitee accepts or declines (Matrix invites, XEP-0045 mediated invitations, MIMI invites); knock stays §Join Approval pending. mimid projects pending MIMI invites as invited Chats. Spec, crate-jmap and mimid writes approved (push needs its own OK).\nSpec written 2026-12-04: jmap-chat-spec commit 84e91a4. ChatMember.membership ('invited'), section Invitations, Chat/set patch key acceptInvitation (true), decline = Chat/set destroy, Message/set create forbidden while invited, memberCount excludes invited; JMAP-CHAT-FED carries no invitation. Remaining: crate-jmap ChatMember.membership and acceptInvitation; mimid projects pending MIMI invites as invited Chats. Not pushed.\ncrate-jmap 2026-12-04: commit 71dcc09b (local, not pushed). ChatMember::membership: Option\u003cMembership\u003e (invited/Other, is_pending); Chat/set acceptInvitation (true only; forbidden unless group with owner invited; refusal via ChatRestrictions::may_update_chat, which now sees the key); Message/set create forbidden while invited. Remaining: mimid projects pending MIMI invites as invited Chats and refuses acceptInvitation in may_update_chat when the hub refuses.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T19:30:52.229051129Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T23:46:15.578652412Z",
+  "updated_at": "2026-12-05T01:13:35.163710096Z",
+  "closed_at": "2026-12-05T01:13:35.163710096Z",
+  "close_reason": "mimid side done (mimid-7n7n.44, commit e9b7825e; decision mimid-1wgh.333): pending invites are invited group Chats; acceptInvitation joins (Store::accept_invite_as) keeping the Chat id; destroy declines; other changes forbidden; IRC unchanged. Test two_accounts.rs invites_are_chats_to_accept_or_destroy.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.298",
