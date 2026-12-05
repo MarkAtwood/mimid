@@ -1086,8 +1086,14 @@ impl Store {
             }
             Event::Sent(message) => {
                 // A queued change the hub took is not undone
-                // (crate::queued).
-                self.state().change_sent(&message.message_id);
+                // (crate::queued). A retraction's record takes the hub's
+                // time.
+                let retracted = self
+                    .state()
+                    .change_sent(&message.message_id, message.accepted_at);
+                if let Some(key) = retracted {
+                    changes.push(Change::MessageChanged(key));
+                }
                 self.store_message(agent, *message, true, prefetched, report, changes)
                     .await;
             }
@@ -2026,8 +2032,8 @@ impl Store {
     /// Keeps `reactions`, those of `received`, on the message of room
     /// `room` that its `inReplyTo` names (mimi-content-10 §5.3), keyed by
     /// the reaction message's `senderMsgId` ([`Reaction::key`]). A
-    /// reaction to a message not stored here is listed in
-    /// `report.skipped`, and one past [`MAX_REACTIONS_PER_MESSAGE`] in
+    /// reaction to a message not stored here, or to one retracted after
+    /// it in hub order, is listed in `report.skipped`, and one past [`MAX_REACTIONS_PER_MESSAGE`] in
     /// `report.problems`.
     fn store_reactions(
         &self,
@@ -2051,6 +2057,26 @@ impl Store {
                 .push(format!("{uri}: a reaction to a message not stored here"));
             return;
         };
+        // A reaction the hub accepted before the retraction of its
+        // message: the retraction dropped it, as it did for the peers,
+        // who read the two in hub order, which `accepted_at` gives within
+        // a room (decisions mimid-1wgh.65, mimid-1wgh.244, mimid-1wgh.347).
+        // This device reads them out of that order when the retraction
+        // is its own, whose answer comes before what the hub delivered
+        // meanwhile (bead mimid-mvq7). One read while the retraction is
+        // still queued is kept: its time is not the hub's yet, and the
+        // hub's refusal of it, read in the same sync, restores the
+        // message (crate::queued).
+        if state.messages.get(&target).is_some_and(|m| {
+            m.deleted
+                .is_some_and(|d| d.for_all && received.accepted_at < d.at)
+        }) && !state.retraction_queued(&target)
+        {
+            report
+                .skipped
+                .push(format!("{uri}: a reaction to a message retracted after it"));
+            return;
+        }
         if received.sender != self.user {
             self.person_for(&mut state, &received.sender, changes);
         }
