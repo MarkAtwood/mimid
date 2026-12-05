@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.10",
+  "title": "irc.rs lusers_until: replace the bounded 200-round-trip retry with a change signal",
+  "description": "Found in mimid-67e0.9's audit: crates/mimid-agent/tests/irc.rs lusers_until retries LUSERS up to 200 round trips until a count matches, a bounded retry loop of the kind mimid-67e0 removes. Wait on the change that moves the count instead.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T21:48:58.562466076Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T21:48:58.562466076Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.10",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-05T21:48:58.65902972Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
