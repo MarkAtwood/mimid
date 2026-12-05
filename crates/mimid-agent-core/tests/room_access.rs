@@ -3,8 +3,11 @@
 //! `base_room_policy.discoverable`, `HostOptions::open_join` gives role 0
 //! `canOpenJoin` with an entry from 0 to the member role (§8.1.1;
 //! decision mimid-1wgh.321), and either is refused with `direct`,
-//! `self_room`, `call` and `open` (decision mimid-1wgh.320), and
-//! `open_join` with the caller's own `roles` (decision mimid-1wgh.341).
+//! `self_room`, `call` and `open` (decision mimid-1wgh.320). With the
+//! caller's own `roles`, `open_join` gives their role 0 `canOpenJoin` if
+//! it has an entry from 0 to a non-zero role, by the rule
+//! `Agent::set_room_access` opens a room by, and is refused otherwise
+//! (decision mimid-1wgh.341, reading (c); bead mimid-7n7n.41.19).
 //!
 //! Oracles: the fixtures in tests/fixtures/room_access, hand-encoded from
 //! the TLS presentation language of room-policy-04 §3 and §5 (see their
@@ -17,7 +20,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{ALICE, device, group_context_components, hex_fixture, server};
+use common::{ALICE, BOB, device, group_context_components, hex_fixture, server};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::tls_codec::{Deserialize, Serialize};
 use mimi_room_policy::{
@@ -161,8 +164,8 @@ async fn each_flag_alone_sets_only_itself() {
     }
 }
 
-/// decisions mimid-1wgh.320 and mimid-1wgh.341: each refused
-/// combination fails before anything is hosted, and names the reason.
+/// decision mimid-1wgh.320: each refused combination fails before
+/// anything is hosted, and names the reason.
 #[tokio::test]
 async fn contradictory_options_are_refused_before_anything_is_hosted() {
     let dir = tempfile::tempdir().unwrap();
@@ -201,17 +204,175 @@ async fn contradictory_options_are_refused_before_anything_is_hosted() {
         }
     }
 
-    let own_roles = HostOptions {
-        open_join: true,
-        roles: Some(RoleData {
-            roles: vec![open_join_role_zero()],
-        }),
-        ..HostOptions::named("own roles")
-    };
-    assert!(matches!(
-        alice.host_room(&own_roles).await,
-        Err(AgentError::Invalid(why)) if why.contains("role 0")
-    ));
-
     assert_eq!(alice.rooms().len(), rooms, "nothing was hosted");
+}
+
+/// The caller's own roles (`common::roles_without_add_own_client`, whose
+/// member role 2 and admin role 3 the creator and the participants it
+/// adds need), the admin given `canChangeRoleDefinitions` so it may open
+/// the room later (room-policy-04 §8.6), with a role "guest", index 4,
+/// that may send, receive and leave, and with `zero` as role 0 if given.
+fn caller_roles(zero: Option<Role>) -> RoleData {
+    let mut roles = common::roles_without_add_own_client();
+    for role in &mut roles.roles {
+        if role.role_index == 3 {
+            role.role_capabilities
+                .push(Capability::CAN_CHANGE_ROLE_DEFINITIONS);
+        }
+    }
+    roles.roles.push(Role {
+        role_index: 4,
+        role_name: "guest".to_owned(),
+        role_description: String::new(),
+        role_capabilities: vec![
+            Capability::CAN_REMOVE_SELF,
+            Capability::CAN_SEND_MESSAGE,
+            Capability::CAN_RECEIVE_MESSAGE,
+        ],
+        minimum_participants_constraint: 0,
+        maximum_participants_constraint: None,
+        minimum_active_participants_constraint: 0,
+        maximum_active_participants_constraint: None,
+        authorized_role_changes: vec![SingleSourceRoleChangeTargets {
+            from_role_index: 4,
+            target_role_indexes: vec![0],
+        }],
+    });
+    roles.roles.extend(zero);
+    roles
+}
+
+/// A role 0 named "outsider" with no capability and one entry from 0, to
+/// `targets`.
+fn outsider(targets: &[u32]) -> Role {
+    Role {
+        role_index: 0,
+        role_name: "outsider".to_owned(),
+        role_description: String::new(),
+        role_capabilities: vec![],
+        minimum_participants_constraint: 0,
+        maximum_participants_constraint: None,
+        minimum_active_participants_constraint: 0,
+        maximum_active_participants_constraint: None,
+        authorized_role_changes: vec![SingleSourceRoleChangeTargets {
+            from_role_index: 0,
+            target_role_indexes: targets.to_vec(),
+        }],
+    }
+}
+
+fn open_join_with(roles: RoleData) -> HostOptions {
+    HostOptions {
+        open_join: true,
+        roles: Some(roles),
+        ..HostOptions::named("own roles")
+    }
+}
+
+/// decision mimid-1wgh.341, reading (c): the caller's role 0 says what
+/// an open joiner becomes, here the guest role 4, and open join adds
+/// `canOpenJoin` to it and changes nothing else. The hub accepts the
+/// room, and bob, who was never invited, joins it by external Commit
+/// into role 4.
+#[tokio::test]
+async fn caller_roles_with_an_entry_from_zero_open_into_their_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+
+    let room = alice
+        .host_room(&open_join_with(caller_roles(Some(outsider(&[4])))))
+        .await
+        .unwrap();
+    let components = hub_components(&server, &room).await;
+    let roles = RoleData::tls_deserialize_exact(&components[&ROLES_LIST][..]).unwrap();
+    let mut expected = outsider(&[4]);
+    expected.role_capabilities = vec![Capability::CAN_OPEN_JOIN];
+    assert_eq!(roles, caller_roles(Some(expected)));
+    assert_eq!(alice.open_join_targets(&room).unwrap(), [4]);
+
+    bob.join_open(&room).await.unwrap();
+    let summary = server.hub.room_summaries(Some(&room)).await.remove(0);
+    let participants: Vec<(String, u32)> = summary
+        .participants
+        .unwrap()
+        .into_iter()
+        .map(|(user, role)| (String::from_utf8(user).unwrap(), role))
+        .collect();
+    assert!(
+        participants.contains(&(BOB.to_owned(), 4)),
+        "{participants:?}"
+    );
+}
+
+/// decision mimid-1wgh.341, reading (c): caller roles that declare no
+/// role for an open joiner are refused, naming the missing entry, and
+/// nothing is hosted: without a role 0, with a role 0 that has no entry
+/// from 0, and with one whose entry from 0 names only role 0.
+#[tokio::test]
+async fn caller_roles_without_an_entry_from_zero_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    alice.host_room(&HostOptions::named("first")).await.unwrap();
+    let rooms = alice.rooms().len();
+
+    let mut no_entry = outsider(&[]);
+    no_entry.authorized_role_changes.clear();
+    for roles in [
+        caller_roles(None),
+        caller_roles(Some(no_entry)),
+        caller_roles(Some(outsider(&[0]))),
+    ] {
+        let refused = alice.host_room(&open_join_with(roles.clone())).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(AgentError::Invalid(why))
+                    if why.contains("role 0 has no entry from role 0 to a non-zero role")
+            ),
+            "{roles:?}: {refused:?}"
+        );
+    }
+    assert_eq!(alice.rooms().len(), rooms, "nothing was hosted");
+}
+
+/// decision mimid-1wgh.341: creation and change apply one rule. For the
+/// same roles, a room hosted open to join and a room hosted closed and
+/// then opened with `Agent::set_room_access` end with the same
+/// `roles_list` octets at the hub, both for the default roles and for
+/// the caller's own with an entry from 0.
+#[tokio::test]
+async fn creation_and_change_open_the_same_roles_alike() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+
+    for roles in [None, Some(caller_roles(Some(outsider(&[4]))))] {
+        let opened_at_creation = alice
+            .host_room(&HostOptions {
+                open_join: true,
+                roles: roles.clone(),
+                ..HostOptions::named("at creation")
+            })
+            .await
+            .unwrap();
+        let opened_later = alice
+            .host_room(&HostOptions {
+                roles: roles.clone(),
+                ..HostOptions::named("later")
+            })
+            .await
+            .unwrap();
+        alice
+            .set_room_access(&opened_later, None, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(
+            hub_components(&server, &opened_at_creation).await[&ROLES_LIST],
+            hub_components(&server, &opened_later).await[&ROLES_LIST],
+            "{roles:?}"
+        );
+    }
 }

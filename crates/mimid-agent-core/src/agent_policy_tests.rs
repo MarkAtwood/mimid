@@ -33,8 +33,8 @@ use mimid_server::hub::policy::{
 };
 
 use super::{
-    ADMIN_ROLE, ROLE, closed, default_base_policy, default_roles, open_join_role, open_join_roles,
-    opened, participant_list, room_metadata, self_base_policy, self_roles,
+    ADMIN_ROLE, ROLE, closed, default_base_policy, default_roles, open_join_role, opened,
+    participant_list, room_metadata, self_base_policy, self_roles,
 };
 
 const ALICE: &[u8] = b"mimi://a.example/u/alice";
@@ -576,14 +576,15 @@ fn roles_update(roles: &RoleData) -> ProposalKind {
     }
 }
 
-/// Decision mimid-1wgh.326: opening the default roles gives exactly the
-/// roles `HostOptions::open_join` hosts with, and closing them gives the
-/// default roles back; opening an open room and closing a closed one
-/// change nothing.
+/// Decisions mimid-1wgh.321 and mimid-1wgh.326: opening the default
+/// roles puts `open_join_role` first and leaves the default roles after
+/// it unchanged, and closing them gives the default roles back; opening
+/// an open room and closing a closed one change nothing.
 #[test]
 fn opening_and_closing_the_default_roles_round_trip() {
     let open = opened(&default_roles()).unwrap().unwrap();
-    assert_eq!(open, open_join_roles());
+    assert_eq!(open.roles[0], open_join_role());
+    assert_eq!(open.roles[1..], default_roles().roles[..]);
     open.validate(false).unwrap();
     assert_eq!(closed(&open), Some(default_roles()));
     assert_eq!(opened(&open), Ok(None));
@@ -639,6 +640,20 @@ fn opening_and_closing_other_roles() {
     let mut no_zero = roles;
     no_zero.roles.pop();
     assert!(opened(&no_zero).unwrap_err().contains("role 0"));
+
+    // Decision mimid-1wgh.341: an entry from 0 that names only role 0
+    // declares no role a joiner would take, even in the default roles,
+    // which gain the built-in entry only when role 0 has none.
+    let mut to_zero = default_roles();
+    let mut zero_only = open_join_role();
+    zero_only.role_capabilities.clear();
+    zero_only.authorized_role_changes[0].target_role_indexes = vec![0];
+    to_zero.roles.push(zero_only);
+    assert!(
+        opened(&to_zero)
+            .unwrap_err()
+            .contains("role 0 has no entry from role 0 to a non-zero role")
+    );
 
     let mut bare = default_roles();
     let mut bare_zero = open_join_role();

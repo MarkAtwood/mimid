@@ -220,17 +220,22 @@ pub struct HostOptions {
     /// Not with `open`, which has no `base_room_policy` to say it in, nor
     /// with `direct`, `self_room` or `call` (decision mimid-1wgh.320).
     pub discoverable: bool,
-    /// An open-join room: the default roles gain a role 0 entry holding
-    /// `canOpenJoin` only, with an `authorized_role_changes` entry from 0
-    /// to the member role (2), so any user not in the participant list
-    /// may add themselves as a member by external Commit (room-policy-04
-    /// §8.1.1; decision mimid-1wgh.321). Whether the room is listed
-    /// anywhere is not changed by this: that is
+    /// An open-join room: role 0 holds `canOpenJoin`, so any user not in
+    /// the participant list may add themselves by external Commit
+    /// (room-policy-04 §8.1.1), into the role the room's own
+    /// `authorized_role_changes` entry from 0 on role 0 names. The rule
+    /// is the one [`Agent::set_room_access`] opens a room by (decision
+    /// mimid-1wgh.341, reading (c)). The default roles carry that entry
+    /// built in: they gain a role 0 holding `canOpenJoin` only, with an
+    /// entry from 0 to the member role (2) (decision mimid-1wgh.321).
+    /// With [`HostOptions::roles`], their role 0 gains `canOpenJoin` if it
+    /// has an entry from 0 to a non-zero role, and the room is refused
+    /// otherwise, since no member role is guessed. Whether the room is
+    /// listed anywhere is not changed by this: that is
     /// [`HostOptions::discoverable`].
     ///
     /// Not with `open`, `direct`, `self_room` or `call` (decision
-    /// mimid-1wgh.320), nor with `roles`, which would say role 0 itself
-    /// (decision mimid-1wgh.341).
+    /// mimid-1wgh.320).
     pub open_join: bool,
 }
 
@@ -2065,10 +2070,13 @@ impl Agent {
     /// nothing else, since §3 makes a `roles_list` update in a Commit
     /// with any participant list change invalid (decision mimid-1wgh.326).
     ///
-    /// Opening gives role 0 `canOpenJoin` and, if it has none, an
-    /// `authorized_role_changes` entry from 0 to the member role (2), the
-    /// role 0 of [`HostOptions::open_join`] (decision mimid-1wgh.321);
-    /// closing takes away both, and role 0 too when nothing else is left
+    /// Opening gives role 0 `canOpenJoin` by the rule
+    /// [`HostOptions::open_join`] hosts with (decision mimid-1wgh.341,
+    /// reading (c)): a user who joins takes the role of the room's own
+    /// `authorized_role_changes` entry from 0 on role 0, and only this
+    /// agent's default roles gain that entry, from 0 to the member role
+    /// (2), when they have none (decision mimid-1wgh.321); closing takes
+    /// away both, and role 0 too when nothing else is left
     /// in it, so a closed room's roles are what they were before it was
     /// opened. Members who joined while the room was open stay (decision
     /// mimid-1wgh.327). A flag that already has the value asked for is
@@ -2087,9 +2095,10 @@ impl Agent {
     /// flag is given, for a self room, a one-to-one room or a call
     /// (decision mimid-1wgh.320), for a room without the component the
     /// change is in (an open room has neither), and for opening a room
-    /// whose role 0 has no entry from role 0 and whose other roles are not
-    /// this agent's default roles, where no target role is known (decision
-    /// mimid-1wgh.326); [`AgentError::NotPermitted`] naming the missing
+    /// whose role 0 has no entry from role 0 to a non-zero role, unless
+    /// the other roles are this agent's default roles and role 0 has no
+    /// entry from role 0 at all (decisions mimid-1wgh.326,
+    /// mimid-1wgh.341); [`AgentError::NotPermitted`] naming the missing
     /// capability, with nothing sent; [`AgentError::Refused`] if the hub
     /// refuses; [`AgentError::UpdateQueued`] if the Commit is queued; and
     /// the errors of building it.
@@ -2461,15 +2470,6 @@ impl Agent {
                 "{refusal}; it cannot be {word}"
             )));
         }
-        // decision mimid-1wgh.341: roles of the caller's own say role 0
-        // themselves.
-        if options.open_join && options.roles.is_some() {
-            return Err(AgentError::Invalid(
-                "a room given its own roles says role 0 in them; open_join adds it only to the \
-                 default roles"
-                    .to_owned(),
-            ));
-        }
         if options.call && options.parent.is_none() {
             return Err(AgentError::Invalid(
                 "a call's room is a parent-dependent room; it needs a parent".to_owned(),
@@ -2503,6 +2503,25 @@ impl Agent {
                 )));
             }
         }
+        // The roles_list of a room with a room policy. Open join is
+        // given by the rule set_room_access opens a room by, so creation
+        // and change cannot differ (decision mimid-1wgh.341, reading
+        // (c)); open_join is refused above for the rooms that take
+        // direct_roles or no roles_list.
+        let roles_list = options.roles.clone().unwrap_or_else(|| {
+            if options.direct {
+                direct_roles()
+            } else {
+                default_roles()
+            }
+        });
+        let roles_list = if options.open_join {
+            opened(&roles_list)
+                .map_err(|why| AgentError::Invalid(format!("an open-join room: {why}")))?
+                .unwrap_or(roles_list)
+        } else {
+            roles_list
+        };
         if !self.state.signature_key_bound {
             self.publish_key_packages(1).await?;
         }
@@ -2559,18 +2578,7 @@ impl Agent {
                     PARTICIPANT_LIST,
                     participant_list(&self.me, if options.direct { ROLE } else { ADMIN_ROLE })?,
                 ),
-                (
-                    ROLES_LIST,
-                    encode(&options.roles.clone().unwrap_or_else(|| {
-                        if options.direct {
-                            direct_roles()
-                        } else if options.open_join {
-                            open_join_roles()
-                        } else {
-                            default_roles()
-                        }
-                    }))?,
-                ),
+                (ROLES_LIST, encode(&roles_list)?),
                 (BASE_ROOM_POLICY, encode(&base_policy(options)?)?),
             ]
         };
@@ -7649,16 +7657,23 @@ fn is_default_roles(roles: &RoleData) -> bool {
         .eq(default_roles().roles.iter())
 }
 
-/// `roles` opened to join ([`Agent::set_room_access`]; decision
-/// mimid-1wgh.326): role 0 given `canOpenJoin` and, without one, an entry
-/// from 0 to the member role [`ROLE`]; roles without a role 0 get
-/// [`open_join_role`] first, where [`HostOptions::open_join`] puts it.
+/// `roles` opened to join, by the one rule [`Agent::set_room_access`]
+/// and [`HostOptions::open_join`] both apply (decisions mimid-1wgh.326,
+/// mimid-1wgh.341 reading (c)): role 0 is given `canOpenJoin`, and what a
+/// user who joins becomes is the room's own `authorized_role_changes`
+/// entry from 0 on role 0, as [`crate::lookup::open_join_target`] reads
+/// it, never a role guessed here. The one exception is this agent's own
+/// [`default_roles`], which carry the entry from 0 to the member role
+/// [`ROLE`] built in: given them, a role 0 without an entry from 0 gains
+/// that entry, and roles without a role 0 get [`open_join_role`] first.
 /// `None` if role 0 holds `canOpenJoin` already.
 ///
 /// # Errors
 ///
-/// Why not, in English, when role 0 has no entry from 0 and the other
-/// roles are not [`default_roles`], so the member role is not known.
+/// Why not, in English, naming the missing entry: role 0 has no entry
+/// from 0 to a non-zero role, and either the roles are not
+/// [`default_roles`] or role 0 has an entry from 0 that names no
+/// non-zero role.
 fn opened(roles: &RoleData) -> Result<Option<RoleData>, String> {
     if holds_open_join(roles) {
         return Ok(None);
@@ -7668,24 +7683,33 @@ fn opened(roles: &RoleData) -> Result<Option<RoleData>, String> {
         .roles
         .iter()
         .position(|role| role.role_index == NO_ROLE_INDEX);
-    let has_entry = zero.is_some_and(|at| {
+    let declared = crate::lookup::open_join_targets(&roles)
+        .iter()
+        .any(|target| *target != NO_ROLE_INDEX);
+    let any_entry = zero.is_some_and(|at| {
         roles.roles[at]
             .authorized_role_changes
             .iter()
             .any(|change| change.from_role_index == NO_ROLE_INDEX)
     });
-    if !has_entry && !is_default_roles(&roles) {
+    if !declared && any_entry {
         return Err(
-            "role 0 has no entry from role 0 and the roles are not this agent's, so the role \
-             a user who joins would take is not known"
+            "role 0 has no entry from role 0 to a non-zero role: its entry from role 0 names \
+             no role a user who joins would take"
                 .to_owned(),
         );
+    }
+    if !declared && !is_default_roles(&roles) {
+        return Err("role 0 has no entry from role 0 to a non-zero role in its \
+             authorized_role_changes, and the roles are not this agent's default ones, so the \
+             role a user who joins would take is not known"
+            .to_owned());
     }
     match zero {
         Some(at) => {
             let zero = &mut roles.roles[at];
             zero.role_capabilities.push(Capability::CAN_OPEN_JOIN);
-            if !has_entry {
+            if !declared {
                 zero.authorized_role_changes
                     .push(SingleSourceRoleChangeTargets {
                         from_role_index: NO_ROLE_INDEX,
@@ -7723,14 +7747,6 @@ fn closed(roles: &RoleData) -> Option<RoleData> {
         *role != bare
     });
     Some(roles)
-}
-
-/// The roles of an open-join room ([`HostOptions::open_join`]):
-/// [`open_join_role`] first, then [`default_roles`] unchanged.
-fn open_join_roles() -> RoleData {
-    let mut roles = default_roles();
-    roles.roles.insert(0, open_join_role());
-    roles
 }
 
 /// The base_room_policy a hosted room starts with: open membership,
