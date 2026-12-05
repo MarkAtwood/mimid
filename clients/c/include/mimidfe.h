@@ -37,9 +37,11 @@
  * Record images (Records, Changed, results) are not typed here: they are
  * maps read by key (decision mimid-1wgh.261). Members a reader does not
  * know are skipped. A record whose image does not fit in a frame comes as
- * its stub instead, in Records and in Changed: its type, key, size and
- * room, no image (decision mimid-1wgh.275 item 4; mfe_stub_entry). A
- * front end shows it as too large to show, never as nothing.
+ * its stub instead, in Records, in Changed and in a History page: its
+ * type, key, size and room, no image (decision mimid-1wgh.275 item 4;
+ * decision mimid-1wgh.346; mfe_stub_entry). A front end shows it as too
+ * large to show, never as nothing. An action's result leaves it out: its
+ * Changed carries the stub.
  *
  * Not thread-safe: use one mfe_conn from one thread.
  */
@@ -338,7 +340,8 @@ typedef enum mfe_msg_type {
  *              whose `number` is in map), record (or NULL), stub (or
  *              NULL; never with record), read with mfe_stub_entry
  * TOO_OLD      id
- * ANSWER       id, result (or NULL), the shape §4.4 gives per request
+ * ANSWER       id, result (or NULL), the shape §4.4 gives per request;
+ *              a History page read with mfe_history_page
  * ERROR        has_id/id, code, text (or NULL)
  * CREDENTIAL_REVOKED  credential
  * FRONT_END_HELLO     v
@@ -399,10 +402,22 @@ typedef struct mfe_record_stub {
     const mfe_value *room;  /* text: the room it belongs to, or NULL */
 } mfe_record_stub;
 
-/* Reads a stub: an entry of a Records message's `records`, or a Changed
- * message's `stub`. Returns false if `entry` is not one; *stub (if not
- * NULL) points into entry, which must outlive it. */
+/* Reads a stub: an entry of a Records message's `records`, a Changed
+ * message's `stub`, or an entry of a History page's `messages`. Returns
+ * false if `entry` is not one; *stub (if not NULL) points into entry,
+ * which must outlive it. */
 bool mfe_stub_entry(const mfe_value *entry, mfe_record_stub *stub);
+
+/* Reads the result of an Answer to History (request_op MFE_OP_HISTORY):
+ * {messages, more}, checked as strictly as the Rust decoder checks it
+ * (mimid-frontend's HistoryPage), with the same refusals. *messages (if
+ * not NULL) is its array, oldest first, pointing into result: each entry
+ * a message's image, or, if mfe_stub_entry reads it, the stub of a
+ * message too large for a frame (decision mimid-1wgh.346). *more (if not
+ * NULL) says whether there are more beyond the page. MFE_OK, MFE_EPROTO
+ * (err, if not NULL, says why) or MFE_EINVAL for a NULL result. */
+int mfe_history_page(const mfe_value *result, const mfe_value **messages,
+                     bool *more, mfe_decode_error *err);
 
 /* The image's top-level `key`, if it is text: the record's key. */
 const mfe_value *mfe_record_key(const mfe_value *image);

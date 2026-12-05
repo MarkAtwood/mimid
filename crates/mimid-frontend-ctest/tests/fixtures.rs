@@ -33,6 +33,7 @@ fn read(dir: &Path, name: &str) -> Vec<u8> {
 const STEP1: &[(&str, End)] = &[
     ("agent-hello", End::Agent),
     ("answer-action-queued", End::Agent),
+    ("answer-history-stub", End::Agent),
     ("answer-scram-challenge", End::Agent),
     ("answer-unknown-member", End::Agent),
     ("blob-put", End::FrontEnd),
@@ -173,6 +174,25 @@ fn a_records_frame_with_a_stub_is_read_alike() {
         "{said}"
     );
     assert!(said.contains("record Room {\"key\": \"R1\"}\n"), "{said}");
+}
+
+/// A History page holding an image and a stub (step 1's
+/// answer-history-stub.hex; decision mimid-1wgh.346): the C library's
+/// `mfe_history_page` reads it as the Rust `HistoryPage` does, the stub
+/// through `mfe_stub_entry`. The fixture's decoding and re-encoding by
+/// both is in the step 1 test above.
+#[test]
+fn a_history_page_with_a_stub_is_read_alike() {
+    let bytes = read(&step1_dir(), "answer-history-stub");
+    let said = mimid_frontend_ctest::rust_history_says(&bytes);
+    assert_eq!(
+        said,
+        "messages 2\n\
+         message {\"key\": \"M1\", \"room\": \"R1\", \"text\": \"hi\"}\n\
+         stub Message key \"M2\" size 1048577 room \"R1\"\n\
+         more true\n"
+    );
+    mimid_frontend_ctest::agree_history(&[("answer-history-stub", bytes)]);
 }
 
 /// The C library builds `case`, framed.

@@ -105,13 +105,13 @@
 //! - No `Account` record is sent: mimid-agent-store's projection has
 //!   none, and the user's URI is in `AgentHello`.
 //! - A record whose image does not fit in one frame, or that is no image
-//!   (a float), is sent as its stub in `Load` and in its `Changed`
-//!   ([`mimid_frontend::RecordStub`]: type, key, size and room, no
-//!   image), and logged as `frontend_record_too_large` (decision
-//!   mimid-1wgh.275 item 4; decision mimid-1wgh.330). An answer's
-//!   record and a `History` page hold images only, so there such a
-//!   record is left out, and logged the same way; its `Changed` carries
-//!   the stub.
+//!   (a float), is sent as its stub in `Load`, in its `Changed` and in a
+//!   `History` page ([`mimid_frontend::RecordStub`]: type, key, size and
+//!   room, no image), and logged as `frontend_record_too_large`
+//!   (decision mimid-1wgh.275 item 4; decisions mimid-1wgh.330,
+//!   mimid-1wgh.346). An answer's record holds an image only, so there
+//!   such a record is left out, and logged the same way; its `Changed`
+//!   carries the stub.
 //! - `BlobGet` reads the whole blob for each chunk, and a `BlobPut` is
 //!   held in memory until its last chunk, at most
 //!   [`crate::MAX_SIZE_UPLOAD`] octets in [`crate::MAX_CONCURRENT_UPLOAD`]

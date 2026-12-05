@@ -70,8 +70,11 @@
 //!   which request gets which. Decoding an `Answer` does not need the
 //!   request it answers.
 //! - A record whose image does not fit in [`MAX_FRAME_LEN`] with its
-//!   frame cannot be sent; the agent sends its [`RecordStub`], and the
-//!   front end never sees its content.
+//!   frame cannot be sent; the agent sends its [`RecordStub`] in
+//!   `Records`, in `Changed` and in a History page
+//!   ([`result::HistoryEntry`]), and the front end never sees its
+//!   content. An action's [`result::ActionResult`] leaves it out: its
+//!   `Changed` carries the stub (decision mimid-1wgh.346 item 3).
 //! - `Send` carries no mimi-content-10 §4.3 extensions besides those the
 //!   store adds itself (`SendOptions::extensions` in mimid-agent-store):
 //!   no front end out of process needs one yet.

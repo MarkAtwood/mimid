@@ -1,0 +1,45 @@
+; Answer = {"t": "Answer", "id": 9,
+;           "result": {"messages": [{"key": "M1", "room": "R1",
+;                                    "text": "hi"},
+;                                   {"type": "Message", "key": "M2",
+;                                    "tooLarge": true, "size": 1048577,
+;                                    "room": "R1"}],
+;                      "more": true}}
+; A History page (HistoryPage, note §4.4) holding a message's image and,
+; after it, the stub of a message too large for a frame (decision
+; mimid-1wgh.275 item 4; decision mimid-1wgh.346): an entry with
+; "tooLarge" is a stub. The image holds stand-in members, as records.hex
+; does. 1048577 is MAX_FRAME_LEN + 1, past any frame.
+; Keys: t, id, result; result: more, messages; image: key, room, text;
+; stub: key, room, size, type, tooLarge ("r" < "s" < "t" bytewise).
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+66 41 6e 73 77 65 72                ; "Answer"
+62 69 64                            ; "id"
+09                                  ; 9
+66 72 65 73 75 6c 74                ; "result"
+a2                                  ; map, 2 pairs
+64 6d 6f 72 65                      ; "more"
+f5                                  ; true
+68                                  ; text, 8 bytes
+6d 65 73 73 61 67 65 73             ; "messages"
+82                                  ; array, 2 items
+a3                                  ; map, 3 pairs (the image)
+63 6b 65 79                         ; "key"
+62 4d 31                            ; "M1"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+64 74 65 78 74                      ; "text"
+62 68 69                            ; "hi"
+a5                                  ; map, 5 pairs (the stub)
+63 6b 65 79                         ; "key"
+62 4d 32                            ; "M2"
+64 72 6f 6f 6d                      ; "room"
+62 52 31                            ; "R1"
+64 73 69 7a 65                      ; "size"
+1a 00 10 00 01                      ; 1048577 (uint32, 0x00100001)
+64 74 79 70 65                      ; "type"
+67 4d 65 73 73 61 67 65             ; "Message" (7)
+68                                  ; text, 8 bytes
+74 6f 6f 4c 61 72 67 65             ; "tooLarge"
+f5                                  ; true

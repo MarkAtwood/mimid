@@ -13,6 +13,8 @@
  *   ulid <ms> <hex20>      a key
  *   conn                   a scripted conversation (see cmd_conn below)
  *   batch                  many bodies, each decoded as decode does
+ *   history                many Answer bodies as batch takes them, each
+ *                          result read with mfe_history_page
  *
  * Not part of the library: it prints secrets (a hello's credential is in
  * its dump), which is what a test of the bytes needs.
@@ -298,6 +300,72 @@ static int cmd_batch(void)
             free(again);
             mfe_message_free(m);
         }
+        printf("end\n");
+    }
+    free(in);
+    return 0;
+}
+
+/* Each body (batch's input) an Answer to History: its result read with
+ * mfe_history_page, each message as an image or, through mfe_stub_entry,
+ * a stub; or the refusal; then a line "end". */
+static void history_one(const uint8_t *body, size_t n)
+{
+    mfe_message *m;
+    mfe_decode_error e;
+    const mfe_value *messages, *c;
+    bool more;
+    int rc = mfe_decode_agent(body, n, &m, &e);
+    if (rc == MFE_EPROTO) {
+        print_error(&e);
+        return;
+    }
+    if (rc != MFE_OK) {
+        printf("failed %s\n", mfe_strerror(rc));
+        return;
+    }
+    if (m->type != MFE_MSG_ANSWER || !m->result) {
+        printf("not an Answer with a result\n");
+        mfe_message_free(m);
+        return;
+    }
+    rc = mfe_history_page(m->result, &messages, &more, &e);
+    /* Twice: reading a result leaves it as it was. */
+    if (rc == MFE_OK)
+        rc = mfe_history_page(m->result, &messages, &more, &e);
+    if (rc == MFE_EPROTO) {
+        print_error(&e);
+    } else if (rc != MFE_OK) {
+        printf("failed %s\n", mfe_strerror(rc));
+    } else {
+        printf("messages %llu\n", (unsigned long long)messages->n);
+        for (c = messages->first; c; c = c->next) {
+            if (dump_stub(c))
+                continue;
+            printf("message ");
+            diag(c);
+            printf("\n");
+        }
+        printf("more %s\n", more ? "true" : "false");
+    }
+    mfe_message_free(m);
+}
+
+static int cmd_history(void)
+{
+    size_t len, at = 0;
+    uint8_t *in = read_all(&len);
+    while (at < len) {
+        size_t n;
+        if (len - at < 5)
+            return 1;
+        n = ((size_t)in[at + 1] << 24) | ((size_t)in[at + 2] << 16) |
+            ((size_t)in[at + 3] << 8) | (size_t)in[at + 4];
+        at += 5;
+        if (n > len - at)
+            return 1;
+        history_one(in + at, n);
+        at += n;
         printf("end\n");
     }
     free(in);
@@ -677,6 +745,8 @@ int main(int argc, char **argv)
         return cmd_conn();
     if (argc >= 2 && strcmp(argv[1], "batch") == 0)
         return cmd_batch();
-    fprintf(stderr, "usage: mfe-tool limits|decode|frames|build|ulid|conn\n");
+    if (argc >= 2 && strcmp(argv[1], "history") == 0)
+        return cmd_history();
+    fprintf(stderr, "usage: mfe-tool limits|decode|frames|build|ulid|conn|batch|history\n");
     return 2;
 }

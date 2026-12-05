@@ -931,6 +931,76 @@ bool mfe_stub_entry(const mfe_value *entry, mfe_record_stub *stub)
     return true;
 }
 
+/* ---- Results (result.rs) ---------------------------------------------- */
+
+/* Marks every key of `map` unread again, so that a result can be read
+ * more than once: the message decoder never reads a result's members. */
+static void untake(mfe_value *map)
+{
+    mfe_value *k;
+    for (k = map->first; k; k = k->next->next)
+        k->flags &= ~MFE_F_TAKEN;
+}
+
+/* result.rs HistoryPage::from_payload: `messages`, each a record image or
+ * (a map with `tooLarge`) a stub (HistoryEntry::read; decision
+ * mimid-1wgh.346), then `more`. */
+static int history_page(fields *f, mfe_value **messages, mfe_value **more)
+{
+    mfe_value *c;
+    int rc, i;
+    if ((rc = req(f, "messages", MFE_ARRAY, messages)) != MFE_OK)
+        return rc;
+    for (c = (*messages)->first; c; c = c->next) {
+        if (c->type == MFE_MAP)
+            untake(c);
+        if (c->type == MFE_MAP && has(c, "tooLarge")) {
+            fields s;
+            rc = of(f->err, "messages", c, &s);
+            if (rc == MFE_OK)
+                rc = enum_of(&s, "type", RECORD_NAMES, RECORD_COUNT, &i);
+            if (rc == MFE_OK)
+                rc = stub_rest(&s);
+            untake(c);
+        } else {
+            rc = record_image(f->err, c);
+        }
+        if (rc != MFE_OK)
+            return rc;
+    }
+    return req(f, "more", MFE_BOOL, more);
+}
+
+int mfe_history_page(const mfe_value *result, const mfe_value **messages,
+                     bool *more, mfe_decode_error *err)
+{
+    mfe_decode_error scratch;
+    /* The nodes are the library's own, from a decoded message or the
+     * builder; reading marks keys read, and the marks are cleared again
+     * before this returns. */
+    mfe_value *map = (mfe_value *)result, *m = NULL, *b = NULL;
+    fields f;
+    int rc;
+    if (!err)
+        err = &scratch;
+    memset(err, 0, sizeof *err);
+    if (!result)
+        return MFE_EINVAL;
+    rc = of(err, "result", map, &f);
+    if (rc == MFE_OK) {
+        untake(map);
+        rc = history_page(&f, &m, &b);
+        untake(map);
+    }
+    if (rc != MFE_OK)
+        return rc;
+    if (messages)
+        *messages = m;
+    if (more)
+        *more = b->n != 0;
+    return MFE_OK;
+}
+
 const mfe_value *mfe_record_key(const mfe_value *image)
 {
     const mfe_value *k = mfe_get(image, "key");

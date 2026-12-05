@@ -4,8 +4,8 @@
 
 use mimid_frontend::cbor::Value;
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryPage, Link,
-    Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
+    HistoryPage, Link, Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, BodyType, Change, Changed, CredentialRevoked, Direction,
@@ -450,7 +450,11 @@ fn round<T: AnswerResult + PartialEq + std::fmt::Debug>(value: T) {
 #[test]
 fn every_result_round_trips() {
     round(HistoryPage {
-        messages: vec![image("M")],
+        messages: vec![
+            HistoryEntry::Message(image("M")),
+            HistoryEntry::Stub(stub("M2", Some("R"))),
+            HistoryEntry::Stub(stub("M3", None)),
+        ],
         more: true,
         extra: Vec::new(),
     });

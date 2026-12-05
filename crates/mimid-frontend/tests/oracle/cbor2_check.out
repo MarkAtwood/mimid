@@ -2,6 +2,8 @@ agent-hello.hex: ok
   {'t': 'AgentHello', 'v': 1, 'boot': h'000102030405060708090a0b0c0d0e0f', 'user': 'mimi://a.example/u/alice'}
 answer-action-queued.hex: ok
   {'t': 'Answer', 'id': 8, 'result': {'outcome': 'queued'}}
+answer-history-stub.hex: ok
+  {'t': 'Answer', 'id': 9, 'result': {'more': true, 'messages': [{'key': 'M1', 'room': 'R1', 'text': 'hi'}, {'key': 'M2', 'room': 'R1', 'size': 1048577, 'type': 'Message', 'tooLarge': true}]}}
 answer-scram-challenge.hex: ok
   {'t': 'Answer', 'id': 12, 'result': {'session': 1, 'serverFirst': h'723d61626378797a2c733d414141412c693d34303936'}}
 answer-unknown-member.hex: ok

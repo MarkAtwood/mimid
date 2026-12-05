@@ -3,7 +3,9 @@
 //! A fixture to be refused is required to be refused, with its reason.
 
 use mimid_frontend::cbor::Value;
-use mimid_frontend::result::{ActionResult, AnswerResult, Outcome, ScramChallenge};
+use mimid_frontend::result::{
+    ActionResult, AnswerResult, HistoryEntry, HistoryPage, Outcome, ScramChallenge,
+};
 use mimid_frontend::{
     AgentHello, AgentMessage, Answer, Change, Changed, CredentialRevoked, DecodeError, Direction,
     ErrorCode, ErrorMessage, FrontEndHello, FrontEndMessage, Loaded, MessageExpiry, Op,
@@ -378,6 +380,46 @@ fn answers() {
             extra: Vec::new(),
         }),
     );
+}
+
+/// A History page holding an image and the stub of a message too large
+/// for a frame (decision mimid-1wgh.346): read as the page written out
+/// here, and written back byte for byte.
+#[test]
+fn a_history_page_with_a_stub() {
+    let page = HistoryPage {
+        messages: vec![
+            HistoryEntry::Message(image(&[
+                ("key", text("M1")),
+                ("room", text("R1")),
+                ("text", text("hi")),
+            ])),
+            HistoryEntry::Stub(RecordStub {
+                record_type: RecordType::Message,
+                key: "M2".to_owned(),
+                size: 1_048_577,
+                room: Some("R1".to_owned()),
+                extra: Vec::new(),
+            }),
+        ],
+        more: true,
+        extra: Vec::new(),
+    };
+    let bytes = fixture("answer-history-stub.hex");
+    let message = AgentMessage::decode(&bytes).unwrap();
+    assert_eq!(message.encode(), bytes, "the Answer re-encoded");
+    let AgentMessage::Answer(answer) = message else {
+        panic!("not an Answer");
+    };
+    assert_eq!((answer.id, answer.extra.len()), (9, 0));
+    let decoded = HistoryPage::from_payload(answer.result.unwrap()).unwrap();
+    assert_eq!(decoded, page);
+    let again = AgentMessage::Answer(Answer {
+        id: 9,
+        result: Some(decoded.to_payload()),
+        extra: Vec::new(),
+    });
+    assert_eq!(again.encode(), bytes, "the page re-encoded");
 }
 
 /// A member version 1 does not name is kept and written back.
