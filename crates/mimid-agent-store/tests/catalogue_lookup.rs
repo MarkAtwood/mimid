@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use mimid_agent_core::{Agent, AgentConfig, HostOptions};
+use mimid_agent_core::{Agent, AgentConfig, AgentError, HostOptions};
 use mimid_agent_store::catalogue::{CatalogueEntry, NewSighting};
 use mimid_agent_store::record::{
     DetailsRecord, DetailsSource, LookupRefusal, RoomFacts, SightingKind,
@@ -446,6 +446,136 @@ async fn bob_looks_up_rooms_he_typed() {
         .unwrap();
     assert_eq!(rows, [typed]);
     drop(database);
+    drop(bob);
+
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    assert_eq!(bob.catalogue(), held, "loaded as saved");
+}
+
+/// alice's open-join room that is not discoverable, which no sync
+/// records in bob's catalogue for being in it (§3.1), so only the join
+/// can record it.
+async fn hidden_open_room(alice: &mut Agent, name: &str) -> String {
+    alice
+        .host_room(&HostOptions {
+            discoverable: false,
+            open_join: true,
+            ..HostOptions::named(name)
+        })
+        .await
+        .unwrap()
+}
+
+/// bob joins `room`, never met, with the Room/update of the external
+/// Commit failing on the way: the join ends `UpdateQueued` and records
+/// nothing, and the Commit waits in the outbox.
+async fn join_queued(bob: &Store, room: &str) {
+    bob.provider().fail_next_request(OpKind::Update);
+    let queued = bob.join_catalogue_room(room).await;
+    assert!(
+        matches!(
+            &queued,
+            Err(ActionError::Agent(AgentError::UpdateQueued { .. }))
+        ),
+        "{queued:?}"
+    );
+    assert_eq!(bob.catalogue_room(room), None, "nothing recorded yet");
+    assert!(bob.agent().lock().await.epoch(room).is_err());
+}
+
+/// A join left queued (bead mimid-7n7n.41.20): bob joins alice's open
+/// room, not discoverable, that he never met, and its external Commit
+/// waits in the outbox. The next sync sends it again, the hub accepts
+/// it, and the room is recorded with one `Requested` sighting, as a join
+/// accepted at once records it (decision mimid-1wgh.339 item 3); later
+/// syncs add none.
+#[tokio::test]
+async fn a_queued_join_records_the_room_when_it_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    let hidden = hidden_open_room(&mut alice, "Hidden house").await;
+    bob.sync().await.unwrap();
+
+    join_queued(&bob, &hidden).await;
+    let report = bob.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(bob.agent().lock().await.epoch(&hidden).is_ok(), "joined");
+    let entry = bob.catalogue_room(&hidden).expect("recorded");
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    assert!(entry.joined);
+    assert_eq!(
+        entry.details.map(|d| d.source),
+        Some(DetailsSource::Member),
+        "the room record's facts; a join is not a look-up"
+    );
+
+    bob.sync().await.unwrap();
+    assert_eq!(
+        kinds(&bob.catalogue_room(&hidden).unwrap()),
+        [SightingKind::Requested],
+        "no second sighting"
+    );
+}
+
+/// A join left queued that the hub refuses when it is sent again: alice
+/// changes the room's subject first, so bob's external Commit is of an
+/// epoch past. The sync reports the refusal, bob is not in the room, and
+/// nothing is recorded (decision mimid-1wgh.339 item 3, as Mark adjusted
+/// it).
+#[tokio::test]
+async fn a_queued_join_refused_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    let hidden = hidden_open_room(&mut alice, "Moving house").await;
+    bob.sync().await.unwrap();
+
+    join_queued(&bob, &hidden).await;
+    alice.set_room_subject(&hidden, "moved on").await.unwrap();
+    let report = bob.sync().await.unwrap();
+    assert!(
+        report.problems.iter().any(|p| p.starts_with(&hidden)),
+        "{:?}",
+        report.problems
+    );
+    assert!(bob.agent().lock().await.epoch(&hidden).is_err());
+    assert_eq!(bob.catalogue_room(&hidden), None, "nothing recorded");
+    assert!(bob.catalogue().is_empty());
+}
+
+/// A join left queued, then a restart before the next sync: the outbox
+/// entry keeps that the user asked for the join, so the sync after the
+/// restart records the room as before, and a second restart loads the
+/// one `Requested` sighting saved.
+#[tokio::test]
+async fn a_queued_join_accepted_after_a_restart_records_the_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    let hidden = hidden_open_room(&mut alice, "Restart house").await;
+    bob.sync().await.unwrap();
+
+    join_queued(&bob, &hidden).await;
+    bob.save().await.unwrap();
+    drop(bob);
+
+    let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);
+    bob.open_database().unwrap();
+    assert_eq!(bob.catalogue_room(&hidden), None);
+    let report = bob.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(bob.agent().lock().await.epoch(&hidden).is_ok(), "joined");
+    let entry = bob.catalogue_room(&hidden).expect("recorded");
+    assert_eq!(kinds(&entry), [SightingKind::Requested]);
+    let held = bob.catalogue();
     drop(bob);
 
     let bob = Store::new(agent(&server, BOB, dir.path()).await, InvitePolicy::Any);

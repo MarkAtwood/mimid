@@ -872,6 +872,18 @@ pub enum Event {
         /// The room URI.
         room: String,
     },
+    /// The hub accepted the external Commit of an [`Agent::join_open`]:
+    /// the room the user asked to join is joined (bead
+    /// mimid-7n7n.41.20; INVENTED, NOT FROM SPEC). Follows the join's
+    /// [`Event::MembersChanged`]. Reported whether the call saw the
+    /// answer or a later [`Agent::receive`] did, after the call ended
+    /// [`AgentError::UpdateQueued`] or the agent stopped; the outbox entry
+    /// keeps that the join was requested, so a restart in between does
+    /// not lose it. A refused join reports nothing of this kind.
+    JoinOpenAccepted {
+        /// The room URI.
+        room: String,
+    },
     /// draft-atwood-mls-didwebvh-credential-01 §Reference Identifiers: a
     /// leaf in a room presents another SCID for a contact than the one
     /// pinned for it, or a BasicCredential for a contact pinned to an SCID
@@ -3412,7 +3424,7 @@ impl Agent {
                 FetchFailure::Refused(_, e) => (e, NotJoined::Skip),
                 FetchFailure::Invalid(e) => (e, NotJoined::Never),
             })?;
-        self.join_opened(room, opened, invited, JoinAs::OwnClient { rejoin })
+        self.join_opened(room, opened, invited, JoinAs::OwnClient { rejoin }, false)
             .await
     }
 
@@ -3435,9 +3447,9 @@ impl Agent {
     /// `canOpenJoin`, is refused before any Commit is made (item 2). The
     /// Commit goes through the outbox as every external Commit does, and
     /// the room is joined when the hub accepts it: [`Event::MembersChanged`]
-    /// follows, the provider binds a Chat for the room, and the next
-    /// [`Agent::join_own_rooms`] marks it accepted so the user's other
-    /// devices join it too.
+    /// and then [`Event::JoinOpenAccepted`] follow, the provider binds a
+    /// Chat for the room, and the next [`Agent::join_own_rooms`] marks it
+    /// accepted so the user's other devices join it too.
     ///
     /// No confirmation is asked (decision mimid-1wgh.317): the call is the
     /// user's request. Every member sees the user arrive, the hub records
@@ -3510,7 +3522,7 @@ impl Agent {
         };
         let invited = self.invited_groups();
         let joined = self
-            .join_opened(room, opened, &invited, join_as)
+            .join_opened(room, opened, &invited, join_as, true)
             .await
             .map_err(|(error, _)| error);
         match &joined {
@@ -3551,7 +3563,9 @@ impl Agent {
 
     /// The external Commit of [`Agent::join_external`] and
     /// [`Agent::join_open`], from the answer `opened` to their GroupInfo
-    /// request: made, kept in the outbox and sent. The error comes with
+    /// request: made, kept in the outbox and sent. `requested` is for
+    /// [`Agent::join_open`]: the outbox entry says so, and its acceptance
+    /// is reported with [`Event::JoinOpenAccepted`]. The error comes with
     /// what it means for the room.
     async fn join_opened(
         &mut self,
@@ -3559,6 +3573,7 @@ impl Agent {
         opened: Opened,
         invited: &std::collections::BTreeSet<Vec<u8>>,
         join_as: JoinAs,
+        requested: bool,
     ) -> Result<(), (AgentError, NotJoined)> {
         let later = |e: AgentError| (e, NotJoined::Later);
         let never = |e: AgentError| (e, NotJoined::Never);
@@ -3635,6 +3650,7 @@ impl Agent {
                 let request = commit_request(&joined.commit_bundle, tree.as_deref())?;
                 let finish = outbox::Finish::Join {
                     group_id: hex::encode(joined.member.group_id()),
+                    requested,
                 };
                 agent.queue_update(room, outbox::Kind::ExternalCommit, &request, Some(&finish))
             })
@@ -6347,8 +6363,19 @@ impl Agent {
                     }
                 }
             }
-            (outbox::Kind::ExternalCommit, Some(outbox::Finish::Join { group_id })) => {
+            (
+                outbox::Kind::ExternalCommit,
+                Some(outbox::Finish::Join {
+                    group_id,
+                    requested,
+                }),
+            ) => {
                 self.joined_externally(room, group_id)?;
+                if *requested {
+                    self.deliver(vec![Event::JoinOpenAccepted {
+                        room: room.to_owned(),
+                    }]);
+                }
             }
             // A credential Update proposal: nothing more to record.
             (outbox::Kind::Proposals, _) => {}
@@ -6374,7 +6401,7 @@ impl Agent {
                     let _ = member.clear_pending_commit(&self.identity);
                 }
             }
-            (outbox::Kind::ExternalCommit, Some(outbox::Finish::Join { group_id })) => {
+            (outbox::Kind::ExternalCommit, Some(outbox::Finish::Join { group_id, .. })) => {
                 if let Ok(id) = hex::decode(group_id)
                     && let Ok(member) = Member::load(&self.identity, &id)
                 {

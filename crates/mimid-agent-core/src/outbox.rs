@@ -93,6 +93,13 @@ pub(crate) enum Finish {
     Join {
         /// The MLS group ID, hex.
         group_id: String,
+        /// The join is the user's request of the room
+        /// ([`crate::Agent::join_open`]), so its acceptance is reported
+        /// with [`crate::Event::JoinOpenAccepted`] (bead
+        /// mimid-7n7n.41.20). Absent, and false, in entries of every other
+        /// external join and in those written before it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        requested: bool,
     },
 }
 
@@ -238,6 +245,33 @@ mod tests {
 
     /// Entries of every kind come back as written, oldest first, and a
     /// removed one is gone.
+    /// A join's `finish` text, written by hand: an entry written before
+    /// bead mimid-7n7n.41.20 has no `requested` and reads as false, and
+    /// each form encodes back to the same text.
+    #[test]
+    fn join_finish_text() {
+        let before = r#"{"finish":"join","group_id":"00ff"}"#;
+        let read: Finish = serde_json::from_str(before).unwrap();
+        assert_eq!(
+            read,
+            Finish::Join {
+                group_id: "00ff".to_owned(),
+                requested: false,
+            }
+        );
+        assert_eq!(to_text(&read).unwrap(), before);
+        let requested = r#"{"finish":"join","group_id":"00ff","requested":true}"#;
+        let read: Finish = serde_json::from_str(requested).unwrap();
+        assert_eq!(
+            read,
+            Finish::Join {
+                group_id: "00ff".to_owned(),
+                requested: true,
+            }
+        );
+        assert_eq!(to_text(&read).unwrap(), requested);
+    }
+
     #[test]
     fn entries_come_back_in_order_until_removed() {
         let connection = Connection::open_in_memory().unwrap();
@@ -275,6 +309,7 @@ mod tests {
         .unwrap();
         let join = Finish::Join {
             group_id: "00ff".to_owned(),
+            requested: false,
         };
         let fourth = insert(
             &connection,
