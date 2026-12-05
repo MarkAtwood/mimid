@@ -658,7 +658,7 @@ impl AgentChat {
             .into_iter()
             .zip(&changed)
             .map(|(user, (_, role))| {
-                let role = if *role == ChatMemberRole::Admin {
+                let role = if role.has_admin_authority() {
                     Role::Admin
                 } else {
                     Role::Member
