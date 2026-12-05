@@ -444,6 +444,32 @@ static mfe_value *build(const char *name, uint64_t *id)
         r = mfe_request_new(MFE_OP_SERVICE);
         CHECK(mfe_put_text(r, "text", text, sizeof text - 1));
         *id = 15;
+    } else if (strcmp(name, "create-room-access") == 0) {
+        r = mfe_request_new(MFE_OP_CREATE_ROOM);
+        CHECK(mfe_put_bool(r, "discoverable", true));
+        CHECK(mfe_put_bool(r, "openJoin", true));
+        CHECK(mfe_put_value(r, "invite", mfe_array_new()));
+        CHECK(mfe_put_textz(r, "name", "club"));
+        CHECK(mfe_put_textz(r, "key", "R5"));
+        *id = 20;
+    } else if (strcmp(name, "lookup-room") == 0) {
+        r = mfe_request_new(MFE_OP_LOOKUP_ROOM);
+        CHECK(mfe_put_bool(r, "again", true));
+        CHECK(mfe_put_textz(r, "uri", "mimi://b.example/r/club"));
+        *id = 21;
+    } else if (strcmp(name, "join-catalogue-room") == 0) {
+        r = mfe_request_new(MFE_OP_JOIN_CATALOGUE_ROOM);
+        CHECK(mfe_put_textz(r, "uri", "mimi://b.example/r/club"));
+        *id = 22;
+    } else if (strcmp(name, "forget-catalogue-room") == 0) {
+        r = mfe_request_new(MFE_OP_FORGET_CATALOGUE_ROOM);
+        CHECK(mfe_put_textz(r, "uri", "mimi://b.example/r/club"));
+        *id = 23;
+    } else if (strcmp(name, "set-room-access") == 0) {
+        r = mfe_request_new(MFE_OP_SET_ROOM_ACCESS);
+        CHECK(mfe_put_bool(r, "discoverable", false));
+        CHECK(mfe_put_textz(r, "room", "R5"));
+        *id = 24;
     } else if (strcmp(name, "create-room") == 0) {
         static const char *const invite[] = {"mimi://a/u/b", "mimi://a/u/c", NULL};
         r = mfe_request_new(MFE_OP_CREATE_ROOM);

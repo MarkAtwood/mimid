@@ -9,12 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mimid_agent_core::{AbuseType, ReportOutcome};
 use mimid_agent_store::action::{
     ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile, Reported,
-    Role as StoreRole, SendOptions, Topic as StoreTopic,
+    Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
 };
 use mimid_agent_store::api::{
     ApiFuture, Authenticator, BlobAccessError, RemoteError, ScramExchange, StoreApi, TooLarge,
 };
 use mimid_agent_store::blobs::{BlobId, BlobInfo};
+use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::credentials::limits::Limiter;
 use mimid_agent_store::credentials::scram::ScramError;
 use mimid_agent_store::credentials::{CredentialId, Login};
@@ -43,11 +44,6 @@ use crate::{Client, lock};
 
 /// Why `send_call` is refused (decisions mimid-1wgh.286, mimid-1wgh.301).
 const NO_CALL_REQUEST: &str = "a call link has no request over the front-end socket: send it from a client of the agent's own JMAP endpoint";
-
-/// Why `set_room_access` and `join_catalogue_room` are refused: the
-/// front-end protocol has no request for either until the catalogue's
-/// step 12 (bead mimid-7n7n.41.12; docs/design/room-catalogue.md §6.3).
-const NO_CATALOGUE_REQUEST: &str = "a room's access and a join from the room catalogue have no request over the front-end socket yet: the service commands access and join run at the agent";
 
 /// Why `send_message` with extensions is refused.
 const NO_EXTENSIONS: &str =
@@ -276,6 +272,72 @@ impl Client {
         Ok(self.act(op).await?.changed.unwrap_or(false))
     }
 
+    /// `Store::create_room_with` over the socket: a room created with
+    /// `access` (`CreateRoom` with `discoverable` and `openJoin`; decision
+    /// mimid-1wgh.345 item 6).
+    ///
+    /// # Errors
+    ///
+    /// Those of `Store::create_room_with`, and [`RemoteError`].
+    pub async fn create_room_with(
+        &self,
+        key: Key,
+        name: &str,
+        access: RoomAccess,
+        invite: &[String],
+    ) -> Result<Room, ActionError> {
+        let result = self
+            .act(Op::CreateRoom {
+                key,
+                name: name.to_owned(),
+                invite: invite.to_vec(),
+                discoverable: access.discoverable.then_some(true),
+                open_join: access.open_join.then_some(true),
+            })
+            .await?;
+        let room: Room = record(result.record.as_ref(), "Room")?;
+        self.adopt(Typed::Room(room.clone()));
+        Ok(room)
+    }
+
+    /// `Store::lookup_room` over the socket (`LookupRoom`): the room's
+    /// catalogue record as the look-up left it, put in the mirror if the
+    /// mirror holds none of it yet; one it holds is left for its
+    /// `CatalogueChanged`, as every answer's record is.
+    ///
+    /// # Errors
+    ///
+    /// Those of `Store::lookup_room`, as the agent's text, and
+    /// [`RemoteError`].
+    pub async fn lookup_room(
+        &self,
+        uri: &str,
+        again: bool,
+    ) -> Result<CatalogueRecord, ActionError> {
+        let result = self
+            .act(Op::LookupRoom {
+                uri: uri.to_owned(),
+                again: again.then_some(true),
+            })
+            .await?;
+        let catalogue: CatalogueRecord = record(result.record.as_ref(), "Catalogue")?;
+        self.adopt(Typed::Catalogue(catalogue.clone()));
+        Ok(catalogue)
+    }
+
+    /// `Store::forget_catalogue_room` over the socket
+    /// (`ForgetCatalogueRoom`): whether the catalogue held the room.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoteError`].
+    pub async fn forget_catalogue_room(&self, uri: &str) -> Result<bool, ActionError> {
+        self.changed(Op::ForgetCatalogueRoom {
+            uri: uri.to_owned(),
+        })
+        .await
+    }
+
     async fn blob_chunk(&self, id: &str, offset: u64) -> Result<Option<BlobChunk>, RemoteError> {
         match self
             .request(Op::BlobGet {
@@ -373,6 +435,7 @@ impl StoreApi for Client {
             Kind::Ban => RecordType::Ban,
             Kind::ReadPosition => RecordType::ReadPosition,
             Kind::Invite => RecordType::Invite,
+            Kind::Catalogue => RecordType::Catalogue,
             _ => return None,
         };
         lock(&self.shared.stubs)
@@ -473,6 +536,8 @@ impl StoreApi for Client {
                     key,
                     name: name.to_owned(),
                     invite: invite.to_vec(),
+                    discoverable: None,
+                    open_join: None,
                 })
                 .await?;
             let room: Room = record(result.record.as_ref(), "Room")?;
@@ -551,24 +616,32 @@ impl StoreApi for Client {
 
     fn set_room_access<'a>(
         &'a self,
-        _key: &'a str,
-        _discoverable: Option<bool>,
-        _open_join: Option<bool>,
+        key: &'a str,
+        discoverable: Option<bool>,
+        open_join: Option<bool>,
     ) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {
-        Box::pin(std::future::ready(Err(RemoteError::NotOverTheSocket(
-            NO_CATALOGUE_REQUEST,
-        )
-        .into())))
+        Box::pin(self.outcome(Op::SetRoomAccess {
+            room: key.to_owned(),
+            discoverable,
+            open_join,
+        }))
     }
 
     fn join_catalogue_room<'a>(
         &'a self,
-        _uri: &'a str,
+        uri: &'a str,
     ) -> ApiFuture<'a, Result<String, ActionError>> {
-        Box::pin(std::future::ready(Err(RemoteError::NotOverTheSocket(
-            NO_CATALOGUE_REQUEST,
-        )
-        .into())))
+        Box::pin(async move {
+            let result = self
+                .act(Op::JoinCatalogueRoom {
+                    uri: uri.to_owned(),
+                })
+                .await?;
+            match result.value.map(Payload::into_value) {
+                Some(Value::Text(room)) => Ok(room),
+                _ => Err(bad("JoinCatalogueRoom's answer carries no room").into()),
+            }
+        })
     }
 
     fn leave<'a>(&'a self, key: &'a str) -> ApiFuture<'a, Result<StoreOutcome, ActionError>> {

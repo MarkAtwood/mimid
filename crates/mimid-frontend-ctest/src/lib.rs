@@ -288,7 +288,8 @@ fn change_key(change: &Change) -> Option<&str> {
         | Change::ReadPositionForgotten(k)
         | Change::RoomForgotten { key: k, .. }
         | Change::SystemChatForgotten { key: k, .. }
-        | Change::CallSignal { room: k, .. } => Some(k),
+        | Change::CallSignal { room: k, .. }
+        | Change::CatalogueChanged(k) => Some(k),
         Change::InvitePending(_) | Change::InviteGone(_) => None,
         other => panic!("a change this crate does not know: {other:?}"),
     }

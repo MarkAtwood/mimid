@@ -480,3 +480,155 @@ fn fixtures_survive_framing() {
 fn a_payload_built_by_hand_checks_its_keys() {
     assert!(Payload::new(Value::Map(vec![(Value::Uint(1), Value::Null)])).is_err());
 }
+
+// ---- The catalogue and room access (bead mimid-7n7n.41.12; decision
+// mimid-1wgh.345) ----
+
+const CLUB: &str = "mimi://b.example/r/club";
+
+#[test]
+fn catalogue_requests() {
+    front_end(
+        "create-room-access.hex",
+        request(
+            20,
+            Op::CreateRoom {
+                key: "R5".to_owned(),
+                name: "club".to_owned(),
+                invite: Vec::new(),
+                discoverable: Some(true),
+                open_join: Some(true),
+            },
+        ),
+    );
+    front_end(
+        "lookup-room.hex",
+        request(
+            21,
+            Op::LookupRoom {
+                uri: CLUB.to_owned(),
+                again: Some(true),
+            },
+        ),
+    );
+    front_end(
+        "join-catalogue-room.hex",
+        request(
+            22,
+            Op::JoinCatalogueRoom {
+                uri: CLUB.to_owned(),
+            },
+        ),
+    );
+    front_end(
+        "forget-catalogue-room.hex",
+        request(
+            23,
+            Op::ForgetCatalogueRoom {
+                uri: CLUB.to_owned(),
+            },
+        ),
+    );
+    front_end(
+        "set-room-access.hex",
+        request(
+            24,
+            Op::SetRoomAccess {
+                room: "R5".to_owned(),
+                discoverable: Some(false),
+                open_join: None,
+            },
+        ),
+    );
+}
+
+fn map(pairs: &[(&str, Value)]) -> Value {
+    Value::Map(pairs.iter().map(|(k, v)| (text(k), v.clone())).collect())
+}
+
+/// The room row of the catalogue fixtures, met once at 1700000000.
+fn club_room() -> Value {
+    map(&[
+        ("uri", text(CLUB)),
+        ("lastMet", Value::Uint(1_700_000_000)),
+        ("firstMet", Value::Uint(1_700_000_000)),
+    ])
+}
+
+#[test]
+fn catalogue_records_and_changes() {
+    agent(
+        "records-catalogue.hex",
+        AgentMessage::Records(Records {
+            id: 2,
+            records: vec![RecordEntry::Record(Record {
+                record_type: RecordType::Catalogue,
+                record: image(&[
+                    ("room", club_room()),
+                    (
+                        "sightings",
+                        Value::Array(vec![map(&[
+                            ("at", Value::Uint(1_700_000_000)),
+                            ("id", Value::Uint(3)),
+                            ("uri", text(CLUB)),
+                            ("kind", text("member")),
+                        ])]),
+                    ),
+                ]),
+                extra: Vec::new(),
+            })],
+            extra: Vec::new(),
+        }),
+    );
+    let details = map(&[
+        ("uri", text(CLUB)),
+        ("epoch", Value::Uint(7)),
+        (
+            "record",
+            map(&[
+                ("users", Value::Uint(3)),
+                ("leaves", Value::Uint(4)),
+                ("outcome", text("room")),
+                ("openJoin", Value::Bool(true)),
+                ("roomName", text("Club")),
+                ("roomPolicy", Value::Bool(true)),
+                ("discoverable", Value::Bool(true)),
+            ]),
+        ),
+        ("source", text("fetched")),
+        ("fetchedAt", Value::Uint(1_700_000_200)),
+    ]);
+    let sighting = map(&[
+        ("at", Value::Uint(1_700_000_000)),
+        ("by", text("mimi://b.example/u/bob")),
+        ("id", Value::Uint(0)),
+        ("uri", text(CLUB)),
+        ("kind", text("message")),
+        ("name", text("Club")),
+        ("message", text("M1")),
+    ]);
+    agent(
+        "changed-catalogue.hex",
+        AgentMessage::Changed(Changed {
+            seq: 302,
+            change: Change::CatalogueChanged(CLUB.to_owned()),
+            record: Some(image(&[
+                ("room", club_room()),
+                ("details", details),
+                ("sightings", Value::Array(vec![sighting])),
+            ])),
+            stub: None,
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "changed-catalogue-gone.hex",
+        AgentMessage::Changed(Changed {
+            seq: 303,
+            change: Change::CatalogueChanged(CLUB.to_owned()),
+            record: None,
+            stub: None,
+            extra: Vec::new(),
+        }),
+    );
+}

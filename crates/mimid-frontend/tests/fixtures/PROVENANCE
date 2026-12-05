@@ -29,6 +29,22 @@
 # and printed as hex) are a record's stub in place of its image (decision
 # mimid-1wgh.275 item 4): one with its "room", one without.
 #
+# The catalogue and room access (bead mimid-7n7n.41.12, added
+# 2026-12-05, hand-encoded the same way; decision mimid-1wgh.345):
+#   create-room-access.hex     CreateRoom with discoverable and openJoin;
+#   lookup-room.hex            LookupRoom with again;
+#   join-catalogue-room.hex    JoinCatalogueRoom;
+#   forget-catalogue-room.hex  ForgetCatalogueRoom;
+#   set-room-access.hex        SetRoomAccess, openJoin absent;
+#   records-catalogue.hex      a Catalogue record in Records;
+#   changed-catalogue.hex      CatalogueChanged with its record;
+#   changed-catalogue-gone.hex CatalogueChanged with none.
+# Unlike records.hex, their images are whole records: the JSON form of
+# mimid-agent-store's CatalogueRecord, written from the serde names in
+# its record.rs (CatalogueRoom, Sighting, CatalogueDetails, RoomFacts)
+# and not from its output, so the Rust client's typing of them is tested
+# against the same bytes (crates/mimid-frontend-client/src/mirror.rs).
+#
 # Three files are frames a receiver must refuse, each good CBOR:
 #   records-ext.hex        a record image with its "ext" member;
 #   noncanonical-ping.hex  map keys out of the core deterministic order;
@@ -46,18 +62,25 @@
 #   f2b5edbe0cee83c5ae77b4de6fd5c23524cd4aee70a114213f4ee3f914e988e6  blob-put.hex
 #   f3db287e7fb390a2313110939557ce283c51a391367ec2d4cd7c84f4ed8cb7eb  change-members.hex
 #   7f8c27cf09e17a4a35683f529f53c554c02fb7c230df40b1c5df927971062ff7  changed-call-signal.hex
+#   46e4f0dd5e98a0278c376ed97a9aa6c1464b128e877885b920929ae437183573  changed-catalogue-gone.hex
+#   249a595cf2e15a1f93a6d535d53288255f0e7531d53943bf7d9cf6ea9d3ffca1  changed-catalogue.hex
 #   7fb5b97f88ca26ea50f01c83c2eb7ed4721f71b81a5111242b04df95e3f79f92  changed-message-added.hex
 #   4ab5aac8740392fff772ec829aaa8b7a9d08180e8672cdfa6cca98a9896f58e5  changed-room-forgotten.hex
 #   d22090217d420ddc3778b7645a434cd8f80b7bef1372389bd7d1d9374830ddea  changed-stub.hex
+#   e8885fee1f264826f0a63e5f85531405c878ae9cb3e9315585d333c68021bc44  create-room-access.hex
 #   0a05a11cd5015ecc4b59a1d3c8147860294444fd7290da1fca0974e68262dab7  credential-revoked.hex
 #   3d1210d3e8d09f098a5b074e1302a712cb3035d49af4500da27ac818e3478a05  error-busy.hex
+#   e74533e32000f0baf5584c4f8cf9cc3521358a054235f133a21c54bec559e558  forget-catalogue-room.hex
 #   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
 #   663cf5c04071e13acafe634ae89f6eca603484dde5ec4566b08b885857577e9b  history.hex
+#   5918f89338cb0575f912172bb62b2d1c014772ee357da9b4e7a6e9132d0d1b26  join-catalogue-room.hex
 #   180989fa4d28f6b0daf82e19ac6112b8db4861d90e93745cb5753fba13dca62f  load.hex
 #   5b3a5d9baad61a241d100876f67c009f89ceffd4d67af89e949e57741b86d629  loaded.hex
 #   aba6d103d6efbcd729b76e906ea59b0327caf1ad5289e901d590b4b2918f050f  login.hex
+#   981ccbc6bd660369bb11d20f77719168d3a53150707e638da5ff0ffe281fa732  lookup-room.hex
 #   110c37f2689d6697f67646c71d86b277b4102b8568f91004fe086b74a8e95fe8  noncanonical-ping.hex
 #   0e04d8d01b4c43835cc78113e6a2c5a21084d0d93875dd14116949e2f6cb9fac  ping.hex
+#   f3ec8528ccc426457bbe7a86bff700c774986d9150a8e41fb86a5c288fb7cc4c  records-catalogue.hex
 #   cd9527d8aba2e62e2b43b5989a93f58ab657963ea087ad9596d6c32331c234fc  records-ext.hex
 #   0f5eecdc8bcaff6b4e96e0f5563dcfbab1baaa83152824674d309d0c9cde7816  records-stub.hex
 #   bf52ced9846e529df57e7f64a1faf7d1ac4910a52427a41fecc19d5d1f244480  records.hex
@@ -65,8 +88,9 @@
 #   4a373bc9aad3eddddb39afe24189f2bc7e72b35138330ddc0dfafda14041adfa  scram-start.hex
 #   4e66042881df5a0a21452fdb9e554bd73fcdd459bbb57dd0746e0ef9427b7f08  send.hex
 #   f622b7f957d2492b3b3aaaeb2d01cdf0b44c619600966dd3f2398b563d43c9ee  service-hostile-text.hex
+#   7b038aa84aef2f5469a4553deb8849f1280d41ba5c4b4bf24a3a92113783c209  set-room-access.hex
 #   9bd1c3a56d7caf4dcb8e15cab776e6fa454e0b07fada6f2aa0616992572cd49d  subscribe.hex
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   1fe962e563f94b02aace4e63ca8ee40c220f1a7f7bafa7490f771dc49a7eabd5  oracle/cbor2_check.out
+#   a5f9d03c58a7fc904049a7e5a6aab4ef474ab4f0e2ba0272cd9ee54df8b50847  oracle/cbor2_check.out

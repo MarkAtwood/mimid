@@ -22,7 +22,8 @@ static const char *const OP_NAMES[] = {
     "BlockPerson", "ForgetPerson", "SetReadPosition", "ForgetReadPosition",
     "SetMessageExpiry", "MarkRead", "Allow", "Deny", "Consents", "Devices",
     "ForgetDevice", "AcceptInvite", "DeclineInvite", "StartCall",
-    "SendCallSignal",
+    "SendCallSignal", "LookupRoom", "JoinCatalogueRoom",
+    "ForgetCatalogueRoom", "SetRoomAccess",
 };
 #define OP_COUNT (sizeof OP_NAMES / sizeof OP_NAMES[0])
 
@@ -33,7 +34,7 @@ static const char *const CHANGE_NAMES[] = {
     "CallSignal", "MessageAdded", "MessageChanged", "MessageDeleted",
     "MessageExpired", "BanAdded", "BanChanged", "BanLifted",
     "InvitePending", "InviteGone", "ReadPositionMoved",
-    "ReadPositionForgotten",
+    "ReadPositionForgotten", "CatalogueChanged",
 };
 #define CHANGE_COUNT (sizeof CHANGE_NAMES / sizeof CHANGE_NAMES[0])
 
@@ -46,7 +47,7 @@ static const char *const CODE_NAMES[] = {
 
 static const char *const RECORD_NAMES[] = {
     NULL, "Account", "Room", "Message", "Person", "Client", "Ban",
-    "SystemChat", "ReadPosition", "Invite",
+    "SystemChat", "ReadPosition", "Invite", "Catalogue",
 };
 #define RECORD_COUNT (sizeof RECORD_NAMES / sizeof RECORD_NAMES[0])
 
@@ -278,7 +279,8 @@ static const member S_SCRAM_FINISH[] = {
     M(K_UINT, "session"), MAX(K_BYTES_1_TO, "clientFinal", MFE_MAX_SCRAM_LEN), END};
 static const member S_PEER_IDENTIFY[] = {M(K_TEXT, "addr"), END};
 static const member S_CREATE_ROOM[] = {
-    M(K_KEY, "key"), M(K_TEXT, "name"), M(K_TEXTS, "invite"), END};
+    M(K_KEY, "key"), M(K_TEXT, "name"), M(K_TEXTS, "invite"),
+    M(K_OPT_BOOL, "discoverable"), M(K_OPT_BOOL, "openJoin"), END};
 static const member S_OPEN_DIRECT[] = {M(K_KEY, "key"), M(K_TEXT, "user"), END};
 static const member S_CHANGE_MEMBERS[] = {
     M(K_KEY, "room"), M(K_OPT_TEXTS, "invite"), M(K_OPT_TEXTS, "remove"),
@@ -323,6 +325,10 @@ static const member S_START_CALL[] = {
     M(K_KEY, "key"), M(K_KEY, "parent"), M(K_OPT_TEXTS, "among"), END};
 static const member S_SEND_CALL_SIGNAL[] = {
     M(K_KEY, "room"), ENUM("kind", SIGNAL_KINDS), M(K_TEXT, "sdp"), END};
+static const member S_LOOKUP_ROOM[] = {M(K_TEXT, "uri"), M(K_OPT_BOOL, "again"), END};
+static const member S_URI[] = {M(K_TEXT, "uri"), END};
+static const member S_SET_ROOM_ACCESS[] = {
+    M(K_KEY, "room"), M(K_OPT_BOOL, "discoverable"), M(K_OPT_BOOL, "openJoin"), END};
 
 /* Indexed by mfe_op. */
 static const member *const SPECS[] = {
@@ -339,7 +345,8 @@ static const member *const SPECS[] = {
     S_SET_MESSAGE_EXPIRY, S_MARK_READ, S_USER /* Allow */, S_USER /* Deny */,
     S_NONE /* Consents */, S_NONE /* Devices */, S_FORGET_DEVICE,
     S_NUMBER /* AcceptInvite */, S_NUMBER /* DeclineInvite */, S_START_CALL,
-    S_SEND_CALL_SIGNAL,
+    S_SEND_CALL_SIGNAL, S_LOOKUP_ROOM, S_URI /* JoinCatalogueRoom */,
+    S_URI /* ForgetCatalogueRoom */, S_SET_ROOM_ACCESS,
 };
 
 /* RoleChange::read, OutgoingFile::read, MessageExpiry::read. */
@@ -580,6 +587,7 @@ static int read_change(fields *f, mfe_message *m)
     case MFE_CHANGE_CALL_SIGNAL:
     case MFE_CHANGE_INVITE_PENDING:
     case MFE_CHANGE_INVITE_GONE:
+    case MFE_CHANGE_CATALOGUE_CHANGED:
     case MFE_CHANGE_NONE:
         break;
     default:
@@ -625,6 +633,13 @@ static int read_change(fields *f, mfe_message *m)
     case MFE_CHANGE_INVITE_PENDING:
     case MFE_CHANGE_INVITE_GONE:
         return req(f, "number", MFE_UINT, &v);
+    case MFE_CHANGE_CATALOGUE_CHANGED:
+        /* A room URI, bounded by the frame only (decision
+         * mimid-1wgh.345 item 3). */
+        if ((rc = req(f, "uri", MFE_TEXT, &v)) != MFE_OK)
+            return rc;
+        m->key = v;
+        return MFE_OK;
     default:
         mfe_err_value(f->err, MFE_E_UNKNOWN_VALUE, "change", name->bytes, (size_t)name->n);
         return MFE_EPROTO;

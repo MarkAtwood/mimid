@@ -1024,3 +1024,135 @@ fn a_stubs_hostile_text_and_unknown_members_are_carried() {
     assert_eq!(stub.key, hostile);
     assert_eq!(stub.extra.len(), 1);
 }
+
+// --- The catalogue and room access (decision mimid-1wgh.345) --------------
+
+/// SetRoomAccess names a room by key, so its key limit holds; its flags
+/// are booleans or absent; the catalogue requests need their `uri`.
+#[test]
+fn catalogue_requests_keep_their_rules() {
+    let at = "k".repeat(MAX_KEY_LEN);
+    let past = "k".repeat(MAX_KEY_LEN + 1);
+    assert!(FrontEndMessage::decode(&request("SetRoomAccess", &[("room", text(&at))])).is_ok());
+    assert_eq!(
+        front_end_error(&request("SetRoomAccess", &[("room", text(&past))])),
+        DecodeError::BadLength {
+            member: "room",
+            max: MAX_KEY_LEN
+        }
+    );
+    for (t, flag) in [
+        ("SetRoomAccess", "openJoin"),
+        ("SetRoomAccess", "discoverable"),
+        ("CreateRoom", "openJoin"),
+        ("CreateRoom", "discoverable"),
+    ] {
+        let bytes = request(
+            t,
+            &[
+                ("room", text("R")),
+                ("key", text("K")),
+                ("name", text("n")),
+                ("invite", Value::Array(Vec::new())),
+                (flag, Value::Uint(1)),
+            ],
+        );
+        assert_eq!(front_end_error(&bytes), DecodeError::WrongType(flag), "{t}");
+    }
+    assert_eq!(
+        front_end_error(&request("LookupRoom", &[("again", Value::Null)])),
+        DecodeError::MissingMember("uri")
+    );
+    assert_eq!(
+        front_end_error(&request(
+            "LookupRoom",
+            &[("uri", text("mimi://b/r/x")), ("again", Value::Null)]
+        )),
+        DecodeError::WrongType("again")
+    );
+    for t in ["JoinCatalogueRoom", "ForgetCatalogueRoom"] {
+        assert_eq!(
+            front_end_error(&request(t, &[("uri", Value::Bytes(b"x".to_vec()))])),
+            DecodeError::WrongType("uri"),
+            "{t}"
+        );
+    }
+}
+
+/// A room URI is text bounded by the frame only, as every URI member is,
+/// and its hostile characters are carried: what is a room URI is the
+/// agent's to say (`scan::room_uri`), not the codec's. An unknown member
+/// of a catalogue request round-trips.
+#[test]
+fn catalogue_uris_are_data_and_unknown_members_are_kept() {
+    let hostile = format!(
+        "mimi://b.example/r/\u{0}\u{202e}\u{200b}{}",
+        "x".repeat(4096)
+    );
+    for t in ["LookupRoom", "JoinCatalogueRoom", "ForgetCatalogueRoom"] {
+        let bytes = request(
+            t,
+            &[
+                ("uri", text(&hostile)),
+                ("later", Value::Map(vec![(text("a"), Value::Null)])),
+            ],
+        );
+        let message = FrontEndMessage::decode(&bytes).unwrap();
+        assert_eq!(message.encode(), bytes, "{t}");
+        let FrontEndMessage::Request(Request { op, extra, .. }) = message else {
+            panic!("not a request");
+        };
+        assert_eq!(extra.len(), 1, "{t}");
+        let uri = match op {
+            Op::LookupRoom { uri, .. }
+            | Op::JoinCatalogueRoom { uri }
+            | Op::ForgetCatalogueRoom { uri } => uri,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(uri, hostile);
+    }
+    let changed = body(&[
+        ("t", text("Changed")),
+        ("seq", Value::Uint(1)),
+        ("change", text("CatalogueChanged")),
+        ("uri", text(&hostile)),
+        ("zz", Value::Uint(7)),
+    ]);
+    let message = AgentMessage::decode(&changed).unwrap();
+    assert_eq!(message.encode(), changed);
+}
+
+/// CatalogueChanged names its room by `uri`, not `key`: a `key` alone is
+/// no CatalogueChanged, and a `uri` that is not text is refused.
+#[test]
+fn catalogue_changed_needs_its_uri() {
+    let with = |pairs: &[(&str, Value)]| {
+        let mut all = vec![
+            ("t", text("Changed")),
+            ("seq", Value::Uint(1)),
+            ("change", text("CatalogueChanged")),
+        ];
+        all.extend(pairs.iter().cloned());
+        body(&all)
+    };
+    assert_eq!(
+        agent_error(&with(&[("key", text("mimi://b/r/x"))])),
+        DecodeError::MissingMember("uri")
+    );
+    assert_eq!(
+        agent_error(&with(&[("uri", Value::Uint(1))])),
+        DecodeError::WrongType("uri")
+    );
+    // A stub of a Catalogue record keeps a stub's key limit.
+    let stub = stub_with(&[
+        ("type", text("Catalogue")),
+        ("key", text(&"k".repeat(MAX_KEY_LEN + 1))),
+    ]);
+    assert_eq!(
+        agent_error(&records_of(without(stub, "room"))),
+        DecodeError::BadLength {
+            member: "key",
+            max: MAX_KEY_LEN
+        }
+    );
+}

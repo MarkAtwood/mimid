@@ -93,6 +93,37 @@ pub const MAX_CATALOGUE_NAME: usize = 255;
 /// FROM SPEC: decision mimid-1wgh.331.
 pub const MAX_CATALOGUE_TARGET_ROLES: usize = 16;
 
+/// One catalogue room's rows as one record: what the front-end protocol
+/// carries of it, as a `Catalogue` record whose image is this form's JSON
+/// (docs/design/room-catalogue.md §6.3; decision mimid-1wgh.345 item 2),
+/// and what a front end outside the process puts in its own
+/// [`Catalogue`] ([`Catalogue::put`]).
+///
+/// Unlike [`CatalogueEntry`] it does not say whether the user is in the
+/// room: that follows from the Room records, which the front end holds as
+/// well ([`crate::State::catalogue_entries`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CatalogueRecord {
+    /// The room row.
+    pub room: CatalogueRoom,
+    /// Its sightings, earliest first.
+    pub sightings: Vec<Sighting>,
+    /// Its details row, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<CatalogueDetails>,
+}
+
+impl From<CatalogueEntry> for CatalogueRecord {
+    fn from(entry: CatalogueEntry) -> Self {
+        Self {
+            room: entry.room,
+            sightings: entry.sightings,
+            details: entry.details,
+        }
+    }
+}
+
 /// A sighting to add ([`Catalogue::add_sighting`]): a [`Sighting`]
 /// without its row id.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +384,53 @@ impl Catalogue {
     pub fn forget(&mut self, uri: &str) -> Option<String> {
         let uri = scan::room_uri(uri)?;
         self.entries.remove(&uri).map(|_| uri)
+    }
+
+    /// Puts `record`'s rows in place of those its room holds, as they
+    /// came from the agent: what a front end outside the process does with
+    /// a `Catalogue` record (decision mimid-1wgh.345). The rows are
+    /// checked as a load checks the database's rows, and the
+    /// room's front-end extensions held are kept, since the agent sends
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong, as text, for rows that break a rule or a bound, or
+    /// a room that would be one past [`MAX_CATALOGUE_ROOMS`]; nothing is
+    /// then changed.
+    pub fn put(&mut self, record: CatalogueRecord) -> Result<(), String> {
+        let uri = record.room.uri.clone();
+        if !self.entries.contains_key(&uri) && self.entries.len() >= MAX_CATALOGUE_ROOMS {
+            return Err(format!("more than {MAX_CATALOGUE_ROOMS} catalogue rooms"));
+        }
+        let one = Self::from_rows(
+            vec![record.room],
+            record.sightings,
+            record.details.into_iter().collect(),
+        )?;
+        let Some(mut entry) = one.entries.into_values().next() else {
+            return Err(format!("catalogue room {uri:?} was not read"));
+        };
+        if let Some(held) = self.entries.get(&uri) {
+            entry.room.ext = held.room.ext.clone();
+        }
+        self.next_id = self.next_id.max(one.next_id);
+        self.entries.insert(uri, entry);
+        Ok(())
+    }
+
+    /// Room `uri`'s rows as one record, its front-end extensions left
+    /// out: what the agent sends a front end outside the process.
+    #[must_use]
+    pub fn record(&self, uri: &str) -> Option<CatalogueRecord> {
+        self.entries.get(uri).map(|e| CatalogueRecord {
+            room: CatalogueRoom {
+                ext: BTreeMap::new(),
+                ..e.room.clone()
+            },
+            sightings: e.sightings.clone(),
+            details: e.details.clone(),
+        })
     }
 
     /// Sets front end `frontend`'s extension of room `uri`; returns

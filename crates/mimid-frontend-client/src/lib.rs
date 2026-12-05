@@ -90,6 +90,13 @@
 //!   may bring it a little later than the answer.
 //! - `Load`, every reload, and a removal in a batch of changes rebuild the
 //!   mirror's indexes over every record.
+//! - The room catalogue comes as `Catalogue` records into the state's
+//!   catalogue (decision mimid-1wgh.345), checked by the catalogue's own
+//!   rules (`Catalogue::put`): one that breaks them is left out and
+//!   logged. A look-up, a forgotten catalogue room and a room created
+//!   with its access, which `StoreApi` does not carry, are
+//!   [`Client::lookup_room`], [`Client::forget_catalogue_room`] and
+//!   [`Client::create_room_with`].
 //! - A record the agent sent only as a stub, too large for a frame
 //!   (decision mimid-1wgh.275 item 4), is in neither the state nor a
 //!   history page;

@@ -1,0 +1,51 @@
+; Records = {"t": "Records", "id": 2,
+;   "records": [{"type": "Catalogue",
+;                "record": {"room": {"uri": "mimi://b.example/r/club",
+;                                    "lastMet": 1700000000,
+;                                    "firstMet": 1700000000},
+;                           "sightings": [{"at": 1700000000, "id": 3,
+;                                          "uri": "mimi://b.example/r/club",
+;                                          "kind": "member"}]}}]}
+; A catalogue room of a room the user is in, met as a member: no details
+; row, so no "details"; no "by", "message" or "name" in its sighting
+; (record.rs Sighting skips each when absent).
+; Keys: frame t, id, records; entry type, record; record room, sightings;
+; room uri, lastMet, firstMet; sighting at, id, uri, kind.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+67 52 65 63 6f 72 64 73             ; "Records" (7)
+62 69 64                            ; "id"
+02                                  ; 2
+67 72 65 63 6f 72 64 73             ; "records" (7)
+81                                  ; array, 1 item
+a2                                  ; map, 2 pairs
+64 74 79 70 65                      ;   "type"
+69                                  ;   text, 9 bytes
+43 61 74 61 6c 6f 67 75 65          ;   "Catalogue"
+66 72 65 63 6f 72 64                ;   "record"
+a2                                  ;   map, 2 pairs
+64 72 6f 6f 6d                      ;     "room"
+a3                                  ;     map, 3 pairs
+63 75 72 69                         ;       "uri"
+77                                  ;       text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ;       "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;       "b.example"
+2f 72 2f 63 6c 75 62                ;       "/r/club"
+67 6c 61 73 74 4d 65 74             ;       "lastMet" (7)
+1a 65 53 f1 00                      ;       1700000000 (0x6553f100)
+68 66 69 72 73 74 4d 65 74          ;       "firstMet" (8)
+1a 65 53 f1 00                      ;       1700000000
+69 73 69 67 68 74 69 6e 67 73       ;     "sightings" (9)
+81                                  ;     array, 1 item
+a4                                  ;     map, 4 pairs
+62 61 74                            ;       "at"
+1a 65 53 f1 00                      ;       1700000000
+62 69 64                            ;       "id"
+03                                  ;       3
+63 75 72 69                         ;       "uri"
+77                                  ;       text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ;       "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;       "b.example"
+2f 72 2f 63 6c 75 62                ;       "/r/club"
+64 6b 69 6e 64                      ;       "kind"
+66 6d 65 6d 62 65 72                ;       "member"

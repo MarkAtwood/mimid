@@ -276,9 +276,8 @@ pub trait StoreApi: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Those of [`Store::set_room_access`]; over the socket,
-    /// [`RemoteError::NotOverTheSocket`] until the front-end protocol
-    /// carries it (bead mimid-7n7n.41.12).
+    /// Those of [`Store::set_room_access`]; over the socket (the request
+    /// `SetRoomAccess`), its [`RemoteError`]s as well.
     fn set_room_access<'a>(
         &'a self,
         key: &'a str,
@@ -289,9 +288,8 @@ pub trait StoreApi: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Those of [`Store::join_catalogue_room`]; over the socket,
-    /// [`RemoteError::NotOverTheSocket`] until the front-end protocol
-    /// carries it (bead mimid-7n7n.41.12).
+    /// Those of [`Store::join_catalogue_room`]; over the socket (the
+    /// request `JoinCatalogueRoom`), its [`RemoteError`]s as well.
     fn join_catalogue_room<'a>(
         &'a self,
         uri: &'a str,

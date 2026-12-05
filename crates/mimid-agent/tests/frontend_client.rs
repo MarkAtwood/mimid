@@ -900,3 +900,174 @@ async fn the_store_api_through_the_client_is_the_stores() {
     drop(client);
     alice.stop().await;
 }
+
+/// Waits, on the client's change ticks, until `pick` holds of the
+/// client and the store.
+async fn until_mirror(
+    client: &Client,
+    store: &Store,
+    what: &str,
+    pick: impl Fn(&Client, &Store) -> bool,
+) {
+    let mut ticks = client.subscribe();
+    let wait = async {
+        while !pick(client, store) {
+            match ticks.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => panic!("the client stopped"),
+            }
+        }
+    };
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
+        panic!("never: {what}");
+    }
+}
+
+/// The catalogue and a room's access through the client (bead
+/// mimid-7n7n.41.12; decision mimid-1wgh.345): the mirror's catalogue is
+/// the store's, entry for entry, as rooms are met, looked up and
+/// forgotten; a room is created with its access and has it changed; the
+/// self room cannot be named by URI; a refusal is the store's.
+///
+/// Oracles: the daemon's own `Store`, read in process (its catalogue
+/// entries, its room records), as for the other tests here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalogue_through_the_client_is_the_stores() {
+    use mimid_agent_store::action::{Outcome, RoomAccess};
+    use mimid_agent_store::catalogue::NewSighting;
+    use mimid_agent_store::record::{DetailsRecord, SightingKind};
+    const CLUB: &str = "mimi://b.example/r/club";
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let store: &Store = &alice.store;
+    let seen = Arc::new(Seen::default());
+    let client = connect(&socket_path(&config), &alice.token(), &seen).await;
+    let same = |client: &Client, store: &Store| {
+        client.state().catalogue_entries() == store.state().catalogue_entries()
+    };
+
+    // A room met in a message, at the agent.
+    store
+        .record_sighting(NewSighting {
+            uri: CLUB.to_owned(),
+            kind: SightingKind::Message,
+            at: 1_700_000_000,
+            by: Some("mimi://b.example/u/bob".to_owned()),
+            message: Some("M1".to_owned()),
+            name: Some("Club".to_owned()),
+        })
+        .unwrap();
+    store.save().await.unwrap();
+    until_mirror(&client, store, "the sighting in the mirror", |c, s| {
+        c.state().catalogue_entry(CLUB).is_some() && same(c, s)
+    })
+    .await;
+
+    // A room made discoverable and open: its record says so, and it is
+    // met as a member (§3.1) once the sync has read it.
+    let key = client.new_key();
+    let room = client
+        .create_room_with(
+            key,
+            "Lounge",
+            RoomAccess {
+                discoverable: true,
+                open_join: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    until_mirror(
+        &client,
+        store,
+        "the lounge as a joined catalogue room",
+        |c, s| {
+            c.state()
+                .catalogue_entry(&room.uri)
+                .is_some_and(|e| e.joined)
+                && same(c, s)
+        },
+    )
+    .await;
+    {
+        let state = store.state();
+        let made = &state.rooms[&room.key];
+        assert!(made.discoverable && made.open_join, "{made:?}");
+    }
+
+    // A look-up answers the entry as the store holds it after: here the
+    // details its sync wrote, since a look-up of the same epoch changes
+    // nothing (`Catalogue::write_details`).
+    let looked = client.lookup_room(&room.uri, false).await.unwrap();
+    let Some(details) = &looked.details else {
+        panic!("no details: {looked:?}");
+    };
+    assert_eq!(
+        Some(details),
+        store
+            .catalogue_room(&room.uri)
+            .and_then(|e| e.details)
+            .as_ref()
+    );
+    assert!(matches!(&details.record, DetailsRecord::Room(f) if f.discoverable && f.open_join));
+    until_mirror(&client, store, "the look-up in the mirror", |c, s| {
+        c.state()
+            .catalogue_entry(&room.uri)
+            .is_some_and(|e| e.details.is_some())
+            && same(c, s)
+    })
+    .await;
+
+    // Its access changed: private and invite only, in one Commit, read
+    // back into both records.
+    let done = client
+        .set_room_access(&room.key, Some(false), Some(false))
+        .await
+        .unwrap();
+    assert_eq!(done, Outcome::Accepted);
+    until_mirror(&client, store, "the access read back", |c, s| {
+        let shut = |state: &State| {
+            state
+                .rooms
+                .get(&room.key)
+                .is_some_and(|r| !r.discoverable && !r.open_join)
+        };
+        shut(&c.state()) && shut(&s.state())
+    })
+    .await;
+
+    // Forgotten: true once, then false; gone from the mirror.
+    assert!(client.forget_catalogue_room(CLUB).await.unwrap());
+    assert!(!client.forget_catalogue_room(CLUB).await.unwrap());
+    until_mirror(&client, store, "the club gone from the mirror", |c, s| {
+        c.state().catalogue_entry(CLUB).is_none() && same(c, s)
+    })
+    .await;
+
+    // The store's refusal, by its code and text.
+    match client.join_catalogue_room("not a room").await {
+        Err(ActionError::Remote(RemoteError::Refused { code, text })) => {
+            assert_eq!(code, "invalidArguments");
+            assert!(text.contains("is not a room URI"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // The self room is not found by URI, as by key (decision
+    // mimid-1wgh.276), and nothing was asked of its hub.
+    let self_rooms = store.agent().lock().await.self_rooms();
+    let self_room = self_rooms.first().expect("alice has a self room");
+    match client.lookup_room(self_room, true).await {
+        Err(ActionError::Remote(RemoteError::Refused { code, .. })) => {
+            assert_eq!(code, "notFound");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(store.catalogue_room(self_room).is_none());
+
+    drop(client);
+    alice.stop().await;
+}

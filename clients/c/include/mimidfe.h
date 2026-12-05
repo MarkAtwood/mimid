@@ -196,7 +196,10 @@ typedef enum mfe_op {
     MFE_OP_FORGET_READ_POSITION, MFE_OP_SET_MESSAGE_EXPIRY, MFE_OP_MARK_READ,
     MFE_OP_ALLOW, MFE_OP_DENY, MFE_OP_CONSENTS, MFE_OP_DEVICES,
     MFE_OP_FORGET_DEVICE, MFE_OP_ACCEPT_INVITE, MFE_OP_DECLINE_INVITE,
-    MFE_OP_START_CALL, MFE_OP_SEND_CALL_SIGNAL
+    MFE_OP_START_CALL, MFE_OP_SEND_CALL_SIGNAL,
+    /* The room catalogue and a room's access (decision mimid-1wgh.345). */
+    MFE_OP_LOOKUP_ROOM, MFE_OP_JOIN_CATALOGUE_ROOM,
+    MFE_OP_FORGET_CATALOGUE_ROOM, MFE_OP_SET_ROOM_ACCESS
 } mfe_op;
 
 /* `change` of Changed. */
@@ -212,7 +215,8 @@ typedef enum mfe_change {
     MFE_CHANGE_MESSAGE_DELETED, MFE_CHANGE_MESSAGE_EXPIRED,
     MFE_CHANGE_BAN_ADDED, MFE_CHANGE_BAN_CHANGED, MFE_CHANGE_BAN_LIFTED,
     MFE_CHANGE_INVITE_PENDING, MFE_CHANGE_INVITE_GONE,
-    MFE_CHANGE_READ_POSITION_MOVED, MFE_CHANGE_READ_POSITION_FORGOTTEN
+    MFE_CHANGE_READ_POSITION_MOVED, MFE_CHANGE_READ_POSITION_FORGOTTEN,
+    MFE_CHANGE_CATALOGUE_CHANGED
 } mfe_change;
 
 /* `code` of Error. */
@@ -230,7 +234,8 @@ typedef enum mfe_record_type {
     MFE_RECORD_NONE = 0,
     MFE_RECORD_ACCOUNT, MFE_RECORD_ROOM, MFE_RECORD_MESSAGE,
     MFE_RECORD_PERSON, MFE_RECORD_CLIENT, MFE_RECORD_BAN,
-    MFE_RECORD_SYSTEM_CHAT, MFE_RECORD_READ_POSITION, MFE_RECORD_INVITE
+    MFE_RECORD_SYSTEM_CHAT, MFE_RECORD_READ_POSITION, MFE_RECORD_INVITE,
+    MFE_RECORD_CATALOGUE
 } mfe_record_type;
 
 /* The wire name of each, or NULL for NONE or a value out of range. */
@@ -328,7 +333,8 @@ typedef enum mfe_msg_type {
  *              mfe_record_entry, and of stubs, read with mfe_stub_entry
  * LOADED       id, seq
  * CHANGED      seq, change, key (the record's key; the room for
- *              CALL_SIGNAL; NULL for INVITE_PENDING and INVITE_GONE,
+ *              CALL_SIGNAL; the room URI, `uri`, for CATALOGUE_CHANGED,
+ *              of any length; NULL for INVITE_PENDING and INVITE_GONE,
  *              whose `number` is in map), record (or NULL), stub (or
  *              NULL; never with record), read with mfe_stub_entry
  * TOO_OLD      id

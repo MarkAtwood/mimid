@@ -1,0 +1,16 @@
+; Request = {"t": "LookupRoom", "id": 21,
+;            "uri": "mimi://b.example/r/club", "again": true}
+; Keys: t, id, uri, again (shorter first).
+a4                                  ; map, 4 pairs
+61 74                               ; "t"
+6a                                  ; text, 10 bytes
+4c 6f 6f 6b 75 70 52 6f 6f 6d       ; "LookupRoom"
+62 69 64                            ; "id"
+15                                  ; 21
+63 75 72 69                         ; "uri"
+77                                  ; text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 72 2f 63 6c 75 62                ; "/r/club"
+65 61 67 61 69 6e                   ; "again"
+f5                                  ; true

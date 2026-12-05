@@ -13,6 +13,7 @@ use std::collections::{HashMap, VecDeque};
 use mimid_agent_store::Change as StoreChange;
 use mimid_agent_store::State;
 use mimid_agent_store::api::TooLarge;
+use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::feed::{MAX_LOGGED_CHANGES, TooOld};
 use mimid_agent_store::record::{
     Ban, Client, Invite, Message, Person, ReadPosition, Room, SystemChat,
@@ -99,6 +100,7 @@ pub(crate) enum Typed {
     Ban(Ban),
     ReadPosition(ReadPosition),
     Invite(Invite),
+    Catalogue(CatalogueRecord),
 }
 
 /// Which record each [`RecordType`] is, typed from `image`; `None` for
@@ -117,6 +119,7 @@ pub(crate) fn typed_record(
         RecordType::Ban => typed(image, "Ban").map(Typed::Ban),
         RecordType::ReadPosition => typed(image, "ReadPosition").map(Typed::ReadPosition),
         RecordType::Invite => typed(image, "Invite").map(Typed::Invite),
+        RecordType::Catalogue => typed(image, "Catalogue").map(Typed::Catalogue),
         _ => return None,
     })
 }
@@ -144,6 +147,21 @@ pub(crate) fn put(state: &mut State, record: Typed) {
             state.read_positions.insert(position.key.clone(), position);
         }
         Typed::Invite(invite) => put_invite(state, invite),
+        Typed::Catalogue(record) => put_catalogue(state, record),
+    }
+}
+
+/// Puts a catalogue room's rows in the state's catalogue (decision
+/// mimid-1wgh.345 item 2), its front end's extension kept; rows the
+/// store's rules refuse are left out and logged, as an image that is not
+/// this build's is.
+fn put_catalogue(state: &mut State, record: CatalogueRecord) {
+    if let Err(why) = state.catalogue.put(record) {
+        tracing::warn!(
+            name: "frontend_client_catalogue_refused",
+            reason = %why,
+            "a catalogue room from the agent breaks the catalogue's rules and is left out"
+        );
     }
 }
 
@@ -161,6 +179,7 @@ pub(crate) fn adopt(state: &mut State, record: Typed) {
         Typed::Ban(b) => state.bans.contains_key(&b.key),
         Typed::ReadPosition(r) => state.read_positions.contains_key(&r.key),
         Typed::Invite(i) => state.invites.iter().any(|x| x.number == i.number),
+        Typed::Catalogue(c) => state.catalogue.record(&c.room.uri).is_some(),
     };
     if !there {
         put(state, record);
@@ -259,6 +278,7 @@ pub(crate) fn store_change(change: &Change) -> Option<StoreChange> {
         Change::InviteGone(n) => S::InviteGone(*n),
         Change::ReadPositionMoved(k) => S::ReadPositionMoved(k.clone()),
         Change::ReadPositionForgotten(k) => S::ReadPositionForgotten(k.clone()),
+        Change::CatalogueChanged(uri) => S::CatalogueChanged(uri.clone()),
         _ => return None,
     })
 }
@@ -274,6 +294,7 @@ fn record_type_of(change: &Change) -> Option<RecordType> {
         Change::BanAdded(_) | Change::BanChanged(_) => RecordType::Ban,
         Change::InvitePending(_) => RecordType::Invite,
         Change::ReadPositionMoved(_) => RecordType::ReadPosition,
+        Change::CatalogueChanged(_) => RecordType::Catalogue,
         _ => return None,
     })
 }
@@ -305,6 +326,10 @@ fn remove(state: &mut State, record_type: RecordType, key: &str) -> bool {
         }
         RecordType::Invite => {
             state.invites.retain(|i| i.number.to_string() != key);
+            false
+        }
+        RecordType::Catalogue => {
+            state.catalogue.forget(key);
             false
         }
         _ => false,
@@ -393,7 +418,8 @@ fn keyed(change: &Change) -> Option<String> {
         | Change::MessageChanged(k)
         | Change::BanAdded(k)
         | Change::BanChanged(k)
-        | Change::ReadPositionMoved(k) => k.clone(),
+        | Change::ReadPositionMoved(k)
+        | Change::CatalogueChanged(k) => k.clone(),
         _ => return None,
     })
 }
@@ -683,6 +709,117 @@ mod tests {
             stubs.get(&(RecordType::Message, "M1".to_owned())),
             Some(&TooLarge::new(5_000_000, Some("R1".to_owned())))
         );
+    }
+
+    /// The hand-encoded fixture `name` of mimid-frontend's tests, decoded.
+    fn fixture(name: &str) -> mimid_frontend::AgentMessage {
+        let path = format!(
+            "{}/../mimid-frontend/tests/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let digits: String = text
+            .lines()
+            .map(|line| line.split(';').next().unwrap_or(""))
+            .collect::<String>()
+            .split_whitespace()
+            .collect();
+        let bytes: Vec<u8> = (0..digits.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).unwrap())
+            .collect();
+        mimid_frontend::AgentMessage::decode(&bytes).unwrap()
+    }
+
+    /// Oracle: mimid-frontend's fixtures records-catalogue.hex,
+    /// changed-catalogue.hex and changed-catalogue-gone.hex, written by
+    /// hand from record.rs's serde names (their PROVENANCE; decision
+    /// mimid-1wgh.345): each types as the store's records and lands in
+    /// the state's catalogue, where the IRC front end's LIST reads it; a
+    /// change with no record takes the room out. The user is in no room,
+    /// so no entry is joined.
+    #[test]
+    fn catalogue_fixtures_fill_the_mirrors_catalogue() {
+        const CLUB: &str = "mimi://b.example/r/club";
+        let mimid_frontend::AgentMessage::Records(records) = fixture("records-catalogue.hex")
+        else {
+            panic!("not Records");
+        };
+        let (mut state, mut stubs, unreadable) = load("mimi://a/u/a", &records.records);
+        assert_eq!(unreadable, 0);
+        let entry = state.catalogue_entry(CLUB).expect("loaded");
+        assert_eq!(entry.sightings.len(), 1);
+        assert_eq!(
+            entry.sightings[0].kind,
+            mimid_agent_store::record::SightingKind::Member
+        );
+        assert!(entry.details.is_none());
+        assert!(!entry.joined);
+
+        let mimid_frontend::AgentMessage::Changed(changed) = fixture("changed-catalogue.hex")
+        else {
+            panic!("not Changed");
+        };
+        assert!(!apply(&mut state, &mut stubs, &changed));
+        let entries = state.catalogue_entries();
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(
+            entry.sightings[0].by.as_deref(),
+            Some("mimi://b.example/u/bob")
+        );
+        assert_eq!(entry.sightings[0].name.as_deref(), Some("Club"));
+        let Some(details) = &entry.details else {
+            panic!("no details");
+        };
+        assert_eq!(details.epoch, 7);
+        let mimid_agent_store::record::DetailsRecord::Room(facts) = &details.record else {
+            panic!("{details:?}");
+        };
+        assert_eq!(facts.room_name.as_deref(), Some("Club"));
+        assert!(facts.discoverable && facts.open_join);
+        assert_eq!(
+            store_change(&changed.change),
+            Some(StoreChange::CatalogueChanged(CLUB.to_owned()))
+        );
+
+        let mimid_frontend::AgentMessage::Changed(gone) = fixture("changed-catalogue-gone.hex")
+        else {
+            panic!("not Changed");
+        };
+        apply(&mut state, &mut stubs, &gone);
+        assert!(state.catalogue.is_empty());
+    }
+
+    /// A Catalogue image whose rows break the catalogue's rules is left
+    /// out, not half kept: here a first_met that is not its sighting's.
+    #[test]
+    fn a_catalogue_image_breaking_a_rule_is_left_out() {
+        let mimid_frontend::AgentMessage::Changed(mut changed) = fixture("changed-catalogue.hex")
+        else {
+            panic!("not Changed");
+        };
+        let Some(image) = &changed.record else {
+            panic!("no record");
+        };
+        let Value::Map(mut members) = image.value().clone() else {
+            panic!("not a map");
+        };
+        for (k, v) in &mut members {
+            if *k == text("room")
+                && let Value::Map(room) = v
+            {
+                for (k, v) in room.iter_mut() {
+                    if *k == text("firstMet") {
+                        *v = Value::Uint(1);
+                    }
+                }
+            }
+        }
+        changed.record = Some(RecordImage::new(Value::Map(members)).unwrap());
+        let mut state = State::new("mimi://a/u/a");
+        apply(&mut state, &mut Stubs::new(), &changed);
+        assert!(state.catalogue.is_empty());
     }
 
     /// Oracle: record.rs's `deny_unknown_fields` (decision

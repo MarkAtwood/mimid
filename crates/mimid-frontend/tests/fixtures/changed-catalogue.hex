@@ -1,0 +1,107 @@
+; Changed = {"t": "Changed", "seq": 302,
+;   "uri": "mimi://b.example/r/club", "change": "CatalogueChanged",
+;   "record": {
+;     "room": {"uri": "mimi://b.example/r/club",
+;              "lastMet": 1700000000, "firstMet": 1700000000},
+;     "details": {"uri": "mimi://b.example/r/club", "epoch": 7,
+;                 "record": {"users": 3, "leaves": 4, "outcome": "room",
+;                            "openJoin": true, "roomName": "Club",
+;                            "roomPolicy": true, "discoverable": true},
+;                 "source": "fetched", "fetchedAt": 1700000200},
+;     "sightings": [{"at": 1700000000, "by": "mimi://b.example/u/bob",
+;                    "id": 0, "uri": "mimi://b.example/r/club",
+;                    "kind": "message", "name": "Club",
+;                    "message": "M1"}]}}
+; The record is the JSON form of mimid-agent-store's CatalogueRecord
+; (decision mimid-1wgh.345 item 2), written from its serde names
+; (record.rs CatalogueRoom, Sighting, CatalogueDetails, RoomFacts), not
+; from its output.
+; Keys, shorter first, then bytewise:
+;   frame: t, seq, uri, change, record
+;   record: room, details, sightings
+;   room: uri, lastMet, firstMet
+;   details: uri, epoch, record, source, fetchedAt
+;   details.record: users, leaves, outcome, openJoin, roomName,
+;                   roomPolicy, discoverable
+;   sighting: at, by, id, uri, kind, name, message
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+67 43 68 61 6e 67 65 64             ; "Changed" (7)
+63 73 65 71                         ; "seq"
+19 01 2e                            ; 302
+63 75 72 69                         ; "uri"
+77                                  ; text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 72 2f 63 6c 75 62                ; "/r/club"
+66 63 68 61 6e 67 65                ; "change"
+70                                  ; text, 16 bytes
+43 61 74 61 6c 6f 67 75 65          ; "Catalogue"
+43 68 61 6e 67 65 64                ; "Changed"
+66 72 65 63 6f 72 64                ; "record"
+a3                                  ; map, 3 pairs
+64 72 6f 6f 6d                      ;   "room"
+a3                                  ;   map, 3 pairs
+63 75 72 69                         ;     "uri"
+77                                  ;     text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ;     "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;     "b.example"
+2f 72 2f 63 6c 75 62                ;     "/r/club"
+67 6c 61 73 74 4d 65 74             ;     "lastMet" (7)
+1a 65 53 f1 00                      ;     1700000000 (0x6553f100)
+68 66 69 72 73 74 4d 65 74          ;     "firstMet" (8)
+1a 65 53 f1 00                      ;     1700000000
+67 64 65 74 61 69 6c 73             ;   "details" (7)
+a5                                  ;   map, 5 pairs
+63 75 72 69                         ;     "uri"
+77                                  ;     text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ;     "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;     "b.example"
+2f 72 2f 63 6c 75 62                ;     "/r/club"
+65 65 70 6f 63 68                   ;     "epoch"
+07                                  ;     7
+66 72 65 63 6f 72 64                ;     "record"
+a7                                  ;     map, 7 pairs
+65 75 73 65 72 73                   ;       "users"
+03                                  ;       3
+66 6c 65 61 76 65 73                ;       "leaves"
+04                                  ;       4
+67 6f 75 74 63 6f 6d 65             ;       "outcome" (7)
+64 72 6f 6f 6d                      ;       "room"
+68 6f 70 65 6e 4a 6f 69 6e          ;       "openJoin" (8)
+f5                                  ;       true
+68 72 6f 6f 6d 4e 61 6d 65          ;       "roomName" (8)
+64 43 6c 75 62                      ;       "Club"
+6a                                  ;       text, 10 bytes
+72 6f 6f 6d 50 6f 6c 69 63 79       ;       "roomPolicy"
+f5                                  ;       true
+6c                                  ;       text, 12 bytes
+64 69 73 63 6f 76 65 72 61 62 6c 65 ;       "discoverable"
+f5                                  ;       true
+66 73 6f 75 72 63 65                ;     "source"
+67 66 65 74 63 68 65 64             ;     "fetched" (7)
+69 66 65 74 63 68 65 64 41 74       ;     "fetchedAt" (9)
+1a 65 53 f1 c8                      ;     1700000200 (0x6553f1c8)
+69 73 69 67 68 74 69 6e 67 73       ;   "sightings" (9)
+81                                  ;   array, 1 item
+a7                                  ;   map, 7 pairs
+62 61 74                            ;     "at"
+1a 65 53 f1 00                      ;     1700000000
+62 62 79                            ;     "by"
+76                                  ;     text, 22 bytes
+6d 69 6d 69 3a 2f 2f                ;     "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;     "b.example"
+2f 75 2f 62 6f 62                   ;     "/u/bob"
+62 69 64                            ;     "id"
+00                                  ;     0
+63 75 72 69                         ;     "uri"
+77                                  ;     text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ;     "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ;     "b.example"
+2f 72 2f 63 6c 75 62                ;     "/r/club"
+64 6b 69 6e 64                      ;     "kind"
+67 6d 65 73 73 61 67 65             ;     "message" (7)
+64 6e 61 6d 65                      ;     "name"
+64 43 6c 75 62                      ;     "Club"
+67 6d 65 73 73 61 67 65             ;     "message" (7)
+62 4d 31                            ;     "M1"
