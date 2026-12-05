@@ -1,0 +1,11 @@
+; Error = {"t": "Error", "code": "refused", "capability": "canBan"}
+; To be refused: a capability comes with notAllowed only (decision
+; mimid-1wgh.348).
+; Keys: t, code, capability.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+65 45 72 72 6f 72                   ; "Error"
+64 63 6f 64 65                      ; "code"
+67 72 65 66 75 73 65 64             ; "refused"
+6a 63 61 70 61 62 69 6c 69 74 79    ; "capability"
+66 63 61 6e 42 61 6e                ; "canBan"

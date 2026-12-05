@@ -30,6 +30,12 @@ credential-revoked.hex: ok
   {'t': 'CredentialRevoked', 'credential': 3}
 error-busy.hex: ok
   {'t': 'Error', 'code': 'busy', 'text': 'irc-1 is connected'}
+error-capability-refused.hex: ok
+  {'t': 'Error', 'code': 'refused', 'capability': 'canBan'}
+error-not-allowed-capability.hex: ok
+  {'t': 'Error', 'id': 7, 'code': 'notAllowed', 'text': 'not permitted', 'capability': 'canChangeRoomMembershipStyle'}
+error-refused-hub.hex: ok
+  {'t': 'Error', 'id': 8, 'hub': true, 'code': 'refused', 'text': 'Commit was refused: notAllowed'}
 forget-catalogue-room.hex: ok
   {'t': 'ForgetCatalogueRoom', 'id': 23, 'uri': 'mimi://b.example/r/club'}
 front-end-hello.hex: ok

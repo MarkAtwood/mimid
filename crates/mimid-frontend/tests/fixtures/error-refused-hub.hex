@@ -1,0 +1,19 @@
+; Error = {"t": "Error", "id": 8, "code": "refused",
+;          "text": "Commit was refused: notAllowed", "hub": true}
+; The room's hub refused the update (decision mimid-1wgh.348).
+; Keys: t, id, hub, code, text.
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+65 45 72 72 6f 72                   ; "Error"
+62 69 64                            ; "id"
+08                                  ; 8
+63 68 75 62                         ; "hub"
+f5                                  ; true
+64 63 6f 64 65                      ; "code"
+67 72 65 66 75 73 65 64             ; "refused"
+64 74 65 78 74                      ; "text"
+78 1e                               ; text, 30 bytes
+43 6f 6d 6d 69 74 20                ; "Commit "
+77 61 73 20                         ; "was "
+72 65 66 75 73 65 64 3a 20          ; "refused: "
+6e 6f 74 41 6c 6c 6f 77 65 64       ; "notAllowed"

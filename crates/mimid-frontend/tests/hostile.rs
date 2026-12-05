@@ -6,9 +6,10 @@ use mimid_frontend::cbor::{self, CborError, MAX_DEPTH, Value};
 use mimid_frontend::frame::{self, FrameError, Reader};
 use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk, HistoryEntry, HistoryPage};
 use mimid_frontend::{
-    AgentMessage, BLOB_CHUNK_LEN, DecodeError, FRAME_PREFIX_LEN, FrontEndMessage, MAX_FRAME_LEN,
-    MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN, MAX_RECORD_DEPTH,
-    MAX_SCRAM_LEN, MAX_SECRET_LEN, Op, Payload, RecordEntry, Request,
+    AgentMessage, BLOB_CHUNK_LEN, DecodeError, ErrorCode, FRAME_PREFIX_LEN, FrontEndMessage,
+    MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN,
+    MAX_LIST_LEN, MAX_RECORD_DEPTH, MAX_SCRAM_LEN, MAX_SECRET_LEN, Op, Payload, RecordEntry,
+    Request,
 };
 
 fn text(t: &str) -> Value {
@@ -592,6 +593,86 @@ fn key_limit() {
             }
         );
     }
+}
+
+/// An `Error` with `code` and `pairs` (decision mimid-1wgh.348).
+fn error_frame(code: &str, pairs: &[(&str, Value)]) -> Vec<u8> {
+    let mut all = vec![
+        ("t", text("Error")),
+        ("id", Value::Uint(1)),
+        ("code", text(code)),
+    ];
+    all.extend(pairs.iter().cloned());
+    body(&all)
+}
+
+/// `capability` at and past its limit, empty, of the wrong type or with
+/// a code other than notAllowed; `hub` false, not a bool, or with a code
+/// other than refused: each refused, naming the member.
+#[test]
+fn an_errors_capability_and_hub_are_read_strictly() {
+    let at = "c".repeat(MAX_CAPABILITY_LEN);
+    match AgentMessage::decode(&error_frame("notAllowed", &[("capability", text(&at))])) {
+        Ok(AgentMessage::Error(e)) => {
+            assert_eq!(e.code, ErrorCode::NotAllowed);
+            assert_eq!(e.capability.as_deref(), Some(at.as_str()));
+            assert!(!e.hub);
+        }
+        other => panic!("{other:?}"),
+    }
+    for capability in [String::new(), "c".repeat(MAX_CAPABILITY_LEN + 1)] {
+        assert_eq!(
+            agent_error(&error_frame(
+                "notAllowed",
+                &[("capability", text(&capability))]
+            )),
+            DecodeError::BadLength {
+                member: "capability",
+                max: MAX_CAPABILITY_LEN
+            }
+        );
+    }
+    assert_eq!(
+        agent_error(&error_frame(
+            "notAllowed",
+            &[("capability", Value::Bytes(b"canBan".to_vec()))]
+        )),
+        DecodeError::WrongType("capability")
+    );
+    for code in ["refused", "forbidden", "badMessage"] {
+        assert_eq!(
+            agent_error(&error_frame(code, &[("capability", text("canBan"))])),
+            DecodeError::Invalid("capability"),
+            "{code}"
+        );
+    }
+    match AgentMessage::decode(&error_frame("refused", &[("hub", Value::Bool(true))])) {
+        Ok(AgentMessage::Error(e)) => assert!(e.hub && e.capability.is_none()),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        agent_error(&error_frame("refused", &[("hub", Value::Bool(false))])),
+        DecodeError::Invalid("hub")
+    );
+    assert_eq!(
+        agent_error(&error_frame("refused", &[("hub", Value::Uint(1))])),
+        DecodeError::WrongType("hub")
+    );
+    for code in ["notAllowed", "serverFail"] {
+        assert_eq!(
+            agent_error(&error_frame(code, &[("hub", Value::Bool(true))])),
+            DecodeError::Invalid("hub"),
+            "{code}"
+        );
+    }
+    // Both at once is no Error: capability is notAllowed's, hub refused's.
+    assert_eq!(
+        agent_error(&error_frame(
+            "refused",
+            &[("capability", text("canBan")), ("hub", Value::Bool(true))]
+        )),
+        DecodeError::Invalid("capability")
+    );
 }
 
 #[test]

@@ -8,8 +8,8 @@ use crate::fields::{Extra, Fields, Writer, as_text, check_len};
 use crate::frame::{self, FrameError};
 use crate::payload::{Payload, RecordImage};
 use crate::{
-    BLOB_CHUNK_LEN, BOOT_LEN, DecodeError, MAX_FRAME_LEN, MAX_FRONT_END_LEN, MAX_INSTANCE_LEN,
-    MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageError, VERSION,
+    BLOB_CHUNK_LEN, BOOT_LEN, DecodeError, MAX_CAPABILITY_LEN, MAX_FRAME_LEN, MAX_FRONT_END_LEN,
+    MAX_INSTANCE_LEN, MAX_SCRAM_LEN, MAX_SECRET_LEN, MessageError, VERSION,
 };
 
 /// A closed set of text values: an enum, its wire names, and a reader
@@ -1842,6 +1842,15 @@ pub struct ErrorMessage {
     pub code: ErrorCode,
     /// A description for the user, if any.
     pub text: Option<String>,
+    /// With [`ErrorCode::NotAllowed`] only: the room-policy-04
+    /// capability the user's role lacks, when that is why (1 to
+    /// [`MAX_CAPABILITY_LEN`] octets; decision mimid-1wgh.348).
+    pub capability: Option<String>,
+    /// With [`ErrorCode::Refused`] only: the room's hub refused the
+    /// update, as against the provider's or hub's other refusals. On the
+    /// wire `hub: true`, or absent; `false` is refused (decision
+    /// mimid-1wgh.348).
+    pub hub: bool,
     /// Members the CDDL does not name.
     pub extra: Extra,
 }
@@ -1854,8 +1863,40 @@ impl ErrorMessage {
             id,
             code,
             text: None,
+            capability: None,
+            hub: false,
             extra: Vec::new(),
         }
+    }
+
+    /// Reads the members after `id` (decision mimid-1wgh.348): a
+    /// `capability` with a code other than `notAllowed`, or a `hub` that
+    /// is not `true` or comes with a code other than `refused`, is
+    /// refused, so that each `Error` has one encoding.
+    fn read(id: Option<u64>, f: &mut Fields) -> Result<Self, DecodeError> {
+        let code = ErrorCode::read(f, "code")?;
+        let text = f.opt_text("text")?;
+        let capability = if f.has("capability") {
+            if code != ErrorCode::NotAllowed {
+                return Err(DecodeError::Invalid("capability"));
+            }
+            Some(f.bounded("capability", MAX_CAPABILITY_LEN)?)
+        } else {
+            None
+        };
+        let hub = match f.opt_bool("hub")? {
+            None => false,
+            Some(true) if code == ErrorCode::Refused => true,
+            Some(_) => return Err(DecodeError::Invalid("hub")),
+        };
+        Ok(Self {
+            id,
+            code,
+            text,
+            capability,
+            hub,
+            extra: Vec::new(),
+        })
     }
 }
 
@@ -2059,13 +2100,9 @@ impl AgentMessage {
                 }),
                 "Error" => {
                     let id = f.opt_uint("id").map_err(none)?;
-                    let fail = |e| MessageError::new(id, e);
-                    Self::Error(ErrorMessage {
-                        id,
-                        code: ErrorCode::read(&mut f, "code").map_err(fail)?,
-                        text: f.opt_text("text").map_err(fail)?,
-                        extra: Vec::new(),
-                    })
+                    Self::Error(
+                        ErrorMessage::read(id, &mut f).map_err(|e| MessageError::new(id, e))?,
+                    )
                 }
                 "Records" | "Loaded" | "TooOld" | "Answer" => {
                     let id = f.uint("id").map_err(none)?;
@@ -2162,6 +2199,8 @@ impl AgentMessage {
                 w.opt_uint("id", m.id)
                     .text("code", m.code.name())
                     .opt_text("text", m.text.as_deref())
+                    .opt_text("capability", m.capability.as_deref())
+                    .opt_bool("hub", m.hub.then_some(true))
                     .finish(&m.extra)
             }
             Self::CredentialRevoked(m) => {

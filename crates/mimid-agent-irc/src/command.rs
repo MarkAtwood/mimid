@@ -1160,7 +1160,8 @@ impl Session {
     /// under the name the catalogue held; a NOTICE says now what joining
     /// revealed. The hub's refusal, or a room whose policy does not let
     /// the user in, is 473 ERR_INVITEONLYCHAN with why; any other
-    /// failure 403 (decision mimid-1wgh.343 item 7).
+    /// failure 403 (decision mimid-1wgh.343 item 7), alike in process and
+    /// over the front-end socket (decision mimid-1wgh.348).
     async fn join_catalogue(&mut self, target: &str, uri: &str) {
         self.shared.names().joining_catalogue(uri, true);
         let store = self.store();
@@ -1174,14 +1175,7 @@ impl Session {
             }
             Err(error) => {
                 self.shared.names().joining_catalogue(uri, false);
-                let refused = matches!(
-                    &error,
-                    ActionError::Agent(
-                        mimid_agent_core::AgentError::Refused { .. }
-                            | mimid_agent_core::AgentError::NotPermitted { .. }
-                    )
-                );
-                if refused {
+                if error.refused_by_hub_or_policy() {
                     self.numeric(
                         "473",
                         &[
@@ -1781,7 +1775,7 @@ impl Session {
                 self.tell_if_change_queued(&format!("your mode change of {channel}"), outcome);
                 self.save().await;
             }
-            Err(error) if let Some(capability) = error.missing_capability() => {
+            Err(ref error) if let Some(capability) = error.missing_capability() => {
                 self.numeric(
                     "482",
                     &[
@@ -1935,7 +1929,7 @@ impl Session {
                 self.tell_if_change_queued(&format!("your topic of {channel}"), outcome);
                 self.save().await;
             }
-            Err(error) if let Some(capability) = error.missing_capability() => {
+            Err(ref error) if let Some(capability) = error.missing_capability() => {
                 self.numeric(
                     "482",
                     &[

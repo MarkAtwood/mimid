@@ -111,6 +111,14 @@ pub enum RemoteError {
         code: String,
         /// The agent's text.
         text: String,
+        /// With `notAllowed`: the room-policy-04 capability the user's
+        /// role lacks, when that is why (decision mimid-1wgh.348), as
+        /// [`ActionError::missing_capability`] answers in process.
+        capability: Option<String>,
+        /// With `refused`: the room's hub refused the update, as
+        /// `AgentError::Refused` says in process (decision
+        /// mimid-1wgh.348).
+        hub: bool,
     },
     /// The agent's answer is not the one the request has.
     #[error("the agent's answer could not be read: {0}")]

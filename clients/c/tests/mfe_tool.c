@@ -203,6 +203,13 @@ static void dump(const mfe_message *m)
         else
             printf("none");
         printf("\n");
+        if (m->capability) {
+            printf("capability ");
+            quoted(m->capability->bytes, (size_t)m->capability->n);
+            printf("\n");
+        }
+        if (m->hub)
+            printf("hub\n");
         break;
     case MFE_MSG_CREDENTIAL_REVOKED:
         printf("credential %lld\n", (long long)m->credential);
@@ -640,6 +647,7 @@ static int cmd_limits(void)
     printf("MAX_SCRAM_LEN=%u\n", MFE_MAX_SCRAM_LEN);
     printf("MAX_KEY_LEN=%u\n", MFE_MAX_KEY_LEN);
     printf("MAX_LIST_LEN=%u\n", MFE_MAX_LIST_LEN);
+    printf("MAX_CAPABILITY_LEN=%u\n", MFE_MAX_CAPABILITY_LEN);
     printf("MAX_DEPTH=%u\n", MFE_MAX_DEPTH);
     printf("MAX_RECORD_DEPTH=%u\n", MFE_MAX_RECORD_DEPTH);
     printf("MAX_OUTSTANDING=%u\n", MFE_MAX_OUTSTANDING);

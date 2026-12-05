@@ -189,7 +189,7 @@ struct RemoteScram {
 /// [`ScramError::Unavailable`].
 fn scram_error(error: &RemoteError) -> ScramError {
     match error {
-        RemoteError::Refused { code, text } => match (code.as_str(), text.as_str()) {
+        RemoteError::Refused { code, text, .. } => match (code.as_str(), text.as_str()) {
             ("unauthorized", _) | (_, "invalid-proof") => ScramError::Proof,
             (_, "channel-binding-not-supported") => ScramError::ChannelBinding,
             (_, "channel-bindings-dont-match") => ScramError::BindingMismatch,

@@ -374,13 +374,37 @@ pub enum ActionError {
 
 impl ActionError {
     /// The room-policy-04 capability the user's role lacks, if that is
-    /// why the write was not made (`AgentError::NotPermitted`): a rights
-    /// problem, as against every other refusal.
+    /// why the write was not made (`AgentError::NotPermitted`, or over
+    /// the front-end socket the refusal that names it; decision
+    /// mimid-1wgh.348): a rights problem, as against every other
+    /// refusal.
     #[must_use]
-    pub fn missing_capability(&self) -> Option<&'static str> {
+    pub fn missing_capability(&self) -> Option<&str> {
         match self {
             Self::Agent(AgentError::NotPermitted { capability, .. }) => Some(capability),
+            Self::Remote(crate::api::RemoteError::Refused {
+                capability: Some(capability),
+                ..
+            }) => Some(capability),
             _ => None,
+        }
+    }
+
+    /// Whether the room's hub refused the update (`AgentError::Refused`)
+    /// or the user's role lacks a capability it needs
+    /// (`AgentError::NotPermitted`), in process or over the front-end
+    /// socket (decision mimid-1wgh.348), as against the provider out of
+    /// reach, a server error or the caller's mistake: what IRC answers a
+    /// refused catalogue JOIN with 473 for (decision mimid-1wgh.343
+    /// item 7).
+    #[must_use]
+    pub fn refused_by_hub_or_policy(&self) -> bool {
+        match self {
+            Self::Agent(AgentError::Refused { .. } | AgentError::NotPermitted { .. }) => true,
+            Self::Remote(crate::api::RemoteError::Refused { hub, .. }) => {
+                *hub || self.missing_capability().is_some()
+            }
+            _ => false,
         }
     }
 }

@@ -714,6 +714,24 @@ static int read_agent(fields *f, const mfe_value *t, mfe_message *m)
         if ((rc = opt(f, "text", MFE_TEXT, &v)) != MFE_OK)
             return rc;
         m->text = v;
+        /* message.rs ErrorMessage::read (decision mimid-1wgh.348):
+         * `capability` with notAllowed only, `hub` true with refused
+         * only. */
+        if (has(f->map, "capability")) {
+            if (m->code != MFE_CODE_NOT_ALLOWED)
+                return fail(e, MFE_E_INVALID, "capability", 0);
+            if ((rc = req(f, "capability", MFE_TEXT, &v)) != MFE_OK ||
+                (rc = check_len(f, "capability", v->n, MFE_MAX_CAPABILITY_LEN)) != MFE_OK)
+                return rc;
+            m->capability = v;
+        }
+        if ((rc = opt(f, "hub", MFE_BOOL, &v)) != MFE_OK)
+            return rc;
+        if (v) {
+            if (!v->n || m->code != MFE_CODE_REFUSED)
+                return fail(e, MFE_E_INVALID, "hub", 0);
+            m->hub = true;
+        }
         return MFE_OK;
     }
     if (mfe_text_eq(t, "Records") || mfe_text_eq(t, "Loaded") ||

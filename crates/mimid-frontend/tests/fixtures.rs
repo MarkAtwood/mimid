@@ -443,6 +443,30 @@ fn error_and_credential_revoked() {
             id: None,
             code: ErrorCode::Busy,
             text: Some("irc-1 is connected".to_owned()),
+            capability: None,
+            hub: false,
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "error-not-allowed-capability.hex",
+        AgentMessage::Error(ErrorMessage {
+            id: Some(7),
+            code: ErrorCode::NotAllowed,
+            text: Some("not permitted".to_owned()),
+            capability: Some("canChangeRoomMembershipStyle".to_owned()),
+            hub: false,
+            extra: Vec::new(),
+        }),
+    );
+    agent(
+        "error-refused-hub.hex",
+        AgentMessage::Error(ErrorMessage {
+            id: Some(8),
+            code: ErrorCode::Refused,
+            text: Some("Commit was refused: notAllowed".to_owned()),
+            capability: None,
+            hub: true,
             extra: Vec::new(),
         }),
     );
@@ -453,6 +477,13 @@ fn error_and_credential_revoked() {
             extra: Vec::new(),
         }),
     );
+}
+
+#[test]
+fn a_capability_with_another_code_is_refused() {
+    let error = AgentMessage::decode(&fixture("error-capability-refused.hex")).unwrap_err();
+    assert_eq!(error.id, None);
+    assert_eq!(error.error, DecodeError::Invalid("capability"));
 }
 
 #[test]

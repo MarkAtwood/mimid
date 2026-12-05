@@ -23,7 +23,7 @@ mod common;
 
 use std::path::Path;
 
-use common::irc::Irc;
+use common::irc::{Irc, Msg};
 use common::{ALICE, BOB_B, Running, config, config_toml, two_providers, until_store};
 use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
@@ -687,6 +687,147 @@ async fn the_catalogue_through_mimid_irc_out_of_process() {
     program.stop().await;
     assert_eq!(kept_name(&irc_dir, &shut.uri), None);
 
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// The refusals one connection of bob's is given, a member of
+/// `#Openhouse` (`+s`) who holds no moderation capability, for `MODE -s`,
+/// `TOPIC` and `JOIN` of the closed catalogue room `#Shut`: each answer
+/// as `<command> <params after the nick>`. Each step waits for the
+/// numeric or the NOTICE that ends it, whichever path gives which.
+async fn refusals(irc: &mut Irc) -> Vec<String> {
+    let shown = |m: &Msg| format!("{} {}", m.command, m.params[1..].join(" "));
+    let mut lines = Vec::new();
+    irc.send("MODE #Openhouse -s").await;
+    let m = irc
+        .until("the answer to MODE -s", |m| {
+            m.command == "482"
+                || (m.command == "NOTICE" && m.text().starts_with("mimid: the modes"))
+        })
+        .await;
+    lines.push(shown(&m));
+    irc.send("TOPIC #Openhouse :mine now").await;
+    let m = irc
+        .until("the answer to TOPIC", |m| {
+            m.command == "482"
+                || (m.command == "NOTICE" && m.text().starts_with("mimid: the subject"))
+        })
+        .await;
+    lines.push(shown(&m));
+    irc.send("JOIN #Shut").await;
+    let m = irc
+        .until("the answer to JOIN #Shut", |m| {
+            ["473", "403"].contains(&m.command.as_str())
+        })
+        .await;
+    lines.push(shown(&m));
+    lines
+}
+
+/// Refusals by room policy and by the hub are answered the same in the
+/// agent's process and through `mimid-irc` over the front-end socket
+/// (bead mimid-ltf0; decision mimid-1wgh.348): MODE ±s and TOPIC by a
+/// member are 482 naming the capability the role lacks, and JOIN of a
+/// catalogue room the hub or the policy refuses is 473.
+///
+/// Oracles: decision mimid-1wgh.318 and §7.14 for 482 with the
+/// capability; decision mimid-1wgh.343 item 7 for 473; the in-process
+/// lines for the lines out of process, compared whole; the agent's
+/// store for what was not changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusals_are_answered_alike_in_and_out_of_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob_config = with_irc(
+        Config::parse(&config_toml(
+            &b,
+            BOB_B,
+            dir.path(),
+            "any",
+            "[frontend]\nenabled = true\n",
+        ))
+        .unwrap(),
+    );
+    let bob = Running::start(&bob_config).await;
+    let irc_dir = dir.path().join("mimid-irc");
+    std::fs::create_dir_all(&irc_dir).unwrap();
+
+    let open = alice
+        .store
+        .create_room_with(
+            alice.store.new_key(),
+            "Openhouse",
+            RoomAccess {
+                discoverable: false,
+                open_join: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let shut = alice
+        .store
+        .create_room_with(alice.store.new_key(), "Shut", RoomAccess::default(), &[])
+        .await
+        .unwrap();
+    for (uri, name) in [(&open.uri, "Openhouse"), (&shut.uri, "Shut")] {
+        bob.store
+            .record_sighting(NewSighting {
+                uri: uri.clone(),
+                kind: SightingKind::Message,
+                at: now_s(),
+                by: Some(ALICE.to_owned()),
+                message: Some("M-test".to_owned()),
+                name: Some(name.to_owned()),
+            })
+            .unwrap();
+    }
+    bob.store.save().await.unwrap();
+
+    // bob joins Openhouse, in process, as a member.
+    let (mut inside, burst) = Irc::register(bob.irc.unwrap(), &bob.token(), "bob", &[]).await;
+    let bob_nick = burst.iter().find(|m| m.command == "001").unwrap().params[0].clone();
+    let bob_mask = format!("{bob_nick}!bob@b.example");
+    inside.send("JOIN #Openhouse").await;
+    joined(&mut inside, &bob_mask, "#Openhouse").await;
+    let in_process = refusals(&mut inside).await;
+    assert_eq!(
+        in_process[..2],
+        [
+            "482 #Openhouse Your role in this room may not change who can find or join it \
+             (canChangeRoomMembershipStyle)",
+            "482 #Openhouse Your role in this room may not change its subject \
+             (canChangeRoomSubject)",
+        ]
+    );
+    assert!(
+        in_process[2].starts_with("473 #Shut Cannot join channel (+i): "),
+        "{in_process:#?}"
+    );
+
+    // The same through mimid-irc, whose mirror loads the room joined.
+    let program = Program::start(&bob_config, &irc_dir).await;
+    let (mut outside, _) = Irc::register(program.addr, &bob.token(), "bob", &[]).await;
+    joined(&mut outside, &bob_mask, "#Openhouse").await;
+    let out_of_process = refusals(&mut outside).await;
+    assert_eq!(out_of_process, in_process);
+
+    // Nothing was changed or joined on either path.
+    {
+        let state = bob.store.state();
+        let room = state.rooms.values().find(|r| r.uri == open.uri).unwrap();
+        assert_ne!(room.subject.as_deref(), Some("mine now"));
+        assert!(!room.discoverable, "still +s");
+        assert!(
+            !state.rooms.values().any(|r| r.uri == shut.uri),
+            "Shut was not joined"
+        );
+    }
+    drop(outside);
+    program.stop().await;
+    drop(inside);
     bob.stop().await;
     alice.stop().await;
 }

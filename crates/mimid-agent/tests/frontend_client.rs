@@ -1054,7 +1054,7 @@ async fn the_catalogue_through_the_client_is_the_stores() {
 
     // The store's refusal, by its code and text.
     match client.join_catalogue_room("not a room").await {
-        Err(ActionError::Remote(RemoteError::Refused { code, text })) => {
+        Err(ActionError::Remote(RemoteError::Refused { code, text, .. })) => {
             assert_eq!(code, "invalidArguments");
             assert!(text.contains("is not a room URI"), "{text}");
         }
