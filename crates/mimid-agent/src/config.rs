@@ -41,12 +41,12 @@
 //! enabled = true                          # the default
 //! share_reads = false                     # the default; see below
 //!
-//! [frontend_socket]                       # optional; every transport off by default
+//! [frontend]                              # optional; every transport off by default
 //! enabled = true                          # the Unix socket
 //! path = "/run/user/1000/mimid/fe.sock"   # optional; default <state_dir>/frontend.sock
 //! listen = "127.0.0.1:8486"               # optional plain TCP; loopback only
 //! listen_tls = "100.64.1.2:8487"          # optional TLS; needs [tls]
-//! websocket = true                        # optional; /mimid/frontend on the HTTP listeners
+//! websocket = true                        # optional; /mimid/frontend on [jmap] listen_tls
 //!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
@@ -216,7 +216,7 @@
 //! listener (`listen`, for JMAP Chat) is unchanged and stays loopback
 //! only; off-loopback JMAP goes over `[jmap] listen_tls`, which is TLS.
 //!
-//! `[frontend_socket]` serves the front-end protocol, for a front end
+//! `[frontend]` serves the front-end protocol, for a front end
 //! that runs as its own program (docs/design/agent-frontend-protocol.md
 //! §4; the `frontend_socket` module), over any of four transports, each
 //! off by default. Over every one the hello must carry a credential,
@@ -233,16 +233,17 @@
 //! - `listen_tls` serves it over TLS on any address, with the `[tls]`
 //!   certificate, which it needs. A public address gets a WARN at start
 //!   (decision A9).
-//! - `websocket` serves it at `/mimid/frontend` on the HTTP listener
-//!   (`listen`, which it needs) and on `[jmap] listen_tls`, one frame
+//! - `websocket` serves it at `/mimid/frontend` on `[jmap] listen_tls`,
+//!   which it needs, and never on the plain HTTP listener: one frame
 //!   body to a binary message, after the Host check every path there
-//!   has, and with any `Origin` in `allowed_origins`.
+//!   has, and only with an `Origin` in `allowed_origins` (decision
+//!   mimid-1wgh.334 as Mark decided it).
 //!
 //! Over TCP, TLS and the WebSocket the hello's credential is the only
 //! gate: there is no peer uid to check (decision mimid-1wgh.273, as Mark
 //! reviewed it).
 //!
-//! With `[jmap] enabled = false`, no `[irc]` and no `[frontend_socket]`
+//! With `[jmap] enabled = false`, no `[irc]` and no `[frontend]`
 //! transport, the daemon would serve nothing, and the configuration is
 //! refused.
 //!
@@ -377,7 +378,7 @@ pub struct Config {
     /// The front-end socket (docs/design/agent-frontend-protocol.md §4);
     /// off by default.
     #[serde(default)]
-    pub frontend_socket: FrontendSocketSetting,
+    pub frontend: FrontendSetting,
     /// Where to export spans, log records and metrics
     /// (`mimid_telemetry::TelemetryConfig`, the same table mimid-server
     /// takes); `None`, the default, exports nothing. The agent runs on
@@ -531,14 +532,14 @@ impl Default for SelfRoomSetting {
     }
 }
 
-/// The `[frontend_socket]` table (docs/design/agent-frontend-protocol.md
+/// The `[frontend]` table (docs/design/agent-frontend-protocol.md
 /// §4; the `frontend_socket` module): the front-end protocol's
 /// transports, each off by default. INVENTED, NOT FROM SPEC (decisions
 /// mimid-1wgh.173, mimid-1wgh.277, and mimid-1wgh.273 as Mark reviewed
 /// it; the readings taken are decision mimid-1wgh.334's).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FrontendSocketSetting {
+pub struct FrontendSetting {
     /// Whether the daemon serves the front-end protocol on a Unix
     /// socket; false by default.
     #[serde(default)]
@@ -556,13 +557,14 @@ pub struct FrontendSocketSetting {
     /// `None`, the default, for none.
     #[serde(default)]
     pub listen_tls: Option<SocketAddr>,
-    /// Whether the HTTP listeners serve the protocol over a WebSocket at
-    /// `/mimid/frontend`; false by default. Needs `listen`.
+    /// Whether the `[jmap] listen_tls` listener serves the protocol over
+    /// a WebSocket at `/mimid/frontend`; false by default. Needs `[jmap]
+    /// listen_tls`: the plain HTTP listener never serves it.
     #[serde(default)]
     pub websocket: bool,
 }
 
-impl FrontendSocketSetting {
+impl FrontendSetting {
     /// Whether any transport is on.
     #[must_use]
     pub fn serves(&self) -> bool {
@@ -578,19 +580,17 @@ impl FrontendSocketSetting {
             .unwrap_or_else(|| state_dir.join(mimid_frontend::flow::SOCKET_NAME))
     }
 
-    /// Checks what serde cannot; `listen` is whether the agent has its
-    /// HTTP listener, and `tls` whether it has `[tls]`.
-    fn check(&self, listen: bool, tls: bool) -> Result<(), ConfigError> {
+    /// Checks what serde cannot; `jmap_tls` is whether the agent has
+    /// `[jmap] listen_tls`, and `tls` whether it has `[tls]`.
+    fn check(&self, jmap_tls: bool, tls: bool) -> Result<(), ConfigError> {
         if let Some(path) = &self.path {
             if !self.enabled {
-                return Err(ConfigError::FrontendSocket(
-                    "[frontend_socket] path needs enabled = true",
+                return Err(ConfigError::Frontend(
+                    "[frontend] path needs enabled = true",
                 ));
             }
             if !path.is_absolute() {
-                return Err(ConfigError::FrontendSocket(
-                    "[frontend_socket] path must be absolute",
-                ));
+                return Err(ConfigError::Frontend("[frontend] path must be absolute"));
             }
         }
         if let Some(addr) = self.listen
@@ -599,11 +599,11 @@ impl FrontendSocketSetting {
             return Err(ConfigError::FrontendNotLoopback(addr));
         }
         if self.listen_tls.is_some() && !tls {
-            return Err(ConfigError::NoTls("[frontend_socket] listen_tls"));
+            return Err(ConfigError::NoTls("[frontend] listen_tls"));
         }
-        if self.websocket && !listen {
-            return Err(ConfigError::FrontendSocket(
-                "[frontend_socket] websocket needs listen, the HTTP listener it is served on",
+        if self.websocket && !jmap_tls {
+            return Err(ConfigError::Frontend(
+                "[frontend] websocket needs [jmap] listen_tls, the only listener it is served on",
             ));
         }
         Ok(())
@@ -822,7 +822,7 @@ impl Config {
     /// `key_packages` outside its bounds, [`ConfigError::Origin`] for a bad
     /// `allowed_origins` entry, [`ConfigError::IrcServerName`] for a bad
     /// `[irc].server_name`, [`ConfigError::NothingServed`] with JMAP
-    /// off, no `[irc]` and no `[frontend_socket]`, [`ConfigError::NoTls`] for a `listen_tls`
+    /// off, no `[irc]` and no `[frontend]`, [`ConfigError::NoTls`] for a `listen_tls`
     /// without `[tls]`, and [`ConfigError::JmapOff`] for
     /// `[jmap] listen_tls` with JMAP off.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
@@ -870,7 +870,7 @@ impl Config {
             tls,
             tailnet,
             self_room,
-            frontend_socket,
+            frontend,
             telemetry,
             // Not a key of the file: two configurations of the same text
             // read from different paths have not changed.
@@ -911,10 +911,7 @@ impl Config {
             ("[tls]", tls == &running.tls),
             ("[tailnet]", tailnet == &running.tailnet),
             ("[self_room]", self_room == &running.self_room),
-            (
-                "[frontend_socket]",
-                frontend_socket == &running.frontend_socket,
-            ),
+            ("[frontend]", frontend == &running.frontend),
             ("[telemetry]", telemetry == &running.telemetry),
         ] {
             if !unchanged {
@@ -974,11 +971,11 @@ impl Config {
             if irc.listen_tls.is_some() && self.tls.is_none() {
                 return Err(ConfigError::NoTls("[irc] listen_tls"));
             }
-        } else if !self.jmap.enabled && !self.frontend_socket.serves() {
+        } else if !self.jmap.enabled && !self.frontend.serves() {
             return Err(ConfigError::NothingServed);
         }
-        self.frontend_socket
-            .check(self.listen.is_some(), self.tls.is_some())?;
+        self.frontend
+            .check(self.jmap.listen_tls.is_some(), self.tls.is_some())?;
         if let Some(tls) = &self.tls {
             tls.check().map_err(ConfigError::Tls)?;
         }
@@ -988,9 +985,9 @@ impl Config {
         // instead of leaving the operator to wonder.
         // An IRC front end of its own process asks the same rules over
         // the front-end socket (`PeerIdentify`; decision mimid-1wgh.270).
-        if self.tailnet.identity && self.irc.is_none() && !self.frontend_socket.serves() {
+        if self.tailnet.identity && self.irc.is_none() && !self.frontend.serves() {
             return Err(ConfigError::Tailnet(
-                "[tailnet] identity = true needs [irc] or [frontend_socket]: it applies to \
+                "[tailnet] identity = true needs [irc] or [frontend]: it applies to \
                  IRC alone, because the HTTP endpoint keeps its credential",
             ));
         }
@@ -1150,10 +1147,10 @@ pub enum ConfigError {
     /// JMAP is on and there is no `listen`.
     #[error("listen is required unless [jmap] enabled = false")]
     NoListen,
-    /// JMAP is off and there is no `[irc]` and no `[frontend_socket]`:
+    /// JMAP is off and there is no `[irc]` and no `[frontend]`:
     /// the daemon would serve nothing.
     #[error(
-        "[jmap] enabled = false with no [irc] and no [frontend_socket]: the agent would serve nothing"
+        "[jmap] enabled = false with no [irc] and no [frontend]: the agent would serve nothing"
     )]
     NothingServed,
     /// A TLS listener is configured without `[tls]` (client-survey.md
@@ -1169,15 +1166,15 @@ pub enum ConfigError {
     /// `[tailnet]` is wrong.
     #[error("{0}")]
     Tailnet(&'static str),
-    /// `[frontend_socket] listen` is not a loopback address.
+    /// `[frontend] listen` is not a loopback address.
     #[error(
-        "[frontend_socket] listen address {0} is not loopback; plain TCP is served only on \
+        "[frontend] listen address {0} is not loopback; plain TCP is served only on \
          loopback, so use listen_tls off this machine"
     )]
     FrontendNotLoopback(SocketAddr),
-    /// `[frontend_socket]` is wrong otherwise.
+    /// `[frontend]` is wrong otherwise.
     #[error("{0}")]
-    FrontendSocket(&'static str),
+    Frontend(&'static str),
 }
 
 #[cfg(test)]
@@ -1519,10 +1516,10 @@ mod tests {
     /// Every front-end transport is off by default, and with any one on
     /// the daemon serves something even with JMAP off and no `[irc]`.
     #[test]
-    fn the_frontend_socket_is_off_by_default_and_counts_as_served() {
+    fn the_frontend_is_off_by_default_and_counts_as_served() {
         let base = config_with_listen("127.0.0.1:0");
-        let default = Config::parse(&base).unwrap().frontend_socket;
-        assert_eq!(default, FrontendSocketSetting::default());
+        let default = Config::parse(&base).unwrap().frontend;
+        assert_eq!(default, FrontendSetting::default());
         assert!(!default.serves());
         assert_eq!(
             default.socket_path(Path::new("/tmp/state")),
@@ -1533,25 +1530,29 @@ mod tests {
             "enabled = true\npath = \"/run/user/1000/fe.sock\"",
             "listen = \"127.0.0.1:8486\"",
             "listen = \"[::1]:8486\"",
-            "websocket = true",
         ] {
             let on = Config::parse(&format!(
-                "{base}\n[jmap]\nenabled = false\n[frontend_socket]\n{table}\n"
+                "{base}\n[jmap]\nenabled = false\n[frontend]\n{table}\n"
             ))
             .unwrap_or_else(|e| panic!("{table}: {e}"));
-            assert!(on.frontend_socket.serves(), "{table}");
+            assert!(on.frontend.serves(), "{table}");
         }
-        let unknown = Config::parse(&format!("{base}\n[frontend_socket]\nport = 1\n"));
+        let unknown = Config::parse(&format!("{base}\n[frontend]\nport = 1\n"));
         assert!(matches!(unknown, Err(ConfigError::Parse(_))), "{unknown:?}");
+        // The table's old name is gone, not an alias (decision
+        // mimid-1wgh.334 item 1 as Mark decided it).
+        let old = Config::parse(&format!("{base}\n[frontend_socket]\nenabled = true\n"));
+        assert!(matches!(old, Err(ConfigError::Parse(_))), "{old:?}");
     }
 
-    /// `[frontend_socket]`'s checks (decision mimid-1wgh.334): plain TCP
-    /// on loopback only, TLS only with `[tls]`, the WebSocket only with
-    /// an HTTP listener, and a path only absolute and with `enabled`.
+    /// `[frontend]`'s checks (decision mimid-1wgh.334): plain TCP on
+    /// loopback only, TLS only with `[tls]`, the WebSocket only with
+    /// `[jmap] listen_tls` (never the plain HTTP listener alone), and a
+    /// path only absolute and with `enabled`.
     #[test]
-    fn frontend_socket_settings_are_checked() {
+    fn frontend_settings_are_checked() {
         let base = config_with_listen("127.0.0.1:0");
-        let parse = |table: &str| Config::parse(&format!("{base}\n[frontend_socket]\n{table}\n"));
+        let parse = |table: &str| Config::parse(&format!("{base}\n[frontend]\n{table}\n"));
         for listen in ["0.0.0.0:8486", "[::]:8486", "192.0.2.1:8486"] {
             assert!(
                 matches!(
@@ -1563,25 +1564,29 @@ mod tests {
         }
         assert!(matches!(
             parse("listen_tls = \"0.0.0.0:8487\""),
-            Err(ConfigError::NoTls("[frontend_socket] listen_tls"))
+            Err(ConfigError::NoTls("[frontend] listen_tls"))
         ));
         for table in [
             "path = \"/run/fe.sock\"",
             "enabled = true\npath = \"fe.sock\"",
         ] {
             assert!(
-                matches!(parse(table), Err(ConfigError::FrontendSocket(_))),
+                matches!(parse(table), Err(ConfigError::Frontend(_))),
                 "{table}"
             );
         }
-        let no_listen = Config::parse(&format!(
-            "{}\n[jmap]\nenabled = false\n[frontend_socket]\nwebsocket = true\n",
-            base.replace("listen = \"127.0.0.1:0\"", "")
+        // The plain loopback HTTP listener alone is not enough.
+        assert!(matches!(
+            parse("websocket = true"),
+            Err(ConfigError::Frontend(_))
         ));
-        assert!(
-            matches!(no_listen, Err(ConfigError::FrontendSocket(_))),
-            "{no_listen:?}"
-        );
+        let tls = "[tls]\nsource = \"files\"\nnames = [\"a.example\"]\n\
+                   [tls.files]\ncert = \"/x/cert.pem\"\nkey = \"/x/key.pem\"\n";
+        let over_tls = Config::parse(&format!(
+            "{base}\n[jmap]\nlisten_tls = \"127.0.0.1:0\"\n{tls}[frontend]\nwebsocket = true\n"
+        ))
+        .unwrap();
+        assert!(over_tls.frontend.websocket && over_tls.frontend.serves());
     }
 
     /// Decision mimid-1wgh.92: `[irc] listen` takes any address, the

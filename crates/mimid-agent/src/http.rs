@@ -23,10 +23,10 @@
 //! - `POST /mimid/ws-ticket`: a single-use ticket for opening `/jmap/ws`
 //!   from a browser (INVENTED, NOT FROM SPEC; decision mimid-1wgh.195;
 //!   [`post_ws_ticket`]).
-//! - `GET /mimid/frontend`, with `[frontend_socket] websocket`: the
+//! - `GET /mimid/frontend`, with `[frontend] websocket`: the
 //!   front-end protocol over a WebSocket (INVENTED, NOT FROM SPEC; bead
 //!   mimid-wmdj.1.10; decision mimid-1wgh.334; the `frontend_socket`
-//!   module), on both listeners.
+//!   module), on the `[jmap] listen_tls` listener only.
 //!
 //! With `[jmap] enabled = false` there is no JMAP account: every route but
 //! the did:webvh log and the state answer `404` with an RFC 7807 body,
@@ -99,13 +99,15 @@
 //!    loop does not slow the user's own clients for long.
 //!
 //!    The front-end WebSocket (`GET /mimid/frontend`, with
-//!    `[frontend_socket] websocket`) asks no credential here: its hello
+//!    `[frontend] websocket`) asks no credential here: its hello
 //!    carries one, which `frontend_socket::admit` checks after the
-//!    upgrade, slowed per source as above. An upgrade that carries an
-//!    `Origin` must carry one in `allowed_origins`, or it is `403`
-//!    before the upgrade; one with none is a program, not a page, and
-//!    goes on to its hello (decision mimid-1wgh.334 item 5). The Host
-//!    check above applies to it as to every path.
+//!    upgrade, slowed per source as above. The upgrade must carry an
+//!    `Origin` in `allowed_origins`, or it is `403` before the upgrade,
+//!    one with no `Origin` too; a program sends the one it is configured
+//!    with (decision mimid-1wgh.334 item 5 as Mark decided it). The Host
+//!    check above applies to it as to every path. It is served only on
+//!    the TLS listener (item 7): on the plain one the path is not
+//!    routed.
 //!
 //! A response to a request whose `Origin` is in the list, the `401`
 //! included, carries `Access-Control-Allow-Origin` with that exact origin;
@@ -388,8 +390,9 @@ pub(crate) struct Endpoint {
     /// this listener's port besides the loopback ones; empty on the plain
     /// loopback listener (docs/design/frontend-auth.md §5.3).
     pub(crate) names: Vec<String>,
-    /// The front-end protocol's shared state, with `[frontend_socket]
-    /// websocket`: `/mimid/frontend` is served only then.
+    /// The front-end protocol's shared state, with `[frontend]
+    /// websocket` and on the `[jmap] listen_tls` listener only:
+    /// `/mimid/frontend` is served only then.
     pub(crate) frontend: Option<Arc<crate::frontend_socket::Shared>>,
 }
 
@@ -831,13 +834,14 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
         && endpoint.local_ca.is_some()
         && request.uri().path().starts_with(crate::local_ca::CA_PATH);
     // The front-end WebSocket's credential is in its hello, which
-    // `frontend_socket::admit` checks (decision mimid-1wgh.334 item 5).
-    // A page (anything that sends an Origin) must be an allowed one;
-    // refused before the upgrade, so it cannot try a credential at all.
+    // `frontend_socket::admit` checks (decision mimid-1wgh.334 item 5
+    // as Mark decided it). The upgrade must carry an allowed Origin,
+    // and one with none is refused too; refused before the upgrade, so
+    // it cannot try a credential at all.
     let frontend = request.method() == Method::GET
         && endpoint.frontend.is_some()
         && request.uri().path() == crate::frontend_socket::WEBSOCKET_PATH;
-    if frontend && origin.is_none() && request.headers().contains_key(header::ORIGIN) {
+    if frontend && origin.is_none() {
         tracing::debug!("front-end WebSocket refused: Origin is not allowed");
         let mut response = problem_response(StatusCode::FORBIDDEN, FORBIDDEN_BODY);
         if !endpoint.allowed_origins.is_empty() {
@@ -1742,8 +1746,8 @@ async fn get_websocket(
 }
 
 /// `GET /mimid/frontend`: the front-end protocol over a WebSocket (bead
-/// mimid-wmdj.1.10; decision mimid-1wgh.334 items 5 and 6). [`guard`]
-/// has checked the Host and the Origin; the hello's credential is
+/// mimid-wmdj.1.10; decision mimid-1wgh.334 items 5 to 7), on the TLS
+/// listener only. [`guard`] has checked the Host and the Origin; the hello's credential is
 /// checked by `frontend_socket::admit`, like every transport's. A
 /// message is at most a frame's body, [`mimid_frontend::MAX_FRAME_LEN`].
 async fn get_frontend(

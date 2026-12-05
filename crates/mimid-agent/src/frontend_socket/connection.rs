@@ -55,7 +55,7 @@ pub(crate) enum Peer {
     Tcp(SocketAddr),
     /// TLS, past its handshake.
     Tls(SocketAddr),
-    /// A WebSocket upgrade on one of the HTTP listeners, past the
+    /// A WebSocket upgrade on the `[jmap] listen_tls` listener, past the
     /// endpoint's Host and Origin checks.
     WebSocket(SocketAddr),
 }

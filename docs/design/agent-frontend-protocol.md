@@ -215,19 +215,22 @@ someone may want, and on reviewing decision mimid-1wgh.273
 more transports carry the same frames, each off by default (bead
 mimid-wmdj.1.10; decision mimid-1wgh.334 has the readings):
 
-- **Plain TCP**, `[frontend_socket] listen`, on a loopback address only:
+- **Plain TCP**, `[frontend] listen`, on a loopback address only:
   the frames and the hello's credential are plaintext, so it is no
   wider than the agent's plain HTTP listener.
-- **TLS**, `[frontend_socket] listen_tls`, on any address, with the
+- **TLS**, `[frontend] listen_tls`, on any address, with the
   certificate of the agent's `[tls]`, as its other TLS listeners. A
   front end on another machine, or on Windows, uses this one.
-- **A WebSocket** at `/mimid/frontend` on the agent's HTTP listener and
-  its `[jmap] listen_tls`, `[frontend_socket] websocket`. One binary
-  message holds one frame's body, without its length (§4.1). The
-  upgrade passes the endpoint's Host check like every path there; an
-  upgrade with an `Origin` must name one in `allowed_origins`, and one
-  without is a program and goes on to its hello. The HTTP credential
-  is not asked for on this path.
+- **A WebSocket** at `/mimid/frontend` on the agent's `[jmap]
+  listen_tls`, `[frontend] websocket`; never on the plain loopback
+  HTTP listener, and `websocket` without `[jmap] listen_tls` is a
+  configuration error. One binary message holds one frame's body,
+  without its length (§4.1). The upgrade passes the endpoint's Host
+  check like every path there, and must carry an `Origin` in
+  `allowed_origins`, or it is `403` before the upgrade, one without an
+  `Origin` too: a program front end sends a listed one (decision
+  mimid-1wgh.334 items 5 and 7, as Mark decided them). The HTTP
+  credential is not asked for on this path.
 
 Over all three the hello's credential is the only gate: there is no
 peer uid. The conversation, the limits and the checks after the
@@ -238,7 +241,7 @@ Two practical notes. A socket path fits in 108 octets on Linux and 104
 on macOS (`sun_path`), so the path is the state directory's and short
 (`<state_dir>/frontend.sock` rather than anything nested); the agent
 refuses a path that will not fit, rather than truncating it. The path
-may be configured (`[frontend_socket] path`) into another directory,
+may be configured (`[frontend] path`) into another directory,
 which must then be 0700 and the agent user's own. Windows has no
 socket of this kind to reach: a front end there uses TLS (above). And
 the socket is in the filesystem and not in the abstract namespace,
@@ -565,12 +568,12 @@ string.
 ### 4.5 The agent's side
 
 Built in mimid-agent's `frontend_socket` module (bead mimid-wmdj.1.3),
-behind `[frontend_socket] enabled`, off by default (decision
+behind `[frontend] enabled`, off by default (decision
 mimid-1wgh.277).
 
 **Start.** After `Agent::open` has taken the state lock, the agent
 takes the socket's path, `<state_dir>/frontend.sock` or
-`[frontend_socket] path`, and its temporary name beside it, the path's
+`[frontend] path`, and its temporary name beside it, the path's
 file stem with `.tmp` (`frontend.tmp` for the default; a path whose
 name ends in `.tmp` is refused). It refuses either of `sun_path`'s
 size or more (108 octets on Linux, 104 on macOS and the BSDs, the NUL
@@ -585,10 +588,10 @@ a socket of a wider mode, without touching the process's umask
 (decisions mimid-1wgh.273, mimid-1wgh.334 item 2). The socket is
 removed when the daemon stops, if the path still names it.
 
-`[frontend_socket] listen` binds plain TCP and is refused off loopback;
+`[frontend] listen` binds plain TCP and is refused off loopback;
 `listen_tls` binds TLS, its handshakes as the HTTPS listener's
-(`crate::https`); `websocket` adds `/mimid/frontend` to both HTTP
-endpoints. Every transport shares one connection limit and one set of
+(`crate::https`); `websocket` adds `/mimid/frontend` to the `[jmap]
+listen_tls` endpoint, and to no other. Every transport shares one connection limit and one set of
 instance names (decision mimid-1wgh.334 item 4).
 
 **Accept**, in this order, all in one place
@@ -757,7 +760,9 @@ lands.
   cover, so a socket something answers on is refused rather than
   replaced, and TCP, TLS and WebSocket transports beside the socket
   (decision mimid-1wgh.334). What a C front end uses to reach TLS is
-  still open (decision mimid-1wgh.336).
+  settled by decision mimid-1wgh.336: the caller's own TLS through
+  `mfe_conn_feed` and `mfe_conn_output`, a tunnel as the fallback, no
+  WebSocket in C; its documentation is bead mimid-wmdj.1.10's.
 - ~~Whether blob roots need a request at all~~ (§3.3 item 2). Settled
   by decision mimid-1wgh.268 and built in bead mimid-wmdj.1.3: no
   request. The IRC front end names no blobs (only the JMAP front end

@@ -99,16 +99,16 @@
 //!
 //! # The front-end socket
 //!
-//! With `[frontend_socket] enabled` (off by default) the daemon serves
+//! With `[frontend] enabled` (off by default) the daemon serves
 //! the front-end protocol (mimid-frontend;
 //! docs/design/agent-frontend-protocol.md) on a Unix socket,
-//! `<state_dir>/frontend.sock` or `[frontend_socket] path`, mode 0600 in
+//! `<state_dir>/frontend.sock` or `[frontend] path`, mode 0600 in
 //! a 0700 directory, for a front end that runs as its own program. A
 //! connection there is taken only from a process of the agent's own uid.
-//! `[frontend_socket] listen` serves the same over plain TCP on loopback,
+//! `[frontend] listen` serves the same over plain TCP on loopback,
 //! `listen_tls` over TLS on any address, and `websocket` at
-//! `/mimid/frontend` on the HTTP listeners, each off by default (bead
-//! mimid-wmdj.1.10). Over every transport the hello must carry a
+//! `/mimid/frontend` on the `[jmap] listen_tls` listener only, each off
+//! by default (beads mimid-wmdj.1.10, mimid-wmdj.1.14). Over every transport the hello must carry a
 //! credential, the local token or an app password, checked by the same
 //! credential table as every other listener's (decision mimid-1wgh.264).
 //! The [`frontend_socket`] module documents the checks, their order and
@@ -221,7 +221,7 @@
 //! - The JMAP client is authenticated by the local token alone, not by
 //!   peer credentials on a Unix socket: any process that can read the
 //!   token file can act as the user. The front-end socket of
-//!   `[frontend_socket]` (the [`frontend_socket`] module, off by
+//!   `[frontend]` (the [`frontend_socket`] module, off by
 //!   default) checks both: the peer's uid, and a credential in its hello.
 //! - The endpoint is plain HTTP on `listen`, which is loopback only.
 //!   `[jmap] listen_tls` adds an HTTPS listener on any address, with its
@@ -302,7 +302,7 @@ pub mod token;
 pub mod validity;
 
 pub use config::{
-    Config, ConfigError, FrontendSocketSetting, Invites, IrcSetting, JmapSetting, SelfRoomSetting,
+    Config, ConfigError, FrontendSetting, Invites, IrcSetting, JmapSetting, SelfRoomSetting,
 };
 pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError};
 pub use http::{

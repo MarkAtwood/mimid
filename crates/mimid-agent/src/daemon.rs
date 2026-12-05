@@ -1,6 +1,6 @@
 //! [`Daemon`]: the agent, its plaintext store, its front ends over the
 //! store (JMAP Chat on the HTTP endpoint unless `[jmap] enabled = false`,
-//! IRC with `[irc]`, and the front-end socket with `[frontend_socket]`),
+//! IRC with `[irc]`, and the front-end socket with `[frontend]`),
 //! the sync loop, and the expiry loop that deletes
 //! messages at their time (docs/design/agent-frontends.md §7.20 to §7.23).
 //! The loops are mimid-agent-store's [`Runner`], which embedders run too;
@@ -43,10 +43,10 @@ pub struct Daemon {
     https: Option<Https>,
     /// The IRC front end, with `[irc]`.
     irc: Option<IrcFrontEnd>,
-    /// The front-end socket, with `[frontend_socket] enabled`.
+    /// The front-end socket, with `[frontend] enabled`.
     frontend_socket: Option<crate::frontend_socket::FrontendSocket>,
     /// The front-end protocol's TCP and TLS listeners, with
-    /// `[frontend_socket] listen` or `listen_tls`.
+    /// `[frontend] listen` or `listen_tls`.
     frontend_net: Option<crate::frontend_socket::FrontendNet>,
     /// The TLS certificate source, with `[tls]`.
     tls: Option<Arc<crate::tls::Tls>>,
@@ -176,7 +176,7 @@ pub enum StartError {
     /// The blob store (`<state_dir>/blobs`) could not be opened.
     #[error("opening the blob store")]
     Blobs(#[from] mimid_agent_jmap::BlobError),
-    /// The front-end socket could not be set up (`[frontend_socket]`).
+    /// The front-end socket could not be set up (`[frontend]`).
     #[error("the front-end socket")]
     FrontendSocket(#[from] crate::frontend_socket::SocketError),
 }
@@ -354,19 +354,19 @@ impl Daemon {
         };
         // What every front-end transport shares: one connection limit
         // and one set of instance names (decision mimid-1wgh.334 item 4).
-        let frontend = config.frontend_socket.serves().then(|| {
+        let frontend = config.frontend.serves().then(|| {
             crate::frontend_socket::Shared::new(
                 Arc::clone(&store),
                 Arc::clone(&credentials),
                 tailnet.clone(),
             )
         });
-        // `[frontend_socket] websocket`: /mimid/frontend on both HTTP
-        // listeners (bead mimid-wmdj.1.10).
-        let frontend_ws = frontend
-            .as_ref()
-            .filter(|_| config.frontend_socket.websocket);
-        let endpoint_for = |base: &str, port: u16, names: Vec<String>| {
+        // `[frontend] websocket`: /mimid/frontend on the `[jmap]
+        // listen_tls` listener only, never the plain HTTP one (bead
+        // mimid-wmdj.1.14; decision mimid-1wgh.334 item 7 as Mark
+        // decided it). Config::check refuses websocket without it.
+        let frontend_ws = frontend.as_ref().filter(|_| config.frontend.websocket);
+        let endpoint_for = |base: &str, port: u16, names: Vec<String>, tls: bool| {
             let jmap = match &chat {
                 Some(chat) => {
                     let push = chat.push_store().is_some();
@@ -400,7 +400,7 @@ impl Daemon {
                 local_ca: ca_page.clone(),
                 port,
                 names,
-                frontend: frontend_ws.cloned(),
+                frontend: frontend_ws.filter(|_| tls).cloned(),
             }))
         };
         let http = match &listener {
@@ -419,6 +419,7 @@ impl Daemon {
                     &format!("http://{local_addr}"),
                     local_addr.port(),
                     Vec::new(),
+                    false,
                 )?;
                 Some(endpoint)
             }
@@ -428,7 +429,7 @@ impl Daemon {
         let https = match &tls_listener {
             Some((_, local_addr)) => {
                 let (base, names) = https_endpoint(config.tls.as_ref(), *local_addr);
-                Some(endpoint_for(&base, local_addr.port(), names)?)
+                Some(endpoint_for(&base, local_addr.port(), names, true)?)
             }
             None => None,
         };
@@ -528,18 +529,17 @@ impl Daemon {
             }
             None => None,
         };
-        // `[frontend_socket] listen` and `listen_tls` (bead
+        // `[frontend] listen` and `listen_tls` (bead
         // mimid-wmdj.1.10). Config::check refuses a non-loopback listen
         // and listen_tls without [tls].
         let frontend_net = match &frontend {
             Some(shared)
-                if config.frontend_socket.listen.is_some()
-                    || config.frontend_socket.listen_tls.is_some() =>
+                if config.frontend.listen.is_some() || config.frontend.listen_tls.is_some() =>
             {
                 Some(
                     crate::frontend_socket::FrontendNet::bind(
-                        config.frontend_socket.listen,
-                        config.frontend_socket.listen_tls,
+                        config.frontend.listen,
+                        config.frontend.listen_tls,
                         tls.as_ref().map(|t| t.server_config()),
                         Arc::clone(shared),
                     )
@@ -553,9 +553,9 @@ impl Daemon {
         // the default path is this daemon's to replace) and after every
         // other listener, so a start that fails leaves no socket behind.
         let frontend_socket = match &frontend {
-            Some(shared) if config.frontend_socket.enabled => {
+            Some(shared) if config.frontend.enabled => {
                 Some(crate::frontend_socket::FrontendSocket::bind(
-                    &config.frontend_socket.socket_path(&config.state_dir),
+                    &config.frontend.socket_path(&config.state_dir),
                     Arc::clone(shared),
                 )?)
             }
@@ -619,7 +619,7 @@ impl Daemon {
         self.irc.as_ref().and_then(IrcFrontEnd::tls_addr)
     }
 
-    /// The front-end socket's path; `None` without `[frontend_socket]
+    /// The front-end socket's path; `None` without `[frontend]
     /// enabled`.
     pub fn frontend_socket_path(&self) -> Option<&std::path::Path> {
         self.frontend_socket
@@ -628,7 +628,7 @@ impl Daemon {
     }
 
     /// The front-end protocol's plain TCP address; `None` without
-    /// `[frontend_socket] listen`.
+    /// `[frontend] listen`.
     pub fn frontend_tcp_addr(&self) -> Option<SocketAddr> {
         self.frontend_net
             .as_ref()
@@ -636,7 +636,7 @@ impl Daemon {
     }
 
     /// The front-end protocol's TLS address; `None` without
-    /// `[frontend_socket] listen_tls`.
+    /// `[frontend] listen_tls`.
     pub fn frontend_tls_addr(&self) -> Option<SocketAddr> {
         self.frontend_net
             .as_ref()
@@ -722,7 +722,7 @@ impl Daemon {
             frontend_socket = %self.frontend_socket_path().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
             frontend_listen = %self.frontend_tcp_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_listen_tls = %self.frontend_tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
-            frontend_websocket = self.http.as_ref().is_some_and(|http| http.endpoint.frontend.is_some()),
+            frontend_websocket = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
             user = %self.user_uri,
             server_url = %self.server_url,
             "mimid-agent listening"

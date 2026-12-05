@@ -128,7 +128,7 @@ async fn no_secret_of_the_frontend_socket_reaches_the_log() {
         ALICE,
         dir.path(),
         "never",
-        "[frontend_socket]\nenabled = true\n",
+        "[frontend]\nenabled = true\n",
     ))
     .unwrap();
     let path = config.state_dir.join(flow::SOCKET_NAME);

@@ -40,7 +40,7 @@ async fn a_c_front_end_loads_subscribes_sends_and_sees_its_message() {
         ALICE,
         dir.path(),
         "never",
-        "[frontend_socket]\nenabled = true\n",
+        "[frontend]\nenabled = true\n",
     ))
     .unwrap();
     let alice = Running::start(&config).await;

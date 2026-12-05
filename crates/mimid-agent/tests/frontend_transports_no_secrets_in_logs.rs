@@ -60,7 +60,9 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
         dir.path(),
         "never",
         &format!(
-            "[frontend_socket]\nlisten = \"127.0.0.1:0\"\nlisten_tls = \"127.0.0.1:0\"\n\
+            "allowed_origins = [\"https://fe.example\"]\n\
+             [jmap]\nlisten_tls = \"127.0.0.1:0\"\n\
+             [frontend]\nlisten = \"127.0.0.1:0\"\nlisten_tls = \"127.0.0.1:0\"\n\
              websocket = true\n\
              [tls]\nsource = \"files\"\nnames = [\"localhost\"]\n\
              [tls.files]\ncert = \"{}\"\nkey = \"{}\"\n",
@@ -83,8 +85,12 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
             config: tls_client_config(),
         },
         Transport::WebSocket {
-            url: format!("ws://127.0.0.1:{}{WEBSOCKET_PATH}", alice.addr.port()),
-            tls: None,
+            url: format!(
+                "wss://localhost:{}{WEBSOCKET_PATH}",
+                alice.https.unwrap().port()
+            ),
+            tls: tls_client_config(),
+            origin: "https://fe.example".to_owned(),
         },
     ];
     for (n, transport) in transports.into_iter().enumerate() {
