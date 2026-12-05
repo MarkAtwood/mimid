@@ -1,0 +1,26 @@
+{
+  "id": "mimid-1wgh.344",
+  "title": "Decision: the catalogue commands in the JMAP system Chat: room arguments, names, create's name, numbers and the look-up warning",
+  "description": "INVENTED, NOT FROM SPEC. How the room catalogue's service commands (decisions mimid-1wgh.319, .328, .343) read and answer in the JMAP system Chat (docs/design/room-catalogue.md §6.2; bead mimid-7n7n.41.10). draft-atwood-jmap-chat-00 §The System Chat lets the server treat a Message there as a request and says nothing of which; JMAP Chat has no room-name syntax. Pending Mark.\n\n1. How a \u003croom\u003e argument is read. Readings: (a) a room URI or the number of the last catalogue listing only; (b) those, and the id of the room's Chat; (c) those, and the Chat's name; (d) those, and a #name as IRC takes it. Chosen (b): a Chat id is how every JMAP method names a room (and is the room record's store key, so it costs one lookup), and access on a room the user is in, not discoverable and so not in the catalogue, needs a name the JMAP client already holds. (c) is refused because Chat names are not unique and are peer text; (d) because the channel name is kept by the IRC front end in ext[\"irc\"] and means nothing to a JMAP user. A #word, or any other word, gets the line asking for a room URI, a Chat id or the number catalogue printed.\n\n2. How an answer names a room. By URI, followed by its name quoted with {:?} where one is known: the room record's name for a room the user is in (what its Chat is called), else the catalogue's best name (details room_name, else the latest sighting's name). The URI is what a line to type back uses (lookup \u003curi\u003e again), never the name. Caller::room_title in the shared module; IRC keeps its channel.\n\n3. create's name. Free text: every word after create up to the trailing run of flag words (discoverable, private, open, invite, public, any ASCII case), as typed with its inner spacing; at least one word is the name, so \"create open\" hosts a room named \"open\". A leading # is kept, as any other character. The usage line says \u003cname\u003e, not #name. Cost: a room whose name ends in a flag word cannot be made with that name here (name it after, with Chat/set).\n\n4. The catalogue numbers (decision .343 item 1, reading (b)): kept per system Chat, in the JMAP front end's memory, shared by every JMAP client of the account, because the listing is one notice in the one system Chat that every client reads. A request from any client may use the numbers the last listing printed; they are lost when the agent stops and when the system Chat is destroyed (the next one starts with none).\n\n5. §5.1 rule 5's warning (decision .343 item 9 left the system Chat at every look-up): once per system Chat per run of the agent, before its first look-up, kept with the numbers; again after a restart or a new system Chat. Readings: every look-up (noise in a stored Chat that keeps the first warning in view); once per system Chat for ever (needs a stored flag, and a Chat whose notices expired would lose the warning with no way to see it again); per JMAP session (JMAP over HTTP has no session to hang it on). Cost: a user who reads the system Chat after a restart sees the warning again.\n\n6. Help: the system Chat's help lists catalogue, lookup, join, forget-room and access with IRC's entries, create with its own entry (free-text name), and says what a \u003croom\u003e is here.\n\nCode: crates/mimid-agent-store/src/service.rs, service/catalogue.rs; crates/mimid-agent-jmap/src/command.rs.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T10:53:03.637241049Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T10:53:03.637241049Z",
+  "labels": [
+    "human",
+    "jmap"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.344",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-05T10:53:03.704045806Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
