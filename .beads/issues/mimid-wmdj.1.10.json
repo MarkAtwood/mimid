@@ -2,13 +2,18 @@
   "id": "mimid-wmdj.1.10",
   "title": "FP 3b: front-end protocol options: configurable socket path; TCP (loopback plain, TLS anywhere); WebSocket on the agent's listeners",
   "description": "Per Mark 2026-12-04 on decision mimid-1wgh.273. (1) [frontend_socket] path. (2) [frontend_tcp] (or similar): plain TCP bound to loopback only, and TLS on any address with the agent's [tls] certificates; the hello credential (decision .264) is the only gate. (3) WebSocket at /mimid/frontend on the existing HTTP and TLS listeners: one CBOR map per binary message, Host check and Origin against allowed_origins as the JMAP WebSocket, credential in the hello. All off by default. New AGENTS.md security-table rows (ask Mark). mimid-frontend-client and the C library gain the TCP/TLS transport (C: plain TCP and TLS via the platform or a documented tunnel; decide in a decision bead); purple-mimi on Windows becomes possible (update agent-frontend-protocol.md §4 and purple-mimi.md). Tests: each transport refuses a wrong or missing credential; plain TCP refuses a non-loopback bind; WS refuses a bad Host/Origin; the same round trip over each transport; log canary. After FP 5c.",
-  "status": "open",
+  "notes": "Proposed AGENTS.md changes for FP 3b (for Mark; not applied). Security table, \"Authorization happens in exactly one place per boundary\":\n\n1. Replace the front-end socket row with:\n\n| Agent (front-end socket, `\u003cstate_dir\u003e/frontend.sock` or `[frontend_socket] path`, `[frontend_socket] enabled`) | The socket is mode 0600 in a directory that must be 0700 and owned by the agent's uid; a socket something still answers on at the path is refused, not replaced; at accept the peer's uid from `SO_PEERCRED` must equal the agent's (the owner of the socket it made); then the `FrontEndHello`'s credential (the local token or an app password) is checked by `Credentials::check_bearer`, failures slowed per source with the socket counted as 127.0.0.1 (`credentials::limits`), all in `frontend_socket::connection::admit` (decisions mimid-1wgh.264, mimid-1wgh.274, mimid-1wgh.334; docs/design/agent-frontend-protocol.md §4.5). A front end's own users are checked at the agent by the same table, through the socket's `Login`, `ScramStart` and `ScramFinish` requests, with the front end's `source` given to the limiter |\n\n2. Add after it:\n\n| Agent (front-end protocol over TCP and TLS, `[frontend_socket] listen` and `listen_tls`) | Plain TCP binds a loopback address only (refused by `Config::check`, and again by `FrontendNet::bind`); TLS takes any address with the `[tls]` certificate, its handshakes bounded as the HTTPS listener's (`crate::https::TlsListener`). No peer uid: the `FrontEndHello`'s credential is the only gate, checked by `Credentials::check_bearer` in `frontend_socket::connection::admit`, failures slowed per source by the peer's address (`credentials::limits`); the connection limit and the instance names are the socket's, shared (decisions mimid-1wgh.273 as Mark reviewed it, mimid-1wgh.334; docs/design/agent-frontend-protocol.md §4, §4.5). `Login`, `ScramStart` and `ScramFinish` as on the socket |\n| Agent (front-end WebSocket, `GET /mimid/frontend` on either HTTP listener, `[frontend_socket] websocket`) | After the Host check, a request that carries an `Origin` must carry one in `allowed_origins`, or it is `403` before the upgrade; one with none goes on (decision mimid-1wgh.334 item 5). No HTTP credential is read on this path: after the upgrade the `FrontEndHello`'s credential is checked by `Credentials::check_bearer` in `frontend_socket::connection::admit`, failures slowed per source by the peer's address, as over TCP |\n\n3. Crate map, mimid-agent row. In \"Owns\", replace \"and the front-end socket (`[frontend_socket]`, off by default): mimid-frontend's protocol on `\u003cstate_dir\u003e/frontend.sock` for an out-of-process front end\" with \"and the front-end protocol (`[frontend_socket]`, every transport off by default): mimid-frontend's protocol for an out-of-process front end on a Unix socket (`\u003cstate_dir\u003e/frontend.sock` or `path`), plain TCP on loopback (`listen`), TLS (`listen_tls`) and a WebSocket at `/mimid/frontend` on its HTTP listeners (`websocket`)\". In \"Must not\", add to the plaintext exceptions: \"the plain front-end TCP listener (`[frontend_socket] listen`, loopback only, as the plain HTTP endpoint), and `/mimid/frontend` on the HTTP listeners\". The front-end socket's description there becomes \"a Unix socket 0600 in a 0700 directory of the agent's user\".\n\n4. Pre-existing gap noticed: the crate map has no mimid-frontend-client row. Proposed: | `mimid-frontend-client` | A Rust front end's side of the front-end protocol: the connection over any transport (Unix socket, TCP, TLS with the caller's rustls config, WebSocket), the mirror of the records, `StoreApi` and `Authenticator` over it | Open agent state (database, blobs, keys); hold a credential table |\nRust side built on branch worktree-agent-a6c73694a5b7c2e58, commit 5068f2d1 (feat(agent): serve the front-end protocol over TCP, TLS and WebSocket). Readings: decision mimid-1wgh.334. Tests: crates/mimid-agent/tests/frontend_transports.rs (every_transport_carries_the_same_conversation, every_transport_refuses_a_wrong_or_missing_credential, plain_tcp_refuses_a_non_loopback_address, the_websocket_refuses_a_bad_host_or_origin, a_configured_socket_path_is_made_checked_and_served), tests/frontend_transports_no_secrets_in_logs.rs (log canary), config unit tests (frontend_socket_settings_are_checked, updated the_frontend_socket_is_off_by_default_and_counts_as_served), frontend_socket unit tests (the_temporary_name_is_the_stem_with_tmp, a_socket_in_use_is_refused_and_kept), mimid-frontend-client link tests. Left open for: the AGENTS.md rows in the previous note (Mark), the C transport decision mimid-1wgh.336 (Mark) and the C side after it, purple-mimi.md after it. mimid-irc still speaks the Unix socket only.",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T21:15:06.846218845Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T21:15:06.846218845Z",
+  "updated_at": "2026-12-05T04:01:22.462471188Z",
+  "started_at": "2026-12-05T03:17:00.258812393Z",
+  "lease_expires_at": "2026-12-05T04:06:22.462471188Z",
+  "heartbeat_at": "2026-12-05T04:01:22.462471188Z",
   "labels": [
     "agent"
   ],
@@ -18,6 +23,14 @@
       "depends_on_id": "mimid-wmdj.1",
       "type": "parent-child",
       "created_at": "2026-12-04T21:15:06.892374878Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-wmdj.1.10",
+      "depends_on_id": "mimid-1wgh.336",
+      "type": "blocks",
+      "created_at": "2026-12-05T04:01:22.262426092Z",
       "created_by": "Mark Atwood",
       "metadata": "{}"
     }

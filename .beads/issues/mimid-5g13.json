@@ -1,0 +1,12 @@
+{
+  "id": "mimid-5g13",
+  "title": "Flaky: pkix_mtls_both_directions_between_two_binaries, local listener refuses after its log line",
+  "description": "crates/mimid-server/tests/mtls_binaries.rs:302 panicked once in a full workspace run (cargo test --workspace --all-features, 2026-12-05, worktree of bead mimid-7n7n.41.4, change confined to mimid-agent-core/-store): \"b.example's local listener answers: error sending request for url (http://127.0.0.1:\u003cport\u003e/local/v1/users)\" after the 'local control listener on' event was seen. Passed 3 of 3 runs alone. The log line may come before the listener accepts, or the load of the parallel suite delays it.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T04:03:15.722844576Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T04:03:15.722844576Z"
+}
