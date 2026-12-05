@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.15",
+  "title": "Catalogue scanner: IRI to URI (RFC 3987 §3.1) instead of dropping non-ASCII (decision mimid-1wgh.329, second review)",
+  "description": "Builds on branch worktree-agent-aa681ae4596dd153c commit b6f1454a (the drop rule, not merged). Per the .329 note: NFC, percent-encode non-ASCII L*/N*/M* in the path; P*, whitespace, controls, Cf end the URI; hosts ASCII only. Read RFC 3987 §3.1, §4.1, §5.3.2.2 (fetch rfc3987 text if not in ~/PROJECT/IETF/specs) and cite. Tests: clubé -\u003e club%C3%A9; decomposed é (e + U+0301) gives the same room; curly quotes, guillemets, CJK full stop end cleanly; bidi/zero-width end and are never encoded; non-ASCII host is no room; existing tests updated only where the drop rule was asserted. NFC: unicode-normalization is already a workspace dependency.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T00:50:28.585003202Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T00:50:28.585003202Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.15",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-05T00:50:28.660599492Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
