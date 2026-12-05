@@ -419,3 +419,78 @@ pub fn roles_without_add_own_client() -> RoleData {
         ],
     }
 }
+
+/// Reads an RFC 9420 §2.1.2 variable-length integer from the front of
+/// `bytes`.
+fn varint(bytes: &mut &[u8]) -> usize {
+    let first = bytes[0];
+    let len = 1usize << (first >> 6);
+    let mut value = usize::from(first & 0x3f);
+    for byte in &bytes[1..len] {
+        value = (value << 8) | usize::from(*byte);
+    }
+    *bytes = &bytes[len..];
+    value
+}
+
+/// Reads an `opaque<V>` from the front of `bytes`.
+fn opaque<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
+    let len = varint(bytes);
+    let (value, rest) = bytes.split_at(len);
+    *bytes = rest;
+    value
+}
+
+fn uint16(bytes: &mut &[u8]) -> u16 {
+    let value = u16::from_be_bytes([bytes[0], bytes[1]]);
+    *bytes = &bytes[2..];
+    value
+}
+
+/// The `app_data_dictionary` (mls-extensions-11 §4.6, extension 0x0006)
+/// of a TLS-encoded GroupContext (RFC 9420 §8.1), decoded by hand, by
+/// component ID.
+pub fn group_context_components(group_context: &[u8]) -> BTreeMap<u16, Vec<u8>> {
+    let mut rest = group_context;
+    uint16(&mut rest); // version
+    uint16(&mut rest); // cipher_suite
+    opaque(&mut rest); // group_id
+    rest = &rest[8..]; // epoch
+    opaque(&mut rest); // tree_hash
+    opaque(&mut rest); // confirmed_transcript_hash
+    let mut extensions = opaque(&mut rest);
+    assert!(rest.is_empty());
+    let mut components = BTreeMap::new();
+    while !extensions.is_empty() {
+        let extension_type = uint16(&mut extensions);
+        let mut data = opaque(&mut extensions);
+        if extension_type != 0x0006 {
+            continue;
+        }
+        let mut dictionary = opaque(&mut data);
+        assert!(data.is_empty());
+        while !dictionary.is_empty() {
+            let id = uint16(&mut dictionary);
+            components.insert(id, opaque(&mut dictionary).to_vec());
+        }
+    }
+    components
+}
+
+/// The octets of a fixture file under tests/fixtures: hex digits,
+/// whitespace ignored, `;` starting a comment to the end of the line.
+pub fn hex_fixture(path: &str) -> Vec<u8> {
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(path),
+    )
+    .unwrap();
+    let digits: String = text
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or(""))
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    hex::decode(digits).unwrap()
+}
