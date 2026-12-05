@@ -56,7 +56,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// The agent's table that turns the socket on.
-const SOCKET: &str = "[frontend_socket]\nenabled = true\n";
+const SOCKET: &str = "[frontend]\nenabled = true\n";
 
 /// A program's `[irc]` table: a free loopback port, the defaults else.
 const IRC: &str = "[irc]\nlisten = \"127.0.0.1:0\"\n";

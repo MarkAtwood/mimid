@@ -729,9 +729,9 @@ pub struct Running {
     /// bootstrap`.
     pub ca_bootstrap: Option<SocketAddr>,
     /// The front-end protocol's plain TCP address, with
-    /// `[frontend_socket] listen`.
+    /// `[frontend] listen`.
     pub frontend_tcp: Option<SocketAddr>,
-    /// The front-end protocol's TLS address, with `[frontend_socket]
+    /// The front-end protocol's TLS address, with `[frontend]
     /// listen_tls`.
     pub frontend_tls: Option<SocketAddr>,
     pub state_dir: PathBuf,

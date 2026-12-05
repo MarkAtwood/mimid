@@ -1,7 +1,8 @@
-//! The front-end protocol's transports besides the default socket (bead
-//! mimid-wmdj.1.10; decisions mimid-1wgh.273 as Mark reviewed it,
-//! mimid-1wgh.334): a configured socket path, plain TCP on loopback, TLS,
-//! and the WebSocket at `/mimid/frontend`, each over a real daemon.
+//! The front-end protocol's transports besides the default socket (beads
+//! mimid-wmdj.1.10, mimid-wmdj.1.14; decisions mimid-1wgh.273 as Mark
+//! reviewed it, mimid-1wgh.334 as Mark decided it): a configured socket
+//! path, plain TCP on loopback, TLS, and the WebSocket at
+//! `/mimid/frontend` on `[jmap] listen_tls`, each over a real daemon.
 //!
 //! Oracles: the protocol's messages are mimid-frontend's, whose fixtures
 //! are hand-encoded; the hello without a credential is a CBOR map written
@@ -55,7 +56,8 @@ fn tls_table() -> String {
 }
 
 /// alice's configuration with every transport on: the socket, TCP, TLS,
-/// and the WebSocket on the HTTP listener and on `[jmap] listen_tls`.
+/// and the WebSocket on `[jmap] listen_tls`, the one listener it is
+/// served on.
 fn every_transport(server: &common::Server, dir: &Path) -> Config {
     Config::parse(&config_toml(
         server,
@@ -65,7 +67,7 @@ fn every_transport(server: &common::Server, dir: &Path) -> Config {
         &format!(
             "allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n\
              [jmap]\nlisten_tls = \"127.0.0.1:0\"\n\
-             [frontend_socket]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
+             [frontend]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
              listen_tls = \"127.0.0.1:0\"\nwebsocket = true\n{}",
             tls_table()
         ),
@@ -78,7 +80,7 @@ fn transports(config: &Config, alice: &Running) -> Vec<(&'static str, Transport)
     vec![
         (
             "unix",
-            Transport::Unix(config.frontend_socket.socket_path(&config.state_dir)),
+            Transport::Unix(config.frontend.socket_path(&config.state_dir)),
         ),
         ("tcp", Transport::Tcp(alice.frontend_tcp.unwrap())),
         (
@@ -89,24 +91,21 @@ fn transports(config: &Config, alice: &Running) -> Vec<(&'static str, Transport)
                 config: tls_client_config(),
             },
         ),
-        (
-            "ws",
-            Transport::WebSocket {
-                url: format!("ws://127.0.0.1:{}{WEBSOCKET_PATH}", alice.addr.port()),
-                tls: None,
-            },
-        ),
-        (
-            "wss",
-            Transport::WebSocket {
-                url: format!(
-                    "wss://localhost:{}{WEBSOCKET_PATH}",
-                    alice.https.unwrap().port()
-                ),
-                tls: Some(tls_client_config()),
-            },
-        ),
+        ("wss", wss(alice, ALLOWED_ORIGIN)),
     ]
+}
+
+/// The WebSocket transport to `alice`'s `[jmap] listen_tls`, sending
+/// `origin`.
+fn wss(alice: &Running, origin: &str) -> Transport {
+    Transport::WebSocket {
+        url: format!(
+            "wss://localhost:{}{WEBSOCKET_PATH}",
+            alice.https.unwrap().port()
+        ),
+        tls: tls_client_config(),
+        origin: origin.to_owned(),
+    }
 }
 
 async fn connect(
@@ -220,7 +219,7 @@ async fn every_transport_refuses_a_wrong_or_missing_credential() {
 }
 
 /// Oracle: config.rs's rule, which AGENTS.md's plaintext-on-loopback
-/// invariant asks for. `[frontend_socket] listen` off loopback is refused
+/// invariant asks for. `[frontend] listen` off loopback is refused
 /// when the file is read, and by `Daemon::start` for a configuration
 /// built in code, before anything is bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -233,7 +232,7 @@ async fn plain_tcp_refuses_a_non_loopback_address() {
             ALICE,
             dir.path(),
             "never",
-            &format!("[frontend_socket]\nlisten = \"{addr}\"\n"),
+            &format!("[frontend]\nlisten = \"{addr}\"\n"),
         ));
         assert!(
             matches!(parsed, Err(ConfigError::FrontendNotLoopback(a)) if a == addr.parse::<SocketAddr>().unwrap()),
@@ -241,7 +240,7 @@ async fn plain_tcp_refuses_a_non_loopback_address() {
         );
     }
     let mut config = common::config(&server, ALICE, dir.path(), "never");
-    config.frontend_socket.listen = Some("0.0.0.0:0".parse().unwrap());
+    config.frontend.listen = Some("0.0.0.0:0".parse().unwrap());
     match Daemon::start(&config).await {
         Err(StartError::Config(ConfigError::FrontendNotLoopback(_))) => {}
         other => panic!("{:?}", other.map(|_| ())),
@@ -252,63 +251,139 @@ async fn plain_tcp_refuses_a_non_loopback_address() {
         ALICE,
         dir.path(),
         "never",
-        "[frontend_socket]\nlisten_tls = \"0.0.0.0:0\"\n",
+        "[frontend]\nlisten_tls = \"0.0.0.0:0\"\n",
     ));
     assert!(matches!(no_tls, Err(ConfigError::NoTls(_))), "{no_tls:?}");
 }
 
 /// Oracle: http.rs's guard, which the WebSocket shares with every path
-/// (Host), and decision mimid-1wgh.334 item 5 (Origin). A Host that is
-/// no name of the listener is `421` and a disallowed Origin `403`, both
-/// before the upgrade; an allowed Origin, or none, reaches the hello.
+/// (Host), and decision mimid-1wgh.334 item 5 as Mark decided it
+/// (Origin). A Host that is no name of the listener is `421`, and an
+/// upgrade with no Origin or a disallowed one `403`, all before the
+/// upgrade; an allowed Origin reaches the hello. mimid-frontend-client
+/// sends the Origin it is given, so with a foreign one it is refused
+/// `403` too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_websocket_refuses_a_bad_host_or_origin() {
+async fn the_websocket_requires_an_allowed_origin_and_host() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let config = every_transport(&server, dir.path());
     let alice = Running::start(&config).await;
     let token = alice.token();
-    let url = format!("ws://127.0.0.1:{}{WEBSOCKET_PATH}", alice.addr.port());
+    let https = alice.https.unwrap();
+    let url = format!("wss://localhost:{}{WEBSOCKET_PATH}", https.port());
 
-    let status = |headers: &[(&str, &str)]| {
-        let mut request = url.clone().into_client_request().unwrap();
-        for (name, value) in headers {
-            request.headers_mut().insert(
-                tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes())
-                    .unwrap(),
-                value.parse().unwrap(),
-            );
-        }
-        let addr = alice.addr;
+    let upgrade = |headers: &[(&str, &str)]| {
+        let request = request(&url, headers);
         async move {
-            let stream: Box<dyn Io> = Box::new(tokio::net::TcpStream::connect(addr).await.unwrap());
-            match tokio_tungstenite::client_async(request, stream).await {
-                Ok((socket, _)) => Ok(socket),
-                Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-                    Err(response.status().as_u16())
-                }
-                Err(other) => panic!("{other}"),
-            }
+            let stream: Box<dyn Io> =
+                Box::new(common::tls_connect(https, "localhost").await.unwrap());
+            handshake(request, stream).await
         }
     };
     assert_eq!(
-        status(&[("host", "evil.example:80")]).await.err(),
+        upgrade(&[("host", "evil.example:443"), ("origin", ALLOWED_ORIGIN)])
+            .await
+            .err(),
         Some(421)
     );
+    assert_eq!(upgrade(&[]).await.err(), Some(403), "no Origin");
     assert_eq!(
-        status(&[("origin", "http://evil.example")]).await.err(),
-        Some(403)
+        upgrade(&[("origin", "http://evil.example")]).await.err(),
+        Some(403),
+        "a foreign Origin"
     );
-    for headers in [&[("origin", ALLOWED_ORIGIN)][..], &[][..]] {
-        let socket = status(headers).await.expect("upgraded");
-        let mut raw = Raw::WebSocket(Box::new(socket));
-        raw.send(&hello(&token, "origin").encode()).await;
-        assert!(
-            matches!(raw.recv().await, Some(AgentMessage::Hello(_))),
-            "{headers:?}"
+    let socket = upgrade(&[("origin", ALLOWED_ORIGIN)])
+        .await
+        .expect("upgraded");
+    let mut raw = Raw::WebSocket(Box::new(socket));
+    raw.send(&hello(&token, "origin").encode()).await;
+    assert!(matches!(raw.recv().await, Some(AgentMessage::Hello(_))));
+
+    let foreign = connect(wss(&alice, "http://evil.example"), "foreign", &token).await;
+    assert!(
+        matches!(
+            &foreign,
+            Err(ConnectError::WebSocket {
+                status: Some(403),
+                ..
+            })
+        ),
+        "{foreign:?}"
+    );
+    alice.stop().await;
+}
+
+/// Oracle: decision mimid-1wgh.334 item 7 as Mark decided it. The plain
+/// loopback HTTP listener does not serve `/mimid/frontend`: an upgrade
+/// there with an allowed Origin and the local token is `404`, as any
+/// path it does not route. `websocket` without `[jmap] listen_tls` is
+/// refused when the file is read and by `Daemon::start`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_websocket_is_not_served_on_plain_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = every_transport(&server, dir.path());
+    let alice = Running::start(&config).await;
+    let token = alice.token();
+    let plain = alice.addr;
+    let url = format!("ws://127.0.0.1:{}{WEBSOCKET_PATH}", plain.port());
+    let bearer = format!("Bearer {token}");
+    let request = request(
+        &url,
+        &[("origin", ALLOWED_ORIGIN), ("authorization", &bearer)],
+    );
+    let stream: Box<dyn Io> = Box::new(tokio::net::TcpStream::connect(plain).await.unwrap());
+    assert_eq!(handshake(request, stream).await.err(), Some(404));
+    alice.stop().await;
+
+    let refused = Config::parse(&config_toml(
+        &server,
+        ALICE,
+        dir.path(),
+        "never",
+        &format!("allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n[frontend]\nwebsocket = true\n"),
+    ));
+    assert!(
+        matches!(refused, Err(ConfigError::Frontend(_))),
+        "{refused:?}"
+    );
+    let mut config = common::config(&server, ALICE, dir.path(), "never");
+    config.frontend.websocket = true;
+    match Daemon::start(&config).await {
+        Err(StartError::Config(ConfigError::Frontend(_))) => {}
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+/// A WebSocket upgrade request for `url` with `headers` added.
+fn request(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut request = url.into_client_request().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().insert(
+            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
         );
     }
-    alice.stop().await;
+    request
+}
+
+/// The upgrade of `request` over `stream`: the socket, or the agent's
+/// HTTP status when it refuses.
+async fn handshake(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    stream: Box<dyn Io>,
+) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>, u16> {
+    match tokio_tungstenite::client_async(request, stream).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(other) => panic!("{other}"),
+    }
 }
 
 /// Oracle: decision mimid-1wgh.273 as Mark reviewed it, and .334 item
@@ -330,7 +405,7 @@ async fn a_configured_socket_path_is_made_checked_and_served() {
             dir.path(),
             "never",
             &format!(
-                "[frontend_socket]\nenabled = true\npath = \"{}\"\n",
+                "[frontend]\nenabled = true\npath = \"{}\"\n",
                 path.display()
             ),
         ))
@@ -383,12 +458,12 @@ async fn a_configured_socket_path_is_made_checked_and_served() {
 
     // A path without enabled, or a relative one, is refused when read.
     for extra in [
-        "[frontend_socket]\npath = \"/tmp/x.sock\"\n",
-        "[frontend_socket]\nenabled = true\npath = \"x.sock\"\n",
+        "[frontend]\npath = \"/tmp/x.sock\"\n",
+        "[frontend]\nenabled = true\npath = \"x.sock\"\n",
     ] {
         let parsed = Config::parse(&config_toml(&server, ALICE, dir.path(), "never", extra));
         assert!(
-            matches!(parsed, Err(ConfigError::FrontendSocket(_))),
+            matches!(parsed, Err(ConfigError::Frontend(_))),
             "{extra}: {parsed:?}"
         );
     }
@@ -433,7 +508,7 @@ impl Raw {
                     frame::Reader::new(),
                 )
             }
-            Transport::WebSocket { url, tls } => {
+            Transport::WebSocket { url, origin, .. } => {
                 let port = url
                     .rsplit_once(':')
                     .and_then(|(_, rest)| rest.split('/').next())
@@ -441,12 +516,9 @@ impl Raw {
                     .parse::<u16>()
                     .unwrap();
                 let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                let stream: Box<dyn Io> = if tls.is_some() {
-                    Box::new(common::tls_connect(addr, "localhost").await.unwrap())
-                } else {
-                    Box::new(tokio::net::TcpStream::connect(addr).await.unwrap())
-                };
-                let (socket, _) = tokio_tungstenite::client_async(url.as_str(), stream)
+                let stream: Box<dyn Io> =
+                    Box::new(common::tls_connect(addr, "localhost").await.unwrap());
+                let socket = handshake(request(url, &[("origin", origin)]), stream)
                     .await
                     .unwrap();
                 Self::WebSocket(Box::new(socket))

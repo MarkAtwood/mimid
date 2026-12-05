@@ -43,7 +43,7 @@ fn socket_config(server: &common::Server, dir: &Path) -> Config {
         ALICE,
         dir,
         "never",
-        "[frontend_socket]\nenabled = true\n",
+        "[frontend]\nenabled = true\n",
     ))
     .unwrap()
 }

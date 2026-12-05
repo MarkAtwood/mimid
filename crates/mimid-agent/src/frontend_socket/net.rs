@@ -1,6 +1,6 @@
 //! The front-end protocol over TCP (bead mimid-wmdj.1.10; decision
-//! mimid-1wgh.273 as Mark reviewed it): `[frontend_socket] listen`,
-//! plain TCP on a loopback address only, and `[frontend_socket]
+//! mimid-1wgh.273 as Mark reviewed it): `[frontend] listen`,
+//! plain TCP on a loopback address only, and `[frontend]
 //! listen_tls`, TLS on any address with the `[tls]` certificate every
 //! TLS listener of the agent shares. The frames are the Unix socket's
 //! (docs/design/agent-frontend-protocol.md §4.1), and every connection

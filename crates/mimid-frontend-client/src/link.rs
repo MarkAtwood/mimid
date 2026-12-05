@@ -32,6 +32,8 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::header::ORIGIN;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::{ConnectError, Transport};
@@ -399,34 +401,43 @@ async fn connect(transport: &Transport) -> Result<(Input, Output), ConnectError>
             server_name,
             config,
         } => tls(address, server_name, config).await.map_err(io)?,
-        Transport::WebSocket { url, tls: config } => {
-            return websocket(transport, url, config.as_ref()).await;
+        Transport::WebSocket {
+            url,
+            tls: config,
+            origin,
+        } => {
+            return websocket(transport, url, config, origin).await;
         }
     };
     let (read, write) = tokio::io::split(stream);
     Ok((Input::Stream(read), Output::Stream(write)))
 }
 
-/// Opens the WebSocket at `url`, `ws:` or `wss:` (with `config`).
+/// Opens the WebSocket at `url`, which must be `wss:`, over TLS with
+/// `config`, sending `origin` as its `Origin` (decision mimid-1wgh.334
+/// items 5 and 7: the agent serves it over TLS only, and refuses an
+/// upgrade without an allowed Origin).
 async fn websocket(
     transport: &Transport,
     url: &str,
-    config: Option<&Arc<tokio_rustls::rustls::ClientConfig>>,
+    config: &Arc<tokio_rustls::rustls::ClientConfig>,
+    origin: &str,
 ) -> Result<(Input, Output), ConnectError> {
     let failed = |status: Option<u16>, text: String| ConnectError::WebSocket {
         endpoint: transport.to_string(),
         status,
         text,
     };
-    let request = url
+    let mut request = url
         .into_client_request()
         .map_err(|e| failed(None, e.to_string()))?;
+    let origin = HeaderValue::from_str(origin)
+        .map_err(|_| failed(None, "the Origin is not a header value".to_owned()))?;
+    request.headers_mut().insert(ORIGIN, origin);
     let uri = request.uri();
-    let secure = match uri.scheme_str() {
-        Some("ws") => false,
-        Some("wss") => true,
-        _ => return Err(failed(None, "the URL is not ws: or wss:".to_owned())),
-    };
+    if uri.scheme_str() != Some("wss") {
+        return Err(failed(None, "the URL is not wss:".to_owned()));
+    }
     let host = uri
         .host()
         .ok_or_else(|| failed(None, "the URL has no host".to_owned()))?;
@@ -435,7 +446,7 @@ async fn websocket(
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)
         .to_owned();
-    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let port = uri.port_u16().unwrap_or(443);
     let address = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -445,15 +456,9 @@ async fn websocket(
         endpoint: transport.to_string(),
         source,
     };
-    let stream: Stream = if secure {
-        let config = config
-            .ok_or_else(|| failed(None, "a wss: URL needs a TLS configuration".to_owned()))?;
-        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|e| failed(None, e.to_string()))?;
-        tls(&address, &server_name, config).await.map_err(io)?
-    } else {
-        Box::new(TcpStream::connect(&address).await.map_err(io)?)
-    };
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
+        .map_err(|e| failed(None, e.to_string()))?;
+    let stream: Stream = tls(&address, &server_name, config).await.map_err(io)?;
     let limits = WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME_LEN))
         .max_frame_size(Some(MAX_FRAME_LEN));
@@ -684,23 +689,33 @@ impl Drop for Link {
 mod tests {
     use super::*;
 
-    fn ws(url: &str) -> Transport {
+    fn ws(url: &str, origin: &str) -> Transport {
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(tokio_rustls::rustls::RootCertStore::empty())
+        .with_no_client_auth();
         Transport::WebSocket {
             url: url.to_owned(),
-            tls: None,
+            tls: Arc::new(config),
+            origin: origin.to_owned(),
         }
     }
 
-    /// A URL that is no WebSocket's, and a `wss:` one with no TLS
-    /// settings, are refused before anything is connected to.
+    /// A URL that is no WebSocket's, a `ws:` one (the agent serves the
+    /// WebSocket over TLS only), and an Origin that is no header value
+    /// are refused before anything is connected to.
     #[tokio::test]
     async fn a_websocket_url_is_checked_before_connecting() {
-        for url in [
-            "http://127.0.0.1:1/mimid/frontend",
-            "wss://localhost:1/mimid/frontend",
-            "not a url",
+        for (url, origin) in [
+            ("http://127.0.0.1:1/mimid/frontend", "https://a.example"),
+            ("ws://127.0.0.1:1/mimid/frontend", "https://a.example"),
+            ("not a url", "https://a.example"),
+            ("wss://localhost:1/mimid/frontend", "https://a.example\n"),
         ] {
-            match connect(&ws(url)).await {
+            match connect(&ws(url, origin)).await {
                 Err(ConnectError::WebSocket { status: None, .. }) => {}
                 Err(other) => panic!("{url}: {other}"),
                 Ok(_) => panic!("{url}: connected"),
@@ -715,8 +730,8 @@ mod tests {
             "tcp://127.0.0.1:8486"
         );
         assert_eq!(
-            ws("ws://127.0.0.1:8484/mimid/frontend").to_string(),
-            "ws://127.0.0.1:8484/mimid/frontend"
+            ws("wss://127.0.0.1:8448/mimid/frontend", "https://a.example").to_string(),
+            "wss://127.0.0.1:8448/mimid/frontend"
         );
         assert_eq!(
             Transport::Unix("/run/fe.sock".into()).to_string(),

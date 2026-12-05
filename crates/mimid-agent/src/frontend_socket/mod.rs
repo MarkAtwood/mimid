@@ -1,15 +1,15 @@
 //! The front-end protocol's transports (docs/design/agent-frontend-protocol.md
 //! §4; decision mimid-1wgh.173; beads mimid-wmdj.1.3, mimid-wmdj.1.10):
 //! the agent's side of the protocol between it and a front end that runs
-//! as its own program, under `[frontend_socket]`, every transport off by
+//! as its own program, under `[frontend]`, every transport off by
 //! default:
 //!
 //! - `enabled`: the Unix socket, at `<state_dir>/frontend.sock` or at
 //!   `path` ([`FrontendSocket`]);
 //! - `listen`: plain TCP on loopback, and `listen_tls`: TLS on any
 //!   address with the agent's `[tls]` certificate ([`FrontendNet`]);
-//! - `websocket`: a WebSocket at [`WEBSOCKET_PATH`] on the agent's HTTP
-//!   listeners, served by the `http` module, which hands the upgraded
+//! - `websocket`: a WebSocket at [`WEBSOCKET_PATH`] on the agent's
+//!   `[jmap] listen_tls` listener only, served by the `http` module, which hands the upgraded
 //!   connection here.
 //!
 //! The messages and their codec are mimid-frontend's; this module binds
@@ -167,8 +167,8 @@ pub const TEMP_NAME: &str = "frontend.tmp";
 /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.334 item 2).
 pub const TEMP_EXTENSION: &str = "tmp";
 
-/// The path the WebSocket transport is served at on the agent's HTTP
-/// listeners. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273, Mark's
+/// The path the WebSocket transport is served at on the agent's
+/// `[jmap] listen_tls` listener. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273, Mark's
 /// review): under `/mimid/`, with the agent's other routes of its own.
 pub const WEBSOCKET_PATH: &str = "/mimid/frontend";
 
@@ -191,7 +191,7 @@ pub enum SocketError {
     /// `sockaddr_un`.
     #[error(
         "the front-end socket path {} is {len} octets; a Unix socket path must be shorter than \
-         {max} octets here, so use a shorter state_dir or [frontend_socket] path",
+         {max} octets here, so use a shorter state_dir or [frontend] path",
         path.display()
     )]
     PathTooLong {

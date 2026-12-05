@@ -71,7 +71,8 @@
 //!
 //! - TLS is whatever the caller's rustls `ClientConfig` says: this crate
 //!   brings no trust store of its own. A WebSocket goes straight to the
-//!   agent's listener, through no HTTP proxy, and sends no `Origin`.
+//!   agent's listener, through no HTTP proxy, and only as `wss:`, the
+//!   one form the agent serves. Its `Origin` is the caller's to name.
 //! - The first connection must succeed: [`Client::connect`] fails rather
 //!   than waiting for an agent that is not there.
 //! - The user's own DID is no record, so [`StoreApi::did_of`] answers it
@@ -159,14 +160,14 @@ pub const MAX_BATCH: usize = 256;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Transport {
-    /// The agent's Unix socket (`[frontend_socket] enabled`), at
+    /// The agent's Unix socket (`[frontend] enabled`), at
     /// `<state_dir>/frontend.sock` ([`mimid_frontend::flow::SOCKET_NAME`])
     /// or the configured `path`.
     Unix(PathBuf),
-    /// Plain TCP (`[frontend_socket] listen`), which the agent serves on
+    /// Plain TCP (`[frontend] listen`), which the agent serves on
     /// loopback only.
     Tcp(SocketAddr),
-    /// TLS (`[frontend_socket] listen_tls`).
+    /// TLS (`[frontend] listen_tls`).
     Tls {
         /// `host:port` to connect to.
         address: String,
@@ -175,14 +176,17 @@ pub enum Transport {
         /// The trust anchors and the rest of the TLS settings.
         config: Arc<tokio_rustls::rustls::ClientConfig>,
     },
-    /// A WebSocket (`[frontend_socket] websocket`): a `ws:` URL, on the
-    /// agent's loopback HTTP listener, or a `wss:` one with `tls`, on its
-    /// HTTPS listener; its path is `/mimid/frontend`.
+    /// A WebSocket (`[frontend] websocket`): a `wss:` URL on the agent's
+    /// `[jmap] listen_tls` listener, the only one that serves it; its
+    /// path is `/mimid/frontend` (decision mimid-1wgh.334 item 7).
     WebSocket {
-        /// The URL.
+        /// The URL, `wss:`.
         url: String,
-        /// The TLS settings for a `wss:` URL.
-        tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+        /// The TLS settings.
+        tls: Arc<tokio_rustls::rustls::ClientConfig>,
+        /// The `Origin` the upgrade sends, which must be one of the
+        /// agent's `allowed_origins` (decision mimid-1wgh.334 item 5).
+        origin: String,
     },
 }
 
@@ -300,7 +304,8 @@ pub enum ConnectError {
     },
     /// The WebSocket upgrade failed: `status` is the agent's HTTP answer
     /// when it gave one (`421` for a Host it does not answer to, `403`
-    /// for an `Origin` it does not allow).
+    /// for an `Origin` it does not allow, `404` where it serves no
+    /// WebSocket).
     #[error("the WebSocket to the agent at {endpoint} failed: {text}{}", status.map(|s| format!(" ({s})")).unwrap_or_default())]
     WebSocket {
         /// The URL.
