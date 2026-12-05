@@ -2843,6 +2843,7 @@ dependencies = [
 name = "mimid-frontend-client"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "mimid-agent-core",
  "mimid-agent-store",
  "mimid-frontend",
@@ -2851,6 +2852,8 @@ dependencies = [
  "sha2 0.11.1",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
  "tracing",
  "ulid 3.0.0",
 ]

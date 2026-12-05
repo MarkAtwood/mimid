@@ -101,11 +101,15 @@
 //!
 //! With `[frontend_socket] enabled` (off by default) the daemon serves
 //! the front-end protocol (mimid-frontend;
-//! docs/design/agent-frontend-protocol.md) on the Unix socket
-//! `<state_dir>/frontend.sock`, mode 0600 in the 0700 state directory,
-//! for a front end that runs as its own program. A connection is taken
-//! only from a process of the agent's own uid, and its hello must carry
-//! a credential, the local token or an app password, checked by the same
+//! docs/design/agent-frontend-protocol.md) on a Unix socket,
+//! `<state_dir>/frontend.sock` or `[frontend_socket] path`, mode 0600 in
+//! a 0700 directory, for a front end that runs as its own program. A
+//! connection there is taken only from a process of the agent's own uid.
+//! `[frontend_socket] listen` serves the same over plain TCP on loopback,
+//! `listen_tls` over TLS on any address, and `websocket` at
+//! `/mimid/frontend` on the HTTP listeners, each off by default (bead
+//! mimid-wmdj.1.10). Over every transport the hello must carry a
+//! credential, the local token or an app password, checked by the same
 //! credential table as every other listener's (decision mimid-1wgh.264).
 //! The [`frontend_socket`] module documents the checks, their order and
 //! what each request maps to.

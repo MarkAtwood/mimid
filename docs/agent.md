@@ -140,7 +140,7 @@ The JMAP Chat front end. On by default.
 
 `listen` itself stays loopback only, because it is plaintext; `listen_tls` is how a client on another device reaches the endpoint. Its Session is its own: `apiUrl`, `uploadUrl`, `downloadUrl`, `eventSourceUrl` and the WebSocket URL all name the first `[tls] names` entry over `https:` (`wss:` for the socket), so a client is given URLs it can reach and whose certificate matches. With no configured name the address itself is used. One certificate serves every front end, each on its own port; there is no HTTP/2.
 
-With `[jmap] enabled = false`, no `[irc]` and no `[frontend_socket]`, the agent would serve nothing, and the configuration is refused.
+With `[jmap] enabled = false`, no `[irc]` and no `[frontend_socket]` transport, the agent would serve nothing, and the configuration is refused.
 
 #### `[jmap] vtc`: calls, and why it is off
 
@@ -188,13 +188,21 @@ A message from a device that contradicts something starts with a mark: `[changed
 
 ### `[frontend_socket]`
 
-The front-end socket: the protocol between the agent and a front end that runs as its own program, such as [`mimid-irc`](#irc-out-of-the-agents-process-mimid-irc) (docs/design/agent-frontend-protocol.md). **Off by default.**
+The front-end protocol between the agent and a front end that runs as its own program, such as [`mimid-irc`](#irc-out-of-the-agents-process-mimid-irc) (docs/design/agent-frontend-protocol.md), over a Unix socket, plain TCP, TLS or a WebSocket. **Every transport is off by default.**
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | boolean | `false` | Serve the protocol on the Unix socket `<state_dir>/frontend.sock`. |
+| `enabled` | boolean | `false` | Serve the protocol on a Unix socket. |
+| `path` | absolute path | `<state_dir>/frontend.sock` | Where the Unix socket is. Needs `enabled`. |
+| `listen` | loopback address | none | Serve it over plain TCP, e.g. `127.0.0.1:8486`. Any other address is refused: the frames, the credential included, are plaintext. |
+| `listen_tls` | address | none | Serve it over TLS on any address, with the `[tls]` certificate, which it needs. A public address gets a warning at start. |
+| `websocket` | boolean | `false` | Serve it as a WebSocket at `/mimid/frontend` on the HTTP listener (`listen`, which it needs) and on `[jmap] listen_tls` when that is set. |
 
-The socket is mode 0600 in a state directory the agent requires to be 0700, and a connection is let in only from a process of the agent's own uid that presents a credential in its hello: the agent token or an app password, checked and slowed on failure as every other login is. At most 8 front ends are connected at once, each must say its hello within 10 seconds, and each names an `instance`: a second connection with an instance already connected is refused. A socket left at the path by a killed agent is replaced at start; any other kind of file there stops the agent. The path, `state_dir` included, must fit in 107 octets (103 on macOS).
+Over every transport the front end's hello carries a credential, the agent token or an app password, checked and slowed on failure as every other login is (failures count against the peer's address; on the Unix socket against 127.0.0.1). Over TCP, TLS and the WebSocket that credential is the only gate. At most 8 front ends are connected at once, over all transports together, each must say its hello within 10 seconds, and each names an `instance`: a second connection with an instance already connected, over any transport, is refused.
+
+The Unix socket is mode 0600, in a directory the agent requires to be 0700 and its own user's, and a connection is let in only from a process of the agent's own uid. A socket left at the path by a killed agent is replaced at start; a socket another process still listens on, or any other kind of file there, stops the agent. The socket is first made under a temporary name beside it, the path's file stem with `.tmp` (`frontend.tmp` for the default), so `path` may not itself end in `.tmp`. The path must fit in 107 octets (103 on macOS), and so must the temporary name.
+
+The WebSocket carries one frame body (without the frame's length) in each binary message, at most 1 MiB. Its upgrade passes the same Host check as every other path of that listener; a request with an `Origin` header (a web page) must name one in `allowed_origins`, or it is refused with `403`; a program sends none. No `Authorization` header is read on this path: the credential is in the hello.
 
 The front end gets the records without anything another front end keeps in them, never sees the user's self room, and sends every write and every credential check to the agent. With `[tailnet] identity = true` it can ask the agent who a peer is (`PeerIdentify`), so the rules below apply to it too.
 
@@ -440,7 +448,7 @@ recheck_s = 300
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `state_dir` | path | required | Its own state directory, made 0700; one open to group or others is refused. It holds `lock` and `irc.sqlite`. |
-| `socket` | path | required | The agent's front-end socket, `<agent state_dir>/frontend.sock`. |
+| `socket` | path | required | The agent's front-end socket, `<agent state_dir>/frontend.sock` or the agent's `[frontend_socket] path`. `mimid-irc` speaks the Unix socket only; the TCP, TLS and WebSocket transports are for other front ends (and `mimid-frontend-client`). |
 | `credential_file` | path | required | A file holding the credential `mimid-irc` presents to the agent: the agent token (the agent's own `agent-token` file, as above) or an app password. It must not be readable by group or others. It is read once, at start: after a token rotation or a revoked password, start `mimid-irc` again. |
 | `instance` | string, 1 to 64 octets | `"mimid-irc"` | The name `mimid-irc` gives the agent. The agent lets one connection of each instance in; a second `mimid-irc` with the same instance is refused (`busy`) after trying again for 7 seconds, which also covers a restart that reaches the agent before it has seen the old connection go. |
 | `[irc]` | table | the defaults | The keys and defaults of the agent's own [`[irc]`](#irc), so the table can be moved from one file to the other as it is. With `webpush`, the subscriptions and the VAPID key are kept in `irc.sqlite`, not in the agent's database: a phone registered with one IRC server is pushed by that one. |
@@ -499,7 +507,7 @@ Everything is under `state_dir`:
 - `mimid.sqlite-wal` and `mimid.sqlite-shm` (mode 0600, SQLite's own): the database runs in a write-ahead log, so these sit beside it. A commit is written to the log first and copied into the database at a checkpoint SQLite schedules, which is also why a deleted message's text can stay on disk for a while after it is gone from the chat: it leaves the files at that checkpoint, and at the latest when the agent stops cleanly. Copy or back up the three together, with the agent stopped. A log left behind by a killed agent is recovered at the next start.
 - `agent-token` (mode 0600): the token for local clients.
 - `blobs/`: attachments, in plaintext.
-- `frontend.sock` (mode 0600), with `[frontend_socket]`: the front-end socket, removed when the agent stops.
+- `frontend.sock` (mode 0600), with `[frontend_socket] enabled` and no `path`: the front-end socket, removed when the agent stops.
 - `lock` (mode 0600, never deleted): while the agent runs it holds an exclusive lock on this file, so a second agent on the same directory (another `mimid-agent`, or purple-mimi pointed at it) refuses to start with "the state directory is in use by another agent" instead of corrupting the MLS state. Do not delete it while the agent runs.
 
 The agent also refuses to start when `token_file` holds another user's token: the server's Session names the token's user, and it must be `user_uri`.

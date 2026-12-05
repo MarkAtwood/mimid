@@ -207,22 +207,41 @@ endpoint, and a socket is not something a JMAP client can dial. A front
 end is not a client, so the reasoning does not carry over, and the
 simpler transport wins where it applies.
 
-What the choice gives up, so that nobody is surprised by it later: a
-socket cannot be reached from another host. Mark has said he does not
-mind plaintext inside his own administrative domain (2026-11-29), so a
-front end on another machine is a thing someone may want. It stays
-possible -- `ssh -L`, `socat`, or any other tunnel presents the socket
-where it is needed -- but it is the operator's to arrange, and nothing
-in this protocol knows about it. If that becomes common, the answer is a
-second binding over HTTP, as mimid-live is a WebSocket one for the
-other boundary, and not a redesign of this one.
+What the choice gave up: a socket cannot be reached from another host.
+Mark has said he does not mind plaintext inside his own administrative
+domain (2026-11-29), so a front end on another machine is a thing
+someone may want, and on reviewing decision mimid-1wgh.273
+(2026-12-04) he asked for it. The Unix socket stays the default; three
+more transports carry the same frames, each off by default (bead
+mimid-wmdj.1.10; decision mimid-1wgh.334 has the readings):
+
+- **Plain TCP**, `[frontend_socket] listen`, on a loopback address only:
+  the frames and the hello's credential are plaintext, so it is no
+  wider than the agent's plain HTTP listener.
+- **TLS**, `[frontend_socket] listen_tls`, on any address, with the
+  certificate of the agent's `[tls]`, as its other TLS listeners. A
+  front end on another machine, or on Windows, uses this one.
+- **A WebSocket** at `/mimid/frontend` on the agent's HTTP listener and
+  its `[jmap] listen_tls`, `[frontend_socket] websocket`. One binary
+  message holds one frame's body, without its length (§4.1). The
+  upgrade passes the endpoint's Host check like every path there; an
+  upgrade with an `Origin` must name one in `allowed_origins`, and one
+  without is a program and goes on to its hello. The HTTP credential
+  is not asked for on this path.
+
+Over all three the hello's credential is the only gate: there is no
+peer uid. The conversation, the limits and the checks after the
+connection are the socket's (§4.1, §4.5). A tunnel (`ssh -L`, `socat`)
+still works and is still the operator's.
 
 Two practical notes. A socket path fits in 108 octets on Linux and 104
 on macOS (`sun_path`), so the path is the state directory's and short
 (`<state_dir>/frontend.sock` rather than anything nested); the agent
-refuses a path that will not fit, rather than truncating it. Windows is
-not considered: a front end there needs a tunnel to an agent elsewhere.
-And the socket is in the filesystem and not in the abstract namespace,
+refuses a path that will not fit, rather than truncating it. The path
+may be configured (`[frontend_socket] path`) into another directory,
+which must then be 0700 and the agent user's own. Windows has no
+socket of this kind to reach: a front end there uses TLS (above). And
+the socket is in the filesystem and not in the abstract namespace,
 because the abstract namespace has no permissions and permissions are
 part of the authorization.
 
@@ -236,7 +255,9 @@ A frame is a length, 4 octets big-endian, then that many octets holding
 one CBOR map (decision mimid-1wgh.200). The length is at most
 `MAX_FRAME_LEN`, 1 MiB, and not 0; a reader refuses a longer one on its
 four octets, before it holds any of the body (decision
-mimid-1wgh.272).
+mimid-1wgh.272). Over the WebSocket (§4) a frame is one binary message
+holding the body alone, with the same limits; a text, empty or longer
+message is `badMessage` (decision mimid-1wgh.334 item 6).
 
 1. The front end connects and sends `FrontEndHello`: the version, what
    kind of front end it is, which instance, and its credential. The
@@ -548,29 +569,44 @@ behind `[frontend_socket] enabled`, off by default (decision
 mimid-1wgh.277).
 
 **Start.** After `Agent::open` has taken the state lock, the agent
-refuses a socket path of `sun_path`'s size or more (108 octets on
-Linux, 104 on macOS and the BSDs, the NUL counted) with an error that
-names the path and says to shorten `state_dir`; requires the state
-directory to be mode 0700; removes a socket at `frontend.sock` or at
-`frontend.tmp`, and refuses any other kind of file at either; binds at
-`frontend.tmp`, makes it 0600 and renames it to `frontend.sock`, so the
-path never names a socket of a wider mode, without touching the
-process's umask (decision mimid-1wgh.273). The socket is removed when
-the daemon stops, if the path still names it.
+takes the socket's path, `<state_dir>/frontend.sock` or
+`[frontend_socket] path`, and its temporary name beside it, the path's
+file stem with `.tmp` (`frontend.tmp` for the default; a path whose
+name ends in `.tmp` is refused). It refuses either of `sun_path`'s
+size or more (108 octets on Linux, 104 on macOS and the BSDs, the NUL
+counted) with an error that names the path and says to shorten it;
+requires the socket's directory to be mode 0700; removes a socket at
+either name that nothing answers on, and refuses one that something
+answers on (another daemon's, at a configured path the state lock
+does not cover) and any other kind of file; binds at the temporary
+name, requires the directory's owner to be the socket's (the agent's
+uid), makes it 0600 and renames it to the path, so the path never names
+a socket of a wider mode, without touching the process's umask
+(decisions mimid-1wgh.273, mimid-1wgh.334 item 2). The socket is
+removed when the daemon stops, if the path still names it.
+
+`[frontend_socket] listen` binds plain TCP and is refused off loopback;
+`listen_tls` binds TLS, its handshakes as the HTTPS listener's
+(`crate::https`); `websocket` adds `/mimid/frontend` to both HTTP
+endpoints. Every transport shares one connection limit and one set of
+instance names (decision mimid-1wgh.334 item 4).
 
 **Accept**, in this order, all in one place
 (`frontend_socket::connection::admit`):
 
-1. the peer's uid from the kernel (`SO_PEERCRED`) equals the agent's,
-   which is the owner of the socket it made; otherwise the connection
-   is closed unanswered;
+1. on the Unix socket, the peer's uid from the kernel (`SO_PEERCRED`)
+   equals the agent's, which is the owner of the socket it made;
+   otherwise the connection is closed unanswered. TCP, TLS and the
+   WebSocket have no uid (a WebSocket has passed the endpoint's Host
+   and Origin checks before its upgrade);
 2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
    `rateLimited` and closed;
 3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s);
 4. its `credential` passes `Credentials::check_bearer`; a wrong,
    empty or missing one is `unauthorized`, after the delay the
-   per-source limiter gives, the socket counting as the loopback source
-   127.0.0.1 (decision mimid-1wgh.274);
+   per-source limiter gives, the Unix socket counting as the loopback
+   source 127.0.0.1 (decision mimid-1wgh.274) and any other transport
+   as its peer's address (decision mimid-1wgh.334 item 3);
 5. its `instance` has no connection open, or it is `busy`.
 
 **Serve.** A request past `MAX_OUTSTANDING` is answered `rateLimited`
@@ -599,6 +635,11 @@ in-process front ends do.
 Built as the crate `mimid-frontend-client` (bead mimid-wmdj.1.4), for a
 front end written in Rust; decisions mimid-1wgh.284 and mimid-1wgh.286
 are its readings.
+
+**The transport.** `Config::over` takes a `Transport`: the Unix socket,
+plain TCP, TLS with the caller's rustls `ClientConfig` and the name the
+agent's certificate must have, or a `ws:` or `wss:` URL (bead
+mimid-wmdj.1.10). `Config::new` is the Unix socket, as before.
 
 **The mirror.** `Client::connect` says the hello, loads the records and
 subscribes from the number `Loaded` gave. Each image is typed back with
@@ -711,7 +752,12 @@ lands.
   (§4.5): the state lock is taken first, so a daemon that is still
   running stops the second one before it looks at the path; a socket
   left there is a killed daemon's and is replaced; any other kind of
-  file is the user's and the agent refuses to start.
+  file is the user's and the agent refuses to start. Bead
+  mimid-wmdj.1.10 added a configured path, which the lock does not
+  cover, so a socket something answers on is refused rather than
+  replaced, and TCP, TLS and WebSocket transports beside the socket
+  (decision mimid-1wgh.334). What a C front end uses to reach TLS is
+  still open (decision mimid-1wgh.336).
 - ~~Whether blob roots need a request at all~~ (§3.3 item 2). Settled
   by decision mimid-1wgh.268 and built in bead mimid-wmdj.1.3: no
   request. The IRC front end names no blobs (only the JMAP front end

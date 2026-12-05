@@ -1,6 +1,10 @@
-//! One connection to the agent's socket: the hello, a reader and a writer
-//! task, and requests matched to their answers by `id`
-//! (docs/design/agent-frontend-protocol.md §4.1).
+//! One connection to the agent, over any of its transports: the hello, a
+//! reader and a writer task, and requests matched to their answers by
+//! `id` (docs/design/agent-frontend-protocol.md §4.1).
+//!
+//! The Unix socket, TCP and TLS carry frames, a length and a body; a
+//! WebSocket carries one body to a binary message (decision
+//! mimid-1wgh.334 item 6).
 //!
 //! The reader routes every frame as it comes: `Changed` and
 //! `CredentialRevoked` to the channels [`Pushed`] holds, everything with
@@ -11,22 +15,54 @@
 //! [`RemoteError::Lost`], and any request after it [`RemoteError::AgentDown`].
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use mimid_agent_store::api::RemoteError;
 use mimid_frontend::{
-    AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, Op, Payload,
-    RecordEntry, Request, Secret, VERSION, flow, frame,
+    AgentHello, AgentMessage, Changed, ErrorMessage, FrontEndHello, FrontEndMessage, MAX_FRAME_LEN,
+    Op, Payload, RecordEntry, Request, Secret, VERSION, flow, frame,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use crate::ConnectError;
+use crate::{ConnectError, Transport};
+
+/// A byte stream to the agent, whatever carries it.
+trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+/// A boxed byte stream.
+type Stream = Box<dyn Io>;
+
+/// Where frames come from.
+enum Input {
+    /// A byte stream, framed.
+    Stream(ReadHalf<Stream>),
+    /// A WebSocket: one body to a binary message.
+    WebSocket(SplitStream<WebSocketStream<Stream>>),
+}
+
+/// Where frames go.
+enum Output {
+    /// A byte stream: each frame with its length.
+    Stream(WriteHalf<Stream>),
+    /// A WebSocket: each body as one binary message.
+    WebSocket(SplitSink<WebSocketStream<Stream>, Message>),
+}
+
+/// The octets of a frame's length, which a WebSocket message does not
+/// carry.
+const LENGTH_PREFIX: usize = 4;
 
 /// How many frames the writer holds before a request waits for it.
 /// INVENTED, NOT FROM SPEC: the outstanding requests and a few more.
@@ -133,48 +169,103 @@ fn end(pending: &Pending, closer: &watch::Sender<bool>) {
     closer.send_replace(true);
 }
 
+/// Routes one frame body; `false` if it cannot be read, and the
+/// connection is to be dropped.
+fn take_body(
+    body: &[u8],
+    pending: &Pending,
+    hello: &mut Option<oneshot::Sender<AgentMessage>>,
+    changes: &mpsc::UnboundedSender<Changed>,
+    revoked: &mpsc::UnboundedSender<i64>,
+) -> bool {
+    match AgentMessage::decode(body) {
+        Ok(message) => {
+            route(message, pending, hello, changes, revoked);
+            true
+        }
+        Err(error) => {
+            tracing::warn!(
+                name: "frontend_client_bad_frame",
+                error = &error as &dyn std::error::Error,
+                "the agent sent a message this client does not read; the connection is dropped"
+            );
+            false
+        }
+    }
+}
+
+fn bad_frame(error: &(dyn std::error::Error + 'static)) {
+    tracing::warn!(
+        name: "frontend_client_bad_frame",
+        error,
+        "the agent sent a frame that cannot be read; the connection is dropped"
+    );
+}
+
 async fn read_frames(
-    mut read: OwnedReadHalf,
+    input: Input,
     pending: Arc<Pending>,
     closer: Arc<watch::Sender<bool>>,
     mut hello: Option<oneshot::Sender<AgentMessage>>,
     changes: mpsc::UnboundedSender<Changed>,
     revoked: mpsc::UnboundedSender<i64>,
 ) {
-    let mut reader = frame::Reader::new();
-    let mut buffer = vec![0u8; READ_CHUNK];
-    'read: loop {
-        loop {
-            let body = match reader.next_frame() {
-                Ok(Some(body)) => body,
-                Ok(None) => break,
-                Err(error) => {
+    match input {
+        Input::Stream(mut read) => {
+            let mut reader = frame::Reader::new();
+            let mut buffer = vec![0u8; READ_CHUNK];
+            'read: loop {
+                loop {
+                    let body = match reader.next_frame() {
+                        Ok(Some(body)) => body,
+                        Ok(None) => break,
+                        Err(error) => {
+                            bad_frame(&error);
+                            break 'read;
+                        }
+                    };
+                    if !take_body(&body, &pending, &mut hello, &changes, &revoked) {
+                        break 'read;
+                    }
+                }
+                let want = reader.wanted().min(READ_CHUNK);
+                match read.read(&mut buffer[..want]).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => reader.push(&buffer[..n]),
+                }
+            }
+        }
+        Input::WebSocket(mut socket) => loop {
+            match socket.next().await {
+                None | Some(Ok(Message::Close(_))) => break,
+                Some(Err(error)) => {
+                    bad_frame(&error);
+                    break;
+                }
+                // Answered by the library.
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(Message::Text(_))) => {
                     tracing::warn!(
                         name: "frontend_client_bad_frame",
-                        error = &error as &dyn std::error::Error,
-                        "the agent sent a frame that cannot be read; the connection is dropped"
+                        "the agent sent a text message; the connection is dropped"
                     );
-                    break 'read;
+                    break;
                 }
-            };
-            let message = match AgentMessage::decode(&body) {
-                Ok(message) => message,
-                Err(error) => {
-                    tracing::warn!(
-                        name: "frontend_client_bad_frame",
-                        error = &error as &dyn std::error::Error,
-                        "the agent sent a message this client does not read; the connection is dropped"
-                    );
-                    break 'read;
+                Some(Ok(Message::Binary(body))) => {
+                    if body.is_empty() || body.len() > MAX_FRAME_LEN {
+                        tracing::warn!(
+                            name: "frontend_client_bad_frame",
+                            len = body.len(),
+                            "the agent sent a message that is no frame; the connection is dropped"
+                        );
+                        break;
+                    }
+                    if !take_body(&body, &pending, &mut hello, &changes, &revoked) {
+                        break;
+                    }
                 }
-            };
-            route(message, &pending, &mut hello, &changes, &revoked);
-        }
-        let want = reader.wanted().min(READ_CHUNK);
-        match read.read(&mut buffer[..want]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => reader.push(&buffer[..n]),
-        }
+            }
+        },
     }
     end(&pending, &closer);
 }
@@ -225,8 +316,33 @@ fn route(
     }
 }
 
+impl Output {
+    /// Writes `frame`, a length and a body; `false` once the agent is
+    /// gone.
+    async fn write(&mut self, frame: &[u8]) -> bool {
+        match self {
+            Self::Stream(write) => write.write_all(frame).await.is_ok(),
+            Self::WebSocket(sink) => {
+                let body = frame.get(LENGTH_PREFIX..).unwrap_or_default().to_vec();
+                sink.send(Message::Binary(body.into())).await.is_ok()
+            }
+        }
+    }
+
+    async fn close(&mut self) {
+        match self {
+            Self::Stream(write) => {
+                let _ = write.shutdown().await;
+            }
+            Self::WebSocket(sink) => {
+                let _ = sink.close().await;
+            }
+        }
+    }
+}
+
 async fn write_frames(
-    mut write: OwnedWriteHalf,
+    mut output: Output,
     mut frames: mpsc::Receiver<Vec<u8>>,
     pending: Arc<Pending>,
     closer: Arc<watch::Sender<bool>>,
@@ -236,38 +352,139 @@ async fn write_frames(
         tokio::select! {
             frame = frames.recv() => {
                 let Some(frame) = frame else { break };
-                if write.write_all(&frame).await.is_err() {
+                if !output.write(&frame).await {
                     break;
                 }
             }
             () = until_set(&mut closed) => break,
         }
     }
-    let _ = write.shutdown().await;
+    output.close().await;
     end(&pending, &closer);
 }
 
+/// A TLS connection to `address` whose certificate `config` must accept
+/// for `server_name`.
+async fn tls(
+    address: &str,
+    server_name: &tokio_rustls::rustls::pki_types::ServerName<'static>,
+    config: &Arc<tokio_rustls::rustls::ClientConfig>,
+) -> std::io::Result<Stream> {
+    let tcp = TcpStream::connect(address).await?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::clone(config));
+    let stream = connector.connect(server_name.clone(), tcp).await?;
+    Ok(Box::new(stream))
+}
+
+/// Opens `transport`: the frames' input and output.
+async fn connect(transport: &Transport) -> Result<(Input, Output), ConnectError> {
+    let io = |source| ConnectError::Connect {
+        endpoint: transport.to_string(),
+        source,
+    };
+    let stream: Stream = match transport {
+        Transport::Unix(path) => {
+            let stream =
+                UnixStream::connect(path)
+                    .await
+                    .map_err(|source| ConnectError::Socket {
+                        path: path.clone(),
+                        source,
+                    })?;
+            Box::new(stream)
+        }
+        Transport::Tcp(addr) => Box::new(TcpStream::connect(addr).await.map_err(io)?),
+        Transport::Tls {
+            address,
+            server_name,
+            config,
+        } => tls(address, server_name, config).await.map_err(io)?,
+        Transport::WebSocket { url, tls: config } => {
+            return websocket(transport, url, config.as_ref()).await;
+        }
+    };
+    let (read, write) = tokio::io::split(stream);
+    Ok((Input::Stream(read), Output::Stream(write)))
+}
+
+/// Opens the WebSocket at `url`, `ws:` or `wss:` (with `config`).
+async fn websocket(
+    transport: &Transport,
+    url: &str,
+    config: Option<&Arc<tokio_rustls::rustls::ClientConfig>>,
+) -> Result<(Input, Output), ConnectError> {
+    let failed = |status: Option<u16>, text: String| ConnectError::WebSocket {
+        endpoint: transport.to_string(),
+        status,
+        text,
+    };
+    let request = url
+        .into_client_request()
+        .map_err(|e| failed(None, e.to_string()))?;
+    let uri = request.uri();
+    let secure = match uri.scheme_str() {
+        Some("ws") => false,
+        Some("wss") => true,
+        _ => return Err(failed(None, "the URL is not ws: or wss:".to_owned())),
+    };
+    let host = uri
+        .host()
+        .ok_or_else(|| failed(None, "the URL has no host".to_owned()))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_owned();
+    let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let io = |source| ConnectError::Connect {
+        endpoint: transport.to_string(),
+        source,
+    };
+    let stream: Stream = if secure {
+        let config = config
+            .ok_or_else(|| failed(None, "a wss: URL needs a TLS configuration".to_owned()))?;
+        let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.clone())
+            .map_err(|e| failed(None, e.to_string()))?;
+        tls(&address, &server_name, config).await.map_err(io)?
+    } else {
+        Box::new(TcpStream::connect(&address).await.map_err(io)?)
+    };
+    let limits = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_LEN))
+        .max_frame_size(Some(MAX_FRAME_LEN));
+    let (socket, _) = tokio_tungstenite::client_async_with_config(request, stream, Some(limits))
+        .await
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => failed(
+                Some(response.status().as_u16()),
+                "the agent refused the upgrade".to_owned(),
+            ),
+            other => failed(None, other.to_string()),
+        })?;
+    let (sink, stream) = socket.split();
+    Ok((Input::WebSocket(stream), Output::WebSocket(sink)))
+}
+
 impl Link {
-    /// Connects to the socket at `path` and says `FrontEndHello`.
+    /// Connects over `transport` and says `FrontEndHello`.
     ///
     /// # Errors
     ///
-    /// [`ConnectError`]: the socket, the agent's refusal of the hello, or
-    /// an answer that is no hello.
+    /// [`ConnectError`]: the transport, the agent's refusal of the hello,
+    /// or an answer that is no hello.
     pub(crate) async fn open(
-        path: &Path,
+        transport: &Transport,
         front_end: &str,
         instance: &str,
         credential: &Secret,
         generation: u64,
     ) -> Result<(Self, AgentHello, Pushed), ConnectError> {
-        let stream = UnixStream::connect(path)
-            .await
-            .map_err(|source| ConnectError::Socket {
-                path: path.to_owned(),
-                source,
-            })?;
-        let (read, write) = stream.into_split();
+        let (read, write) = connect(transport).await?;
         let pending: Arc<Pending> = Arc::new(Mutex::new(Some(HashMap::new())));
         let (closer, closed) = watch::channel(false);
         let closer = Arc::new(closer);
@@ -460,5 +677,50 @@ impl Link {
 impl Drop for Link {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws(url: &str) -> Transport {
+        Transport::WebSocket {
+            url: url.to_owned(),
+            tls: None,
+        }
+    }
+
+    /// A URL that is no WebSocket's, and a `wss:` one with no TLS
+    /// settings, are refused before anything is connected to.
+    #[tokio::test]
+    async fn a_websocket_url_is_checked_before_connecting() {
+        for url in [
+            "http://127.0.0.1:1/mimid/frontend",
+            "wss://localhost:1/mimid/frontend",
+            "not a url",
+        ] {
+            match connect(&ws(url)).await {
+                Err(ConnectError::WebSocket { status: None, .. }) => {}
+                Err(other) => panic!("{url}: {other}"),
+                Ok(_) => panic!("{url}: connected"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_transport_is_written_as_where_it_goes() {
+        assert_eq!(
+            Transport::Tcp("127.0.0.1:8486".parse().unwrap()).to_string(),
+            "tcp://127.0.0.1:8486"
+        );
+        assert_eq!(
+            ws("ws://127.0.0.1:8484/mimid/frontend").to_string(),
+            "ws://127.0.0.1:8484/mimid/frontend"
+        );
+        assert_eq!(
+            Transport::Unix("/run/fe.sock".into()).to_string(),
+            "/run/fe.sock"
+        );
     }
 }

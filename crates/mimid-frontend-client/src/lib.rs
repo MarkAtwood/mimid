@@ -1,17 +1,18 @@
 //! A front end's side of the protocol between the mimid agent and a
 //! front end that runs as its own program
 //! (docs/design/agent-frontend-protocol.md; decision mimid-1wgh.173;
-//! bead mimid-wmdj.1.4): a connection to the agent's Unix socket, a
-//! mirror of the records, and mimid-agent-store's [`StoreApi`] and
-//! [`Authenticator`] over it, so that a front end's code reads as it does
-//! inside the agent's process.
+//! beads mimid-wmdj.1.4, mimid-wmdj.1.10): a connection to the agent
+//! over any of its transports ([`Transport`]: its Unix socket, plain TCP
+//! on loopback, TLS, or a WebSocket), a mirror of the records, and
+//! mimid-agent-store's [`StoreApi`] and [`Authenticator`] over it, so
+//! that a front end's code reads as it does inside the agent's process.
 //!
 //! [`StoreApi`]: mimid_agent_store::api::StoreApi
 //! [`Authenticator`]: mimid_agent_store::api::Authenticator
 //!
 //! # What it does
 //!
-//! [`Client::connect`] connects to the socket, says `FrontEndHello` with
+//! [`Client::connect`] connects to the agent, says `FrontEndHello` with
 //! the front end's credential (the agent token or an app password,
 //! decision mimid-1wgh.264), loads the records into the mirror (`Load`),
 //! and follows the change feed from the number the load gave
@@ -68,6 +69,9 @@
 //!
 //! # Limitations
 //!
+//! - TLS is whatever the caller's rustls `ClientConfig` says: this crate
+//!   brings no trust store of its own. A WebSocket goes straight to the
+//!   agent's listener, through no HTTP proxy, and sends no `Origin`.
 //! - The first connection must succeed: [`Client::connect`] fails rather
 //!   than waiting for an agent that is not there.
 //! - The user's own DID is no record, so [`StoreApi::did_of`] answers it
@@ -112,6 +116,7 @@ mod link;
 mod mirror;
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -148,17 +153,61 @@ pub const MAX_RELOADS: usize = 3;
 /// INVENTED, NOT FROM SPEC.
 pub const MAX_BATCH: usize = 256;
 
+/// How the client reaches the agent (docs/design/agent-frontend-protocol.md
+/// §4; bead mimid-wmdj.1.10). Over every transport the hello's
+/// credential is checked the same way.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Transport {
+    /// The agent's Unix socket (`[frontend_socket] enabled`), at
+    /// `<state_dir>/frontend.sock` ([`mimid_frontend::flow::SOCKET_NAME`])
+    /// or the configured `path`.
+    Unix(PathBuf),
+    /// Plain TCP (`[frontend_socket] listen`), which the agent serves on
+    /// loopback only.
+    Tcp(SocketAddr),
+    /// TLS (`[frontend_socket] listen_tls`).
+    Tls {
+        /// `host:port` to connect to.
+        address: String,
+        /// The name the agent's certificate must have.
+        server_name: tokio_rustls::rustls::pki_types::ServerName<'static>,
+        /// The trust anchors and the rest of the TLS settings.
+        config: Arc<tokio_rustls::rustls::ClientConfig>,
+    },
+    /// A WebSocket (`[frontend_socket] websocket`): a `ws:` URL, on the
+    /// agent's loopback HTTP listener, or a `wss:` one with `tls`, on its
+    /// HTTPS listener; its path is `/mimid/frontend`.
+    WebSocket {
+        /// The URL.
+        url: String,
+        /// The TLS settings for a `wss:` URL.
+        tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    },
+}
+
+impl std::fmt::Display for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unix(path) => write!(f, "{}", path.display()),
+            Self::Tcp(addr) => write!(f, "tcp://{addr}"),
+            Self::Tls { address, .. } => write!(f, "tls://{address}"),
+            Self::WebSocket { url, .. } => f.write_str(url),
+        }
+    }
+}
+
 /// Where the agent is and who the front end is.
 #[derive(Debug, Clone)]
 pub struct Config {
-    socket: PathBuf,
+    transport: Transport,
     front_end: String,
     instance: String,
     credential: Secret,
 }
 
 impl Config {
-    /// The agent's socket at `socket` (`<state_dir>/frontend.sock`,
+    /// The agent's Unix socket at `socket` (`<state_dir>/frontend.sock`,
     /// [`mimid_frontend::flow::SOCKET_NAME`]), for a front end of kind
     /// `front_end` (`irc`, `xmpp`) named `instance`, one connection per
     /// instance (decision mimid-1wgh.266), presenting `credential`: the
@@ -171,18 +220,43 @@ impl Config {
         instance: impl Into<String>,
         credential: Vec<u8>,
     ) -> Self {
+        Self::over(
+            Transport::Unix(socket.into()),
+            front_end,
+            instance,
+            credential,
+        )
+    }
+
+    /// As [`Config::new`], over `transport`.
+    #[must_use]
+    pub fn over(
+        transport: Transport,
+        front_end: impl Into<String>,
+        instance: impl Into<String>,
+        credential: Vec<u8>,
+    ) -> Self {
         Self {
-            socket: socket.into(),
+            transport,
             front_end: front_end.into(),
             instance: instance.into(),
             credential: Secret::new(credential),
         }
     }
 
-    /// The socket's path.
+    /// The Unix socket's path; `None` over another transport.
     #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    pub fn socket(&self) -> Option<&Path> {
+        match &self.transport {
+            Transport::Unix(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// How the client reaches the agent.
+    #[must_use]
+    pub fn transport(&self) -> &Transport {
+        &self.transport
     }
 }
 
@@ -213,6 +287,28 @@ pub enum ConnectError {
         /// The failure.
         #[source]
         source: std::io::Error,
+    },
+    /// A TCP or TLS connection could not be made: no agent, no listener,
+    /// or a TLS handshake that failed (a certificate not trusted).
+    #[error("cannot connect to the agent at {endpoint}: {source}")]
+    Connect {
+        /// The transport, as [`Transport`]'s `Display` writes it.
+        endpoint: String,
+        /// The failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The WebSocket upgrade failed: `status` is the agent's HTTP answer
+    /// when it gave one (`421` for a Host it does not answer to, `403`
+    /// for an `Origin` it does not allow).
+    #[error("the WebSocket to the agent at {endpoint} failed: {text}{}", status.map(|s| format!(" ({s})")).unwrap_or_default())]
+    WebSocket {
+        /// The URL.
+        endpoint: String,
+        /// The HTTP status of a refusal.
+        status: Option<u16>,
+        /// What went wrong.
+        text: String,
     },
     /// The agent refused the hello: `unauthorized` for a wrong
     /// credential, `busy` for an instance connected already,
@@ -358,7 +454,7 @@ impl Client {
         hook: Option<Arc<dyn ChangeHook>>,
     ) -> Result<Self, ConnectError> {
         let (link, hello, pushed) = Link::open(
-            &config.socket,
+            &config.transport,
             &config.front_end,
             &config.instance,
             &config.credential,
@@ -621,7 +717,7 @@ async fn reconnect(shared: &Arc<Shared>) -> Result<Session, ConnectError> {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let config = &shared.config;
     let (link, hello, pushed) = Link::open(
-        &config.socket,
+        &config.transport,
         &config.front_end,
         &config.instance,
         &config.credential,

@@ -671,6 +671,24 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// A TLS client configuration trusting only the test CA.
+pub fn tls_client_config() -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_file_iter(fixture("ca.pem")).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
+}
+
 /// A TLS connection to `addr` as `name`, trusting only the test CA.
 pub async fn tls_connect(
     addr: SocketAddr,
@@ -710,6 +728,12 @@ pub struct Running {
     /// The CA bootstrap listener's address, with `[tls.local-ca]
     /// bootstrap`.
     pub ca_bootstrap: Option<SocketAddr>,
+    /// The front-end protocol's plain TCP address, with
+    /// `[frontend_socket] listen`.
+    pub frontend_tcp: Option<SocketAddr>,
+    /// The front-end protocol's TLS address, with `[frontend_socket]
+    /// listen_tls`.
+    pub frontend_tls: Option<SocketAddr>,
     pub state_dir: PathBuf,
     /// The daemon's store.
     pub store: Arc<mimid_agent_store::Store>,
@@ -731,6 +755,8 @@ impl Running {
         let irc_tls = daemon.irc_tls_addr();
         let https = daemon.https_addr();
         let ca_bootstrap = daemon.ca_bootstrap_addr();
+        let frontend_tcp = daemon.frontend_tcp_addr();
+        let frontend_tls = daemon.frontend_tls_addr();
         let store = Arc::clone(daemon.store());
         let credentials = Arc::clone(daemon.credentials());
         let pushes = daemon.push_subscriptions().map(Arc::clone);
@@ -744,6 +770,8 @@ impl Running {
             irc_tls,
             https,
             ca_bootstrap,
+            frontend_tcp,
+            frontend_tls,
             state_dir: config.state_dir.clone(),
             store,
             pushes,

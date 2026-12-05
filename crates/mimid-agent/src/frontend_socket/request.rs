@@ -49,7 +49,7 @@ use mimid_frontend::{
 };
 use tokio::sync::{broadcast, mpsc};
 
-use super::{SOCKET_SOURCE, Shared};
+use super::Shared;
 
 /// Octets of a frame that are not its records or messages: the frame's
 /// own map, `t`, `id` and the array's head, with room to spare. INVENTED,
@@ -160,6 +160,10 @@ pub(super) struct Ctx {
     pub(super) login: Login,
     pub(super) front_end: String,
     pub(super) instance: String,
+    /// The connection's own source for the limiter, which a `Login` or
+    /// `ScramStart` with no `source` is counted against (decisions
+    /// mimid-1wgh.274, mimid-1wgh.334 item 3).
+    pub(super) source: IpAddr,
     /// The store's boot when the hello was answered.
     boot: Boot,
     /// The ids of the requests not yet answered.
@@ -184,6 +188,7 @@ impl Ctx {
         login: Login,
         front_end: String,
         instance: String,
+        source: IpAddr,
     ) -> Self {
         let boot = shared.store.boot();
         let seen = BTreeSet::from([login.id]);
@@ -193,6 +198,7 @@ impl Ctx {
             login,
             front_end,
             instance,
+            source,
             boot,
             outstanding: Mutex::default(),
             seen: Mutex::new(seen),
@@ -778,11 +784,12 @@ async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
 
 // ---- Everything else ----
 
-/// The limiter's source for a front end's `source` text (decision
-/// mimid-1wgh.274).
-fn source_of(source: Option<&str>) -> Result<IpAddr, Refused> {
+/// The limiter's source for a front end's `source` text, or the
+/// connection's own, `connection`, without one (decisions mimid-1wgh.274,
+/// mimid-1wgh.334 item 3).
+fn source_of(connection: IpAddr, source: Option<&str>) -> Result<IpAddr, Refused> {
     match source {
-        None => Ok(SOCKET_SOURCE),
+        None => Ok(connection),
         Some(text) => text
             .parse::<IpAddr>()
             .or_else(|_| text.parse::<SocketAddr>().map(|a| a.ip()))
@@ -978,7 +985,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             ))
         }
         Op::Login { secret, source } => {
-            let source = source_of(source.as_deref())?;
+            let source = source_of(ctx.source, source.as_deref())?;
             let credentials = Arc::clone(&ctx.shared.credentials);
             let login =
                 tokio::task::spawn_blocking(move || credentials.check_plain(secret.expose()))
@@ -1007,7 +1014,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             client_first,
             source,
         } => {
-            let source = source_of(source.as_deref())?;
+            let source = source_of(ctx.source, source.as_deref())?;
             let session = {
                 let mut scram = lock(&ctx.scram);
                 scram
