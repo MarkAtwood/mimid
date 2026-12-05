@@ -6,7 +6,7 @@
 //! |---|---|
 //! | `Load` | `projection::records` over [`Store::state`], read after [`Store::last_seq`]: `Records` frames, then `Loaded` with that number |
 //! | `Subscribe` | [`Store::resume`] with the hello's boot, then [`Store::changes_since`] at each tick of [`Store::subscribe`], each change through `projection::change` |
-//! | `History` | [`Store::history`], its messages projected, cut to fit a frame |
+//! | `History` | [`Store::history`], its messages projected, each too large for a frame as its stub, cut to fit a frame |
 //! | `AttachmentLink` | [`Store::attachment_link`] |
 //! | `BlobPut`, `BlobGet`, `BlobInfo` | `StoreApi::blob_put`, `blob_get`, `blob_info` |
 //! | `Service` | `service::run_for_socket`, then [`Store::save`] |
@@ -37,12 +37,12 @@ use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::credentials::scram::{ScramError, ServerFirst};
 use mimid_agent_store::credentials::{CredentialId, Login};
 use mimid_agent_store::projection::{self, HiddenRooms, Kind, Projected, WireRecord};
-use mimid_agent_store::record::MessageExpiry as StoreExpiry;
+use mimid_agent_store::record::{Message as StoreMessage, MessageExpiry as StoreExpiry};
 use mimid_agent_store::{Boot, Change as StoreChange, Direction as StoreDirection, Point, State};
 use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::result::{
-    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryPage, Link,
-    Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
+    ActionResult, AnswerResult, BlobChunk, BlobInfo, BlobUpload, Credential, HistoryEntry,
+    HistoryPage, Link, Outcome, PeerName, RecordCounts, ScramChallenge, ScramFinal, ServiceReply,
 };
 use mimid_frontend::{
     AgentMessage, Answer, BLOB_CHUNK_LEN, BodyType, Change, Changed, Direction, ErrorCode,
@@ -403,8 +403,8 @@ fn fitted(value: &serde_json::Value) -> Result<RecordImage, usize> {
 }
 
 /// The image of JSON form `value`, if it is one that fits in a frame:
-/// for an answer, whose record a `Changed` carries as well, and a
-/// history page, which holds images only.
+/// for an answer's record, which holds images only; its `Changed`
+/// carries the stub (decision mimid-1wgh.346 item 3).
 fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<RecordImage> {
     match fitted(value) {
         Ok(image) => Some(image),
@@ -421,6 +421,51 @@ fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<Rec
     }
 }
 
+/// The stub of record `key`, JSON form `value`, whose image takes `size`
+/// octets, too many for a frame: its type, key, size and room (decision
+/// mimid-1wgh.330). `None` if its key is too long for a stub, and then
+/// it is left out (decision mimid-1wgh.345 item 4). Logged either way.
+fn stub_of(
+    record_type: RecordType,
+    what: &str,
+    key: &str,
+    value: &serde_json::Value,
+    size: usize,
+) -> Option<RecordStub> {
+    if key.len() > MAX_KEY_LEN {
+        // A catalogue room's key is its URI, which may be longer than a
+        // stub's key; its bounded rows make this unreachable in practice
+        // (decision mimid-1wgh.345 item 4).
+        tracing::warn!(
+            name: "frontend_record_too_large",
+            record = what,
+            key,
+            size,
+            "a record does not fit in a frame of the front-end socket and its key does not fit in a stub: it is left out"
+        );
+        return None;
+    }
+    tracing::warn!(
+        name: "frontend_record_too_large",
+        record = what,
+        key,
+        size,
+        "a record does not fit in a frame of the front-end socket and is sent as its stub"
+    );
+    let room = value
+        .get("room")
+        .and_then(serde_json::Value::as_str)
+        .filter(|room| (1..=MAX_KEY_LEN).contains(&room.len()))
+        .map(str::to_owned);
+    Some(RecordStub {
+        record_type,
+        key: key.to_owned(),
+        size: size as u64,
+        room,
+        extra: Vec::new(),
+    })
+}
+
 /// What the socket sends of a record in `Load` and in `Changed`: its
 /// image, or its stub if the image does not fit in a frame, never
 /// nothing (decision mimid-1wgh.275 item 4, as Mark changed it on
@@ -435,64 +480,61 @@ fn wire_entry(record: &WireRecord) -> Option<RecordEntry> {
             record: image,
             extra: Vec::new(),
         }),
-        Err(size) if record.key.len() > MAX_KEY_LEN => {
-            // A catalogue room's key is its URI, which may be longer than
-            // a stub's key; its bounded rows make this unreachable in
-            // practice (decision mimid-1wgh.345 item 4).
-            tracing::warn!(
-                name: "frontend_record_too_large",
-                record = record.kind.as_str(),
-                key = %record.key,
-                size,
-                "a record does not fit in a frame of the front-end socket and its key does not fit in a stub: it is left out"
-            );
-            return None;
-        }
-        Err(size) => {
-            tracing::warn!(
-                name: "frontend_record_too_large",
-                record = record.kind.as_str(),
-                key = %record.key,
-                size,
-                "a record does not fit in a frame of the front-end socket and is sent as its stub"
-            );
-            let room = record
-                .value
-                .get("room")
-                .and_then(serde_json::Value::as_str)
-                .filter(|room| (1..=MAX_KEY_LEN).contains(&room.len()))
-                .map(str::to_owned);
-            RecordEntry::Stub(RecordStub {
-                record_type,
-                key: record.key.clone(),
-                size: size as u64,
-                room,
-                extra: Vec::new(),
-            })
-        }
+        Err(size) => RecordEntry::Stub(stub_of(
+            record_type,
+            record.kind.as_str(),
+            &record.key,
+            &record.value,
+            size,
+        )?),
     })
+}
+
+/// What a `History` page holds of message `message`: its image, or its
+/// stub if the image does not fit in a frame (decision mimid-1wgh.346).
+fn history_entry(message: &StoreMessage) -> Option<HistoryEntry> {
+    let value = json_of(message)?;
+    Some(match fitted(&value) {
+        Ok(image) => HistoryEntry::Message(image),
+        Err(size) => HistoryEntry::Stub(stub_of(
+            RecordType::Message,
+            Kind::Message.as_str(),
+            &message.key,
+            &value,
+            size,
+        )?),
+    })
+}
+
+/// The octets of a stub in a frame, at most.
+fn stub_len(stub: &RecordStub) -> usize {
+    STUB_OVERHEAD + stub.key.len() + stub.room.as_ref().map_or(0, String::len)
 }
 
 /// The octets `entry` takes in a `Records` frame, at most.
 fn entry_len(entry: &RecordEntry) -> usize {
     match entry {
         RecordEntry::Record(r) => cbor::encode(r.record.value()).len() + ENTRY_OVERHEAD,
-        RecordEntry::Stub(s) => {
-            STUB_OVERHEAD + s.key.len() + s.room.as_ref().map_or(0, String::len)
-        }
+        RecordEntry::Stub(s) => stub_len(s),
         _ => FRAME_BUDGET,
     }
 }
 
-/// The image of a record the store returned, `ext` removed, as
+/// The JSON form of a record the store returned, `ext` removed, as
 /// `projection` makes it.
-fn image_of<T: serde::Serialize>(record: &T, what: &str, key: &str) -> Option<RecordImage> {
+fn json_of<T: serde::Serialize>(record: &T) -> Option<serde_json::Value> {
     let mut value = serde_json::to_value(record).ok()?;
     if let Some(object) = value.as_object_mut() {
         object.remove("ext");
         object.remove("contactExt");
     }
-    image_of_json(&value, what, key)
+    Some(value)
+}
+
+/// The image of a record the store returned, `ext` removed, if it fits
+/// in a frame.
+fn image_of<T: serde::Serialize>(record: &T, what: &str, key: &str) -> Option<RecordImage> {
+    image_of_json(&json_of(record)?, what, key)
 }
 
 fn record_type(kind: Kind) -> Option<RecordType> {
@@ -876,10 +918,14 @@ fn not_found(what: &str) -> Refused {
 
 /// A page of history cut to fit one frame, keeping the messages nearest
 /// the point (decision mimid-1wgh.275).
-fn fit(messages: Vec<RecordImage>, direction: Direction) -> (Vec<RecordImage>, bool) {
+fn fit(messages: Vec<HistoryEntry>, direction: Direction) -> (Vec<HistoryEntry>, bool) {
     let sizes: Vec<usize> = messages
         .iter()
-        .map(|m| cbor::encode(m.value()).len() + 1)
+        .map(|m| match m {
+            HistoryEntry::Message(image) => cbor::encode(image.value()).len() + 1,
+            HistoryEntry::Stub(stub) => stub_len(stub),
+            _ => FRAME_BUDGET,
+        })
         .collect();
     let mut keep = 0;
     let mut used = 0;
@@ -931,12 +977,9 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             };
             let limit = usize::try_from(limit).unwrap_or(usize::MAX);
             let page = store.history(&room, &point, way, limit).map_err(failed)?;
-            let images: Vec<RecordImage> = page
-                .messages
-                .iter()
-                .filter_map(|m| image_of(m, "message", &m.key))
-                .collect();
-            let (messages, cut) = fit(images, direction);
+            let entries: Vec<HistoryEntry> =
+                page.messages.iter().filter_map(history_entry).collect();
+            let (messages, cut) = fit(entries, direction);
             Ok(Some(
                 HistoryPage {
                     messages,

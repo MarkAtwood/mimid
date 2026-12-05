@@ -38,9 +38,13 @@ program such as purple-mimi.
   read by key with `mfe_get` (decision mimid-1wgh.261). Members a
   reader does not know are there and can be skipped.
 - A record whose image does not fit in a frame comes as its stub, in
-  `Records` and as `Changed`'s `stub`: its type, key, size and room, no
-  image (decision mimid-1wgh.275 item 4). `mfe_stub_entry` reads it; a
-  front end shows it as too large to show, never as nothing.
+  `Records`, as `Changed`'s `stub` and in a `History` page's
+  `messages`: its type, key, size and room, no image (decision
+  mimid-1wgh.275 item 4; decision mimid-1wgh.346). `mfe_stub_entry`
+  reads it; a front end shows it as too large to show, never as nothing.
+  `mfe_history_page` checks a `History` answer's result as the agent's
+  Rust decoder would and gives its `messages` and `more`. An action's
+  result leaves such a record out; its `Changed` carries the stub.
 
 ## The API in one example
 

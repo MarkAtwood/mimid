@@ -11,7 +11,9 @@
 //! - `mfe-tool` decodes, re-encodes and dumps frames, cuts byte streams
 //!   into frames, builds requests and prints the C limits. This crate
 //!   writes the same dump from the Rust decoder ([`dump_agent`],
-//!   [`dump_front_end`], [`refusal`]), so each test compares two strings.
+//!   [`dump_front_end`], [`refusal`]; a History page read with
+//!   `mfe_history_page`, [`rust_history_says`]), so each test compares
+//!   two strings.
 //! - `mfe-live` is a front end against a running agent (tests/live.rs).
 //!
 //! # Limitations
@@ -29,8 +31,10 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 use mimid_frontend::cbor::{self, Value};
+use mimid_frontend::result::{AnswerResult, HistoryEntry, HistoryPage};
 use mimid_frontend::{
-    AgentMessage, Change, DecodeError, FrontEndMessage, MessageError, RecordEntry, RecordStub,
+    AgentMessage, Answer, Change, DecodeError, FrontEndMessage, MessageError, RecordEntry,
+    RecordStub,
 };
 
 /// The test program built from clients/c/tests/mfe_tool.c.
@@ -318,21 +322,81 @@ pub fn dump_front_end(message: &FrontEndMessage) -> String {
 /// form, and the id read before it.
 #[must_use]
 pub fn refusal(error: &MessageError) -> String {
-    let id = error
-        .id
-        .map_or_else(|| "none".to_owned(), |id| id.to_string());
-    let shown = match &error.error {
+    refusal_of(&error.error, error.id)
+}
+
+/// [`refusal`] of `error`, with the id `id`.
+fn refusal_of(error: &DecodeError, id: Option<u64>) -> String {
+    let id = id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let shown = match error {
         DecodeError::UnknownType(t) => match cut(t) {
             Some(c) => format!("UnknownType({c:?}...)"),
-            None => format!("{:?}", error.error),
+            None => format!("{error:?}"),
         },
         DecodeError::UnknownValue { member, value } => match cut(value) {
             Some(c) => format!("UnknownValue {{ member: {member:?}, value: {c:?}... }}"),
-            None => format!("{:?}", error.error),
+            None => format!("{error:?}"),
         },
         other => format!("{other:?}"),
     };
     format!("error {shown}\nid {id}\n")
+}
+
+/// What `mfe-tool history` prints for an `Answer` to `History`, read by
+/// the Rust decoder as a [`HistoryPage`]: each message an image or a
+/// stub, then `more`; or the refusal, of the frame or of the page.
+#[must_use]
+pub fn rust_history_says(body: &[u8]) -> String {
+    let answer = match AgentMessage::decode(body) {
+        Ok(AgentMessage::Answer(Answer {
+            result: Some(result),
+            ..
+        })) => result,
+        Ok(_) => return "not an Answer with a result\n".to_owned(),
+        Err(e) => return refusal(&e),
+    };
+    let page = match HistoryPage::from_payload(answer) {
+        Ok(page) => page,
+        Err(e) => return refusal_of(&e, None),
+    };
+    let mut out = format!("messages {}\n", page.messages.len());
+    for entry in &page.messages {
+        let _ = match entry {
+            HistoryEntry::Message(image) => writeln!(out, "message {}", diag(image.value())),
+            HistoryEntry::Stub(s) => writeln!(out, "{}", stub_line(s)),
+            other => panic!("an entry this crate does not know: {other:?}"),
+        };
+    }
+    let _ = writeln!(out, "more {}", page.more);
+    out
+}
+
+/// Requires the C library's `mfe_history_page`, by one run of `mfe-tool
+/// history`, to say of each `Answer` body what [`rust_history_says`]
+/// does, naming the first case that differs.
+pub fn agree_history(cases: &[(&str, Vec<u8>)]) {
+    let mut input = Vec::new();
+    for (_, body) in cases {
+        input.push(b'a');
+        let len = u32::try_from(body.len()).expect("a body under 4 GiB");
+        input.extend(len.to_be_bytes());
+        input.extend(body);
+    }
+    let out = tool(&["history"], &input);
+    let mut answers = Vec::new();
+    let mut current = String::new();
+    for line in out.lines() {
+        if line == "end" {
+            answers.push(std::mem::take(&mut current));
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    assert_eq!(answers.len(), cases.len(), "one answer per case:\n{out}");
+    for ((name, body), c) in cases.iter().zip(answers) {
+        assert_eq!(c, rust_history_says(body), "case {name}");
+    }
 }
 
 /// The most octets of a refused value the C library keeps

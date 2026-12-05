@@ -39,6 +39,12 @@
 #   records-catalogue.hex      a Catalogue record in Records;
 #   changed-catalogue.hex      CatalogueChanged with its record;
 #   changed-catalogue-gone.hex CatalogueChanged with none.
+#
+# answer-history-stub.hex (bead mimid-wmdj.1.13, added 2026-12-05,
+# hand-encoded the same way, each string's ASCII looked up and printed
+# as hex; decision mimid-1wgh.346) is an Answer whose result is a History
+# page holding a message's image and the stub of one too large for a
+# frame. Its image holds stand-in members, as records.hex does.
 # Unlike records.hex, their images are whole records: the JSON form of
 # mimid-agent-store's CatalogueRecord, written from the serde names in
 # its record.rs (CatalogueRoom, Sighting, CatalogueDetails, RoomFacts)
@@ -57,6 +63,7 @@
 # SHA-256:
 #   fcd7834bf2af4e6954c0391ddd21bf6590b6d383bb14bf27e900c035a72e1cf1  agent-hello.hex
 #   0478856747e5275cf0c9773bde868af5924388c1821fa47584b5c32d112415f8  answer-action-queued.hex
+#   2f2f130a45055da0607f209f8ba2bd5974bae94e48959726a37e8d13778e0f55  answer-history-stub.hex
 #   8c947642126539af344f18935f1ebd8390a25eb19e10a65ea568a681b10a96a7  answer-scram-challenge.hex
 #   8d39097c50958e520f38cd9dcc509e32a812c48ca3337440a588fe7e69e27da8  answer-unknown-member.hex
 #   f2b5edbe0cee83c5ae77b4de6fd5c23524cd4aee70a114213f4ee3f914e988e6  blob-put.hex
@@ -93,4 +100,4 @@
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   a5f9d03c58a7fc904049a7e5a6aab4ef474ab4f0e2ba0272cd9ee54df8b50847  oracle/cbor2_check.out
+#   64c57bacad4523563f95f37748305a268899106f51dc0c1e0ce184c162c75790  oracle/cbor2_check.out

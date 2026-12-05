@@ -1477,7 +1477,7 @@ pub struct RecordStub {
 impl RecordStub {
     /// The stub map named `what`: its `type`, then
     /// [`RecordStub::read_rest`].
-    fn read(what: &'static str, value: Value) -> Result<Self, DecodeError> {
+    pub(crate) fn read(what: &'static str, value: Value) -> Result<Self, DecodeError> {
         let mut f = Fields::of(what, value)?;
         let record_type = RecordType::read(&mut f, "type")?;
         Self::read_rest(record_type, f)
@@ -1501,7 +1501,7 @@ impl RecordStub {
         })
     }
 
-    fn value(&self) -> Value {
+    pub(crate) fn value(&self) -> Value {
         Writer::default()
             .text("type", self.record_type.name())
             .text("key", &self.key)

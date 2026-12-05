@@ -7,7 +7,7 @@
 //! | Request | Result |
 //! |---|---|
 //! | `Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite`, `SendCallSignal` | none |
-//! | `History` | [`HistoryPage`] |
+//! | `History` | [`HistoryPage`]: images, a stub in place of one too large for a frame |
 //! | `AttachmentLink` | [`Link`] |
 //! | `BlobPut` not `last` | [`BlobUpload`] |
 //! | `BlobPut` `last`, `BlobInfo` | [`BlobInfo`] |
@@ -23,7 +23,7 @@
 use mimid_live::cbor::Value;
 
 use crate::fields::{Extra, Fields, Writer};
-use crate::message::names;
+use crate::message::{RecordStub, names};
 use crate::payload::{Payload, RecordImage};
 use crate::{BLOB_CHUNK_LEN, DecodeError};
 
@@ -65,12 +65,68 @@ macro_rules! answer_result {
 /// The result of `History`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryPage {
-    /// The messages' images, oldest first.
-    pub messages: Vec<RecordImage>,
+    /// The messages, oldest first: each its image, or its stub if the
+    /// image does not fit in a frame (decision mimid-1wgh.275 item 4;
+    /// decision mimid-1wgh.346).
+    pub messages: Vec<HistoryEntry>,
     /// Whether there are more beyond the page, in its direction.
     pub more: bool,
     /// Members the CDDL does not name.
     pub extra: Extra,
+}
+
+/// One message of a [`HistoryPage`]: its image, or the stub of one too
+/// large for a frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum HistoryEntry {
+    /// The message's image.
+    Message(RecordImage),
+    /// `{type, key, tooLarge, size, ? room}`, in place of the image.
+    Stub(RecordStub),
+}
+
+impl HistoryEntry {
+    /// An entry: a stub if it is a map with a `tooLarge` member, as a
+    /// `Records` entry is; else an image (decision mimid-1wgh.346).
+    fn read(value: Value) -> Result<Self, DecodeError> {
+        let stub = matches!(&value, Value::Map(entries)
+            if entries.iter().any(|(k, _)| matches!(k, Value::Text(t) if t == "tooLarge")));
+        if stub {
+            RecordStub::read("messages", value).map(Self::Stub)
+        } else {
+            RecordImage::new(value).map(Self::Message)
+        }
+    }
+
+    fn value(&self) -> Value {
+        match self {
+            Self::Message(image) => image.value().clone(),
+            Self::Stub(stub) => stub.value(),
+        }
+    }
+
+    /// The message's key: the image's `key` if it is text, or the
+    /// stub's.
+    #[must_use]
+    pub fn key(&self) -> Option<&str> {
+        match self {
+            Self::Message(image) => image.key(),
+            Self::Stub(stub) => Some(&stub.key),
+        }
+    }
+}
+
+impl From<RecordImage> for HistoryEntry {
+    fn from(image: RecordImage) -> Self {
+        Self::Message(image)
+    }
+}
+
+impl From<RecordStub> for HistoryEntry {
+    fn from(stub: RecordStub) -> Self {
+        Self::Stub(stub)
+    }
 }
 
 answer_result!(
@@ -80,7 +136,7 @@ answer_result!(
         messages: f
             .array("messages")?
             .into_iter()
-            .map(RecordImage::new)
+            .map(HistoryEntry::read)
             .collect::<Result<_, _>>()?,
         more: f.bool("more")?,
         extra: Vec::new(),
@@ -88,7 +144,7 @@ answer_result!(
     |s, w| w
         .put(
             "messages",
-            Value::Array(s.messages.iter().map(|m| m.value().clone()).collect()),
+            Value::Array(s.messages.iter().map(HistoryEntry::value).collect()),
         )
         .bool("more", s.more)
 );
@@ -384,7 +440,10 @@ names! {
 pub struct ActionResult {
     /// Whether the hub accepted the change or it waits in the outbox.
     pub outcome: Option<Outcome>,
-    /// The image of the record the action made or changed.
+    /// The image of the record the action made or changed. Absent too if
+    /// that image does not fit in a frame: an image only, never a stub,
+    /// since the action's `Changed` carries the stub (decision
+    /// mimid-1wgh.346 item 3).
     pub record: Option<RecordImage>,
     /// The `bool` the Store method returned: whether it found or changed
     /// anything, or for `OpenDirect` whether it made a room.

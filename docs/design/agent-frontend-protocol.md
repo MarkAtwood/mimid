@@ -347,7 +347,9 @@ and the descriptor calls' file does not yet build there. The README
 has the worked TLS example and the tunnels. It frames, says the hello
 with a credential, gives each request the next free id and matches each
 answer to its request, and hands record images to the caller as maps
-read by key, and a record's stub through `mfe_stub_entry`. Every frame it writes goes through vendored TinyCBOR v7.1
+read by key, a record's stub through `mfe_stub_entry`, and a
+`History` answer's page through `mfe_history_page`, which checks it
+as the Rust decoder does. Every frame it writes goes through vendored TinyCBOR v7.1
 (MIT) in this profile, keys sorted, and is checked by its own decoder
 before it is queued. It reads with a strict reader of its own rather
 than TinyCBOR's parser, so that every refusal is the Rust decoder's, in
@@ -561,7 +563,10 @@ process needs one yet.
 The `result` of an `Answer`, by request:
 
 ```cddl
-HistoryPage = {messages: [* record-image], more: bool, unknown}
+; A message whose image does not fit in a frame is its stub, in its
+; place; an entry with tooLarge is a stub (decision mimid-1wgh.346).
+HistoryPage = {messages: [* (record-image / RecordStub)], more: bool,
+               unknown}
 Link = {url: tstr, unknown}                       ; AttachmentLink
 BlobUpload = {upload: uint, unknown}              ; BlobPut, not last
 BlobInfo = {blobId: key, size: uint, sha256: bstr .size 32,
@@ -581,6 +586,14 @@ ActionResult = {? outcome: "accepted" / "queued",
                 ? record: record-image, ? changed: bool, ? value: any,
                 unknown}                          ; every other StoreAction
 ```
+
+A History page holds a message too large for one frame as its
+`RecordStub` (type `Message`, key, size, room), in its place among the
+others, and the page is cut to a frame counting the stub's own octets
+(decision mimid-1wgh.346; bead mimid-wmdj.1.13). An `ActionResult`'s
+`record` stays an image only: a record too large for a frame is left
+out of it and logged, and the action's `Changed` carries its stub
+(decision mimid-1wgh.346 item 3).
 
 `Subscribe`, `Ping`, `HideRoom`, `Allow`, `Deny`, `DeclineInvite` and
 `SendCallSignal` have no result, and nor does a `PeerIdentify` whose
@@ -669,10 +682,11 @@ with the hello's boot and answers `TooOld` for a number this run never
 gave, and pushes `TooOld` to a subscriber that falls behind the log,
 after which the front end may load and subscribe again on the same
 connection. A record that does not fit in a frame is sent as its
-`RecordStub`, in `Load` and in its `Changed`, and logged (decision
-mimid-1wgh.275 item 4, as Mark changed it on 2026-12-04; bead
-mimid-wmdj.1.11); an answer's `record` and a `History` page hold images
-only, so there it is still left out, and its `Changed` carries the stub.
+`RecordStub`, in `Load`, in its `Changed` and in a `History` page, and
+logged (decision mimid-1wgh.275 item 4, as Mark changed it on
+2026-12-04; bead mimid-wmdj.1.11; decision mimid-1wgh.346, bead
+mimid-wmdj.1.13); an answer's `record` holds an image only, so there it
+is still left out, and its `Changed` carries the stub.
 A request that names the user's self room, or a record of it,
 is `notFound` like an unknown key (decision mimid-1wgh.276). `Login`
 and the SCRAM steps are checked by the credential table with the

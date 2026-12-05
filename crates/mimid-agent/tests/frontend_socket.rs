@@ -28,7 +28,7 @@ use mimid_agent::frontend_socket::{SUN_PATH_MAX, SocketError};
 use mimid_agent::{Config, Daemon, StartError};
 use mimid_frontend::cbor::{self, Value};
 use mimid_frontend::frame;
-use mimid_frontend::result::{ActionResult, AnswerResult};
+use mimid_frontend::result::{ActionResult, AnswerResult, HistoryEntry, HistoryPage};
 use mimid_frontend::{
     AgentHello, AgentMessage, Change, ErrorCode, FrontEndHello, FrontEndMessage, Op, RecordEntry,
     RecordType, Request, Secret, Topic, VERSION, flow,
@@ -672,6 +672,85 @@ async fn a_record_too_large_for_a_frame_is_sent_as_its_stub() {
         )),
         "a record that fits is whole"
     );
+    alice.stop().await;
+}
+
+/// A message whose image does not fit in a frame is in a History page as
+/// its stub, with its key, room and size, between the messages around it,
+/// which are whole (decision mimid-1wgh.346).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_page_carries_a_message_too_large_for_a_frame_as_its_stub() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = socket_config(&server, dir.path());
+    let alice = Running::start(&config).await;
+    alice.store.tell_reachability(false).await;
+    alice.store.save().await.unwrap();
+    let chat = alice.store.system_chat().expect("a system Chat").key;
+    let huge = "x".repeat(mimid_frontend::MAX_FRAME_LEN);
+    let note = |line: &str| {
+        alice
+            .store
+            .answer_in_system_chat(&[line.to_owned()])
+            .expect("a system Chat")
+    };
+    let before = note("before the large one");
+    let large = note(&huge);
+    let after = note("after the large one");
+    alice.store.save().await.unwrap();
+
+    let path = socket_path(&config);
+    let (mut fe, _) = Fe::hello(&path, &alice.token(), "one").await;
+    let id = fe
+        .request(Op::History {
+            room: chat.clone(),
+            message: None,
+            time: None,
+            direction: mimid_frontend::Direction::Before,
+            limit: 100,
+        })
+        .await;
+    let page = match fe.answer(id).await {
+        AgentMessage::Answer(a) => HistoryPage::from_payload(a.result.unwrap()).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let keys: Vec<&str> = page.messages.iter().filter_map(HistoryEntry::key).collect();
+    let at = keys
+        .iter()
+        .position(|k| *k == large)
+        .unwrap_or_else(|| panic!("the large message is in the page: {keys:?}"));
+    assert_eq!(
+        &keys[at - 1..=at + 1],
+        &[before.as_str(), large.as_str(), after.as_str()],
+        "in its place among the others"
+    );
+    let HistoryEntry::Stub(stub) = &page.messages[at] else {
+        panic!("not a stub: {:?}", page.messages[at]);
+    };
+    assert_eq!(stub.record_type, RecordType::Message);
+    assert_eq!(
+        stub.room.as_deref(),
+        Some(chat.as_str()),
+        "the room it is in"
+    );
+    assert!(
+        stub.size > mimid_frontend::MAX_FRAME_LEN as u64,
+        "its size: {}",
+        stub.size
+    );
+    for (i, entry) in page.messages.iter().enumerate() {
+        if i != at {
+            assert!(
+                matches!(entry, HistoryEntry::Message(_)),
+                "every other message is whole: {entry:?}"
+            );
+        }
+    }
+    let HistoryEntry::Message(image) = &page.messages[at + 1] else {
+        unreachable!("checked above");
+    };
+    assert_eq!(image.get("room"), Some(&Value::Text(chat)));
+    assert!(!page.more, "the whole history fits");
     alice.stop().await;
 }
 

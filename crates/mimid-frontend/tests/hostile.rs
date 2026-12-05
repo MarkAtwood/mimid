@@ -4,7 +4,7 @@
 
 use mimid_frontend::cbor::{self, CborError, MAX_DEPTH, Value};
 use mimid_frontend::frame::{self, FrameError, Reader};
-use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk};
+use mimid_frontend::result::{ActionResult, AnswerResult, BlobChunk, HistoryEntry, HistoryPage};
 use mimid_frontend::{
     AgentMessage, BLOB_CHUNK_LEN, DecodeError, FRAME_PREFIX_LEN, FrontEndMessage, MAX_FRAME_LEN,
     MAX_FRONT_END_LEN, MAX_INSTANCE_LEN, MAX_KEY_LEN, MAX_LIST_LEN, MAX_RECORD_DEPTH,
@@ -973,6 +973,11 @@ fn a_stub_breaking_a_rule_is_refused_with_its_reason() {
             expected,
             "in Changed: {stub:?}"
         );
+        assert_eq!(
+            history_of(vec![image_m0(), stub.clone()]),
+            Err(expected),
+            "in a History page: {stub:?}"
+        );
     }
     // Changed's stub must say tooLarge; a Records entry without it is a
     // record, and needs one.
@@ -990,6 +995,65 @@ fn a_stub_breaking_a_rule_is_refused_with_its_reason() {
     assert_eq!(
         agent_error(&changed_of(&[("stub", text("M1"))])),
         DecodeError::NotAMap("stub")
+    );
+}
+
+/// A History page's result holding `messages`, read as a
+/// [`HistoryPage`] (decision mimid-1wgh.346).
+fn history_of(messages: Vec<Value>) -> Result<HistoryPage, DecodeError> {
+    let result = Value::Map(vec![
+        (text("messages"), Value::Array(messages)),
+        (text("more"), Value::Bool(false)),
+    ]);
+    HistoryPage::from_payload(Payload::new(result)?)
+}
+
+/// A message image that is no stub.
+fn image_m0() -> Value {
+    Value::Map(vec![(text("key"), text("M0")), (text("room"), text("R1"))])
+}
+
+/// A History page reads a stub beside an image, at its limits; an entry
+/// without `tooLarge` is an image, so a stub's members there are data,
+/// and an entry that is no map is refused as no image.
+#[test]
+fn a_history_page_reads_a_stub_and_refuses_one_breaking_a_rule() {
+    let long = "k".repeat(MAX_KEY_LEN);
+    let at = stub_with(&[
+        ("key", text(&long)),
+        ("room", text(&long)),
+        ("size", Value::Uint(u64::MAX)),
+    ]);
+    let page = history_of(vec![image_m0(), at, image_m0()]).unwrap();
+    let [
+        HistoryEntry::Message(first),
+        HistoryEntry::Stub(stub),
+        HistoryEntry::Message(_),
+    ] = page.messages.as_slice()
+    else {
+        panic!("{page:?}");
+    };
+    assert_eq!(first.key(), Some("M0"));
+    assert_eq!((stub.key.len(), stub.size), (MAX_KEY_LEN, u64::MAX));
+    assert_eq!(page.messages[1].key(), Some(long.as_str()));
+
+    let plain = without(stub_with(&[]), "tooLarge");
+    let page = history_of(vec![plain]).unwrap();
+    assert!(
+        matches!(page.messages.as_slice(), [HistoryEntry::Message(m)] if m.key() == Some("M1")),
+        "{page:?}"
+    );
+    assert_eq!(
+        history_of(vec![text("M1")]),
+        Err(DecodeError::NotARecordImage("not a map"))
+    );
+    assert_eq!(
+        history_of(vec![stub_with(&[("record", image_m0())])]),
+        Err(DecodeError::Invalid("record"))
+    );
+    assert_eq!(
+        history_of(vec![without(stub_with(&[]), "type")]),
+        Err(DecodeError::MissingMember("type"))
     );
 }
 

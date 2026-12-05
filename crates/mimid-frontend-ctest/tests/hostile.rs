@@ -586,12 +586,12 @@ fn changed_stub(pairs: &[(&str, Value)]) -> Vec<u8> {
     body(&all)
 }
 
-/// Stubs at and past their rules, in a Records entry and in Changed: the
-/// cases of mimid-frontend's hostile.rs for stubs.
-fn stub_cases(add: &mut impl FnMut(&'static str, End, Vec<u8>)) {
+/// Stubs at and past their rules, each named as a Records entry and as
+/// Changed's `stub`: the cases of mimid-frontend's hostile.rs for stubs.
+fn stub_variants() -> [(&'static str, &'static str, Value); 12] {
     let past = "k".repeat(MAX_KEY_LEN + 1);
     let at = "k".repeat(MAX_KEY_LEN);
-    let cases: [(&'static str, &'static str, Value); 12] = [
+    [
         ("stub", "stub in Changed", stub_map(&[], "")),
         (
             "stub at its limits",
@@ -655,8 +655,12 @@ fn stub_cases(add: &mut impl FnMut(&'static str, End, Vec<u8>)) {
             "stub without tooLarge in Changed",
             stub_map(&[], "tooLarge"),
         ),
-    ];
-    for (in_records, in_changed, stub) in cases {
+    ]
+}
+
+/// Stubs at and past their rules, in a Records entry and in Changed.
+fn stub_cases(add: &mut impl FnMut(&'static str, End, Vec<u8>)) {
+    for (in_records, in_changed, stub) in stub_variants() {
         add(in_records, End::Agent, records_with(stub.clone()));
         add(in_changed, End::Agent, changed_stub(&[("stub", stub)]));
     }
@@ -673,6 +677,107 @@ fn stub_cases(add: &mut impl FnMut(&'static str, End, Vec<u8>)) {
         End::Agent,
         changed_stub(&[("stub", text("M1"))]),
     );
+}
+
+/// An `Answer` whose result is `result`.
+fn answer_with(result: Value) -> Vec<u8> {
+    body(&[
+        ("t", text("Answer")),
+        ("id", Value::Uint(4)),
+        ("result", result),
+    ])
+}
+
+/// A History page's result: `messages`, and `more` false.
+fn page_of(messages: Vec<Value>) -> Value {
+    Value::Map(vec![
+        (text("messages"), Value::Array(messages)),
+        (text("more"), Value::Bool(false)),
+    ])
+}
+
+/// A message image that is no stub.
+fn image_m0() -> Value {
+    Value::Map(vec![(text("key"), text("M0")), (text("room"), text("R1"))])
+}
+
+/// A History page read by the C library's `mfe_history_page` as the Rust
+/// `HistoryPage` reads it (decision mimid-1wgh.346): every stub case of
+/// Records and Changed after an image, and the page's own rules.
+#[test]
+fn history_pages_are_read_and_refused_alike() {
+    let mut cases: Vec<(&str, Vec<u8>)> = stub_variants()
+        .into_iter()
+        .map(|(name, _, stub)| (name, answer_with(page_of(vec![image_m0(), stub]))))
+        .collect();
+    let with_ext = Value::Map(vec![
+        (text("ext"), Value::Map(Vec::new())),
+        (text("key"), text("M0")),
+    ]);
+    let with_bytes = Value::Map(vec![(text("key"), Value::Bytes(vec![1]))]);
+    cases.extend([
+        ("empty page", answer_with(page_of(Vec::new()))),
+        (
+            "stub with an unknown member",
+            answer_with(page_of(vec![stub_map(&[("zz", Value::Null)], "")])),
+        ),
+        (
+            "stub of no known type",
+            answer_with(page_of(vec![stub_map(&[("type", text("Frob"))], "")])),
+        ),
+        (
+            "stub without type",
+            answer_with(page_of(vec![stub_map(&[], "type")])),
+        ),
+        ("entry not a map", answer_with(page_of(vec![text("M1")]))),
+        ("image with ext", answer_with(page_of(vec![with_ext]))),
+        ("image with bytes", answer_with(page_of(vec![with_bytes]))),
+        ("result not a map", answer_with(text("page"))),
+        (
+            "without messages",
+            answer_with(Value::Map(vec![(text("more"), Value::Bool(true))])),
+        ),
+        (
+            "messages not an array",
+            answer_with(Value::Map(vec![
+                (text("messages"), Value::Map(Vec::new())),
+                (text("more"), Value::Bool(true)),
+            ])),
+        ),
+        (
+            "without more",
+            answer_with(Value::Map(vec![(
+                text("messages"),
+                Value::Array(vec![image_m0()]),
+            )])),
+        ),
+        (
+            "more not a bool",
+            answer_with(Value::Map(vec![
+                (text("messages"), Value::Array(Vec::new())),
+                (text("more"), Value::Uint(1)),
+            ])),
+        ),
+    ]);
+    // Each case is what it says: these the Rust decoder reads, the rest
+    // it refuses. A map without `tooLarge` is an image, so a stub's
+    // members there are data.
+    let accepted = [
+        "stub",
+        "stub at its limits",
+        "stub without tooLarge",
+        "empty page",
+        "stub with an unknown member",
+    ];
+    for (name, bytes) in &cases {
+        let said = mimid_frontend_ctest::rust_history_says(bytes);
+        assert_eq!(
+            !said.starts_with("error "),
+            accepted.contains(name),
+            "{name}: {said}"
+        );
+    }
+    mimid_frontend_ctest::agree_history(&cases);
 }
 
 #[test]
