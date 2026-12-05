@@ -92,3 +92,16 @@ debug = "line-tables-only"
 opt-level = 3
 [profile.dev.package.hmac]
 opt-level = 3
+
+# Suite 1's AES-128-GCM and Ed25519 run unoptimised at about a tenth of
+# their speed, and the tests seal, open and verify messages up to 4 MiB
+# (maxMlsObjectSize). Sealing one 4 MiB message took 0.46 s, and 0.04 s
+# with these; observer_passive took 42 s, and 1.9 s (bead mimid-67e0.5).
+# openmls_rust_crypto is where `AesGcm<Aes128>` is instantiated, so its
+# level is the one the generic AEAD code compiles at.
+[profile.dev.package.openmls_rust_crypto]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
