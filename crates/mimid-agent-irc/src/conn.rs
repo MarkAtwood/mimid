@@ -1064,6 +1064,10 @@ pub(crate) async fn run<S>(
             break;
         }
     }
+    // The session leaves the registry and the limiter's count of
+    // connections not logged in before its peer sees the end, so a
+    // client that has read the close knows LUSERS no longer counts it.
+    drop(session);
     let _ = write.shutdown().await;
     reader.abort();
 }
