@@ -1123,31 +1123,29 @@ async fn a_pending_invite_is_declined() {
 /// signal.
 #[tokio::test]
 async fn the_runner_syncs_tops_up_and_stops() {
-    use std::future::Future;
-    use std::pin::Pin;
+    use mimid_agent_store::runner::{Runner, RunnerHooks, RunnerOptions, SyncRound};
 
-    use mimid_agent_store::runner::{AfterSync, Runner, RunnerHooks, RunnerOptions};
-    use mimid_agent_store::{SyncError, SyncReport};
-
-    /// A hook that says when a turn of the sync loop has ended.
+    /// Waits for a round of the runner after which `ready` holds.
     ///
-    /// The KeyPackage top-up runs in the sync loop just after this hook
-    /// (`runner::sync_loop`), and it writes through the agent rather
-    /// than the store, so no record changes and the store's change feed
-    /// says nothing about it. The turn is the only event there is, and
-    /// the turn after a notification is one that has topped up.
-    struct Turn(Arc<tokio::sync::Notify>);
-
-    impl AfterSync for Turn {
-        fn after_sync<'a>(
-            &'a mut self,
-            _store: &'a Store,
-            _outcome: Result<&'a SyncReport, &'a SyncError>,
-        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-            let turned = Arc::clone(&self.0);
-            Box::pin(async move {
-                turned.notify_waiters();
-            })
+    /// The KeyPackage top-up writes through the agent rather than the
+    /// store, so no record changes and the store's change feed says
+    /// nothing about it; the end of the round, which comes after the
+    /// top-up (`Store::sync_rounds`), is the event. The last round is
+    /// marked seen before each look, so one that ends between the look
+    /// and the wait is not missed, and no lock is held across the wait:
+    /// the sync loop needs the agent and the state itself.
+    async fn after_round(
+        rounds: &mut tokio::sync::watch::Receiver<SyncRound>,
+        what: &str,
+        mut ready: impl AsyncFnMut() -> bool,
+    ) {
+        loop {
+            rounds.borrow_and_update();
+            if ready().await {
+                return;
+            }
+            eprintln!("waiting for a round of the runner after which {what}");
+            rounds.changed().await.expect("the store keeps its sender");
         }
     }
 
@@ -1160,43 +1158,192 @@ async fn the_runner_syncs_tops_up_and_stops() {
         InvitePolicy::Any,
     ));
     bob.open_database().unwrap();
-    let turned = Arc::new(tokio::sync::Notify::new());
+    let mut rounds = bob.sync_rounds();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let runner = Runner::start(
         &bob,
         RunnerOptions::new(Duration::from_millis(50), 3),
         &stopped,
-        RunnerHooks::new().after(Box::new(Turn(Arc::clone(&turned)))),
+        RunnerHooks::new(),
     );
-    // Each wait registers before it looks, because `notify_waiters`
-    // only reaches a waiter already there, and takes no lock across the
-    // await: the sync loop needs the agent and the state itself.
-    let topped_up = async || {
-        loop {
-            let next_turn = turned.notified();
-            if bob.agent().lock().await.key_packages_outstanding() == 3 {
-                return;
-            }
-            eprintln!("waiting for a turn that tops the KeyPackages up");
-            next_turn.await;
-        }
-    };
-    topped_up().await;
+    let topped_up = async || bob.agent().lock().await.key_packages_outstanding() == 3;
+    after_round(&mut rounds, "the KeyPackages are topped up", topped_up).await;
     let room = alice.host_room(&HostOptions::named("run")).await.unwrap();
     alice.invite(&room, BOB).await.unwrap();
-    loop {
-        let next_turn = turned.notified();
-        if bob.state().room_of_uri(&room).is_some() {
-            break;
-        }
-        eprintln!("waiting for the sync loop to join bob to the room");
-        next_turn.await;
-    }
+    after_round(&mut rounds, "bob is in the room", async || {
+        bob.state().room_of_uri(&room).is_some()
+    })
+    .await;
     // The handed-out KeyPackage is replaced after the sync.
-    topped_up().await;
+    after_round(&mut rounds, "the KeyPackages are topped up", topped_up).await;
     stop.send_replace(true);
     // The loops ending is the event, so awaiting the join is the
     // assertion: a loop that ignores the stop signal hangs here.
+    runner.join().await;
+}
+
+/// Bead mimid-67e0.3: the runner publishes each round of its sync loop
+/// when it has finished (`Store::sync_rounds`), the number one higher
+/// per round, the count of rounds that progressed one higher for a round
+/// that read something or failed, with whether its sync succeeded and
+/// when one last did, and a waiter already waiting is woken by it; a
+/// sync made by hand publishes nothing. With an hour's interval and no live stream the
+/// loop turns only at its start and when the test wakes it, so each
+/// wake is one round, which the `AfterSync` hook counts.
+#[tokio::test]
+async fn each_round_of_the_runner_is_published_once() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use mimid_agent_store::runner::{AfterSync, Runner, RunnerHooks, RunnerOptions, SyncRound};
+    use mimid_agent_store::{Change, Frontend, SyncError, SyncReport};
+
+    /// Counts the passes of the sync loop.
+    struct Count(Arc<AtomicU64>);
+
+    impl AfterSync for Count {
+        fn after_sync<'a>(
+            &'a mut self,
+            _store: &'a Store,
+            _outcome: Result<&'a SyncReport, &'a SyncError>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    /// A front end that refuses the save once `fail` is set, so the sync
+    /// fails with `SyncError::Save` without touching the network.
+    struct Fussy(Arc<AtomicBool>);
+
+    impl Frontend for Fussy {
+        fn before_save<'a>(
+            &'a self,
+            _store: &'a Store,
+            _changes: &'a [Change],
+        ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+            let fail = self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err("the front end refuses".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    /// Wakes the runner over `store` and waits for the round that
+    /// follows, which is the next: nothing else wakes it. The round
+    /// before it, and it.
+    async fn next_round(
+        store: &Store,
+        rounds: &mut tokio::sync::watch::Receiver<SyncRound>,
+    ) -> (SyncRound, SyncRound) {
+        let before = *rounds.borrow_and_update();
+        store.sync_wanted().notify_one();
+        rounds.changed().await.unwrap();
+        let round = *rounds.borrow_and_update();
+        assert_eq!(round.number, before.number + 1, "{round:?}");
+        (before, round)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Arc::new(Store::new(
+        agent(&server, BOB, dir.path()).await,
+        InvitePolicy::Any,
+    ));
+    bob.open_database().unwrap();
+    let fail = Arc::new(AtomicBool::new(false));
+    bob.add_frontend(Arc::new(Fussy(Arc::clone(&fail))));
+    let mut rounds = bob.sync_rounds();
+    assert_eq!(*rounds.borrow(), SyncRound::default(), "no runner yet");
+    let passes = Arc::new(AtomicU64::new(0));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let runner = Runner::start(
+        &bob,
+        RunnerOptions::new(Duration::from_secs(3600), 1),
+        &stopped,
+        RunnerHooks::new().after(Box::new(Count(Arc::clone(&passes)))),
+    );
+
+    // The round the loop starts with.
+    rounds.changed().await.unwrap();
+    let first = *rounds.borrow_and_update();
+    assert_eq!(first.number, 1, "{first:?}");
+    assert!(first.succeeded, "{first:?}");
+    let succeeded_at = first.last_success_ms.expect("a round succeeded");
+    assert_eq!(passes.load(Ordering::SeqCst), 1);
+
+    // A sync by hand is not a round of the runner's.
+    bob.sync().await.unwrap();
+    assert!(!rounds.has_changed().unwrap(), "{:?}", *rounds.borrow());
+
+    // A waiter already waiting is woken by the next round, and only one
+    // round ran.
+    let waiter = tokio::spawn({
+        let mut rounds = bob.sync_rounds();
+        async move { *rounds.wait_for(|round| round.number > 1).await.unwrap() }
+    });
+    bob.sync_wanted().notify_one();
+    let second = waiter.await.unwrap();
+    assert_eq!(second.number, 2, "{second:?}");
+    assert!(second.succeeded, "{second:?}");
+    assert!(second.last_success_ms >= Some(succeeded_at), "{second:?}");
+    assert_eq!(passes.load(Ordering::SeqCst), 2);
+    rounds.changed().await.unwrap();
+    assert_eq!(*rounds.borrow_and_update(), second);
+
+    assert_eq!(second.progressed, first.progressed, "nothing came");
+
+    // A round that reads something is one that progressed. The Welcome
+    // reaches bob's agent after the invite is answered, so a round run
+    // before it reads nothing; each change at the server, each `Deliver`
+    // on bob's stream (no runner option takes it here) and each record
+    // bob writes is a reason to run another.
+    let mut server_changes = server.changes.watch(&bob);
+    let room = alice
+        .host_room(&HostOptions::named("rounds"))
+        .await
+        .unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let (before, joined) = server_changes
+        .until("a round in which bob joins", async || {
+            let (before, round) = next_round(&bob, &mut rounds).await;
+            assert!(round.succeeded, "{round:?}");
+            if bob.state().room_of_uri(&room).is_some() {
+                common::Outcome::Ready((before, round))
+            } else {
+                common::Outcome::Waiting
+            }
+        })
+        .await;
+    assert_eq!(joined.progressed, before.progressed + 1, "the Welcome came");
+    assert_eq!(passes.load(Ordering::SeqCst), joined.number);
+
+    // A round whose sync fails is published as one, counts as one that
+    // may have progressed, and keeps when the last that succeeded
+    // finished.
+    fail.store(true, Ordering::SeqCst);
+    alice.send_text(&room, "hello").await.unwrap();
+    let (before, failed) = server_changes
+        .until("a round whose sync fails", async || {
+            let (before, round) = next_round(&bob, &mut rounds).await;
+            if round.succeeded {
+                common::Outcome::Waiting
+            } else {
+                common::Outcome::Ready((before, round))
+            }
+        })
+        .await;
+    assert_eq!(failed.progressed, before.progressed + 1, "{failed:?}");
+    assert_eq!(failed.last_success_ms, before.last_success_ms);
+    assert_eq!(passes.load(Ordering::SeqCst), failed.number);
+
+    stop.send_replace(true);
     runner.join().await;
 }
 

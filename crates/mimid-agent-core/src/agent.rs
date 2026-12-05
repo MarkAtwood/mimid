@@ -1057,6 +1057,8 @@ pub struct Agent {
     /// [`Agent::set_self_room_enabled`]: the daemon's `[self_room]
     /// enabled`. In memory only; false until set.
     self_room_enabled: bool,
+    /// [`Agent::messages_fetched`]. In memory only.
+    messages_fetched: u64,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1209,6 +1211,7 @@ impl Agent {
             key_package_sequences: BTreeMap::new(),
             chat_rooms: BTreeMap::new(),
             undelivered: Vec::new(),
+            messages_fetched: 0,
             #[cfg(feature = "fail-points")]
             fail_point: None,
             #[cfg(test)]
@@ -1317,6 +1320,16 @@ impl Agent {
     #[must_use]
     pub fn provider_reached(&self) -> bool {
         self.provider.reached()
+    }
+
+    /// How many Messages [`Agent::receive`] has fetched from the provider
+    /// since the agent was opened, whatever they held (an application
+    /// message, a Commit, a Welcome) and whether or not they were handled
+    /// already. A caller compares two readings to tell whether the
+    /// receives between them read anything. In memory only.
+    #[must_use]
+    pub fn messages_fetched(&self) -> u64 {
+        self.messages_fetched
     }
 
     /// [`AgentError::NotReached`] for `what` while the provider has not
@@ -5493,6 +5506,9 @@ impl Agent {
         drop(timed);
         let (state, messages) = fetched?;
         tracing::Span::current().record("fetched", messages.len());
+        self.messages_fetched = self
+            .messages_fetched
+            .saturating_add(u64::try_from(messages.len()).unwrap_or(u64::MAX));
         self.save_hello()?;
         if messages
             .iter()

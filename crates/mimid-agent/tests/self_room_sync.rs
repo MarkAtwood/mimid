@@ -8,7 +8,9 @@
 //! "present" applied afterwards does not bring it back; nothing B received
 //! is sent back; and a block followed by a forget on A leaves bob blocked
 //! on both, with no contact for him and no Block op sent for the forget
-//! (decision mimid-1wgh.251).
+//! (decision mimid-1wgh.251). A send refused because the self room moved
+//! on goes once the daemon's runner has read the Commit, which only the
+//! runner's round announces (bead mimid-67e0.3).
 //!
 //! Oracles: what B's front ends show, read through them as a client
 //! would (JMAP `ChatContact/get`, IRC `METADATA GET`); which of bob's
@@ -91,9 +93,10 @@ async fn accepted_rooms(server: &Server) -> Vec<String> {
 /// Syncs each of `stores` by hand until `ready` holds: for what no
 /// change of a store's feed announces (a hidden room, a self-state
 /// version, a record on the server), the test's own sync does the work
-/// and then reads. Woken by the server and by what the stores write;
-/// not by a daemon's stream or `sync_wanted`, which its runner takes
-/// (bead mimid-67e0).
+/// and then reads. Woken by the server, by what the stores write and by
+/// their runners' rounds that read something; not by a daemon's stream
+/// or `sync_wanted`, which its runner takes (beads mimid-67e0,
+/// mimid-67e0.3).
 async fn settle(
     server: &Server,
     what: &str,
@@ -102,7 +105,7 @@ async fn settle(
 ) {
     let mut look = stores
         .iter()
-        .fold(server.look(), |look, store| look.feed(store));
+        .fold(server.look(), |look, store| look.feed(store).rounds(store));
     look.until(what, async || {
         for store in stores {
             store.sync().await.unwrap();
@@ -161,15 +164,16 @@ async fn bob_says(server: &Server, bob: &mut Agent, room: &str, text: &str) {
 /// alice says `text` in `room` from the device of `store`, as bob does,
 /// syncing the device by hand before each try.
 ///
-/// Woken by the server and the store's feed, not by the daemon's stream,
-/// whose wake-ups its runner takes. A Commit whose `Deliver` reaches the
-/// daemon only after this sync looked is read by the runner, and this
-/// tries again at the next change at the server or on the feed; with
-/// none, it waits, and the bound is the CI job's.
+/// Woken by the server, the store's feed and its runner's rounds that
+/// read something, not by the daemon's stream, whose wake-ups its runner
+/// takes. A Commit whose `Deliver` reaches the daemon only after this
+/// sync looked is read by the runner, which may write no record for it:
+/// that round is the wake-up (bead mimid-67e0.3).
 async fn alice_says(server: &Server, store: &Store, room: &str, text: &str) {
     server
         .look()
         .feed(store)
+        .rounds(store)
         .until(&format!("alice to say {text:?}"), async || {
             store.sync().await.unwrap();
             sent(text, store.agent().lock().await.send_text(room, text).await)
@@ -645,4 +649,120 @@ async fn an_unblock_made_before_the_blocks_echo_lets_the_next_message_through() 
 
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+/// Bead mimid-67e0.3: a send refused because the room moved on, then
+/// read up to date by the daemon's runner alone, with nothing else
+/// happening: no change at the server after the look began and none on
+/// the store's feed, since the Commit is in the self room, of which no
+/// record is kept. The runner's round is the only news of it, and the
+/// look [`alice_says`] waits on wakes for it.
+///
+/// Made deterministic by holding A's agent: B's Commit reaches alice's
+/// stream while it is held, so A's runner cannot read it before A's
+/// first try is refused, and the tries do not sync A by hand, so only
+/// the runner reads it. Without `Look::rounds` the wait after the first
+/// try has nothing to wake it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_refused_as_behind_goes_after_the_runner_reads_the_commit() {
+    const AFTER: &str = "after B's Commit";
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+
+    // Devices A and B of alice's, both in her self room, A having read
+    // B's join.
+    let a = Running::start(&device_config(&server, &dir.join("a"))).await;
+    let mut self_room = None;
+    settle(&server, "A's self room", &[&a.store], async || {
+        self_room = a.store.agent().lock().await.self_room();
+        self_room.is_some()
+    })
+    .await;
+    let self_room = self_room.unwrap();
+    settle(
+        &server,
+        "A's self room recorded accepted",
+        &[&a.store],
+        async || accepted_rooms(&server).await.contains(&self_room),
+    )
+    .await;
+    let b = Running::start(&device_config(&server, &dir.join("b"))).await;
+    let epoch_of = async |store: &Store| store.agent().lock().await.epoch(&self_room).ok();
+    settle(
+        &server,
+        "B in the self room, and A at its epoch",
+        &[&a.store, &b.store],
+        async || {
+            b.store.self_room_live()
+                && b.store.agent().lock().await.self_room().as_ref() == Some(&self_room)
+                && epoch_of(&a.store).await == epoch_of(&b.store).await
+        },
+    )
+    .await;
+
+    // B commits while A's agent is held, and the Commit is in alice's
+    // stream at the server before the look begins.
+    let events = async || {
+        server
+            .store
+            .follower_events(ALICE, &self_room, 0, 100_000)
+            .await
+            .unwrap()
+            .len()
+    };
+    let agent = a.store.agent();
+    let held = agent.lock().await;
+    let epoch = held.epoch(&self_room).unwrap();
+    let before = events().await;
+    let mut at_server = server.look();
+    b.store
+        .agent()
+        .lock()
+        .await
+        .rekey(&self_room)
+        .await
+        .unwrap();
+    at_server
+        .until("B's Commit in alice's stream", async || {
+            if events().await > before {
+                Outcome::Ready(())
+            } else {
+                Outcome::Waiting
+            }
+        })
+        .await;
+    let seq = a.store.last_seq();
+    let mut look = server.look().feed(&a.store).rounds(&a.store);
+
+    // As alice_says tries, without the sync by hand: the first try is
+    // refused under the hold, which ends with it, and only A's runner
+    // can read the Commit after.
+    let mut held = Some(held);
+    let mut tries = 0;
+    look.until("A to say it after B's Commit", async || {
+        tries += 1;
+        match held.take() {
+            Some(mut first) => {
+                let refused = first.send_text(&self_room, AFTER).await;
+                assert!(
+                    matches!(&refused, Err(AgentError::Refused { reason, .. }) if reason == "epochTooOld"),
+                    "{refused:?}"
+                );
+                Outcome::Waiting
+            }
+            None => sent(AFTER, agent.lock().await.send_text(&self_room, AFTER).await),
+        }
+    })
+    .await;
+    drop(held);
+    assert!(tries > 1, "the first try was refused");
+    assert!(agent.lock().await.epoch(&self_room).unwrap() > epoch);
+    assert_eq!(
+        a.store.changes_since(seq).unwrap(),
+        Vec::new(),
+        "the runner wrote no record, so the feed announced nothing"
+    );
+    b.stop().await;
+    a.stop().await;
 }

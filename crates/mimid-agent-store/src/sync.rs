@@ -202,6 +202,10 @@ pub struct SyncReport {
     /// the sender and their content in a report the user reads, which is
     /// what blocking asked not to happen.
     pub blocked: usize,
+    /// Messages the agent fetched from the provider in this pass
+    /// (`Agent::messages_fetched`): what it read, whether or not any
+    /// record changed, as with a Commit that only moved an epoch.
+    pub fetched: u64,
 }
 
 /// A failure of [`Store::sync`].
@@ -350,6 +354,7 @@ impl Store {
                 .push(format!("listing the consent records: {e}"));
         }
         let mut agent = self.agent.lock().await;
+        let fetched_before = agent.messages_fetched();
         if let Some(chats) = chats {
             agent.set_chats(chats);
         }
@@ -514,6 +519,7 @@ impl Store {
                 break;
             }
         }
+        report.fetched = agent.messages_fetched().saturating_sub(fetched_before);
         // Retries fetch without the agent's lock (plan C1); the sync lock
         // stays held, so no other sync's round runs meanwhile.
         drop(agent);

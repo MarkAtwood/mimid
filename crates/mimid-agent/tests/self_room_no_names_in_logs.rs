@@ -99,11 +99,12 @@ fn device_config(server: &Server, dir: &Path, enabled: bool) -> Config {
 }
 
 /// Syncs each of `stores` by hand until `ready` holds, woken by the
-/// server and by what the stores write (as self_room_sync.rs).
+/// server, by what the stores write and by their runners' rounds that
+/// read something (as self_room_sync.rs).
 async fn settle(server: &Server, what: &str, stores: &[&Store], mut ready: impl FnMut() -> bool) {
     let mut look = stores
         .iter()
-        .fold(server.look(), |look, store| look.feed(store));
+        .fold(server.look(), |look, store| look.feed(store).rounds(store));
     look.until(what, async || {
         for store in stores {
             store.sync().await.unwrap();
