@@ -1138,6 +1138,41 @@ fn a_history_page_reads_a_stub_and_refuses_one_breaking_a_rule() {
     );
 }
 
+/// A History page holds only messages, so a stub there of any other
+/// known type is refused, and its type is read before its other members
+/// (decision mimid-1wgh.346 item 2).
+#[test]
+fn a_history_page_refuses_a_stub_not_of_a_message() {
+    for name in [
+        "Account",
+        "Room",
+        "Person",
+        "Client",
+        "Ban",
+        "SystemChat",
+        "ReadPosition",
+        "Invite",
+        "Catalogue",
+    ] {
+        assert_eq!(
+            history_of(vec![image_m0(), stub_with(&[("type", text(name))])]),
+            Err(DecodeError::Invalid("type")),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        history_of(vec![stub_with(&[
+            ("type", text("Room")),
+            ("tooLarge", Value::Bool(false)),
+        ])]),
+        Err(DecodeError::Invalid("type"))
+    );
+    // The same stub is read in Records and in Changed.
+    let room = stub_with(&[("type", text("Room"))]);
+    assert!(AgentMessage::decode(&records_of(room.clone())).is_ok());
+    assert!(AgentMessage::decode(&changed_of(&[("stub", room)])).is_ok());
+}
+
 #[test]
 fn a_changed_with_a_record_and_a_stub_is_refused() {
     let image = Value::Map(vec![(text("key"), text("M1"))]);

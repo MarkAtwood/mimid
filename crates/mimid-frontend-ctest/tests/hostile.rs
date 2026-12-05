@@ -729,6 +729,24 @@ fn history_pages_are_read_and_refused_alike() {
             "stub without type",
             answer_with(page_of(vec![stub_map(&[], "type")])),
         ),
+        (
+            "stub of a Room",
+            answer_with(page_of(vec![
+                image_m0(),
+                stub_map(&[("type", text("Room"))], ""),
+            ])),
+        ),
+        (
+            "stub of a Catalogue",
+            answer_with(page_of(vec![stub_map(&[("type", text("Catalogue"))], "")])),
+        ),
+        (
+            "stub of a Room tooLarge false",
+            answer_with(page_of(vec![stub_map(
+                &[("type", text("Room")), ("tooLarge", Value::Bool(false))],
+                "",
+            )])),
+        ),
         ("entry not a map", answer_with(page_of(vec![text("M1")]))),
         ("image with ext", answer_with(page_of(vec![with_ext]))),
         ("image with bytes", answer_with(page_of(vec![with_bytes]))),

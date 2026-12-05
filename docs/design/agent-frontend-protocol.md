@@ -580,9 +580,13 @@ The `result` of an `Answer`, by request:
 
 ```cddl
 ; A message whose image does not fit in a frame is its stub, in its
-; place; an entry with tooLarge is a stub (decision mimid-1wgh.346).
-HistoryPage = {messages: [* (record-image / RecordStub)], more: bool,
+; place; an entry with tooLarge is a stub (decision mimid-1wgh.346). A
+; page holds only messages: a stub of any other type is refused, its
+; type checked before its other members (decision mimid-1wgh.346 item 2).
+HistoryPage = {messages: [* (record-image / HistoryStub)], more: bool,
                unknown}
+HistoryStub = {type: "Message", key: key, tooLarge: true, size: uint,
+               ? room: key, unknown}
 Link = {url: tstr, unknown}                       ; AttachmentLink
 BlobUpload = {upload: uint, unknown}              ; BlobPut, not last
 BlobInfo = {blobId: key, size: uint, sha256: bstr .size 32,
@@ -603,10 +607,12 @@ ActionResult = {? outcome: "accepted" / "queued",
                 unknown}                          ; every other StoreAction
 ```
 
-A History page holds a message too large for one frame as its
-`RecordStub` (type `Message`, key, size, room), in its place among the
-others, and the page is cut to a frame counting the stub's own octets
-(decision mimid-1wgh.346; bead mimid-wmdj.1.13). An `ActionResult`'s
+A History page holds a message too large for one frame as its stub, a
+`HistoryStub`: a `RecordStub` whose type is `Message` (key, size, room),
+in its place among the others, and the page is cut to a frame counting
+the stub's own octets (decision mimid-1wgh.346; bead mimid-wmdj.1.13).
+A reader refuses a stub there of any other type, as `Invalid("type")`
+(decision mimid-1wgh.346 item 2; bead mimid-wmdj.1.17). An `ActionResult`'s
 `record` stays an image only: a record too large for a frame is left
 out of it and logged, and the action's `Changed` carries its stub
 (decision mimid-1wgh.346 item 3).

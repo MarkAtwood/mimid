@@ -43,7 +43,9 @@ program such as purple-mimi.
   mimid-1wgh.275 item 4; decision mimid-1wgh.346). `mfe_stub_entry`
   reads it; a front end shows it as too large to show, never as nothing.
   `mfe_history_page` checks a `History` answer's result as the agent's
-  Rust decoder would and gives its `messages` and `more`. An action's
+  Rust decoder would and gives its `messages` and `more`; a stub there
+  is always of a `Message`, and one of any other type is refused
+  (decision mimid-1wgh.346 item 2). An action's
   result leaves such a record out; its `Changed` carries the stub.
 
 ## The API in one example

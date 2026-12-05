@@ -962,7 +962,8 @@ static void untake(mfe_value *map)
 
 /* result.rs HistoryPage::from_payload: `messages`, each a record image or
  * (a map with `tooLarge`) a stub (HistoryEntry::read; decision
- * mimid-1wgh.346), then `more`. */
+ * mimid-1wgh.346), then `more`. A stub's `type` must be "Message",
+ * checked before its other members (decision mimid-1wgh.346 item 2). */
 static int history_page(fields *f, mfe_value **messages, mfe_value **more)
 {
     mfe_value *c;
@@ -977,6 +978,8 @@ static int history_page(fields *f, mfe_value **messages, mfe_value **more)
             rc = of(f->err, "messages", c, &s);
             if (rc == MFE_OK)
                 rc = enum_of(&s, "type", RECORD_NAMES, RECORD_COUNT, &i);
+            if (rc == MFE_OK && i != MFE_RECORD_MESSAGE)
+                rc = fail(f->err, MFE_E_INVALID, "type", 0);
             if (rc == MFE_OK)
                 rc = stub_rest(&s);
             untake(c);
