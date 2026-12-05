@@ -1161,6 +1161,9 @@ impl Store {
                     changes.push(Change::RoomChanged(key));
                 }
             }
+            // A join the user asked for, accepted after its call ended
+            // (bead mimid-7n7n.41.20).
+            Event::JoinOpenAccepted { room } => self.join_open_accepted(&room, changes),
             Event::Problem { room, description } => {
                 report.problems.push(match room {
                     Some(room) => format!("{room}: {description}"),

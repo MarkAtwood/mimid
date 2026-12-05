@@ -625,10 +625,17 @@ written (decision mimid-1wgh.339, accepted by Mark 2026-12-05 with item
 to the next sync: the room record that sync makes adds a catalogue
 entry only for a discoverable room (§3.1), so a join of a room that is
 not discoverable would otherwise leave it out. A join that ends in
-`UpdateQueued` records nothing; if the queued Commit is accepted later,
-the room is the user's but in the catalogue only if discoverable. A
+`UpdateQueued` records nothing when it returns; its outbox entry's
+`Join` finish carries `requested`, so whichever sync sees the hub accept
+the Commit, after a restart too, gets `Event::JoinOpenAccepted` after
+the join's `MembersChanged`, and the store then records the room
+`Requested` if the catalogue does not hold it, under the same full
+catalogue rule (bead mimid-7n7n.41.20). A queued Commit the hub refuses
+when it is sent again is an `Event::Problem` and records nothing. A
 refusal, by the hub's GroupInfo answer or of the Commit, leaves nothing
-joined or recorded and the outbox empty. The tests are crates/mimid-agent/tests/catalogue_join_two_providers.rs.
+joined or recorded and the outbox empty. The tests are
+crates/mimid-agent/tests/catalogue_join_two_providers.rs and, for a
+join left queued, crates/mimid-agent-store/tests/catalogue_lookup.rs.
 
 ### 5.4 What the catalogue itself reveals
 

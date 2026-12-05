@@ -113,6 +113,10 @@ pub(crate) enum Journaled {
     Left {
         room: String,
     },
+    /// [`Event::JoinOpenAccepted`] (bead mimid-7n7n.41.20).
+    JoinOpenAccepted {
+        room: String,
+    },
     IdentityChanged {
         room: String,
         user: String,
@@ -202,6 +206,7 @@ impl Journaled {
             },
             Event::Proposal { room, sender } => Self::Proposal { room, sender },
             Event::Left { room } => Self::Left { room },
+            Event::JoinOpenAccepted { room } => Self::JoinOpenAccepted { room },
             Event::IdentityChanged {
                 room,
                 user,
@@ -298,6 +303,7 @@ impl Journaled {
             },
             Self::Proposal { room, sender } => Event::Proposal { room, sender },
             Self::Left { room } => Event::Left { room },
+            Self::JoinOpenAccepted { room } => Event::JoinOpenAccepted { room },
             Self::IdentityChanged {
                 room,
                 user,
@@ -628,6 +634,22 @@ mod tests {
             serde_json::to_string(&Journaled::of(event)).unwrap(),
             unknown
         );
+    }
+
+    /// A `joinOpenAccepted` entry (bead mimid-7n7n.41.20), written by hand
+    /// in the journal's form, decodes to the event and encodes back to the
+    /// same bytes.
+    #[test]
+    fn join_open_accepted_entries_round_trip() {
+        let entry = r#"{"kind":"joinOpenAccepted","room":"mimi://a.example/r/one"}"#;
+        let event = serde_json::from_str::<Journaled>(entry).unwrap().event();
+        assert_eq!(
+            event,
+            Event::JoinOpenAccepted {
+                room: "mimi://a.example/r/one".to_owned(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&Journaled::of(event)).unwrap(), entry);
     }
 
     /// An `unsent` entry (bead mimid-7n7n.19), written by hand in the

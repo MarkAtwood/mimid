@@ -8,7 +8,8 @@
 //! [`SightingKind::Requested`] sighting (§3.5) only when its details come
 //! back; and [`crate::Store::join_catalogue_room`] joins a room by
 //! external Commit (§5.3; bead mimid-7n7n.41.6), recording a room it did
-//! not hold the same way once the join succeeds.
+//! not hold the same way once the join succeeds, or, for a join left
+//! queued, once the hub accepts it (bead mimid-7n7n.41.20).
 //!
 //! Nothing here runs unless a front end calls it for a user who asked
 //! (§5.1 rule 2; decision mimid-1wgh.314): no sync, listing, sighting or
@@ -18,12 +19,37 @@ use mimid_agent_core::lookup::{
     RoomDetails, RoomLookup, RoomRefusal, can_open_join, open_join_targets, plain_description,
 };
 
-use super::{CatalogueEntry, NewSighting, scan, sight};
+use super::{CatalogueEntry, NewSighting, Refused, scan, sight};
 use crate::action::ActionError;
+use crate::change::Change;
 use crate::record::{
     CatalogueDetails, DetailsRecord, DetailsSource, LookupRefusal, RoomFacts, SightingKind,
 };
+use crate::state::State;
 use crate::store::Store;
+
+/// Records room `room` (normalized) in `state` with a
+/// [`SightingKind::Requested`] sighting, met now, if the catalogue does not
+/// hold it (§3.5; decision mimid-1wgh.338 item 2); whether it did.
+fn sight_requested(
+    state: &mut State,
+    room: &str,
+    changes: &mut Vec<Change>,
+) -> Result<bool, Refused> {
+    if state.catalogue_entry(room).is_some() {
+        return Ok(false);
+    }
+    let new = NewSighting {
+        uri: room.to_owned(),
+        kind: SightingKind::Requested,
+        at: super::seconds(crate::sync::now_ms()),
+        by: None,
+        message: None,
+        name: None,
+    };
+    sight(state, new, changes)?;
+    Ok(true)
+}
 
 /// Whether `details`, a room's last details, keep it from being looked up
 /// again without `again` (§5.1 rule 3): a refusal, or a room whose role 0
@@ -208,7 +234,9 @@ impl Store {
     /// [`mimid_agent_core::Agent::join_open`]'s errors. Then nothing is
     /// joined or recorded, and nothing waits in the outbox, except after
     /// `AgentError::UpdateQueued`, when the next sync sends the Commit
-    /// again; a room that Commit joins is not recorded by this call.
+    /// again; if the hub accepts it then, that sync records the room as
+    /// this call would have ([`mimid_agent_core::Event::JoinOpenAccepted`];
+    /// bead mimid-7n7n.41.20), and if the hub refuses it, nothing.
     pub async fn join_catalogue_room(&self, uri: &str) -> Result<String, ActionError> {
         let room = scan::room_uri(uri).ok_or_else(|| ActionError::NotARoomUri(uri.to_owned()))?;
         let mut agent = self.agent.lock().await;
@@ -248,18 +276,8 @@ impl Store {
         let mut changes = Vec::new();
         let requested = {
             let mut state = self.state();
-            let requested = state.catalogue_entry(room).is_none();
-            if requested {
-                let new = NewSighting {
-                    uri: room.to_owned(),
-                    kind: SightingKind::Requested,
-                    at: super::seconds(crate::sync::now_ms()),
-                    by: None,
-                    message: None,
-                    name: None,
-                };
-                sight(&mut state, new, &mut changes).map_err(not_catalogued)?;
-            }
+            let requested =
+                sight_requested(&mut state, room, &mut changes).map_err(not_catalogued)?;
             if let Some(details) = details
                 && state
                     .catalogue
@@ -281,6 +299,37 @@ impl Store {
             self.record(changes);
         }
         Ok(())
+    }
+
+    /// For [`crate::Store::sync`]: the hub accepted the external Commit of
+    /// a join of room `room` the user asked for
+    /// ([`mimid_agent_core::Event::JoinOpenAccepted`]), which may have
+    /// ended [`mimid_agent_core::AgentError::UpdateQueued`] or been left
+    /// by a stop. The room is recorded with a [`SightingKind::Requested`]
+    /// sighting if the catalogue does not hold it, as
+    /// [`Store::join_catalogue_room`] records a join that succeeds at
+    /// once (bead mimid-7n7n.41.20; decision mimid-1wgh.339 item 3); a
+    /// room it holds, that call's included, gets none, and a catalogue
+    /// too full to take it keeps nothing.
+    pub(crate) fn join_open_accepted(&self, room: &str, changes: &mut Vec<Change>) {
+        let Some(room) = scan::room_uri(room) else {
+            return;
+        };
+        let recorded = sight_requested(&mut self.state(), &room, changes);
+        match recorded {
+            Ok(true) => tracing::info!(
+                name: "catalogue_room_requested",
+                room_id = room.as_str(),
+                "recorded a room the user joined, when its queued join was accepted"
+            ),
+            Ok(false) => {}
+            Err(error) => tracing::info!(
+                name: "catalogue_room_not_recorded",
+                room_id = room.as_str(),
+                error = &error as &dyn std::error::Error,
+                "a room the user joined is not recorded in the catalogue"
+            ),
+        }
     }
 }
 
