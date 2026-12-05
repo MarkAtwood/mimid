@@ -44,10 +44,13 @@
 //! # Limitations
 //!
 //! - A room the user asks to look up ([`crate::Store::lookup_room`],
-//!   `lookup`, §5) that the catalogue does not hold is recorded with a
-//!   [`SightingKind::Requested`] sighting before it is asked for, and
-//!   keeps it if the look-up fails (decision mimid-1wgh.338): a mistyped
-//!   room URI stays until `forget-room` or eviction.
+//!   `lookup`, §5) or to join ([`crate::Store::join_catalogue_room`])
+//!   that the catalogue does not hold is recorded, with a
+//!   [`SightingKind::Requested`] sighting, only when the look-up returns
+//!   the room's details or the join succeeds (decisions mimid-1wgh.338
+//!   item 3, mimid-1wgh.339 item 3): a refusal of it is not kept, so
+//!   §5.1 rule 3 does not hold back a retry, and the catalogue has no
+//!   record that the room was asked about.
 //! - The sources (`sources`, §3.1 to §3.3) record what this device
 //!   receives: a room met only on another of the user's devices is not
 //!   here.
@@ -219,6 +222,13 @@ impl Catalogue {
     /// The room URIs it holds, in order.
     pub fn uris(&self) -> impl Iterator<Item = &str> {
         self.entries.keys().map(String::as_str)
+    }
+
+    /// Whether a room it does not hold could be added: it holds fewer
+    /// than [`MAX_CATALOGUE_ROOMS`] rooms, or one that `joined` (as for
+    /// [`Catalogue::add_sighting`]) does not hold, which would be evicted.
+    pub(crate) fn can_take(&self, joined: &BTreeSet<String>) -> bool {
+        self.entries.len() < MAX_CATALOGUE_ROOMS || self.entries.keys().any(|u| !joined.contains(u))
     }
 
     /// Adds `new` to the catalogue, making its room if it is new, within

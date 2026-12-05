@@ -3,7 +3,8 @@
 Design note, 2026-12-04, for bead mimid-7n7n.41. Partly built: plan
 steps 1 to 5 (§9; the recognizer, §3.2; the tables, §4; the sources,
 §3.1 to §3.3; the look-up, §5), and the `Requested` sighting of a room
-the user asks to look up (§3.5; bead mimid-7n7n.41.17). Mark
+the user asks to look up (§3.5; beads mimid-7n7n.41.17,
+mimid-7n7n.41.18). Mark
 approved the plan on 2026-12-04 with his answers to eight questions
 (the bead's notes, Q1 to Q8), which this revision applies: only an
 explicit request looks a room up (Q2), JOIN of a catalogued channel
@@ -346,23 +347,27 @@ for it; the kind is reserved now so the table's values do not move.
 
 Mark, on decision mimid-1wgh.337 item 4 (2026-12-04): any room URI the
 user names in a look-up can be looked up, not only one the catalogue
-holds. A look-up (§5.1) of a room URI the catalogue does not hold first
-records a sighting of kind `Requested`, met now, with no `by`, `message`
-or `name`: the user asked, and no one showed it. It is made only from
+holds. A look-up (§5.1) of a room URI the catalogue does not hold that
+returns the room's details records a sighting of kind `Requested`, met
+now, with no `by`, `message` or `name` (the user asked, and no one
+showed it), together with the details row. It is made only from
 the user's explicit request of that one room (decision mimid-1wgh.314),
 never from a listing or a sync, and is append-only as every sighting is
 (decision mimid-1wgh.312). A room the catalogue holds already gets no
 `Requested` sighting, so asking again about the same room adds nothing
 and cannot push its `Message` sightings, which say who showed it, past
 `MAX_SIGHTINGS_PER_ROOM`; only after `forget-room` or eviction does a
-new request make one again. The sighting is recorded before the request
-is sent and stays whatever comes back: a refusal is kept as the room's
-details row, which needs the room held, and a request that fails on the
-way leaves the room held with no details, which the user can ask about
-again. The cost is that a mistyped room URI stays in the catalogue until
-`forget-room` or eviction. A URI that names no room is refused with
-nothing recorded or sent. These readings, and the number 6, are decision
-mimid-1wgh.338.
+new request make one again. The request is sent with nothing recorded
+(Mark, 2026-12-05, changing decision mimid-1wgh.338 item 3 to B): only
+the room's details record it, and a refusal or a request that fails on
+the way keeps nothing, neither sighting nor refusal row, so rule 3
+(§5.1) does not hold back a retry of a URI never held, and a mistyped
+URI leaves no trace in the catalogue. A refusal of a room the catalogue
+holds is kept as its details row, as before (decision mimid-1wgh.337
+item 1). A join (§5.3) of a room the catalogue does not hold records the
+same sighting once the join succeeds, and nothing if it fails. A URI
+that names no room is refused with nothing recorded or sent. These
+readings, and the number 6, are decision mimid-1wgh.338.
 
 ## 4. The record
 
@@ -528,15 +533,20 @@ components are read through mimi-protocol's and mimi-room-policy's
 codecs, each capped at `MAX_LOOKUP_COMPONENT_LEN` (1 MiB); one too long
 or malformed fails the look-up and keeps nothing. Which provider errors
 count as refusals, and those readings, are decision mimid-1wgh.337.
-Any room URI can be looked up (bead mimid-7n7n.41.17): one the
-catalogue does not hold is first recorded with a `Requested` sighting
-(§3.5), under the same hold of the store's state as the check, and then
-looked up as a catalogue room is; when the catalogue is full of rooms
-the user is in, `NotCatalogued` answers and nothing is sent. The tests
+Any room URI can be looked up (beads mimid-7n7n.41.17,
+mimid-7n7n.41.18): one the catalogue does not hold is asked for with
+nothing recorded, and when its details come back the `Requested`
+sighting (§3.5) and the details row are recorded under one hold of the
+store's state, which checks again that the room is not held (one a sync
+sighted meanwhile gets the row and no sighting); a refusal of it answers
+`LookupRefused` and a failure the agent's error, each keeping nothing,
+so a retry is sent again. When the catalogue is full of rooms the user
+is in, `NotCatalogued` answers and nothing is sent. The tests
 (crates/mimid-agent-store/tests/catalogue_lookup.rs) count the
 `FetchGroupInfo` requests: none for a URI that names no room, which
-records nothing, and none for a listing or a sync after the sightings;
-the `Requested` rows load as saved after a restart. The GroupInfo
+records nothing, one for each retry of a refused or failed URI never
+held, and none for a listing or a sync after the sightings; the one
+`Requested` row and its details row load as saved after a restart. The GroupInfo
 request, its answer's checks and decryption are one function that
 `join_external` and `fetch_tree` share with it.
 
@@ -587,11 +597,18 @@ mimid-1wgh.322), kept in the outbox and sent as every external Commit
 is. A user already in the participant list joins as a client of its
 own with no add; a user not in it, of a room whose role 0 does not hold
 `canOpenJoin`, gets `NotPermitted` before any Commit; a URI the
-catalogue does not hold is recorded `Requested` first; and a join is
+catalogue does not hold is recorded `Requested` when the join succeeds,
+and not at all when it fails (bead mimid-7n7n.41.18); and a join is
 not a look-up, so rule 3 does not hold it back and no details row is
-written (decision mimid-1wgh.339, pending Mark). A refusal, by the hub's
-GroupInfo answer or of the Commit, leaves nothing joined and the outbox
-empty. The tests are crates/mimid-agent/tests/catalogue_join_two_providers.rs.
+written (decision mimid-1wgh.339, accepted by Mark 2026-12-05 with item
+3 adjusted). The sighting is recorded when `join_open` returns, not left
+to the next sync: the room record that sync makes adds a catalogue
+entry only for a discoverable room (§3.1), so a join of a room that is
+not discoverable would otherwise leave it out. A join that ends in
+`UpdateQueued` records nothing; if the queued Commit is accepted later,
+the room is the user's but in the catalogue only if discoverable. A
+refusal, by the hub's GroupInfo answer or of the Commit, leaves nothing
+joined or recorded and the outbox empty. The tests are crates/mimid-agent/tests/catalogue_join_two_providers.rs.
 
 ### 5.4 What the catalogue itself reveals
 
@@ -1231,8 +1248,8 @@ mimid-1wgh.342 (open).
 | 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 |
 | 26 | The recognizer as built (§3.2): whitespace, controls and format controls (Cf) end a URI; trailing non-ASCII punctuation (P*) is stripped like `.,;:!?`; an IRI is mapped to its URI by RFC 3987 §3.1 (NFC, non-ASCII L*/N*/M*/P* percent-encoded), and a non-ASCII symbol or host makes it no room; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated; Mark's second review replaced cutting, then dropping, with the IRI mapping | mimid-1wgh.329 (closed; bugs mimid-7n7n.41.14, mimid-7n7n.41.15) |
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
-| 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
-| 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (open, step 6) |
+| 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, and only when its look-up returns the room's details (recorded with the details row) or its join succeeds; a refusal or failure keeps nothing; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (closed, item 3 changed by Mark; beads mimid-7n7n.41.17, mimid-7n7n.41.18) |
+| 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (closed, item 3 adjusted: recorded only if the join succeeds, bead mimid-7n7n.41.18) |
 | 30 | `HostOptions::open_join` with the caller's own `roles` (§7.1) | reading (c), as row 23 opens a room: `canOpenJoin` added to the caller's role 0 when it has an entry from 0 to a non-zero role, which is the joiner's role; otherwise refused naming the missing entry; mimid's default roles carry `(0 → [2])` built in | mimid-1wgh.341 (Mark, 2026-12-05; bead mimid-7n7n.41.19) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,

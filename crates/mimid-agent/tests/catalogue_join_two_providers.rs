@@ -253,7 +253,8 @@ async fn a_user_of_another_provider_joins_an_open_room_from_the_catalogue() {
 /// dropped with its outbox entry. Each time bob is told, joins nothing,
 /// has nothing in the outbox and no group for the room; asked again, the
 /// same answer comes back. A URI that names no room is refused before
-/// anything is recorded.
+/// anything is recorded, and a room bob never met that refuses him is
+/// not recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_room_that_refuses_leaves_nothing_joined() {
     let dir = tempfile::tempdir().unwrap();
@@ -304,6 +305,37 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
     ));
     assert_eq!(bob.store.catalogue().len(), 2);
 
+    // The same rooms, forgotten, are URIs bob never met: refused the same
+    // ways, and nothing is recorded (decision mimid-1wgh.339 item 3, as
+    // Mark adjusted it for decision mimid-1wgh.338 item 3).
+    for room in [&closed, &full] {
+        assert!(bob.store.forget_catalogue_room(room));
+    }
+    let refused = bob.store.join_catalogue_room(&closed).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ActionError::Agent(AgentError::Refused { reason, .. }))
+                if reason == "NotAuthorized"
+        ),
+        "{refused:?}"
+    );
+    let refused = bob.store.join_catalogue_room(&full).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ActionError::Agent(AgentError::Refused { what, .. }))
+                if what.starts_with("external join")
+        ),
+        "{refused:?}"
+    );
+    assert!(bob.store.catalogue().is_empty(), "nothing recorded");
+    assert_eq!(
+        dumped(&bob)["outbox"],
+        serde_json::json!({}),
+        "nothing left"
+    );
+
     // A sync after the refusals makes no record of either room.
     bob.store.sync().await.unwrap();
     assert_eq!(room_key(&bob.store, &closed), None);
@@ -318,7 +350,8 @@ async fn a_room_that_refuses_leaves_nothing_joined() {
 /// A room bob only typed: he looks it up, which records it with a
 /// `Requested` sighting (bead mimid-7n7n.41.17), and joins it as he
 /// would a room he was shown. A room he joins without looking it up
-/// first is recorded the same way (decision mimid-1wgh.339 item 3).
+/// first is recorded the same way once the join succeeds (decision
+/// mimid-1wgh.339 item 3; bead mimid-7n7n.41.18).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_room_from_a_requested_sighting_joins_the_same_way() {
     let dir = tempfile::tempdir().unwrap();

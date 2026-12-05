@@ -110,7 +110,8 @@ fn action_refused(error: &ActionError) -> Refused {
         | E::Agent(AgentError::NoSuchRoom(_) | AgentError::NoSuchInvite(_)) => ErrorCode::NotFound,
         E::Agent(AgentError::NotPermitted { .. }) | E::FixedMembership => ErrorCode::NotAllowed,
         E::OwnRole | E::OwnIdentity => ErrorCode::Forbidden,
-        E::Agent(AgentError::Refused { .. } | AgentError::Method { .. }) => ErrorCode::Refused,
+        E::Agent(AgentError::Refused { .. } | AgentError::Method { .. })
+        | E::LookupRefused { .. } => ErrorCode::Refused,
         E::Agent(
             AgentError::NotReached { .. }
             | AgentError::Stream { .. }
