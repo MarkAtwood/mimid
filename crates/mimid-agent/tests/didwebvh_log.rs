@@ -30,6 +30,19 @@ use serde_json::{Value, json};
 /// The configuration of a daemon named `name` for `user`, as
 /// `common::config`, with `extra` appended (a `[did_webvh]` table).
 fn config(server: &Server, user: &'static str, dir: &Path, name: &str, extra: &str) -> Config {
+    config_every(server, user, dir, name, extra, 100)
+}
+
+/// [`config`] with a sync turn every `sync_interval_ms` without a
+/// wake-up.
+fn config_every(
+    server: &Server,
+    user: &'static str,
+    dir: &Path,
+    name: &str,
+    extra: &str,
+    sync_interval_ms: u64,
+) -> Config {
     let token_file = dir.join(format!("{name}-server-token"));
     std::fs::write(&token_file, format!("{}\n", server.tokens[user])).unwrap();
     Config::parse(&format!(
@@ -39,7 +52,7 @@ fn config(server: &Server, user: &'static str, dir: &Path, name: &str, extra: &s
         token_file = "{}"
         state_dir = "{}"
         listen = "127.0.0.1:0"
-        sync_interval_ms = 100
+        sync_interval_ms = {sync_interval_ms}
         key_packages = 3
         invites = "any"
         {extra}
@@ -287,9 +300,7 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
         .unwrap();
     write_log(&file1, &log);
     // Taking a log notifies `sync_wanted`, whose sync saves, so d1's
-    // change feed is what says the watch has run. The watch itself
-    // still looks at the file once per sync turn (bead mimid-67e0.1),
-    // which is why this waits for a write rather than for the file.
+    // change feed is what says the watch has run.
     common::until_probe("d1 to take the file's log", &d1.store, || async {
         let (status, _) = post_log(&d1, &v2).await;
         (status == 422).then_some(())
@@ -301,4 +312,99 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     d1.stop().await;
     d2.stop().await;
     bob.stop().await;
+}
+
+/// Waits until `probe` holds, looking again at the end of each sync
+/// round of `daemon`'s runner. With an hour between turns, a round is
+/// what something woke the loop for: here, the file watch.
+async fn until_round<F, Fut>(what: &str, daemon: &Running, probe: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut rounds = daemon.store.sync_rounds();
+    loop {
+        if probe().await {
+            return;
+        }
+        let number = rounds.borrow().number;
+        eprintln!("waiting for {what}: {number} sync rounds so far");
+        rounds.changed().await.unwrap();
+    }
+}
+
+/// Whether `daemon` holds a newer log than `older`: it refuses `older`
+/// as not a successor. Changes nothing either way, since `older` is
+/// the current log or behind it.
+async fn moved_past(daemon: &Running, older: &DidLog) -> bool {
+    post_log(daemon, older).await.0 == 422
+}
+
+/// Bead mimid-67e0.1: with an hour between sync turns, each change to
+/// the log file is taken at once, because inotify wakes the sync loop:
+/// a write and close in place, a write cut off inside an entry (refused,
+/// and the next write taken), a rename into place, and a write after the
+/// file's directory was removed and made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_file_is_taken_when_written_without_waiting_for_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let key = device_key(&server, ALICE, dir, "d").await;
+    let (mut log, signer) = controller(0x5a, "alice", ALICE, &[key]);
+    let controller_dir = dir.join("controller");
+    std::fs::create_dir(&controller_dir).unwrap();
+    let file = controller_dir.join("did.jsonl");
+    write_log(&file, &log);
+    let table = format!("[did_webvh]\nlog_file = \"{}\"\n", file.display());
+    let d = Running::start(&config_every(&server, ALICE, dir, "d", &table, 3_600_000)).await;
+    // The log as it was, and the next version appended.
+    let next = |log: &mut DidLog, s: u32| {
+        let older = log.clone();
+        log.append(&time(s), &Parameters::default(), &signer, &[key])
+            .unwrap();
+        older
+    };
+
+    // Written and closed in place.
+    let v1 = next(&mut log, 2);
+    std::fs::write(&file, log.did_log()).unwrap();
+    until_round("the log written in place", &d, || moved_past(&d, &v1)).await;
+
+    // Cut off inside its last entry, as a reader racing an in-place
+    // write sees it: it does not verify, and v2 stays the log. A round
+    // has ended since the cut write; whether that round saw it or not,
+    // the whole write after it must be taken.
+    let v2 = next(&mut log, 3);
+    let whole = log.did_log();
+    std::fs::write(&file, &whole[..whole.len() - 10]).unwrap();
+    let mut rounds = d.store.sync_rounds();
+    rounds.borrow_and_update();
+    rounds.changed().await.unwrap();
+    let (status, answer) = post_log(&d, &v2).await;
+    assert_eq!((status, answer["unchanged"].clone()), (200, json!(true)));
+    std::fs::write(&file, &whole).unwrap();
+    until_round("the whole log after the cut one", &d, || {
+        moved_past(&d, &v2)
+    })
+    .await;
+
+    // Renamed into place.
+    let v3 = next(&mut log, 4);
+    write_log(&file, &log);
+    until_round("the log renamed into place", &d, || moved_past(&d, &v3)).await;
+
+    // The directory removed and made again, then the log written.
+    let v4 = next(&mut log, 5);
+    std::fs::remove_dir_all(&controller_dir).unwrap();
+    std::fs::create_dir(&controller_dir).unwrap();
+    write_log(&file, &log);
+    until_round("the log in the directory made again", &d, || {
+        moved_past(&d, &v4)
+    })
+    .await;
+    let (status, answer) = post_log(&d, &log).await;
+    assert_eq!((status, answer["unchanged"].clone()), (200, json!(true)));
+
+    d.stop().await;
 }

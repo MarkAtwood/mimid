@@ -784,6 +784,13 @@ impl Daemon {
                 stop.send_replace(true);
             }
         });
+        // A `[did_webvh]` file written or renamed into place wakes the
+        // sync loop, before which LogWatch compares the files (bead
+        // mimid-67e0.1).
+        let mut log_watch = self.log_watch;
+        let log_events = log_watch.as_mut().and_then(LogWatch::events).map(|events| {
+            tokio::spawn(events.run(Arc::clone(self.store.sync_wanted()), stop.subscribe()))
+        });
         // The sync and expiry loops, and the live stream's wake-ups
         // (each Deliver, Position or Changed, and each reconnection delay
         // while the stream is down, wakes the sync loop, which alone
@@ -798,7 +805,7 @@ impl Daemon {
                     stop: stop.clone(),
                     error: Arc::clone(&wrong_user),
                 }) as Box<dyn AfterSync>);
-                match self.log_watch {
+                match log_watch {
                     Some(watch) => hooks.before(Box::new(watch) as Box<dyn BeforeSync>),
                     None => hooks,
                 }
@@ -950,6 +957,7 @@ impl Daemon {
         for (name, task) in [
             ("credential recheck", Some(recheck)),
             ("certificate reload", reload),
+            ("did:webvh log watch", log_events),
             ("chatPush delivery", pushing),
             ("feed", feed),
             ("IRC front end", irc),

@@ -59,7 +59,7 @@ The agent reads the file again and answers one notice per setting that changed, 
 
 Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
 
-`REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path and not a `[did_webvh]` log file, each of which the agent re-reads on its own schedule. So a setting it does not name did not change.
+`REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. So a setting it does not name did not change.
 
 `RESTART` is refused with `481`. Restarting the agent is the job of whatever starts it.
 
