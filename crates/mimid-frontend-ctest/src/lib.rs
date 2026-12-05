@@ -16,6 +16,10 @@
 //!   two strings.
 //! - `mfe-live` is a front end against a running agent (tests/live.rs).
 //!
+//! tests/portability.rs compiles the library again as for a target
+//! without POSIX (`MFE_HAVE_FD` 0), with the build's compiler and with a
+//! MinGW cross compiler where one is on `PATH`.
+//!
 //! # Limitations
 //!
 //! - The C compiler is the cc crate's: `CC` picks another. A compiler

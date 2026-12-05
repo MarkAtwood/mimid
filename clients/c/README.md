@@ -293,8 +293,14 @@ ar rcs libmimidfe.a *.o
 
 A program includes `mimidfe.h`. The library needs POSIX for
 `mfe_conn_read_fd` and `mfe_conn_write_fd` only (`read(2)`, `send(2)`,
-`write(2)` and `errno`); everything else is ISO C99. [Windows](#windows)
-says what that means there.
+`write(2)` and `errno`), and builds them only where `MFE_HAVE_FD` is 1;
+everything else is ISO C99. `mimidfe.h` sets `MFE_HAVE_FD` to 1 where
+the compiler says the target is Unix (`__unix__` or `__unix`: Linux,
+the BSDs, Solaris, Cygwin, MSYS2) or macOS (`__APPLE__` and
+`__MACH__`), and to 0 elsewhere. A build may define it itself, 1 for a
+POSIX target that test misses or 0 to leave the descriptor calls out,
+the same for the library and the programs that include the header.
+[Windows](#windows) says what that means there.
 
 ## Windows
 
@@ -310,13 +316,11 @@ What the library itself does and does not do there:
 
 - `mfe_conn_read_fd` and `mfe_conn_write_fd` are POSIX calls on a POSIX
   descriptor (`read(2)`, `send(2)`, `write(2)`, `errno`), not Winsock
-  calls on a `SOCKET`. A Windows front end does not call them.
-- `src/conn.c` includes `<sys/socket.h>` and `<unistd.h>` without a
-  condition, so as it stands it does not compile against the Windows
-  headers of MSVC or MinGW; a POSIX layer such as Cygwin's provides
-  them. A native Windows build needs those includes and the two
-  descriptor calls left out of that file. Nothing here does that yet,
-  and the tests run on Linux.
+  calls on a `SOCKET`. With MSVC or MinGW, `MFE_HAVE_FD` is 0: they are
+  neither declared nor defined, and the library includes no POSIX
+  header, so it builds against the Windows headers as it is, with the
+  same sources and flags as on POSIX. Under Cygwin or MSYS2 they are
+  there, as on any POSIX system.
 - Everything else (frames, the hello, requests, the decoder, the
   encoder, TinyCBOR) is ISO C99 with no I/O.
 
@@ -336,7 +340,14 @@ child processes:
   octet replaced, refused by both for the same reason;
 - the limits here compared with the Rust constants;
 - `mfe-live` against a running daemon: hello, Load, Subscribe, a room
-  made, a message sent and seen as `Changed`.
+  made, a message sent and seen as `Changed`;
+- the library built with `MFE_HAVE_FD` 0, with every source and a probe
+  that fails if `mimidfe.h` declares the descriptor calls: with the
+  build's compiler, the macros that say Unix undefined and
+  `<sys/socket.h>` and `<unistd.h>` made an `#error`; and with
+  `x86_64-w64-mingw32-gcc` and `i686-w64-mingw32-gcc` against the
+  Windows headers, each skipped, and said so, when it is not on `PATH`
+  (`tests/portability.rs`).
 
 ## Limitations
 
@@ -354,5 +365,10 @@ child processes:
 - No TLS and no WebSocket: TLS is the caller's
   ([Connections](#connections)), and a C front end does not use the
   WebSocket.
-- On Windows only the feed and output calls apply, and `src/conn.c`
-  does not build there yet ([Windows](#windows)).
+- On Windows only the feed and output calls apply: the descriptor calls
+  are not built there ([Windows](#windows)). The tests build the library
+  for Windows only with a MinGW cross compiler on `PATH`, and never with
+  MSVC; without one they build it as for a target without POSIX on
+  Linux's own headers, which shows that no POSIX header is included and
+  the descriptor calls are absent, not that the Windows headers
+  accept the rest.

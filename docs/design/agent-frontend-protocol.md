@@ -347,8 +347,9 @@ listen_tls` through the caller's own TLS (OpenSSL, libpurple's
 writes what `mfe_conn_output` gives. The library has no TLS, opens no
 connection, and has no WebSocket client; a front end with no TLS of its
 own is given a local endpoint by a tunnel (stunnel, `socat`'s
-`OPENSSL:`, `ssh -L`). On Windows only the feed and output calls apply,
-and the descriptor calls' file does not yet build there. The README
+`OPENSSL:`, `ssh -L`). On Windows only the feed and output calls apply:
+the descriptor calls are built only where `MFE_HAVE_FD` is 1, on POSIX
+(bead mimid-wmdj.1.16). The README
 has the worked TLS example and the tunnels. It frames, says the hello
 with a credential, gives each request the next free id and matches each
 answer to its request, and hands record images to the caller as maps
