@@ -815,8 +815,15 @@ contradictions now.
 **As built** (bead mimid-7n7n.41.7): role 0 is named `no_role`, as
 room-policy-04 Appendix A names it, with no constraints, and comes
 first in the roles list, before the default roles unchanged.
-`open_join` is also refused with `roles`, since a caller's own roles
-say role 0 themselves (decision mimid-1wgh.341, open). The store takes
+With the caller's own `roles`, `open_join` applies the rule §7.2
+opens a room by, through the one function both call (`opened` in
+agent.rs; decision mimid-1wgh.341, reading (c), Mark 2026-12-05; bead
+mimid-7n7n.41.19): role 0 gains `canOpenJoin` when it has an
+`authorized_role_changes` entry from 0 to a non-zero role, and an open
+joiner takes that entry's role; otherwise the room is refused, naming
+the missing entry, and nothing is hosted. No member role is guessed.
+Only mimid's default roles carry the entry `(0 → [2])` built in, so
+roles equal to them gain it as above. The store takes
 the two flags as `RoomAccess` (`Store::create_room_with`). The encodings
 are fixtures, hand-encoded, in
 crates/mimid-agent-core/tests/fixtures/room_access, checked against the
@@ -850,7 +857,9 @@ if role 0 has no entry from 0, the entry `(0 → [member role])` of
 §7.1; closing removes `canOpenJoin` and role 0's entry from 0, so a
 closed room's role 0 is `default_roles`' again. In a room whose
 `roles_list` is not mimid's default and whose role 0 has no entry from
-0, the agent refuses to open it rather than guess a target role.
+0 to a non-zero role, the agent refuses to open it rather than guess
+a target role; the same rule decides `HostOptions::open_join` with the
+caller's own roles (§7.1; decision mimid-1wgh.341).
 Changing both is one Commit with both updates. §3 forbids a
 `roles_list` update in the same Commit as any participant list change,
 so the Commit carries nothing else. (Decision mimid-1wgh.326.) `Agent::set_room_access(room, discoverable: Option<bool>,
@@ -1217,14 +1226,14 @@ mimid-1wgh.342 (open).
 | 20 | The sighting kinds and their numbers, `Directory` reserved | `Member`=1, `Message`=2, `Declined`=3, `Lapsed`=4, `Directory`=5; `Requested`=6 (row 28) | mimid-1wgh.323 |
 | 21 | A non-discoverable room the user was given a link to is listed | yes, marked `private` (Mark, Q8) | mimid-1wgh.324 |
 | 22 | Who may change each flag | `discoverable` `canChangeRoomMembershipStyle` (decision mimid-1wgh.6.43), open join `canChangeRoleDefinitions` (mimid-1wgh.6.2); checked by the agent first | mimid-1wgh.325 |
-| 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 | mimid-1wgh.326 |
+| 23 | How open join is opened and closed | role 0 only: add `canOpenJoin` and, if missing, `(0 → [member role])`; close removes both; one Commit, no participant list change; refuse to open non-default roles without an entry from 0 to a non-zero role (row 30) | mimid-1wgh.326 |
 | 24 | Members who joined while the room was open | stay; closing is not retroactive | mimid-1wgh.327 |
 | 25 | How the change reaches other agents and front ends; the `access` command | `RoomAccessChanged` event, room record flags, IRC MODE line, `access` service command; JMAP property waits for mimid-1wgh.302 | mimid-1wgh.328 |
 | 26 | The recognizer as built (§3.2): whitespace, controls and format controls (Cf) end a URI; trailing non-ASCII punctuation (P*) is stripped like `.,;:!?`; an IRI is mapped to its URI by RFC 3987 §3.1 (NFC, non-ASCII L*/N*/M*/P* percent-encoded), and a non-ASCII symbol or host makes it no room; the room in the store's normal form; a non-UTF-8 `text/uri-list` part not scanned | as stated; Mark's second review replaced cutting, then dropping, with the IRI mapping | mimid-1wgh.329 (closed; bugs mimid-7n7n.41.14, mimid-7n7n.41.15) |
 | 27 | The tables as built (§4): the first sighting is the earliest, ties broken by every other field; a new room is refused when every room held is joined; a later epoch or a refusal replaces the details held; `source` Member=1, Fetched=2; `MAX_CATALOGUE_TARGET_ROLES` 16 | as stated | mimid-1wgh.331 (open, step 3) |
 | 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, before the request, and kept whatever the answer; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (open, bead mimid-7n7n.41.17) |
 | 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (open, step 6) |
-| 30 | `HostOptions::open_join` with the caller's own `roles` (§7.1) | refused; the caller writes role 0 into its roles | mimid-1wgh.341 (open, step 7) |
+| 30 | `HostOptions::open_join` with the caller's own `roles` (§7.1) | reading (c), as row 23 opens a room: `canOpenJoin` added to the caller's role 0 when it has an entry from 0 to a non-zero role, which is the joiner's role; otherwise refused naming the missing entry; mimid's default roles carry `(0 → [2])` built in | mimid-1wgh.341 (Mark, 2026-12-05; bead mimid-7n7n.41.19) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).
