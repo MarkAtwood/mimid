@@ -45,6 +45,9 @@
 /* MAX_KEY_LEN: the most octets of a store key named in a request. */
 #define MFE_MAX_KEY_LEN 255u
 
+/* MAX_CAPABILITY_LEN: the most octets of an Error's `capability`. */
+#define MFE_MAX_CAPABILITY_LEN 64u
+
 /* MAX_LIST_LEN: the most items of an array in a request. */
 #define MFE_MAX_LIST_LEN 1024u
 

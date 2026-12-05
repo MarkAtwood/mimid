@@ -544,7 +544,10 @@ keyed-change = "PersonAdded" / "PersonChanged" / "PersonForgotten" /
   "ReadPositionForgotten"
 
 Answer = {t: "Answer", id: uint, ? result: any, unknown}  ; §4.4
-Error = {t: "Error", ? id: uint, code: error-code, ? text: tstr, unknown}
+; capability only with "notAllowed", hub only with "refused" and only
+; true (decision mimid-1wgh.348).
+Error = {t: "Error", ? id: uint, code: error-code, ? text: tstr,
+         ? capability: tstr .size (1..64), ? hub: true, unknown}
 error-code = "badMessage" / "unsupportedVersion" / "unauthorized" /
   "tooLarge" / "rateLimited" / "serverFail" / "invalidArguments" /
   "notFound" / "notAllowed" / "forbidden" / "refused" /
@@ -556,7 +559,15 @@ The error codes are mimid-live's where one fits (decision
 mimid-1wgh.272); `busy` is this protocol's own. A room URI that is none
 is `invalidArguments`; a room the catalogue cannot take, or one closed
 when last looked up and asked again without `again`, is `forbidden`
-(decision mimid-1wgh.345 item 6). The catalogue's record, change and
+(decision mimid-1wgh.345 item 6). A store action refused because the
+user's role lacks a room-policy-04 capability (`AgentError::NotPermitted`)
+is `notAllowed` with that capability's name as `capability`; one the
+room's hub refused (`AgentError::Refused`) is `refused` with `hub: true`
+(decision mimid-1wgh.348). They let a front end out of process tell
+these from `FixedMembership` and from the server's other errors, which
+share their codes, as IRC must for 482 and 473. They are optional
+members, not values of a closed set, so they took no new `v`. The
+catalogue's record, change and
 requests were added on 2026-12-05 (bead mimid-7n7n.41.12) without a new
 `v`, since no reader of the version before them was released (item 5);
 the next addition to a closed set takes one. `Send` carries no

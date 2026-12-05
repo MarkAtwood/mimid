@@ -229,10 +229,8 @@ struct Session {
 
 fn error(id: Option<u64>, code: ErrorCode, text: impl Into<String>) -> AgentMessage {
     AgentMessage::Error(ErrorMessage {
-        id,
-        code,
         text: Some(text.into()),
-        extra: Vec::new(),
+        ..ErrorMessage::new(id, code)
     })
 }
 

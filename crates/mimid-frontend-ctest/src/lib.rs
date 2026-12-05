@@ -240,6 +240,12 @@ pub fn dump_agent(message: &AgentMessage) -> String {
                 .as_ref()
                 .map_or_else(|| "none".to_owned(), |t| quoted(t.as_bytes()));
             let _ = writeln!(o, "code {}\ntext {text}", m.code.name());
+            if let Some(capability) = &m.capability {
+                let _ = writeln!(o, "capability {}", quoted(capability.as_bytes()));
+            }
+            if m.hub {
+                let _ = writeln!(o, "hub");
+            }
             m.extra.len()
         }
         AgentMessage::CredentialRevoked(m) => {

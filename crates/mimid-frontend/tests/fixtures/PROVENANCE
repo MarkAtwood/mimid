@@ -51,10 +51,19 @@
 # and not from its output, so the Rust client's typing of them is tested
 # against the same bytes (crates/mimid-frontend-client/src/mirror.rs).
 #
-# Three files are frames a receiver must refuse, each good CBOR:
-#   records-ext.hex        a record image with its "ext" member;
-#   noncanonical-ping.hex  map keys out of the core deterministic order;
-#   unknown-type.hex       a "t" no message of version 1 has.
+# An Error's capability and hub (bead mimid-ltf0, added 2026-12-05,
+# hand-encoded the same way, each string's ASCII looked up and printed
+# as hex; decision mimid-1wgh.348):
+#   error-not-allowed-capability.hex  notAllowed naming the capability;
+#   error-refused-hub.hex             refused with hub true.
+#
+# Four files are frames a receiver must refuse, each good CBOR:
+#   records-ext.hex               a record image with its "ext" member;
+#   noncanonical-ping.hex         map keys out of the core deterministic
+#                                 order;
+#   unknown-type.hex              a "t" no message of version 1 has;
+#   error-capability-refused.hex  a capability with a code other than
+#                                 notAllowed.
 #
 # fixtures.rs decodes each file, compares it to the value written out in
 # the test, encodes it again and requires the same bytes; for a frame to
@@ -77,6 +86,9 @@
 #   e8885fee1f264826f0a63e5f85531405c878ae9cb3e9315585d333c68021bc44  create-room-access.hex
 #   0a05a11cd5015ecc4b59a1d3c8147860294444fd7290da1fca0974e68262dab7  credential-revoked.hex
 #   3d1210d3e8d09f098a5b074e1302a712cb3035d49af4500da27ac818e3478a05  error-busy.hex
+#   a416af16b64414266e95f4e9a5f06a561022c32aa5659e5e97c64fce048ec4e5  error-capability-refused.hex
+#   53e7db5254407cc20c5e3e077df7f8148712b2fe06fac538f22c318a9625485e  error-not-allowed-capability.hex
+#   0cbe8295a0effa6f6d5e486079f1c6eef0a4ad4fa15971c36e946ffee1754491  error-refused-hub.hex
 #   e74533e32000f0baf5584c4f8cf9cc3521358a054235f133a21c54bec559e558  forget-catalogue-room.hex
 #   452e65a309ca3c9d0b55e171a20deaa2d3f61c100005690295e8d5ae536a2189  front-end-hello.hex
 #   663cf5c04071e13acafe634ae89f6eca603484dde5ec4566b08b885857577e9b  history.hex
@@ -100,4 +112,4 @@
 #   03df2891be428696d74208e4342ad2cd70411aff3bbfb3bd4701710e4c8cc17e  too-old.hex
 #   816429793f29a7af90c4053c6cfce15fc66ee3ebcd29d35a19e1a68156c286c5  unknown-type.hex
 #   b637f3d63ed60db7cbbcc241d739b68396e116fc7cb57c8b35315689c28bd2b0  oracle/cbor2_check.py
-#   64c57bacad4523563f95f37748305a268899106f51dc0c1e0ce184c162c75790  oracle/cbor2_check.out
+#   ea6d8a9188aa45bd14a93f8ffaa547f6eaf34ea11a8c30d9d027572c3f03c9d0  oracle/cbor2_check.out

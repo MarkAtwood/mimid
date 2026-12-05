@@ -152,6 +152,11 @@ pub const MAX_KEY_LEN: usize = 255;
 /// `users`, `among`, `messages`, `files`). INVENTED, NOT FROM SPEC.
 pub const MAX_LIST_LEN: usize = 1024;
 
+/// The most octets of an `Error`'s `capability`: a room-policy-04
+/// capability name, the longest of which (`canChangeRoomMembershipStyle`)
+/// has 28. INVENTED, NOT FROM SPEC (decision mimid-1wgh.348).
+pub const MAX_CAPABILITY_LEN: usize = 64;
+
 /// How deep a [`RecordImage`] may nest: [`mimid_live::cbor::MAX_DEPTH`]
 /// less the three levels a record sits under in `Records` (the frame, its
 /// `records` array, the entry's map), so every image fits in every frame

@@ -47,6 +47,9 @@ const STEP1: &[(&str, End)] = &[
     ("create-room-access", End::FrontEnd),
     ("credential-revoked", End::Agent),
     ("error-busy", End::Agent),
+    ("error-capability-refused", End::Agent),
+    ("error-not-allowed-capability", End::Agent),
+    ("error-refused-hub", End::Agent),
     ("forget-catalogue-room", End::FrontEnd),
     ("front-end-hello", End::FrontEnd),
     ("history", End::FrontEnd),
@@ -125,14 +128,20 @@ fn c_decodes_every_step1_fixture_as_rust_does_and_re_encodes_it() {
         .collect();
     agree(&cases);
     // The comparison covers the re-encoding line; say it outright for the
-    // fixtures that decode, and that the three to refuse are refused.
+    // fixtures that decode, and that the four to refuse are refused.
     for (name, end, bytes) in &cases {
         let said = rust_says(*end, bytes);
         if let Some(line) = said.lines().find(|l| l.starts_with("reencoded ")) {
             assert_eq!(line, format!("reencoded {}", hex(bytes)), "{name}");
         } else {
             assert!(
-                ["records-ext", "noncanonical-ping", "unknown-type"].contains(name),
+                [
+                    "records-ext",
+                    "noncanonical-ping",
+                    "unknown-type",
+                    "error-capability-refused"
+                ]
+                .contains(name),
                 "{name} refused: {said}"
             );
         }

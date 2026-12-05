@@ -70,17 +70,23 @@ const STUB_OVERHEAD: usize = 64;
 /// The most octets of records or messages one frame carries.
 const FRAME_BUDGET: usize = MAX_FRAME_LEN - FRAME_OVERHEAD;
 
-/// A request refused: its `Error`'s code and text.
+/// A request refused: its `Error`'s code, text, and for a store action
+/// refused by room policy or by the hub, what says so (decision
+/// mimid-1wgh.348).
 #[derive(Debug)]
 pub(super) struct Refused {
     code: ErrorCode,
     text: Option<String>,
+    capability: Option<String>,
+    hub: bool,
 }
 
 fn refused(code: ErrorCode, text: impl Into<String>) -> Refused {
     Refused {
         code,
         text: Some(text.into()),
+        capability: None,
+        hub: false,
     }
 }
 
@@ -137,7 +143,21 @@ fn action_refused(error: &ActionError) -> Refused {
         E::NotCatalogued(_) | E::ClosedWhenLookedUp(_) => ErrorCode::Forbidden,
         _ => ErrorCode::ServerFail,
     };
-    refused(code, error.to_string())
+    // Decision mimid-1wgh.348: the capability a role lacks, and the
+    // hub's own refusal, so that a front end out of process tells them
+    // from FixedMembership and from the server's other errors.
+    let (capability, hub) = match error {
+        E::Agent(AgentError::NotPermitted { capability, .. }) => {
+            (Some((*capability).to_owned()), false)
+        }
+        E::Agent(AgentError::Refused { .. }) => (None, true),
+        _ => (None, false),
+    };
+    Refused {
+        capability,
+        hub,
+        ..refused(code, error.to_string())
+    }
 }
 
 /// A blob upload in progress (`BlobPut` not `last`).
@@ -232,11 +252,16 @@ impl Ctx {
                 result,
                 extra: Vec::new(),
             }),
-            Err(Refused { code, text }) => AgentMessage::Error(ErrorMessage {
-                id: Some(id),
+            Err(Refused {
                 code,
                 text,
-                extra: Vec::new(),
+                capability,
+                hub,
+            }) => AgentMessage::Error(ErrorMessage {
+                text,
+                capability,
+                hub,
+                ..ErrorMessage::new(Some(id), code)
             }),
         };
         self.send(message).await;

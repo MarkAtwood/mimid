@@ -342,7 +342,11 @@ typedef enum mfe_msg_type {
  * TOO_OLD      id
  * ANSWER       id, result (or NULL), the shape §4.4 gives per request;
  *              a History page read with mfe_history_page
- * ERROR        has_id/id, code, text (or NULL)
+ * ERROR        has_id/id, code, text (or NULL), capability (or NULL;
+ *              with MFE_CODE_NOT_ALLOWED only: the room-policy-04
+ *              capability the user's role lacks), hub (with
+ *              MFE_CODE_REFUSED only: the room's hub refused the update;
+ *              decision mimid-1wgh.348)
  * CREDENTIAL_REVOKED  credential
  * FRONT_END_HELLO     v
  * REQUEST      id, op
@@ -368,6 +372,8 @@ typedef struct mfe_message {
     const mfe_value *result;
     mfe_error_code code;
     const mfe_value *text;
+    const mfe_value *capability;
+    bool hub;
     int64_t credential;
     mfe_op op;
     size_t extra;

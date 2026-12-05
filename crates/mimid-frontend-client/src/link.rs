@@ -162,6 +162,8 @@ pub(crate) fn refusal(error: &ErrorMessage) -> RemoteError {
             .text
             .clone()
             .unwrap_or_else(|| error.code.name().to_owned()),
+        capability: error.capability.clone(),
+        hub: error.hub,
     }
 }
 
@@ -594,6 +596,8 @@ impl Link {
         .map_err(|e| RemoteError::Refused {
             code: "tooLarge".to_owned(),
             text: e.to_string(),
+            capability: None,
+            hub: false,
         })?;
         let (tx, rx) = mpsc::unbounded_channel();
         {

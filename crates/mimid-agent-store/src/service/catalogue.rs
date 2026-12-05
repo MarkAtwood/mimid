@@ -417,9 +417,11 @@ pub(super) async fn access<C: Caller + Send>(
                 open_join.unwrap_or(record.open_join)
             )
         )),
-        Err(error) if let Some(capability) = error.missing_capability() => caller.say(&format!(
-            "your role in {room} may not change its access ({capability}); nothing was sent"
-        )),
+        Err(ref error) if let Some(capability) = error.missing_capability() => {
+            caller.say(&format!(
+                "your role in {room} may not change its access ({capability}); nothing was sent"
+            ))
+        }
         Err(error) => caller.say(&format!("the access of {room} was not changed: {error}")),
     }
 }

@@ -1,0 +1,26 @@
+; Error = {"t": "Error", "id": 7, "code": "notAllowed",
+;          "text": "not permitted",
+;          "capability": "canChangeRoomMembershipStyle"}
+; A refusal by the user's role, naming the capability it lacks
+; (decision mimid-1wgh.348).
+; Keys: t, id, code, text, capability.
+a5                                  ; map, 5 pairs
+61 74                               ; "t"
+65 45 72 72 6f 72                   ; "Error"
+62 69 64                            ; "id"
+07                                  ; 7
+64 63 6f 64 65                      ; "code"
+6a                                  ; text, 10 bytes
+6e 6f 74                            ; "not"
+41 6c 6c 6f 77 65 64                ; "Allowed"
+64 74 65 78 74                      ; "text"
+6d                                  ; text, 13 bytes
+6e 6f 74 20                         ; "not "
+70 65 72 6d 69 74 74 65 64          ; "permitted"
+6a 63 61 70 61 62 69 6c 69 74 79    ; "capability"
+78 1c                               ; text, 28 bytes
+63 61 6e                            ; "can"
+43 68 61 6e 67 65                   ; "Change"
+52 6f 6f 6d                         ; "Room"
+4d 65 6d 62 65 72 73 68 69 70       ; "Membership"
+53 74 79 6c 65                      ; "Style"
