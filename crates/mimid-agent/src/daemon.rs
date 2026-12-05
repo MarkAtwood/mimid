@@ -45,6 +45,9 @@ pub struct Daemon {
     irc: Option<IrcFrontEnd>,
     /// The front-end socket, with `[frontend_socket] enabled`.
     frontend_socket: Option<crate::frontend_socket::FrontendSocket>,
+    /// The front-end protocol's TCP and TLS listeners, with
+    /// `[frontend_socket] listen` or `listen_tls`.
+    frontend_net: Option<crate::frontend_socket::FrontendNet>,
     /// The TLS certificate source, with `[tls]`.
     tls: Option<Arc<crate::tls::Tls>>,
     /// Whether tailnet identity is on (`[tailnet] identity`), for the
@@ -337,6 +340,32 @@ impl Daemon {
             Some(ca) => Some(Arc::new(http::CaPage::new(ca, &config.tls_names())?)),
             None => None,
         };
+        // docs/design/frontend-auth.md §4.6, decision A7: off unless
+        // `[tailnet] identity = true`. Reading `status` now means a
+        // tailscaled that cannot be reached is a start failure, rather
+        // than the agent quietly serving the password rules while the
+        // operator believes a node needs none.
+        let tailnet = if config.tailnet.identity {
+            Some(Arc::new(
+                crate::tailnet::Tailnet::start(&config.tailnet, &config.state_dir).await?,
+            ))
+        } else {
+            None
+        };
+        // What every front-end transport shares: one connection limit
+        // and one set of instance names (decision mimid-1wgh.334 item 4).
+        let frontend = config.frontend_socket.serves().then(|| {
+            crate::frontend_socket::Shared::new(
+                Arc::clone(&store),
+                Arc::clone(&credentials),
+                tailnet.clone(),
+            )
+        });
+        // `[frontend_socket] websocket`: /mimid/frontend on both HTTP
+        // listeners (bead mimid-wmdj.1.10).
+        let frontend_ws = frontend
+            .as_ref()
+            .filter(|_| config.frontend_socket.websocket);
         let endpoint_for = |base: &str, port: u16, names: Vec<String>| {
             let jmap = match &chat {
                 Some(chat) => {
@@ -371,6 +400,7 @@ impl Daemon {
                 local_ca: ca_page.clone(),
                 port,
                 names,
+                frontend: frontend_ws.cloned(),
             }))
         };
         let http = match &listener {
@@ -420,18 +450,6 @@ impl Daemon {
                 endpoint,
             }),
             _ => None,
-        };
-        // docs/design/frontend-auth.md §4.6, decision A7: off unless
-        // `[tailnet] identity = true`. Reading `status` now means a
-        // tailscaled that cannot be reached is a start failure, rather
-        // than the agent quietly serving the password rules while the
-        // operator believes a node needs none.
-        let tailnet = if config.tailnet.identity {
-            Some(Arc::new(
-                crate::tailnet::Tailnet::start(&config.tailnet, &config.state_dir).await?,
-            ))
-        } else {
-            None
         };
         // docs/design/frontend-auth.md §6.6, decision mimid-1wgh.127: a
         // device that does not trust the CA yet cannot fetch it over
@@ -510,25 +528,45 @@ impl Daemon {
             }
             None => None,
         };
-        // docs/design/agent-frontend-protocol.md §4; bead mimid-wmdj.1.3.
-        // Last, after Agent::open took the state lock (so the path is
-        // this daemon's to replace) and after every other listener, so a
-        // start that fails leaves no socket behind.
-        let frontend_socket = if config.frontend_socket.enabled {
-            Some(crate::frontend_socket::FrontendSocket::bind(
-                &config.state_dir,
-                Arc::clone(&store),
-                Arc::clone(&credentials),
-                tailnet.clone(),
-            )?)
-        } else {
-            None
+        // `[frontend_socket] listen` and `listen_tls` (bead
+        // mimid-wmdj.1.10). Config::check refuses a non-loopback listen
+        // and listen_tls without [tls].
+        let frontend_net = match &frontend {
+            Some(shared)
+                if config.frontend_socket.listen.is_some()
+                    || config.frontend_socket.listen_tls.is_some() =>
+            {
+                Some(
+                    crate::frontend_socket::FrontendNet::bind(
+                        config.frontend_socket.listen,
+                        config.frontend_socket.listen_tls,
+                        tls.as_ref().map(|t| t.server_config()),
+                        Arc::clone(shared),
+                    )
+                    .await?,
+                )
+            }
+            _ => None,
+        };
+        // docs/design/agent-frontend-protocol.md §4; beads mimid-wmdj.1.3,
+        // mimid-wmdj.1.10. Last, after Agent::open took the state lock (so
+        // the default path is this daemon's to replace) and after every
+        // other listener, so a start that fails leaves no socket behind.
+        let frontend_socket = match &frontend {
+            Some(shared) if config.frontend_socket.enabled => {
+                Some(crate::frontend_socket::FrontendSocket::bind(
+                    &config.frontend_socket.socket_path(&config.state_dir),
+                    Arc::clone(shared),
+                )?)
+            }
+            _ => None,
         };
         Ok(Self {
             http,
             https,
             irc,
             frontend_socket,
+            frontend_net,
             tailnet: tailnet.is_some(),
             ca_bootstrap,
             tls,
@@ -587,6 +625,22 @@ impl Daemon {
         self.frontend_socket
             .as_ref()
             .map(crate::frontend_socket::FrontendSocket::path)
+    }
+
+    /// The front-end protocol's plain TCP address; `None` without
+    /// `[frontend_socket] listen`.
+    pub fn frontend_tcp_addr(&self) -> Option<SocketAddr> {
+        self.frontend_net
+            .as_ref()
+            .and_then(crate::frontend_socket::FrontendNet::local_addr)
+    }
+
+    /// The front-end protocol's TLS address; `None` without
+    /// `[frontend_socket] listen_tls`.
+    pub fn frontend_tls_addr(&self) -> Option<SocketAddr> {
+        self.frontend_net
+            .as_ref()
+            .and_then(crate::frontend_socket::FrontendNet::tls_addr)
     }
 
     /// The plaintext store the front ends share. Its sync is the daemon's
@@ -666,6 +720,9 @@ impl Daemon {
             tailnet = self.tailnet,
             ca_bootstrap = %self.ca_bootstrap_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_socket = %self.frontend_socket_path().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
+            frontend_listen = %self.frontend_tcp_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
+            frontend_listen_tls = %self.frontend_tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
+            frontend_websocket = self.http.as_ref().is_some_and(|http| http.endpoint.frontend.is_some()),
             user = %self.user_uri,
             server_url = %self.server_url,
             "mimid-agent listening"
@@ -744,6 +801,9 @@ impl Daemon {
         let frontend_socket = self
             .frontend_socket
             .map(|socket| tokio::spawn(socket.serve(stop.subscribe())));
+        let frontend_net = self
+            .frontend_net
+            .map(|net| tokio::spawn(net.serve(stop.subscribe())));
         // The HTTPS endpoint, with `[jmap] listen_tls`: the same routes
         // over TLS, its handshakes in their own tasks (the `https`
         // module). `ConnectInfo` carries the peer to the guard, for the
@@ -832,6 +892,7 @@ impl Daemon {
             ("feed", feed),
             ("IRC front end", irc),
             ("front-end socket", frontend_socket),
+            ("front-end TCP listeners", frontend_net),
         ] {
             if let Some(task) = task
                 && let Err(error) = task.await

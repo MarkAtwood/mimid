@@ -1,19 +1,26 @@
-//! One connection to the front-end socket: [`admit`] is the one place
-//! this boundary authorizes (the module documentation lists its steps),
-//! and then the request loop.
+//! One connection to the front end, over any transport: [`admit`] is the
+//! one place this boundary authorizes (the module documentation lists
+//! its steps), and then the request loop.
+//!
+//! A transport is an [`Input`] of frame bodies and an [`Output`] they go
+//! out on: a byte stream framed by mimid-frontend's `frame` (the Unix
+//! socket, TCP, TLS), or a WebSocket whose binary messages are the
+//! bodies themselves (decision mimid-1wgh.334 item 6).
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
+use axum::extract::ws::{Message, WebSocket};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use mimid_agent_store::credentials::Login;
 use mimid_frontend::frame::{self, FrameError};
 use mimid_frontend::{
-    AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, Request,
-    VERSION, flow,
+    AgentHello, AgentMessage, DecodeError, ErrorCode, ErrorMessage, FrontEndMessage, MAX_FRAME_LEN,
+    Request, VERSION, flow,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::request::{self, Ctx};
@@ -25,17 +32,65 @@ use crate::http::stopped;
 /// INVENTED, NOT FROM SPEC.
 const OUT_QUEUE: usize = 64;
 
-/// The most octets read from the socket at once.
+/// The most octets read from a byte stream at once.
 const READ_CHUNK: usize = 64 * 1024;
 
-/// The front end's name in the log and in the limiter's events.
-const FRONT_END: &str = "frontend-socket";
+/// The octets of a frame's length, which a WebSocket message does not
+/// carry (decision mimid-1wgh.334 item 6).
+const LENGTH_PREFIX: usize = 4;
 
-/// The frames read from a connection.
-struct Input {
-    read: OwnedReadHalf,
-    reader: frame::Reader,
-    buffer: Vec<u8>,
+/// How a connection came, and who from: what [`admit`] checks first, and
+/// what the limiter counts a failed hello against.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Peer {
+    /// The Unix socket: the peer's uid as the kernel gave it, and the
+    /// agent's. Counted as [`SOCKET_SOURCE`] (decision mimid-1wgh.274).
+    Unix {
+        /// The peer's uid, if the kernel gave one.
+        uid: Option<u32>,
+        /// The agent's uid.
+        agent_uid: u32,
+    },
+    /// Plain TCP on loopback.
+    Tcp(SocketAddr),
+    /// TLS, past its handshake.
+    Tls(SocketAddr),
+    /// A WebSocket upgrade on one of the HTTP listeners, past the
+    /// endpoint's Host and Origin checks.
+    WebSocket(SocketAddr),
+}
+
+impl Peer {
+    /// The limiter's source: the peer's address, or [`SOCKET_SOURCE`] for
+    /// the Unix socket (decision mimid-1wgh.334 item 3).
+    pub(crate) fn source(self) -> IpAddr {
+        match self {
+            Self::Unix { .. } => SOCKET_SOURCE,
+            Self::Tcp(addr) | Self::Tls(addr) | Self::WebSocket(addr) => addr.ip(),
+        }
+    }
+
+    /// The transport's name in the log and in the limiter's events.
+    pub(crate) fn transport(self) -> &'static str {
+        match self {
+            Self::Unix { .. } => "frontend-socket",
+            Self::Tcp(_) => "frontend-tcp",
+            Self::Tls(_) => "frontend-tls",
+            Self::WebSocket(_) => "frontend-websocket",
+        }
+    }
+}
+
+/// The frame bodies read from a connection.
+pub(crate) enum Input {
+    /// A byte stream, framed.
+    Stream {
+        read: Box<dyn AsyncRead + Send + Unpin>,
+        reader: frame::Reader,
+        buffer: Vec<u8>,
+    },
+    /// A WebSocket: one body to a binary message.
+    WebSocket(SplitStream<WebSocket>),
 }
 
 /// Why no more frames can be read.
@@ -45,30 +100,105 @@ enum InputError {
     Frame(#[from] FrameError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    WebSocket(#[from] axum::Error),
+    /// A WebSocket message that is no frame body (decision
+    /// mimid-1wgh.334 item 6).
+    #[error("{0}")]
+    Message(&'static str),
 }
 
 impl Input {
-    fn new(read: OwnedReadHalf) -> Self {
-        Self {
-            read,
+    /// A byte stream's frames.
+    pub(crate) fn stream(read: impl AsyncRead + Send + Unpin + 'static) -> Self {
+        Self::Stream {
+            read: Box::new(read),
             reader: frame::Reader::new(),
             buffer: vec![0; READ_CHUNK],
         }
     }
 
     /// The next frame body; `None` at the end of the stream. Cancel-safe:
-    /// what was read is kept in the reader.
+    /// what was read is kept in the reader, and a WebSocket message is
+    /// taken whole or not at all.
     async fn next(&mut self) -> Result<Option<Vec<u8>>, InputError> {
-        loop {
-            if let Some(body) = self.reader.next_frame()? {
-                return Ok(Some(body));
+        match self {
+            Self::Stream {
+                read,
+                reader,
+                buffer,
+            } => loop {
+                if let Some(body) = reader.next_frame()? {
+                    return Ok(Some(body));
+                }
+                let want = reader.wanted().min(buffer.len());
+                let n = read.read(&mut buffer[..want]).await?;
+                if n == 0 {
+                    return Ok(None);
+                }
+                reader.push(&buffer[..n]);
+            },
+            Self::WebSocket(socket) => loop {
+                match socket.next().await {
+                    None | Some(Ok(Message::Close(_))) => return Ok(None),
+                    Some(Err(error)) => return Err(error.into()),
+                    // Answered by the library.
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Text(_))) => {
+                        return Err(InputError::Message("a text message is no frame"));
+                    }
+                    Some(Ok(Message::Binary(body))) => {
+                        if body.is_empty() {
+                            return Err(InputError::Message("an empty message is no frame"));
+                        }
+                        if body.len() > MAX_FRAME_LEN {
+                            return Err(InputError::Message(
+                                "a message is longer than a frame may be",
+                            ));
+                        }
+                        return Ok(Some(body.to_vec()));
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Where a connection's frames go.
+pub(crate) enum Output {
+    /// A byte stream: each frame with its length.
+    Stream(Box<dyn AsyncWrite + Send + Unpin>),
+    /// A WebSocket: each body as one binary message.
+    WebSocket(SplitSink<WebSocket, Message>),
+}
+
+impl Output {
+    /// A byte stream's writer.
+    pub(crate) fn stream(write: impl AsyncWrite + Send + Unpin + 'static) -> Self {
+        Self::Stream(Box::new(write))
+    }
+
+    /// Writes `frame`, a length and a body; `false` once the peer is
+    /// gone.
+    async fn write(&mut self, frame: Vec<u8>) -> bool {
+        match self {
+            Self::Stream(write) => write.write_all(&frame).await.is_ok(),
+            Self::WebSocket(sink) => {
+                let body = frame.get(LENGTH_PREFIX..).unwrap_or_default().to_vec();
+                sink.send(Message::Binary(body.into())).await.is_ok()
             }
-            let want = self.reader.wanted().min(self.buffer.len());
-            let n = self.read.read(&mut self.buffer[..want]).await?;
-            if n == 0 {
-                return Ok(None);
+        }
+    }
+
+    /// Closes the writing side.
+    async fn close(&mut self) {
+        match self {
+            Self::Stream(write) => {
+                let _ = write.shutdown().await;
             }
-            self.reader.push(&self.buffer[..n]);
+            Self::WebSocket(sink) => {
+                let _ = sink.close().await;
+            }
         }
     }
 }
@@ -112,64 +242,66 @@ async fn send(tx: &mpsc::Sender<AgentMessage>, message: AgentMessage) {
 }
 
 /// Writes every frame sent on `rx` until all senders are gone, then
-/// hands back the write half so the caller closes it when it chooses.
-async fn write_frames(
-    mut write: OwnedWriteHalf,
-    mut rx: mpsc::Receiver<AgentMessage>,
-) -> OwnedWriteHalf {
+/// hands back the output so the caller closes it when it chooses.
+async fn write_frames(mut output: Output, mut rx: mpsc::Receiver<AgentMessage>) -> Output {
     while let Some(message) = rx.recv().await {
         match message.to_frame() {
             Ok(frame) => {
-                if write.write_all(&frame).await.is_err() {
+                if !output.write(frame).await {
                     break;
                 }
             }
             Err(error) => tracing::warn!(
                 name: "frontend_frame_too_large",
                 error = &error as &dyn std::error::Error,
-                "a frame for the front-end socket was not sent"
+                "a frame for the front end was not sent"
             ),
         }
     }
-    write
+    output
 }
 
-fn refused(reason: &'static str) {
+fn refused(peer: Peer, reason: &'static str) {
     tracing::info!(
         name: "frontend_socket_refused",
+        transport = peer.transport(),
+        peer = %peer.source(),
         reason,
-        "a front-end socket connection was refused"
+        "a front-end connection was refused"
     );
 }
 
-/// Admits a connection whose peer the kernel says is `peer` (a uid), and
-/// serves it until it closes or `stop` is raised. The order of the checks
-/// is the module documentation's; this is the one place they are made.
-pub(super) async fn admit(
-    stream: UnixStream,
-    peer: Option<u32>,
-    agent_uid: u32,
-    permits: Arc<Semaphore>,
+/// Admits a connection that came as `peer`, and serves it until it
+/// closes or `stop` is raised. The order of the checks is the module
+/// documentation's; this is the one place they are made, for every
+/// transport (a WebSocket's Host and Origin are the HTTP endpoint's,
+/// before the upgrade).
+pub(crate) async fn admit(
+    input: Input,
+    output: Output,
+    peer: Peer,
     shared: Arc<Shared>,
     mut stop: watch::Receiver<bool>,
 ) {
-    if !super::peer_allowed(peer, agent_uid) {
+    if let Peer::Unix { uid, agent_uid } = peer
+        && !super::peer_allowed(uid, agent_uid)
+    {
         tracing::info!(
             name: "frontend_socket_refused",
+            transport = peer.transport(),
             reason = "peer-uid",
-            peer_uid = ?peer,
-            "a front-end socket connection was refused"
+            peer_uid = ?uid,
+            "a front-end connection was refused"
         );
         return;
     }
-    let (read, write) = stream.into_split();
     let (tx, rx) = mpsc::channel(OUT_QUEUE);
-    let writer = tokio::spawn(write_frames(write, rx));
-    let permit = Arc::clone(&permits).try_acquire_owned().ok();
+    let writer = tokio::spawn(write_frames(output, rx));
+    let permit = Arc::clone(&shared.permits).try_acquire_owned().ok();
     let mut held = None;
     match &permit {
         None => {
-            refused("too-many-connections");
+            refused(peer, "too-many-connections");
             send(
                 &tx,
                 error(
@@ -184,11 +316,11 @@ pub(super) async fn admit(
             .await;
         }
         Some(_) => {
-            let mut input = Input::new(read);
+            let mut input = input;
             // A daemon that stops does not wait out a hello, nor the
             // limiter's delay after a wrong one.
             let session = tokio::select! {
-                session = hello(&mut input, &tx, &shared) => session,
+                session = hello(&mut input, &tx, &shared, peer) => session,
                 () = stopped(&mut stop) => None,
             };
             if let Some(session) = session {
@@ -198,10 +330,11 @@ pub(super) async fn admit(
                     instance,
                 } = session;
                 tracing::debug!(
+                    transport = peer.transport(),
                     front_end = %front_end,
                     instance = %instance.name,
                     credential = %login.name,
-                    "front-end socket connection admitted"
+                    "front-end connection admitted"
                 );
                 serve(
                     input,
@@ -211,6 +344,7 @@ pub(super) async fn admit(
                         login,
                         front_end,
                         instance.name.clone(),
+                        peer.source(),
                     ),
                     stop.clone(),
                 )
@@ -220,13 +354,13 @@ pub(super) async fn admit(
         }
     }
     // Every frame queued is written, then the instance and the
-    // connection's place are given back before the socket closes: a
+    // connection's place are given back before the connection closes: a
     // front end that sees the close may connect again at once.
     drop(tx);
     // Unless the daemon is stopping: a front end that no longer reads
     // would hold its writer, and the daemon's shutdown, for ever.
     let mut writer = writer;
-    let write = tokio::select! {
+    let output = tokio::select! {
         written = &mut writer => written.ok(),
         () = stopped(&mut stop) => {
             writer.abort();
@@ -235,35 +369,40 @@ pub(super) async fn admit(
     };
     drop(held);
     drop(permit);
-    if let Some(mut write) = write {
-        let _ = write.shutdown().await;
+    if let Some(mut output) = output {
+        output.close().await;
     }
 }
 
-/// Counts a failed hello credential against the socket's source and waits
-/// its delay (docs/design/frontend-auth.md §7.1; decision
-/// mimid-1wgh.274).
-async fn hello_failed(shared: &Shared, reason: &'static str) {
-    let failure = shared.credentials.limiter().failed(SOCKET_SOURCE);
+/// Counts a failed hello credential against `peer`'s source and waits
+/// its delay (docs/design/frontend-auth.md §7.1; decisions
+/// mimid-1wgh.274, mimid-1wgh.334 item 3).
+async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str) {
+    let source = peer.source();
+    let failure = shared.credentials.limiter().failed(source);
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
-            front_end = FRONT_END,
-            peer = %SOCKET_SOURCE,
+            front_end = peer.transport(),
+            peer = %source,
             "failed logins from this source are now answered slowly"
         );
     }
     if failure.first {
         tracing::info!(
             name: "agent_login_failed",
-            front_end = FRONT_END,
-            peer = %SOCKET_SOURCE,
+            front_end = peer.transport(),
+            peer = %source,
             mechanism = "hello",
             reason,
             "a front end's hello credential failed"
         );
     } else {
-        tracing::debug!(reason, "a front end's hello credential failed");
+        tracing::debug!(
+            transport = peer.transport(),
+            reason,
+            "a front end's hello credential failed"
+        );
     }
     if !failure.delay.is_zero() {
         tokio::time::sleep(failure.delay).await;
@@ -290,16 +429,17 @@ async fn hello(
     input: &mut Input,
     tx: &mpsc::Sender<AgentMessage>,
     shared: &Arc<Shared>,
+    peer: Peer,
 ) -> Option<Session> {
     let body = match tokio::time::timeout(flow::HELLO_TIMEOUT, input.next()).await {
         Err(_) => {
-            refused("hello-timeout");
+            refused(peer, "hello-timeout");
             return None;
         }
         Ok(Ok(Some(body))) => body,
         Ok(Ok(None)) => return None,
         Ok(Err(e)) => {
-            refused("bad-message");
+            refused(peer, "bad-message");
             send(tx, error(None, ErrorCode::BadMessage, e.to_string())).await;
             return None;
         }
@@ -307,7 +447,7 @@ async fn hello(
     let hello = match FrontEndMessage::decode(&body) {
         Ok(FrontEndMessage::Hello(hello)) => hello,
         Ok(FrontEndMessage::Request(Request { id, .. })) => {
-            refused("bad-message");
+            refused(peer, "bad-message");
             send(
                 tx,
                 error(
@@ -320,7 +460,7 @@ async fn hello(
             return None;
         }
         Err(e) if matches!(e.error, DecodeError::UnknownVersion(_)) => {
-            refused("unsupported-version");
+            refused(peer, "unsupported-version");
             send(
                 tx,
                 error(
@@ -333,12 +473,12 @@ async fn hello(
             return None;
         }
         Err(e) if is_credential_error(&e.error) => {
-            hello_failed(shared, "no-credential").await;
+            hello_failed(shared, peer, "no-credential").await;
             send(tx, error(None, ErrorCode::Unauthorized, "no credential")).await;
             return None;
         }
         Err(e) => {
-            refused("bad-message");
+            refused(peer, "bad-message");
             send(tx, error(e.id, ErrorCode::BadMessage, e.error.to_string())).await;
             return None;
         }
@@ -353,7 +493,7 @@ async fn hello(
         .ok()
         .flatten();
     let Some(login) = login else {
-        hello_failed(shared, "no-such-credential").await;
+        hello_failed(shared, peer, "no-such-credential").await;
         send(
             tx,
             error(None, ErrorCode::Unauthorized, "no such credential"),
@@ -361,10 +501,15 @@ async fn hello(
         .await;
         return None;
     };
-    shared.credentials.limiter().succeeded(SOCKET_SOURCE);
+    shared.credentials.limiter().succeeded(peer.source());
     shared.credentials.note_used(
         login.id,
-        &format!("{FRONT_END} {} {}", hello.front_end, hello.instance),
+        &format!(
+            "{} {} {}",
+            peer.transport(),
+            hello.front_end,
+            hello.instance
+        ),
     );
     let fresh = shared
         .instances
@@ -372,7 +517,7 @@ async fn hello(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(hello.instance.clone());
     if !fresh {
-        refused("busy");
+        refused(peer, "busy");
         send(
             tx,
             error(

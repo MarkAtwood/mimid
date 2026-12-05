@@ -1,34 +1,49 @@
-//! The front-end socket (docs/design/agent-frontend-protocol.md §4;
-//! decision mimid-1wgh.173; bead mimid-wmdj.1.3): the agent's side of the
-//! protocol between it and a front end that runs as its own program,
-//! served on the Unix socket `<state_dir>/frontend.sock` with
-//! `[frontend_socket] enabled`, off by default. The messages and their
-//! codec are mimid-frontend's; this module binds the socket, admits
-//! connections and answers them from the daemon's [`Store`] and
-//! [`Credentials`].
+//! The front-end protocol's transports (docs/design/agent-frontend-protocol.md
+//! §4; decision mimid-1wgh.173; beads mimid-wmdj.1.3, mimid-wmdj.1.10):
+//! the agent's side of the protocol between it and a front end that runs
+//! as its own program, under `[frontend_socket]`, every transport off by
+//! default:
 //!
-//! # Starting and stopping
+//! - `enabled`: the Unix socket, at `<state_dir>/frontend.sock` or at
+//!   `path` ([`FrontendSocket`]);
+//! - `listen`: plain TCP on loopback, and `listen_tls`: TLS on any
+//!   address with the agent's `[tls]` certificate ([`FrontendNet`]);
+//! - `websocket`: a WebSocket at [`WEBSOCKET_PATH`] on the agent's HTTP
+//!   listeners, served by the `http` module, which hands the upgraded
+//!   connection here.
+//!
+//! The messages and their codec are mimid-frontend's; this module binds
+//! the listeners, admits connections and answers them from the daemon's
+//! [`Store`] and [`Credentials`]. Every transport shares one [`Shared`]:
+//! the connection limit and the instance names are the agent's, not a
+//! listener's (decision mimid-1wgh.334 item 4).
+//!
+//! # Starting and stopping the Unix socket
 //!
 //! [`FrontendSocket::bind`] runs in [`crate::Daemon::start`] after
-//! `Agent::open` has taken the state directory's lock, so the path is
-//! this daemon's to replace: a second daemon on the same directory is
-//! stopped by the lock before it looks at the path (note §6 item 1).
-//! It then:
+//! `Agent::open` has taken the state directory's lock, so the default
+//! path is this daemon's to replace: a second daemon on the same
+//! directory is stopped by the lock before it looks at the path (note §6
+//! item 1). It then:
 //!
-//! 1. refuses a path of [`SUN_PATH_MAX`] octets or more, which a
-//!    `sockaddr_un` cannot hold with its terminating NUL, rather than
-//!    letting it be cut;
-//! 2. requires the state directory to be mode 0700;
-//! 3. removes a socket left at the path, or at [`TEMP_NAME`] beside it,
-//!    by a daemon that was killed, and refuses any other kind of file
-//!    there (a regular file, a directory, a symbolic link);
-//! 4. binds the socket at [`TEMP_NAME`], sets it to mode 0600 and only
-//!    then renames it to its path, so the path never names a socket of
-//!    any other mode. The plan said to bind under a restrictive umask;
-//!    the umask is the process's, so changing it while other threads make
-//!    files and directories would give theirs the wrong mode too, and
-//!    the workspace has no safe call for it. The rename gives the same
-//!    guarantee for this socket alone (decision mimid-1wgh.273);
+//! 1. refuses a path, or its temporary name ([`temp_path`]), of
+//!    [`SUN_PATH_MAX`] octets or more, which a `sockaddr_un` cannot hold
+//!    with its terminating NUL, rather than letting it be cut;
+//! 2. requires the socket's directory to be mode 0700;
+//! 3. removes a socket left at the path, or at the temporary name beside
+//!    it, by a daemon that was killed, and refuses any other kind of file
+//!    there (a regular file, a directory, a symbolic link). A socket that
+//!    something still answers on is refused as in use, not removed: a
+//!    configured path outside the state directory is not covered by its
+//!    lock (decision mimid-1wgh.334 item 2);
+//! 4. binds the socket at the temporary name, requires the directory's
+//!    owner to be the socket's (the agent's uid), sets it to mode 0600
+//!    and only then renames it to its path, so the path never names a
+//!    socket of any other mode. The plan said to bind under a restrictive
+//!    umask; the umask is the process's, so changing it while other
+//!    threads make files and directories would give theirs the wrong mode
+//!    too, and the workspace has no safe call for it. The rename gives
+//!    the same guarantee for this socket alone (decision mimid-1wgh.273);
 //! 5. reads the agent's uid from the socket it just made.
 //!
 //! The socket is removed when the [`FrontendSocket`] is dropped, which
@@ -38,14 +53,19 @@
 //! # Admitting a connection
 //!
 //! Authorization at this boundary happens in one place,
-//! `connection::admit`, in this order (decision mimid-1wgh.264, which
-//! amends D4 of the plan):
+//! `connection::admit`, for every transport, in this order (decision
+//! mimid-1wgh.264, which amends D4 of the plan):
 //!
-//! 1. the peer's uid, as the kernel gives it (`SO_PEERCRED`, through
-//!    tokio's `UnixStream::peer_cred`), must be the agent's
-//!    ([`peer_allowed`]); otherwise the connection is closed unanswered;
-//! 2. at most [`flow::MAX_CONNECTIONS`] connections are open at once; one
-//!    past it is answered `rateLimited` and closed;
+//! 1. on the Unix socket, the peer's uid, as the kernel gives it
+//!    (`SO_PEERCRED`, through tokio's `UnixStream::peer_cred`), must be
+//!    the agent's ([`peer_allowed`]); otherwise the connection is closed
+//!    unanswered. TCP, TLS and the WebSocket have no uid: the hello's
+//!    credential is their only gate (decision mimid-1wgh.273, as Mark
+//!    reviewed it), and a WebSocket has passed the HTTP endpoint's Host
+//!    and Origin checks before its upgrade;
+//! 2. at most [`flow::MAX_CONNECTIONS`] connections are open at once,
+//!    over all transports together; one past it is answered
+//!    `rateLimited` and closed;
 //! 3. the first frame must be `FrontEndHello` and arrive within
 //!    [`flow::HELLO_TIMEOUT`]; a later version is answered
 //!    `unsupportedVersion`;
@@ -53,14 +73,15 @@
 //!    checked by the credential table ([`Credentials::check_bearer`]),
 //!    the one check every other listener of the agent makes. A missing,
 //!    empty or wrong one is answered `unauthorized` after the delay the
-//!    per-source limiter gives, the socket counting as one loopback
-//!    source ([`SOCKET_SOURCE`]; decision mimid-1wgh.274);
-//! 5. an `instance` with a connection open already is answered `busy`
-//!    (decision mimid-1wgh.266).
+//!    per-source limiter gives: the Unix socket counts as one loopback
+//!    source ([`SOCKET_SOURCE`]; decision mimid-1wgh.274), any other
+//!    transport as its peer's address (decision mimid-1wgh.334 item 3);
+//! 5. an `instance` with a connection open already, over any transport,
+//!    is answered `busy` (decision mimid-1wgh.266).
 //!
-//! The socket's mode and the state directory's are not the whole of the
-//! authorization, but the first of it: another user cannot reach the
-//! socket at all.
+//! The Unix socket's mode and its directory's are not the whole of the
+//! authorization there, but the first of it: another user cannot reach
+//! the socket at all.
 //!
 //! # Serving
 //!
@@ -79,7 +100,7 @@
 //! # Limitations
 //!
 //! - Unix only, as the whole workspace is (mimid-agent-core uses
-//!   `std::os::unix` throughout); the setting has no meaning elsewhere.
+//!   `std::os::unix` throughout).
 //! - No `Account` record is sent: mimid-agent-store's projection has
 //!   none, and the user's URI is in `AgentHello`.
 //! - A record whose image does not fit in one frame, or that is no image
@@ -96,8 +117,13 @@
 //!   uploads per connection.
 //! - A front end's requests are not cancelled when it closes: one
 //!   already handed to the store runs to its end.
+//! - Plain TCP is plaintext, credential included: it is served on
+//!   loopback only, where it is no worse than the HTTP listener.
+//! - A TLS handshake that fails is counted nowhere, as on the HTTPS
+//!   listener (`crate::https`); the limiter counts failed hellos.
 
 mod connection;
+mod net;
 mod request;
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -111,6 +137,9 @@ use mimid_frontend::flow;
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
+
+pub(crate) use connection::{Input, Output, Peer, admit};
+pub use net::FrontendNet;
 
 use crate::http::stopped;
 use crate::tailnet::Tailnet;
@@ -129,48 +158,83 @@ pub const SUN_PATH_MAX: usize = 104;
 
 /// The name the socket is bound at before it is made 0600 and renamed to
 /// [`flow::SOCKET_NAME`]: shorter than that name, so a path that fits
-/// fits here too. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273).
+/// fits here too. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273). A
+/// configured path's is [`temp_path`]'s.
 pub const TEMP_NAME: &str = "frontend.tmp";
 
+/// The extension of the temporary name: the socket's file stem with it
+/// is where the socket is bound before its rename ([`temp_path`]).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.334 item 2).
+pub const TEMP_EXTENSION: &str = "tmp";
+
+/// The path the WebSocket transport is served at on the agent's HTTP
+/// listeners. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273, Mark's
+/// review): under `/mimid/`, with the agent's other routes of its own.
+pub const WEBSOCKET_PATH: &str = "/mimid/frontend";
+
 /// The source the per-source limiter counts a failed hello credential
-/// against: the socket is reached from this machine only, so it is one
-/// loopback source, with the loopback threshold. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.274).
+/// on the Unix socket against: the socket is reached from this machine
+/// only, so it is one loopback source, with the loopback threshold.
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.274).
 pub const SOCKET_SOURCE: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
 
-/// How long the accept loop waits after `accept` fails (out of file
+/// How long an accept loop waits after `accept` fails (out of file
 /// descriptors, say) before it tries again, so it does not spin.
 /// INVENTED, NOT FROM SPEC.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
-/// Why the front-end socket could not be set up.
+/// Why a front-end transport could not be set up.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SocketError {
-    /// The socket's path does not fit in a `sockaddr_un`.
+    /// The socket's path, or its temporary name, does not fit in a
+    /// `sockaddr_un`.
     #[error(
         "the front-end socket path {} is {len} octets; a Unix socket path must be shorter than \
-         {max} octets here, so use a shorter state_dir",
+         {max} octets here, so use a shorter state_dir or [frontend_socket] path",
         path.display()
     )]
     PathTooLong {
-        /// The socket's path.
+        /// The path.
         path: PathBuf,
         /// Its length in octets.
         len: usize,
         /// [`SUN_PATH_MAX`].
         max: usize,
     },
-    /// The state directory is not mode 0700.
+    /// The socket's path has no file name, or one whose temporary name
+    /// would be itself.
     #[error(
-        "the state directory {} is mode {mode:04o}; the front-end socket needs it to be 0700",
+        "the front-end socket path {} must end in a file name, not one ending in .tmp",
+        path.display()
+    )]
+    BadName {
+        /// The path.
+        path: PathBuf,
+    },
+    /// The socket's directory is not mode 0700.
+    #[error(
+        "the directory {} is mode {mode:04o}; the front-end socket needs it to be 0700",
         path.display()
     )]
     StateDirMode {
-        /// The state directory.
+        /// The directory.
         path: PathBuf,
         /// Its permission bits.
         mode: u32,
+    },
+    /// The socket's directory is not the agent's user's.
+    #[error(
+        "the directory {} is owned by uid {owner}, not by the agent's uid {agent}",
+        path.display()
+    )]
+    DirOwner {
+        /// The directory.
+        path: PathBuf,
+        /// Its owner.
+        owner: u32,
+        /// The agent's uid.
+        agent: u32,
     },
     /// Something other than a socket is at the socket's path.
     #[error("{} is a {kind}, not a socket; the agent does not remove it", path.display())]
@@ -179,6 +243,12 @@ pub enum SocketError {
         path: PathBuf,
         /// What is there.
         kind: &'static str,
+    },
+    /// A socket at the path is served: another daemon's.
+    #[error("{} is a socket something is listening on; the agent does not remove it", path.display())]
+    InUse {
+        /// The path.
+        path: PathBuf,
     },
     /// A file operation failed.
     #[error("cannot {what} {}", path.display())]
@@ -191,16 +261,54 @@ pub enum SocketError {
         #[source]
         source: std::io::Error,
     },
+    /// A TCP or TLS listener could not be bound.
+    #[error("cannot bind the front-end listener {addr}")]
+    Bind {
+        /// The configured address.
+        addr: std::net::SocketAddr,
+        /// The I/O error.
+        #[source]
+        source: std::io::Error,
+    },
 }
 
-/// What every connection shares.
-pub(crate) struct Shared {
+/// What every connection, over every transport, shares.
+pub struct Shared {
     pub(crate) store: Arc<Store>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) tailnet: Option<Arc<Tailnet>>,
     /// The `instance` of every connection past its hello (decision
     /// mimid-1wgh.266).
     pub(crate) instances: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The places of [`flow::MAX_CONNECTIONS`] connections, over every
+    /// transport (decision mimid-1wgh.334 item 4).
+    pub(crate) permits: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// What the transports share, serving `store` with `credentials`
+    /// checking every credential presented and `tailnet` answering
+    /// `PeerIdentify`.
+    #[must_use]
+    pub fn new(
+        store: Arc<Store>,
+        credentials: Arc<Credentials>,
+        tailnet: Option<Arc<Tailnet>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            credentials,
+            tailnet,
+            instances: std::sync::Mutex::default(),
+            permits: Arc::new(Semaphore::new(flow::MAX_CONNECTIONS)),
+        })
+    }
 }
 
 /// The bound front-end socket, until [`FrontendSocket::serve`] runs it.
@@ -246,7 +354,8 @@ fn kind_of(metadata: &std::fs::Metadata) -> &'static str {
     }
 }
 
-/// Removes a socket at `path`, and refuses any other kind of file there.
+/// Removes a socket at `path` that nothing answers on, and refuses any
+/// other kind of file there, and a socket that is served.
 fn clear(path: &Path) -> Result<(), SocketError> {
     let io = |what, source| SocketError::Io {
         what,
@@ -257,8 +366,15 @@ fn clear(path: &Path) -> Result<(), SocketError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io("inspect", error)),
         Ok(metadata) if metadata.file_type().is_socket() => {
-            // The state lock is held, so no other agent serves it: a
-            // socket left by a daemon that was killed (note §6 item 1).
+            // Under the state lock the default path is no other agent's;
+            // a configured one may be, so a socket something answers on
+            // is left alone (decision mimid-1wgh.334 item 2).
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(SocketError::InUse {
+                    path: path.to_owned(),
+                });
+            }
+            // A socket left by a daemon that was killed (note §6 item 1).
             tracing::info!(
                 name: "frontend_socket_stale_removed",
                 path = %path.display(),
@@ -286,46 +402,73 @@ fn check_length(path: &Path) -> Result<(), SocketError> {
     Ok(())
 }
 
+/// Where the socket at `path` is bound before it is made 0600 and renamed
+/// to `path`: beside it, its file stem with [`TEMP_EXTENSION`]
+/// ([`TEMP_NAME`] for the default `frontend.sock`). A path with no file
+/// name, or whose name already has that extension, is refused (decision
+/// mimid-1wgh.334 item 2).
+///
+/// # Errors
+///
+/// [`SocketError::BadName`].
+pub fn temp_path(path: &Path) -> Result<PathBuf, SocketError> {
+    let bad = || SocketError::BadName {
+        path: path.to_owned(),
+    };
+    let stem = path.file_stem().ok_or_else(bad)?;
+    if path.extension().is_some_and(|e| e == TEMP_EXTENSION) {
+        return Err(bad());
+    }
+    let mut name = stem.to_owned();
+    name.push(".");
+    name.push(TEMP_EXTENSION);
+    Ok(path.with_file_name(name))
+}
+
 impl FrontendSocket {
-    /// Binds `<state_dir>/frontend.sock` (see the module documentation
-    /// for the checks and their order), to serve `store` with
-    /// `credentials` checking every credential presented and `tailnet`
-    /// answering `PeerIdentify`. The caller holds the state directory's
-    /// lock.
+    /// Binds the Unix socket at `path` (see the module documentation for
+    /// the checks and their order), to serve connections with `shared`.
+    /// The caller holds the state directory's lock.
     ///
     /// # Errors
     ///
     /// [`SocketError`]; nothing is left at the path on an error.
-    pub fn bind(
-        state_dir: &Path,
-        store: Arc<Store>,
-        credentials: Arc<Credentials>,
-        tailnet: Option<Arc<Tailnet>>,
-    ) -> Result<Self, SocketError> {
-        let path = state_dir.join(flow::SOCKET_NAME);
-        let temp = state_dir.join(TEMP_NAME);
+    pub fn bind(path: &Path, shared: Arc<Shared>) -> Result<Self, SocketError> {
+        let path = path.to_owned();
+        let temp = temp_path(&path)?;
         check_length(&path)?;
+        check_length(&temp)?;
         let io = |what, path: &Path, source| SocketError::Io {
             what,
             path: path.to_owned(),
             source,
         };
-        let mode = std::fs::metadata(state_dir)
-            .map_err(|e| io("inspect", state_dir, e))?
-            .permissions()
-            .mode()
-            & 0o7777;
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+            _ => PathBuf::from("."),
+        };
+        let dir_metadata = std::fs::metadata(&dir).map_err(|e| io("inspect", &dir, e))?;
+        let mode = dir_metadata.permissions().mode() & 0o7777;
         if mode != 0o700 {
-            return Err(SocketError::StateDirMode {
-                path: state_dir.to_owned(),
-                mode,
-            });
+            return Err(SocketError::StateDirMode { path: dir, mode });
         }
         clear(&path)?;
         clear(&temp)?;
         let listener =
             std::os::unix::net::UnixListener::bind(&temp).map_err(|e| io("bind", &temp, e))?;
         let made = (|| {
+            // The agent's uid is the owner of the socket it made (decision
+            // mimid-1wgh.273); the directory must be that user's.
+            let agent = std::fs::symlink_metadata(&temp)
+                .map_err(|e| io("inspect", &temp, e))?
+                .uid();
+            if dir_metadata.uid() != agent {
+                return Err(SocketError::DirOwner {
+                    path: dir.clone(),
+                    owner: dir_metadata.uid(),
+                    agent,
+                });
+            }
             std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| io("set the mode of", &temp, e))?;
             std::fs::rename(&temp, &path).map_err(|e| io("rename", &temp, e))?;
@@ -339,7 +482,11 @@ impl FrontendSocket {
             Ok(metadata) => metadata,
             Err(error) => {
                 let _ = std::fs::remove_file(&temp);
-                let _ = std::fs::remove_file(&path);
+                // Only a socket this bind put there: the rename is the
+                // last step that can fail before it.
+                if !matches!(error, SocketError::DirOwner { .. }) {
+                    let _ = std::fs::remove_file(&path);
+                }
                 return Err(error);
             }
         };
@@ -356,12 +503,7 @@ impl FrontendSocket {
             path,
             inode,
             uid: metadata.uid(),
-            shared: Arc::new(Shared {
-                store,
-                credentials,
-                tailnet,
-                instances: std::sync::Mutex::default(),
-            }),
+            shared,
         })
     }
 
@@ -379,7 +521,6 @@ impl FrontendSocket {
             path = %self.path.display(),
             "the front-end socket is listening"
         );
-        let permits = Arc::new(Semaphore::new(flow::MAX_CONNECTIONS));
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
@@ -387,12 +528,12 @@ impl FrontendSocket {
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, _)) => {
-                        let peer = stream.peer_cred().ok().map(|cred| cred.uid());
-                        connections.spawn(connection::admit(
-                            stream,
-                            peer,
-                            self.uid,
-                            Arc::clone(&permits),
+                        let uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                        let (read, write) = stream.into_split();
+                        connections.spawn(admit(
+                            Input::stream(read),
+                            Output::stream(write),
+                            Peer::Unix { uid, agent_uid: self.uid },
                             Arc::clone(&self.shared),
                             stop.clone(),
                         ));
@@ -499,5 +640,36 @@ mod tests {
             })
         ));
         assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    }
+
+    /// Oracle: decision mimid-1wgh.273 names `frontend.tmp` for the
+    /// default path; decision mimid-1wgh.334 item 2 the stem rule for
+    /// others, and the refusal of a name that would be its own temporary.
+    #[test]
+    fn the_temporary_name_is_the_stem_with_tmp() {
+        let dir = Path::new("/run/user/1000/mimid");
+        assert_eq!(
+            temp_path(&dir.join(flow::SOCKET_NAME)).unwrap(),
+            dir.join(TEMP_NAME)
+        );
+        assert_eq!(temp_path(&dir.join("fe.sock")).unwrap(), dir.join("fe.tmp"));
+        assert_eq!(temp_path(&dir.join("fe")).unwrap(), dir.join("fe.tmp"));
+        for bad in ["/run/fe.tmp", "/"] {
+            assert!(
+                matches!(temp_path(Path::new(bad)), Err(SocketError::BadName { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A socket something listens on is another daemon's: refused, and
+    /// still there afterwards.
+    #[test]
+    fn a_socket_in_use_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let _live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(matches!(clear(&socket), Err(SocketError::InUse { .. })));
+        assert!(socket.exists());
     }
 }
