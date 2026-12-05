@@ -1340,8 +1340,8 @@ async fn alice_ends_as_bob(
 /// Regression test for bead mimid-mvq7: bob likes alice's message while
 /// her retraction of it is queued, and the hub takes the retraction
 /// after his reaction. bob, who reads the two in hub order, keeps no
-/// reaction on the retracted message (a retraction drops the reactions
-/// before it; decision mimid-1wgh.65), and has it retracted at the
+/// reaction on the retracted message (a retracted message holds none;
+/// decisions mimid-1wgh.65, mimid-1wgh.347), and has it retracted at the
 /// hub's time. alice's agent reads the hub's answer to her retraction
 /// first and bob's reaction after it; her record ends as his.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1414,7 +1414,155 @@ async fn a_peers_reaction_read_after_an_accepted_retraction_it_preceded_is_dropp
     bob.stop().await;
 }
 
-/// carol, on alice's provider, whom alice bans in bob's room.
+/// Regression test for bead mimid-yp75 (decision mimid-1wgh.347: a
+/// retracted message holds no reactions): bob's hub accepts alice's
+/// retraction of her message, then bob's reaction to it, which his agent
+/// sends from his record while his syncs are held, so he has not read
+/// the retraction. In hub order the reaction comes after the
+/// retraction. carol and alice read it after the retraction, bob his
+/// reaction's own answer before it; once each has read bob's later
+/// message, every record of the message is retracted, at the same time,
+/// with no reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reaction_the_hub_accepts_after_a_retraction_is_dropped_on_every_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE, CAROL], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let carol = Running::start(&config(&a, CAROL, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE, CAROL]).await;
+    // carol's joining moves the room on; alice's message waits for it.
+    until_store("alice to see carol join", &alice.store, |s| {
+        s.state().rooms[&chat_a]
+            .participants
+            .iter()
+            .any(|p| p.user == CAROL)
+    })
+    .await;
+    let text = "retracted by alice, then liked by bob";
+    let key = alice.store.new_key();
+    alice
+        .store
+        .send_message(key.clone(), &chat_a, text, &[], &SendOptions::new())
+        .await
+        .unwrap();
+    for (who, running) in [("bob", &bob), ("carol", &carol)] {
+        until_store(&format!("{who} to have the message"), &running.store, |s| {
+            !records(s, text).is_empty()
+        })
+        .await;
+    }
+
+    let held = bob.store.hold_syncs().await;
+    let (_, outcome) = alice.store.retract(&key).await.expect("the retraction");
+    assert_eq!(outcome, Outcome::Accepted);
+    let theirs = both_of(&alice, &bob, &key).1.expect("bob has the message");
+    assert_eq!(theirs.deleted, None, "{theirs:#?}");
+    let (_, outcome) = bob
+        .store
+        .react(bob.store.new_key(), &theirs.key, None, "👍")
+        .await
+        .expect("bob's reaction");
+    assert_eq!(outcome, Outcome::Accepted);
+    drop(held);
+    bob.store.sync_wanted().notify_one();
+
+    let after = "sent by bob after his late reaction";
+    bob.store
+        .send_message(
+            bob.store.new_key(),
+            &chat_b,
+            after,
+            &[],
+            &SendOptions::new(),
+        )
+        .await
+        .unwrap();
+    for (who, running) in [("alice", &alice), ("carol", &carol)] {
+        until_store(
+            &format!("{who} to receive bob's later message"),
+            &running.store,
+            |s| !records(s, after).is_empty(),
+        )
+        .await;
+    }
+    let mimi_id = alice.store.state().messages[&key].mimi_id;
+    let record_of = |store: &Store| {
+        store
+            .state()
+            .messages
+            .values()
+            .find(|m| m.mimi_id == mimi_id)
+            .cloned()
+    };
+    until_store("bob to read the retraction", &bob.store, |s| {
+        record_of(s).is_some_and(|m| m.deleted.is_some())
+    })
+    .await;
+    let mine = record_of(&alice.store).expect("alice's record");
+    for (who, running) in [("alice", &alice), ("bob", &bob), ("carol", &carol)] {
+        let record = record_of(&running.store).unwrap_or_else(|| panic!("{who}'s record"));
+        assert!(record.deleted.is_some(), "{who}: {record:#?}");
+        assert_eq!(record.deleted, mine.deleted, "{who}: {record:#?}");
+        assert!(record.reactions.is_empty(), "{who}: {record:#?}");
+    }
+
+    alice.stop().await;
+    carol.stop().await;
+    bob.stop().await;
+}
+
+/// Bead mimid-yp75 (decision mimid-1wgh.347): bob likes alice's message
+/// after her retraction of it is queued, which bob's hub refuses when the
+/// agent sends it again. alice's agent reads bob's reaction while the
+/// retraction is still queued, or after its undo, and keeps it: her
+/// record ends as bob's, the message with his reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_queued_retraction_restores_a_reaction_made_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let key = alice.store.new_key();
+    alice
+        .store
+        .send_message(key.clone(), &chat_a, LIKED, &[], &SendOptions::new())
+        .await
+        .unwrap();
+    until_store("bob to have the message", &bob.store, |s| {
+        !records(s, LIKED).is_empty()
+    })
+    .await;
+
+    provider_lost(&a, &alice).await;
+    let (_, outcome) = alice.store.retract(&key).await.expect("the retraction");
+    assert_eq!(outcome, Outcome::Queued);
+    let theirs = both_of(&alice, &bob, &key).1.expect("bob has the message");
+    let (_, outcome) = bob
+        .store
+        .react(bob.store.new_key(), &theirs.key, None, "👍")
+        .await
+        .expect("bob's reaction");
+    assert_eq!(outcome, Outcome::Accepted);
+
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_store("the refusal told", &alice.store, |s| {
+        notices(s, REFUSED) == 1
+    })
+    .await;
+    alice_ends_as_bob(&alice, &bob, &chat_b, &key, false).await;
+    let record = alice.store.state().messages[&key].clone();
+    assert_eq!(record.body, LIKED, "{record:#?}");
+    assert_eq!(record.reactions.len(), 1, "{record:#?}");
+    assert_eq!(record.reactions[0].sender, BOB_B, "{record:#?}");
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// carol, on alice's provider: whom alice bans in bob's room, or who
+/// only watches it.
 const CAROL: &str = "mimi://a.example/u/carol";
 
 /// The role `user` holds in the record of room `chat` in `store`.

@@ -956,6 +956,57 @@ mod tests {
         assert!(!state.retract_message("M2", 3_000));
     }
 
+    /// Oracle: decision mimid-1wgh.347 (a retracted message holds no
+    /// reactions) and decision mimid-1wgh.65 item 2 (`deletedAt` is the
+    /// hub's acceptance time of the retraction): a queued retraction the
+    /// hub takes leaves the record retracted at the hub's time, without
+    /// the reaction kept on it while the retraction was queued.
+    #[test]
+    fn a_queued_retraction_the_hub_takes_drops_the_reactions_kept_meanwhile() {
+        let mut state = State::new(ALICE);
+        state.insert_message(message("M1", "R1", "hello"));
+        let before = crate::queued::Content::of(&state.messages["M1"]);
+        assert!(state.retract_message("M1", 3_000));
+        let retraction = mimi_content::MessageId([5; 32]);
+        state.queue_change(QueuedChange {
+            mimi_id: Octets(retraction.0),
+            message: "M1".into(),
+            undo: crate::queued::Undo::Retraction {
+                before: Box::new(before),
+            },
+        });
+        assert!(state.add_reaction(
+            "M1",
+            Reaction {
+                key: "R".into(),
+                sender: BOB.into(),
+                reaction: "+".into(),
+                mimi_id: Octets([6; 32]),
+                in_reply_to: Octets([1; 32]),
+                accepted_at: 3_500,
+            },
+        ));
+
+        assert_eq!(
+            state.change_sent(&mimi_content::MessageId([9; 32]), 4_000),
+            None,
+            "another message's answer"
+        );
+        assert_eq!(state.messages["M1"].reactions.len(), 1);
+        assert_eq!(state.change_sent(&retraction, 4_000), Some("M1".to_owned()));
+        let m = &state.messages["M1"];
+        assert!(m.reactions.is_empty(), "{m:#?}");
+        assert_eq!(
+            m.deleted,
+            Some(Deletion {
+                at: 4_000,
+                for_all: true
+            })
+        );
+        assert!(state.queued_changes.is_empty());
+        assert_eq!(state.change_sent(&retraction, 4_000), None, "once");
+    }
+
     fn room(key: &str, uri: &str) -> Room {
         Room {
             key: key.into(),
