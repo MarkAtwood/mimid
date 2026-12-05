@@ -48,6 +48,9 @@ pub struct Daemon {
     /// The front-end protocol's TCP and TLS listeners, with
     /// `[frontend] listen` or `listen_tls`.
     frontend_net: Option<crate::frontend_socket::FrontendNet>,
+    /// The front-end WebSocket's own TLS listener, with `[frontend]
+    /// websocket`.
+    frontend_websocket: Option<crate::frontend_socket::FrontendWebSocket>,
     /// The TLS certificate source, with `[tls]`.
     tls: Option<Arc<crate::tls::Tls>>,
     /// Whether tailnet identity is on (`[tailnet] identity`), for the
@@ -361,12 +364,24 @@ impl Daemon {
                 tailnet.clone(),
             )
         });
-        // `[frontend] websocket`: /mimid/frontend on the `[jmap]
-        // listen_tls` listener only, never the plain HTTP one (bead
-        // mimid-wmdj.1.14; decision mimid-1wgh.334 item 7 as Mark
-        // decided it). Config::check refuses websocket without it.
-        let frontend_ws = frontend.as_ref().filter(|_| config.frontend.websocket);
+        // `[frontend] websocket`: /mimid/frontend on its own TLS
+        // listener and on the `[jmap] listen_tls` listener when that is
+        // on, never the plain HTTP one (beads mimid-wmdj.1.14,
+        // mimid-wmdj.1.15; decision mimid-1wgh.334 item 7 as Mark revised
+        // it; decision mimid-1wgh.340 item 1).
+        let frontend_ws = frontend
+            .as_ref()
+            .filter(|_| config.frontend.websocket.is_some());
         let endpoint_for = |base: &str, port: u16, names: Vec<String>, tls: bool| {
+            let frontend = frontend_ws.filter(|_| tls).map(|shared| {
+                crate::frontend_socket::WebSocketMount::new(
+                    Arc::clone(shared),
+                    config.allowed_origins.clone(),
+                    port,
+                    names.clone(),
+                    stop_receiver.clone(),
+                )
+            });
             let jmap = match &chat {
                 Some(chat) => {
                     let push = chat.push_store().is_some();
@@ -400,7 +415,7 @@ impl Daemon {
                 local_ca: ca_page.clone(),
                 port,
                 names,
-                frontend: frontend_ws.filter(|_| tls).cloned(),
+                frontend,
             }))
         };
         let http = match &listener {
@@ -548,6 +563,24 @@ impl Daemon {
             }
             _ => None,
         };
+        // `[frontend] websocket`'s own listener (bead mimid-wmdj.1.15).
+        // Config::check refuses it without [tls]; its Host check takes
+        // the names [jmap] listen_tls's does (decision mimid-1wgh.340
+        // item 2).
+        let frontend_websocket = match (&frontend, config.frontend.websocket, &tls) {
+            (Some(shared), Some(addr), Some(tls)) => Some(
+                crate::frontend_socket::FrontendWebSocket::bind(
+                    addr,
+                    tls.server_config(),
+                    |local| https_endpoint(config.tls.as_ref(), local).1,
+                    config.allowed_origins.clone(),
+                    Arc::clone(shared),
+                    stop_receiver.clone(),
+                )
+                .await?,
+            ),
+            _ => None,
+        };
         // docs/design/agent-frontend-protocol.md §4; beads mimid-wmdj.1.3,
         // mimid-wmdj.1.10. Last, after Agent::open took the state lock (so
         // the default path is this daemon's to replace) and after every
@@ -567,6 +600,7 @@ impl Daemon {
             irc,
             frontend_socket,
             frontend_net,
+            frontend_websocket,
             tailnet: tailnet.is_some(),
             ca_bootstrap,
             tls,
@@ -641,6 +675,15 @@ impl Daemon {
         self.frontend_net
             .as_ref()
             .and_then(crate::frontend_socket::FrontendNet::tls_addr)
+    }
+
+    /// The front-end WebSocket's own listener's address; `None` without
+    /// `[frontend] websocket`.
+    #[must_use]
+    pub fn frontend_websocket_addr(&self) -> Option<SocketAddr> {
+        self.frontend_websocket
+            .as_ref()
+            .map(crate::frontend_socket::FrontendWebSocket::local_addr)
     }
 
     /// The plaintext store the front ends share. Its sync is the daemon's
@@ -722,7 +765,8 @@ impl Daemon {
             frontend_socket = %self.frontend_socket_path().map_or_else(|| "none".to_owned(), |p| p.display().to_string()),
             frontend_listen = %self.frontend_tcp_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_listen_tls = %self.frontend_tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
-            frontend_websocket = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
+            frontend_websocket = %self.frontend_websocket_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
+            frontend_websocket_jmap = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
             user = %self.user_uri,
             server_url = %self.server_url,
             "mimid-agent listening"
@@ -804,6 +848,9 @@ impl Daemon {
         let frontend_net = self
             .frontend_net
             .map(|net| tokio::spawn(net.serve(stop.subscribe())));
+        let serving_frontend_ws = self
+            .frontend_websocket
+            .map(|ws| tokio::spawn(ws.serve(stop.subscribe())));
         // The HTTPS endpoint, with `[jmap] listen_tls`: the same routes
         // over TLS, its handshakes in their own tasks (the `https`
         // module). `ConnectInfo` carries the peer to the guard, for the
@@ -885,6 +932,21 @@ impl Daemon {
             },
             None => Ok(()),
         };
+        let served_frontend_ws = match serving_frontend_ws {
+            Some(task) => match task.await {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(
+                        name: "agent_task_panicked",
+                        task = "front-end WebSocket listener",
+                        error = &error as &dyn std::error::Error,
+                        "a task of the daemon ended abnormally"
+                    );
+                    Ok(())
+                }
+            },
+            None => Ok(()),
+        };
         for (name, task) in [
             ("credential recheck", Some(recheck)),
             ("certificate reload", reload),
@@ -925,6 +987,7 @@ impl Daemon {
         served
             .and(served_tls)
             .and(served_ca)
+            .and(served_frontend_ws)
             .and(wrong_user.map_or(Ok(()), |error| Err(std::io::Error::other(error))))
     }
 }

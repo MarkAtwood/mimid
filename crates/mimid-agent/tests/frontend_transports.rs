@@ -1,8 +1,9 @@
 //! The front-end protocol's transports besides the default socket (beads
-//! mimid-wmdj.1.10, mimid-wmdj.1.14; decisions mimid-1wgh.273 as Mark
-//! reviewed it, mimid-1wgh.334 as Mark decided it): a configured socket
-//! path, plain TCP on loopback, TLS, and the WebSocket at
-//! `/mimid/frontend` on `[jmap] listen_tls`, each over a real daemon.
+//! mimid-wmdj.1.10, mimid-wmdj.1.14, mimid-wmdj.1.15; decisions
+//! mimid-1wgh.273 as Mark reviewed it, mimid-1wgh.334 as Mark decided and
+//! revised it, mimid-1wgh.340): a configured socket path, plain TCP on
+//! loopback, TLS, and the WebSocket at `/mimid/frontend` on its own TLS
+//! listener and on `[jmap] listen_tls`, each over a real daemon.
 //!
 //! Oracles: the protocol's messages are mimid-frontend's, whose fixtures
 //! are hand-encoded; the hello without a credential is a CBOR map written
@@ -56,8 +57,7 @@ fn tls_table() -> String {
 }
 
 /// alice's configuration with every transport on: the socket, TCP, TLS,
-/// and the WebSocket on `[jmap] listen_tls`, the one listener it is
-/// served on.
+/// and the WebSocket on its own listener and on `[jmap] listen_tls`.
 fn every_transport(server: &common::Server, dir: &Path) -> Config {
     Config::parse(&config_toml(
         server,
@@ -68,7 +68,7 @@ fn every_transport(server: &common::Server, dir: &Path) -> Config {
             "allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n\
              [jmap]\nlisten_tls = \"127.0.0.1:0\"\n\
              [frontend]\nenabled = true\nlisten = \"127.0.0.1:0\"\n\
-             listen_tls = \"127.0.0.1:0\"\nwebsocket = true\n{}",
+             listen_tls = \"127.0.0.1:0\"\nwebsocket = \"127.0.0.1:0\"\n{}",
             tls_table()
         ),
     ))
@@ -91,18 +91,15 @@ fn transports(config: &Config, alice: &Running) -> Vec<(&'static str, Transport)
                 config: tls_client_config(),
             },
         ),
-        ("wss", wss(alice, ALLOWED_ORIGIN)),
+        ("wss", wss(alice.frontend_ws.unwrap(), ALLOWED_ORIGIN)),
+        ("wss-jmap", wss(alice.https.unwrap(), ALLOWED_ORIGIN)),
     ]
 }
 
-/// The WebSocket transport to `alice`'s `[jmap] listen_tls`, sending
-/// `origin`.
-fn wss(alice: &Running, origin: &str) -> Transport {
+/// The WebSocket transport to the listener at `addr`, sending `origin`.
+fn wss(addr: SocketAddr, origin: &str) -> Transport {
     Transport::WebSocket {
-        url: format!(
-            "wss://localhost:{}{WEBSOCKET_PATH}",
-            alice.https.unwrap().port()
-        ),
+        url: format!("wss://localhost:{}{WEBSOCKET_PATH}", addr.port()),
         tls: tls_client_config(),
         origin: origin.to_owned(),
     }
@@ -125,7 +122,8 @@ async fn connect(
 }
 
 /// Oracle: the note's §4.1 conversation is the same over every
-/// transport. Each loads the mirror (the user is the agent's), answers a
+/// transport, the WebSocket on its own listener and on `[jmap]
+/// listen_tls` alike. Each loads the mirror (the user is the agent's), answers a
 /// `Ping`, and answers `*mimid help` with the same lines the socket does;
 /// one instance has one connection whatever it came over (decision
 /// mimid-1wgh.334 item 4).
@@ -256,13 +254,13 @@ async fn plain_tcp_refuses_a_non_loopback_address() {
     assert!(matches!(no_tls, Err(ConfigError::NoTls(_))), "{no_tls:?}");
 }
 
-/// Oracle: http.rs's guard, which the WebSocket shares with every path
-/// (Host), and decision mimid-1wgh.334 item 5 as Mark decided it
-/// (Origin). A Host that is no name of the listener is `421`, and an
-/// upgrade with no Origin or a disallowed one `403`, all before the
-/// upgrade; an allowed Origin reaches the hello. mimid-frontend-client
-/// sends the Origin it is given, so with a foreign one it is refused
-/// `403` too.
+/// Oracle: the Host check every path of `[jmap] listen_tls` has, and
+/// decision mimid-1wgh.334 item 5 as Mark decided it (Origin), on both
+/// mounts of the WebSocket (decision mimid-1wgh.340 item 2). A Host that
+/// is no name of the listener is `421`, and an upgrade with no Origin or
+/// a disallowed one `403`, all before the upgrade; an allowed Origin
+/// reaches the hello. mimid-frontend-client sends the Origin it is
+/// given, so with a foreign one it is refused `403` too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_websocket_requires_an_allowed_origin_and_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -270,55 +268,145 @@ async fn the_websocket_requires_an_allowed_origin_and_host() {
     let config = every_transport(&server, dir.path());
     let alice = Running::start(&config).await;
     let token = alice.token();
-    let https = alice.https.unwrap();
-    let url = format!("wss://localhost:{}{WEBSOCKET_PATH}", https.port());
 
-    let upgrade = |headers: &[(&str, &str)]| {
-        let request = request(&url, headers);
-        async move {
-            let stream: Box<dyn Io> =
-                Box::new(common::tls_connect(https, "localhost").await.unwrap());
-            handshake(request, stream).await
+    for (mount, addr) in [
+        ("own", alice.frontend_ws.unwrap()),
+        ("jmap", alice.https.unwrap()),
+    ] {
+        let url = format!("wss://localhost:{}{WEBSOCKET_PATH}", addr.port());
+        let upgrade = |headers: &[(&str, &str)]| {
+            let request = request(&url, headers);
+            async move {
+                let stream: Box<dyn Io> =
+                    Box::new(common::tls_connect(addr, "localhost").await.unwrap());
+                handshake(request, stream).await
+            }
+        };
+        for host in ["evil.example:443", "localhost:1"] {
+            assert_eq!(
+                upgrade(&[("host", host), ("origin", ALLOWED_ORIGIN)])
+                    .await
+                    .err(),
+                Some(421),
+                "{mount}: {host}"
+            );
         }
-    };
-    assert_eq!(
-        upgrade(&[("host", "evil.example:443"), ("origin", ALLOWED_ORIGIN)])
-            .await
-            .err(),
-        Some(421)
-    );
-    assert_eq!(upgrade(&[]).await.err(), Some(403), "no Origin");
-    assert_eq!(
-        upgrade(&[("origin", "http://evil.example")]).await.err(),
-        Some(403),
-        "a foreign Origin"
-    );
-    let socket = upgrade(&[("origin", ALLOWED_ORIGIN)])
-        .await
-        .expect("upgraded");
-    let mut raw = Raw::WebSocket(Box::new(socket));
-    raw.send(&hello(&token, "origin").encode()).await;
-    assert!(matches!(raw.recv().await, Some(AgentMessage::Hello(_))));
+        assert_eq!(upgrade(&[]).await.err(), Some(403), "{mount}: no Origin");
+        assert_eq!(
+            upgrade(&[("origin", "http://evil.example")]).await.err(),
+            Some(403),
+            "{mount}: a foreign Origin"
+        );
+        // The listener's address is a name of it too.
+        let by_address = format!("127.0.0.1:{}", addr.port());
+        for headers in [
+            &[("origin", ALLOWED_ORIGIN)][..],
+            &[("origin", ALLOWED_ORIGIN), ("host", &by_address)][..],
+        ] {
+            let socket = upgrade(headers).await.expect("upgraded");
+            let mut raw = Raw::WebSocket(Box::new(socket));
+            raw.send(&hello(&token, &format!("origin-{mount}")).encode())
+                .await;
+            assert!(
+                matches!(raw.recv().await, Some(AgentMessage::Hello(_))),
+                "{mount}"
+            );
+        }
 
-    let foreign = connect(wss(&alice, "http://evil.example"), "foreign", &token).await;
-    assert!(
-        matches!(
-            &foreign,
-            Err(ConnectError::WebSocket {
-                status: Some(403),
-                ..
-            })
-        ),
-        "{foreign:?}"
-    );
+        let foreign = connect(wss(addr, "http://evil.example"), "foreign", &token).await;
+        assert!(
+            matches!(
+                &foreign,
+                Err(ConnectError::WebSocket {
+                    status: Some(403),
+                    ..
+                })
+            ),
+            "{mount}: {foreign:?}"
+        );
+    }
     alice.stop().await;
 }
 
-/// Oracle: decision mimid-1wgh.334 item 7 as Mark decided it. The plain
-/// loopback HTTP listener does not serve `/mimid/frontend`: an upgrade
-/// there with an allowed Origin and the local token is `404`, as any
-/// path it does not route. `websocket` without `[jmap] listen_tls` is
-/// refused when the file is read and by `Daemon::start`.
+/// Oracle: decision mimid-1wgh.334 item 7 as Mark revised it (choice B).
+/// With `[jmap] enabled = false`, so no JMAP and no `[jmap] listen_tls`,
+/// `websocket` serves the protocol on its own TLS listener: the hello is
+/// answered, a `Ping` and `*mimid help` too. That listener serves nothing
+/// else: every other path, and another method on the path, is `404`
+/// (decision mimid-1wgh.340 item 3), whatever credential is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_websocket_has_its_own_listener_without_jmap() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let config = Config::parse(&config_toml(
+        &server,
+        ALICE,
+        dir.path(),
+        "never",
+        &format!(
+            "allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n\
+             [jmap]\nenabled = false\n\
+             [frontend]\nwebsocket = \"127.0.0.1:0\"\n{}",
+            tls_table()
+        ),
+    ))
+    .unwrap();
+    let alice = Running::start(&config).await;
+    assert!(alice.https.is_none(), "no [jmap] listen_tls");
+    let own = alice.frontend_ws.unwrap();
+    let token = alice.token();
+
+    let client = connect(wss(own, ALLOWED_ORIGIN), "own", &token)
+        .await
+        .unwrap();
+    assert_eq!(client.state().user, ALICE);
+    let ping = tokio::time::timeout(WAIT, client.request(Op::Ping))
+        .await
+        .unwrap();
+    assert!(ping.is_ok(), "{ping:?}");
+    let help = tokio::time::timeout(
+        WAIT,
+        client.request(Op::Service {
+            text: "help".to_owned(),
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert!(
+        !mimid_frontend::result::ServiceReply::from_payload(help)
+            .unwrap()
+            .lines
+            .is_empty()
+    );
+    drop(client);
+
+    let bearer = format!("Bearer {token}");
+    for (method, path) in [
+        ("GET", "/"),
+        ("GET", "/.well-known/jmap"),
+        ("GET", "/mimid/state"),
+        ("POST", "/mimid/sync"),
+        ("GET", "/mimid/frontend/x"),
+        ("POST", WEBSOCKET_PATH),
+    ] {
+        let answer = https_request(own, method, path, &[("authorization", &bearer)]).await;
+        assert!(
+            answer.starts_with("HTTP/1.1 404 "),
+            "{method} {path}: {answer}"
+        );
+    }
+    alice.stop().await;
+}
+
+/// Oracle: decision mimid-1wgh.334 item 7 as Mark decided and revised it.
+/// The plain loopback HTTP listener does not serve `/mimid/frontend`: an
+/// upgrade there with an allowed Origin and the local token is `404`, as
+/// any path it does not route. `websocket` is an address now: the
+/// boolean of before is refused when the file is read, and an address
+/// without `[tls]` is refused when the file is read and by
+/// `Daemon::start`; it needs no `[jmap] listen_tls`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_websocket_is_not_served_on_plain_http() {
     let dir = tempfile::tempdir().unwrap();
@@ -337,23 +425,61 @@ async fn the_websocket_is_not_served_on_plain_http() {
     assert_eq!(handshake(request, stream).await.err(), Some(404));
     alice.stop().await;
 
-    let refused = Config::parse(&config_toml(
-        &server,
-        ALICE,
-        dir.path(),
-        "never",
-        &format!("allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n[frontend]\nwebsocket = true\n"),
-    ));
+    let parse = |frontend: &str| {
+        Config::parse(&config_toml(
+            &server,
+            ALICE,
+            dir.path(),
+            "never",
+            &format!("allowed_origins = [\"{ALLOWED_ORIGIN}\"]\n[frontend]\n{frontend}\n"),
+        ))
+    };
+    for old in ["websocket = true", "websocket = false"] {
+        let refused = parse(old);
+        assert!(
+            matches!(refused, Err(ConfigError::Parse(_))),
+            "{old}: {refused:?}"
+        );
+    }
+    let no_tls = parse("websocket = \"127.0.0.1:0\"");
     assert!(
-        matches!(refused, Err(ConfigError::Frontend(_))),
-        "{refused:?}"
+        matches!(no_tls, Err(ConfigError::NoTls("[frontend] websocket"))),
+        "{no_tls:?}"
     );
     let mut config = common::config(&server, ALICE, dir.path(), "never");
-    config.frontend.websocket = true;
+    config.frontend.websocket = Some("127.0.0.1:0".parse().unwrap());
     match Daemon::start(&config).await {
-        Err(StartError::Config(ConfigError::Frontend(_))) => {}
+        Err(StartError::Config(ConfigError::NoTls("[frontend] websocket"))) => {}
         other => panic!("{:?}", other.map(|_| ())),
     }
+}
+
+/// The status line and headers of a raw HTTP/1.1 request over TLS to the
+/// listener at `addr`, with `headers` added, read until the agent closes.
+async fn https_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> String {
+    let mut stream = common::tls_connect(addr, "localhost").await.unwrap();
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: {ALLOWED_ORIGIN}\r\n\
+         Content-Length: 0\r\nConnection: close\r\n",
+        addr.port()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    // A peer that closes without close_notify ends the read with an
+    // error; what was read before it is the answer.
+    let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut answer))
+        .await
+        .expect("the agent answers in time");
+    String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// A WebSocket upgrade request for `url` with `headers` added.

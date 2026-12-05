@@ -107,8 +107,10 @@
 //! connection there is taken only from a process of the agent's own uid.
 //! `[frontend] listen` serves the same over plain TCP on loopback,
 //! `listen_tls` over TLS on any address, and `websocket` at
-//! `/mimid/frontend` on the `[jmap] listen_tls` listener only, each off
-//! by default (beads mimid-wmdj.1.10, mimid-wmdj.1.14). Over every transport the hello must carry a
+//! `/mimid/frontend` over TLS, on a listener of its own on any address
+//! and on the `[jmap] listen_tls` listener when that is on, each off by
+//! default (beads mimid-wmdj.1.10, mimid-wmdj.1.14, mimid-wmdj.1.15).
+//! Over every transport the hello must carry a
 //! credential, the local token or an app password, checked by the same
 //! credential table as every other listener's (decision mimid-1wgh.264).
 //! The [`frontend_socket`] module documents the checks, their order and

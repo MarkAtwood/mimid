@@ -24,9 +24,11 @@
 //!   from a browser (INVENTED, NOT FROM SPEC; decision mimid-1wgh.195;
 //!   [`post_ws_ticket`]).
 //! - `GET /mimid/frontend`, with `[frontend] websocket`: the
-//!   front-end protocol over a WebSocket (INVENTED, NOT FROM SPEC; bead
-//!   mimid-wmdj.1.10; decision mimid-1wgh.334; the `frontend_socket`
-//!   module), on the `[jmap] listen_tls` listener only.
+//!   front-end protocol over a WebSocket (INVENTED, NOT FROM SPEC; beads
+//!   mimid-wmdj.1.10, mimid-wmdj.1.15; decisions mimid-1wgh.334,
+//!   mimid-1wgh.340), of this endpoint's listeners on `[jmap] listen_tls` only. Its
+//!   route, checks and handler are `frontend_socket::websocket`'s, the
+//!   same that serve it on its own listener, and [`guard`] is not on it.
 //!
 //! With `[jmap] enabled = false` there is no JMAP account: every route but
 //! the did:webvh log and the state answer `404` with an RFC 7807 body,
@@ -99,14 +101,11 @@
 //!    loop does not slow the user's own clients for long.
 //!
 //!    The front-end WebSocket (`GET /mimid/frontend`, with
-//!    `[frontend] websocket`) asks no credential here: its hello
-//!    carries one, which `frontend_socket::admit` checks after the
-//!    upgrade, slowed per source as above. The upgrade must carry an
-//!    `Origin` in `allowed_origins`, or it is `403` before the upgrade,
-//!    one with no `Origin` too; a program sends the one it is configured
-//!    with (decision mimid-1wgh.334 item 5 as Mark decided it). The Host
-//!    check above applies to it as to every path. It is served only on
-//!    the TLS listener (item 7): on the plain one the path is not
+//!    `[frontend] websocket`) does not go through this guard: its own
+//!    checks (the same Host check, then a required `Origin` in
+//!    `allowed_origins`) are `frontend_socket::websocket`'s, and its
+//!    credential is in its hello. It is served only on the TLS listener
+//!    (decision mimid-1wgh.334 item 7): on the plain one the path is not
 //!    routed.
 //!
 //! A response to a request whose `Origin` is in the list, the `401`
@@ -326,7 +325,8 @@ const PROBLEM_CONTENT_TYPE: &str = "application/problem+json";
 const UNAUTHORIZED_BODY: &str = r#"{"type":"about:blank","title":"Unauthorized","status":401}"#;
 
 /// RFC 7807 body of a ticket upgrade refused for its `Origin`.
-const FORBIDDEN_BODY: &str = r#"{"type":"about:blank","title":"Forbidden","status":403}"#;
+pub(crate) const FORBIDDEN_BODY: &str =
+    r#"{"type":"about:blank","title":"Forbidden","status":403}"#;
 
 /// The path that mints WebSocket tickets. INVENTED, NOT FROM SPEC
 /// (decision mimid-1wgh.195): under `/mimid/`, with the agent's other
@@ -342,7 +342,7 @@ pub const WS_TICKET_PARAM: &str = "ticket";
 const WS_PATH: &str = "/jmap/ws";
 
 /// RFC 7807 body of the Host check's refusal.
-const MISDIRECTED_BODY: &str =
+pub(crate) const MISDIRECTED_BODY: &str =
     r#"{"type":"about:blank","title":"Misdirected Request","status":421}"#;
 
 /// `Access-Control-Max-Age` of a preflight answer, in seconds. INVENTED,
@@ -359,7 +359,8 @@ const IMMUTABLE: &str = "private, immutable, max-age=31536000";
 const OCTET_STREAM: &str = "application/octet-stream";
 
 /// RFC 7807 body of a refusal for an unknown account or blob.
-const NOT_FOUND_BODY: &str = r#"{"type":"about:blank","title":"Not Found","status":404}"#;
+pub(crate) const NOT_FOUND_BODY: &str =
+    r#"{"type":"about:blank","title":"Not Found","status":404}"#;
 
 /// What the routes share.
 pub(crate) struct Endpoint {
@@ -390,10 +391,10 @@ pub(crate) struct Endpoint {
     /// this listener's port besides the loopback ones; empty on the plain
     /// loopback listener (docs/design/frontend-auth.md §5.3).
     pub(crate) names: Vec<String>,
-    /// The front-end protocol's shared state, with `[frontend]
-    /// websocket` and on the `[jmap] listen_tls` listener only:
-    /// `/mimid/frontend` is served only then.
-    pub(crate) frontend: Option<Arc<crate::frontend_socket::Shared>>,
+    /// The front-end WebSocket's mount, with `[frontend] websocket` and
+    /// on the `[jmap] listen_tls` listener only: `/mimid/frontend` is
+    /// served only then.
+    pub(crate) frontend: Option<Arc<crate::frontend_socket::WebSocketMount>>,
 }
 
 /// The JMAP Chat front end's part of the endpoint.
@@ -750,13 +751,7 @@ pub(crate) fn session(
 
 /// The endpoint's routes.
 pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
-    let mut router = Router::new();
-    if endpoint.frontend.is_some() {
-        // Bead mimid-wmdj.1.10: the front-end protocol over a
-        // WebSocket. Its credential is in its hello (guard).
-        router = router.route(crate::frontend_socket::WEBSOCKET_PATH, get(get_frontend));
-    }
-    let router = router
+    let router = Router::new()
         .route("/.well-known/jmap", get(get_session))
         .route("/jmap/api", post(post_api))
         .route("/jmap/eventsource", get(get_eventsource))
@@ -791,6 +786,14 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
         .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
         .with_state(Arc::clone(&endpoint));
+    // Beads mimid-wmdj.1.10, mimid-wmdj.1.15: the front-end protocol over
+    // a WebSocket, merged after the guard's layer, so its own checks
+    // (frontend_socket::websocket) are the ones on it, as on its own
+    // listener.
+    let router = match &endpoint.frontend {
+        Some(mount) => router.merge(crate::frontend_socket::websocket_router(Arc::clone(mount))),
+        None => router,
+    };
     match &endpoint.local_ca {
         // docs/design/frontend-auth.md §6.6: the CA setup page, on every
         // listener of this endpoint, so it can be fetched over the HTTPS
@@ -833,31 +836,13 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
     let ca = request.method() == Method::GET
         && endpoint.local_ca.is_some()
         && request.uri().path().starts_with(crate::local_ca::CA_PATH);
-    // The front-end WebSocket's credential is in its hello, which
-    // `frontend_socket::admit` checks (decision mimid-1wgh.334 item 5
-    // as Mark decided it). The upgrade must carry an allowed Origin,
-    // and one with none is refused too; refused before the upgrade, so
-    // it cannot try a credential at all.
-    let frontend = request.method() == Method::GET
-        && endpoint.frontend.is_some()
-        && request.uri().path() == crate::frontend_socket::WEBSOCKET_PATH;
-    if frontend && origin.is_none() {
-        tracing::debug!("front-end WebSocket refused: Origin is not allowed");
-        let mut response = problem_response(StatusCode::FORBIDDEN, FORBIDDEN_BODY);
-        if !endpoint.allowed_origins.is_empty() {
-            response
-                .headers_mut()
-                .append(header::VARY, HeaderValue::from_static("Origin"));
-        }
-        return response;
-    }
     // The peer, with `into_make_service_with_connect_info`, for the
     // per-source slowdown and the logs (docs/design/frontend-auth.md §7).
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(peer)| *peer);
-    let presented = if link || ca || frontend {
+    let presented = if link || ca {
         None
     } else {
         credential(request.headers()).or_else(|| ws_ticket(&request))
@@ -885,7 +870,7 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
         login_succeeded(&endpoint, login, presented.as_ref(), peer);
     }
     let mut request = request;
-    let authorized = link || ca || frontend || login.is_some();
+    let authorized = link || ca || login.is_some();
     if let Some(login) = login {
         request.extensions_mut().insert(login);
     }
@@ -894,7 +879,7 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
     } else {
         // §7.1: the refusal is the protocol's normal one, after the
         // source's delay; never a silent drop.
-        if !link && !ca && !frontend {
+        if !link && !ca {
             login_failed(&endpoint, presented.as_ref(), peer).await;
         }
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
@@ -922,7 +907,7 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
 }
 
 /// A response with RFC 7807 body `body`.
-fn problem_response(status: StatusCode, body: &'static str) -> Response {
+pub(crate) fn problem_response(status: StatusCode, body: &'static str) -> Response {
     (
         status,
         [(
@@ -959,7 +944,7 @@ fn preflight(origin: HeaderValue) -> Response {
 }
 
 /// The request's one `Origin` header, if it is exactly one of `allowed`.
-fn allowed_origin(headers: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> {
+pub(crate) fn allowed_origin(headers: &HeaderMap, allowed: &[String]) -> Option<HeaderValue> {
     let mut values = headers.get_all(header::ORIGIN).iter();
     let value = values.next()?;
     if values.next().is_some() {
@@ -980,7 +965,12 @@ fn allowed_origin(headers: &HeaderMap, allowed: &[String]) -> Option<HeaderValue
 /// This is the DNS-rebinding check, and `names` does not weaken it: they
 /// are the names the listener's certificate covers, and a rebinding page
 /// cannot present one.
-fn host_allowed(headers: &HeaderMap, uri: &axum::http::Uri, port: u16, names: &[String]) -> bool {
+pub(crate) fn host_allowed(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    port: u16,
+    names: &[String],
+) -> bool {
     let mut values = headers.get_all(header::HOST).iter();
     let host = match (values.next(), values.next()) {
         (Some(value), None) => match value.to_str() {
@@ -1743,37 +1733,6 @@ async fn get_websocket(
         .max_message_size(MAX_SIZE_REQUEST)
         .max_frame_size(MAX_SIZE_REQUEST)
         .on_upgrade(move |socket| websocket(chat, credentials, state, socket))
-}
-
-/// `GET /mimid/frontend`: the front-end protocol over a WebSocket (bead
-/// mimid-wmdj.1.10; decision mimid-1wgh.334 items 5 to 7), on the TLS
-/// listener only. [`guard`] has checked the Host and the Origin; the hello's credential is
-/// checked by `frontend_socket::admit`, like every transport's. A
-/// message is at most a frame's body, [`mimid_frontend::MAX_FRAME_LEN`].
-async fn get_frontend(
-    State(endpoint): State<Arc<Endpoint>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    upgrade: axum::extract::WebSocketUpgrade,
-) -> Response {
-    use futures_util::StreamExt;
-
-    let Some(shared) = endpoint.frontend.clone() else {
-        return problem_response(StatusCode::NOT_FOUND, NOT_FOUND_BODY);
-    };
-    let stop = endpoint.stop.clone();
-    upgrade
-        .max_message_size(mimid_frontend::MAX_FRAME_LEN)
-        .max_frame_size(mimid_frontend::MAX_FRAME_LEN)
-        .on_upgrade(move |socket| {
-            let (sink, stream) = socket.split();
-            crate::frontend_socket::admit(
-                crate::frontend_socket::Input::WebSocket(stream),
-                crate::frontend_socket::Output::WebSocket(sink),
-                crate::frontend_socket::Peer::WebSocket(peer),
-                shared,
-                stop,
-            )
-        })
 }
 
 /// One JMAP WebSocket connection: the dispatcher behind

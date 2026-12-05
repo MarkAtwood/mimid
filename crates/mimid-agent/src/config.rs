@@ -46,7 +46,7 @@
 //! path = "/run/user/1000/mimid/fe.sock"   # optional; default <state_dir>/frontend.sock
 //! listen = "127.0.0.1:8486"               # optional plain TCP; loopback only
 //! listen_tls = "100.64.1.2:8487"          # optional TLS; needs [tls]
-//! websocket = true                        # optional; /mimid/frontend on [jmap] listen_tls
+//! websocket = "100.64.1.2:8488"           # optional; /mimid/frontend over TLS; needs [tls]
 //!
 //! [telemetry]                             # optional; nothing is exported without it
 //! endpoint = "http://127.0.0.1:4318"      # the collector's OTLP/HTTP base URL
@@ -233,11 +233,14 @@
 //! - `listen_tls` serves it over TLS on any address, with the `[tls]`
 //!   certificate, which it needs. A public address gets a WARN at start
 //!   (decision A9).
-//! - `websocket` serves it at `/mimid/frontend` on `[jmap] listen_tls`,
-//!   which it needs, and never on the plain HTTP listener: one frame
-//!   body to a binary message, after the Host check every path there
-//!   has, and only with an `Origin` in `allowed_origins` (decision
-//!   mimid-1wgh.334 as Mark decided it).
+//! - `websocket` serves it at `/mimid/frontend` on a TLS listener of its
+//!   own, on any address, with the `[tls]` certificate, which it needs;
+//!   that listener serves nothing else. With `[jmap] listen_tls` the
+//!   path is served there too, and never on the plain HTTP listener:
+//!   one frame body to a binary message, after a Host check, and only
+//!   with an `Origin` in `allowed_origins` (decision mimid-1wgh.334 as
+//!   Mark decided and revised it; decision mimid-1wgh.340). A public
+//!   address gets a WARN at start.
 //!
 //! Over TCP, TLS and the WebSocket the hello's credential is the only
 //! gate: there is no peer uid to check (decision mimid-1wgh.273, as Mark
@@ -557,18 +560,23 @@ pub struct FrontendSetting {
     /// `None`, the default, for none.
     #[serde(default)]
     pub listen_tls: Option<SocketAddr>,
-    /// Whether the `[jmap] listen_tls` listener serves the protocol over
-    /// a WebSocket at `/mimid/frontend`; false by default. Needs `[jmap]
-    /// listen_tls`: the plain HTTP listener never serves it.
+    /// A TLS listener on any address, with the `[tls]` certificate,
+    /// serving the protocol over a WebSocket at `/mimid/frontend` and
+    /// nothing else; `None`, the default, for none. With it the `[jmap]
+    /// listen_tls` listener serves the path too; the plain HTTP listener
+    /// never does (decision mimid-1wgh.334 item 7 as Mark revised it).
     #[serde(default)]
-    pub websocket: bool,
+    pub websocket: Option<SocketAddr>,
 }
 
 impl FrontendSetting {
     /// Whether any transport is on.
     #[must_use]
     pub fn serves(&self) -> bool {
-        self.enabled || self.listen.is_some() || self.listen_tls.is_some() || self.websocket
+        self.enabled
+            || self.listen.is_some()
+            || self.listen_tls.is_some()
+            || self.websocket.is_some()
     }
 
     /// The Unix socket's path for an agent whose state directory is
@@ -580,9 +588,8 @@ impl FrontendSetting {
             .unwrap_or_else(|| state_dir.join(mimid_frontend::flow::SOCKET_NAME))
     }
 
-    /// Checks what serde cannot; `jmap_tls` is whether the agent has
-    /// `[jmap] listen_tls`, and `tls` whether it has `[tls]`.
-    fn check(&self, jmap_tls: bool, tls: bool) -> Result<(), ConfigError> {
+    /// Checks what serde cannot; `tls` is whether the agent has `[tls]`.
+    fn check(&self, tls: bool) -> Result<(), ConfigError> {
         if let Some(path) = &self.path {
             if !self.enabled {
                 return Err(ConfigError::Frontend(
@@ -601,10 +608,8 @@ impl FrontendSetting {
         if self.listen_tls.is_some() && !tls {
             return Err(ConfigError::NoTls("[frontend] listen_tls"));
         }
-        if self.websocket && !jmap_tls {
-            return Err(ConfigError::Frontend(
-                "[frontend] websocket needs [jmap] listen_tls, the only listener it is served on",
-            ));
+        if self.websocket.is_some() && !tls {
+            return Err(ConfigError::NoTls("[frontend] websocket"));
         }
         Ok(())
     }
@@ -974,8 +979,7 @@ impl Config {
         } else if !self.jmap.enabled && !self.frontend.serves() {
             return Err(ConfigError::NothingServed);
         }
-        self.frontend
-            .check(self.jmap.listen_tls.is_some(), self.tls.is_some())?;
+        self.frontend.check(self.tls.is_some())?;
         if let Some(tls) = &self.tls {
             tls.check().map_err(ConfigError::Tls)?;
         }
@@ -1546,9 +1550,9 @@ mod tests {
     }
 
     /// `[frontend]`'s checks (decision mimid-1wgh.334): plain TCP on
-    /// loopback only, TLS only with `[tls]`, the WebSocket only with
-    /// `[jmap] listen_tls` (never the plain HTTP listener alone), and a
-    /// path only absolute and with `enabled`.
+    /// loopback only, TLS and the WebSocket only with `[tls]` (the
+    /// WebSocket an address, with JMAP off too), and a path only
+    /// absolute and with `enabled`.
     #[test]
     fn frontend_settings_are_checked() {
         let base = config_with_listen("127.0.0.1:0");
@@ -1575,18 +1579,28 @@ mod tests {
                 "{table}"
             );
         }
-        // The plain loopback HTTP listener alone is not enough.
+        // The WebSocket is TLS only, on a listener of its own: it needs
+        // [tls] and not [jmap] listen_tls (decision mimid-1wgh.334 item
+        // 7 as Mark revised it).
         assert!(matches!(
-            parse("websocket = true"),
-            Err(ConfigError::Frontend(_))
+            parse("websocket = \"0.0.0.0:8488\""),
+            Err(ConfigError::NoTls("[frontend] websocket"))
         ));
+        // The boolean of before is no address: a clean break, no alias.
+        for old in ["websocket = true", "websocket = false"] {
+            assert!(matches!(parse(old), Err(ConfigError::Parse(_))), "{old}");
+        }
         let tls = "[tls]\nsource = \"files\"\nnames = [\"a.example\"]\n\
                    [tls.files]\ncert = \"/x/cert.pem\"\nkey = \"/x/key.pem\"\n";
-        let over_tls = Config::parse(&format!(
-            "{base}\n[jmap]\nlisten_tls = \"127.0.0.1:0\"\n{tls}[frontend]\nwebsocket = true\n"
+        let own = Config::parse(&format!(
+            "{base}\n[jmap]\nenabled = false\n{tls}[frontend]\nwebsocket = \"0.0.0.0:8488\"\n"
         ))
         .unwrap();
-        assert!(over_tls.frontend.websocket && over_tls.frontend.serves());
+        assert_eq!(
+            own.frontend.websocket,
+            Some("0.0.0.0:8488".parse().unwrap())
+        );
+        assert!(own.frontend.serves());
     }
 
     /// Decision mimid-1wgh.92: `[irc] listen` takes any address, the

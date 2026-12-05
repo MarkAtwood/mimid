@@ -2,9 +2,10 @@
 //! front-end protocol's network transports (bead mimid-wmdj.1.10): a
 //! daemon's whole `tracing` output, at TRACE for the agent crates and the
 //! client, through hellos with the local token, an app password and a
-//! wrong secret over plain TCP, TLS and the WebSocket, and a `Login`
-//! right and wrong over each, holds none of those secrets, and has the
-//! listeners' start and each transport's failed hello.
+//! wrong secret over plain TCP, TLS and the WebSocket (on its own
+//! listener and on `[jmap] listen_tls`; bead mimid-wmdj.1.15), and a
+//! `Login` right and wrong over each, holds none of those secrets, and
+//! has the listeners' start and each transport's failed hello.
 //!
 //! Its own test binary, because it installs the process's subscriber.
 
@@ -63,7 +64,7 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
             "allowed_origins = [\"https://fe.example\"]\n\
              [jmap]\nlisten_tls = \"127.0.0.1:0\"\n\
              [frontend]\nlisten = \"127.0.0.1:0\"\nlisten_tls = \"127.0.0.1:0\"\n\
-             websocket = true\n\
+             websocket = \"127.0.0.1:0\"\n\
              [tls]\nsource = \"files\"\nnames = [\"localhost\"]\n\
              [tls.files]\ncert = \"{}\"\nkey = \"{}\"\n",
             fixture("server.pem").display(),
@@ -83,6 +84,14 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
             address: format!("localhost:{}", alice.frontend_tls.unwrap().port()),
             server_name: "localhost".try_into().unwrap(),
             config: tls_client_config(),
+        },
+        Transport::WebSocket {
+            url: format!(
+                "wss://localhost:{}{WEBSOCKET_PATH}",
+                alice.frontend_ws.unwrap().port()
+            ),
+            tls: tls_client_config(),
+            origin: "https://fe.example".to_owned(),
         },
         Transport::WebSocket {
             url: format!(
@@ -127,7 +136,11 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
         log.contains("the front-end TCP listeners are listening"),
         "{log}"
     );
-    for transport in ["frontend-tcp", "frontend-tls", "frontend-websocket"] {
+    assert!(
+        log.contains("the front-end WebSocket listener is listening"),
+        "{log}"
+    );
+    for transport in ["frontend-tcp", "frontend-tls"] {
         assert!(
             log.lines().any(
                 |line| line.contains("a front end's hello credential failed")
@@ -136,6 +149,18 @@ async fn no_secret_of_the_network_transports_reaches_the_log() {
             "no failed hello logged for {transport}: {log}"
         );
     }
+    // One failed hello on each WebSocket mount.
+    let websocket = log
+        .lines()
+        .filter(|line| {
+            line.contains("a front end's hello credential failed")
+                && line.contains("frontend-websocket")
+        })
+        .count();
+    assert!(
+        websocket >= 2,
+        "{websocket} WebSocket hello failures logged: {log}"
+    );
     assert!(!log.contains(&token), "the local token is in the log");
     for secret in [&password, &wrong] {
         assert!(

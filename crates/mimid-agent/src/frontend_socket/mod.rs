@@ -1,5 +1,6 @@
 //! The front-end protocol's transports (docs/design/agent-frontend-protocol.md
-//! §4; decision mimid-1wgh.173; beads mimid-wmdj.1.3, mimid-wmdj.1.10):
+//! §4; decision mimid-1wgh.173; beads mimid-wmdj.1.3, mimid-wmdj.1.10,
+//! mimid-wmdj.1.15):
 //! the agent's side of the protocol between it and a front end that runs
 //! as its own program, under `[frontend]`, every transport off by
 //! default:
@@ -8,9 +9,9 @@
 //!   `path` ([`FrontendSocket`]);
 //! - `listen`: plain TCP on loopback, and `listen_tls`: TLS on any
 //!   address with the agent's `[tls]` certificate ([`FrontendNet`]);
-//! - `websocket`: a WebSocket at [`WEBSOCKET_PATH`] on the agent's
-//!   `[jmap] listen_tls` listener only, served by the `http` module, which hands the upgraded
-//!   connection here.
+//! - `websocket`: a WebSocket at [`WEBSOCKET_PATH`], over TLS only, on a
+//!   listener of its own on any address and, when that is on, on the
+//!   agent's `[jmap] listen_tls` listener (the `websocket` module).
 //!
 //! The messages and their codec are mimid-frontend's; this module binds
 //! the listeners, admits connections and answers them from the daemon's
@@ -61,8 +62,8 @@
 //!    the agent's ([`peer_allowed`]); otherwise the connection is closed
 //!    unanswered. TCP, TLS and the WebSocket have no uid: the hello's
 //!    credential is their only gate (decision mimid-1wgh.273, as Mark
-//!    reviewed it), and a WebSocket has passed the HTTP endpoint's Host
-//!    and Origin checks before its upgrade;
+//!    reviewed it), and a WebSocket has passed the Host and Origin
+//!    checks of the `websocket` module before its upgrade;
 //! 2. at most [`flow::MAX_CONNECTIONS`] connections are open at once,
 //!    over all transports together; one past it is answered
 //!    `rateLimited` and closed;
@@ -125,6 +126,7 @@
 mod connection;
 mod net;
 mod request;
+mod websocket;
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -140,6 +142,7 @@ use tokio::task::JoinSet;
 
 pub(crate) use connection::{Input, Output, Peer, admit};
 pub use net::FrontendNet;
+pub(crate) use websocket::{FrontendWebSocket, WebSocketMount, websocket_router};
 
 use crate::http::stopped;
 use crate::tailnet::Tailnet;
@@ -167,9 +170,10 @@ pub const TEMP_NAME: &str = "frontend.tmp";
 /// INVENTED, NOT FROM SPEC (decision mimid-1wgh.334 item 2).
 pub const TEMP_EXTENSION: &str = "tmp";
 
-/// The path the WebSocket transport is served at on the agent's
-/// `[jmap] listen_tls` listener. INVENTED, NOT FROM SPEC (decision mimid-1wgh.273, Mark's
-/// review): under `/mimid/`, with the agent's other routes of its own.
+/// The path the WebSocket transport is served at, on its own listener
+/// and on the agent's `[jmap] listen_tls` listener. INVENTED, NOT FROM
+/// SPEC (decision mimid-1wgh.273, Mark's review): under `/mimid/`, with
+/// the agent's other routes of its own.
 pub const WEBSOCKET_PATH: &str = "/mimid/frontend";
 
 /// The source the per-source limiter counts a failed hello credential
@@ -261,7 +265,7 @@ pub enum SocketError {
         #[source]
         source: std::io::Error,
     },
-    /// A TCP or TLS listener could not be bound.
+    /// A TCP, TLS or WebSocket listener could not be bound.
     #[error("cannot bind the front-end listener {addr}")]
     Bind {
         /// The configured address.

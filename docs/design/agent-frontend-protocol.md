@@ -221,16 +221,21 @@ mimid-wmdj.1.10; decision mimid-1wgh.334 has the readings):
 - **TLS**, `[frontend] listen_tls`, on any address, with the
   certificate of the agent's `[tls]`, as its other TLS listeners. A
   front end on another machine, or on Windows, uses this one.
-- **A WebSocket** at `/mimid/frontend` on the agent's `[jmap]
-  listen_tls`, `[frontend] websocket`; never on the plain loopback
-  HTTP listener, and `websocket` without `[jmap] listen_tls` is a
-  configuration error. One binary message holds one frame's body,
-  without its length (§4.1). The upgrade passes the endpoint's Host
-  check like every path there, and must carry an `Origin` in
-  `allowed_origins`, or it is `403` before the upgrade, one without an
-  `Origin` too: a program front end sends a listed one (decision
-  mimid-1wgh.334 items 5 and 7, as Mark decided them). The HTTP
-  credential is not asked for on this path.
+- **A WebSocket** at `/mimid/frontend`, over TLS only:
+  `[frontend] websocket` names a TLS listener of its own, on any
+  address, with the `[tls]` certificate, which it needs; it serves that
+  path and nothing else (every other path is `404`), so it works with
+  `[jmap]` off. With `[jmap] listen_tls` on, the path is served there
+  too, by the same handler; never on the plain loopback HTTP listener
+  (bead mimid-wmdj.1.15; decision mimid-1wgh.334 item 7 as Mark
+  revised it; decision mimid-1wgh.340). One binary message holds one
+  frame's body, without its length (§4.1). The upgrade passes the Host
+  check of `[jmap] listen_tls` (a loopback name, a `[tls] names` entry
+  or the listener's address, at its port), and must carry an `Origin`
+  in `allowed_origins`, or it is `403` before the upgrade, one without
+  an `Origin` too: a program front end sends a listed one (decision
+  mimid-1wgh.334 item 5, as Mark decided it). The HTTP credential is
+  not asked for on this path.
 
 Over all three the hello's credential is the only gate: there is no
 peer uid. The conversation, the limits and the checks after the
@@ -590,9 +595,11 @@ removed when the daemon stops, if the path still names it.
 
 `[frontend] listen` binds plain TCP and is refused off loopback;
 `listen_tls` binds TLS, its handshakes as the HTTPS listener's
-(`crate::https`); `websocket` adds `/mimid/frontend` to the `[jmap]
-listen_tls` endpoint, and to no other. Every transport shares one connection limit and one set of
-instance names (decision mimid-1wgh.334 item 4).
+(`crate::https`); `websocket` binds the WebSocket's own TLS listener,
+its handshakes the same way, and adds `/mimid/frontend` to the `[jmap]
+listen_tls` endpoint when there is one, and to no other
+(`frontend_socket::websocket`). Every transport shares one connection
+limit and one set of instance names (decision mimid-1wgh.334 item 4).
 
 **Accept**, in this order, all in one place
 (`frontend_socket::connection::admit`):
@@ -600,8 +607,8 @@ instance names (decision mimid-1wgh.334 item 4).
 1. on the Unix socket, the peer's uid from the kernel (`SO_PEERCRED`)
    equals the agent's, which is the owner of the socket it made;
    otherwise the connection is closed unanswered. TCP, TLS and the
-   WebSocket have no uid (a WebSocket has passed the endpoint's Host
-   and Origin checks before its upgrade);
+   WebSocket have no uid (a WebSocket has passed the Host and Origin
+   checks before its upgrade);
 2. at most `MAX_CONNECTIONS` (8) are open; one more is answered
    `rateLimited` and closed;
 3. the first frame is `FrontEndHello`, within `HELLO_TIMEOUT` (10 s);
