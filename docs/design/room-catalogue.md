@@ -516,7 +516,9 @@ previews ("a desirable feature, but a potential privacy concern").
 4. **One at a time.** A look-up names one room. No `LIST` fetches.
 5. **The user is told before the first look-up** what it reveals, once
    per front-end connection (IRC: a NOTICE; JMAP: the system Chat's
-   answer).
+   answer). The system Chat has no connection: there it is once per
+   system Chat for each run of the agent (decision mimid-1wgh.344
+   item 5).
 
 **As built** (plan step 5, bead mimid-7n7n.41.5): `Store::lookup_room(uri,
 again)` (mimid-agent-store `catalogue::lookup`) applies rules 3 and 4
@@ -798,6 +800,21 @@ end-to-end encryption and for an end-to-end system that is not MIMI:
 runs for both front ends: `catalogue`, `lookup`, `join`, `forget-room`,
 `create` and `access` (§6.1) are marked "yes" for the system Chat. No
 new JMAP object, so no write to crate-jmap or jmap-chat-spec.
+
+**As built** (plan step 10, bead mimid-7n7n.41.10; decision
+mimid-1wgh.344): each command is a Message the owner writes in the
+system Chat, answered by one notice there and sent nowhere. A `<room>`
+is a room URI, the id of the room's Chat (the room record's key), or
+the number the last `catalogue` listing printed; a `#channel` names
+nothing here. An answer names a room by its URI and, quoted as peer
+text, what it is called: the room record's name for a room the user
+has a Chat for, else the catalogue's best name (§6.1 "Names"). A line
+to type back names it by URI. `create`'s name is free text: every word
+before the trailing flag words, as typed. The numbers and whether the
+look-up warning was said are kept in the JMAP front end's memory per
+system Chat, shared by every client of the account, since the listing
+is one notice they all read; a restart or a new system Chat starts
+without them. The help lists the six commands, `create` in this form.
 
 **The access property** (Mark, Q7, asked for "a JMAP property"). A
 Chat property for `discoverable` and open join needs a name in a
@@ -1277,6 +1294,7 @@ mimid-1wgh.342 (open).
 | 28 | The `Requested` sighting (§3.5): number 6; made only for a room the catalogue does not hold, and only when its look-up returns the room's details (recorded with the details row) or its join succeeds; a refusal or failure keeps nothing; no schema version change (the `kind` column has no constraint); a full catalogue of joined rooms answers `NotCatalogued` | as stated | mimid-1wgh.338 (closed, item 3 changed by Mark; beads mimid-7n7n.41.17, mimid-7n7n.41.18) |
 | 29 | The join from the catalogue (§5.3): a participant joins as its own client; a closed role 0 is refused before the Commit; a URI the catalogue does not hold is recorded `Requested` and a full catalogue does not stop the join; a join is not a look-up | as stated | mimid-1wgh.339 (closed, item 3 adjusted: recorded only if the join succeeds, bead mimid-7n7n.41.18) |
 | 30 | `HostOptions::open_join` with the caller's own `roles` (§7.1) | reading (c), as row 23 opens a room: `canOpenJoin` added to the caller's role 0 when it has an entry from 0 to a non-zero role, which is the joiner's role; otherwise refused naming the missing entry; mimid's default roles carry `(0 → [2])` built in | mimid-1wgh.341 (Mark, 2026-12-05; bead mimid-7n7n.41.19) |
+| 31 | The catalogue's commands in the JMAP system Chat (§6.2): a `<room>` is a room URI, a Chat id or a number; rooms named by URI and quoted name; `create`'s name is free text before the trailing flags; numbers and the look-up warning kept per system Chat for the agent's run | as stated | mimid-1wgh.344 (open; bead mimid-7n7n.41.10) |
 
 The jmap-chat `ChatListing` proposal (§6.2), a row of the first draft,
 is no longer a decision here: it is bead mimid-1wgh.302 (Mark, Q5).

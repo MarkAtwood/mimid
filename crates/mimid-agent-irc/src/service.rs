@@ -50,7 +50,7 @@ use mimid_agent_store::action::{ActionError, Outcome};
 use mimid_agent_store::api::{AGENT_DOWN, BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
-use mimid_agent_store::service::{self, Caller, Command, Dialect};
+use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName};
 
 /// The help text, one NOTICE a line, and the lines the `HELP` verb
 /// returns as 705s (`crate::command`): one source, so the two paths
@@ -61,6 +61,8 @@ pub(crate) use mimid_agent_store::service::HELP;
 const DIALECT: Dialect = Dialect {
     user: "nick, user URI or name@domain",
     short: "nick",
+    room: IRC_ROOM,
+    room_name: RoomName::Channel,
 };
 
 /// How long a link from `link` is good for: long enough to switch to a

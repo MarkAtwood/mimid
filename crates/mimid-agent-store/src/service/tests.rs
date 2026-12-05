@@ -8,6 +8,8 @@ use super::*;
 const IRC: Dialect = Dialect {
     user: "nick, user URI or name@domain",
     short: "nick",
+    room: IRC_ROOM,
+    room_name: RoomName::Channel,
 };
 
 #[test]
@@ -208,6 +210,13 @@ fn the_system_chat_help_lists_what_it_takes() {
         "  verify <user> code",
         "  password revoke",
         "  whoami",
+        "  catalogue [<text>]",
+        "                numbered: links in messages",
+        "  lookup <room> [again]",
+        "  join <room>",
+        "  forget-room <room>",
+        "  access <room>",
+        "                change whether a room you are in",
     ] {
         assert!(text.contains(taken), "{taken}: {text}");
     }
@@ -215,6 +224,16 @@ fn the_system_chat_help_lists_what_it_takes() {
         text.contains("                did:webvh DID, the comparison code"),
         "a continuation line stays with its command: {text}"
     );
+    // create in the system Chat's form (decision mimid-1wgh.344), once.
+    let at = help
+        .iter()
+        .position(|l| l.trim_start().starts_with("create"))
+        .unwrap();
+    assert_eq!(
+        help[at..at + SYSTEM_CHAT_CREATE_HELP.len()],
+        *SYSTEM_CHAT_CREATE_HELP
+    );
+    assert_eq!(text.matches("  create").count(), 1, "{text}");
     for gone in [
         "  burn",
         "  tailnet",
@@ -223,9 +242,70 @@ fn the_system_chat_help_lists_what_it_takes() {
         "  password add",
         "JOIN",
         "nick",
+        "#",
+        "find, join, or both (public)\n",
     ] {
         assert!(!text.contains(gone), "{gone}: {text}");
     }
+}
+
+/// Decision mimid-1wgh.344 items 1 and 3: with a free-text name, `create`
+/// takes every word before the trailing flags as the name, as typed, and
+/// at least one word; the usage lines say what a room is in the dialect.
+#[test]
+fn a_free_text_name_is_every_word_before_the_flags() {
+    const TEXT: Dialect = Dialect {
+        user: "user URI or name@domain",
+        short: "user",
+        room: "a room URI or a Chat id",
+        room_name: RoomName::Text,
+    };
+    let create = |name, discoverable, open_join| Command::Create {
+        name,
+        access: RoomAccess {
+            discoverable,
+            open_join,
+        },
+    };
+    assert_eq!(
+        parse("create Book  club public", &TEXT),
+        create("Book  club", true, true)
+    );
+    assert_eq!(
+        parse(" CREATE  #quiet\tplace  ", &TEXT),
+        create("#quiet\tplace", false, false)
+    );
+    assert_eq!(
+        parse("create open house Open DISCOVERABLE", &TEXT),
+        create("open house", true, true),
+        "a flag word inside the name stays in it"
+    );
+    assert_eq!(parse("create open", &TEXT), create("open", false, false));
+    assert_eq!(
+        parse("create a\u{202e}b\u{200b} discoverable", &TEXT),
+        create("a\u{202e}b\u{200b}", true, false)
+    );
+    for usage in [
+        "create",
+        "create   ",
+        "create x discoverable private",
+        "create x public invite",
+    ] {
+        assert_eq!(
+            parse(usage, &TEXT),
+            Command::Usage(create_usage(&TEXT)),
+            "{usage}"
+        );
+    }
+    assert!(create_usage(&TEXT).starts_with("usage: create <name> "));
+    assert_eq!(
+        lookup_usage(&TEXT),
+        "usage: lookup <room> [again]; a room is a room URI or a Chat id"
+    );
+    assert_eq!(
+        parse("join", &TEXT),
+        Command::Usage("usage: join <room>; a room is a room URI or a Chat id".to_owned())
+    );
 }
 
 /// Oracle: decisions mimid-1wgh.319 and mimid-1wgh.328, the words of
@@ -255,7 +335,7 @@ fn the_catalogue_commands_parse() {
     for usage in ["lookup", "lookup #c now", "lookup #c again again"] {
         assert_eq!(
             parse(usage, &IRC),
-            Command::Usage(LOOKUP_USAGE.to_owned()),
+            Command::Usage(lookup_usage(&IRC)),
             "{usage}"
         );
     }
@@ -263,15 +343,12 @@ fn the_catalogue_commands_parse() {
         parse("join mimi://a.example/r/x", &IRC),
         Command::Join("mimi://a.example/r/x")
     );
-    assert_eq!(parse("join", &IRC), Command::Usage(JOIN_USAGE.to_owned()));
-    assert_eq!(
-        parse("join #a #b", &IRC),
-        Command::Usage(JOIN_USAGE.to_owned())
-    );
+    assert_eq!(parse("join", &IRC), Command::Usage(join_usage(&IRC)));
+    assert_eq!(parse("join #a #b", &IRC), Command::Usage(join_usage(&IRC)));
     assert_eq!(parse("forget-room 2", &IRC), Command::ForgetRoom("2"));
     assert_eq!(
         parse("forget-room", &IRC),
-        Command::Usage(FORGET_ROOM_USAGE.to_owned())
+        Command::Usage(forget_room_usage(&IRC))
     );
     let both = RoomAccess {
         discoverable: true,
@@ -307,7 +384,7 @@ fn the_catalogue_commands_parse() {
     ] {
         assert_eq!(
             parse(usage, &IRC),
-            Command::Usage(CREATE_USAGE.to_owned()),
+            Command::Usage(create_usage(&IRC)),
             "{usage}"
         );
     }

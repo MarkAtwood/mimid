@@ -121,6 +121,9 @@ pub struct AgentChat {
     /// revoke` act on ([`AgentChat::with_credentials`]; bead
     /// mimid-7n7n.31).
     pub(crate) credentials: Option<Arc<mimid_agent_store::credentials::Credentials>>,
+    /// What the system Chat keeps between requests for the catalogue's
+    /// commands (crate::command; decision mimid-1wgh.344).
+    pub(crate) catalogue_memory: Arc<std::sync::Mutex<crate::command::CatalogueMemory>>,
 }
 
 impl std::fmt::Debug for AgentChat {
@@ -193,6 +196,7 @@ impl AgentChat {
             options,
             push: None,
             credentials: None,
+            catalogue_memory: Arc::default(),
         }
     }
 
@@ -817,6 +821,8 @@ impl AgentChat {
         let lines = crate::command::answer(
             Arc::clone(&self.store),
             self.credentials.clone(),
+            Arc::clone(&self.catalogue_memory),
+            message.chat_id.as_ref(),
             &message.body,
         )
         .await;
