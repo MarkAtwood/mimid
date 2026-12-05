@@ -2875,30 +2875,10 @@ async fn burn_and_expire_from_irc() {
     alice.stop().await;
 }
 
-/// How many `LUSERS` round trips a count is given to rise or fall. A
-/// connection's place in the registry and under the limiter's caps is
-/// taken out when its task ends, which no line of another connection can
-/// be ordered against; each round trip is a full one through the same
-/// front end, so the daemon is demonstrably serving across all of them.
-const LUSERS_ROUND_TRIPS: usize = 200;
-
 /// `LUSERS` on `irc`, and the lines it answered with.
 async fn lusers(irc: &mut Irc) -> Vec<Msg> {
     irc.send("LUSERS").await;
     irc.sync().await
-}
-
-/// Sends `LUSERS` until `want` holds of the lines it answered with, at
-/// most [`LUSERS_ROUND_TRIPS`] times.
-async fn lusers_until(irc: &mut Irc, what: &str, want: impl Fn(&[Msg]) -> bool) -> Vec<Msg> {
-    let mut last = Vec::new();
-    for _ in 0..LUSERS_ROUND_TRIPS {
-        last = lusers(irc).await;
-        if want(&last) {
-            return last;
-        }
-    }
-    panic!("{what} in {LUSERS_ROUND_TRIPS} round trips; last {last:#?}");
 }
 
 /// The `code` line of `lines`, which must be the only one.
@@ -3182,26 +3162,31 @@ async fn lusers_counts_this_users_clients_and_channels() {
     assert_eq!(numerics(&listed, "322").len(), 1, "{listed:#?}");
 
     // A connection that has not logged in is an unknown connection.
-    let idle = Irc::connect(addr).await;
-    let seen = lusers_until(&mut a, "253 counts the idle connection", |lines| {
-        only(lines, "253").params[1] == "1"
-    })
-    .await;
+    // The limiter counts it before its first line is read, so once a
+    // PING of its own is answered the count includes it.
+    let mut idle = Irc::connect(addr).await;
+    idle.sync().await;
+    let seen = lusers(&mut a).await;
     assert_eq!(only(&seen, "253").params[1], "1");
     assert_eq!(
         only(&seen, "255").params[1],
         "I have 1 clients and 0 servers"
     );
-    drop(idle);
+    // A connection leaves the counts before its peer sees it close
+    // (`conn::run` drops the session before the shutdown).
+    idle.send("QUIT").await;
+    assert!(idle.closes().await);
 
     // A second client of the same user: 255, 265 and 266 say two, and
-    // the high-water mark follows.
-    let (b, _) = Irc::register(addr, &token, "alice", &[]).await;
-    let seen = lusers_until(&mut a, "two clients and no unknown connection", |lines| {
-        only(lines, "255").params[1] == "I have 2 clients and 0 servers"
-            && only(lines, "253").params[1] == "0"
-    })
-    .await;
+    // the high-water mark follows. It is in the registry, and out of
+    // the unknown connections, before 001 is sent.
+    let (mut b, _) = Irc::register(addr, &token, "alice", &[]).await;
+    let seen = lusers(&mut a).await;
+    assert_eq!(only(&seen, "253").params[1], "0");
+    assert_eq!(
+        only(&seen, "255").params[1],
+        "I have 2 clients and 0 servers"
+    );
     assert_eq!(
         only(&seen, "265").params,
         [ALICE_NICK, "2", "2", "Current local users 2, max 2"]
@@ -3212,11 +3197,9 @@ async fn lusers_counts_this_users_clients_and_channels() {
     );
 
     // The count falls when that client goes; the maximum does not.
-    drop(b);
-    let seen = lusers_until(&mut a, "the client count falls", |lines| {
-        only(lines, "265").params[1] == "1"
-    })
-    .await;
+    b.send("QUIT").await;
+    assert!(b.closes().await);
+    let seen = lusers(&mut a).await;
     assert_eq!(
         only(&seen, "265").params,
         [ALICE_NICK, "1", "2", "Current local users 1, max 2"]
