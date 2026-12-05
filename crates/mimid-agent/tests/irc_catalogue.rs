@@ -21,17 +21,23 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::irc::Irc;
-use common::{ALICE, BOB_B, Running, config, two_providers, until_store};
+use common::{ALICE, BOB_B, Running, config, config_toml, two_providers, until_store};
 use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
-use mimid_agent_store::Store;
+use mimid_agent_irc::name_store::NameStore;
+use mimid_agent_irc::names_db::{DATABASE_FILE, DbNames};
 use mimid_agent_store::action::RoomAccess;
 use mimid_agent_store::catalogue::NewSighting;
 use mimid_agent_store::record::{
-    CatalogueDetails, DetailsRecord, DetailsSource, RoomFacts, SightingKind,
+    CatalogueDetails, CatalogueRoom, DetailsRecord, DetailsSource, RoomFacts, SightingKind,
 };
+use mimid_agent_store::{State, Store};
+use mimid_frontend::flow;
 use mimid_live::OpKind;
+use tokio::sync::watch;
 
 /// alice's nick and hostmask, the same on every daemon: the nick is made
 /// from the user URI alone (§7.3).
@@ -465,6 +471,222 @@ async fn the_catalogue_on_irc_across_two_providers() {
 
     drop(hers);
     drop(irc);
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// A `mimid-irc` program for `config`'s daemon, its state under `dir`,
+/// presenting the agent token, serving until its sender says stop.
+struct Program {
+    addr: std::net::SocketAddr,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Program {
+    async fn start(config: &Config, dir: &Path) -> Self {
+        let path = dir.join("mimid-irc.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "state_dir = \"{}\"\nsocket = \"{}\"\ncredential_file = \"{}\"\n\
+                 [irc]\nlisten = \"127.0.0.1:0\"\nwebpush = false\n",
+                dir.join("state").display(),
+                config.state_dir.join(flow::SOCKET_NAME).display(),
+                config
+                    .state_dir
+                    .join(mimid_agent::token::TOKEN_FILE)
+                    .display(),
+            ),
+        )
+        .unwrap();
+        let program = mimid_irc::config::Config::load(&path).unwrap();
+        let started = mimid_irc::Program::start(&program).await.unwrap();
+        let addr = started.irc_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(started.serve(stopped));
+        Self { addr, stop, task }
+    }
+
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        self.task.await.unwrap();
+    }
+}
+
+/// The catalogue rooms' channel names `mimid-irc` kept in its
+/// `irc.sqlite` under `dir`, read while it is stopped.
+fn kept_name(dir: &Path, uri: &str) -> Option<String> {
+    let names = DbNames::open(&dir.join("state").join(DATABASE_FILE)).unwrap();
+    names.catalogue_channel(&CatalogueRoom {
+        uri: uri.to_owned(),
+        first_met: 0,
+        last_met: 0,
+        ext: Default::default(),
+    })
+}
+
+/// The catalogue out of the agent's process, through the `mimid-irc`
+/// program over the front-end socket (bead mimid-7n7n.41.12; decision
+/// mimid-1wgh.345): LIST shows the catalogue rooms; their names are kept
+/// in `irc.sqlite` and read back after a restart; JOIN of a catalogue
+/// name joins; MODE ±s ±i changes the access of a room bob administers
+/// and the MODE line comes back; a room forgotten gives up its kept
+/// name.
+///
+/// Oracles: the in-process scenario above for the lines (the same
+/// 322s, the same JOIN NOTICE, the same MODE lines), the agent's own
+/// store for what changed, and the program's `irc.sqlite` read by
+/// `DbNames` while the program is stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_catalogue_through_mimid_irc_out_of_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob_config = Config::parse(&config_toml(
+        &b,
+        BOB_B,
+        dir.path(),
+        "any",
+        "[frontend]\nenabled = true\n",
+    ))
+    .unwrap();
+    let bob = Running::start(&bob_config).await;
+    assert!(bob.irc.is_none(), "no IRC in bob's agent");
+    let irc_dir = dir.path().join("mimid-irc");
+    std::fs::create_dir_all(&irc_dir).unwrap();
+
+    let open = alice
+        .store
+        .create_room_with(
+            alice.store.new_key(),
+            "Openhouse",
+            RoomAccess {
+                discoverable: false,
+                open_join: true,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let shut = alice
+        .store
+        .create_room_with(alice.store.new_key(), "Shut", RoomAccess::default(), &[])
+        .await
+        .unwrap();
+    for (uri, name) in [(&open.uri, "Openhouse"), (&shut.uri, "Shut")] {
+        bob.store
+            .record_sighting(NewSighting {
+                uri: uri.clone(),
+                kind: SightingKind::Message,
+                at: now_s(),
+                by: Some(ALICE.to_owned()),
+                message: Some("M-test".to_owned()),
+                name: Some(name.to_owned()),
+            })
+            .unwrap();
+    }
+    bob.store.save().await.unwrap();
+    let date = today();
+
+    // LIST, from the catalogue the mirror loaded.
+    let program = Program::start(&bob_config, &irc_dir).await;
+    let (mut irc, _) = Irc::register(program.addr, &bob.token(), "bob", &[]).await;
+    let rows = list(&mut irc, "LIST").await;
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert_eq!(
+        row(&rows, "#Openhouse").2,
+        format!(
+            "[not joined; link from {ALICE_NICK} {date}] (no details; /msg *mimid lookup \
+             #Openhouse)"
+        )
+    );
+    assert_eq!(row(&rows, "#Shut").1, "0");
+    drop(irc);
+    program.stop().await;
+
+    // The names are in irc.sqlite. One is changed there by hand while
+    // the program is stopped, so that a restart that shows it has read
+    // the file and not made the name again.
+    assert_eq!(
+        kept_name(&irc_dir, &open.uri).as_deref(),
+        Some("#Openhouse")
+    );
+    assert_eq!(kept_name(&irc_dir, &shut.uri).as_deref(), Some("#Shut"));
+    {
+        let mut names = DbNames::open(&irc_dir.join("state").join(DATABASE_FILE)).unwrap();
+        names
+            .set_catalogue_channel(&mut State::new(BOB_B), &shut.uri, "#Closet")
+            .unwrap();
+    }
+    let program = Program::start(&bob_config, &irc_dir).await;
+    let (mut irc, burst) = Irc::register(program.addr, &bob.token(), "bob", &[]).await;
+    let bob_nick = burst.iter().find(|m| m.command == "001").unwrap().params[0].clone();
+    let bob_mask = format!("{bob_nick}!bob@b.example");
+    let rows = list(&mut irc, "LIST").await;
+    let mut channels: Vec<&str> = rows.iter().map(|(c, _, _)| c.as_str()).collect();
+    channels.sort_unstable();
+    assert_eq!(channels, ["#Closet", "#Openhouse"], "{rows:#?}");
+
+    // JOIN of a catalogue name joins at once, as in process.
+    irc.send("JOIN #Openhouse").await;
+    let notice = irc
+        .until("the join's NOTICE", |m| {
+            m.command == "NOTICE" && m.text().starts_with("mimid: joining")
+        })
+        .await;
+    assert!(
+        notice
+            .text()
+            .contains("its members, its hub and your provider"),
+        "{}",
+        notice.raw
+    );
+    joined(&mut irc, &bob_mask, "#Openhouse").await;
+    let rows = list(&mut irc, "LIST #Openhouse").await;
+    assert_eq!(rows[0].1, "2", "now a joined channel: {rows:#?}");
+    assert_eq!(modes(&mut irc, "#Openhouse").await, "+nst");
+
+    // MODE ±s ±i on a room bob administers: one MODE line back, from
+    // him, and the agent's record changed.
+    irc.send("JOIN #mine").await;
+    joined(&mut irc, &bob_mask, "#mine").await;
+    assert_eq!(modes(&mut irc, "#mine").await, "+inst");
+    irc.send("MODE #mine -s-i").await;
+    assert_eq!(mode_line(&mut irc, &bob_mask, "#mine").await, "-is");
+    assert_eq!(modes(&mut irc, "#mine").await, "+nt");
+    let mine = |store: &Store| {
+        store
+            .state()
+            .rooms
+            .values()
+            .find(|r| r.name.as_deref() == Some("mine"))
+            .map(|r| (r.discoverable, r.open_join))
+    };
+    assert_eq!(mine(&bob.store), Some((true, true)));
+    irc.send("MODE #mine +i").await;
+    assert_eq!(mode_line(&mut irc, &bob_mask, "#mine").await, "+i");
+    assert_eq!(mine(&bob.store), Some((true, false)));
+
+    // A room forgotten at the agent gives its kept name up. The answer
+    // and the change travel apart; a TOPIC set after it comes through
+    // the feed after it, so once its line is here the change is too.
+    let said = service(&mut irc, &format!("forget-room {}", shut.uri)).await;
+    assert!(
+        said[0].starts_with(&format!("forgot {}", shut.uri)),
+        "{said:#?}"
+    );
+    irc.send("TOPIC #mine :after the forgetting").await;
+    irc.until("the TOPIC of #mine", |m| {
+        m.command == "TOPIC" && m.params[0] == "#mine"
+    })
+    .await;
+    let rows = list(&mut irc, "LIST #Closet").await;
+    assert!(rows.is_empty(), "{rows:#?}");
+    drop(irc);
+    program.stop().await;
+    assert_eq!(kept_name(&irc_dir, &shut.uri), None);
+
     bob.stop().await;
     alice.stop().await;
 }

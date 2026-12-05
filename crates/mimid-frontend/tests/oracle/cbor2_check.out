@@ -12,30 +12,44 @@ change-members.hex: ok
   {'t': 'ChangeMembers', 'id': 8, 'room': 'R1', 'leave': false, 'roles': [{'role': 'admin', 'user': 'mimi://a/u/c'}], 'invite': ['mimi://a/u/b']}
 changed-call-signal.hex: ok
   {'t': 'Changed', 'sdp': 'v=0', 'seq': 303, 'kind': 'offer', 'room': 'R2', 'change': 'CallSignal', 'sender': 'mimi://a/u/b'}
+changed-catalogue-gone.hex: ok
+  {'t': 'Changed', 'seq': 303, 'uri': 'mimi://b.example/r/club', 'change': 'CatalogueChanged'}
+changed-catalogue.hex: ok
+  {'t': 'Changed', 'seq': 302, 'uri': 'mimi://b.example/r/club', 'change': 'CatalogueChanged', 'record': {'room': {'uri': 'mimi://b.example/r/club', 'lastMet': 1700000000, 'firstMet': 1700000000}, 'details': {'uri': 'mimi://b.example/r/club', 'epoch': 7, 'record': {'users': 3, 'leaves': 4, 'outcome': 'room', 'openJoin': true, 'roomName': 'Club', 'roomPolicy': true, 'discoverable': true}, 'source': 'fetched', 'fetchedAt': 1700000200}, 'sightings': [{'at': 1700000000, 'by': 'mimi://b.example/u/bob', 'id': 0, 'uri': 'mimi://b.example/r/club', 'kind': 'message', 'name': 'Club', 'message': 'M1'}]}}
 changed-message-added.hex: ok
   {'t': 'Changed', 'key': 'M1', 'seq': 301, 'change': 'MessageAdded', 'record': {'key': 'M1', 'room': 'R1', 'text': 'hi'}}
 changed-room-forgotten.hex: ok
   {'t': 'Changed', 'key': 'R1', 'seq': 302, 'bans': [], 'change': 'RoomForgotten', 'messages': ['M1']}
 changed-stub.hex: ok
   {'t': 'Changed', 'key': 'P1', 'seq': 304, 'stub': {'key': 'P1', 'size': 1048600, 'type': 'Person', 'tooLarge': true}, 'change': 'PersonChanged'}
+create-room-access.hex: ok
+  {'t': 'CreateRoom', 'id': 20, 'key': 'R5', 'name': 'club', 'invite': [], 'openJoin': true, 'discoverable': true}
 credential-revoked.hex: ok
   {'t': 'CredentialRevoked', 'credential': 3}
 error-busy.hex: ok
   {'t': 'Error', 'code': 'busy', 'text': 'irc-1 is connected'}
+forget-catalogue-room.hex: ok
+  {'t': 'ForgetCatalogueRoom', 'id': 23, 'uri': 'mimi://b.example/r/club'}
 front-end-hello.hex: ok
   {'t': 'FrontEndHello', 'v': 1, 'frontEnd': 'irc', 'instance': 'irc-1', 'credential': h'746f6b656e'}
 history.hex: ok
   {'t': 'History', 'id': 9, 'room': 'R1', 'limit': 50, 'message': 'M1', 'direction': 'before'}
+join-catalogue-room.hex: ok
+  {'t': 'JoinCatalogueRoom', 'id': 22, 'uri': 'mimi://b.example/r/club'}
 load.hex: ok
   {'t': 'Load', 'id': 1}
 loaded.hex: ok
   {'t': 'Loaded', 'id': 1, 'seq': 300}
 login.hex: ok
   {'t': 'Login', 'id': 11, 'secret': h'616263642d65666768', 'source': '127.0.0.1:6667'}
+lookup-room.hex: ok
+  {'t': 'LookupRoom', 'id': 21, 'uri': 'mimi://b.example/r/club', 'again': true}
 noncanonical-ping.hex: ok (not canonical, as named)
   {'id': 14, 't': 'Ping'}
 ping.hex: ok
   {'t': 'Ping', 'id': 14}
+records-catalogue.hex: ok
+  {'t': 'Records', 'id': 2, 'records': [{'type': 'Catalogue', 'record': {'room': {'uri': 'mimi://b.example/r/club', 'lastMet': 1700000000, 'firstMet': 1700000000}, 'sightings': [{'at': 1700000000, 'id': 3, 'uri': 'mimi://b.example/r/club', 'kind': 'member'}]}}]}
 records-ext.hex: ok
   {'t': 'Records', 'id': 1, 'records': [{'type': 'Room', 'record': {'ext': {}, 'key': 'R1'}}]}
 records-stub.hex: ok
@@ -50,6 +64,8 @@ send.hex: ok
   {'t': 'Send', 'id': 7, 'key': 'K1', 'room': 'R1', 'text': 'hi', 'files': [{'blobId': 'B1', 'fileName': '', 'mediaType': 'text/plain'}], 'topic': null, 'expiry': {'burnOnRead': true}}
 service-hostile-text.hex: ok
   {'t': 'Service', 'id': 15, 'text': 'a\x00\u202e\u200b'}
+set-room-access.hex: ok
+  {'t': 'SetRoomAccess', 'id': 24, 'room': 'R5', 'discoverable': false}
 subscribe.hex: ok
   {'t': 'Subscribe', 'id': 2, 'from': 300}
 too-old.hex: ok

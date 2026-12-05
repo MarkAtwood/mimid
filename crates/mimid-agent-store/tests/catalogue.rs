@@ -742,3 +742,82 @@ fn rows_that_break_a_rule_are_refused_at_load() {
     let mut db = Database::open(&path).unwrap();
     assert!(db.load(BOB).is_err(), "past the bound");
 }
+
+/// The front-end protocol's record of a catalogue room (decision
+/// mimid-1wgh.345 item 2): `Catalogue::record` leaves the front ends'
+/// extensions out, its JSON form reads back with the store's own types,
+/// and `Catalogue::put` of each room into an empty catalogue gives the
+/// same catalogue. A record that breaks a rule is refused as a load
+/// refuses its rows, and nothing changes; an extension held stays.
+#[test]
+fn a_catalogue_record_puts_back_what_it_was() {
+    use mimid_agent_store::catalogue::CatalogueRecord;
+    let state = populated();
+    let mut mirror = State::new(BOB);
+    for uri in state.catalogue.uris() {
+        let record = state.catalogue.record(uri).unwrap();
+        assert!(record.room.ext.is_empty(), "no front end's ext goes out");
+        let json = serde_json::to_value(&record).unwrap();
+        assert!(json["room"].get("ext").is_none());
+        let back: CatalogueRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back, record);
+        mirror.catalogue.put(back).unwrap();
+    }
+    assert_eq!(shape(&mirror), shape(&state));
+
+    // Held extensions stay over a put; a put again changes nothing else.
+    let one = room_uri(1);
+    assert!(
+        mirror
+            .catalogue
+            .set_ext(&one, "irc", serde_json::json!({"channel": "#x"}))
+    );
+    mirror
+        .catalogue
+        .put(state.catalogue.record(&one).unwrap())
+        .unwrap();
+    assert_eq!(
+        mirror.catalogue_entry(&one).unwrap().room.ext["irc"],
+        serde_json::json!({"channel": "#x"})
+    );
+    assert_eq!(shape(&mirror), shape(&state));
+
+    // Rows that break a rule: a URI not in normal form, a first_met that
+    // is not the first sighting's, a sighting of another room.
+    let good = state.catalogue.record(&one).unwrap();
+    let mut spelled = good.clone();
+    spelled.room.uri = "MIMI://HUB.EXAMPLE/r/room1".to_owned();
+    let mut early = good.clone();
+    early.room.first_met = 1;
+    let mut other = good.clone();
+    other.sightings[0].uri = room_uri(9);
+    for bad in [spelled, early, other] {
+        let before = shape(&mirror);
+        assert!(mirror.catalogue.put(bad).is_err());
+        assert_eq!(shape(&mirror), before);
+    }
+    // An unknown member is not this build's record.
+    let mut json = serde_json::to_value(&good).unwrap();
+    json["later"] = serde_json::json!(1);
+    assert!(serde_json::from_value::<CatalogueRecord>(json).is_err());
+}
+
+/// A mirror never holds more rooms than the agent's catalogue may.
+#[test]
+fn a_put_past_max_catalogue_rooms_is_refused() {
+    let mut state = State::new(BOB);
+    for n in 0..MAX_CATALOGUE_ROOMS {
+        add(&mut state, linked(&room_uri(n), 1, "M")).unwrap();
+    }
+    let mut extra = State::new(BOB);
+    add(&mut extra, linked(&room_uri(MAX_CATALOGUE_ROOMS), 1, "M")).unwrap();
+    let record = extra
+        .catalogue
+        .record(&room_uri(MAX_CATALOGUE_ROOMS))
+        .unwrap();
+    assert!(state.catalogue.put(record).is_err());
+    assert_eq!(state.catalogue.len(), MAX_CATALOGUE_ROOMS);
+    // A room it holds may still be put again.
+    let held = state.catalogue.record(&room_uri(0)).unwrap();
+    state.catalogue.put(held).unwrap();
+}

@@ -1,0 +1,16 @@
+; Request = {"t": "ForgetCatalogueRoom", "id": 23,
+;            "uri": "mimi://b.example/r/club"}
+; Keys: t, id, uri.
+a3                                  ; map, 3 pairs
+61 74                               ; "t"
+73                                  ; text, 19 bytes
+46 6f 72 67 65 74                   ; "Forget"
+43 61 74 61 6c 6f 67 75 65          ; "Catalogue"
+52 6f 6f 6d                         ; "Room"
+62 69 64                            ; "id"
+17                                  ; 23
+63 75 72 69                         ; "uri"
+77                                  ; text, 23 bytes
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 72 2f 63 6c 75 62                ; "/r/club"

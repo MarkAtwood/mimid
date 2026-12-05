@@ -526,6 +526,8 @@ async fn load_subscribe_then_a_send_comes_back_as_changed() {
             key: room_key.clone(),
             name: "lobby".to_owned(),
             invite: Vec::new(),
+            discoverable: None,
+            open_join: None,
         })
         .await;
     assert_eq!(room.record.unwrap().key(), Some(room_key.as_str()));

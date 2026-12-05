@@ -12,9 +12,10 @@
 //! agent's own database does (`mimid_agent_store::db`): this module's
 //! part is [`SCHEMA_PART`] at [`SCHEMA_VERSION`], and the push tables
 //! ([`mimid_agent_store::push::PushSubscriptions`], opened on the same
-//! file) are part `push` with their own version. Version 1:
+//! file) are part `push` with their own version. Version 2:
 //!
-//! Rows are by record key, as `ext` is per record, and the push tables
+//! Rows are by record key, as `ext` is per record, except a catalogue
+//! room's, which is no record and goes by its room URI; the push tables
 //! share the file (decision mimid-1wgh.290).
 //!
 //! - `nicks (person, nick, since)`: a person's nick by their record key,
@@ -26,7 +27,11 @@
 //!   its record key, a channel name or when its query was closed, never
 //!   both ([`RoomName`]);
 //! - `system_shown (login, seq)`: the system Chat marks (decision
-//!   mimid-1wgh.217).
+//!   mimid-1wgh.217);
+//! - `catalogue_channels (uri, channel)`: the channel name held for a
+//!   catalogue room the user is not in, by its room URI in normal form
+//!   (docs/design/room-catalogue.md §6.1 "Names"; decision
+//!   mimid-1wgh.345 item 9). Version 2 added it.
 //!
 //! Times and sequence numbers are `u64` here and SQLite integers are
 //! `i64`; a value past `i64::MAX` is refused on the way in, and a
@@ -50,7 +55,9 @@
 //! - The rows of a record forgotten while this process was not running
 //!   (out of process, while the agent ran without it) stay until it
 //!   notes that record's key again, which it never will: a few rows per
-//!   record, not read by anything.
+//!   record, not read by anything. A catalogue room the agent forgot or
+//!   evicted meanwhile keeps its row the same way, until the room is met
+//!   again and takes its old name back.
 //! - The file's rows are not bounded beyond the records that caused
 //!   them: it is this process's own file, never a peer's.
 //! - Two processes opening one file would both write it; the state lock
@@ -63,7 +70,7 @@ use std::sync::Arc;
 use mimid_agent_store::State;
 use mimid_agent_store::db::BUSY_TIMEOUT;
 use mimid_agent_store::push::PushSubscriptions;
-use mimid_agent_store::record::{Key, Person, Room};
+use mimid_agent_store::record::{CatalogueRoom, Key, Person, Room};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::name_store::{NameStore, NameStoreError, RoomName};
@@ -76,8 +83,9 @@ pub const DATABASE_FILE: &str = "irc.sqlite";
 pub const SCHEMA_PART: &str = "irc-names";
 
 /// This part's schema version. Version 1: nicks, their history, channel
-/// names, closed queries and the system Chat marks.
-pub const SCHEMA_VERSION: i64 = 1;
+/// names, closed queries and the system Chat marks. Version 2: the
+/// catalogue rooms' channel names.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// The table of schema versions every part of the database shares.
 const SCHEMA_VERSIONS: &str = "
@@ -85,7 +93,7 @@ CREATE TABLE IF NOT EXISTS schema_version (part TEXT PRIMARY KEY NOT NULL,
                                            version INTEGER NOT NULL);
 ";
 
-/// The schema of this part at version 1.
+/// The schema of this part at [`SCHEMA_VERSION`].
 const SCHEMA: &str = "
 CREATE TABLE nicks (person TEXT PRIMARY KEY NOT NULL,
                     nick TEXT NOT NULL,
@@ -99,11 +107,15 @@ CREATE TABLE nick_history (person TEXT NOT NULL,
 CREATE TABLE channels (room TEXT PRIMARY KEY NOT NULL, channel TEXT NOT NULL);
 CREATE TABLE hidden (room TEXT PRIMARY KEY NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE system_shown (login TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL);
+CREATE TABLE catalogue_channels (uri TEXT PRIMARY KEY NOT NULL, channel TEXT NOT NULL);
 ";
 
 /// The migrations: entry `n - 1` takes this part from version `n` to
-/// `n + 1`. Empty while [`SCHEMA_VERSION`] is 1.
-pub const MIGRATIONS: &[&str] = &[];
+/// `n + 1`.
+pub const MIGRATIONS: &[&str] = &[
+    // 1 to 2: the catalogue rooms' channel names (bead mimid-7n7n.41.12).
+    "CREATE TABLE catalogue_channels (uri TEXT PRIMARY KEY NOT NULL, channel TEXT NOT NULL);",
+];
 
 /// The names of one IRC instance in its own `irc.sqlite`.
 pub struct DbNames {
@@ -117,6 +129,8 @@ pub struct DbNames {
     rooms: BTreeMap<Key, RoomName>,
     /// Login to the highest system notice it was shown.
     shown: BTreeMap<String, u64>,
+    /// Catalogue room URI to the channel name held for it.
+    catalogue: BTreeMap<String, String>,
     /// The push tables in the same file.
     push: Arc<PushSubscriptions>,
 }
@@ -217,6 +231,7 @@ impl DbNames {
             history: BTreeMap::new(),
             rooms: BTreeMap::new(),
             shown: BTreeMap::new(),
+            catalogue: BTreeMap::new(),
             push,
         };
         names.read()?;
@@ -316,11 +331,25 @@ impl DbNames {
             let (login, seq) = row.map_err(database)?;
             shown.insert(login, from_sql(seq, "seq")?);
         }
+        let mut catalogue = BTreeMap::new();
+        let mut statement = c
+            .prepare("SELECT uri, channel FROM catalogue_channels")
+            .map_err(database)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(database)?;
+        for row in rows {
+            let (uri, channel) = row.map_err(database)?;
+            catalogue.insert(uri, channel);
+        }
         drop(statement);
         self.nicks = nicks;
         self.history = history;
         self.rooms = rooms;
         self.shown = shown;
+        self.catalogue = catalogue;
         Ok(())
     }
 }
@@ -359,7 +388,7 @@ fn migrate(connection: &mut Connection) -> Result<(), Migrate> {
                 params![SCHEMA_PART, SCHEMA_VERSION],
             )?;
         }
-        Some(version) if version > SCHEMA_VERSION || version < 1 => {
+        Some(version) if !(1..=SCHEMA_VERSION).contains(&version) => {
             return Err(Migrate::Unknown(version));
         }
         Some(mut version) => {
@@ -572,6 +601,40 @@ impl NameStore for DbNames {
     fn push_subscriptions(&self) -> Option<Arc<PushSubscriptions>> {
         Some(Arc::clone(&self.push))
     }
+
+    fn catalogue_channel(&self, room: &CatalogueRoom) -> Option<String> {
+        self.catalogue.get(&room.uri).cloned()
+    }
+
+    fn set_catalogue_channel(
+        &mut self,
+        _state: &mut State,
+        uri: &str,
+        channel: &str,
+    ) -> Result<(), NameStoreError> {
+        if self.catalogue.get(uri).map(String::as_str) == Some(channel) {
+            return Ok(());
+        }
+        self.connection
+            .execute(
+                "INSERT OR REPLACE INTO catalogue_channels (uri, channel) VALUES (?1, ?2)",
+                params![uri, channel],
+            )
+            .map_err(sql_error(&self.path))?;
+        self.catalogue.insert(uri.to_owned(), channel.to_owned());
+        Ok(())
+    }
+
+    fn forget_catalogue_channel(&mut self, uri: &str) -> Result<(), NameStoreError> {
+        if !self.catalogue.contains_key(uri) {
+            return Ok(());
+        }
+        self.connection
+            .execute("DELETE FROM catalogue_channels WHERE uri = ?1", [uri])
+            .map_err(sql_error(&self.path))?;
+        self.catalogue.remove(uri);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -594,7 +657,8 @@ mod tests {
             .unwrap();
         let refused = DbNames::open(&path).unwrap_err();
         assert!(
-            matches!(&refused, NameStoreError::Malformed(why) if why.contains("schema version 2")),
+            matches!(&refused, NameStoreError::Malformed(why)
+                if why.contains(&format!("schema version {}", SCHEMA_VERSION + 1))),
             "{refused:?}"
         );
         let version: i64 = Connection::open(&path)
@@ -654,6 +718,79 @@ mod tests {
             matches!(refused, NameStoreError::Malformed(_)),
             "{refused:?}"
         );
+    }
+
+    /// The version 1 schema, as bead mimid-wmdj.1.5 wrote it.
+    const SCHEMA_1: &str = "
+CREATE TABLE schema_version (part TEXT PRIMARY KEY NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE nicks (person TEXT PRIMARY KEY NOT NULL, nick TEXT NOT NULL,
+                    since INTEGER NOT NULL);
+CREATE TABLE nick_history (person TEXT NOT NULL, position INTEGER NOT NULL,
+                           nick TEXT NOT NULL, since INTEGER, until INTEGER NOT NULL,
+                           PRIMARY KEY (person, position));
+CREATE TABLE channels (room TEXT PRIMARY KEY NOT NULL, channel TEXT NOT NULL);
+CREATE TABLE hidden (room TEXT PRIMARY KEY NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE system_shown (login TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL);
+INSERT INTO schema_version (part, version) VALUES ('irc-names', 1);
+INSERT INTO channels (room, channel) VALUES ('R1', '#kept');
+";
+
+    fn catalogue_room(uri: &str) -> CatalogueRoom {
+        CatalogueRoom {
+            uri: uri.to_owned(),
+            first_met: 1,
+            last_met: 1,
+            ext: BTreeMap::new(),
+        }
+    }
+
+    /// A version 1 file gains the catalogue table at open, keeping its
+    /// rows, and is then at version 2; a catalogue room's channel name
+    /// written there is read back after a reopen and gone once
+    /// forgotten (decision mimid-1wgh.345 item 9).
+    #[test]
+    fn a_version_1_file_gains_the_catalogue_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(SCHEMA_1)
+            .unwrap();
+        let mut names = DbNames::open(&path).unwrap();
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT version FROM schema_version WHERE part = ?1",
+                [SCHEMA_PART],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(
+            names.rooms.get("R1"),
+            Some(&RoomName::Channel("#kept".to_owned()))
+        );
+
+        const CLUB: &str = "mimi://b.example/r/club";
+        let mut state = State::new("mimi://a.example/u/alice");
+        names
+            .set_catalogue_channel(&mut state, CLUB, "#ClubHouse")
+            .unwrap();
+        assert!(state.catalogue.is_empty(), "nothing is kept in the state");
+        drop(names);
+        let mut names = DbNames::open(&path).unwrap();
+        assert_eq!(
+            names.catalogue_channel(&catalogue_room(CLUB)).as_deref(),
+            Some("#ClubHouse")
+        );
+        assert_eq!(
+            names.catalogue_channel(&catalogue_room("mimi://b/r/x")),
+            None
+        );
+        names.forget_catalogue_channel(CLUB).unwrap();
+        drop(names);
+        let names = DbNames::open(&path).unwrap();
+        assert_eq!(names.catalogue_channel(&catalogue_room(CLUB)), None);
     }
 
     /// A room slot holding both a channel and a closed query was not

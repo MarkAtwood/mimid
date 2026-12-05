@@ -93,6 +93,15 @@ fn ops() -> Vec<Op> {
             key: s("K"),
             name: s("n"),
             invite: users(),
+            discoverable: None,
+            open_join: None,
+        },
+        Op::CreateRoom {
+            key: s("K"),
+            name: s("n"),
+            invite: Vec::new(),
+            discoverable: Some(false),
+            open_join: Some(true),
         },
         Op::OpenDirect {
             key: s("K"),
@@ -235,6 +244,30 @@ fn ops() -> Vec<Op> {
             kind: SignalKind::Candidate,
             sdp: s("a=candidate"),
         },
+        Op::LookupRoom {
+            uri: s("mimi://b.example/r/club"),
+            again: None,
+        },
+        Op::LookupRoom {
+            uri: s("MIMI://B.Example/r/club"),
+            again: Some(false),
+        },
+        Op::JoinCatalogueRoom {
+            uri: s("mimi://b.example/r/club"),
+        },
+        Op::ForgetCatalogueRoom {
+            uri: s("mimi://b.example/r/club"),
+        },
+        Op::SetRoomAccess {
+            room: s("R"),
+            discoverable: Some(true),
+            open_join: None,
+        },
+        Op::SetRoomAccess {
+            room: s("R"),
+            discoverable: None,
+            open_join: None,
+        },
     ]
 }
 
@@ -306,13 +339,16 @@ fn changes() -> Vec<Change> {
         Change::InviteGone(u64::MAX),
         Change::ReadPositionMoved(k()),
         Change::ReadPositionForgotten(k()),
+        // A room URI of 512 octets: the longest the catalogue keeps, past
+        // any key (decision mimid-1wgh.345 item 3).
+        Change::CatalogueChanged(format!("mimi://b.example/r/{}", "x".repeat(494))),
     ]
 }
 
 #[test]
 fn every_agent_message_and_change_round_trips() {
     let changes = changes();
-    assert_eq!(changes.len(), 24, "mimid-agent-store's Change has 24");
+    assert_eq!(changes.len(), 25, "mimid-agent-store's Change has 25");
     let mut messages: Vec<AgentMessage> = changes
         .into_iter()
         .enumerate()
@@ -345,6 +381,11 @@ fn every_agent_message_and_change_round_trips() {
                 RecordEntry::Record(Record {
                     record_type: RecordType::Invite,
                     record: image("I"),
+                    extra: Vec::new(),
+                }),
+                RecordEntry::Record(Record {
+                    record_type: RecordType::Catalogue,
+                    record: image("mimi://b.example/r/club"),
                     extra: Vec::new(),
                 }),
                 RecordEntry::Stub(RecordStub {

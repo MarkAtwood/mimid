@@ -9,13 +9,14 @@
 //! | `History` | [`Store::history`], its messages projected, cut to fit a frame |
 //! | `AttachmentLink` | [`Store::attachment_link`] |
 //! | `BlobPut`, `BlobGet`, `BlobInfo` | `StoreApi::blob_put`, `blob_get`, `blob_info` |
-//! | `Service` | `service::run_for_socket` |
+//! | `Service` | `service::run_for_socket`, then [`Store::save`] |
 //! | `Login` | [`Credentials::check_plain`], the limiter per `source` |
 //! | `ScramStart`, `ScramFinish` | [`Credentials::scram_start`], [`Credentials::scram_finish`] |
 //! | `PeerIdentify` | the daemon's [`crate::tailnet::Tailnet::identify`] |
 //! | `Ping` | the agent's lock taken and let go (decision mimid-1wgh.132) |
 //! | `RecordCounts` | [`Store::record_counts`] |
-//! | every Store action | the `Store` method of the same name, then [`Store::save`] |
+//! | `CreateRoom` | [`Store::create_room_with`], its access absent as false, then [`Store::save`] |
+//! | every other Store action | the `Store` method of the same name, then [`Store::save`] |
 //!
 //! A request naming a room no front end is shown (the user's self room),
 //! or a record of one, is answered `notFound` as an unknown key is.
@@ -29,9 +30,10 @@ use std::time::{Duration, Instant};
 use mimid_agent_core::AgentError;
 use mimid_agent_store::action::{
     ActionError, MemberChanges, Outcome as StoreOutcome, OutgoingFile as StoreFile,
-    Role as StoreRole, SendOptions, Topic as StoreTopic,
+    Role as StoreRole, RoomAccess, SendOptions, Topic as StoreTopic,
 };
 use mimid_agent_store::api::StoreApi;
+use mimid_agent_store::catalogue::CatalogueRecord;
 use mimid_agent_store::credentials::scram::{ScramError, ServerFirst};
 use mimid_agent_store::credentials::{CredentialId, Login};
 use mimid_agent_store::projection::{self, HiddenRooms, Kind, Projected, WireRecord};
@@ -127,7 +129,12 @@ fn action_refused(error: &ActionError) -> Refused {
         | E::NotReportable(_)
         | E::NotOneRoom
         | E::InvalidCall(_)
-        | E::Expiry(_) => ErrorCode::InvalidArguments,
+        | E::Expiry(_)
+        | E::NotARoomUri(_) => ErrorCode::InvalidArguments,
+        // Decision mimid-1wgh.345 item 6: refused for the reason the text
+        // gives, which a look-up with `again`, or a forgotten room, may
+        // change.
+        E::NotCatalogued(_) | E::ClosedWhenLookedUp(_) => ErrorCode::Forbidden,
         _ => ErrorCode::ServerFail,
     };
     refused(code, error.to_string())
@@ -328,7 +335,10 @@ pub(super) async fn run(ctx: &Ctx, id: u64, op: Op) {
     }
 }
 
-/// Whether `op` is one of the user's actions on the store.
+/// Whether `op` is one of the user's actions on the store, or may run
+/// one: a `Service` command such as `forget-room` or `create` changes the
+/// store too, and its changes go out with the save that follows, not
+/// with the next sync's.
 fn is_store_action(op: &Op) -> bool {
     !matches!(
         op,
@@ -339,7 +349,6 @@ fn is_store_action(op: &Op) -> bool {
             | Op::BlobPut { .. }
             | Op::BlobGet { .. }
             | Op::BlobInfo { .. }
-            | Op::Service { .. }
             | Op::Login { .. }
             | Op::ScramStart { .. }
             | Op::ScramFinish { .. }
@@ -415,8 +424,9 @@ fn image_of_json(value: &serde_json::Value, what: &str, key: &str) -> Option<Rec
 /// What the socket sends of a record in `Load` and in `Changed`: its
 /// image, or its stub if the image does not fit in a frame, never
 /// nothing (decision mimid-1wgh.275 item 4, as Mark changed it on
-/// 2026-12-04; decision mimid-1wgh.330). `None` only for a kind of
-/// record this protocol has no type for.
+/// 2026-12-04; decision mimid-1wgh.330). `None` for a kind of record this
+/// protocol has no type for, and for one too large whose key is too long
+/// for a stub (decision mimid-1wgh.345 item 4).
 fn wire_entry(record: &WireRecord) -> Option<RecordEntry> {
     let record_type = record_type(record.kind)?;
     Some(match fitted(&record.value) {
@@ -425,6 +435,19 @@ fn wire_entry(record: &WireRecord) -> Option<RecordEntry> {
             record: image,
             extra: Vec::new(),
         }),
+        Err(size) if record.key.len() > MAX_KEY_LEN => {
+            // A catalogue room's key is its URI, which may be longer than
+            // a stub's key; its bounded rows make this unreachable in
+            // practice (decision mimid-1wgh.345 item 4).
+            tracing::warn!(
+                name: "frontend_record_too_large",
+                record = record.kind.as_str(),
+                key = %record.key,
+                size,
+                "a record does not fit in a frame of the front-end socket and its key does not fit in a stub: it is left out"
+            );
+            return None;
+        }
         Err(size) => {
             tracing::warn!(
                 name: "frontend_record_too_large",
@@ -482,6 +505,7 @@ fn record_type(kind: Kind) -> Option<RecordType> {
         Kind::Ban => RecordType::Ban,
         Kind::ReadPosition => RecordType::ReadPosition,
         Kind::Invite => RecordType::Invite,
+        Kind::Catalogue => RecordType::Catalogue,
         _ => return None,
     })
 }
@@ -653,6 +677,7 @@ fn change_of(change: &StoreChange) -> Option<Change> {
         S::InviteGone(n) => Change::InviteGone(*n),
         S::ReadPositionMoved(k) => Change::ReadPositionMoved(k.clone()),
         S::ReadPositionForgotten(k) => Change::ReadPositionForgotten(k.clone()),
+        S::CatalogueChanged(uri) => Change::CatalogueChanged(uri.clone()),
         _ => return None,
     })
 }
@@ -725,7 +750,14 @@ async fn names_hidden(ctx: &Ctx, op: &Op) -> bool {
         | Op::Ban { room, .. }
         | Op::Kick { room, .. }
         | Op::SetMessageExpiry { room, .. }
+        | Op::SetRoomAccess { room, .. }
         | Op::SendCallSignal { room, .. } => rooms.push(room),
+        Op::LookupRoom { uri, .. }
+        | Op::JoinCatalogueRoom { uri }
+        | Op::ForgetCatalogueRoom { uri } => {
+            // A room named by its URI (decision mimid-1wgh.345 item 6).
+            return ctx.shared.store.hidden_rooms().await.has_catalogue(uri);
+        }
         Op::Send {
             room, in_reply_to, ..
         } => {
@@ -1127,9 +1159,19 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 .to_payload(),
             ))
         }
-        Op::CreateRoom { key, name, invite } => {
+        Op::CreateRoom {
+            key,
+            name,
+            invite,
+            discoverable,
+            open_join,
+        } => {
+            let access = RoomAccess {
+                discoverable: discoverable.unwrap_or(false),
+                open_join: open_join.unwrap_or(false),
+            };
             let room = store
-                .create_room(key, &name, &invite)
+                .create_room_with(key, &name, access, &invite)
                 .await
                 .map_err(failed)?;
             action(ActionResult {
@@ -1528,6 +1570,44 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 .await
                 .map_err(failed)?;
             Ok(None)
+        }
+        Op::LookupRoom { uri, again } => {
+            let entry = store
+                .lookup_room(&uri, again.unwrap_or(false))
+                .await
+                .map_err(failed)?;
+            let mut record = CatalogueRecord::from(entry);
+            record.room.ext.clear();
+            let key = record.room.uri.clone();
+            action(ActionResult {
+                record: image_of(&record, "catalogue", &key),
+                ..ActionResult::default()
+            })
+        }
+        Op::JoinCatalogueRoom { uri } => {
+            let room = store.join_catalogue_room(&uri).await.map_err(failed)?;
+            action(ActionResult {
+                value: payload(Value::Text(room))?,
+                ..ActionResult::default()
+            })
+        }
+        Op::ForgetCatalogueRoom { uri } => action(ActionResult {
+            changed: Some(store.forget_catalogue_room(&uri)),
+            ..ActionResult::default()
+        }),
+        Op::SetRoomAccess {
+            room,
+            discoverable,
+            open_join,
+        } => {
+            let done = store
+                .set_room_access(&room, discoverable, open_join)
+                .await
+                .map_err(failed)?;
+            action(ActionResult {
+                outcome: Some(outcome(done)),
+                ..ActionResult::default()
+            })
         }
         // Load and Subscribe are `run`'s; a request type this agent does
         // not know never decodes.

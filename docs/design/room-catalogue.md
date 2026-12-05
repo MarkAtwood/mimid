@@ -428,8 +428,8 @@ schema version 15 (`MIGRATE_FROM_14` only adds them, empty), with
 `add_sighting`, `write_details`, `forget` and `set_ext`; on the
 `Store`, `catalogue`, `catalogue_room`, `record_sighting`,
 `record_catalogue_details` and `forget_catalogue_room`, each recording
-`Change::CatalogueChanged(uri)`, which the front-end protocol does not
-carry yet (step 12). A save writes only the rooms that differ from the
+`Change::CatalogueChanged(uri)`, which the front-end protocol carries
+with the room's `Catalogue` record (§6.3). A save writes only the rooms that differ from the
 last one read or written, and a sighting row is inserted or deleted,
 never rewritten; a load refuses rows that break a bound, an unknown
 kind or source, a URI not in normal form, or a `first_met` or
@@ -732,8 +732,9 @@ for every front end; a front end that keeps a listing (IRC, per
 connection) resolves `n`, and one that names rooms (IRC channels)
 resolves its names, through `Caller`. `StoreApi` gained
 `set_room_access` and `join_catalogue_room`, which the front-end client
-refuses as `NotOverTheSocket` until step 12; out of process the service
-commands go to the agent as `Service`. The readings the decisions left
+sends as requests (§6.3); out of process the service commands go to the
+agent as `Service`, and refuse `n`, since the agent keeps no listing
+per front end (decision mimid-1wgh.345 item 8). The readings the decisions left
 open (what `n` is, what `catalogue` prints, the `Requested` marker, the
 mode string, the JOIN numerics, the look-up warning once per connection)
 are decision mimid-1wgh.343.
@@ -829,12 +830,50 @@ object.
 ### 6.3 The front-end protocol
 
 The catalogue is one more record kind in the agent-to-front-end protocol
-(docs/design/agent-frontend-protocol.md §4; crates/mimid-frontend):
-`Catalogue` records (room, sightings, details) in the snapshot and the
-change feed, and actions `LookupRoom`, `JoinRoom`, `ForgetRoom`,
-`SetRoomAccess` (§7.2), the `discoverable` and `open_join` options on
-room creation, and the two flags on the room record. libmimidfe
-(clients/c) follows in its own bead.
+(docs/design/agent-frontend-protocol.md §4.3, §4.4; crates/mimid-frontend;
+bead mimid-7n7n.41.12). Built as follows; the readings are decision
+mimid-1wgh.345.
+
+- **The record.** `Catalogue`, one per catalogue room, keyed by its room
+  URI in normal form: the JSON form of
+  `mimid_agent_store::catalogue::CatalogueRecord` (`room`, without its
+  `ext`; `sightings`, earliest first; `details`, if any), in `Load` and
+  in `Changed`. `joined` is not sent: the front end derives it from the
+  Room records it holds, as `State::catalogue_entries` does. The self
+  room's entry is never sent (`HiddenRooms::has_catalogue`).
+- **The change.** `CatalogueChanged` names the room by `uri` (a room URI
+  may be 512 octets, past a key's 255), with the record as it now is,
+  or none once it is forgotten or evicted.
+- **The requests**, each named after its `Store` method, as every Store
+  action is: `LookupRoom` (`uri`, `? again`), answered with the
+  `Catalogue` record; `JoinCatalogueRoom` (`uri`), answered with the room
+  URI; `ForgetCatalogueRoom` (`uri`), answered `changed`; `SetRoomAccess`
+  (`room` key, `? discoverable`, `? openJoin`), answered `outcome`.
+  `ForgetRoom` was `Store::forget_room`'s already, so the note's earlier
+  `JoinRoom` and `ForgetRoom` are not the names.
+- **Creation.** `CreateRoom` takes `? discoverable` and `? openJoin`
+  (`Store::create_room_with`); absent is false.
+- **The room's flags** (`discoverable`, `openJoin`, `accessSet`) were in
+  the Room record's image already.
+- **The Rust client** (mimid-frontend-client) puts each `Catalogue`
+  record in its mirror's `State::catalogue` through `Catalogue::put`,
+  which checks the rows as a load does, so IRC's LIST reads
+  `catalogue_entries()` out of process as in process; `set_room_access`
+  and `join_catalogue_room` are requests; `lookup_room`,
+  `forget_catalogue_room` and `create_room_with` are `Client` methods,
+  since `StoreApi` holds only what IRC calls.
+- **IRC out of process** (`mimid-irc`) keeps the channel names it holds
+  for catalogue rooms in `irc.sqlite`'s `catalogue_channels` table
+  (schema version 2), and drops a row when its room leaves the
+  catalogue. `*mimid` numbers are still refused there.
+- **libmimidfe** (clients/c) knows the four requests, the change (its
+  `key` is the URI) and the record type, and builds each request as the
+  fixtures have it.
+
+Not the same out of process: a refusal by room policy crosses the socket
+as text with code `notAllowed` or `refused`, so IRC answers MODE and a
+catalogue JOIN refused that way with a NOTICE and 403 rather than 482 and
+473 (bead mimid-ltf0).
 
 ## 7. A room's access: discoverable and open join
 
@@ -1236,9 +1275,9 @@ crates/mimid-agent-jmap, so steps 9 and 10 wait for that work to land.
     is not to be written yet.
 
 12. **Front-end protocol (§6.3)** (mimid-7n7n.41.12).
-    Scope: `Catalogue` record, `LookupRoom`, `JoinRoom`, `ForgetRoom`,
-    `SetRoomAccess`, create options, the flags on the room record;
-    mimid-frontend-client mirror.
+    Scope: `Catalogue` record, `LookupRoom`, `JoinCatalogueRoom`,
+    `ForgetCatalogueRoom`, `SetRoomAccess`, create options, the flags on
+    the room record; mimid-frontend-client mirror. Built as §6.3 says.
     Files: crates/mimid-frontend, crates/mimid-frontend-client,
     docs/design/agent-frontend-protocol.md.
     Tests: CBOR round trip per AGENTS.md's fixture direction.

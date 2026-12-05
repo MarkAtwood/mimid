@@ -161,6 +161,9 @@ names! {
         ReadPosition = "ReadPosition",
         /// `record::Invite`.
         Invite = "Invite",
+        /// One room of the catalogue, `catalogue::CatalogueRecord`, by
+        /// its room URI (decision mimid-1wgh.345 item 2).
+        Catalogue = "Catalogue",
     }
 }
 
@@ -355,7 +358,7 @@ pub enum Op {
     Ping,
     /// `RecordCounts`: how many of each record the agent holds.
     RecordCounts,
-    /// `CreateRoom` (`Store::create_room`).
+    /// `CreateRoom` (`Store::create_room_with`).
     CreateRoom {
         /// The new room's key.
         key: String,
@@ -363,6 +366,12 @@ pub enum Op {
         name: String,
         /// Users to invite.
         invite: Vec<String>,
+        /// Whether the room is discoverable (room-policy-04 §5); absent
+        /// is false (decision mimid-1wgh.345 item 6).
+        discoverable: Option<bool>,
+        /// Whether anyone may join it: `canOpenJoin` on role 0
+        /// (room-policy-04 §8.1.1); absent is false.
+        open_join: Option<bool>,
     },
     /// `OpenDirect` (`Store::open_direct`).
     OpenDirect {
@@ -610,6 +619,34 @@ pub enum Op {
         /// The session description or candidate.
         sdp: String,
     },
+    /// `LookupRoom` (`Store::lookup_room`; docs/design/room-catalogue.md
+    /// §5.1).
+    LookupRoom {
+        /// The room URI, in any spelling.
+        uri: String,
+        /// Whether to ask about a room whose last look-up was refused;
+        /// absent is false.
+        again: Option<bool>,
+    },
+    /// `JoinCatalogueRoom` (`Store::join_catalogue_room`; §5.3).
+    JoinCatalogueRoom {
+        /// The room URI, in any spelling.
+        uri: String,
+    },
+    /// `ForgetCatalogueRoom` (`Store::forget_catalogue_room`; §4.4).
+    ForgetCatalogueRoom {
+        /// The room URI, in any spelling.
+        uri: String,
+    },
+    /// `SetRoomAccess` (`Store::set_room_access`; §7.2).
+    SetRoomAccess {
+        /// The room's key.
+        room: String,
+        /// Whether it is discoverable, if that changes.
+        discoverable: Option<bool>,
+        /// Whether anyone may join it, if that changes.
+        open_join: Option<bool>,
+    },
 }
 
 /// Every `Op` message type, in the order of [`Op`].
@@ -663,6 +700,10 @@ pub(crate) const OP_NAMES: &[&str] = &[
     "DeclineInvite",
     "StartCall",
     "SendCallSignal",
+    "LookupRoom",
+    "JoinCatalogueRoom",
+    "ForgetCatalogueRoom",
+    "SetRoomAccess",
 ];
 
 fn non_empty<T>(key: &'static str, items: Vec<T>) -> Result<Vec<T>, DecodeError> {
@@ -726,6 +767,10 @@ impl Op {
             Self::DeclineInvite { .. } => "DeclineInvite",
             Self::StartCall { .. } => "StartCall",
             Self::SendCallSignal { .. } => "SendCallSignal",
+            Self::LookupRoom { .. } => "LookupRoom",
+            Self::JoinCatalogueRoom { .. } => "JoinCatalogueRoom",
+            Self::ForgetCatalogueRoom { .. } => "ForgetCatalogueRoom",
+            Self::SetRoomAccess { .. } => "SetRoomAccess",
         }
     }
 
@@ -812,6 +857,8 @@ impl Op {
                 key: f.key("key")?,
                 name: f.text("name")?,
                 invite: f.texts("invite")?,
+                discoverable: f.opt_bool("discoverable")?,
+                open_join: f.opt_bool("openJoin")?,
             },
             "OpenDirect" => Self::OpenDirect {
                 key: f.key("key")?,
@@ -959,6 +1006,21 @@ impl Op {
                 kind: SignalKind::read(f, "kind")?,
                 sdp: f.text("sdp")?,
             },
+            "LookupRoom" => Self::LookupRoom {
+                uri: f.text("uri")?,
+                again: f.opt_bool("again")?,
+            },
+            "JoinCatalogueRoom" => Self::JoinCatalogueRoom {
+                uri: f.text("uri")?,
+            },
+            "ForgetCatalogueRoom" => Self::ForgetCatalogueRoom {
+                uri: f.text("uri")?,
+            },
+            "SetRoomAccess" => Self::SetRoomAccess {
+                room: f.key("room")?,
+                discoverable: f.opt_bool("discoverable")?,
+                open_join: f.opt_bool("openJoin")?,
+            },
             _ => return Ok(None),
         }))
     }
@@ -1027,10 +1089,18 @@ impl Op {
             Self::PeerIdentify { addr } => {
                 w.text("addr", addr);
             }
-            Self::CreateRoom { key, name, invite } => {
+            Self::CreateRoom {
+                key,
+                name,
+                invite,
+                discoverable,
+                open_join,
+            } => {
                 w.text("key", key)
                     .text("name", name)
-                    .texts("invite", invite);
+                    .texts("invite", invite)
+                    .opt_bool("discoverable", *discoverable)
+                    .opt_bool("openJoin", *open_join);
             }
             Self::OpenDirect { key, user } => {
                 w.text("key", key).text("user", user);
@@ -1214,6 +1284,21 @@ impl Op {
                 w.text("room", room)
                     .text("kind", kind.name())
                     .text("sdp", sdp);
+            }
+            Self::LookupRoom { uri, again } => {
+                w.text("uri", uri).opt_bool("again", *again);
+            }
+            Self::JoinCatalogueRoom { uri } | Self::ForgetCatalogueRoom { uri } => {
+                w.text("uri", uri);
+            }
+            Self::SetRoomAccess {
+                room,
+                discoverable,
+                open_join,
+            } => {
+                w.text("room", room)
+                    .opt_bool("discoverable", *discoverable)
+                    .opt_bool("openJoin", *open_join);
             }
         }
     }
@@ -1542,6 +1627,9 @@ pub enum Change {
     InviteGone(u64),
     ReadPositionMoved(String),
     ReadPositionForgotten(String),
+    /// A catalogue room, named by its room URI in normal form, a `uri`
+    /// member rather than a `key` (decision mimid-1wgh.345 item 3).
+    CatalogueChanged(String),
 }
 
 impl Change {
@@ -1573,6 +1661,7 @@ impl Change {
             Self::InviteGone(_) => "InviteGone",
             Self::ReadPositionMoved(_) => "ReadPositionMoved",
             Self::ReadPositionForgotten(_) => "ReadPositionForgotten",
+            Self::CatalogueChanged(_) => "CatalogueChanged",
         }
     }
 
@@ -1632,6 +1721,7 @@ impl Change {
             },
             "InvitePending" => Self::InvitePending(f.uint("number")?),
             "InviteGone" => Self::InviteGone(f.uint("number")?),
+            "CatalogueChanged" => Self::CatalogueChanged(f.text("uri")?),
             _ => {
                 return Err(DecodeError::UnknownValue {
                     member: "change",
@@ -1696,6 +1786,9 @@ impl Change {
             }
             Self::InvitePending(number) | Self::InviteGone(number) => {
                 w.uint("number", *number);
+            }
+            Self::CatalogueChanged(uri) => {
+                w.text("uri", uri);
             }
         }
     }

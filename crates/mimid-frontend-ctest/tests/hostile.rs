@@ -775,6 +775,8 @@ fn every_op() -> Vec<Op> {
             key: s("R1"),
             name: s("lobby"),
             invite: users.clone(),
+            discoverable: Some(true),
+            open_join: Some(false),
         },
         Op::OpenDirect {
             key: s("R2"),
@@ -907,6 +909,21 @@ fn every_op() -> Vec<Op> {
             kind: SignalKind::Candidate,
             sdp: s("a=x"),
         },
+        Op::LookupRoom {
+            uri: s("mimi://b/r/x"),
+            again: Some(true),
+        },
+        Op::JoinCatalogueRoom {
+            uri: s("mimi://b/r/x"),
+        },
+        Op::ForgetCatalogueRoom {
+            uri: s("mimi://b/r/x"),
+        },
+        Op::SetRoomAccess {
+            room: s("R1"),
+            discoverable: Some(false),
+            open_join: Some(true),
+        },
     ]
 }
 
@@ -969,6 +986,7 @@ fn every_agent_message() -> Vec<AgentMessage> {
         Change::InviteGone(5),
         Change::ReadPositionMoved(k()),
         Change::ReadPositionForgotten(k()),
+        Change::CatalogueChanged(format!("mimi://b/r/{}", "x".repeat(400))),
     ];
     let mut messages = vec![
         AgentMessage::Hello(AgentHello {
