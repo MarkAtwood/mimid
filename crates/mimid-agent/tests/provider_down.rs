@@ -30,8 +30,9 @@ use common::{
     ALICE, BOB, BOB_B, Client, Running, Server, config, server, two_providers, until_store,
 };
 use mimid_agent::config::IrcSetting;
+use mimid_agent_core::Reconnection;
 use mimid_agent_store::Store;
-use mimid_agent_store::action::SendOptions;
+use mimid_agent_store::action::{Outcome, SendOptions};
 use mimid_agent_store::content::BodyType;
 use mimid_agent_store::record::{Delivery, Message, Sender};
 use serde_json::{Value, json};
@@ -948,6 +949,85 @@ async fn queued_edits_reactions_and_retractions_the_hub_refuses_are_undone() {
             "{mine:#?} {theirs:#?}"
         );
     }
+
+    alice.stop().await;
+    bob.stop().await;
+}
+
+/// Regression test for bead mimid-oxwl: alice takes back her reaction
+/// while her provider is cut, before her agent's sync has read the hub's
+/// copy of the reaction itself, and the hub refuses the take-back when
+/// the agent sends it again. Undoing the take-back leaves the one
+/// reaction she made, under her key, as before, not that one and a copy
+/// under the key a sync derives.
+///
+/// The copy is the agent's `Event::Sent` for the reaction, which the
+/// first sync after it reads; in a loaded run that sync can come after
+/// the take-back by itself. Here her syncs are held from before the
+/// reaction until after the take-back, so it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_take_back_of_a_reaction_read_back_late_leaves_one_reaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = two_providers(dir.path(), &[ALICE], &[BOB_B]).await;
+    let alice = Running::start(&config(&a, ALICE, dir.path(), "any")).await;
+    let bob = Running::start(&config(&b, BOB_B, dir.path(), "any")).await;
+    let (chat_b, chat_a) = room_at_bobs_hub(&alice, &bob, &[ALICE]).await;
+    let key = alice.store.new_key();
+    alice
+        .store
+        .send_message(key.clone(), &chat_a, "to like", &[], &SendOptions::new())
+        .await
+        .unwrap();
+    let held = alice.store.hold_syncs().await;
+    let liked = alice.store.new_key();
+    alice
+        .store
+        .react(liked.clone(), &key, None, "👍")
+        .await
+        .unwrap();
+    until_store("bob to have the reaction", &bob.store, |s| {
+        records(s, "to like")
+            .first()
+            .is_some_and(|m| m.reactions.len() == 1)
+    })
+    .await;
+    let liked_before = alice.store.state().messages[&key].reactions.clone();
+    assert_eq!(liked_before.len(), 1, "{liked_before:#?}");
+    assert_eq!(liked_before[0].key, liked, "{liked_before:#?}");
+
+    // The provider goes, and the agent's stream has seen it go; no sync
+    // runs, as one is what reconnects.
+    let provider = alice.store.provider();
+    let from = provider.reconnections(0).await.len();
+    a.push.refuse(true);
+    a.push.cut();
+    let mut count = from + 1;
+    loop {
+        let steps = provider.reconnections(count).await;
+        if steps[from..]
+            .iter()
+            .any(|step| matches!(step, Reconnection::Lost { .. }))
+        {
+            break;
+        }
+        count = steps.len() + 1;
+    }
+    let (_, outcome) = alice
+        .store
+        .unreact(&key, &liked)
+        .await
+        .expect("a queued take-back of a reaction is not an error");
+    assert_eq!(outcome, Outcome::Queued);
+    drop(held);
+
+    refuse_on_resend(&a, &alice, &bob, &chat_b).await;
+    until_store("the refusal told", &alice.store, |s| {
+        notices(s, REFUSED) == 1
+    })
+    .await;
+    let liked_after = alice.store.state().messages[&key].reactions.clone();
+    assert_eq!(liked_after, liked_before);
+    assert!(alice.store.state().queued_changes.is_empty());
 
     alice.stop().await;
     bob.stop().await;

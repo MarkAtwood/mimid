@@ -11,6 +11,13 @@
 //! that says so ([`crate::notice::change_refused_notice`]). Front ends
 //! see the undoing as any other change of the record.
 //!
+//! A take-back of a reaction can be queued before the sync has read the
+//! agent's `Event::Sent` for the reaction itself. That sync does not add
+//! the reaction again while the take-back is queued
+//! ([`State::take_back_queued`]): the undo restores it under the key the
+//! user gave it, and a copy under the key the sync derives would make it
+//! two (bead mimid-oxwl).
+//!
 //! An unban queued so removes the ban record at once. Its record is kept
 //! here too ([`crate::State::lifted_bans`]): if the room still holds the
 //! user banned when the sync mirrors its bans, the hub refused the unban
@@ -183,6 +190,17 @@ impl State {
     /// Keeps `change`, which the agent queued.
     pub fn queue_change(&mut self, change: QueuedChange) {
         self.queued_changes.push(change);
+    }
+
+    /// Whether the take-back of the reaction message `id` is queued: the
+    /// reactions it took are kept for its undo, so the sync that reads
+    /// `id` itself afterwards must not add them again under other keys.
+    #[must_use]
+    pub fn take_back_queued(&self, id: &MessageId) -> bool {
+        self.queued_changes.iter().any(|q| match &q.undo {
+            Undo::Unreaction { reactions } => reactions.iter().any(|r| r.mimi_id.0 == id.0),
+            _ => false,
+        })
     }
 
     /// Drops the queued change whose message is `id`: the hub took it.
