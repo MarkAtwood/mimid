@@ -124,6 +124,9 @@ pub struct Store {
     published: broadcast::Sender<u64>,
     /// Wakes whatever runs [`Store::sync`] ([`Store::sync_wanted`]).
     wake: Arc<Notify>,
+    /// The last round a runner's sync loop finished
+    /// ([`Store::sync_rounds`]).
+    pub(crate) rounds: tokio::sync::watch::Sender<crate::runner::SyncRound>,
     /// The agent's live stream wake-up ([`Store::stream_wake`]).
     stream_wake: Arc<Notify>,
     /// The agent's requests that need no agent ([`Store::provider`]).
@@ -257,6 +260,7 @@ impl Store {
             feed: Mutex::new(Feed::default()),
             published: broadcast::channel(FEED_WAKEUPS).0,
             wake: Arc::new(Notify::new()),
+            rounds: tokio::sync::watch::Sender::new(crate::runner::SyncRound::default()),
             forgotten: Mutex::new(Vec::new()),
             expired_blobs: Mutex::new(Vec::new()),
             expiry_wake: Arc::new(Notify::new()),

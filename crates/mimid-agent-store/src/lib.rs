@@ -32,7 +32,8 @@
 //! ([`Store::subscribe`], [`Store::changes_since`]). So several front ends
 //! can serve one store, each seeing what the others did. The loops that
 //! run around a serving store (sync, expiry, KeyPackage top-up) are
-//! [`runner`]'s, shared by the daemon and embedders; the sync loop tells
+//! [`runner`]'s, shared by the daemon and embedders. The sync loop
+//! publishes each round it finishes ([`Store::sync_rounds`]), and tells
 //! the user through one notice when the provider cannot be reached and
 //! when it is back ([`reachability`]). Where each kind of notice goes is
 //! [`notice`]'s: the notices about the account go into the system Chat

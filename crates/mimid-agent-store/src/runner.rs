@@ -21,6 +21,8 @@
 //!   two hooks, when the provider has become unreachable or reachable
 //!   again by the sync's outcome, it tells the user with one notice
 //!   ([`crate::reachability`], beads mimid-7n7n.20, mimid-7n7n.28).
+//!   Last, it publishes the round as finished ([`Store::sync_rounds`]),
+//!   whether or not it wrote anything to the change feed.
 //! - The expiry loop deletes messages at their expiry
 //!   ([`Store::expire_now`]): at once, then at each next deadline, when a
 //!   nearer one may have come ([`Store::expiry_wanted`]), and at least
@@ -70,6 +72,40 @@ use crate::{Store, SyncError, SyncReport};
 /// The longest the expiry loop sleeps without looking again, so a clock
 /// set forward is noticed. INVENTED VALUE, NOT FROM SPEC.
 pub const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+
+/// The rounds of a [`Runner`]'s sync loop so far, as
+/// [`Store::sync_rounds`] publishes them at the end of each: its sync,
+/// the hooks and the KeyPackage top-up.
+///
+/// The change feed ([`Store::subscribe`]) says when a round wrote
+/// records. [`SyncRound::progressed`] also counts a round that read
+/// something no record shows, such as a Commit that moved a room's epoch
+/// and changed nothing else: a caller that tried something the agent was
+/// not ready for (a send refused because the room moved on, protocol-07
+/// §5.4) waits for it to move, then tries again. A front end could show
+/// when the agent last heard from its provider
+/// ([`SyncRound::last_success_ms`]).
+///
+/// The fields are counts, so a receiver that missed rounds (a `watch`
+/// channel keeps only the last value) still tells that they happened.
+/// It holds counts and a time, nothing of the user's and no secret.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncRound {
+    /// How many rounds have finished since the store was made: `0`
+    /// before the first.
+    pub number: u64,
+    /// How many of them made progress or may have: their sync fetched a
+    /// Message from the provider ([`SyncReport::fetched`]), or failed,
+    /// after which what it had handled is not known here.
+    pub progressed: u64,
+    /// Whether the last round's sync ([`Store::sync`]) succeeded. One
+    /// that failed is retried at the next turn ([`SyncError`]).
+    pub succeeded: bool,
+    /// When the last round whose sync succeeded finished, in milliseconds
+    /// since the Unix epoch; `None` before one has.
+    pub last_success_ms: Option<u64>,
+}
 
 /// What a [`Runner`] runs with.
 #[derive(Debug, Clone)]
@@ -359,6 +395,39 @@ pub async fn top_up_key_packages(agent: &mut Agent, target: u32) {
 }
 
 impl Store {
+    /// The rounds of the sync loop of a [`Runner`] over this store
+    /// ([`SyncRound`]): the receiver is told at the end of each round.
+    /// A waiter for one that read something waits for
+    /// [`SyncRound::progressed`] to move
+    /// (`tokio::sync::watch::Receiver::wait_for`); a waiter for any
+    /// round at all is woken at every [`RunnerOptions::sync_interval`],
+    /// even when nothing came.
+    ///
+    /// Only a runner's rounds are published: a [`Store::sync`] called by
+    /// anything else moves nothing here, so a caller that syncs by hand
+    /// and waits on this is not woken by its own sync. With no runner
+    /// over the store it stays at [`SyncRound::default`].
+    #[must_use]
+    pub fn sync_rounds(&self) -> watch::Receiver<SyncRound> {
+        self.rounds.subscribe()
+    }
+
+    /// Publishes a finished round of the sync loop
+    /// ([`Store::sync_rounds`]), whose sync had `outcome`.
+    fn round_finished(&self, outcome: Result<&SyncReport, &SyncError>) {
+        let now = crate::sync::now_ms();
+        self.rounds.send_modify(|round| {
+            round.number += 1;
+            if outcome.map_or(true, |report| report.fetched > 0) {
+                round.progressed += 1;
+            }
+            round.succeeded = outcome.is_ok();
+            if round.succeeded {
+                round.last_success_ms = Some(now);
+            }
+        });
+    }
+
     /// Publishes KeyPackages until `target` are outstanding, asking the
     /// provider through its handle ([`Store::provider`]) and taking the
     /// agent only briefly between the requests (bead
@@ -493,6 +562,7 @@ async fn sync_loop(
             hook.after_sync(&store, outcome.as_ref()).await;
         }
         store.top_up_key_packages(key_packages).await;
+        store.round_finished(outcome.as_ref());
         // A self-room snapshot due sooner than the next turn is sent by
         // the sync at its deadline (crate::self_state::snapshot), and so
         // are held reads (crate::self_state::read_timer).

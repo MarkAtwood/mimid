@@ -189,6 +189,7 @@ impl Server {
         Look {
             server: self.changed.subscribe(),
             feeds: Vec::new(),
+            rounds: Vec::new(),
             wakes: Vec::new(),
             woken: 0,
         }
@@ -241,17 +242,21 @@ pub enum Outcome<T> {
 }
 
 /// A watch on a [`Server`]'s changes, and on whatever else a test adds:
-/// a daemon store's change feed ([`Look::feed`]), an agent's live stream
-/// ([`Look::wake`]).
+/// a daemon store's change feed ([`Look::feed`]) and its runner's rounds
+/// ([`Look::rounds`]), an agent's live stream ([`Look::wake`]).
 ///
 /// For a step a test makes itself, such as a sync of a daemon's store by
-/// hand, a send, an `Agent::poll`. A daemon's runner syncs on its own
-/// and its store's feed says when that wrote something; what it does not
-/// announce (a hidden room, a self-state version, a record on the
-/// server) the test's own step does and then reads.
+/// hand, a send, an `Agent::poll`. A daemon's runner syncs on its own:
+/// its store's feed says when that wrote something, and its rounds when
+/// it read something that changed no record (a Commit). What a round
+/// does not announce (a hidden room, a self-state version, a record on
+/// the server) the test's own step reads after it.
 pub struct Look {
     server: tokio::sync::broadcast::Receiver<()>,
     feeds: Vec<tokio::sync::broadcast::Receiver<u64>>,
+    /// Each runner's rounds, with the count of those that progressed
+    /// when last looked at.
+    rounds: Vec<(watch::Receiver<mimid_agent_store::runner::SyncRound>, u64)>,
     wakes: Vec<Arc<tokio::sync::Notify>>,
     woken: u64,
 }
@@ -261,6 +266,21 @@ impl Look {
     #[must_use]
     pub fn feed(mut self, store: &mimid_agent_store::Store) -> Self {
         self.feeds.push(store.subscribe());
+        self
+    }
+
+    /// Also wakes when a round of the runner over `store` (a daemon's)
+    /// that read something finishes (`Store::sync_rounds`,
+    /// `SyncRound::progressed`): the one wake-up of a sync that read a
+    /// Commit and wrote no record, after which a send the room refused as
+    /// behind it goes (bead mimid-67e0.3). Rounds that read nothing, one
+    /// each sync interval, wake nothing, and nor does the test's own
+    /// `Store::sync`, which is not a round of the runner's.
+    #[must_use]
+    pub fn rounds(mut self, store: &mimid_agent_store::Store) -> Self {
+        let rounds = store.sync_rounds();
+        let seen = rounds.borrow().progressed;
+        self.rounds.push((rounds, seen));
         self
     }
 
@@ -276,8 +296,9 @@ impl Look {
 
     /// Returns when there is reason to look again: at once if a watched
     /// store wrote since the last look (its sync made progress, and the
-    /// next may make more), otherwise at the next change at the server or
-    /// signal of a [`Look::wake`].
+    /// next may make more) or a watched runner finished a round that
+    /// read something, otherwise at the next change at the server, such
+    /// a round of a [`Look::rounds`] or signal of a [`Look::wake`].
     ///
     /// There is no deadline; a change that never comes hangs the test
     /// and says which wait it is in.
@@ -285,6 +306,13 @@ impl Look {
         let mut wrote = false;
         for feed in &mut self.feeds {
             while feed.try_recv().is_ok() {
+                wrote = true;
+            }
+        }
+        for (rounds, seen) in &mut self.rounds {
+            let progressed = rounds.borrow().progressed;
+            if progressed > *seen {
+                *seen = progressed;
                 wrote = true;
             }
         }
@@ -311,13 +339,50 @@ impl Look {
             })
             .await;
         };
-        tokio::select! {
+        // The first runner to finish a round that read something, with
+        // its count of those.
+        let rounded = async {
+            let mut waiting: Vec<_> = self
+                .rounds
+                .iter_mut()
+                .map(|(rounds, seen)| {
+                    let seen = *seen;
+                    Some(Box::pin(async move {
+                        rounds
+                            .wait_for(|round| round.progressed > seen)
+                            .await
+                            .map(|round| round.progressed)
+                    }))
+                })
+                .collect();
+            std::future::poll_fn(|cx| {
+                for (index, slot) in waiting.iter_mut().enumerate() {
+                    let Some(progressed) = slot else { continue };
+                    match progressed.as_mut().poll(cx) {
+                        std::task::Poll::Ready(Ok(count)) => {
+                            return std::task::Poll::Ready((index, count));
+                        }
+                        // Its store is gone and finishes no more rounds.
+                        std::task::Poll::Ready(Err(_)) => *slot = None,
+                        std::task::Poll::Pending => {}
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await
+        };
+        let round = tokio::select! {
             received = self.server.recv() => {
                 if matches!(received, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
                     panic!("the server stopped before {what}");
                 }
+                None
             }
-            () = pushed => {}
+            () = pushed => None,
+            round = rounded => Some(round),
+        };
+        if let Some((index, count)) = round {
+            self.rounds[index].1 = count;
         }
     }
 
