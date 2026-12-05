@@ -2,16 +2,15 @@
   "id": "mimid-1wgh.331",
   "title": "Decision: catalogue tables: which sighting is first, a full catalogue of joined rooms, which details win, the codes",
   "description": "INVENTED, NOT FROM SPEC. Readings the catalogue tables (docs/design/room-catalogue.md §4; bead mimid-7n7n.41.3) needed beyond decisions mimid-1wgh.308 to .313 and .323.\n\n1. Which sighting is \"the first\" that MAX_SIGHTINGS_PER_ROOM always keeps, and which go. Readings: (a) the first inserted; (b) the earliest by its time, ties broken by kind, by, message and name. Chosen (b): the room note's property test (§8, \"any order of the same sightings gives the same rooms table\") holds only if first_met is the earliest time, and with (b) the kept set is the earliest sighting plus the 15 latest of the others whatever order they arrived in. In normal running both readings pick the same one. A sighting equal to one kept (all fields but its row id) is not added again, so a delivery repeated after a crash adds nothing.\n\n2. A new room when the catalogue holds MAX_CATALOGUE_ROOMS rooms the user is all in. .309 never evicts a joined room and the bound must hold, so the new room is refused (not recorded) and the caller is told. Eviction order among rooms with the same last_met is by URI.\n\n3. Which details row wins (MAX_DETAILS_PER_ROOM 1). A row of a later epoch replaces one of an earlier; one of the same or an earlier epoch changes nothing (a row is immutable per (room, epoch), .310). A refusal (epoch 0) replaces whatever is there, and anything replaces a refusal: each is newer knowledge than what it replaces.\n\n4. Codes. details.source: Member = 1, Fetched = 2. The refusal in a details record: notAuthorized, noSuchRoom, tooLarge (JSON names). A refusal's epoch must be 0.\n\n5. A details row's open-join target roles are kept up to MAX_CATALOGUE_TARGET_ROLES = 16; the rest are left out. Only the first non-zero one is used to join (.322).\n\n6. A sighting's room URI must be a room URI in the store's normal form (catalogue::scan::room_uri, the recognizer's rules for a whole string, no query or fragment) whatever its source; a sighting's room name is cut to MAX_CATALOGUE_NAME = 255 octets as .311 says.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T23:50:39.652063366Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T23:50:39.652063366Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-05T00:21:31.146355368Z",
+  "closed_at": "2026-12-05T00:21:31.146355368Z",
+  "close_reason": "Reviewed and accepted by Mark 2026-12-04.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.331",

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-7n7n.41.14",
+  "title": "Catalogue scanner: drop a room URI that runs into a non-ending character instead of cutting it (decision mimid-1wgh.329 as changed)",
+  "description": "Per Mark 2026-12-04. crates/mimid-agent-store/src/catalogue/scan.rs: today 'mimi://host/r/clubé' yields room 'club' (a different room). Regression test first: that input yields no room; 'mimi://host/r/club' followed by whitespace, a delimiter, trailing punctuation, or a bidi/zero-width control still yields 'club'. Decide which characters end a URI cleanly (whitespace, the delimiter set, trailing .,;:!?, Unicode format controls Cf) versus taint it (letters, digits, marks, symbols outside ASCII); record in the decision.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-05T00:21:31.626708103Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-05T00:21:31.626708103Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-7n7n.41.14",
+      "depends_on_id": "mimid-7n7n.41",
+      "type": "parent-child",
+      "created_at": "2026-12-05T00:21:31.67560342Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -2,16 +2,16 @@
   "id": "mimid-1wgh.329",
   "title": "Decision: room URI recognizer: what ends a URI, its normal form, a non-UTF-8 uri-list part",
   "description": "INVENTED, NOT FROM SPEC. Three readings the room URI recognizer (docs/design/room-catalogue.md §3.2; bead mimid-7n7n.41.2) needed beyond decisions mimid-1wgh.304 to .307.\n\n1. What ends a candidate. §3.2 lists whitespace, \u003c\u003e()[]{}\"' and backtick, and §8 says bidi and zero-width characters end it. Readings: (a) only those; any other non-ASCII character stays in and the URI fails IdentifierUri::new; (b) every non-ASCII character and every ASCII control (NUL, DEL) ends it, and what is left before it is taken if it is a room URI by itself. Chosen (b): one rule covers bidi, zero-width, Unicode whitespace and NUL alike, and a URI cannot hold a non-ASCII character anyway (RFC 3986 §2). Cost: mimi://a.example/r/clubé names the room \"club\".\n\n2. Normalization. §3.2 keeps the room ID \"as written\"; the store compares room URIs in RFC 3986 normal form (mimid_agent_core::uri::normalized_uri, decision mimid-1wgh.52). Chosen: the normal form, so percent-encoded unreserved characters in the ID are decoded and hex is uppercased (mimi://a.example/r/%41bc is mimi://a.example/r/Abc). The ID's case is kept. The host is also restricted to ASCII letters, digits, '-' and '.', the A-label reading of §3.2's \"ASCII only\".\n\n3. A text/uri-list part that is not UTF-8. Readings: (a) scan it lossily; (b) skip the whole part. Chosen (b), strict decoding (AGENTS.md); RFC 2483 lists are ASCII. Comment lines are scanned like any text.\n",
-  "status": "open",
+  "notes": "Mark 2026-12-04 (review): CHANGED (A): a candidate URI that runs straight into a character that cannot end a URI (a non-ASCII letter, or any character not in the scanner's end set) is DROPPED, not cut; never record a prefix as a different room. Bidi/zero-width/whitespace/delimiters still end a URI cleanly. Built by the task bead filed with this note.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-04T23:01:08.538091569Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-04T23:01:08.538091569Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-05T00:21:31.51742099Z",
+  "closed_at": "2026-12-05T00:21:31.51742099Z",
+  "close_reason": "Reviewed by Mark 2026-12-04: changed to drop, not cut.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.329",
