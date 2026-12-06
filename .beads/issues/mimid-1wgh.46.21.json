@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.46.21",
+  "title": "Haven c1a0e33 refuses a roles_list whose role 0 holds canOpenJoin, so every open room is refused (room-policy-04 §8.1.1)",
+  "description": "Found 2026-12-06 rerunning tools/interop/haven/room-policy at Haven's latest (c1a0e33, 2026-12-06) before the 2026-12-09 interop day. Case 'role 0 with canOpenJoin' (roles_list with role 0 'none' holding 0x0004): mimid accepts, Haven now refuses; at the pinned 2357c3f Haven accepted. Cause, read in Haven's source: RoomPolicy::validate (src/room_policy.rs ~line 167) refuses any capability on a reserved role ('reserved role {} must hold no capabilities'), a rule present since the initial release; until Haven learned Capability::OpenJoin (and AddOwnClient, RemoveOwnClient, RemoveSelf and the three change-* capabilities, added since 34eae7e), decode_role_data dropped 0x0004 so role 0 looked empty and passed. Now it is decoded and refused. room-policy-04 §8.1.1: 'canOpenJoin - when this capability appears on role zero, any user who is not already in the participant list can add itself externally ... canOpenJoin MUST NOT appear in any non-zero role.' So role 0 is exactly where it belongs, and Haven's rule contradicts the draft. Effect: any mimid open room (catalogue open join, decision mimid-1wgh.322) is refused by Haven's validate, on its hub or as a member. Same for canJoinIfPreauthorized/canUseJoinCode on role 0 once Haven decodes those. Our side: nothing to change; mimid follows the draft. Action: tell Haven (Mark's OK before sending; issue on havenmessenger/interop or at the interop day). Harness: the scratch copy at Haven latest needed the capability mapping extended (codes agree for all 13) and decode_consent_entry's new accepted-ciphersuites argument; update tools/interop/haven when the pin moves.",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T19:46:49.280654971Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T19:46:49.280654971Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.21",
+      "depends_on_id": "mimid-1wgh.46",
+      "type": "parent-child",
+      "created_at": "2026-12-06T19:46:49.353773375Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
