@@ -271,16 +271,30 @@ async fn group_info(
 ///
 /// Zero for a hub that does not number its fanout, which is every
 /// implementation but this one today, and the follower treats it as
-/// "nothing to compare against" rather than as a gap. A value that is
-/// not a number is also 0: a header this hub cannot read says nothing
-/// about the follower's position, and refusing the delivery over it
-/// would stall a peer's queue for good (decision mimid-1wgh.6.19).
+/// "nothing to compare against" rather than as a gap. The value is an
+/// RFC 9651 Integer whose unknown parameters are skipped
+/// ([`crate::fanout_sequence`]; decision mimid-1wgh.37.104.16). One that
+/// fails to parse or is not a sequence is also 0: RFC 9651 §4.2 lets
+/// the field be ignored, a header this provider cannot read says nothing
+/// about its position, and refusing the delivery over it would have the
+/// hub drop the message (decision mimid-1wgh.6.19). Whether the draft
+/// should require this or the other §4.2 choice is decision bead
+/// mimid-1wgh.37.104.19.
 fn fanout_sequence(headers: &HeaderMap) -> u64 {
-    headers
-        .get(crate::peer::FANOUT_SEQUENCE_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0)
+    let lines = headers
+        .get_all(crate::peer::FANOUT_SEQUENCE_HEADER)
+        .iter()
+        .map(|value| value.as_bytes());
+    match crate::fanout_sequence::parse_lines(lines) {
+        Ok(sequence) => sequence.unwrap_or(0),
+        Err(error) => {
+            tracing::debug!(
+                error = &error as &dyn Error,
+                "fanout sequence header ignored"
+            );
+            0
+        }
+    }
 }
 
 /// `POST /catchUp/{roomId}`: the fanout the `From` provider missed
@@ -816,6 +830,34 @@ mod tests {
             .iter()
             .filter(|line| !matches!(line["level"].as_str(), Some("DEBUG" | "TRACE")))
             .collect()
+    }
+
+    fn sequence_of(lines: &[&'static str]) -> u64 {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append(
+                crate::peer::FANOUT_SEQUENCE_HEADER,
+                HeaderValue::from_static(line),
+            );
+        }
+        fanout_sequence(&headers)
+    }
+
+    /// The `/notify` handler reads the header as an RFC 9651 Integer,
+    /// skipping a parameter it does not know, such as the hash-chain
+    /// entry a later hub may send (decision mimid-1wgh.37.104.16); and a
+    /// field that fails, from a bad value or from two lines, reads as
+    /// no header at all.
+    #[test]
+    fn the_notify_sequence_header_is_a_structured_integer() {
+        assert_eq!(sequence_of(&["5"]), 5);
+        assert_eq!(sequence_of(&["5;chain=:AAECAw==:"]), 5);
+        assert_eq!(sequence_of(&["5; v=2; note=\"x\""]), 5);
+        assert_eq!(sequence_of(&[]), 0);
+        assert_eq!(sequence_of(&["5", "6"]), 0);
+        assert_eq!(sequence_of(&["5.0"]), 0);
+        assert_eq!(sequence_of(&["0"]), 0);
+        assert_eq!(sequence_of(&["5;Chain=1"]), 0);
     }
 
     /// A relayed `/update` that the peer hub answered `400` with an

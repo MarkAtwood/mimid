@@ -139,6 +139,7 @@ pub mod admin;
 pub mod client_idle;
 pub mod config;
 pub mod directory;
+pub mod fanout_sequence;
 pub mod follower;
 pub mod http;
 pub mod httpsig;

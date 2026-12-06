@@ -1,0 +1,26 @@
+# PROVENANCE: mimi-fanout-sequence field values (bead mimid-1wgh.37.104.18)
+#
+# Source: RFC 9651 (Structured Field Values for HTTP), read from
+# ~/PROJECT/IETF/specs/rfc9651.txt, and draft-atwood-mimi-catchup
+# "Where it travels" (the field is an Item whose value is an Integer from
+# 1 to 999,999,999,999,999; unknown parameters are ignored).
+#
+# The first five values are RFC 9651's own examples (sections 3.3.1, 3.3,
+# 3.1.2 and 2.1), the last read with this field's name. The rest were
+# written by hand, each with the RFC 9651 step that decides it named in
+# the comment above it in cases.txt; the expected outcome of every case
+# was read off the RFC's algorithms, not off mimid's parser.
+#
+# generate.py holds the cases as text and only hex-encodes them and
+# spells out each byte; it imports nothing from mimid. Run as
+# `python3 -I generate.py` in this directory to rewrite cases.txt.
+#
+# Outcomes: a number is the sequence read; "canonical" marks the bare
+# form mimid's writer emits, so the test re-encodes it and requires the
+# same bytes; "ignore:<kind>" is a field RFC 9651 parsing fails
+# ("syntax") or the field's own constraints reject ("not-integer",
+# "out-of-range"), which the follower treats as no header at all.
+#
+# SHA-256
+#   26719df9a43508d7053c069b10bd5a2d2a151fe3d36a3cdefd20a6dc25d9ebf8  cases.txt
+#   b057e2e390f768334d793835a2d4ca2950a2e7b8abf4efe1ae2c45452a050747  generate.py
