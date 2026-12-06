@@ -10,9 +10,9 @@ publish = false
 [dependencies]
 # Haven at the commit the committed results refer to; bump `rev` to test a
 # newer Haven.
-mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "fdce22294eb820f50d50bb9e40f75de29cf86b5b", features = ["test-helpers"] }
+mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8", features = ["test-helpers"] }
 # The OpenMLS revision Haven's Cargo.toml pins at that commit.
-openmls = { git = "https://github.com/openmls/openmls", rev = "28369d5b48608bef4ddf8371d91503b0f3852bb3" }
-openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "28369d5b48608bef4ddf8371d91503b0f3852bb3" }
-openmls_traits = { git = "https://github.com/openmls/openmls", rev = "28369d5b48608bef4ddf8371d91503b0f3852bb3" }
+openmls = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }
+openmls_traits = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }
 tls_codec = "0.5"

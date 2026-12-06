@@ -1181,8 +1181,8 @@ dependencies = [
 
 [[package]]
 name = "mimi-core"
-version = "0.0.1"
-source = "git+https://github.com/havenmessenger/interop?rev=ff53b4c514d78efb1c1d4f29451fd7a80686f5c5#ff53b4c514d78efb1c1d4f29451fd7a80686f5c5"
+version = "0.1.0"
+source = "git+https://github.com/havenmessenger/interop?rev=c1a0e3355320464e7aba04b5be906c2cc84ba2f8#c1a0e3355320464e7aba04b5be906c2cc84ba2f8"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -1278,7 +1278,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "openmls"
 version = "0.9.0"
-source = "git+https://github.com/openmls/openmls?rev=28369d5b48608bef4ddf8371d91503b0f3852bb3#28369d5b48608bef4ddf8371d91503b0f3852bb3"
+source = "git+https://github.com/openmls/openmls?rev=ba267737b9511e538a77a41f4480fbed28ff4e83#ba267737b9511e538a77a41f4480fbed28ff4e83"
 dependencies = [
  "log",
  "openmls_serialization_helpers",
@@ -1294,7 +1294,7 @@ dependencies = [
 [[package]]
 name = "openmls_memory_storage"
 version = "0.6.0"
-source = "git+https://github.com/openmls/openmls?rev=28369d5b48608bef4ddf8371d91503b0f3852bb3#28369d5b48608bef4ddf8371d91503b0f3852bb3"
+source = "git+https://github.com/openmls/openmls?rev=ba267737b9511e538a77a41f4480fbed28ff4e83#ba267737b9511e538a77a41f4480fbed28ff4e83"
 dependencies = [
  "log",
  "openmls_traits",
@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "openmls_rust_crypto"
 version = "0.6.0"
-source = "git+https://github.com/openmls/openmls?rev=28369d5b48608bef4ddf8371d91503b0f3852bb3#28369d5b48608bef4ddf8371d91503b0f3852bb3"
+source = "git+https://github.com/openmls/openmls?rev=ba267737b9511e538a77a41f4480fbed28ff4e83#ba267737b9511e538a77a41f4480fbed28ff4e83"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -1331,7 +1331,7 @@ dependencies = [
 [[package]]
 name = "openmls_serialization_helpers"
 version = "0.1.0"
-source = "git+https://github.com/openmls/openmls?rev=28369d5b48608bef4ddf8371d91503b0f3852bb3#28369d5b48608bef4ddf8371d91503b0f3852bb3"
+source = "git+https://github.com/openmls/openmls?rev=ba267737b9511e538a77a41f4480fbed28ff4e83#ba267737b9511e538a77a41f4480fbed28ff4e83"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1342,7 +1342,7 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.6.0"
-source = "git+https://github.com/openmls/openmls?rev=28369d5b48608bef4ddf8371d91503b0f3852bb3#28369d5b48608bef4ddf8371d91503b0f3852bb3"
+source = "git+https://github.com/openmls/openmls?rev=ba267737b9511e538a77a41f4480fbed28ff4e83#ba267737b9511e538a77a41f4480fbed28ff4e83"
 dependencies = [
  "maybe-async",
  "serde",

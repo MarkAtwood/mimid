@@ -26,11 +26,21 @@ fn unhex(text: &str) -> Vec<u8> {
 /// the same bytes.
 fn haven_decodes(kind: &str, bytes: &[u8]) -> Result<(), String> {
     match kind {
-        "ConsentEntry" => decode_consent_entry(bytes).map(drop).map_err(|e| e.to_string()),
-        "AbuseReport" => AbuseReport::decode(bytes).map(drop).map_err(|e| e.to_string()),
-        "UpdateRoomResponse" => UpdateRoomResponse::decode(bytes).map(drop).map_err(|e| e.to_string()),
-        "IdentifierRequest" => IdentifierRequest::decode(bytes).map(drop).map_err(|e| e.to_string()),
-        "IdentifierResponse" => IdentifierResponse::decode(bytes).map(drop).map_err(|e| e.to_string()),
+        "ConsentEntry" => decode_consent_entry(bytes, &mimi_core::gate::default_mls_ciphersuites())
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        "AbuseReport" => AbuseReport::decode(bytes)
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        "UpdateRoomResponse" => UpdateRoomResponse::decode(bytes)
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        "IdentifierRequest" => IdentifierRequest::decode(bytes)
+            .map(drop)
+            .map_err(|e| e.to_string()),
+        "IdentifierResponse" => IdentifierResponse::decode(bytes)
+            .map(drop)
+            .map_err(|e| e.to_string()),
         "RoleData" => decode_role_data(bytes).map(drop).map_err(|e| e.to_string()),
         "MimiContent" => {
             let value = from_content08_cbor(bytes).map_err(|e| e.to_string())?;
@@ -48,7 +58,10 @@ fn haven_decodes_every_vector_as_the_file_says() {
     let mut problems = Vec::new();
     for v in file["vectors"].as_array().unwrap() {
         let id = v["id"].as_str().unwrap();
-        let result = haven_decodes(v["kind"].as_str().unwrap(), &unhex(v["hex"].as_str().unwrap()));
+        let result = haven_decodes(
+            v["kind"].as_str().unwrap(),
+            &unhex(v["hex"].as_str().unwrap()),
+        );
         let expected_ok = v.get("decode_haven").unwrap_or(&v["decode"]) == "ok";
         match (expected_ok, &result) {
             (true, Ok(())) | (false, Err(_)) => println!("  {id}: as stated"),

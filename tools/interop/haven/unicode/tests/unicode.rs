@@ -19,7 +19,8 @@ use mimi_core::protocol_wire::IdentifierResponse;
 use mimi_core::uri::MimiUri;
 use unicode_normalization::UnicodeNormalization;
 
-const BLNS: &str = include_str!("../../../../../crates/mimi-content/tests/fixtures/blns/blns.base64.txt");
+const BLNS: &str =
+    include_str!("../../../../../crates/mimi-content/tests/fixtures/blns/blns.base64.txt");
 
 fn naughty() -> Vec<Vec<u8>> {
     BLNS.lines()
@@ -30,8 +31,7 @@ fn naughty() -> Vec<Vec<u8>> {
 
 /// Standard base64 with padding (RFC 4648 §4), enough for the fixture.
 fn base64(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut bits, mut count, mut out) = (0u32, 0, Vec::new());
     for c in text.bytes().take_while(|&c| c != b'=') {
         let value = ALPHABET.iter().position(|&a| a == c).expect("base64");
@@ -79,7 +79,12 @@ fn texts() -> Vec<(String, String)> {
         .into_iter()
         .enumerate()
         .filter_map(|(i, e)| String::from_utf8(e).ok().map(|t| (format!("blns[{i}]"), t)))
-        .chain(extra().into_iter().enumerate().map(|(i, t)| (format!("extra[{i}]"), t)))
+        .chain(
+            extra()
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (format!("extra[{i}]"), t)),
+        )
         .collect();
     for (label, text) in bases {
         let forms = [
@@ -158,14 +163,20 @@ fn haven_carrying(text: &str) -> HContent {
 }
 
 fn mimid_carrying(text: &str) -> mimi_content::MimiContent {
-    use mimi_content::{Disposition, Extensions, ExternalPart, MimiContent, NestedPart, Part, PartSemantics};
+    use mimi_content::{
+        Disposition, Extensions, ExternalPart, MimiContent, NestedPart, Part, PartSemantics,
+    };
     MimiContent {
         salt: [0x5a; 16],
         replaces: None,
         topic_id: text.as_bytes().to_vec(),
         expires: None,
         in_reply_to: None,
-        mimi_extensions: Extensions { sender_uri: None, room_uri: None, other: BTreeMap::new() },
+        mimi_extensions: Extensions {
+            sender_uri: None,
+            room_uri: None,
+            other: BTreeMap::new(),
+        },
         nested_part: NestedPart {
             disposition: Disposition::RENDER,
             language: String::new(),
@@ -218,7 +229,9 @@ fn content_text_fields_round_trip_in_haven_and_match_mimid_bytes() {
         };
         match from_content08_cbor(&haven) {
             Ok(back) if back == haven_carrying(text) => {}
-            Ok(_) => problems.push(format!("{label}: Haven decodes its own encoding to something else")),
+            Ok(_) => problems.push(format!(
+                "{label}: Haven decodes its own encoding to something else"
+            )),
             Err(e) => problems.push(format!("{label}: Haven refuses its own encoding: {e}")),
         }
         match mimid_carrying(text).encode() {
@@ -293,8 +306,14 @@ fn haven_uri_parser_on_naughty_and_non_ascii_uris() {
     let mut accepted_non_ascii = Vec::new();
     let mut checked = 0;
     for entry in naughty() {
-        let Ok(text) = String::from_utf8(entry) else { continue };
-        for candidate in [text.clone(), format!("mimi://example.jp/u/{text}"), format!("mimi://{text}/u/alice")] {
+        let Ok(text) = String::from_utf8(entry) else {
+            continue;
+        };
+        for candidate in [
+            text.clone(),
+            format!("mimi://example.jp/u/{text}"),
+            format!("mimi://{text}/u/alice"),
+        ] {
             checked += 1;
             if MimiUri::parse(&candidate).is_ok() && !candidate.is_ascii() {
                 accepted_non_ascii.push(candidate);
@@ -308,7 +327,14 @@ fn haven_uri_parser_on_naughty_and_non_ascii_uris() {
         "MIMI://a.example/u/alice",
     ] {
         checked += 1;
-        println!("  {candidate:?}: {}", if MimiUri::parse(candidate).is_ok() { "accepted" } else { "refused" });
+        println!(
+            "  {candidate:?}: {}",
+            if MimiUri::parse(candidate).is_ok() {
+                "accepted"
+            } else {
+                "refused"
+            }
+        );
     }
     println!(
         "URI parser: {checked} checked, {} non-ASCII accepted (mimid refuses these)",
@@ -322,7 +348,11 @@ fn haven_uri_parser_on_naughty_and_non_ascii_uris() {
 /// IdentifierResponse carrying `uri`, hand-encoded from protocol-07 §5.8.
 fn identifier_response(uri: &[u8]) -> Vec<u8> {
     fn vl(b: &[u8]) -> Vec<u8> {
-        let mut out = if b.len() < 0x40 { vec![b.len() as u8] } else { ((b.len() as u16) | 0x4000).to_be_bytes().to_vec() };
+        let mut out = if b.len() < 0x40 {
+            vec![b.len() as u8]
+        } else {
+            ((b.len() as u16) | 0x4000).to_be_bytes().to_vec()
+        };
         out.extend_from_slice(b);
         out
     }
@@ -389,18 +419,22 @@ fn role_names_cross_both_ways() {
         .map(|(l, _)| l)
         .collect();
     println!("role names over Haven's {HAVEN_ROLE_NAME_LIMIT}-octet limit, not checked: {over:?}");
-    for (label, text) in texts.iter().filter(|(_, t)| t.len() <= HAVEN_ROLE_NAME_LIMIT) {
+    for (label, text) in texts
+        .iter()
+        .filter(|(_, t)| t.len() <= HAVEN_ROLE_NAME_LIMIT)
+    {
         match mimi_core::room_policy_wire::decode_role_data(&mimid_role_data(text)) {
             Ok(roles) if roles.len() == 1 && roles[0].role_name == *text => {}
             Ok(_) => problems.push(format!("{label}: Haven read a different role name")),
             Err(e) => problems.push(format!("{label}: Haven refuses mimid's role: {e}")),
         }
-        let haven = mimi_core::room_policy_wire::encode_role_data(&[mimi_core::room_policy::Role {
-            role_index: 2,
-            role_name: text.clone(),
-            capabilities: vec![],
-            authorized_role_changes: vec![],
-        }]);
+        let haven =
+            mimi_core::room_policy_wire::encode_role_data(&[mimi_core::room_policy::Role {
+                role_index: 2,
+                role_name: text.clone(),
+                capabilities: vec![],
+                authorized_role_changes: vec![],
+            }]);
         match mimi_room_policy::RoleData::tls_deserialize_exact(&haven[..]) {
             Ok(r) if r.roles.len() == 1 && r.roles[0].role_name == *text => {}
             Ok(_) => problems.push(format!("{label}: mimid read a different role name")),
@@ -420,7 +454,10 @@ fn haven_refuses_a_role_name_that_is_not_utf8() {
     for entry in &invalid {
         let placeholder = "Q".repeat(entry.len());
         let mut wire = mimid_role_data(&placeholder);
-        let at = wire.windows(placeholder.len()).position(|w| w == placeholder.as_bytes()).unwrap();
+        let at = wire
+            .windows(placeholder.len())
+            .position(|w| w == placeholder.as_bytes())
+            .unwrap();
         wire[at..at + entry.len()].copy_from_slice(entry);
         if mimi_core::room_policy_wire::decode_role_data(&wire).is_ok() {
             problems.push(format!("{entry:02x?} accepted"));
