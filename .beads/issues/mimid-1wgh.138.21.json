@@ -2,16 +2,14 @@
   "id": "mimid-1wgh.138.21",
   "title": "mimid-irc out of process: send call through the agent's Service, which now takes a room URI",
   "description": "Bead mimid-1wgh.138.14 gave the agent's shared service the room commands, so the agent's Service (run_for_socket) now takes 'call \u003croom URI\u003e \u003curl\u003e [\u003cdescription\u003e]' and sends the call. mimid-irc out of process still refuses call with NO_CALL_OUT_OF_PROCESS, because decision mimid-1wgh.301 says so and tests/irc_two_paths.rs what_the_socket_does_not_carry_is_answered pins that refusal; its reason ('call names a channel, which the agent's Service refuses as this front end's') no longer holds. The other room commands (expire, burn, report, remove, kick, link) are already sent to the agent with the channel as its URI. Mark to decide: revise decision mimid-1wgh.301 and that test so mimid-irc sends call to the agent like the others (and update the mimid-frontend-client Limitations line on send_call), or keep the refusal.",
+  "notes": "Mark 2026-12-06 chose A: revise decision mimid-1wgh.301's send_call item so mimid-irc out of process sends call to the agent's Service like expire/burn/report/remove/kick/link/edit (channel as room URI, answer's URI shown as the channel again); flip irc_two_paths.rs what_the_socket_does_not_carry_is_answered to an in/out-of-process transcript comparison; correct mimid-frontend-client's send_call Limitations line. 138.13's call verbs then work out of process too.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T14:11:44.960107797Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T14:11:44.960107797Z",
-  "labels": [
-    "human"
-  ],
+  "updated_at": "2026-12-06T17:42:26.176165371Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.138.21",
