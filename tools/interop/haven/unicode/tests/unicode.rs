@@ -434,6 +434,8 @@ fn role_names_cross_both_ways() {
                 role_name: text.clone(),
                 capabilities: vec![],
                 authorized_role_changes: vec![],
+                maximum_participants: None,
+                maximum_active_participants: None,
             }]);
         match mimi_room_policy::RoleData::tls_deserialize_exact(&haven[..]) {
             Ok(r) if r.roles.len() == 1 && r.roles[0].role_name == *text => {}

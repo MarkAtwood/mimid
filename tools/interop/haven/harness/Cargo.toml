@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Haven at the commit the committed results refer to; bump `rev` to test a
 # newer Haven.
-mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8", features = ["test-helpers"] }
+mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "4f5a5ccd508f0fa520601bb13dc0f1a00b60d790", features = ["test-helpers"] }
 # The OpenMLS revision Haven's Cargo.toml pins at that commit.
 openmls = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }
 openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }

@@ -12,7 +12,7 @@ publish = false
 
 [dev-dependencies]
 # Haven at the commit the results refer to; bump `rev` to test a newer Haven.
-mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8" }
+mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "4f5a5ccd508f0fa520601bb13dc0f1a00b60d790" }
 # mimid's MLS-free codecs, so only Haven's OpenMLS is in the build.
 mimi-content = { path = "../../../../crates/mimi-content" }
 mimi-room-policy = { path = "../../../../crates/mimi-room-policy" }

@@ -41,6 +41,8 @@ fn h_role(index: u32, name: &str, caps: &[HCap], changes: &[(u32, &[u32])]) -> H
                 target_role_indexes: to.to_vec(),
             })
             .collect(),
+        maximum_participants: None,
+        maximum_active_participants: None,
     }
 }
 
@@ -162,6 +164,8 @@ fn as_haven(roles: &RoleData) -> Vec<HRole> {
                         target_role_indexes: c.target_role_indexes.clone(),
                     })
                     .collect(),
+                maximum_participants: r.maximum_participants_constraint,
+                maximum_active_participants: r.maximum_active_participants_constraint,
             }
         })
         .collect()
@@ -537,10 +541,13 @@ fn refusals_compared() {
             (false, false),
         ),
         (
+            // Both refuse since Haven 4f5a5cc (havenmessenger/interop#26):
+            // room-policy-04 §8.1.1, canOpenJoin MUST NOT appear in any
+            // non-zero role.
             "canOpenJoin on role 2",
             roles(&[role_bytes(2, &[0x0004], 0, None, 0, None, &[])]),
             false,
-            (false, true),
+            (false, false),
         ),
         (
             "role 1 not named banned",
@@ -555,14 +562,13 @@ fn refusals_compared() {
             (true, false),
         ),
         (
-            // Haven at c1a0e33 refuses any capability on role 0, against
-            // room-policy-04 §8.1.1 (havenmessenger/interop#24, bead
-            // mimid-1wgh.46.21). At 2357c3f it passed because 0x0004 was
-            // not decoded.
+            // Both accept, and both leave the missing entry from role 0 to
+            // the join (Haven 4f5a5cc, havenmessenger/interop#26, which
+            // fixed #24; bead mimid-1wgh.3.67).
             "role 0 with canOpenJoin",
             roles(&[named(0, b"none", &[0x0004])]),
             false,
-            (true, false),
+            (true, true),
         ),
         (
             "change targets role 1, not defined",

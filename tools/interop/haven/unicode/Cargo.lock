@@ -1182,7 +1182,7 @@ dependencies = [
 [[package]]
 name = "mimi-core"
 version = "0.1.0"
-source = "git+https://github.com/havenmessenger/interop?rev=c1a0e3355320464e7aba04b5be906c2cc84ba2f8#c1a0e3355320464e7aba04b5be906c2cc84ba2f8"
+source = "git+https://github.com/havenmessenger/interop?rev=4f5a5ccd508f0fa520601bb13dc0f1a00b60d790#4f5a5ccd508f0fa520601bb13dc0f1a00b60d790"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
