@@ -1,0 +1,6 @@
+{"id":"01a24ae3-29ec-7907-943b-8bf7bd7d976c","issue_id":"mimid-1wgh.354","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-06T10:25:31.116593181Z"}
+{"id":"01a24ae3-2ac9-7f11-94cd-6699df8c2eb5","issue_id":"mimid-1wgh.354","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: INVENTED","created_at":"2026-12-06T10:25:31.337988785Z"}
+{"id":"01a24ae3-2bba-76c1-9284-393dedff63d1","issue_id":"mimid-1wgh.354","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: interop","created_at":"2026-12-06T10:25:31.57844396Z"}
+{"id":"01a24ae3-2c85-7b68-b5eb-9d7ad05b80fd","issue_id":"mimid-1wgh.354","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: protocol","created_at":"2026-12-06T10:25:31.781749581Z"}
+{"id":"01a24ae3-2d4b-71e5-ac84-f0fd566032c4","issue_id":"mimid-1wgh.354","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: wg","created_at":"2026-12-06T10:25:31.979125443Z"}
+{"id":"01a24af1-ee53-7085-bd4b-3aa531d0241a","issue_id":"mimid-1wgh.354","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Decided 2026-12-06 under Mark's direction wg-items-built-as-proofs; implemented in abee249f","created_at":"2026-12-06T10:41:38.899034878Z"}

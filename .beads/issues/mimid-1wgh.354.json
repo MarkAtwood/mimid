@@ -1,0 +1,30 @@
+{
+  "id": "mimid-1wgh.354",
+  "title": "Refusal reason (#190): a tag: URI in update_response_extensions under component 0xF024, names per refusal path",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-1wgh.55.6; built now as a proof for the WG (Mark 2026-12-06, memory wg-items-built-as-proofs). Follows decision mimid-1wgh.55.2 (a refusal reason is a URI naming the condition; mimid uses tag:reviewcommit.com,2026:mimid:reason:\u003cname\u003e until the WG registers names) and decision mimid-1wgh.353 (the #190 update_response_extensions dictionary, per-peer opt-in, caps).\n\nSections: draft-ietf-mimi-protocol-07 §5.3 (UpdateRoomResponse); draft PR ietf-wg-mimi/mimi-protocol#220 (update_response_extensions; it names no reasons and says the reason \"would follow as a separate PR\"); mls-extensions-11 §4.6 and §7.5 (private-use component IDs 0x8000-0xFFFF).\n\nEncoding. One entry in update_response_extensions, component_id 0xF024 (`refusal_reason`, next in mimid's private-use series after 0xF023), whose data is\n\n    struct { IdentifierUri reason; } RefusalReason;   /* opaque uri\u003cV\u003e */\n\na non-empty RFC 3986 URI (the protocol-07 §5.2 IdentifierUri rules), at most MAX_REFUSAL_REASON_LEN = 255 bytes, with nothing after it. The hub sends it with notAllowed only (wrongEpoch is its own code; mimid never sends invalidProposal, decision mimid-1wgh.6.55), and only to a peer configured for the extensions190 profile; to a draft07 peer the response is the protocol-07 bytes, unchanged. errorDescription keeps its text for both. A receiver that finds the entry malformed (empty, not a URI, over the cap, trailing bytes) ignores it and logs that, never failing the response, as with any malformed extension (AGENTS.md). A receiver that does not know a URI treats the response by its code alone (.55.2).\n\nCompeting readings: (A) data = the bare URI bytes with no inner length; (B) a small integer code; (C) English text; (D) the URI as an IdentifierUri struct. Chosen D: it reuses IdentifierUri's codec and its strict checks, and keeps the data self-delimiting. B was rejected by .55.2, C by the bead.\n\nNames (the suffix after tag:reviewcommit.com,2026:mimid:reason:), one per hub refusal path in mimid-server hub/update.rs:\n- wrong-group: group_id is not the room's group\n- room-policy-unusable: the room has no usable policy\n- not-a-commit\n- invalid-mls: the Commit or a proposal fails MLS validation\n- safe-aad-malformed: authenticated_data is not a SafeAAD struct, or bytes follow it, in a group whose GroupContext lists safe_aad (mls-extensions-11 §4.9; decision mimid-1wgh.352 / bead mimid-orjg keep this refusal for everything but zero-length)\n- unexpected-sender: a Commit or proposal sender of a kind the hub does not take, or a new-member proposal that is not an Add\n- unknown-proposal-type\n- from-domain-mismatch: the From domain is not the committer's or proposer's (decision mimid-1wgh.6.9)\n- external-commit-with-pending-proposals (decision mimid-1wgh.6.4)\n- field-too-long: a field is over this hub's size limit (bead mimid-1wgh.52.2)\n- fixed-membership-room-exists (room-policy-04 §5; decision mimid-1wgh.89)\n- parent-room-not-hosted (decision mimid-1wgh.110)\n- not-in-parent: a parent-dependent room's participants are not a subset of its parent's (room-policy-04 §5)\n- frank-aad-dropped: the Commit stops requiring frank_aad (decision mimid-1wgh.4.76.2)\n- pending-proposals-omitted: the Commit leaves out a cached proposal (protocol-07 §3.5; decision mimid-1wgh.6.5)\n- group-info-embeds-ratchet-tree (decision mimid-1wgh.6.11)\n- group-info-invalid\n- ratchet-tree-unreachable: the Welcome or groupInfo would be over the transport limit (decision mimid-1wgh.81)\n- app-data-update-unknown-component, app-data-update-remove-absent, app-data-update-conflict (mls-extensions-11 §4.7; bead mimid-1wgh.6.73)\n- proposal-ref-missing\n\nRoom policy refusals (the hub's policy::Denied, room-policy-04), one name per rule so a client can act on it (the which-rule question of mimi-protocol #206):\n- membership-not-authorized (§8.1), capability-missing (§8.2, §8.3, §8.6), participant-constraint (§3), roles-list-invalid, component-update-invalid, unknown-member, self-remove-not-member, external-sender-proposal, identity-change (decision mimid-1wgh.6.1), group-context-extensions and pre-shared-key (decision mimid-1wgh.6.2), unsupported-proposal, room-uri-not-room-id (decision mimid-1wgh.351), component-removal, hub-component (decision mimid-1wgh.6.3), removed-or-banned (protocol-07 §5.3), policy-with-participant-change (room-policy-04 §3, §4), removed-user-keeps-clients (§8.1.2, §8.1.3), client-not-authorized (§8.1.1), too-many-clients, too-many-users, multi-device (§5), not-participant, join-code (decision mimid-1wgh.6.13), fixed-membership-add, fixed-membership-removal (§5; decision mimid-1wgh.89). Denied::NotInParent is not-in-parent above.\n\nPeerClient decodes the entry from a peer on the extensions190 profile and logs the URI as received (any URI, not only mimid's), and logs a malformed entry as dropped.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:25:30.859757502Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:41:38.896490589Z",
+  "closed_at": "2026-12-06T10:41:38.896490589Z",
+  "close_reason": "Decided 2026-12-06 under Mark's direction wg-items-built-as-proofs; implemented in abee249f",
+  "labels": [
+    "INVENTED",
+    "interop",
+    "protocol",
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.354",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:25:32.151116246Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
