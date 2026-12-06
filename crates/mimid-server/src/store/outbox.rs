@@ -1,9 +1,118 @@
 //! The `outbox` table: fanout request bodies not yet delivered, FIFO per
 //! (room, destination domain) and retried indefinitely (decision
-//! mimid-1wgh.6.19).
+//! mimid-1wgh.6.19), up to a cap per destination (decision
+//! mimid-1wgh.360).
+//!
+//! # The cap
+//!
+//! Each destination other than the hub's own may hold at most
+//! [`OutboxLimits::max_rows`] rows and [`OutboxLimits::max_bytes`] body
+//! octets. A fanout that would take a destination past either is *shed*
+//! for it: accepted, kept in `room_fanout` like every fanout, so the
+//! destination can fetch it by catch-up (docs/design/mimi-catchup.md
+//! §5), but not queued for delivery. The room's other destinations are
+//! not affected, and a destination that drains below its cap is queued
+//! for again from the next fanout. INVENTED, NOT FROM SPEC.
+//!
+//! The counts are the `outbox_depth` table, which triggers on `outbox`
+//! keep (`migrations/0030_outbox_cap.sql`), and the check reads them in
+//! the transaction that inserts the rows. All writes go through the
+//! store's one write connection (decision mimid-1wgh.42), so no other
+//! enqueue runs between the check and the insert; and a writer in
+//! another process (the admin CLI) holding SQLite's lock makes the
+//! transaction wait or fail, never interleave.
+//!
+//! The hub's own domain is never shed: its rows are delivered in
+//! process, and catch-up, which asks a room's hub over the network,
+//! could not recover one.
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 use crate::config::Domain;
+
+/// The most rows a destination's queue holds before fanout for it is
+/// shed (decision mimid-1wgh.360). INVENTED, NOT FROM SPEC.
+pub const DEFAULT_OUTBOX_MAX_ROWS: u64 = 1_000_000;
+
+/// The most body octets a destination's queue holds before fanout for it
+/// is shed: 1 GiB (decision mimid-1wgh.360). INVENTED, NOT FROM SPEC.
+pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = 1 << 30;
+
+/// The least `max_bytes` accepted: the largest request body the server
+/// takes ([`crate::http::MAX_BODY_LEN`]), so a cap cannot be set under
+/// one message. An empty queue takes a row of any size regardless.
+pub const MIN_OUTBOX_MAX_BYTES: u64 = crate::http::MAX_BODY_LEN as u64;
+
+/// The cap on each destination's queue (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxLimits {
+    /// The most rows queued for one destination.
+    pub max_rows: u64,
+    /// The most body octets queued for one destination.
+    pub max_bytes: u64,
+}
+
+impl Default for OutboxLimits {
+    fn default() -> Self {
+        Self {
+            max_rows: DEFAULT_OUTBOX_MAX_ROWS,
+            max_bytes: DEFAULT_OUTBOX_MAX_BYTES,
+        }
+    }
+}
+
+impl OutboxLimits {
+    /// Whether a queue of `rows` rows and `bytes` octets takes one more
+    /// of `len` octets. An empty queue takes any row, so a message is
+    /// never shed for its size alone.
+    #[must_use]
+    pub fn admits(self, rows: u64, bytes: u64, len: u64) -> bool {
+        rows == 0 || (rows < self.max_rows && bytes.saturating_add(len) <= self.max_bytes)
+    }
+
+    /// Whether a queue of `rows` rows and `bytes` octets is at its cap:
+    /// it takes no further row of any size.
+    #[must_use]
+    pub fn at_cap(self, rows: u64, bytes: u64) -> bool {
+        rows > 0 && (rows >= self.max_rows || bytes >= self.max_bytes)
+    }
+}
+
+/// A fanout not queued for a destination at its cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShedFanout {
+    /// The destination.
+    pub domain: String,
+    /// The room's fanout sequence the destination will find missing.
+    pub fanout_seq: u64,
+    /// The rows queued for the destination when it was shed.
+    pub queued_rows: u64,
+    /// Their body octets.
+    pub queued_bytes: u64,
+}
+
+/// One destination's share of the outbox, for an operator
+/// ([`Store::outbox_depths`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutboxDepth {
+    /// The destination.
+    pub domain: String,
+    /// The rows queued for it.
+    pub queued_rows: u64,
+    /// Their body octets.
+    pub queued_bytes: u64,
+    /// When its oldest queued row was enqueued, milliseconds since the
+    /// UNIX epoch; `None` with nothing queued.
+    pub oldest_enqueued_at: Option<u64>,
+    /// Fanouts shed for it since the database was made.
+    pub shed_rows: u64,
+    /// When the last was, milliseconds since the UNIX epoch.
+    pub last_shed_at: Option<u64>,
+    /// Whether it is at its cap now ([`OutboxLimits::at_cap`]); never
+    /// for the hub's own domain.
+    pub at_cap: bool,
+}
 
 /// An undelivered fanout request.
 #[derive(Clone, PartialEq, Eq)]
@@ -49,7 +158,9 @@ impl std::fmt::Debug for OutboxRow {
 impl Store {
     /// Appends a fanout request for `domain` in the room `room_id`, due at
     /// `now_ms`, at the room's next fanout sequence, and returns its row
-    /// ID.
+    /// ID, or `None` if `domain` was at its cap and the fanout was shed
+    /// for it (kept for catch-up, not queued; see the module
+    /// documentation).
     ///
     /// [`Store::append_event`] is the usual path and numbers the event
     /// and its outbox rows together; this one is for a fanout with no
@@ -67,25 +178,133 @@ impl Store {
         domain: &Domain,
         body: &[u8],
         now_ms: u64,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<Option<u64>, StoreError> {
         let mut tx = self.pool.begin().await?;
         let fanout_seq = super::log::next_fanout_seq(&mut tx, room_id).await?;
-        let id: i64 = sqlx::query_scalar(
-            "INSERT INTO outbox (room_id, domain, body, next_attempt_at, fanout_seq) \
-             VALUES (?, ?, ?, ?, ?) RETURNING id",
-        )
-        .bind(room_id)
-        .bind(domain.as_str())
-        .bind(body)
-        .bind(to_sql_int(now_ms)?)
-        .bind(fanout_seq)
-        .fetch_one(&mut *tx)
-        .await?;
+        let now = to_sql_int(now_ms)?;
+        let id = match self.admit(&mut tx, domain.as_str(), body, now).await? {
+            Some(_) => None,
+            None => {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO outbox \
+                     (room_id, domain, body, next_attempt_at, fanout_seq, enqueued_at) \
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                )
+                .bind(room_id)
+                .bind(domain.as_str())
+                .bind(body)
+                .bind(now)
+                .bind(fanout_seq)
+                .bind(now)
+                .fetch_one(&mut *tx)
+                .await?;
+                Some(from_sql_int(id)?)
+            }
+        };
         // As [`Store::append_event`] does: the fanout is what catch-up
-        // serves (docs/design/mimi-catchup.md §5).
+        // serves (docs/design/mimi-catchup.md §5), shed or not.
         super::log::keep_fanout(&mut tx, room_id, domain.as_str(), fanout_seq, body).await?;
         tx.commit().await?;
-        from_sql_int(id)
+        Ok(id)
+    }
+
+    /// Decides, in the enqueuing transaction `tx`, whether a row of
+    /// `body` for `domain` is queued: `None` to queue it, or the
+    /// destination's queued rows and octets when it is at its cap, in
+    /// which case the shed is counted against it at `now`.
+    ///
+    /// The module documentation says why no other enqueue can run
+    /// between this and the insert.
+    pub(super) async fn admit(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        domain: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        if domain == self.own_domain.as_str() {
+            return Ok(None);
+        }
+        let depth: Option<(i64, i64)> =
+            sqlx::query_as("SELECT rows, bytes FROM outbox_depth WHERE domain = ?")
+                .bind(domain)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let (rows, bytes) = match depth {
+            Some((rows, bytes)) => (from_sql_int(rows)?, from_sql_int(bytes)?),
+            None => (0, 0),
+        };
+        let len = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        if self.outbox_limits.admits(rows, bytes, len) {
+            return Ok(None);
+        }
+        sqlx::query("INSERT OR IGNORE INTO outbox_depth (domain) VALUES (?)")
+            .bind(domain)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "UPDATE outbox_depth SET shed_rows = shed_rows + 1, last_shed_at = ? \
+             WHERE domain = ?",
+        )
+        .bind(now)
+        .bind(domain)
+        .execute(&mut **tx)
+        .await?;
+        Ok(Some((rows, bytes)))
+    }
+
+    /// Every destination with rows queued or fanout shed, in order of
+    /// domain: what each holds of the outbox and whether it is at its
+    /// cap (bead mimid-1wgh.6.89). INVENTED, NOT FROM SPEC.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails and
+    /// [`StoreError::OutOfRange`] if a stored count is negative.
+    pub async fn outbox_depths(&self) -> Result<Vec<OutboxDepth>, StoreError> {
+        /// domain, rows, bytes, shed_rows, last_shed_at, oldest enqueued_at.
+        type DepthRow = (String, i64, i64, i64, Option<i64>, Option<i64>);
+        let rows: Vec<DepthRow> = sqlx::query_as(
+            "SELECT d.domain, d.rows, d.bytes, d.shed_rows, d.last_shed_at, \
+             (SELECT o.enqueued_at FROM outbox o WHERE o.domain = d.domain \
+              ORDER BY o.id LIMIT 1) \
+             FROM outbox_depth d WHERE d.rows > 0 OR d.shed_rows > 0 ORDER BY d.domain",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter()
+            .map(|(domain, rows, bytes, shed, last_shed, oldest)| {
+                let queued_rows = from_sql_int(rows)?;
+                let queued_bytes = from_sql_int(bytes)?;
+                let at_cap = domain != self.own_domain.as_str()
+                    && self.outbox_limits.at_cap(queued_rows, queued_bytes);
+                Ok(OutboxDepth {
+                    domain,
+                    queued_rows,
+                    queued_bytes,
+                    oldest_enqueued_at: oldest.map(from_sql_int).transpose()?,
+                    shed_rows: from_sql_int(shed)?,
+                    last_shed_at: last_shed.map(from_sql_int).transpose()?,
+                    at_cap,
+                })
+            })
+            .collect()
+    }
+
+    /// The cap this handle enforces on each destination's queue.
+    #[must_use]
+    pub fn outbox_limits(&self) -> OutboxLimits {
+        self.outbox_limits
+    }
+
+    /// This handle, enforcing `limits` on each destination's queue from
+    /// now on; [`OutboxLimits::default`] until it is called. The limits
+    /// belong to the handle and its later clones, so the server sets
+    /// them once, as it opens the store.
+    #[must_use]
+    pub fn with_outbox_limits(mut self, limits: OutboxLimits) -> Self {
+        self.outbox_limits = limits;
+        self
     }
 
     /// Returns the head of every (room, domain) queue: the row with the

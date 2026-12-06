@@ -39,7 +39,7 @@ use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::hub::SystemClock;
 use mimid_server::hub::fanout::Fanout;
 use mimid_server::peer::PeerClient;
-use mimid_server::store::{EventKind, NewEvent, OutboxEntry, Store};
+use mimid_server::store::{AppendedEvent, EventKind, NewEvent, OutboxEntry, OutboxLimits, Store};
 use providers::Provider;
 use std::sync::Arc;
 
@@ -49,7 +49,8 @@ fn peers(other: &Provider) -> BTreeMap<Domain, BaseUrl> {
 }
 
 /// Appends one accepted event with a single outbox row for `to`, as the
-/// hub does when it accepts a message, and returns its fanout sequence.
+/// hub does when it accepts a message, and returns what was written:
+/// the event's sequence, and whether `to` was shed at its outbox cap.
 ///
 /// Through `append_event` and not `enqueue_fanout`, because the two are
 /// not interchangeable: `append_event` writes the `room_event` row too,
@@ -57,7 +58,7 @@ fn peers(other: &Provider) -> BTreeMap<Domain, BaseUrl> {
 /// still holds. Enqueuing without it leaves a hub that serves nothing
 /// and refuses every catch-up with the `outOfWindow` of §5.1 -- which
 /// is what this test found when it took the shortcut.
-async fn accept(store: &Store, to: &Domain, body: &[u8], n: u8) -> u64 {
+async fn accept(store: &Store, to: &Domain, body: &[u8], n: u8) -> AppendedEvent {
     let mut hash = [0u8; 32];
     hash[0] = n;
     store
@@ -288,6 +289,68 @@ async fn a_follower_recovers_what_its_hub_gave_up_on() {
         vec![1, 2, 3, 4],
         "read in hub order, the room reads whole"
     );
+}
+
+/// A fanout shed for a destination at its outbox cap is not lost to it:
+/// the next fanout queued for it reveals the gap, and the follower fills
+/// it from the hub over `catchUp` (decision mimid-1wgh.360).
+///
+/// Oracle: the bodies the test handed the hub, against what the
+/// follower's log holds.
+#[tokio::test]
+async fn a_fanout_shed_at_the_cap_is_recovered_by_catch_up() {
+    capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let mut hub_side = Provider::bind("a.example", dir.path()).await;
+    let mut follower_side = Provider::bind("b.example", dir.path()).await;
+    hub_side.boot(&peers(&follower_side)).await;
+    follower_side.boot(&peers(&hub_side)).await;
+    let group = build_group(&GroupSpec::valid_for(&hub_side.stack().hub), b"shed-room");
+    hub_side
+        .stack()
+        .hub
+        .create_room(ROOM_ID, ALICE, &group.group_info, &group.ratchet_tree)
+        .await
+        .unwrap();
+    // A handle enforcing a cap of one row for each destination.
+    let store = hub_side
+        .stack()
+        .store
+        .clone()
+        .with_outbox_limits(OutboxLimits {
+            max_rows: 1,
+            max_bytes: 1 << 20,
+        });
+    let to = follower_side.domain.clone();
+    let bodies = [body(1), body(2), body(3)];
+
+    // Sequence 1 is queued; 2 finds b.example full and is shed.
+    assert!(accept(&store, &to, &bodies[0], 1).await.shed.is_empty());
+    let second = accept(&store, &to, &bodies[1], 2).await;
+    assert_eq!(second.shed.len(), 1, "{second:?}");
+    assert_eq!(second.shed[0].fanout_seq, 2);
+    worker(&hub_side, &store, &follower_side)
+        .deliver_due()
+        .await
+        .unwrap();
+    wait_until_whole(&follower_side, 1).await;
+
+    // Drained, b.example is queued for again; 3 reveals the gap at 2.
+    assert!(accept(&store, &to, &bodies[2], 3).await.shed.is_empty());
+    worker(&hub_side, &store, &follower_side)
+        .deliver_due()
+        .await
+        .unwrap();
+    wait_until_whole(&follower_side, 3).await;
+
+    let mut held: Vec<Vec<u8>> = follower_side
+        .raw_log(ROOM_ID)
+        .await
+        .into_iter()
+        .map(|(_, bytes)| bytes)
+        .collect();
+    held.sort_by_key(timestamp_of);
+    assert_eq!(held, bodies, "the shed fanout arrived, once, by catch-up");
 }
 
 /// The hub timestamp of a stored fanout, which is the order the hub

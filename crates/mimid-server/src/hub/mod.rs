@@ -595,6 +595,13 @@ impl Hub {
         &self.domain
     }
 
+    /// The hub's clock now, milliseconds since the UNIX epoch: the time
+    /// it stamps acceptances with, and so the one an outbox row's age is
+    /// measured against.
+    pub fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
     /// The code points under which hosted rooms' `did_webvh` leaves are
     /// checked ([`HubRequirements::did_webvh`]).
     pub fn did_webvh_code_points(&self) -> CodePoints {

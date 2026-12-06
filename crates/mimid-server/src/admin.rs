@@ -60,9 +60,12 @@
 //!   other providers' rooms, and where it is in each room's fanout --
 //!   the highest sequence it holds, the first it knows is missing, and
 //!   whether the hub has said that range is older than it keeps (beads
-//!   mimid-1wgh.172.3.2, mimid-1wgh.172.3.3). The directory has no view
-//!   here because it is served to anyone at
-//!   `/.well-known/mimi-protocol-directory`.
+//!   mimid-1wgh.172.3.2, mimid-1wgh.172.3.3); `views outbox`: for each
+//!   destination of the fanout outbox, the rows and octets queued for
+//!   it, its oldest row's age, whether it is at its cap, and how much
+//!   fanout was shed for it at the cap (bead mimid-1wgh.6.89, decision
+//!   mimid-1wgh.360). The directory has no view here because it is
+//!   served to anyone at `/.well-known/mimi-protocol-directory`.
 //!
 //! The answer's JSON body is printed as is, except that `dump <table>
 //! --to <file>` writes it there and prints where it went. A problem
@@ -80,7 +83,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -190,6 +193,8 @@ enum ViewKind {
     Retention,
     /// What this server holds as a follower.
     Followers,
+    /// Each destination's share of the fanout outbox.
+    Outbox,
 }
 
 impl Command {
@@ -235,6 +240,7 @@ impl Command {
             }
             [c, v] if c == "views" && v == "retention" => Ok(Self::Views(ViewKind::Retention)),
             [c, v] if c == "views" && v == "followers" => Ok(Self::Views(ViewKind::Followers)),
+            [c, v] if c == "views" && v == "outbox" => Ok(Self::Views(ViewKind::Outbox)),
             [c, user] if c == "user" => Ok(Self::User(user.clone())),
             [c, user] if c == "set-name" => Ok(Self::SetName {
                 user: user.clone(),
@@ -335,6 +341,7 @@ pub async fn run(
         }
         Command::Views(ViewKind::Retention) => client.get(format!("{base}/views/retention")),
         Command::Views(ViewKind::Followers) => client.get(format!("{base}/views/followers")),
+        Command::Views(ViewKind::Outbox) => client.get(format!("{base}/views/outbox")),
         Command::User(user) => client.get(format!("{base}/users/{}", segment(user))),
         Command::SetName { user, name } => client
             .post(format!("{base}/users/{}/profile", segment(user)))
@@ -426,6 +433,14 @@ mod tests {
             Command::parse(&args(&["revoke-token", "00ff"])).unwrap(),
             Command::RevokeToken("00ff".to_owned())
         );
+        assert_eq!(
+            Command::parse(&args(&["views", "outbox"])).unwrap(),
+            Command::Views(ViewKind::Outbox)
+        );
+        assert!(matches!(
+            Command::parse(&args(&["views", "outbox", "b.example"])),
+            Err(AdminError::Usage)
+        ));
         for bad in [
             &[][..],
             &["room"][..],
