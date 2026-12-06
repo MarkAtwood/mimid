@@ -264,10 +264,9 @@ impl Store {
         let count = messages.len();
         let mut state = self.state();
         for body in messages {
-            state.self_state_queue.push(QueuedSelfState {
-                body: crate::blobs::hex(&body),
-                migration: false,
-            });
+            state
+                .self_state_queue
+                .push(QueuedSelfState::new(&body, false));
         }
         drop(state);
         tracing::debug!(

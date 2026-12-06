@@ -216,10 +216,9 @@ impl Store {
             .collect();
         let sent = messages.len();
         for body in messages {
-            state.self_state_queue.push(QueuedSelfState {
-                body: crate::blobs::hex(&body),
-                migration: true,
-            });
+            state
+                .self_state_queue
+                .push(QueuedSelfState::new(&body, true));
         }
         state.self_room_migration = Migration {
             done: true,

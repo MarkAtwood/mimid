@@ -77,16 +77,80 @@ use crate::state::State;
 use crate::store::Store;
 use crate::sync::SyncReport;
 
-/// One Ops message waiting to be sent into the self room.
+/// One Ops message waiting to be sent into the self room, with the keys
+/// its ops write, decoded once when it is made or loaded: a lookup of
+/// [`crate::State::op_pending`] for each op queued would otherwise decode
+/// the whole queue, quadratic in a bulk change (bead mimid-67e0.11).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "StoredSelfState", into = "StoredSelfState")]
 pub struct QueuedSelfState {
+    body: String,
+    migration: bool,
+    keys: Vec<Key>,
+}
+
+/// [`QueuedSelfState`] as the database keeps it: without its keys.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredSelfState {
+    body: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migration: bool,
+}
+
+impl QueuedSelfState {
+    /// The message whose encoded `SelfState` (§6.2) is `body`, a
+    /// migration message if `migration`.
+    #[must_use]
+    pub fn new(body: &[u8], migration: bool) -> Self {
+        Self::from(StoredSelfState {
+            body: crate::blobs::hex(body),
+            migration,
+        })
+    }
+
     /// The encoded `SelfState` (§6.2), in lowercase hex.
-    pub body: String,
+    #[must_use]
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
     /// A message of this device's migration ([`super::migrate`]), whose
     /// MessageId is noted when sent, so that its echo is known.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub migration: bool,
+    #[must_use]
+    pub fn migration(&self) -> bool {
+        self.migration
+    }
+
+    /// The key of each op the message carries; none if its body is not
+    /// an Ops message (only a hand-edited database holds one).
+    #[must_use]
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+}
+
+impl From<StoredSelfState> for QueuedSelfState {
+    fn from(stored: StoredSelfState) -> Self {
+        let keys = match crate::blobs::unhex(&stored.body).map(|body| SelfState::decode(&body)) {
+            Some(Ok(SelfState::Ops(ops))) => ops.iter().map(Key::of).collect(),
+            _ => Vec::new(),
+        };
+        Self {
+            body: stored.body,
+            migration: stored.migration,
+            keys,
+        }
+    }
+}
+
+impl From<QueuedSelfState> for StoredSelfState {
+    fn from(queued: QueuedSelfState) -> Self {
+        Self {
+            body: queued.body,
+            migration: queued.migration,
+        }
+    }
 }
 
 /// The read op for `position`, read at `read_at` (§2.1, §5.2): its room
@@ -249,10 +313,11 @@ fn pack_run(run: Vec<Op>, budget: usize, queue: &mut Vec<QueuedSelfState>) {
             "changes to shared state could not be encoded and stay on this device"
         );
     }
-    queue.extend(messages.into_iter().map(|body| QueuedSelfState {
-        body: crate::blobs::hex(&body),
-        migration: false,
-    }));
+    queue.extend(
+        messages
+            .into_iter()
+            .map(|body| QueuedSelfState::new(&body, false)),
+    );
 }
 
 impl Store {
@@ -291,10 +356,9 @@ impl Store {
                 return;
             }
         };
-        self.state().self_state_queue.push(QueuedSelfState {
-            body: crate::blobs::hex(&body),
-            migration: false,
-        });
+        self.state()
+            .self_state_queue
+            .push(QueuedSelfState::new(&body, false));
         self.want_sync();
     }
 
@@ -573,9 +637,11 @@ mod tests {
     /// One queue entry per op, as the actions queue them.
     fn queued(ops: &[Op], migration: bool) -> Vec<QueuedSelfState> {
         ops.iter()
-            .map(|op| QueuedSelfState {
-                body: crate::blobs::hex(&SelfState::Ops(vec![op.clone()]).encode().unwrap()),
-                migration,
+            .map(|op| {
+                QueuedSelfState::new(
+                    &SelfState::Ops(vec![op.clone()]).encode().unwrap(),
+                    migration,
+                )
             })
             .collect()
     }

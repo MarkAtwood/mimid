@@ -417,7 +417,7 @@ async fn an_unblock_made_while_this_devices_block_is_queued_lifts_it() {
         .self_state_queue
         .iter()
         .flat_map(|message| {
-            let body = mimid_agent_store::blobs::unhex(&message.body).unwrap();
+            let body = mimid_agent_store::blobs::unhex(message.body()).unwrap();
             match SelfState::decode(&body).unwrap() {
                 SelfState::Ops(ops) => ops,
                 SelfState::Snapshot(_) => panic!("ops queued"),
