@@ -168,7 +168,7 @@ pub struct Program {
 
 impl Program {
     /// Starts the program `config` describes: makes its state directory
-    /// (0700) if missing and takes its lock ([`open_state`]), reads the credential and the
+    /// (0700) if missing and takes its lock (`open_state`), reads the credential and the
     /// certificate, opens `irc.sqlite`, connects to the agent and binds
     /// the listeners. A configuration read from a file
     /// ([`Config::load`]) gets `REHASH`; one built in code does not.
