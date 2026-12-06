@@ -10,6 +10,12 @@
 //! - `serverUnavailable`: the entry stays, and the next sync sends the
 //!   same bytes again;
 //! - no answer (the connection lost): the same;
+//! - `unauthorized` (the credential failed, not the request; bead
+//!   mimid-xqh1): the same;
+//! - `rateLimited` with a `retryAfter` longer than the stream waits out
+//!   (bead mimid-xqh1): the entry stays, and its room is not sent to
+//!   again until the agent's clock passes the `retryAfter`, which the test
+//!   moves forward (`Agent::advance_clock`) rather than waits out;
 //! - an entry that cannot be sent holds back its own room only: another
 //!   room's entry and an invite go on in the same sync, and the held
 //!   room's Messages wait until its entry is through, so a Message in the
@@ -18,7 +24,7 @@
 //! The answers are the agent's fail points (feature `fail-points`):
 //! `ProviderHandle::answer_requests` answers an `Update` for one room with
 //! an `Error` in place of the provider, without sending it, as a provider
-//! that refused it would; `ProviderHandle::fail_next_request` fails one as
+//! that refused it would (`answer_requests_after` with a `retryAfter`); `ProviderHandle::fail_next_request` fails one as
 //! a lost connection does; `ProviderHandle::update_requests` lists the
 //! bytes each `Update` carried.
 //!
@@ -295,6 +301,96 @@ async fn server_unavailable_keeps_the_entry_for_the_next_sync() {
     assert_eq!(sent.len(), 3);
     assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
     assert!(joined(&bob, &room).await, "the hub took it");
+}
+
+/// Regression test for bead mimid-xqh1 (Mark, 2026-12-06): `unauthorized`
+/// for the entry sent again says the credential failed, not the request.
+/// The entry stays, the sync succeeds with no problem, and the next sync,
+/// whose credential works, sends the same bytes, which the hub takes.
+#[tokio::test]
+async fn unauthorized_keeps_the_entry_for_a_sync_with_a_working_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room = open_room(&mut alice, "Unauthorized").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room).await;
+
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room), code::UNAUTHORIZED, 1);
+    quiet_sync(&bob).await;
+    assert_eq!(updates(&bob, &room).len(), 2);
+    assert!(!joined(&bob, &room).await, "kept, not applied");
+
+    quiet_sync(&bob).await;
+    let sent = updates(&bob, &room);
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+    assert!(joined(&bob, &room).await, "the hub took it");
+}
+
+/// Regression test for bead mimid-xqh1 (binary-live-stream.md §5.6: a
+/// client waits "at least `retryAfter` seconds"): room A's entry is
+/// answered `rateLimited` with a `retryAfter` of 120 s, longer than the
+/// stream waits out itself. The agent records a not-before 120 s on, by
+/// its clock; room B's entry goes through in the same sync. A sync before
+/// the not-before does not send A's entry again, though the provider
+/// would now take it; once the agent's clock (moved forward, not waited
+/// out) passes it, the next sync sends the same bytes and joins A.
+#[tokio::test]
+async fn retry_after_holds_the_room_until_it_has_passed() {
+    const RETRY_AFTER: u64 = 120;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room_a = open_room(&mut alice, "A").await;
+    let room_b = open_room(&mut alice, "B").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room_a).await;
+    join_queued(&bob, &room_b).await;
+
+    bob.provider().answer_requests_after(
+        OpKind::Update,
+        Some(&room_a),
+        code::RATE_LIMITED,
+        Some(RETRY_AFTER),
+        1,
+    );
+    let before = bob.agent().lock().await.clock_now();
+    quiet_sync(&bob).await;
+    let after = bob.agent().lock().await.clock_now();
+    let wait = std::time::Duration::from_secs(RETRY_AFTER);
+    let not_before = bob
+        .agent()
+        .lock()
+        .await
+        .outbox_not_before(&room_a)
+        .expect("a not-before for A");
+    assert!(
+        not_before >= before + wait && not_before <= after + wait,
+        "retryAfter from the answer"
+    );
+    assert_eq!(updates(&bob, &room_a).len(), 2);
+    assert!(!joined(&bob, &room_a).await, "A held");
+    assert!(joined(&bob, &room_b).await, "B went on");
+
+    quiet_sync(&bob).await;
+    assert_eq!(
+        updates(&bob, &room_a).len(),
+        2,
+        "not sent before retryAfter"
+    );
+    assert!(!joined(&bob, &room_a).await);
+
+    bob.agent().lock().await.advance_clock(wait);
+    quiet_sync(&bob).await;
+    let sent = updates(&bob, &room_a);
+    assert_eq!(sent.len(), 3, "sent once retryAfter has passed");
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+    assert!(joined(&bob, &room_a).await, "the hub took it");
+    assert_eq!(bob.agent().lock().await.outbox_not_before(&room_a), None);
 }
 
 /// No answer for the entry sent again (the connection lost): it stays,

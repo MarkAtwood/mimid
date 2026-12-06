@@ -91,6 +91,16 @@ pub(crate) fn rate_limited_wait(attempt: u32, retry_after: Option<u64>) -> Optio
     Some(RATE_LIMITED.delay(attempt.saturating_add(1), retry_after))
 }
 
+/// How long the outbox holds back a room whose entry the provider
+/// answered `rateLimited` with `retry_after` seconds that the stream did
+/// not wait out itself ([`rate_limited_wait`] gave up): the first wait of
+/// the `rateLimited` schedule ([`crate::backoff`]), or `retry_after` if
+/// longer, so at least `retryAfter` (docs/design/binary-live-stream.md
+/// §5.6; bead mimid-xqh1).
+pub(crate) fn held_wait(retry_after: u64) -> Duration {
+    RATE_LIMITED.delay(1, Some(Duration::from_secs(retry_after)))
+}
+
 /// A deterministic 64-bit digest of an MLSMessage's bytes: SipHash with
 /// fixed keys, the same in every run. Enough to recognise one's own
 /// messages among a room's.
@@ -716,6 +726,22 @@ impl ProviderHandle {
         times: u32,
     ) {
         self.stream().answer_requests(kind, room, code, times);
+    }
+
+    /// Test only (feature `fail-points`): [`ProviderHandle::answer_requests`],
+    /// the `Error` carrying `retry_after` as its `retryAfter`, in seconds.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn answer_requests_after(
+        &self,
+        kind: mimid_live::OpKind,
+        room: Option<&str>,
+        code: &str,
+        retry_after: Option<u64>,
+        times: u32,
+    ) {
+        self.stream()
+            .answer_requests_after(kind, room, code, retry_after, times);
     }
 }
 
@@ -1367,6 +1393,22 @@ mod tests {
         );
         assert_eq!(rate_limited_wait(0, Some(31)), None);
         assert_eq!(rate_limited_wait(RATE_LIMITED_RETRIES, Some(1)), None);
+    }
+
+    /// Bead mimid-xqh1 (binary-live-stream.md §5.6, "at least
+    /// `retryAfter` seconds"): the outbox's hold after a `retryAfter` the
+    /// stream gave up on is that `retryAfter`, however long; a zero one
+    /// is the schedule's first wait, from `[0.5 s, 1 s]`.
+    #[test]
+    fn the_outbox_holds_a_room_for_at_least_retry_after() {
+        for seconds in [1, 31, 120, 86_400] {
+            assert_eq!(held_wait(seconds), Duration::from_secs(seconds));
+        }
+        let zero = held_wait(0);
+        assert!(
+            zero >= Duration::from_millis(500) && zero <= Duration::from_secs(1),
+            "{zero:?}"
+        );
     }
 
     /// RFC 9420 §12.1.8.1 ExternalSender, encoded by hand: a 32-octet

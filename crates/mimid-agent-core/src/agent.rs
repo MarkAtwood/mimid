@@ -1060,6 +1060,17 @@ pub struct Agent {
     self_room_enabled: bool,
     /// [`Agent::messages_fetched`]. In memory only.
     messages_fetched: u64,
+    /// Per room whose outbox entry the provider answered `rateLimited`
+    /// with a `retryAfter` the stream did not wait out, when its entries
+    /// may be sent again ([`Agent::finish_outbox`];
+    /// docs/design/binary-live-stream.md §5.6; bead mimid-xqh1). In
+    /// memory only: after a restart the entries go at the first sync,
+    /// and a provider still limiting answers `rateLimited` again.
+    outbox_not_before: BTreeMap<String, tokio::time::Instant>,
+    /// Test only: how far [`Agent::now`] is ahead of the runtime's clock
+    /// ([`Agent::advance_clock`]).
+    #[cfg(feature = "fail-points")]
+    clock_ahead: std::time::Duration,
 }
 
 /// Test only: a step of the agent that [`Agent::fail_next`] makes fail
@@ -1221,6 +1232,9 @@ impl Agent {
             leaf_cache: LeafCache::default(),
             binding_generation: 0,
             self_room_enabled: false,
+            outbox_not_before: BTreeMap::new(),
+            #[cfg(feature = "fail-points")]
+            clock_ahead: std::time::Duration::ZERO,
         };
         agent.load_members();
         agent.save_hello()?;
@@ -4539,6 +4553,7 @@ impl Agent {
             // Queued, not failed, so a caller does not have the user send
             // it twice (bead mimid-7n7n.19).
             Err(e) => {
+                self.hold_for_retry_after(room, &e);
                 return Err(AgentError::Queued {
                     message_id,
                     cause: Box::new(e),
@@ -5793,6 +5808,48 @@ impl Agent {
         self.fail_point = Some(point);
     }
 
+    /// Test only: moves the clock the outbox's not-before times are read
+    /// against ([`Agent::now`]) forward by `by`, so a test reaches a
+    /// `retryAfter` without waiting it out (feature `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn advance_clock(&mut self, by: std::time::Duration) {
+        self.clock_ahead = self.clock_ahead.saturating_add(by);
+    }
+
+    /// Test only: when `room`'s outbox entries may be sent again after a
+    /// `rateLimited` with `retryAfter` (bead mimid-xqh1), on the clock
+    /// of [`Agent::now`]; `None` if they are not held back so (feature
+    /// `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn outbox_not_before(&self, room: &str) -> Option<tokio::time::Instant> {
+        self.outbox_not_before.get(room).copied()
+    }
+
+    /// Test only: [`Agent::now`], the clock the outbox's not-before times
+    /// are kept on (feature `fail-points`).
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn clock_now(&self) -> tokio::time::Instant {
+        self.now()
+    }
+
+    /// The clock the outbox's not-before times are kept on: the runtime's
+    /// clock, ahead by what `Agent::advance_clock` added in a test.
+    fn now(&self) -> tokio::time::Instant {
+        let now = tokio::time::Instant::now();
+        #[cfg(feature = "fail-points")]
+        {
+            now + self.clock_ahead
+        }
+        #[cfg(not(feature = "fail-points"))]
+        {
+            now
+        }
+    }
+
     /// Test only: sets the stagger between the members that commit a
     /// leave in turn, [`LEAVE_COMMIT_STAGGER`] by default (decision
     /// mimid-1wgh.214), so a test need not wait 10 s (feature
@@ -6206,6 +6263,7 @@ impl Agent {
             // not failed, so a caller does not have the user make the
             // change twice (bead mimid-7n7n.26; decision mimid-1wgh.349).
             Err(e) => {
+                self.hold_for_retry_after(&entry.room, &e);
                 return Err(AgentError::UpdateQueued {
                     what: format!("{what} in {}", entry.room),
                     cause: Box::new(e),
@@ -6255,12 +6313,16 @@ impl Agent {
     /// as its answer says (module outbox). The provider answers a request
     /// its hub already accepted with the earlier answer (findings log F11).
     ///
-    /// An entry that cannot finish now (no answer, or `serverUnavailable`
-    /// or `rateLimited`: [`RequestOutcome::Unknown`] and
+    /// An entry that cannot finish now (no answer, or `serverUnavailable`,
+    /// `rateLimited` or `unauthorized`: [`RequestOutcome::Unknown`] and
     /// [`RequestOutcome::RetryLater`]) stays for the next sync, and holds
     /// back only its own room's later entries: order matters within a
     /// room, whose epochs they follow, and not across rooms (decision
-    /// mimid-1wgh.349). Returns the rooms held back so.
+    /// mimid-1wgh.349). A room whose entry was answered `rateLimited`
+    /// with a `retryAfter` the stream did not wait out is not sent to
+    /// until that has passed ([`Agent::hold_for_retry_after`]): its
+    /// entries are skipped, and it is held back as well. Returns the
+    /// rooms held back so.
     ///
     /// # Errors
     ///
@@ -6270,10 +6332,27 @@ impl Agent {
         let pending = outbox::all(self.connection())
             .map_err(|e| self.dir.database_error("reading the outbox", e))?;
         let mut held = BTreeSet::new();
+        // A not-before that has passed, or whose room has no entry left,
+        // is done with.
+        let now = self.now();
+        let rooms: BTreeSet<&str> = pending.iter().map(|entry| entry.room.as_str()).collect();
+        self.outbox_not_before
+            .retain(|room, not_before| *not_before > now && rooms.contains(room.as_str()));
         for entry in pending {
             // An earlier entry of this room is still waiting (decision
             // mimid-1wgh.349).
             if held.contains(&entry.room) {
+                continue;
+            }
+            // The provider asked for this room's requests no sooner
+            // (binary-live-stream.md §5.6; bead mimid-xqh1).
+            if self.outbox_not_before.contains_key(&entry.room) {
+                tracing::debug!(
+                    name: "agent_outbox_not_yet",
+                    room_id = entry.room,
+                    "the room's outbox entries wait for the provider's retryAfter"
+                );
+                held.insert(entry.room);
                 continue;
             }
             let id = entry.id;
@@ -6322,7 +6401,10 @@ impl Agent {
                             })?;
                             None
                         }
-                        Err(e) => Some(e),
+                        Err(e) => {
+                            self.hold_for_retry_after(&entry.room, &e);
+                            Some(e)
+                        }
                     }
                 }
                 outbox::Kind::Commit | outbox::Kind::Proposals | outbox::Kind::ExternalCommit => {
@@ -6351,6 +6433,28 @@ impl Agent {
             );
         }
         Ok(held)
+    }
+
+    /// Holds back `room`'s outbox entries for the `retryAfter` of `error`,
+    /// when it is a `rateLimited` that carries one: the stream waits out a
+    /// short one itself and gives up on a longer one, or after three, and
+    /// a later sync must still not send before it (docs/design/binary-live-stream.md
+    /// §5.6: "at least `retryAfter` seconds"; bead mimid-xqh1). The wait
+    /// is [`crate::provider::held_wait`], from [`Agent::now`].
+    fn hold_for_retry_after(&mut self, room: &str, error: &AgentError) {
+        let AgentError::Method {
+            kind,
+            retry_after: Some(retry_after),
+            ..
+        } = error
+        else {
+            return;
+        };
+        if kind != mimid_live::code::RATE_LIMITED {
+            return;
+        }
+        let not_before = self.now() + crate::provider::held_wait(*retry_after);
+        self.outbox_not_before.insert(room.to_owned(), not_before);
     }
 
     /// Inside a transaction: the hub accepted outbox entry `entry`, the

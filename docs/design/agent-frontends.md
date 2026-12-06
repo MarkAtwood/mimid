@@ -1003,13 +1003,16 @@ step runs the full check list in AGENTS.md before its commit.
       entry is removed (a Commit cleared, an external Commit's group
       deleted) and the refusal returned. A refusal is the hub's, or any
       method error of the provider's but `serverFail`,
-      `serverUnavailable` and `rateLimited`: by RFC 8620 §3.6.2 it left
-      the server unchanged, and the same request would be refused again
-      (decision mimid-1wgh.349; `AgentError::request_outcome`). No
-      answer (an error reaching the server), `serverFail` (which "may
+      `serverUnavailable`, `rateLimited` and `unauthorized`: by RFC 8620
+      §3.6.2 it left the server unchanged, and the same request would be
+      refused again (decision mimid-1wgh.349; `AgentError::request_outcome`).
+      No answer (an error reaching the server), `serverFail` (which "may
       have had an effect", binary-live-stream.md §5.4), or
-      `serverUnavailable` or `rateLimited` (not applied, may pass later):
-      the entry stays, and with it a Commit's pending state. A message
+      `serverUnavailable`, `rateLimited` or `unauthorized` (not applied,
+      may pass later; `unauthorized` is the token failing, not the
+      request, and a sync with a working credential sends the entry
+      again; Mark 2026-12-06 on bead mimid-xqh1): the entry stays, and
+      with it a Commit's pending state. A message
       is then `AgentError::Queued`,
       not a failure (bead mimid-7n7n.19): `Store::send_message` and
       `send_call` record it as `Delivery::Pending` under the caller's key,
@@ -1056,7 +1059,18 @@ step runs the full check list in AGENTS.md before its commit.
       later sync, which reads them again from the position before them;
       the other rooms' entries, their Messages and the rest of the sync
       (invites, joins) go on. The held entry is logged
-      (`agent_outbox_held`) and sent again at each sync. Before, any
+      (`agent_outbox_held`) and sent again at each sync, except after a
+      `rateLimited` whose `retryAfter` the stream did not wait out itself
+      (over 30 s, or after its three waits): the agent then records a
+      not-before for the room, now plus that `retryAfter` (at least the
+      first wait of the stream's `rateLimited` schedule,
+      `provider::held_wait` over `crate::backoff`), and skips the room's
+      entries until it has passed, holding the room back meanwhile as
+      above (binary-live-stream.md §5.6: "at least `retryAfter`
+      seconds"; bead mimid-xqh1). The not-before is in memory only: the
+      outbox is persisted but the provider's limit is not the agent's to
+      remember, and after a restart a provider still limiting answers
+      `rateLimited` again. Before, any
       error sending an entry again failed the whole sync, every sync, and
       a definite refusal of the provider's was taken for a lost answer
       (bead mimid-7n7n.26 made every error "outcome unknown"). Tests:

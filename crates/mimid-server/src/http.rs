@@ -86,6 +86,7 @@ use crate::follower::consent::ConsentViolation;
 use crate::follower::{Follower, FollowerError};
 use crate::hub::{Hub, HubError, identity_domain};
 use crate::peer::RejectionFields;
+use mimid_telemetry::refusals::Refusal;
 
 /// The largest request body accepted, in bytes. INVENTED, NOT FROM SPEC
 /// (decision mimid-1wgh.6.8).
@@ -274,12 +275,14 @@ async fn group_info(
 /// "nothing to compare against" rather than as a gap. The value is an
 /// RFC 9651 Integer whose unknown parameters are skipped
 /// ([`crate::fanout_sequence`]; decision mimid-1wgh.37.104.16). One that
-/// fails to parse or is not a sequence is also 0: RFC 9651 §4.2 lets
-/// the field be ignored, a header this provider cannot read says nothing
-/// about its position, and refusing the delivery over it would have the
-/// hub drop the message (decision mimid-1wgh.6.19). Whether the draft
-/// should require this or the other §4.2 choice is decision bead
-/// mimid-1wgh.37.104.19.
+/// fails to parse or is not a sequence is also 0: draft-atwood-mimi-catchup
+/// says a field that fails to parse is ignored, the same as an absent
+/// field, which is one of RFC 9651 §4.2's two choices (decision
+/// mimid-1wgh.37.104.19); refusing the delivery over it would have the
+/// hub drop the message (decision mimid-1wgh.6.19). The failure is a
+/// WARN, `fanout_sequence_ignored`, at most one line a minute
+/// ([`Refusal::FanoutSequenceIgnored`]), since a broken hub's numbering
+/// shows nowhere else and the hub decides how many.
 fn fanout_sequence(headers: &HeaderMap) -> u64 {
     let lines = headers
         .get_all(crate::peer::FANOUT_SEQUENCE_HEADER)
@@ -288,10 +291,17 @@ fn fanout_sequence(headers: &HeaderMap) -> u64 {
     match crate::fanout_sequence::parse_lines(lines) {
         Ok(sequence) => sequence.unwrap_or(0),
         Err(error) => {
-            tracing::debug!(
-                error = &error as &dyn Error,
-                "fanout sequence header ignored"
-            );
+            // Decision mimid-1wgh.37.104.19: ignored as absent, logged
+            // once per window (bead mimid-sami).
+            if let Some(suppressed) = Refusal::FanoutSequenceIgnored.count() {
+                tracing::warn!(
+                    name: "fanout_sequence_ignored",
+                    error = &error as &dyn Error,
+                    suppressed,
+                    "the delivery's fanout sequence header does not parse; it is ignored, as \
+                     if absent"
+                );
+            }
             0
         }
     }
@@ -847,17 +857,34 @@ mod tests {
     /// skipping a parameter it does not know, such as the hash-chain
     /// entry a later hub may send (decision mimid-1wgh.37.104.16); and a
     /// field that fails, from a bad value or from two lines, reads as
-    /// no header at all.
+    /// no header at all (decision mimid-1wgh.37.104.19).
+    ///
+    /// The failure is logged as a WARN with its stable name, once per
+    /// window, and every one is counted. The window is process-global,
+    /// so this is the only test in this binary that provokes it.
     #[test]
     fn the_notify_sequence_header_is_a_structured_integer() {
-        assert_eq!(sequence_of(&["5"]), 5);
-        assert_eq!(sequence_of(&["5;chain=:AAECAw==:"]), 5);
-        assert_eq!(sequence_of(&["5; v=2; note=\"x\""]), 5);
-        assert_eq!(sequence_of(&[]), 0);
-        assert_eq!(sequence_of(&["5", "6"]), 0);
-        assert_eq!(sequence_of(&["5.0"]), 0);
-        assert_eq!(sequence_of(&["0"]), 0);
-        assert_eq!(sequence_of(&["5;Chain=1"]), 0);
+        let before = Refusal::FanoutSequenceIgnored.total();
+        let captured = lines(|| {
+            assert_eq!(sequence_of(&["5"]), 5);
+            assert_eq!(sequence_of(&["5;chain=:AAECAw==:"]), 5);
+            assert_eq!(sequence_of(&["5; v=2; note=\"x\""]), 5);
+            assert_eq!(sequence_of(&[]), 0);
+            assert_eq!(sequence_of(&["5", "6"]), 0);
+            assert_eq!(sequence_of(&["5.0"]), 0);
+            assert_eq!(sequence_of(&["0"]), 0);
+            assert_eq!(sequence_of(&["5;Chain=1"]), 0);
+        });
+        assert_eq!(
+            Refusal::FanoutSequenceIgnored.total(),
+            before + 4,
+            "every failing field counted; an absent one is not a failure"
+        );
+        let logged = above_debug(&captured);
+        assert_eq!(logged.len(), 1, "one line in the window: {captured:#?}");
+        assert_eq!(logged[0]["level"], "WARN");
+        assert_eq!(logged[0]["event"], "fanout_sequence_ignored");
+        assert_eq!(logged[0]["fields"]["suppressed"], 0);
     }
 
     /// A relayed `/update` that the peer hub answered `400` with an
