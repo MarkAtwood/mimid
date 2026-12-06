@@ -1825,8 +1825,53 @@ async fn get_eventsource(
     };
     let (sender, receiver) = mpsc::channel(EVENT_BUFFER);
     let credential = login.map(|axum::Extension(login)| login.id);
-    tokio::spawn(stream(endpoint, chat, params, sender, credential));
+    // Listening, and the states read, before the response goes out: the
+    // client reads the current states once it has the response, so every
+    // change from then on must find the stream subscribed. Left to the
+    // stream's task, both waited for its first poll, and a change made
+    // before it (a Chat moving between the client's read and that poll)
+    // was in the states the task started from and was never reported
+    // (bead mimid-awnp). The same holds for a revocation.
+    if let Some(opened) = Opened::new(&endpoint, &chat, &params).await {
+        tokio::spawn(stream(endpoint, chat, params, sender, credential, opened));
+    }
     Sse::new(ReceiverStream::new(receiver)).into_response()
+}
+
+/// What an EventSource stream starts from, taken before its response is
+/// sent: its subscriptions, and the account's states they are changes
+/// from.
+struct Opened {
+    changes: broadcast::Receiver<()>,
+    credentials: watch::Receiver<u64>,
+    last: BTreeMap<&'static str, String>,
+}
+
+impl Opened {
+    /// Subscribes, then reads the states, so no change falls between;
+    /// `None`, logged, when the states cannot be read, and the stream
+    /// then ends at once.
+    async fn new(endpoint: &Endpoint, chat: &AgentChat, params: &Params) -> Option<Self> {
+        let changes = endpoint.changes.subscribe();
+        // docs/design/frontend-auth.md §3.7: the stream ends once the
+        // credential that opened it is revoked.
+        let credentials = endpoint.credentials.changes();
+        match states(chat, &params.types).await {
+            Ok(last) => Some(Self {
+                changes,
+                credentials,
+                last,
+            }),
+            Err(error) => {
+                tracing::error!(
+                    name: "agent_eventsource_state_failed",
+                    error,
+                    "eventsource could not read the account's states"
+                );
+                None
+            }
+        }
+    }
 }
 
 /// The account's state strings for `types`.
@@ -1850,33 +1895,24 @@ async fn states(
     Ok(states)
 }
 
-/// Sends events about `chat` until the client goes away, the daemon stops,
-/// or, with `closeafter=state`, the first `state` event is sent. No state
-/// is sent at connection: the client reads the current states itself.
+/// Sends events about `chat`, as changes from the states in `opened`,
+/// until the client goes away, the daemon stops, or, with
+/// `closeafter=state`, the first `state` event is sent. No state is sent
+/// at connection: the client reads the current states itself.
 async fn stream(
     endpoint: Arc<Endpoint>,
     chat: Arc<AgentChat>,
     params: Params,
     sender: mpsc::Sender<Result<Event, Infallible>>,
     credential: Option<CredentialId>,
+    opened: Opened,
 ) {
-    // Subscribe before reading the states, so no change falls between.
-    let mut changes = endpoint.changes.subscribe();
+    let Opened {
+        mut changes,
+        mut credentials,
+        mut last,
+    } = opened;
     let mut stop = endpoint.stop.clone();
-    // docs/design/frontend-auth.md §3.7: the stream ends once the
-    // credential that opened it is revoked.
-    let mut credentials = endpoint.credentials.changes();
-    let mut last = match states(&chat, &params.types).await {
-        Ok(states) => states,
-        Err(error) => {
-            tracing::error!(
-                name: "agent_eventsource_state_failed",
-                error,
-                "eventsource could not read the account's states"
-            );
-            return;
-        }
-    };
     let mut ping_due = params
         .ping
         .map(|interval| tokio::time::Instant::now() + interval);
@@ -2421,5 +2457,149 @@ mod tests {
         let core = &session["capabilities"][CORE_CAPABILITY];
         assert_eq!(core["maxSizeUpload"], json!(MAX_SIZE_UPLOAD));
         assert_eq!(core["maxConcurrentUpload"], json!(MAX_CONCURRENT_UPLOAD));
+    }
+
+    /// A provider for `user` on a.example, as mimid-server's `main.rs`
+    /// wires one with no peers: its base URL and `user`'s token.
+    async fn provider(dir: &std::path::Path, user: &str) -> (String, String) {
+        use mimid_server::config::{BaseUrl, Domain};
+        use mimid_server::follower::Follower;
+        use mimid_server::follower::key_packages::KeyPackages;
+        use mimid_server::follower::relay::Relay;
+        use mimid_server::hub::fanout::Fanout;
+        use mimid_server::hub::{Clock, Hub, SystemClock};
+        use mimid_server::peer::PeerClient;
+        use mimid_server::store::Store;
+        use mimid_server::stream::StreamOptions;
+
+        let domain = Domain::try_from("a.example".to_owned()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_text = format!("http://{}", listener.local_addr().unwrap());
+        let base = BaseUrl::try_from(base_text.clone()).unwrap();
+        let store = Store::open_without_fsync(&dir.join("a.example.sqlite"), &domain)
+            .await
+            .unwrap();
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let peers = || PeerClient::new(&domain, BTreeMap::new()).unwrap();
+        let key_packages = Arc::new(KeyPackages::new(
+            store.clone(),
+            domain.clone(),
+            Arc::clone(&clock),
+        ));
+        let follower = Arc::new(
+            Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+                .with_peers(peers())
+                .with_key_packages(Arc::clone(&key_packages)),
+        );
+        let fanout = Fanout::new(
+            store.clone(),
+            domain.clone(),
+            peers(),
+            Arc::clone(&follower),
+            Arc::clone(&clock),
+        )
+        .spawn();
+        let hub = Arc::new(
+            Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+                .await
+                .unwrap()
+                .with_fanout(fanout)
+                .with_peers(peers())
+                .with_base_url(base.clone())
+                .with_local_key_material(Arc::clone(&key_packages) as _),
+        );
+        follower
+            .set_relay(Relay::new(Arc::clone(&hub), peers()))
+            .unwrap();
+        let account = store.create_account(&domain, user, 1).await.unwrap();
+        let token = store.issue_token(&account, 2).await.unwrap();
+        let live = mimid_server::stream::router(
+            &base,
+            store,
+            Arc::clone(&hub),
+            Arc::clone(&follower),
+            StreamOptions::default(),
+        )
+        .unwrap();
+        let app =
+            mimid_server::http::router(mimid_server::directory::directory(&base), hub, follower)
+                .merge(live);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base_text, token.expose_secret())
+    }
+
+    /// Bead mimid-awnp: an EventSource stream listens from before its
+    /// response is sent. The client reads the current states once it has
+    /// the response (RFC 8620 §7.3), so a change after that must be
+    /// reported. When the stream subscribed in a task of its own, a
+    /// change between the response and that task's first poll was in the
+    /// states it started from and was never reported, and a test waiting
+    /// for it hung.
+    ///
+    /// The runtime has one thread and the handler is called directly
+    /// with nothing serving, so no task the handler spawned runs until
+    /// this one waits: the change below falls in that window every time.
+    #[tokio::test]
+    async fn an_eventsource_stream_listens_before_its_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let user = "mimi://a.example/u/alice";
+        let (base, token) = provider(dir, user).await;
+        let token_file = dir.join("server-token");
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
+        let config = crate::Config::parse(&format!(
+            r#"
+            server_url = "{base}"
+            user_uri = "{user}"
+            token_file = "{}"
+            state_dir = "{}"
+            listen = "127.0.0.1:0"
+            "#,
+            token_file.display(),
+            dir.join("state").display(),
+        ))
+        .unwrap();
+        let daemon = crate::Daemon::start(&config).await.unwrap();
+        let endpoint = Arc::clone(daemon.endpoint().unwrap());
+        let response = get_eventsource(
+            State(Arc::clone(&endpoint)),
+            None,
+            Query(query(&[
+                ("types", "*"),
+                ("closeafter", "no"),
+                ("ping", "0"),
+            ])),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // A tick sent from here on has a stream to hear it.
+        assert_eq!(endpoint.changes.receiver_count(), 1);
+
+        // A Chat made and saved now, told as the daemon's feed forwarder
+        // tells each save.
+        let store = &endpoint.store;
+        store
+            .create_room(store.new_key(), "talk", &[])
+            .await
+            .unwrap();
+        store.save().await.unwrap();
+        endpoint.changes.send(()).unwrap();
+        let mut body = response.into_body().into_data_stream();
+        let mut text = String::new();
+        let event = loop {
+            if let Some(end) = text.find("\n\n") {
+                break text[..end].to_owned();
+            }
+            let chunk = futures::StreamExt::next(&mut body).await.unwrap().unwrap();
+            text.push_str(std::str::from_utf8(&chunk).unwrap());
+        };
+        let (_, data) = event.split_once("data: ").expect("one data line");
+        assert!(event.starts_with("event: state\n"), "{event}");
+        let data: Value = serde_json::from_str(data).unwrap();
+        let account = endpoint.jmap.as_ref().unwrap().chat.account_id().clone();
+        assert!(
+            data["changed"][account.as_ref()].get("Chat").is_some(),
+            "{data}"
+        );
     }
 }

@@ -299,13 +299,11 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
     log.append(&time(3), &Parameters::default(), &signer, &[k1])
         .unwrap();
     write_log(&file1, &log);
-    // Taking a log notifies `sync_wanted`, whose sync saves, so d1's
-    // change feed is what says the watch has run.
-    common::until_probe("d1 to take the file's log", &d1.store, || async {
-        let (status, _) = post_log(&d1, &v2).await;
-        (status == 422).then_some(())
-    })
-    .await;
+    // The file is looked at before each sync, so the end of a round is
+    // what says the watch has run. The change feed is not: it moves
+    // only when the take commits in a room, and a credential offered as
+    // a proposal, or refused by the hub, records nothing.
+    until_round("d1 to take the file's log", &d1, || moved_past(&d1, &v2)).await;
     let (status, answer) = post_log(&d1, &log).await;
     assert_eq!((status, answer["unchanged"].clone()), (200, json!(true)));
 
@@ -315,8 +313,10 @@ async fn a_running_daemon_takes_a_newer_log_from_its_endpoint_and_its_file() {
 }
 
 /// Waits until `probe` holds, looking again at the end of each sync
-/// round of `daemon`'s runner. With an hour between turns, a round is
-/// what something woke the loop for: here, the file watch.
+/// round of `daemon`'s runner. The rounds are followed from before the
+/// first look, so a round that ends after it is not missed. With an hour
+/// between turns, a round is what something woke the loop for: in the
+/// test below, the file watch.
 async fn until_round<F, Fut>(what: &str, daemon: &Running, probe: F)
 where
     F: Fn() -> Fut,
@@ -373,13 +373,15 @@ async fn the_log_file_is_taken_when_written_without_waiting_for_a_turn() {
 
     // Cut off inside its last entry, as a reader racing an in-place
     // write sees it: it does not verify, and v2 stays the log. A round
-    // has ended since the cut write; whether that round saw it or not,
-    // the whole write after it must be taken.
+    // ends once the cut file is written, the one its write wakes or one
+    // already under way; whether that round saw it or not, the whole
+    // write after it must be taken. The rounds are followed from before
+    // the write: the round it wakes can end before the next line runs,
+    // and with an hour between turns no other comes (bead mimid-awnp).
     let v2 = next(&mut log, 3);
     let whole = log.did_log();
-    std::fs::write(&file, &whole[..whole.len() - 10]).unwrap();
     let mut rounds = d.store.sync_rounds();
-    rounds.borrow_and_update();
+    std::fs::write(&file, &whole[..whole.len() - 10]).unwrap();
     rounds.changed().await.unwrap();
     let (status, answer) = post_log(&d, &v2).await;
     assert_eq!((status, answer["unchanged"].clone()), (200, json!(true)));

@@ -71,6 +71,10 @@ pub(super) struct Seen {
     name: Option<OsString>,
 }
 
+/// A test's step run between a failed watch and its parent's.
+#[cfg(test)]
+type Between = Box<dyn FnMut(&Path) + Send>;
+
 /// The inotify instance and what each of its watches is for.
 pub(crate) struct Watches {
     fd: OwnedFd,
@@ -78,6 +82,10 @@ pub(crate) struct Watches {
     wds: HashMap<i32, Vec<Role>>,
     /// Some directory is neither watched nor waited for at an ancestor.
     degraded: bool,
+    /// Called with a missing directory after its watch failed and
+    /// before its parent's is added, so a test can make it in between.
+    #[cfg(test)]
+    between: Option<Between>,
 }
 
 /// Whether `error` from `inotify_add_watch` means the path is not there
@@ -124,6 +132,8 @@ impl Watches {
             targets,
             wds: HashMap::new(),
             degraded: false,
+            #[cfg(test)]
+            between: None,
         };
         watches.rewatch();
         Ok(watches)
@@ -133,47 +143,78 @@ impl Watches {
         inotify::add_watch(&self.fd, path, MASK)
     }
 
+    /// Where target `index` is watched, and why: its directory, or, while
+    /// that is missing, its nearest existing ancestor, for the next
+    /// component down. Every watch added on the way is pushed to `added`.
+    ///
+    /// A directory made after its watch failed and before its parent's
+    /// was added is not reported: its `IN_CREATE` came before there was a
+    /// watch to queue it on (bead mimid-awnp). So once the parent is
+    /// watched, the child is looked for, and if it is there now the
+    /// search starts again from the target's directory. A child made
+    /// after that look is reported by the parent's watch.
+    fn place(
+        &mut self,
+        index: usize,
+        added: &mut Vec<i32>,
+    ) -> Result<(i32, Role), (PathBuf, Errno)> {
+        let dir = self.targets[index].dir.clone();
+        'down: loop {
+            let error = match self.add(&dir) {
+                Ok(wd) => {
+                    added.push(wd);
+                    return Ok((wd, Role::Dir(index)));
+                }
+                Err(error) => error,
+            };
+            if !missing(error) {
+                return Err((dir, error));
+            }
+            let mut child = dir.as_path();
+            loop {
+                let (Some(parent), Some(next)) = (parent_of(child), child.file_name()) else {
+                    return Err((child.to_owned(), Errno::NOENT));
+                };
+                #[cfg(test)]
+                if let Some(between) = self.between.as_mut() {
+                    between(child);
+                }
+                match self.add(parent) {
+                    Ok(wd) => {
+                        added.push(wd);
+                        if child.is_dir() {
+                            continue 'down;
+                        }
+                        return Ok((wd, Role::Ancestor(index, next.to_owned())));
+                    }
+                    Err(error) if missing(error) => child = parent,
+                    Err(error) => return Err((parent.to_owned(), error)),
+                }
+            }
+        }
+    }
+
     /// Adds every watch again by path, waiting at an ancestor for a
     /// directory that is missing, and removes the watches no longer
     /// wanted (one left on a directory that moved away, an ancestor
     /// whose child has come).
     fn rewatch(&mut self) {
         let mut wds: HashMap<i32, Vec<Role>> = HashMap::new();
+        let mut added: Vec<i32> = Vec::new();
         let mut failed: Option<(PathBuf, Errno)> = None;
-        for (index, target) in self.targets.iter().enumerate() {
-            let error = match self.add(&target.dir) {
-                Ok(wd) => {
-                    wds.entry(wd).or_default().push(Role::Dir(index));
-                    continue;
-                }
-                Err(error) => error,
-            };
-            if !missing(error) {
-                failed = Some((target.dir.clone(), error));
-                continue;
-            }
-            let mut child = target.dir.as_path();
-            loop {
-                let (Some(parent), Some(next)) = (parent_of(child), child.file_name()) else {
-                    failed = Some((child.to_owned(), Errno::NOENT));
-                    break;
-                };
-                match self.add(parent) {
-                    Ok(wd) => {
-                        wds.entry(wd)
-                            .or_default()
-                            .push(Role::Ancestor(index, next.to_owned()));
-                        break;
-                    }
-                    Err(error) if missing(error) => child = parent,
-                    Err(error) => {
-                        failed = Some((parent.to_owned(), error));
-                        break;
-                    }
-                }
+        for index in 0..self.targets.len() {
+            match self.place(index, &mut added) {
+                Ok((wd, role)) => wds.entry(wd).or_default().push(role),
+                Err(failure) => failed = Some(failure),
             }
         }
-        for old in self.wds.keys().filter(|wd| !wds.contains_key(wd)) {
+        // A watch added on the way and not kept is removed as well.
+        for old in self
+            .wds
+            .keys()
+            .chain(&added)
+            .filter(|wd| !wds.contains_key(wd))
+        {
             // The kernel may already have dropped it (a deleted
             // directory): nothing to do then.
             let _ = inotify::remove_watch(&self.fd, *old);
@@ -442,6 +483,33 @@ mod tests {
         // removed, and their IN_IGNORED is no reason to look.
         assert_eq!(watches.wds.len(), 1);
         assert!(!take(&mut watches));
+    }
+
+    /// Bead mimid-awnp: a directory made after its watch failed and
+    /// before its parent's was added sent its IN_CREATE to no watch, so
+    /// the watch waited at the parent for a directory already there, and
+    /// a log written into it woke nothing. The hook makes the directory
+    /// in that window every time.
+    #[test]
+    fn a_directory_made_while_its_parent_is_being_watched_is_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("a");
+        std::fs::create_dir(&sub).unwrap();
+        let log = sub.join("did.jsonl");
+        let mut watches = Watches::new(&[&log]).unwrap();
+        std::fs::remove_dir(&sub).unwrap();
+        let made = sub.clone();
+        watches.between = Some(Box::new(move |missing: &Path| {
+            if missing == made && !made.exists() {
+                std::fs::create_dir(&made).unwrap();
+            }
+        }));
+        // The loss of the watch: it is placed again, the directory made
+        // between the two adds.
+        assert!(take(&mut watches));
+        assert_eq!(roles(&watches), [Role::Dir(0)]);
+        std::fs::write(&log, b"x").unwrap();
+        assert!(take(&mut watches));
     }
 
     /// A directory moved away and another put in its place: the watch
