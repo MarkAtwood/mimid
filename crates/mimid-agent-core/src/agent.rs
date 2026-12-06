@@ -3199,8 +3199,13 @@ impl Agent {
         // Joining a group this device has a pending invite to is the
         // invite's business (Agent::join), not this.
         let invited = self.invited_groups();
+        // self-room.md §4.3: of the user's self rooms, only the one they
+        // converge on is joined (bead mimid-36b2). In octet order, the
+        // first self room of the pass is the smallest of those listed.
+        rooms.sort();
+        let mut kept = self.self_room();
         for room in rooms {
-            match self.join_external(&room, &invited, false).await {
+            match self.join_external(&room, &invited, false, &mut kept).await {
                 Ok(()) => {
                     tracing::info!(
                         name: "own_room_joined",
@@ -3418,13 +3423,15 @@ impl Agent {
     /// of a room whose group fell behind ([`Agent::recover_gaps`]): the
     /// group this device has for it is deleted in the transaction that
     /// makes the new one, and the external Commit removes this device's
-    /// old leaf (a resync, RFC 9420 §12.4.3.2). The error comes with what
-    /// it means for the room.
+    /// old leaf (a resync, RFC 9420 §12.4.3.2). `kept` is as for
+    /// [`Agent::join_opened`]. The error comes with what it means for the
+    /// room.
     async fn join_external(
         &mut self,
         room: &str,
         invited: &std::collections::BTreeSet<Vec<u8>>,
         rejoin: bool,
+        kept: &mut Option<String>,
     ) -> Result<(), (AgentError, NotJoined)> {
         // A key of its own: the request is for a group this device is not
         // in, and needs no tie to its leaves.
@@ -3438,8 +3445,15 @@ impl Agent {
                 FetchFailure::Refused(_, e) => (e, NotJoined::Skip),
                 FetchFailure::Invalid(e) => (e, NotJoined::Never),
             })?;
-        self.join_opened(room, opened, invited, JoinAs::OwnClient { rejoin }, false)
-            .await
+        self.join_opened(
+            room,
+            opened,
+            invited,
+            JoinAs::OwnClient { rejoin },
+            false,
+            kept,
+        )
+        .await
     }
 
     /// Joins `room`, a room the user found in the room catalogue
@@ -3537,8 +3551,9 @@ impl Agent {
             JoinAs::Open { role }
         };
         let invited = self.invited_groups();
+        let mut kept = self.self_room();
         let joined = self
-            .join_opened(room, opened, &invited, join_as, true)
+            .join_opened(room, opened, &invited, join_as, true, &mut kept)
             .await
             .map_err(|(error, _)| error);
         match &joined {
@@ -3581,8 +3596,13 @@ impl Agent {
     /// [`Agent::join_open`], from the answer `opened` to their GroupInfo
     /// request: made, kept in the outbox and sent. `requested` is for
     /// [`Agent::join_open`]: the outbox entry says so, and its acceptance
-    /// is reported with [`Event::JoinOpenAccepted`]. The error comes with
-    /// what it means for the room.
+    /// is reported with [`Event::JoinOpenAccepted`]. `kept` is the self
+    /// room of the user's the caller knows the devices converge on, this
+    /// device's [`Agent::self_room`] or one an earlier join of the same
+    /// pass tried: a self room the comparison of self-room.md §4.3 does
+    /// not keep over it is not joined (bead mimid-36b2), and one it keeps
+    /// becomes `kept`. A rejoin is of a room this device is in, and is
+    /// never passed over. The error comes with what it means for the room.
     async fn join_opened(
         &mut self,
         room: &str,
@@ -3590,6 +3610,7 @@ impl Agent {
         invited: &std::collections::BTreeSet<Vec<u8>>,
         join_as: JoinAs,
         requested: bool,
+        kept: &mut Option<String>,
     ) -> Result<(), (AgentError, NotJoined)> {
         let later = |e: AgentError| (e, NotJoined::Later);
         let never = |e: AgentError| (e, NotJoined::Never);
@@ -3624,6 +3645,20 @@ impl Agent {
             return Err(skip(AgentError::Invalid(format!(
                 "{room} is this user's self room, and [self_room] enabled is false"
             ))));
+        }
+        // self-room.md §4.3: the user's devices are leaving a self room
+        // that is not the kept one, and its Chat is unbound once they
+        // have, so a join of it would be refused or left at once.
+        if self_room && !rejoin {
+            if let Some(other) = kept.as_deref()
+                && crate::self_room::kept([other, room]) != Some(room)
+            {
+                return Err(skip(AgentError::Invalid(format!(
+                    "{room} is a self room of this user's that its devices leave \
+                     for {other}, the one with the smaller URI"
+                ))));
+            }
+            *kept = Some(room.to_owned());
         }
         let leaf_components: &[u16] = if self_room { &[MIMID_SELF_ROOM] } else { &[] };
         // room-policy-04 §8.1.1 canOpenJoin: the joiner "can add itself",
@@ -3715,7 +3750,7 @@ impl Agent {
                 continue;
             }
             match self
-                .join_external(&room, &std::collections::BTreeSet::new(), true)
+                .join_external(&room, &std::collections::BTreeSet::new(), true, &mut None)
                 .await
             {
                 Ok(()) => tracing::info!(
@@ -4896,11 +4931,13 @@ impl Agent {
 
     /// The user's self room on this device: of [`Agent::self_rooms`], the
     /// one with the smallest URI compared as octets (self-room.md §4.3;
-    /// decision mimid-1wgh.232), or `None` if this device is in none. The
+    /// decision mimid-1wgh.232; `self_room::kept`), or `None` if this
+    /// device is in none. The
     /// others are folded into it and left by the store's sync
     /// ([`Agent::abandon_self_room`]; bead mimid-7n7n.23.8).
     pub fn self_room(&self) -> Option<String> {
-        self.self_rooms().into_iter().next()
+        let rooms = self.self_rooms();
+        crate::self_room::kept(rooms.iter().map(String::as_str)).map(str::to_owned)
     }
 
     /// Leaves `room`, a self room of this user's that is not

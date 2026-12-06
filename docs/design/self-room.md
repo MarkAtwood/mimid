@@ -378,6 +378,21 @@ joining the kept room is a new leaf there, yet its own snapshot arrived
 first and cancelled the snapshot the others owed it: a snapshot now
 cancels only if it holds everything the receiver holds (§4.5).
 
+An own-rooms pass joins no self room but the kept one (bead
+mimid-36b2). A device already in a self room does not join another
+with a larger URI, and a device in none that finds two joins the
+smaller: the pass takes the account's Chats in octet order, and a
+self room, recognized from its GroupInfo before the external Commit is
+made (§4.2), is joined only if it is the smaller of itself and the
+self room this device is in or that the pass took first. The other is
+listed among the pass's skipped rooms and not tried again until the
+agent is opened again. Joining it was wasted work: the
+devices in it were leaving it and unbinding its Chat, and the provider
+refused the join once its Chat was gone (bead mimid-xnj3, whose
+refusal decision mimid-1wgh.349 handles). Both this choice and the
+kept room of the convergence go through mimid-agent-core's
+`self_room::kept`, so the two cannot disagree.
+
 ### 4.4 Losing a device
 
 `Store::forget_device` (action.rs) removes the lost device's
@@ -1170,6 +1185,7 @@ Paths below are under crates/.
 | Coalescing and padding | self_state_reads.rs `reads_within_the_delay_go_as_one_message`, `one_room_and_ten_rooms_read_are_the_same_size_on_the_wire` |
 | New device, another online / offline | mimid-agent-store/tests/self_state_snapshot.rs `a_new_device_gets_the_table_of_one_online`, `a_device_that_joins_while_the_others_are_away_gets_the_table_later` |
 | Two self rooms converge | self_state_snapshot.rs `two_self_rooms_made_at_once_converge_on_one_losing_no_op` |
+| Only the kept self room is joined | mimid-agent-core/tests/self_room.rs `a_device_joins_only_the_self_room_convergence_keeps`, `a_new_device_finding_two_self_rooms_joins_the_smaller` |
 | `forget_device` | mimid-agent-core/tests/self_room.rs `a_forgotten_device_leaves_the_self_room` |
 | did:webvh: a BasicCredential leaf | mimid-agent-store/tests/self_room_credentials.rs `did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported`, `did_webvh_a_basic_leaf_in_the_self_room_pauses_sending` |
 | BasicCredential: a new leaf's notice | self_room_credentials.rs `basic_each_new_own_device_raises_one_notice_with_the_count` |
