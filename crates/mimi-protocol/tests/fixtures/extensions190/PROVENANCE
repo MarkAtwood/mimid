@@ -36,8 +36,19 @@
 # FROM SPEC; encoded by hand from that decision's text. Read by
 # tests/refusal_reason.rs.
 #
+# key_material_request_required_components.hex (bead
+# mimid-1wgh.46.20.11) adds one entry the PR does not define:
+# required_components, component 0xf025, whose data is
+# struct { ComponentID components<V>; } (mls-extensions-11 §5
+# ComponentsList), as decision mimid-1wgh.355 lays it out. INVENTED, NOT
+# FROM SPEC; encoded by hand from that decision's text. Like
+# key_material_request_extensions.hex it is only the field, appended by
+# the test to ../haven/key_material_request.bin. Read by
+# tests/required_components.rs.
+#
 # Files:
 570f0298e3ed8a5c3f5a60672adf564b16ec3f128bd5be785044b1d6aa716926  key_material_request_extensions.hex
+b154812e4b18adb2c5c49fe2f145aeb67f6650baa2e1b73064f91a44a744cd0f  key_material_request_required_components.hex
 100bb26c4e56ad78c94c7cee8eb3241d73d564ab4e96ce78cdffd3ca29a93dd3  key_material_response_no_compatible_draft07.hex
 03cab1eab7a5f415e0195d4deab86c8540697c6340aff8e664cdca13fec93a24  key_material_response_no_compatible.hex
 16505e1b8e0adf5e0183a2658730442913db0dae050a2ee4def27a9dfabd9412  update_request_extensions.hex

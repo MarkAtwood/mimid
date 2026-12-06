@@ -637,13 +637,32 @@ impl Follower {
         from: &Domain,
         request: &[u8],
     ) -> Result<Vec<u8>, FollowerError> {
+        self.key_material_requiring(target_user, from, request, &[])
+            .await
+    }
+
+    /// As [`Follower::key_material`], serving only KeyPackages whose
+    /// LeafNode lists every component in `required_components`, the
+    /// request's required components entry (INVENTED, NOT FROM SPEC;
+    /// decision mimid-1wgh.355).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Follower::key_material`].
+    pub async fn key_material_requiring(
+        &self,
+        target_user: &str,
+        from: &Domain,
+        request: &[u8],
+        required_components: &[u16],
+    ) -> Result<Vec<u8>, FollowerError> {
         let Some(key_packages) = &self.key_packages else {
             KeyMaterialRequest::tls_deserialize_exact(request)
                 .map_err(FollowerError::InvalidRequest)?;
             return Err(FollowerError::NotImplemented("keyMaterial for local users"));
         };
         key_packages
-            .serve_key_material(from, target_user, request)
+            .serve_key_material_requiring(from, target_user, request, required_components)
             .await
             .map_err(|error| match error {
                 KeyMaterialError::InvalidRequest(error) => FollowerError::InvalidRequest(error),

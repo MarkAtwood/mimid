@@ -1138,6 +1138,20 @@ impl Observer {
         Ok(required_lists(self.group.group_context().extensions())?.required_safe_aad())
     }
 
+    /// The component ids the current GroupContext requires every member's
+    /// LeafNode to list in its `app_components` (mls-extensions-11 §5),
+    /// without GREASE ids and without app_components and safe_aad, whose
+    /// support is implied. Empty when the GroupContext has no
+    /// `app_components` list. A hub asks a target provider for KeyPackages
+    /// that list them (decision mimid-1wgh.355).
+    ///
+    /// # Errors
+    ///
+    /// As [`Observer::required_safe_aad`].
+    pub fn required_app_components(&self) -> Result<Vec<ComponentId>, ObserverError> {
+        Ok(required_lists(self.group.group_context().extensions())?.required_app_components())
+    }
+
     /// As [`Observer::required_safe_aad`], for the GroupContext of the epoch
     /// the pending Commit leads to, or `None` if no Commit is pending. Under
     /// mls-extensions-11 §5.1 an AppDataUpdate can change `safe_aad`, so a

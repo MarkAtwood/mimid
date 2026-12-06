@@ -34,7 +34,8 @@ use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST};
 use mimi_protocol::{
     ClientKeyMaterial, IdentifierUri, KeyMaterialRequest, KeyMaterialRequestTbs,
-    KeyMaterialResponse, KeyMaterialUserCode, ParticipantListData, Protocol, UserRolePair,
+    KeyMaterialResponse, KeyMaterialUserCode, ParticipantListData, Protocol, RequiredComponents,
+    UserRolePair, WireProfile,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{Capability, Role, RoleData};
@@ -355,12 +356,27 @@ struct Fixture {
 }
 
 async fn fixture(replies: Vec<Reply>) -> Fixture {
+    fixture_with_profiles(replies, BTreeMap::new()).await
+}
+
+/// As [`fixture`], speaking `profiles` to the peers they name, inbound
+/// and outbound.
+async fn fixture_with_profiles(
+    replies: Vec<Reply>,
+    profiles: BTreeMap<Domain, WireProfile>,
+) -> Fixture {
     let provider = Provider::start(replies).await;
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let follower = Follower::new(domain(), store, Arc::new(FixedClock(0)));
     let peers = BTreeMap::from([(domain_of(TARGET_DOMAIN), provider.base.clone())]);
-    let hub = hub.with_peers(PeerClient::new(&domain(), peers).unwrap());
+    let hub = hub
+        .with_peers(
+            PeerClient::new(&domain(), peers)
+                .unwrap()
+                .with_wire_profiles(profiles.clone()),
+        )
+        .with_wire_profiles(profiles);
     create_room(&hub).await;
     Fixture {
         _dir: dir,
@@ -448,6 +464,79 @@ async fn response_is_relayed_verbatim() {
     let (status, relayed) = f.post(CATHY_ENCODED, "b.example", body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(relayed, response);
+}
+
+/// To a target provider on the #190 profile the hub names the components
+/// its room requires (decision mimid-1wgh.355), with any the requester's
+/// provider named, after the client's signed request as received; the
+/// target's answer comes back as it was given.
+#[tokio::test]
+async fn the_hub_asks_a_190_target_for_the_components_its_room_requires() {
+    let key_package = mls_rs_key_package();
+    // success under the #190 profile, hand-assembled: an empty
+    // client_key_material_extensions after clientUri (PR #220).
+    let client = [
+        &[0x00][..],                                  // clientStatus success
+        &opaque(b"mimi://c.example/u/cathy/c/phone"), // clientUri
+        &[0x00],                                      // extensions: empty
+        &key_package,                                 // keyPackage
+    ]
+    .concat();
+    let answer = [
+        &[0x01, 0x00][..],         // protocol mls10, userStatus success
+        &opaque(CATHY.as_bytes()), // userUri
+        &opaque(&client),          // clients<V>
+    ]
+    .concat();
+    let profiles = BTreeMap::from([
+        (domain_of(TARGET_DOMAIN), WireProfile::Extensions190),
+        (domain_of("b.example"), WireProfile::Extensions190),
+    ]);
+    let f = fixture_with_profiles(vec![ok(answer.clone()), ok(answer.clone())], profiles).await;
+
+    let body = request(&Ask::default());
+    let relayed = f.ask("b.example", &body).await.unwrap();
+    assert_eq!(relayed, success_response(&key_package));
+    // The room requires 0x0021 to 0x0029 (ROOM_APP_COMPONENTS).
+    let room_entry = [
+        &[
+            0x16, // key_material_request_extensions: component_data<V>, 22 bytes
+            0xf0, 0x25, // component_id required_components
+            0x13, // data<V>, 19 bytes
+        ][..],
+        &ROOM_APP_COMPONENTS, // components<V>: 0x0021..0x0029
+    ]
+    .concat();
+    assert_eq!(f.provider.received()[0].body, [body, room_entry].concat());
+
+    // Over HTTP from a #190 requester's provider that names 0xf021: the
+    // union, sorted.
+    let body = request(&Ask::default());
+    let asked = KeyMaterialRequest::tls_deserialize_exact(body.as_slice())
+        .unwrap()
+        .encode(
+            WireProfile::Extensions190,
+            &RequiredComponents::new([0xf021])
+                .unwrap()
+                .to_dictionary()
+                .unwrap(),
+        )
+        .unwrap();
+    let (status, relayed) = f.post(CATHY_ENCODED, "b.example", asked).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(relayed, answer);
+    let union_entry = [
+        &[
+            0x18, // component_data<V>, 24 bytes
+            0xf0, 0x25, // component_id required_components
+            0x15, // data<V>, 21 bytes
+            0x14, // components<V>, 20 bytes
+        ][..],
+        &ROOM_APP_COMPONENTS[1..], // 0x0021..0x0029
+        &[0xf0, 0x21],             // 0xf021
+    ]
+    .concat();
+    assert_eq!(f.provider.received()[1].body, [body, union_entry].concat());
 }
 
 #[tokio::test]

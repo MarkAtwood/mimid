@@ -33,7 +33,10 @@
 //!    verify, and suit the request
 //!    ([`mimi_mls::wire::VerifiedKeyPackageInfo::satisfies`], and, when it
 //!    requires `did_webvh`, [`mimi_didwebvh::key_package_lists_record`];
-//!    decision mimid-1wgh.4.81.36) are the candidates: one-time ones first, soonest `not_after` first, then the
+//!    decision mimid-1wgh.4.81.36; and, for a request from a #190 peer or
+//!    this server's hub that names required components,
+//!    [`mimi_mls::wire::VerifiedKeyPackageInfo::lists_components`],
+//!    INVENTED, NOT FROM SPEC, decision mimid-1wgh.355) are the candidates: one-time ones first, soonest `not_after` first, then the
 //!    last-resort one. The first candidate still stored is claimed, all
 //!    clients in one transaction ([`Store::claim_key_packages`]): a
 //!    one-time KeyPackage is removed, so it is never served twice; a
@@ -70,8 +73,8 @@
 //! - Consent is implicit ([`consent`]).
 //! - `nothingCompatible` never carries the client's capabilities.
 //! - Since KeyPackages must use suite 1 and requests must accept suite 1
-//!   (decision mimid-1wgh.5.61), only `requiredCapabilities` can make a
-//!   KeyPackage unsuitable.
+//!   (decision mimid-1wgh.5.61), only `requiredCapabilities` and the
+//!   required components can make a KeyPackage unsuitable.
 //! - ponytail: expired KeyPackages and claims are never deleted, only
 //!   skipped; the ceiling is storage growth. Upgrade path: a periodic sweep
 //!   of rows past `not_after`, and of claims once a Welcome matches
@@ -670,6 +673,27 @@ impl KeyPackages {
         target_user: &str,
         request: &[u8],
     ) -> Result<Vec<u8>, KeyMaterialError> {
+        self.serve_key_material_requiring(from, target_user, request, &[])
+            .await
+    }
+
+    /// As [`KeyPackages::serve_key_material`], where a KeyPackage suits the
+    /// request only if its LeafNode's `app_components` lists every
+    /// component in `required_components` (mls-extensions-11 §5), the
+    /// request's required components entry (INVENTED, NOT FROM SPEC;
+    /// decision mimid-1wgh.355). A client with usable KeyPackages none of
+    /// which lists them is `nothingCompatible`, and none is claimed.
+    ///
+    /// # Errors
+    ///
+    /// As for [`KeyPackages::serve_key_material`].
+    pub async fn serve_key_material_requiring(
+        &self,
+        from: &Domain,
+        target_user: &str,
+        request: &[u8],
+        required_components: &[u16],
+    ) -> Result<Vec<u8>, KeyMaterialError> {
         let decoded = KeyMaterialRequest::tls_deserialize_exact(request)
             .map_err(KeyMaterialError::InvalidRequest)?;
         let tbs = decoded.tbs();
@@ -755,8 +779,10 @@ impl KeyPackages {
             plan.usable = true;
             // A request that requires did_webvh also needs the record
             // component, which RequiredCapabilities cannot name (decision
-            // mimid-1wgh.4.81.36).
+            // mimid-1wgh.4.81.36); the required components entry names
+            // the room's (decision mimid-1wgh.355).
             if info.satisfies(&tbs.required_capabilities, &tbs.acceptable_ciphersuites)
+                && info.lists_components(required_components)
                 && mimi_didwebvh::key_package_lists_record(
                     &info,
                     &tbs.required_capabilities,
@@ -829,6 +855,7 @@ impl KeyPackages {
             user_status = ?user_status,
             clients = response_clients.len(),
             served,
+            required_components = ?required_components,
             "keyMaterial served"
         );
         KeyMaterialResponse {
@@ -848,9 +875,10 @@ impl LocalKeyMaterial for KeyPackages {
         target_user: &'a str,
         from: &'a Domain,
         request: &'a [u8],
+        required_components: &'a [u16],
     ) -> LocalKeyMaterialFuture<'a> {
         Box::pin(async move {
-            self.serve_key_material(from, target_user, request)
+            self.serve_key_material_requiring(from, target_user, request, required_components)
                 .await
                 .map_err(Into::into)
         })

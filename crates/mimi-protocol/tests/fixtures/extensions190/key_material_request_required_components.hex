@@ -1,0 +1,18 @@
+; The key_material_request_extensions field that follows
+; key_material_request_signature in a KeyMaterialRequest under the #190
+; profile (PR #220 at 18570b5), with one entry: required_components
+; 0xf025 (INVENTED, decision mimid-1wgh.355), whose data is
+; struct { ComponentID components<V>; } RequiredComponents, the layout of
+; mls-extensions-11 §5 ComponentsList. The test appends it to Haven's
+; protocol-07 fixture ../haven/key_material_request.bin.
+08                                  ; component_data<V>, length 8
+f0 25                               ; component_id = 0xf025
+                                    ;   required_components
+05                                  ; data<V>, length 5
+04                                  ; RequiredComponents.components<V>,
+                                    ;   length 4: two uint16
+00 03                               ; 0x0003 content_media_types
+                                    ;   (mls-extensions-11 §7.5)
+f0 21                               ; 0xf021 media_keys (mimid's
+                                    ;   private-use id, decision
+                                    ;   mimid-1wgh.112)

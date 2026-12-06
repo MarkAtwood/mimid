@@ -114,13 +114,13 @@ async fn requests_served_and_peer_calls_are_counted() {
     .unwrap();
     assert!(
         client
-            .key_material(&b, "mimi://b.example/u/bob", vec![0])
+            .key_material(&b, "mimi://b.example/u/bob", vec![0], &[])
             .await
             .is_err()
     );
     assert!(
         client
-            .key_material(&c, "mimi://c.example/u/cathy", vec![0])
+            .key_material(&c, "mimi://c.example/u/cathy", vec![0], &[])
             .await
             .is_err()
     );

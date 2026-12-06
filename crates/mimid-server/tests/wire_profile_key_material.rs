@@ -209,7 +209,7 @@ async fn the_peer_client_speaks_a_peers_profile_on_key_material() {
         .unwrap()
         .with_wire_profiles(BTreeMap::from([(b_example(), profile)]));
         let got = client
-            .key_material(&b_example(), CATHY, plain.clone())
+            .key_material(&b_example(), CATHY, plain.clone(), &[])
             .await
             .unwrap();
         // The peer gets the client's signed request with its encoding's
@@ -219,5 +219,51 @@ async fn the_peer_client_speaks_a_peers_profile_on_key_material() {
         assert_eq!(got, draft07, "{profile:?}");
         let (_, divergence) = KeyMaterialResponse::decode_for_requester(&got).unwrap();
         assert!(divergence.is_some(), "{profile:?}");
+    }
+}
+
+/// The required components (decision mimid-1wgh.355) go in the request's
+/// extensions to a #190 peer, as the hand-encoded entry; a protocol-07
+/// peer gets the client's request unchanged.
+#[tokio::test]
+async fn the_peer_client_names_required_components_to_a_190_peer_only() {
+    let plain = request().tls_serialize_detached().unwrap();
+    let answer = KeyMaterialResponse {
+        protocol: Protocol::Mls10,
+        user_status: KeyMaterialUserCode::NoConsent,
+        user_uri: uri(CATHY),
+        clients: Vec::new(),
+    }
+    .tls_serialize_detached()
+    .unwrap();
+    let entry = [
+        0x08, // key_material_request_extensions: component_data<V>, 8 bytes
+        0xf0, 0x25, // component_id required_components
+        0x05, // data<V>, 5 bytes
+        0x04, // components<V>, 4 bytes
+        0x00, 0x03, // content_media_types
+        0xf0, 0x21, // media_keys
+    ];
+    for (profile, sent) in [
+        (WireProfile::Draft07, plain.clone()),
+        (
+            WireProfile::Extensions190,
+            [plain.clone(), entry.to_vec()].concat(),
+        ),
+    ] {
+        // noConsent has no clients, so both profiles encode it alike.
+        let (base, seen) = start(answer.clone()).await;
+        let client = PeerClient::new(
+            &domain(),
+            BTreeMap::from([(b_example(), BaseUrl::try_from(base).unwrap())]),
+        )
+        .unwrap()
+        .with_wire_profiles(BTreeMap::from([(b_example(), profile)]));
+        let got = client
+            .key_material(&b_example(), CATHY, plain.clone(), &[0xf021, 0x0003])
+            .await
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), [sent], "{profile:?}");
+        assert_eq!(got, answer, "{profile:?}");
     }
 }

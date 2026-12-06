@@ -38,7 +38,9 @@ use mimid_server::peer::PeerClient;
 use mimid_server::store::{BearerToken, Store};
 use mimid_server::stream::{self, StreamOptions};
 
-use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, request};
+use key_packages::{
+    Ask, DAY, NO_REQUIREMENTS, ROOM_REQUIRES, client, key_package_listing, request,
+};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 /// A local user with a published KeyPackage.
@@ -93,7 +95,7 @@ async fn fixture() -> Fixture {
     let account = store.create_account(&domain(), ALICE, 1).await.unwrap();
     let token = store.issue_token(&account, 2).await.unwrap();
 
-    let zed_key_package = key_package(&client(ZED, DAY, &[]), false);
+    let zed_key_package = key_package_listing(&client(ZED, DAY, &[]), &ROOM_REQUIRES);
     key_packages
         .upload_key_package(
             &LocalUser::authenticated(&domain(), ZED).unwrap(),

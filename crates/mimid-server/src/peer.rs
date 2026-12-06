@@ -790,6 +790,11 @@ impl PeerClient {
     /// response body as received. Only a `200` response counts, and its
     /// body may be at most [`MAX_BODY_LEN`] bytes (decision mimid-1wgh.6.67).
     ///
+    /// `required_components`, if not empty, goes in the request's
+    /// required components entry for a peer on the #190 profile (INVENTED,
+    /// NOT FROM SPEC; decision mimid-1wgh.355); a protocol-07 peer gets
+    /// `body` unchanged.
+    ///
     /// # Errors
     ///
     /// As for [`PeerClient::update`], with `target_user` in place of the
@@ -809,6 +814,7 @@ impl PeerClient {
         domain: &Domain,
         target_user: &str,
         body: Vec<u8>,
+        required_components: &[u16],
     ) -> Result<Vec<u8>, PeerError> {
         let profile = self.profile(domain);
         if profile == WireProfile::Draft07 {
@@ -819,8 +825,19 @@ impl PeerClient {
         // The callers speak protocol-07: translate both ways, keeping the
         // client's signed request as it is. The answer is only re-encoded,
         // not checked, so the caller still sees any departure from §5.2.
+        let extensions = if required_components.is_empty() {
+            AppDataDictionary::default()
+        } else {
+            // Decision mimid-1wgh.355.
+            mimi_protocol::RequiredComponents::new(required_components.iter().copied())
+                .map_err(|error| {
+                    PeerError::Wire(mimi_mls::tls_codec::Error::EncodingError(error.to_string()))
+                })?
+                .to_dictionary()
+                .map_err(PeerError::Wire)?
+        };
         let body = KeyMaterialRequest::tls_deserialize_exact(&body[..])
-            .and_then(|request| request.encode(profile, &AppDataDictionary::default()))
+            .and_then(|request| request.encode(profile, &extensions))
             .map_err(PeerError::Wire)?;
         let answer = self
             .post_read(domain, Endpoint::KeyMaterial, target_user, body)

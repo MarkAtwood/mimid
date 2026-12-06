@@ -265,9 +265,11 @@ impl Relay {
                 .key_material(target_user, self.hub.domain(), request)
                 .await
                 .map_err(RelayError::Hub)?,
+            // The room's hub, which holds its GroupContext, names the
+            // required components (decision mimid-1wgh.355).
             Route::Peer(hub) => self
                 .peers
-                .key_material(&hub, target_user, request.to_vec())
+                .key_material(&hub, target_user, request.to_vec(), &[])
                 .await
                 .map_err(RelayError::Peer)?,
         };

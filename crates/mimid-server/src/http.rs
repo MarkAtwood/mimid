@@ -380,14 +380,17 @@ async fn key_material(
         return bad_from();
     };
     // A peer on the mimi-protocol #190 profile: translate the request to
-    // protocol-07 here and the answer back below (bead mimid-1wgh.55.5).
+    // protocol-07 here and the answer back below (bead mimid-1wgh.55.5),
+    // keeping its required components (decision mimid-1wgh.355).
     let profile = hub.wire_profile(&from);
+    let mut required = Vec::new();
     let body = if profile == WireProfile::Draft07 {
         body
     } else {
         let plain =
             KeyMaterialRequest::decode(profile, &body[..]).and_then(|(request, extensions)| {
                 log_extensions(&extensions);
+                required = required_components(&extensions);
                 request.tls_serialize_detached()
             });
         match plain {
@@ -408,7 +411,7 @@ async fn key_material(
     };
     if identity_domain(target_user.as_bytes()).as_ref() != Some(follower.domain()) {
         return respond(
-            hub.key_material(&target_user, &from, &body)
+            hub.key_material_requiring(&target_user, &from, &body, &required)
                 .await
                 .and_then(translate),
         );
@@ -424,14 +427,14 @@ async fn key_material(
     let room_domain = identity_domain(request.tbs().room_id.as_str().as_bytes());
     if room_domain.as_ref() == Some(hub.domain()) {
         respond(
-            hub.key_material(&target_user, &from, &body)
+            hub.key_material_requiring(&target_user, &from, &body, &required)
                 .await
                 .and_then(translate),
         )
     } else {
         respond_follower(
             follower
-                .key_material(&target_user, &from, &body)
+                .key_material_requiring(&target_user, &from, &body, &required)
                 .await
                 .map(|answer| match translate(answer) {
                     Ok(answer) => protocol_body(answer),
@@ -648,7 +651,25 @@ fn log_extensions(extensions: &mimi_protocol::ReceivedExtensions) {
             .map(|(id, _)| id)
             .collect();
         let dropped = extensions.dropped();
-        tracing::debug!(?components, ?dropped, "request carries extensions; ignored");
+        tracing::debug!(?components, ?dropped, "request carries extensions");
+    }
+}
+
+/// The component IDs in a KeyMaterialRequest's required components entry
+/// (decision mimid-1wgh.355), or none. A malformed entry is logged and
+/// ignored, and the request is served as protocol-07 would serve it.
+fn required_components(extensions: &mimi_protocol::ReceivedExtensions) -> Vec<u16> {
+    match mimi_protocol::RequiredComponents::from_dictionary(extensions.dictionary()) {
+        None => Vec::new(),
+        Some(Ok(required)) => required.components().to_vec(),
+        Some(Err(error)) => {
+            tracing::debug!(
+                name: "key_material_required_components_malformed",
+                error = &error as &dyn std::error::Error,
+                "request's required components are malformed; ignored"
+            );
+            Vec::new()
+        }
     }
 }
 
