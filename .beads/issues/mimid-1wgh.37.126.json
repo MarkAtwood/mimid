@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.126",
+  "title": "wg: ask the MIMI list who else is implementing protocol-07 (a third independent server for interop)",
+  "description": "Mark 2026-12-06: 'i really wish there was a 3rd mimi server from completely different providance'. Public evidence (IETF 127 hackathon wiki, GitHub) shows only mimid and Haven's mimi-core/mimihubd as protocol-07 providers; Phoenix Air federates over its own protocol (content matches); Arkret coland is a JSON facade, not wire-compatible (mimid-1wgh.46.11.x). DRAFT (not sent; Mark's OK before sending; no JMAP; short):\n\nSubject: Who else is implementing mimi-protocol-07?\n\nTwo implementations have been interoperating on protocol-07, content-10 and room-policy-04: Haven's mimi-core / mimihubd and mimid. Both use OpenMLS. A third, written independently and ideally on a different MLS library, would tell us which of our shared readings are really the draft's. If you have a provider or hub in progress, even partial, we'd like to test against it; the interop harnesses are public. Remote interop sessions are easy to set up.\n\nSend to mimi@ietf.org, or raise at Rohan's interop side meeting.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T20:56:06.618227355Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T20:56:06.618227355Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.126",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-06T20:56:06.74648725Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.46.22",
+  "title": "A third MIMI implementation, independent: brief for an LLM-written event-driven Python hub with its own RFC 9420 MLS",
+  "description": "Mark 2026-12-06: wants a third MIMI server 'from completely different providance'; thinking of asking Grok to write one in event-driven Python, and to write a standards-compliant MLS in Python rather than an FFI binding to an existing library. Brief written 2026-12-06 (copy in the session scratchpad grok-brief.md): drafts only, no reading mimid/Haven/OpenMLS/mls-rs/mlspp code; own RFC 9420 MLS on pyca cryptography primitives, proved against mlswg/mls-implementations test vectors; first deliverable a protocol-07 hub (directory, update with first-valid-Commit-per-epoch then room policy, submitMessage, notify fanout, keyMaterial relay, groupInfo, policy for add/remove/ban/kick/roles); strict decoding, fixture direction, event waits; hand back code, an ambiguity log and a list of suspected spec errors. We then point our harnesses (tools/interop/haven: harness, room-policy, unicode/joint vectors, live driver) at it and report differences without revealing how the others do it.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:08:43.358450341Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:08:43.358450341Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.22",
+      "depends_on_id": "mimid-1wgh.46",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:08:43.406192997Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
