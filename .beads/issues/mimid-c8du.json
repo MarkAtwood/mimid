@@ -2,11 +2,15 @@
   "id": "mimid-c8du",
   "title": "Hang: blocked.rs a_block_is_a_record_that_survives_a_restart (about half of runs, alone)",
   "description": "On main e303a84f (2026-12-06) crates/mimid-agent/tests/blocked.rs::a_block_is_a_record_that_survives_a_restart hung in the full workspace run (killed by timeout at 3000 s) and hangs alone in 2 of 4 runs (passes in ~0.8 s otherwise). Suspects, merged just before: aa78fba3 (mimid-esdx, decision mimid-1wgh.350: self-room ops carry base; block register; the table stored with the new codec) and e303a84f (mimid-1wgh.46.20.12, decision .351: hub refuses room_metadata whose room_uri is not the room ID; Agent::set_room_subject writes room_uri = room). Main at 512e349d passed this test in full runs. A test wait with no deadline waits on something that never comes.",
-  "status": "open",
+  "status": "in_progress",
   "priority": 1,
   "issue_type": "bug",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T06:24:07.779023477Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T06:24:07.779023477Z"
+  "updated_at": "2026-12-06T06:24:24.061917638Z",
+  "started_at": "2026-12-06T06:24:24.061917638Z",
+  "lease_expires_at": "2026-12-06T06:29:24.061917638Z",
+  "heartbeat_at": "2026-12-06T06:24:24.061917638Z"
 }
