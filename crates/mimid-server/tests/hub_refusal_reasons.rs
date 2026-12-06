@@ -457,22 +457,101 @@ async fn refusals_of_policy_changes() {
     alice_group.clear_pending_commit(alice).unwrap();
     assert_reason(&store, ROOM_ID, &a(), &request, "roles-list-invalid").await;
 
-    // The room becomes parent-dependent on a room this hub does not host,
-    // which the hub accepts (bead mimid-cx3l); its next change of
-    // participants is then refused.
+    // room-policy-04 §5: a parent-dependent room "is always hosted on the
+    // same Hub as the parent room", whether it was created so or became
+    // so by a Commit (bead mimid-cx3l).
     let child = BaseRoomPolicy {
         parent_dependant: true.into(),
         parent_room: vec![mimi_room_policy::Uri::new(ELSEWHERE).unwrap()],
         ..base_policy()
     };
     let request = commit(alice_group, alice, &[], &[], &[base_update(&child)]);
-    let answer = hub.update(ROOM_ID, &a(), &request).await.unwrap();
+    alice_group.clear_pending_commit(alice).unwrap();
+    assert_reason(&store, ROOM_ID, &a(), &request, "parent-room-not-hosted").await;
+
+    // Nor is a room its own parent.
+    let own = BaseRoomPolicy {
+        parent_room: vec![mimi_room_policy::Uri::new(ROOM_ID).unwrap()],
+        ..child
+    };
+    let request = commit(alice_group, alice, &[], &[], &[base_update(&own)]);
+    alice_group.clear_pending_commit(alice).unwrap();
+    assert_reason(&store, ROOM_ID, &a(), &request, "parent-room-not-hosted").await;
+    close_hub(store, hub).await;
+}
+
+/// The roles of a room whose role 2 may also change its membership
+/// style, so that a Commit can make it parent-dependent (room-policy-04
+/// §5, §8.6).
+fn style_roles() -> Vec<u8> {
+    let capabilities = [&MEMBER[..], &[Capability::CAN_CHANGE_ROOM_MEMBERSHIP_STYLE]].concat();
+    roles(&capabilities, false, None)
+}
+
+/// A room listing alice, bob and carol becomes parent-dependent on a
+/// hosted room that lists only alice and bob (room-policy-04 §5;
+/// decision mimid-1wgh.110; bead mimid-cx3l).
+#[tokio::test]
+async fn refusal_of_becoming_dependent_on_a_parent_without_a_participant() {
+    let Hosted { _dir, store, hub } = hosted().await;
+    let _parent = member_room(&hub, ROOM_ID, b"group-parent").await;
+    let (mut room, group_info, tree) = member_group_with(
+        &hub,
+        b"group-child",
+        &members_list(&[ALICE, BOB, CAROL]),
+        style_roles(),
+        base_room_policy(),
+    );
+    hub.create_room(ROOM_TWO, ALICE, &group_info, &tree)
+        .await
+        .unwrap();
+    let request = commit(
+        &mut room.alice_group,
+        &room.alice,
+        &[],
+        &[],
+        &[base_update(&child_policy(ROOM_ID))],
+    );
+    assert_reason(&store, ROOM_TWO, &a(), &request, "not-in-parent").await;
+    close_hub(store, hub).await;
+}
+
+/// A room listing alice and bob becomes parent-dependent on a hosted
+/// room that lists them both, which room-policy-04 §5 allows (decision
+/// mimid-1wgh.110); and the parent's rules then hold for it as for a
+/// room created so (bead mimid-cx3l).
+#[tokio::test]
+async fn a_room_may_become_dependent_on_a_hosted_parent() {
+    let Hosted { _dir, store, hub } = hosted().await;
+    let _parent = member_room(&hub, ROOM_ID, b"group-parent").await;
+    let (mut room, group_info, tree) = member_group_with(
+        &hub,
+        b"group-child",
+        &members_list(&[ALICE, BOB]),
+        style_roles(),
+        base_room_policy(),
+    );
+    hub.create_room(ROOM_TWO, ALICE, &group_info, &tree)
+        .await
+        .unwrap();
+    let MemberRoom {
+        alice, alice_group, ..
+    } = &mut room;
+    let request = commit(
+        alice_group,
+        alice,
+        &[],
+        &[],
+        &[base_update(&child_policy(ROOM_ID))],
+    );
+    let answer = hub.update(ROOM_TWO, &a(), &request).await.unwrap();
     assert!(
         matches!(response(&answer).0, UpdateResult::Success { .. }),
         "{:?}",
         response(&answer)
     );
     alice_group.merge_pending_commit(alice).unwrap();
+
     let carol = key_package(CAROL);
     let request = commit(
         alice_group,
@@ -481,8 +560,18 @@ async fn refusals_of_policy_changes() {
         &[],
         &[list_update(&[CAROL], &[])],
     );
-    assert_reason(&store, ROOM_ID, &a(), &request, "parent-room-not-hosted").await;
+    assert_reason(&store, ROOM_TWO, &a(), &request, "not-in-parent").await;
     close_hub(store, hub).await;
+}
+
+/// [`base_policy`] for a room dependent on `parent_id`
+/// (room-policy-04 §5).
+fn child_policy(parent_id: &str) -> BaseRoomPolicy {
+    BaseRoomPolicy {
+        parent_dependant: true.into(),
+        parent_room: vec![mimi_room_policy::Uri::new(parent_id).unwrap()],
+        ..base_policy()
+    }
 }
 
 /// A parent-dependent room adds carol, whom its parent does not list
