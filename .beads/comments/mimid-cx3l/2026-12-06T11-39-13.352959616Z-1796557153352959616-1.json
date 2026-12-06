@@ -1,0 +1,7 @@
+{
+  "id": "1796557153352959616-1",
+  "issue_id": "mimid-cx3l",
+  "author": "Mark Atwood",
+  "text": "Coordinator resolved the human question from room-policy-04 §5 (parent-dependent rooms: participants MUST be a strict subset of the parent's; always hosted on the parent's hub; parent_room MUST be set): these are invariants of the room, not of its creation, so every Commit whose resulting policy is parent-dependent runs the same parent check as create_room, with the existing refusal reasons. parent_dependant is not fixed at creation. Mark may overrule.",
+  "created_at": "2026-12-06T11:39:13.352959616Z"
+}
