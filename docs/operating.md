@@ -21,7 +21,7 @@ Environment variables:
 
 The text format does not show event names; use `json` if you need them, for example to alert on `shutdown_grace_expired` or `welcome_too_large`.
 
-Six events are rate limited, because they fire once per item on a path whose volume a sender or a peer decides: `fanout_delivery_refused`, `catch_up_refused`, `group_info_too_large`, `welcome_too_large`, `did_webvh_log_rewritten` (WARN: a `did_webvh` credential's log differs in an earlier entry from one already verified for its SCID and ending in the same entry) and `fanout_sequence_ignored` (WARN: a peer hub's `mimi-fanout-sequence` header does not parse, so the delivery is taken as if it had none and its position is not compared). Each keeps the level and the name it had, so an alert on one goes on working, but at most one line per minute per event is written, and that line carries `suppressed`, how many of that event were left out of the log since the previous line of it. A refusal of another of the six is logged at once: the minute is per event. Every one of them is counted in the metric `mimid.refusals`, by `event`, whether or not its line was written, so with a collector the count is exact even where the log is thinned. When the refusals stop, the count of the last minute is in the metric only.
+Seven events are rate limited, because they fire once per item on a path whose volume a sender or a peer decides: `fanout_delivery_refused`, `catch_up_refused`, `group_info_too_large`, `welcome_too_large`, `did_webvh_log_rewritten` (WARN: a `did_webvh` credential's log differs in an earlier entry from one already verified for its SCID and ending in the same entry), `fanout_sequence_ignored` (WARN: a peer hub's `mimi-fanout-sequence` header does not parse, so the delivery is taken as if it had none and its position is not compared) and `fanout_outbox_full` (WARN: a destination is at its [outbox cap](#the-fanout-outbox-cap), so a fanout was kept for catch-up but not queued for it; the line names the `domain`). Each keeps the level and the name it had, so an alert on one goes on working, but at most one line per minute per event is written, and that line carries `suppressed`, how many of that event were left out of the log since the previous line of it. A refusal of another of the seven is logged at once: the minute is per event. Every one of them is counted in the metric `mimid.refusals`, by `event`, whether or not its line was written, so with a collector the count is exact even where the log is thinned. When the refusals stop, the count of the last minute is in the metric only.
 
 With a `[telemetry]` table, spans, the log events that `RUST_LOG` keeps, and metrics also go to an OpenTelemetry collector (see [telemetry](#telemetry)).
 
@@ -337,6 +337,33 @@ The live stream's `ProviderHello` reports the value as `messageRetention`, and l
 - A request the hub accepted longer ago than the retention is no longer recognised as a repeat by the hub; the server's own record of accepted requests, kept 30 days, still answers a user's repeat.
 - Rows an operator deletes by hand from `follower_event` are handled the same way as expired ones.
 
+### The fanout outbox cap
+
+As hub, `mimid` queues each accepted message, Commit and Welcome for every provider with members in the room, and retries a provider that does not answer until it does. A provider that is down, slow, or not in `[peers]` (whose queue is parked: kept and never sent) would otherwise make the queue grow until the disk is full. So each destination may hold at most `max_rows` queued fanouts and `max_bytes` octets of them:
+
+```toml
+[fanout_outbox]
+max_rows  = 1000000      # the default
+max_bytes = 1073741824   # the default, 1 GiB
+```
+
+Either key may be left out. `max_rows` must be at least 1, and `max_bytes` at least 4194304 (4 MiB, the largest request the server takes); a smaller value stops `mimid` at startup. The values are per destination, so the disk the queue can take is `max_bytes` times the number of providers your rooms reach.
+
+When a destination is at its cap, a new message to its rooms is still accepted, and still queued for every other destination: one provider being down does not stop the room for the others. For the full destination the fanout is *shed*: it is kept, as every fanout is, for that provider to fetch by catch-up, but not queued. Each shed is logged as `fanout_outbox_full` (WARN, rate limited, see [Starting](#starting)) with the room, the `domain`, the room's `fanout_seq`, and the destination's `queued_rows` and `queued_bytes`. Once deliveries take the destination below its cap, new fanout is queued for it again. The next one it receives has a later sequence than the last it holds; a `mimid` follower notices that, asks this hub for what it missed, and gets the shed fanout back, as long as `message_retention_secs` has not deleted it. What is lost:
+
+- A provider that does not implement mimid's catch-up (any other implementation today) never gets the shed fanout.
+- A Welcome shed for a provider that does not follow the room yet is lost to it, because it has no sequence to notice a gap in. The inviter has to invite again.
+- Fanout older than `message_retention_secs` by the time the provider asks for it is lost; the provider records the gap as unfillable and tells its users.
+
+This provider's own domain has no cap: its fanout is delivered inside the process, and catch-up could not recover it.
+
+`mimid admin <config> views outbox` shows where each destination stands; see [the admin commands](#the-admin-commands). When a destination is at its cap:
+
+1. Look at `oldestAgeMs` and the `fanout_delivery_failed` lines naming it. A provider that has been failing for hours is down or unreachable; one with a young oldest row and many rows is up but slower than your traffic to it.
+2. If it is not in `[peers]`, its queue is parked and will never drain: add it to `[peers]` and restart, or empty its queue.
+3. If it is down for good, or you will not wait for it, empty its queue with `mimid admin <config> danger sql "DELETE FROM outbox WHERE domain = '<domain>'"`. Everything in it stays fetchable by catch-up for the retention period, as shed fanout does. Do not edit `outbox_depth`: triggers keep it, and the cap is checked against it.
+4. If it is a large peer that is up and your rooms' traffic to it is simply more than the cap allows, raise `max_rows` or `max_bytes` and restart.
+
 ## Example: one provider
 
 A provider behind a TLS proxy, with no peers yet, and the local control listener on for `mimid admin`.
@@ -460,6 +487,7 @@ The whole file must parse, so `mimid admin` needs read access to it, including t
 | `provider-key --private` | none | `{"selector", "privateKeyHex", "publicKey"}`: the 32-byte signing seed as hex, for backing up or moving this provider's identity. Logs `provider_key_exported` with the selector, never the key. Anything holding the seed can sign as this provider; it reads no message. | |
 | `dump tables` | none | Every table of this provider's database, its row count, and whether it holds key material. | |
 | `dump` | `<table> [--to <file>]` | The table's rows, each an object of its columns. A table holding key material (`hub_secret`, `token`, `provider_signing_key`) is served only with `--to`, to a file readable by its owner alone. The accounts and their bearer tokens are the tables `account` and `token`; before migration 0026 they were `jmap_account` and `jmap_token`, so a script that dumps those names needs the new ones. | `404` `no-such-table` for an unknown table. |
+| `views outbox` | none | `{"now", "limits": {"maxRows", "maxBytes"}, "destinations": [{"domain", "own", "queuedRows", "queuedBytes", "oldestEnqueuedAt", "oldestAgeMs", "atCap", "shedRows", "lastShedAt"}, ...]}`: the [fanout outbox](#the-fanout-outbox-cap) per destination, ordered by domain, for every destination with fanout queued or ever shed. `own` is this provider's own domain, which is never at its cap. `atCap` is true when the destination takes no further fanout. `shedRows` counts the fanouts shed for it since the database was made, and `lastShedAt` is when the last was. Times are milliseconds since the Unix epoch by the server's clock; `oldestEnqueuedAt` and `oldestAgeMs` are `null` with nothing queued. | |
 
 A room summary is `{"roomId", "groupId", "epoch", "members", "participants", "roles"}`. `groupId` is base64url without padding. `members` is a list of `{"leaf", "identity"}`. `participants` is a list of `{"user", "role"}` and `roles` a list of `{"index", "name"}`; each is `null` when the room has no such component or it does not decode. Identities, users and role names are JSON strings when they are UTF-8, else `{"base64url": ...}`.
 
@@ -483,7 +511,7 @@ The local control listener also has `POST /local/v1/rooms`, a room creation rout
   - this server's request-signing key;
   - accounts (bearer tokens are not stored in clear);
   - a row for each uploaded attachment: its uploader, media type, size and upload time (the octets are in `blobs/`, below);
-  - the rooms hosted here, the delivery queue to peers, received consent entries, and a record of accepted requests, kept 30 days, so a client that lost an answer can repeat a request and get the same answer.
+  - the rooms hosted here, the delivery queue to peers (at most `[fanout_outbox]`'s worth per peer), received consent entries, and a record of accepted requests, kept 30 days, so a client that lost an answer can repeat a request and get the same answer.
 
   Back it up as a secret, and keep its directory private.
 - **The blobs directory**, `blobs` in the database's directory. `mimid` creates it with mode 0700 and each file in it with mode 0600, and holds it to the database's rule: a directory others can reach is refused unless `allow_world_access_to_state` is set, and one its group can reach is opened with a warning, `store_blobs_group_access`. Each uploaded attachment is one file named by its blob ID, at most 16 MiB (at most 512 MiB and 4096 attachments per account). The octets are what the client uploaded, which for `mimid-agent` is ciphertext. A file is deleted once its modification time is `blob_lifetime_secs` old; `mimid` sets that time to the upload time, so a copy or restore that does not keep modification times gives the attachments a new lifetime, and one that sets them later than they were keeps them longer. A file named `.<blobId>.tmp` is an upload in progress or one a crash interrupted, and goes the same way. Files with other names are left alone. One database per directory: two servers whose databases share a directory share `blobs/`, and each deletes the other's expired files.

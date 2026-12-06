@@ -73,8 +73,11 @@ pub use key_packages::{
     StoredKeyPackage,
 };
 pub use keys::{StoredHpkeKey, StoredHubSecret};
-pub use log::{EpochSnapshot, EventKind, NewEvent, OutboxEntry};
-pub use outbox::OutboxRow;
+pub use log::{AppendedEvent, EpochSnapshot, EventKind, NewEvent, OutboxEntry};
+pub use outbox::{
+    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ROWS, MIN_OUTBOX_MAX_BYTES, OutboxDepth,
+    OutboxLimits, OutboxRow, ShedFanout,
+};
 pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
 pub use retention::ExpiredEvents;
 pub use rooms::RoomSnapshot;
@@ -148,6 +151,12 @@ pub struct Store {
     /// The directory of blob files, `blobs` beside the database
     /// ([`blobs::BLOBS_DIR`]).
     blob_dir: Arc<std::path::Path>,
+    /// The domain the database is bound to: the destination the outbox
+    /// cap never sheds (decision mimid-1wgh.360).
+    own_domain: Domain,
+    /// The cap on each destination's outbox queue
+    /// ([`Store::with_outbox_limits`]).
+    outbox_limits: OutboxLimits,
 }
 
 impl Store {
@@ -266,6 +275,8 @@ impl Store {
             reader,
             revoked: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
             blob_dir: blob_dir.into(),
+            own_domain: domain.clone(),
+            outbox_limits: OutboxLimits::default(),
         })
     }
 
@@ -458,7 +469,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29
+                24, 25, 26, 27, 28, 29, 30
             ]
         );
 

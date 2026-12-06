@@ -149,7 +149,13 @@ impl Store {
 /// not a promise. What each says is what another provider or another
 /// user cannot get back, since that is what an operator cannot see from
 /// their own side.
-pub const INVARIANTS: [(&str, &str); 6] = [
+pub const INVARIANTS: [(&str, &str); 7] = [
+    (
+        "outbox_depth",
+        "each destination's queued rows and octets, which triggers on outbox keep and the \
+         outbox cap is checked against. Change outbox instead: a count set by hand sheds \
+         a destination's fanout early, or lets its queue grow past the cap",
+    ),
     (
         "room_event",
         "the log a catch-up is served from. Deleting rows moves the line a follower can \

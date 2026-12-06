@@ -47,10 +47,17 @@
 //! - A destination's rooms share its worker, so one room's head waiting
 //!   on a slow answer delays that destination's other rooms, though not
 //!   other destinations.
-//! - ponytail: rows are kept until delivered, with no expiry (decision
-//!   mimid-1wgh.6.19); the ceiling is unbounded growth while a peer is
-//!   down or parked. Upgrade path: a retention limit with admin
-//!   visibility.
+//! - Rows are kept until delivered, with no expiry (decision
+//!   mimid-1wgh.6.19), but each destination other than the hub's own
+//!   holds at most `[fanout_outbox]`'s rows and octets
+//!   ([`crate::store::OutboxLimits`]). Past that, fanout for it is shed:
+//!   accepted, kept for catch-up, not queued, logged as
+//!   `fanout_outbox_full` (decision mimid-1wgh.360). A peer without
+//!   mimid's `catchUp` loses what was shed for it, and so does a
+//!   provider shed a Welcome for a room it does not follow yet, which
+//!   has no gap to notice. The ceiling is then disk for
+//!   `max_bytes` times the number of destinations, and
+//!   `mimid admin views outbox` shows where each stands.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -505,6 +512,35 @@ impl<L: LocalDelivery> Shared<L> {
             }
         }
         Ok(())
+    }
+}
+
+/// Logs the fanouts of an accepted message in `room_id` that were shed
+/// for destinations at their outbox cap (decision mimid-1wgh.360; see
+/// `store::outbox`).
+///
+/// WARN, `fanout_outbox_full`, at most one line a minute
+/// ([`Refusal::FanoutOutboxFull`]): a peer that is down sheds one per
+/// message of every room it is in. Every one is counted in
+/// `mimid.refusals` either way, and `mimid admin views outbox` gives each
+/// destination's own count. No metric by destination: a destination is
+/// any domain a room's members name, not a configured peer, and a
+/// metric label must not be one a sender chooses.
+pub(crate) fn report_shed(room_id: &str, shed: &[crate::store::ShedFanout]) {
+    for fanout in shed {
+        if let Some(suppressed) = Refusal::FanoutOutboxFull.count() {
+            tracing::warn!(
+                name: "fanout_outbox_full",
+                room_id,
+                domain = %fanout.domain,
+                fanout_seq = fanout.fanout_seq,
+                queued_rows = fanout.queued_rows,
+                queued_bytes = fanout.queued_bytes,
+                suppressed,
+                "fanout destination is at its outbox cap; this fanout is kept for \
+                 catch-up but not queued for it"
+            );
+        }
     }
 }
 

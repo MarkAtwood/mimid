@@ -82,6 +82,14 @@
 //!   still fetch of a room and where its runs break, how far back each
 //!   log reaches, and what this server holds as a follower (INVENTED,
 //!   NOT FROM SPEC; bead mimid-1wgh.172.3.2);
+//! - `GET /local/v1/views/outbox`: the fanout outbox per destination, as
+//!   `{"now", "limits": {"maxRows", "maxBytes"}, "destinations":
+//!   [{"domain", "own", "queuedRows", "queuedBytes", "oldestEnqueuedAt",
+//!   "oldestAgeMs", "atCap", "shedRows", "lastShedAt"}, ...]}`, times in
+//!   milliseconds by the hub's clock, `null` where there is none; a
+//!   destination is listed while it has rows queued or has ever been
+//!   shed for (INVENTED, NOT FROM SPEC; bead mimid-1wgh.6.89, decision
+//!   mimid-1wgh.360);
 //! - `POST /local/v1/danger/sql`: a statement run against this
 //!   provider's database, after which the hub's rooms are rebuilt from
 //!   what it now says, so a running server cannot be left disagreeing
@@ -242,6 +250,9 @@ pub fn router_with_signer(
         .route("/local/v1/views/rooms/{room_id}", get(room_view))
         .route("/local/v1/views/retention", get(retention_view))
         .route("/local/v1/views/followers", get(followers_view))
+        // Each destination's share of the fanout outbox (bead
+        // mimid-1wgh.6.89). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/views/outbox", get(outbox_view))
         // A local user's lifecycle beyond create (bead
         // mimid-1wgh.172.5). INVENTED, NOT FROM SPEC.
         .route("/local/v1/users/{user}", get(get_user).delete(delete_user))
@@ -506,6 +517,38 @@ async fn followers_view(State(store): State<Store>) -> Response {
         Ok(rooms) => Json(serde_json::json!({ "followers": rooms })).into_response(),
         Err(error) => store_failure("read the follower view", &error),
     }
+}
+
+/// `GET /local/v1/views/outbox`: what each destination holds of the
+/// fanout outbox, and whether it is at its cap (decision
+/// mimid-1wgh.360).
+async fn outbox_view(State(state): State<LocalState>) -> Response {
+    let depths = match state.store.outbox_depths().await {
+        Ok(depths) => depths,
+        Err(error) => return store_failure("read the outbox view", &error),
+    };
+    let now = state.hub.now_ms();
+    let own = state.hub.domain().as_str();
+    let limits = state.store.outbox_limits();
+    Json(serde_json::json!({
+        "now": now,
+        "limits": {"maxRows": limits.max_rows, "maxBytes": limits.max_bytes},
+        "destinations": depths
+            .iter()
+            .map(|depth| serde_json::json!({
+                "domain": depth.domain,
+                "own": depth.domain == own,
+                "queuedRows": depth.queued_rows,
+                "queuedBytes": depth.queued_bytes,
+                "oldestEnqueuedAt": depth.oldest_enqueued_at,
+                "oldestAgeMs": depth.oldest_enqueued_at.map(|at| now.saturating_sub(at)),
+                "atCap": depth.at_cap,
+                "shedRows": depth.shed_rows,
+                "lastShedAt": depth.last_shed_at,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// The body of `POST /local/v1/users/{user}/profile`.

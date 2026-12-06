@@ -196,7 +196,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let store = Store::open_with_access(&config.database, &config.domain, world_access)
         .await
-        .with_context(|| format!("opening database {}", config.database.display()))?;
+        .with_context(|| format!("opening database {}", config.database.display()))?
+        // Before any clone: every handle the server makes enforces the
+        // same cap (decision mimid-1wgh.360).
+        .with_outbox_limits(config.fanout_outbox.limits());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     // This server's key for signing requests to peers (bead mimid-75nk.1).
     // From `[provider_auth] key_file` when the operator supplies one, so

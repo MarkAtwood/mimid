@@ -300,7 +300,10 @@ pub(super) async fn update(
         }
     };
     let seq = match written {
-        Ok(seq) => seq,
+        Ok(appended) => {
+            super::fanout::report_shed(room_id, &appended.shed);
+            appended.seq
+        }
         Err(error) => {
             restore_after_error(hub, &mut rooms, room_id).await;
             return Err(error.into());

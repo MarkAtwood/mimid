@@ -134,7 +134,7 @@ pub(super) async fn submit_message(
             body: &accepted.fanout_body,
         })
         .collect();
-    let seq = hub
+    let appended = hub
         .store
         .append_event(
             &NewEvent {
@@ -147,6 +147,8 @@ pub(super) async fn submit_message(
             &outbox,
         )
         .await?;
+    super::fanout::report_shed(room_id, &appended.shed);
+    let seq = appended.seq;
     tracing::info!(
         name: "message_accepted",
         room_id,

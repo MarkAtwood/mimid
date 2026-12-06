@@ -6,6 +6,7 @@
 
 use sqlx::{Sqlite, Transaction};
 
+use super::outbox::ShedFanout;
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 
 /// The kind of an accepted message, as the `room_event.kind` column
@@ -74,10 +75,24 @@ pub struct OutboxEntry<'a> {
     pub body: &'a [u8],
 }
 
+/// What appending an event wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AppendedEvent {
+    /// The event's sequence number (`room_event.seq`).
+    pub seq: u64,
+    /// The destinations whose fanout was shed because they were at their
+    /// outbox cap: kept for catch-up, not queued (decision
+    /// mimid-1wgh.360). Empty in the usual case.
+    pub shed: Vec<ShedFanout>,
+}
+
 impl Store {
     /// Appends `event` to its room's log and enqueues `outbox` in one
     /// transaction, so either all rows are written or none. Each outbox row
-    /// is due at `event.accepted_at`. Returns the event's sequence number.
+    /// is due at `event.accepted_at`. A destination at its outbox cap
+    /// gets no row, and is named in the answer's `shed` (see
+    /// `store::outbox`'s documentation).
     ///
     /// # Errors
     ///
@@ -88,11 +103,11 @@ impl Store {
         &self,
         event: &NewEvent<'_>,
         outbox: &[OutboxEntry<'_>],
-    ) -> Result<u64, StoreError> {
+    ) -> Result<AppendedEvent, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let seq = insert_event(&mut tx, event, outbox).await?;
+        let appended = insert_event(self, &mut tx, event, outbox).await?;
         tx.commit().await?;
-        Ok(seq)
+        Ok(appended)
     }
 
     /// The fanouts of `room_id` that went to `domain` after
@@ -220,7 +235,7 @@ impl Store {
     /// Appends the proposal `event` to its room's log, stores every message
     /// in `proposals` as a pending proposal of `event.epoch` accepted at
     /// `event.accepted_at`, in order, and enqueues `outbox`, all in one
-    /// transaction. Returns the event's sequence number.
+    /// transaction. Answers as [`Store::append_event`].
     ///
     /// # Errors
     ///
@@ -230,9 +245,9 @@ impl Store {
         event: &NewEvent<'_>,
         proposals: &[&[u8]],
         outbox: &[OutboxEntry<'_>],
-    ) -> Result<u64, StoreError> {
+    ) -> Result<AppendedEvent, StoreError> {
         let mut tx = self.pool.begin().await?;
-        let seq = insert_event(&mut tx, event, outbox).await?;
+        let appended = insert_event(self, &mut tx, event, outbox).await?;
         for proposal in proposals {
             sqlx::query(
                 "INSERT INTO pending_proposal (room_id, epoch, proposal, hub_accepted_time) \
@@ -246,13 +261,13 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(seq)
+        Ok(appended)
     }
 
     /// Appends the Commit `event` to its room's log, replaces the room's
     /// snapshot with `snapshot`, drops the pending proposals of earlier
-    /// epochs, and enqueues `outbox`, all in one transaction. Returns the
-    /// event's sequence number.
+    /// epochs, and enqueues `outbox`, all in one transaction. Answers as
+    /// [`Store::append_event`].
     ///
     /// # Errors
     ///
@@ -263,10 +278,10 @@ impl Store {
         event: &NewEvent<'_>,
         snapshot: &EpochSnapshot<'_>,
         outbox: &[OutboxEntry<'_>],
-    ) -> Result<u64, StoreError> {
+    ) -> Result<AppendedEvent, StoreError> {
         let epoch = to_sql_int(snapshot.epoch)?;
         let mut tx = self.pool.begin().await?;
-        let seq = insert_event(&mut tx, event, outbox).await?;
+        let appended = insert_event(self, &mut tx, event, outbox).await?;
         let updated = sqlx::query(
             "UPDATE room SET epoch = ?, group_info = ?, ratchet_tree = ? WHERE room_id = ?",
         )
@@ -285,7 +300,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(seq)
+        Ok(appended)
     }
 
     /// The pending proposals of `epoch` in `room_id`, in the order they
@@ -384,13 +399,16 @@ impl Store {
 /// Inserts `event` and its `outbox` rows in `tx`, at the room's next
 /// fanout sequence, and raises the room's `last_accepted_at` to
 /// `event.accepted_at` ([`Store::last_accepted_at`]). Each outbox row is
-/// due at `event.accepted_at`. Returns the event's sequence number (`room_event.seq`, which is not
-/// the fanout sequence: see [`next_fanout_seq`]).
+/// due at `event.accepted_at`, and none is written for a destination at
+/// `store`'s cap (`Store::admit`), whose fanout is kept all the same.
+/// Returns the event's sequence number (`room_event.seq`, which is not
+/// the fanout sequence: see [`next_fanout_seq`]) and what was shed.
 async fn insert_event(
+    store: &Store,
     tx: &mut Transaction<'_, Sqlite>,
     event: &NewEvent<'_>,
     outbox: &[OutboxEntry<'_>],
-) -> Result<u64, StoreError> {
+) -> Result<AppendedEvent, StoreError> {
     let accepted_at = to_sql_int(event.accepted_at)?;
     let fanout_seq = next_fanout_seq(tx, event.room_id).await?;
     let seq: i64 = sqlx::query_scalar(
@@ -412,24 +430,47 @@ async fn insert_event(
         .bind(event.room_id)
         .execute(&mut **tx)
         .await?;
+    let mut shed = Vec::new();
     for entry in outbox {
-        // Every row of one fanout carries the same sequence: it numbers
-        // the delivery, and the same message to five followers is one
-        // fanout at one sequence (decision mimid-1wgh.104).
-        sqlx::query(
-            "INSERT INTO outbox (room_id, domain, body, next_attempt_at, fanout_seq) \
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(event.room_id)
-        .bind(entry.domain)
-        .bind(entry.body)
-        .bind(accepted_at)
-        .bind(fanout_seq)
-        .execute(&mut **tx)
-        .await?;
+        // Decision mimid-1wgh.360: a destination at its cap is shed, in
+        // this transaction, so no concurrent enqueue can pass the cap.
+        if let Some((queued_rows, queued_bytes)) = store
+            .admit(tx, entry.domain, entry.body, accepted_at)
+            .await?
+        {
+            shed.push(ShedFanout {
+                domain: entry.domain.to_owned(),
+                fanout_seq: from_sql_int(fanout_seq)?,
+                queued_rows,
+                queued_bytes,
+            });
+        } else {
+            // Every row of one fanout carries the same sequence: it
+            // numbers the delivery, and the same message to five
+            // followers is one fanout at one sequence (decision
+            // mimid-1wgh.104).
+            sqlx::query(
+                "INSERT INTO outbox \
+                 (room_id, domain, body, next_attempt_at, fanout_seq, enqueued_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(event.room_id)
+            .bind(entry.domain)
+            .bind(entry.body)
+            .bind(accepted_at)
+            .bind(fanout_seq)
+            .bind(accepted_at)
+            .execute(&mut **tx)
+            .await?;
+        }
+        // Shed or queued, the fanout is kept: it is what catch-up serves
+        // the destination when it notices the gap.
         keep_fanout(tx, event.room_id, entry.domain, fanout_seq, entry.body).await?;
     }
-    from_sql_int(seq)
+    Ok(AppendedEvent {
+        seq: from_sql_int(seq)?,
+        shed,
+    })
 }
 
 /// Keeps the fanout `bytes` that went to `domain` at `fanout_seq`, which
@@ -1045,7 +1086,11 @@ mod tests {
                 body: b"body",
             },
         ];
-        let seq = store.append_event(&event(b"h1"), &outbox).await.unwrap();
+        let seq = store
+            .append_event(&event(b"h1"), &outbox)
+            .await
+            .unwrap()
+            .seq;
         assert_eq!(counts(&store).await, (1, 2));
 
         // No `bytes`: the hub log keeps what identifies and orders an

@@ -25,6 +25,13 @@
 //! burst = 30
 //! refill_ms = 1000
 //!
+//! # Optional: how much the hub queues for one destination before it
+//! # sheds fanout for it (crate::store, decision mimid-1wgh.360). These
+//! # are the defaults: a million rows or 1 GiB.
+//! [fanout_outbox]
+//! max_rows = 1000000
+//! max_bytes = 1073741824
+//!
 //! # Optional: how peers prove who they are (crate::provider_auth).
 //! [provider_auth]
 //! mode = "enforce"        # the default for every provider
@@ -264,6 +271,57 @@ pub struct Config {
     /// sets no limit.
     #[serde(default = "default_key_material_rate")]
     pub key_material_rate: KeyMaterialRate,
+    /// The cap on each fanout destination's outbox queue (bead
+    /// mimid-1wgh.6.89; decision mimid-1wgh.360). Defaults to
+    /// [`crate::store::OutboxLimits::default`].
+    #[serde(default)]
+    pub fanout_outbox: FanoutOutbox,
+}
+
+/// The `[fanout_outbox]` table: how much the hub queues for one
+/// destination before it sheds fanout for it (`crate::store`'s outbox;
+/// decision mimid-1wgh.360). Either key may be left out for its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanoutOutbox {
+    /// The most rows queued for one destination, at least 1
+    /// ([`crate::store::DEFAULT_OUTBOX_MAX_ROWS`] by default).
+    #[serde(default = "default_outbox_max_rows")]
+    pub max_rows: u64,
+    /// The most body octets queued for one destination, at least
+    /// [`crate::store::MIN_OUTBOX_MAX_BYTES`]
+    /// ([`crate::store::DEFAULT_OUTBOX_MAX_BYTES`] by default).
+    #[serde(default = "default_outbox_max_bytes")]
+    pub max_bytes: u64,
+}
+
+impl Default for FanoutOutbox {
+    fn default() -> Self {
+        let limits = crate::store::OutboxLimits::default();
+        Self {
+            max_rows: limits.max_rows,
+            max_bytes: limits.max_bytes,
+        }
+    }
+}
+
+impl FanoutOutbox {
+    /// The limits for [`crate::store::Store::with_outbox_limits`].
+    #[must_use]
+    pub fn limits(self) -> crate::store::OutboxLimits {
+        crate::store::OutboxLimits {
+            max_rows: self.max_rows,
+            max_bytes: self.max_bytes,
+        }
+    }
+}
+
+fn default_outbox_max_rows() -> u64 {
+    crate::store::DEFAULT_OUTBOX_MAX_ROWS
+}
+
+fn default_outbox_max_bytes() -> u64 {
+    crate::store::DEFAULT_OUTBOX_MAX_BYTES
 }
 
 /// The `[key_material_rate]` table.
@@ -391,7 +449,10 @@ impl Config {
     /// `message_retention_secs` under
     /// [`crate::retention::MIN_MESSAGE_RETENTION_SECS`], and
     /// [`ConfigError::ClientIdleTooShort`] for a `client_idle_unbind_secs`
-    /// under [`crate::client_idle::MIN_CLIENT_IDLE_SECS`].
+    /// under [`crate::client_idle::MIN_CLIENT_IDLE_SECS`], and
+    /// [`ConfigError::FanoutOutboxMaxRowsZero`] or
+    /// [`ConfigError::FanoutOutboxMaxBytesTooSmall`] for a
+    /// `[fanout_outbox]` that could not hold one message.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text)?;
         if config.blob_lifetime_secs < crate::store::MIN_BLOB_LIFETIME_SECS {
@@ -406,6 +467,14 @@ impl Config {
             && seconds < crate::client_idle::MIN_CLIENT_IDLE_SECS
         {
             return Err(ConfigError::ClientIdleTooShort(seconds));
+        }
+        if config.fanout_outbox.max_rows == 0 {
+            return Err(ConfigError::FanoutOutboxMaxRowsZero);
+        }
+        if config.fanout_outbox.max_bytes < crate::store::MIN_OUTBOX_MAX_BYTES {
+            return Err(ConfigError::FanoutOutboxMaxBytesTooSmall(
+                config.fanout_outbox.max_bytes,
+            ));
         }
         if config.peers.contains_key(&config.domain) {
             return Err(ConfigError::OwnDomainInPeers(config.domain));
@@ -501,6 +570,17 @@ pub enum ConfigError {
         min = crate::client_idle::MIN_CLIENT_IDLE_SECS
     )]
     ClientIdleTooShort(u64),
+    /// `[fanout_outbox] max_rows` is 0, which would shed every fanout to
+    /// a peer.
+    #[error("fanout_outbox.max_rows = 0 would queue nothing for any peer; it must be at least 1")]
+    FanoutOutboxMaxRowsZero,
+    /// `[fanout_outbox] max_bytes` is under
+    /// [`crate::store::MIN_OUTBOX_MAX_BYTES`].
+    #[error(
+        "fanout_outbox.max_bytes = {0} is under {min}, the largest request body the server takes",
+        min = crate::store::MIN_OUTBOX_MAX_BYTES
+    )]
+    FanoutOutboxMaxBytesTooSmall(u64),
 }
 
 /// A lowercase DNS domain name.
@@ -651,6 +731,7 @@ mod tests {
             catch_up_probe_secs: crate::follower::DEFAULT_CATCH_UP_PROBE_SECS,
             client_idle_unbind_secs: crate::client_idle::ClientIdle::default(),
             key_material_rate: default_key_material_rate(),
+            fanout_outbox: FanoutOutbox::default(),
         };
         assert_eq!(config, expected);
     }
@@ -845,6 +926,48 @@ mod tests {
             "client_idle_unbind_secs = \"never\"",
             "client_idle_unbind_secs = -1",
         ] {
+            assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
+    }
+
+    /// `[fanout_outbox]` (decision mimid-1wgh.360): each key defaults on
+    /// its own, and a cap that could not hold one message is refused.
+    #[test]
+    fn fanout_outbox_defaults_overrides_and_floors() {
+        use crate::store::{MIN_OUTBOX_MAX_BYTES, OutboxLimits};
+        let with = |table: &str| Config::parse(&format!("{VALID}\n[fanout_outbox]\n{table}\n"));
+        assert_eq!(
+            Config::parse(VALID).unwrap().fanout_outbox.limits(),
+            OutboxLimits {
+                max_rows: 1_000_000,
+                max_bytes: 1 << 30,
+            }
+        );
+        assert_eq!(
+            with("max_rows = 5").unwrap().fanout_outbox.limits(),
+            OutboxLimits {
+                max_rows: 5,
+                max_bytes: 1 << 30,
+            }
+        );
+        let floor = format!("max_bytes = {MIN_OUTBOX_MAX_BYTES}");
+        assert_eq!(
+            with(&floor).unwrap().fanout_outbox.limits(),
+            OutboxLimits {
+                max_rows: 1_000_000,
+                max_bytes: MIN_OUTBOX_MAX_BYTES,
+            }
+        );
+        assert!(matches!(
+            with("max_rows = 0"),
+            Err(ConfigError::FanoutOutboxMaxRowsZero)
+        ));
+        let under = MIN_OUTBOX_MAX_BYTES - 1;
+        assert!(matches!(
+            with(&format!("max_bytes = {under}")),
+            Err(ConfigError::FanoutOutboxMaxBytesTooSmall(n)) if n == under
+        ));
+        for bad in ["max_rows = -1", "max_rows = \"many\"", "max_queue = 3"] {
             assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
         }
     }
