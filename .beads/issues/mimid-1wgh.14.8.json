@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.14.8",
+  "title": "mimid-server: attachment bytes as files under \u003cstate_dir\u003e/blobs, not in the main SQLite database; reaped by file mtime",
+  "description": "Mark 2026-12-06: 'are we keeping attachments in the sqlitedb? i hate that' -\u003e option B, now: 'we will reap them with their ctime or mtime'. Today mimid-server keeps uploaded attachment ciphertext in the main database's blob table (migrations/0010_blob.sql, bytes BLOB NOT NULL, up to MAX_BLOB_LEN 16 MiB, quota MAX_ACCOUNT_BLOB_BYTES / MAX_ACCOUNT_BLOBS, deleted DEFAULT_BLOB_LIFETIME_SECS after upload by stream::blobs::BlobSweeper). Move the bytes to files under \u003cstate_dir\u003e/blobs/ the way mimid-agent-store's blobs.rs does (directory 0700 owned by the server user, files 0600, write to a unique temp name, fsync, rename; the server's ed63 file-mode rules apply), named by the existing random BlobId. A small metadata row stays in the main database (blob_id, account_id, media_type, size, created_at) for JMAP download authorization and the per-account quota; the quota check and the row insert stay one transaction. Serve downloads and the asset server by streaming the file, not by reading it into memory. Expiry is by the file's mtime: the sweeper deletes files older than the lifetime and the rows of files that are gone; a file with no row (crash between write and insert) is deleted by the same sweep once older than the lifetime (or MIN age). Migration: existing rows' bytes written out to files and the column dropped (SQLite: table rebuild), in one migration that a restart can resume. Tests: crash between file and row, quota at and past the limit, expiry by mtime, a missing file answers 404 not 500, hostile ids (path traversal impossible: ids are validated base64url before any path is built), streaming a 16 MiB blob.",
+  "notes": "Mark 2026-12-06: 'there is no need to write migration code, we dont have any public facing instances yet'. So no data-moving migration: a new numbered migration drops the old blob table and creates the metadata-only one; blobs stored before the change are discarded.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T19:34:16.102617421Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T19:53:39.324201118Z",
+  "started_at": "2026-12-06T19:34:36.530331367Z",
+  "closed_at": "2026-12-06T19:53:39.324201118Z",
+  "close_reason": "Commit 3b1d91b9: blob octets are files under \u003cdatabase dir\u003e/blobs (0700/0600, temp+fsync+rename+dir fsync), metadata row (blob_id, account_id, media_type, size, created_at); migration 0029 drops the old table, discarding stored blobs (Mark: no copying). Order: file then row (quota rechecked in the row's transaction); delete rows then files; expiry by file mtime, then rows whose file is gone. Missing file = 404. /assets streams with Content-Length.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.14.8",
+      "depends_on_id": "mimid-1wgh.14",
+      "type": "parent-child",
+      "created_at": "2026-12-06T19:34:16.158729886Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
