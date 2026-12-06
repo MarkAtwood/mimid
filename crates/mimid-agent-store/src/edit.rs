@@ -201,7 +201,9 @@ pub fn invariants(statement: &str) -> Vec<String> {
 }
 
 /// Runs `danger <args>` on the state directory at `state_dir`, writing
-/// to `out`.
+/// to `out`. The lock file and the blob directory are held to
+/// [`mimid_agent_core::file_mode::check`] under `world_access`, as the
+/// agent holds them.
 ///
 /// # Errors
 ///
@@ -209,6 +211,7 @@ pub fn invariants(statement: &str) -> Vec<String> {
 pub fn edit(
     state_dir: &Path,
     blobs: &Path,
+    world_access: mimid_agent_core::WorldAccess,
     args: &[String],
     out: &mut dyn Write,
 ) -> Result<(), EditError> {
@@ -218,16 +221,18 @@ pub fn edit(
         return Err(EditError::NoDatabase(database));
     }
     // Before anything is opened, as the agent takes it.
-    let _lock = mimid_agent_core::StateLock::acquire(state_dir).map_err(|source| {
-        if matches!(source, mimid_agent_core::AgentError::Locked { .. }) {
-            EditError::DaemonRunning(state_dir.to_owned())
-        } else {
-            EditError::Lock {
-                path: state_dir.to_owned(),
-                source,
+    let _lock = mimid_agent_core::StateLock::acquire_with_access(state_dir, world_access).map_err(
+        |source| {
+            if matches!(source, mimid_agent_core::AgentError::Locked { .. }) {
+                EditError::DaemonRunning(state_dir.to_owned())
+            } else {
+                EditError::Lock {
+                    path: state_dir.to_owned(),
+                    source,
+                }
             }
-        }
-    })?;
+        },
+    )?;
     let mut connection = open(&database)?;
     schema(&connection, &database)?;
     match words.as_slice() {
@@ -235,7 +240,14 @@ pub fn edit(
             let statement = rest.join(" ");
             sql_command(&mut connection, &database, &statement, out)
         }
-        ["blob", "put", file] => blob_put(blobs, &mut connection, &database, file.as_ref(), out),
+        ["blob", "put", file] => blob_put(
+            blobs,
+            world_access,
+            &mut connection,
+            &database,
+            file.as_ref(),
+            out,
+        ),
         ["blob", "rm", id] => blob_remove(blobs, &mut connection, &database, id, out),
         ["out-of-sync", room, epoch, rest @ ..] if !rest.is_empty() => {
             let epoch: u64 = epoch
@@ -333,6 +345,7 @@ fn sql_command(
 /// `danger blob put <file>`.
 fn blob_put(
     blobs: &Path,
+    world_access: mimid_agent_core::WorldAccess,
     connection: &mut Connection,
     path: &Path,
     file: &Path,
@@ -343,7 +356,7 @@ fn blob_put(
         path: file.to_owned(),
         source,
     })?;
-    let store = BlobStore::open(blobs)?;
+    let store = BlobStore::open_with_access(blobs, world_access)?;
     let info = store.put(&content)?;
     let sqlite = |source| EditError::Sqlite {
         path: path.to_owned(),

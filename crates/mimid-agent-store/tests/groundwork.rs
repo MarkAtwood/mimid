@@ -125,6 +125,7 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()
@@ -1577,6 +1578,7 @@ async fn the_store_holds_the_state_lock_until_dropped() {
             state_dir: dir.path().join("alice"),
             full_tree_hubs: Vec::new(),
             did_webvh: Default::default(),
+            world_access: Default::default(),
         })
     };
     assert!(matches!(

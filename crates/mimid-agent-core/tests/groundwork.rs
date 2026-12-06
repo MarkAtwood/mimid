@@ -33,6 +33,7 @@ fn config(
         state_dir,
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
+        world_access: Default::default(),
     }
 }
 

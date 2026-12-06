@@ -42,6 +42,7 @@ async fn device_with_token(
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
+        world_access: Default::default(),
     })
     .await
 }

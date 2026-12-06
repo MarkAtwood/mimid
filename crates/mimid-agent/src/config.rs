@@ -5,6 +5,7 @@
 //! user_uri = "mimi://a.example/u/alice"
 //! token_file = "/home/alice/.config/mimid-agent/server-token"
 //! state_dir = "/home/alice/.local/state/mimid-agent"
+//! allow_world_access_to_state = false     # optional; true opens state others can read
 //! listen = "127.0.0.1:8484"               # loopback only; optional with [irc]
 //! sync_interval_ms = 30000                # optional; the fallback poll
 //! key_packages = 10                       # optional
@@ -322,6 +323,12 @@ pub struct Config {
     pub token_file: PathBuf,
     /// The agent's state directory (MLS keys, rooms, the local token).
     pub state_dir: PathBuf,
+    /// Open a state directory or file that others on the machine can
+    /// access. Off by default: such a one is refused, and one its group
+    /// can access only warns (bead mimid-ed63;
+    /// `mimid_agent_core::file_mode`).
+    #[serde(default)]
+    pub allow_world_access_to_state: bool,
     /// The loopback address the HTTP endpoint (JMAP, the did:webvh log
     /// endpoint) listens on; required with JMAP on, and `None` for no
     /// HTTP listener.
@@ -860,6 +867,7 @@ impl Config {
             user_uri,
             token_file,
             state_dir,
+            allow_world_access_to_state,
             listen,
             sync_interval_ms,
             key_packages,
@@ -890,6 +898,10 @@ impl Config {
             ("user_uri", user_uri == &running.user_uri),
             ("token_file", token_file == &running.token_file),
             ("state_dir", state_dir == &running.state_dir),
+            (
+                "allow_world_access_to_state",
+                allow_world_access_to_state == &running.allow_world_access_to_state,
+            ),
             ("listen", listen == &running.listen),
             (
                 "sync_interval_ms",
@@ -1015,6 +1027,17 @@ impl Config {
     /// The quota of unreferenced blobs.
     pub fn blob_quota(&self) -> mimid_agent_jmap::BlobQuota {
         mimid_agent_jmap::BlobQuota::new(self.blob_quota_bytes, self.blob_quota_count)
+    }
+
+    /// [`Config::allow_world_access_to_state`] as the state's checks take
+    /// it.
+    #[must_use]
+    pub fn world_access(&self) -> mimid_agent_core::WorldAccess {
+        if self.allow_world_access_to_state {
+            mimid_agent_core::WorldAccess::Allow
+        } else {
+            mimid_agent_core::WorldAccess::Refuse
+        }
     }
 }
 

@@ -51,5 +51,7 @@ fail-points = []
 [dev-dependencies]
 axum.workspace = true
 mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
+# Captures the mode warnings as JSON lines (src/file_mode.rs).
+mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }
 tempfile = "=3.23.0"
 tokio.workspace = true

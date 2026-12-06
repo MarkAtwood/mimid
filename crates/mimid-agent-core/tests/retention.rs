@@ -36,6 +36,7 @@ async fn device(server: &Server, user: &'static str, dir: &std::path::Path) -> A
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()

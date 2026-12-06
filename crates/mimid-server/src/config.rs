@@ -5,6 +5,7 @@
 //! listen = "127.0.0.1:8080"
 //! base_url = "https://mimi.a.example"
 //! database = "/var/lib/mimid/mimid.sqlite"
+//! allow_world_access_to_state = false  # optional; true opens a database others can read
 //! max_key_packages = 97   # optional
 //! reuse_last_resort_key_packages = false  # optional; true serves a last-resort KeyPackage again
 //! blob_lifetime_secs = 2592000  # optional; uploads are deleted this long after upload (at least 3600)
@@ -120,6 +121,11 @@ pub struct Config {
     pub base_url: BaseUrl,
     /// Path of the SQLite database file, created if missing.
     pub database: PathBuf,
+    /// Open a database file that others on the host can access. Off by
+    /// default: such a file is refused, and one its group can access only
+    /// warns (bead mimid-ed63; [`crate::store::WorldAccess`]).
+    #[serde(default)]
+    pub allow_world_access_to_state: bool,
     /// Peer providers, mapping each domain to the base URL used to reach it.
     /// It replaces DNS discovery (decision mimid-1wgh.17).
     #[serde(default)]
@@ -612,6 +618,7 @@ mod tests {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
             base_url: base("https://mimi.a.example"),
             database: PathBuf::from("/var/lib/mimid/mimid.sqlite"),
+            allow_world_access_to_state: false,
             peers: BTreeMap::from([
                 (domain("b.example"), base("http://127.0.0.1:9080")),
                 (domain("c.example"), base("https://mimi.c.example:8443")),
@@ -640,6 +647,16 @@ mod tests {
             key_material_rate: default_key_material_rate(),
         };
         assert_eq!(config, expected);
+    }
+
+    #[test]
+    fn allow_world_access_to_state_is_off_unless_set() {
+        assert!(!Config::parse(VALID).unwrap().allow_world_access_to_state);
+        for (value, expected) in [("true", true), ("false", false)] {
+            let config =
+                Config::parse(&format!("allow_world_access_to_state = {value}\n{VALID}")).unwrap();
+            assert_eq!(config.allow_world_access_to_state, expected);
+        }
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! locking keeps the file whole, not the MLS state.
 //!
 //! The lock is an exclusive advisory lock on `<state_dir>/lock`
-//! ([`LOCK_FILE`]), made 0600 if missing and never deleted, taken without
+//! ([`LOCK_FILE`]), made 0600 if missing and never deleted, its mode held
+//! to [`crate::file_mode::check`] as the database's is, taken without
 //! waiting ([`std::fs::File::try_lock`]: `flock(2)` on Unix). A lock
 //! belongs to the open file description, so two agents in one process
 //! exclude each other too. After taking it, the path must still name the
@@ -57,6 +58,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::AgentError;
+use crate::file_mode::WorldAccess;
 
 /// The lock file in the state directory.
 pub const LOCK_FILE: &str = "lock";
@@ -75,15 +77,27 @@ pub struct StateLock {
 }
 
 impl StateLock {
-    /// Takes the lock of state directory `dir`, which exists and is
-    /// private.
+    /// As [`StateLock::acquire_with_access`], refusing a lock file that
+    /// others can reach ([`WorldAccess::Refuse`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`StateLock::acquire_with_access`].
+    pub fn acquire(dir: &Path) -> Result<Self, AgentError> {
+        Self::acquire_with_access(dir, WorldAccess::Refuse)
+    }
+
+    /// Takes the lock of state directory `dir`, which exists. The lock
+    /// file's mode is held to [`crate::file_mode::check`] under
+    /// `world_access`: a group that can reach it is a warning.
     ///
     /// # Errors
     ///
     /// [`AgentError::Locked`] if another agent holds it, and
     /// [`AgentError::State`] if the file cannot be made, opened or locked,
-    /// is reachable by group or others, or keeps being replaced.
-    pub fn acquire(dir: &Path) -> Result<Self, AgentError> {
+    /// is reachable by others (unless `world_access` allows it), or keeps
+    /// being replaced.
+    pub fn acquire_with_access(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
         let path = dir.join(LOCK_FILE);
         let io = |what: &str, source: std::io::Error| AgentError::State {
             path: path.clone(),
@@ -100,16 +114,7 @@ impl StateLock {
                 .open(&path)
                 .map_err(|e| io("open", e))?;
             let mode = file.metadata().map_err(|e| io("inspect", e))?.mode();
-            if mode & 0o077 != 0 {
-                return Err(AgentError::State {
-                    path,
-                    detail: format!(
-                        "has mode {:#o}; it must not be accessible to group or others",
-                        mode & 0o777
-                    ),
-                    source: None,
-                });
-            }
+            crate::file_mode::check(&path, mode, world_access)?;
             match file.try_lock() {
                 Ok(()) => {}
                 Err(TryLockError::WouldBlock) => return Err(AgentError::Locked { path }),
@@ -226,10 +231,39 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o644),
         )
         .unwrap();
-        assert!(matches!(
-            StateLock::acquire(dir.path()),
-            Err(AgentError::State { .. })
-        ));
+        let path = dir.path().join(LOCK_FILE);
+        let refused = StateLock::acquire(dir.path()).unwrap_err();
+        assert!(
+            matches!(&refused, AgentError::State { path: p, detail, .. }
+                if *p == path
+                    && detail.contains("0o644")
+                    && detail.contains(&format!("chmod o-rwx {}", path.display()))),
+            "{refused:?}"
+        );
+    }
+
+    /// Bead mimid-ed63: a lock file its group can reach is taken, with a
+    /// warning; one others can reach is taken only with the override.
+    #[test]
+    fn a_group_readable_lock_file_is_taken_with_a_warning() {
+        let dir = private_dir();
+        let path = dir.path().join(LOCK_FILE);
+        drop(StateLock::acquire(dir.path()).unwrap());
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o660))
+            .unwrap();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            drop(StateLock::acquire(dir.path()).unwrap());
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0]["event"], "agent_state_group_access");
+        assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+        assert_eq!(captured[0]["fields"]["mode"], "0o660");
+
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o666))
+            .unwrap();
+        assert!(StateLock::acquire(dir.path()).is_err());
+        let held = StateLock::acquire_with_access(dir.path(), WorldAccess::Allow).unwrap();
+        assert!(held.intact());
     }
 
     /// §6.5: deleting or replacing the file under the holder is seen, and

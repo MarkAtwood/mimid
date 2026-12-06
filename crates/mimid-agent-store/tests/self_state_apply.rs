@@ -128,6 +128,7 @@ async fn open(server: &Server, dir: &Path, self_room: bool) -> Store {
         state_dir: dir.join("alice"),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();

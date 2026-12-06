@@ -125,6 +125,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path, name: &str) -> A
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()

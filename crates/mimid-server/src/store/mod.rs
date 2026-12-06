@@ -4,9 +4,11 @@
 //! # Limitations
 //!
 //! - The hub's secrets are stored unencrypted (see [`StoredHubSecret`]).
-//!   [`Store::open`] creates the database file with mode 0600 and refuses an
-//!   existing file that its group or others can access. SQLite gives its
-//!   `-wal` and `-shm` files the main file's mode.
+//!   [`Store::open`] creates the database file with mode 0600. An existing
+//!   file that others can access is refused unless the operator allows it
+//!   ([`WorldAccess`]), and one its group can access is opened with a
+//!   warning. SQLite gives its `-wal` and `-shm` files the main file's
+//!   mode.
 //! - One write transaction runs at a time (decision mimid-1wgh.42; see
 //!   [`Store`]).
 //! - Reads run on four connections and a further concurrent read waits for
@@ -74,9 +76,29 @@ pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, Projec
 pub use retention::ExpiredEvents;
 pub use rooms::RoomSnapshot;
 
-/// Permission bits a database file must not have: any access by group or
-/// others, since it holds secrets in the clear.
-const FORBIDDEN_MODE_BITS: u32 = 0o077;
+/// Permission bits that refuse a database file: any access by others. For
+/// a single-tenant container or VM, where nobody else should be on the
+/// host and a world-readable file is a misplaced one (a shared mount,
+/// `/tmp`); mimid-agent-core's `file_mode` keeps the same number for the
+/// agent's state.
+const WORLD_ACCESS: u32 = 0o007;
+
+/// Permission bits that only warn: access by the file's group, which a
+/// container volume owned by `root:app` or a umask of 002 gives
+/// (mimid-agent-core's `file_mode` keeps the same number).
+const GROUP_ACCESS: u32 = 0o070;
+
+/// Whether a database file that anyone on the host can reach is opened
+/// (the configuration's `allow_world_access_to_state`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorldAccess {
+    /// Refuse it, the default.
+    #[default]
+    Refuse,
+    /// Open it, with a warning: the operator means it.
+    Allow,
+}
 
 /// How long a connection waits for a lock held by another process, such as
 /// the admin CLI. Writers in this process queue for the one write
@@ -126,25 +148,42 @@ impl Store {
     /// Opens or creates the database at `path`, applies the embedded
     /// migrations, and binds the database to `domain`.
     ///
-    /// A missing file is created with mode 0600.
+    /// A missing file is created with mode 0600. An existing one that
+    /// others can access is refused, and one its group can access is
+    /// opened with a warning (`store_database_group_access`).
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Io`] if the file cannot be created or
     /// inspected, [`StoreError::NotAFile`] if something other than a
     /// regular file is at `path`, [`StoreError::InsecurePermissions`] if
-    /// its group or others have any access to it, [`StoreError::Sqlx`] if
+    /// others have any access to it, [`StoreError::Sqlx`] if
     /// the database cannot be
     /// opened or queried, [`StoreError::Migrate`] if a migration fails, and
     /// [`StoreError::DomainMismatch`] if the database was created for a
     /// different domain.
     pub async fn open(path: &Path, domain: &Domain) -> Result<Self, StoreError> {
+        Self::open_with_access(path, domain, WorldAccess::Refuse).await
+    }
+
+    /// As [`Store::open`], opening a file that others can access when
+    /// `world_access` allows it, with a warning
+    /// (`store_database_world_access`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::open`].
+    pub async fn open_with_access(
+        path: &Path,
+        domain: &Domain,
+        world_access: WorldAccess,
+    ) -> Result<Self, StoreError> {
         // FULL, not NORMAL as the agent's stores (decision mimid-usfy): in
         // WAL mode NORMAL can lose the last commits to a power loss, and a
         // hub that loses a Commit it has answered and fanned out forks the
         // room (bead mimid-67e0.7). Set here rather than left to sqlx's
         // default, so that a change of that default cannot weaken it.
-        Self::open_with(path, domain, SqliteSynchronous::Full).await
+        Self::open_with(path, domain, SqliteSynchronous::Full, world_access).await
     }
 
     /// Test only (feature `test-no-fsync`): as [`Store::open`], with
@@ -159,7 +198,7 @@ impl Store {
     #[cfg(any(test, feature = "test-no-fsync"))]
     #[doc(hidden)]
     pub async fn open_without_fsync(path: &Path, domain: &Domain) -> Result<Self, StoreError> {
-        Self::open_with(path, domain, SqliteSynchronous::Off).await
+        Self::open_with(path, domain, SqliteSynchronous::Off, WorldAccess::Refuse).await
     }
 
     /// [`Store::open`] with `synchronous` on every connection.
@@ -167,8 +206,9 @@ impl Store {
         path: &Path,
         domain: &Domain,
         synchronous: SqliteSynchronous,
+        world_access: WorldAccess,
     ) -> Result<Self, StoreError> {
-        create_private(path)?;
+        create_private(path, world_access)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .busy_timeout(BUSY_TIMEOUT)
@@ -244,9 +284,10 @@ impl Store {
     }
 }
 
-/// Creates `path` with mode 0600 if it does not exist, then checks that its
-/// group and others have no access to it.
-fn create_private(path: &Path) -> Result<(), StoreError> {
+/// Creates `path` with mode 0600 if it does not exist, then checks its
+/// mode: others' access is refused unless `world_access` allows it, and
+/// either that or the group's access is logged as a warning.
+fn create_private(path: &Path, world_access: WorldAccess) -> Result<(), StoreError> {
     let io = |source| StoreError::Io {
         path: path.to_owned(),
         source,
@@ -269,12 +310,30 @@ fn create_private(path: &Path) -> Result<(), StoreError> {
             path: path.to_owned(),
         });
     }
-    let mode = metadata.permissions().mode();
-    if mode & FORBIDDEN_MODE_BITS != 0 {
-        return Err(StoreError::InsecurePermissions {
-            path: path.to_owned(),
-            mode: mode & 0o777,
-        });
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & WORLD_ACCESS != 0 {
+        if world_access == WorldAccess::Refuse {
+            return Err(StoreError::InsecurePermissions {
+                path: path.to_owned(),
+                mode,
+            });
+        }
+        tracing::warn!(
+            name: "store_database_world_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            "every user of this host can reach the database, which holds the hub's keys \
+             unencrypted; opened because allow_world_access_to_state is set"
+        );
+    } else if mode & GROUP_ACCESS != 0 {
+        tracing::warn!(
+            name: "store_database_group_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod g-rwx {}", path.display()),
+            "the database's group can reach it, and it holds the hub's keys unencrypted; \
+             opened anyway; if anything else runs under that group, remove its access"
+        );
     }
     Ok(())
 }
@@ -302,8 +361,14 @@ pub enum StoreError {
         #[source]
         source: std::io::Error,
     },
-    /// The database file is accessible to its group or others.
-    #[error("database file {} has mode {mode:#o}; it must not be accessible to group or others", path.display())]
+    /// The database file is accessible to others, and
+    /// [`WorldAccess::Allow`] was not given.
+    #[error(
+        "database file {path} has mode {mode:#o}, so every user of this host can reach it, and \
+         it holds the hub's signing keys and account data unencrypted; run `chmod o-rwx {path}`, \
+         or set allow_world_access_to_state = true if that is meant",
+        path = path.display()
+    )]
     InsecurePermissions {
         /// The database path.
         path: std::path::PathBuf,
@@ -491,7 +556,7 @@ mod tests {
     async fn migration_6_backfills_history_and_ids() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        create_private(&path).unwrap();
+        create_private(&path, WorldAccess::Refuse).unwrap();
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)
@@ -671,8 +736,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_refuses_group_or_world_accessible_file() {
-        for mode in [0o640, 0o604, 0o660, 0o644] {
+    async fn open_refuses_world_accessible_file() {
+        for mode in [0o604, 0o644, 0o602, 0o601] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("mimid.sqlite");
             Store::open(&path, &domain("a.example"))
@@ -686,7 +751,61 @@ mod tests {
                 matches!(&err, StoreError::InsecurePermissions { mode: m, .. } if *m == mode),
                 "{mode:#o}: {err:?}"
             );
+            let said = err.to_string();
+            assert!(said.contains(&format!("{mode:#o}")), "{said}");
+            assert!(
+                said.contains(&format!("chmod o-rwx {}", path.display())),
+                "{said}"
+            );
+            assert!(
+                said.contains("allow_world_access_to_state = true"),
+                "{said}"
+            );
+            // The operator who means it opens it.
+            Store::open_with_access(&path, &domain("a.example"), WorldAccess::Allow)
+                .await
+                .unwrap()
+                .close()
+                .await;
         }
+    }
+
+    /// Bead mimid-ed63: a database file its group can reach (a container
+    /// volume, a umask of 002) is opened, with one warning naming it; one
+    /// others can reach is opened only with the override, also with a
+    /// warning. Before, the group's access stopped the server.
+    #[test]
+    fn group_access_warns_and_world_access_needs_the_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path, WorldAccess::Refuse).unwrap();
+        for mode in [0o640, 0o660] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let captured = mimid_telemetry::logging::testing::lines(|| {
+                create_private(&path, WorldAccess::Refuse).unwrap();
+            });
+            assert_eq!(captured.len(), 1, "{captured:?}");
+            assert_eq!(captured[0]["level"], "WARN");
+            assert_eq!(captured[0]["event"], "store_database_group_access");
+            assert_eq!(captured[0]["fields"]["path"], path.display().to_string());
+            assert_eq!(captured[0]["fields"]["mode"], format!("{mode:#o}"));
+            assert_eq!(
+                captured[0]["fields"]["fix"],
+                format!("chmod g-rwx {}", path.display())
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            assert!(create_private(&path, WorldAccess::Refuse).is_err());
+            create_private(&path, WorldAccess::Allow).unwrap();
+        });
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0]["event"], "store_database_world_access");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            create_private(&path, WorldAccess::Refuse).unwrap();
+        });
+        assert!(captured.is_empty(), "{captured:?}");
     }
 
     /// A directory at the database path is named as one (bead
@@ -719,7 +838,7 @@ mod tests {
     async fn migration_26_renames_accounts_and_tokens_keeping_rows() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        create_private(&path).unwrap();
+        create_private(&path, WorldAccess::Refuse).unwrap();
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)
@@ -832,7 +951,7 @@ mod tests {
     async fn migration_27_takes_each_rooms_last_accepted_at_from_its_log() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mimid.sqlite");
-        create_private(&path).unwrap();
+        create_private(&path, WorldAccess::Refuse).unwrap();
         let pool = SqlitePool::connect_with(
             SqliteConnectOptions::new()
                 .filename(&path)

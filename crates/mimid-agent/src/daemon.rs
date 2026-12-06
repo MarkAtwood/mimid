@@ -220,6 +220,7 @@ impl Daemon {
                 .did_webvh
                 .to_agent()
                 .map_err(|e| AgentError::Invalid(format!("[did_webvh]: {e}")))?,
+            world_access: config.world_access(),
         })
         .await?;
         // Before any KeyPackage is published, so that every one lists x509
@@ -282,7 +283,8 @@ impl Daemon {
         // restarts (bead mimid-1wgh.13.12), with the attachments (bead
         // mimid-1wgh.14).
         let blobs =
-            BlobStore::open(config.state_dir.join(BLOBS_DIR))?.with_quota(config.blob_quota());
+            BlobStore::open_with_access(config.state_dir.join(BLOBS_DIR), config.world_access())?
+                .with_quota(config.blob_quota());
         let store = Store::new(agent, config.invites.into()).with_blobs(blobs);
         // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
         store.set_share_reads(config.self_room.share_reads);

@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use mimid_agent_core::WorldAccess;
 use sha2::{Digest, Sha256};
 
 /// The largest blob, in octets: 16 MiB less the 16-octet AES-128-GCM tag,
@@ -110,8 +111,8 @@ pub enum BlobError {
     /// deleted or written.
     #[error("the unreferenced blobs are over quota")]
     OverQuota,
-    /// The directory or a file can be reached by group or others, or a
-    /// stored blob does not match its id.
+    /// The directory can be reached by others (and that was not allowed),
+    /// or a stored blob does not match its id.
     #[error("the blob store {path}: {reason}")]
     Unsafe {
         /// The file or directory.
@@ -231,14 +232,31 @@ fn io<'a>(path: &'a Path, what: &'static str) -> impl FnOnce(std::io::Error) -> 
 }
 
 impl BlobStore {
+    /// As [`BlobStore::open_with_access`], refusing a directory others can
+    /// reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlobStore::open_with_access`].
+    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, BlobError> {
+        Self::open_with_access(dir, WorldAccess::Refuse)
+    }
+
     /// The store in `dir`, which is created (with missing parents) mode
-    /// 0700 if it does not exist.
+    /// 0700 if it does not exist. An existing one is held to
+    /// [`mimid_agent_core::file_mode::check`] under `world_access`, as
+    /// the rest of the state directory is: one its group can reach opens
+    /// with a warning.
     ///
     /// # Errors
     ///
     /// [`BlobError::Io`] if it cannot be created, and
-    /// [`BlobError::Unsafe`] if it exists and group or others can reach it.
-    pub fn open(dir: impl Into<PathBuf>) -> Result<Self, BlobError> {
+    /// [`BlobError::Unsafe`] if it exists, others can reach it, and
+    /// `world_access` does not allow that.
+    pub fn open_with_access(
+        dir: impl Into<PathBuf>,
+        world_access: WorldAccess,
+    ) -> Result<Self, BlobError> {
         let dir = dir.into();
         let mut builder = DirBuilder::new();
         builder.recursive(true);
@@ -251,13 +269,10 @@ impl BlobStore {
                 .map_err(io(&dir, "inspect"))?
                 .permissions()
                 .mode();
-            if mode & 0o077 != 0 {
+            if let Err(refused) = mimid_agent_core::file_mode::check(&dir, mode, world_access) {
                 return Err(BlobError::Unsafe {
-                    path: dir,
-                    reason: format!(
-                        "has mode {:#o}; it must not be accessible to group or others",
-                        mode & 0o777
-                    ),
+                    reason: refused.to_string(),
+                    path: refused.path,
                 });
             }
         }
@@ -996,13 +1011,21 @@ mod tests {
         assert_eq!(mode(&store.dir), 0o700);
         let info = store.put(b"abc").unwrap();
         assert_eq!(mode(&store.dir.join(info.id.as_ref())), 0o600);
-        // An existing directory others can reach is refused.
+        // An existing directory others can reach is refused, with the fix,
+        // unless that is allowed.
         let open = dir.path().join("open");
         std::fs::create_dir(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            BlobStore::open(&open),
-            Err(BlobError::Unsafe { .. })
-        ));
+        let refused = BlobStore::open(&open).err().unwrap();
+        assert!(
+            matches!(&refused, BlobError::Unsafe { path, reason }
+                if *path == open
+                    && reason.contains(&format!("chmod o-rwx {}", open.display()))),
+            "{refused:?}"
+        );
+        BlobStore::open_with_access(&open, WorldAccess::Allow).unwrap();
+        // One its group can reach opens (bead mimid-ed63).
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
+        BlobStore::open(&open).unwrap();
     }
 }

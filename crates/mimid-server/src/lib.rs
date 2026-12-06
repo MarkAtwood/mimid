@@ -47,8 +47,9 @@
 //!   consistency only (decision mimid-1wgh.7.2). Its other limitations are
 //!   listed in [`follower`].
 //! - The hub's signing and franking keys are stored unencrypted in the
-//!   database, which must be readable by its owner only (mode 0600; see
-//!   [`store`]).
+//!   database, created readable by its owner only (mode 0600). One others
+//!   can access is refused unless the operator allows it, and one its
+//!   group can access is opened with a warning (see [`store`]).
 //! - Every client of a user carries the same BasicCredential identity, the
 //!   user URI (decision mimid-1wgh.6.1). Stock mls-rs clients reject two
 //!   leaves with the same identity, so a user with two devices cannot share

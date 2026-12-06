@@ -116,6 +116,7 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 | `user_uri` | string | required | The user's URI, `mimi://<domain>/u/<id>`. |
 | `token_file` | path | required | The file holding the user's bearer token at `server_url`, as `mimid admin ... token` issued it, without the JSON around it. |
 | `state_dir` | path | required | The agent's state directory. See [Files](#files). |
+| `allow_world_access_to_state` | boolean | `false` | Start with a state directory or file that every user of the machine can reach. Without it such a one is refused. See [Files](#files). |
 | `listen` | socket address, loopback | none; required while JMAP is on | Where the HTTP endpoint listens: JMAP Chat and the did:webvh log endpoint. It must be a loopback address (`127.0.0.1:<port>` or `[::1]:<port>`); any other is refused. With `[jmap] enabled = false` it may be left out, and then there is no HTTP listener. |
 | `sync_interval_ms` | integer, milliseconds, at least 50 | `30000` | The fallback poll. The agent syncs as soon as the server's live stream delivers something, and also syncs after this long without a sync. This is how messages arrive after the stream was down. |
 | `key_packages` | integer, 0 to 64 | `10` | How many one-time KeyPackages the agent keeps published. After each sync it publishes more if it is short. It learns that one was handed out from the server's list of its KeyPackages, which it reads when the server's live stream says they changed. |
@@ -547,7 +548,7 @@ With `listen` set, the agent can hand a front end's client a link to one attachm
 
 Everything is under `state_dir`:
 
-- The directory is created with mode 0700. An existing directory or file that group or others can reach is refused.
+- The directory is created with mode 0700 and its files with mode 0600. An existing directory, database, `lock` or `blobs/` that others can reach (any of the mode bits 0o007) is refused, with the path, its mode and the command that fixes it, `chmod o-rwx <path>`; set `allow_world_access_to_state = true` to start anyway. One that only its group can reach (0o070), as a umask of 022 or 002 or a restored backup leaves it, is opened with a warning, `agent_state_group_access`, naming the path and its mode. The mode keeps out other users of the machine and nothing else: the keys in the database are not encrypted, so malware running as you, a sync or backup client, or a stolen disk reads them whatever the mode. Encrypt the disk.
 - `mimid.sqlite` (mode 0600): the user's MLS private keys, KeyPackage private keys and groups, the delivery journal, the outbox of messages being sent, the plaintext message, room and contact records, the credentials, and the Web Push subscriptions with the agent's VAPID key.
 - `mimid.sqlite-wal` and `mimid.sqlite-shm` (mode 0600, SQLite's own): the database runs in a write-ahead log, so these sit beside it. A commit is written to the log first and copied into the database at a checkpoint SQLite schedules, which is also why a deleted message's text can stay on disk for a while after it is gone from the chat: it leaves the files at that checkpoint, and at the latest when the agent stops cleanly. Copy or back up the three together, with the agent stopped. A log left behind by a killed agent is recovered at the next start.
 - `agent-token` (mode 0600): the token for local clients.
