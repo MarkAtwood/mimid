@@ -2,15 +2,17 @@
   "id": "mimid-1wgh.37.104.19",
   "title": "Should draft-atwood-mimi-catchup pick ignore or malformed for an unparseable mimi-fanout-sequence?",
   "description": "RFC 9651 §4.2: when a Structured Field fails to parse, the receiver MUST either ignore the entire field (treat it as absent) or treat the whole HTTP message as malformed; a field definition may not loosen that, and the draft (draft-atwood-mimi-catchup, 'Where it travels', as amended for decision mimid-1wgh.37.104.16) does not choose. A value that parses but breaks the field's own constraint (not an Integer, outside 1..999,999,999,999,999) is already settled by RFC 9651 §2.2: the field is ignored unless the definition says otherwise, and the draft does not.\n\nREADINGS. (1) The draft says: a mimi-fanout-sequence that fails to parse MUST be ignored, so the absent-header rule applies (no information about position, not a gap). Cost: a broken hub's numbering goes unnoticed except in logs. (2) The draft says the notify request is malformed (4xx). Cost: one bad header stops a room's delivery; the hub's outbox drops a definite 4xx (decision mimid-1wgh.6.19 amendment), so the message itself is lost to that follower. (3) Leave it to RFC 9651's either-or. Cost: two conforming followers behave differently on the same input.\n\nWHAT mimid DOES MEANWHILE. Reading 1, which is what it did before this change (an unreadable value was sequence 0 = absent; crates/mimid-server/src/http.rs fanout_sequence). Bead mimid-1wgh.37.104.18 kept that rather than choose. Mark's to answer; if (1) or (2), the draft gains one sentence.",
-  "status": "open",
+  "notes": "Mark 2026-12-06: (A) the draft says a field that fails to parse is ignored, the same as an absent field; mimid logs it as a rate-limited WARN rather than DEBUG.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T02:04:30.977489248Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T02:04:30.977489248Z",
+  "updated_at": "2026-12-06T04:08:19.577959209Z",
+  "closed_at": "2026-12-06T04:08:19.577959209Z",
+  "close_reason": "Mark 2026-12-06: (A) ignore, as absent.",
   "labels": [
-    "human",
     "wg"
   ],
   "dependencies": [
