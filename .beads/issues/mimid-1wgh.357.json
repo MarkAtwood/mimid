@@ -1,0 +1,28 @@
+{
+  "id": "mimid-1wgh.357",
+  "title": "CTCP to *mimid: every service verb, and the framing of its reply",
+  "description": "Bead mimid-1wgh.138.15. Every *mimid service verb (mimid_agent_store::service::VERBS, the one list; decision mimid-1wgh.220 for the shared parser) is also a CTCP query to *mimid. draft-oakley-irc-ctcp-02 §2 fixes the query (PRIVMSG, body `delim command [SPACE params] [delim]`, command case-insensitive) and the reply (NOTICE), and says nothing of a reply of more than one line, a reply longer than an IRC line, or how a script knows the last line; ircdocs-ctcp registers no such verbs. INVENTED, NOT FROM SPEC, all of what follows.\n\nQUERY. `\\x01VERB params\\x01` to *mimid, VERB in any case. Precedence: the standard answers (CLIENTINFO, ERRMSG, FINGER, PING, SOURCE, TIME, USERINFO, VERSION) keep their one-line replies; VERSION is both, and the standard reply wins (it says the same thing). Otherwise a VERB in VERBS runs as `/msg *mimid verb params` would, through the same parser and handlers, in process and outside it (mimid-irc over the front-end socket). Refused with an ERRMSG before anything runs: a body holding \\x01 other than its framing (§2's params exclude delim, and a second CTCP packed after the first is not read), a `DCC SEND` offer (the service takes no file; DCC SEND goes to a channel or nick), an empty command, and any word in neither list.\n\nREPLY. One NOTICE per piece: `\\x01VERB i/n[+] [text]\\x01`. VERB is the query's verb in upper case; i counts from 1 to n, n being how many NOTICEs this answer is; `+` means the text goes on in the next NOTICE with nothing between (a line cut to fit); text is a line exactly as /msg *mimid says it, with \\x01 written U+2401, NUL U+2400, and CR and LF a space. A command that says nothing (a burn that was sent) answers `\\x01VERB 0/0\\x01`, so a script always gets an end. Each NOTICE fits IRC's 512 octets (RFC 1459 §2.3; LINELEN), tags, the service mask and the nick counted: the text is cut on UTF-8 character boundaries to what the framing leaves. A script reads NOTICEs from *mimid whose body starts `\\x01VERB `, joins `+` pieces, and stops at i = n.\n\nERRORS. Two kinds, kept apart. A query that is no command answers `\\x01ERRMSG \u003cquery\u003e :\u003cwhy\u003e\\x01` (the existing form, decision mimid-cr4a), the query cut to 80 characters. A command that ran and failed (usage, no such channel, the agent down) answers in its own VERB reply with the words /msg gives, because the handlers report failure as text and do not type it; a script tells failure by reading the text, as a person does.\n\nCLIENTINFO lists the standard verbs, then every VERBS word in upper case not already listed, from the two lists; CLIENTINFO \u003cverb\u003e describes a service verb in one line naming the /msg form and the reply framing.\n\nREADINGS. (a) One reply per line, no count: a script cannot tell the last line. (b) A closing empty reply `\\x01VERB\\x01`: indistinguishable from an empty line of text. (c) i/n with a continuation flag: CHOSEN. (d) The whole answer in one reply: no IRC line holds `help`, or `status` with many rooms.\n\nCOSTS. The answer is held until the command ends, to know n, so a slow command (sync, lookup) shows nothing until it is done. A reply verb with `-` (FORGET-DEVICE, FORGET-ROOM) is outside §2's SHOULD of alphanumeric command names. `password add` over CTCP puts the secret in a CTCP reply, which clients often show in a status window, as the MIMID raw verb already does. A server notice a command makes on the side (a burn queued while the provider is away) stays a server notice, outside the framing.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T16:13:56.709958467Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T16:36:32.654811121Z",
+  "closed_at": "2026-12-06T16:36:32.654811121Z",
+  "close_reason": "Decided and built in bead mimid-1wgh.138.15",
+  "labels": [
+    "INVENTED",
+    "NOT FROM SPEC"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.357",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T16:13:56.8430888Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
