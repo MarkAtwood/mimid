@@ -2757,6 +2757,12 @@ impl Member {
     /// The TLS-encoded ratchet tree (RFC 9420 §12.4.3.3), for joiners whose
     /// Welcome has no `ratchet_tree` extension.
     ///
+    /// This is the current epoch's tree. It is not the tree to send with a
+    /// pending Commit's GroupInfo, which describes the next epoch: use
+    /// [`Member::pending_ratchet_tree`] for that. A hub accepts either
+    /// without complaint, because it applies the Commit to its own copy of
+    /// the tree; the mistake shows only when a joiner uses the tree.
+    ///
     /// # Errors
     ///
     /// Returns [`MemberError::Encode`] if the tree cannot be encoded.
