@@ -1,0 +1,22 @@
+{
+  "id": "mimid-67e0.11",
+  "title": "irc.rs a_connection_behind_the_feed_resyncs_from_the_records ran over 60 s in a full run",
+  "description": "Full workspace run on main 0c6ed656 (2026-12-06): crates/mimid-agent/tests/irc.rs::a_connection_behind_the_feed_resyncs_from_the_records printed 'has been running for over 60 seconds' but passed. Either a slow wait (a fallback or retry interval doing the work a change signal should) or a near-miss of a lost wake-up that a later event rescued. Find which; if a wait relies on a timer, replace it with a change signal (mimid-67e0).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T07:18:22.778058689Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T07:18:22.778058689Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-67e0.11",
+      "depends_on_id": "mimid-67e0",
+      "type": "parent-child",
+      "created_at": "2026-12-06T07:18:22.826613496Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
