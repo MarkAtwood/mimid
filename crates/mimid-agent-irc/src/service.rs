@@ -54,7 +54,9 @@ use mimid_agent_store::action::{ActionError, Outcome};
 use mimid_agent_store::api::{AGENT_DOWN, BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
-use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName};
+use mimid_agent_store::service::{
+    self, Caller, Command, Dialect, IRC_ROOM, RoomName, parse_duration, show_duration,
+};
 
 /// The help text, one NOTICE a line, and the lines the `HELP` verb
 /// returns as 705s (`crate::command`): one source, so the two paths
@@ -384,6 +386,45 @@ impl Session {
                     format!("{verb} {uri}")
                 }
                 _ => text.to_owned(),
+            };
+            match client.service(&sent).await {
+                Ok(lines) => {
+                    for line in lines {
+                        self.service_says(&line);
+                    }
+                }
+                Err(error) => self.service_says(&agent_did_not_answer(&error)),
+            }
+            return None;
+        }
+        // `ban`, `unban` and `role` (bead mimid-1wgh.138.9) name a room,
+        // sent as its URI if it is a channel here, then a user, sent as
+        // the user's URI; the rest of the line goes as typed.
+        let moderation = match &command {
+            Command::Ban { room, user, .. } | Command::Unban { room, user } => {
+                Some((*room, Some(*user)))
+            }
+            Command::Role { room, user, .. } => Some((*room, *user)),
+            _ => None,
+        };
+        if let Some((room, user)) = moderation {
+            let verb = text.split_whitespace().next().unwrap_or_default();
+            let room = if room.starts_with(['#', '&']) {
+                let Some(uri) = self.room_uri_named(room) else {
+                    self.service_says(&format!("{room}: no such channel here"));
+                    return None;
+                };
+                uri
+            } else {
+                room.to_owned()
+            };
+            let sent = match user {
+                Some(user) => {
+                    let uri = self.service_user(user)?;
+                    let rest = service::after_words(text, 3);
+                    format!("{verb} {room} {uri} {rest}").trim_end().to_owned()
+                }
+                None => format!("{verb} {room}"),
             };
             match client.service(&sent).await {
                 Ok(lines) => {
@@ -1134,82 +1175,4 @@ pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, R
             )
         })
         .collect()
-}
-
-/// The largest duration `expire` takes: a year, as mimi-content-10 §9.1
-/// bounds an expiry. INVENTED, NOT FROM SPEC: applying that bound to a
-/// local policy.
-const MAX_DURATION_SECS: u64 = mimid_agent_store::expiry::ONE_YEAR_SECS;
-
-/// `off` or `0` as `None`; `<n>[s|m|h|d|w]` (seconds without a unit) as
-/// seconds, up to [`MAX_DURATION_SECS`]; `None` inside for off, outer
-/// `None` for anything else.
-fn parse_duration(text: &str) -> Option<Option<u64>> {
-    let text = text.to_ascii_lowercase();
-    if text == "off" || text == "0" {
-        return Some(None);
-    }
-    let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
-        Some(i) => text.split_at(i),
-        None => (text.as_str(), "s"),
-    };
-    let unit = match unit {
-        "s" => 1,
-        "m" => 60,
-        "h" => 3600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => return None,
-    };
-    let seconds = digits.parse::<u64>().ok()?.checked_mul(unit)?;
-    match seconds {
-        0 => Some(None),
-        s if s <= MAX_DURATION_SECS => Some(Some(s)),
-        _ => None,
-    }
-}
-
-/// `seconds` in the largest unit that divides it.
-fn show_duration(seconds: u64) -> String {
-    for (unit, name) in [(604_800, "w"), (86_400, "d"), (3600, "h"), (60, "m")] {
-        if seconds.is_multiple_of(unit) {
-            return format!("{}{name}", seconds / unit);
-        }
-    }
-    format!("{seconds}s")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn durations_parse_with_units_and_off() {
-        assert_eq!(parse_duration("off"), Some(None));
-        assert_eq!(parse_duration("OFF"), Some(None));
-        assert_eq!(parse_duration("0"), Some(None));
-        assert_eq!(parse_duration("0h"), Some(None));
-        assert_eq!(parse_duration("90"), Some(Some(90)));
-        assert_eq!(parse_duration("90s"), Some(Some(90)));
-        assert_eq!(parse_duration("30m"), Some(Some(1_800)));
-        assert_eq!(parse_duration("12h"), Some(Some(43_200)));
-        assert_eq!(parse_duration("7d"), Some(Some(604_800)));
-        assert_eq!(parse_duration("2W"), Some(Some(1_209_600)));
-        assert_eq!(parse_duration("365d"), Some(Some(31_536_000)));
-        for bad in [
-            "",
-            "m",
-            "-5",
-            "5x",
-            "1.5h",
-            "366d",
-            "99999999999999999999w",
-            "5 m",
-        ] {
-            assert_eq!(parse_duration(bad), None, "{bad:?}");
-        }
-        assert_eq!(show_duration(90), "90s");
-        assert_eq!(show_duration(1_800), "30m");
-        assert_eq!(show_duration(1_209_600), "2w");
-    }
 }

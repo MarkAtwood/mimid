@@ -60,6 +60,9 @@
 //! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
 //! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
 //! | `status` | what waits in the agent's outbox, room by room (each kind of entry, how often the oldest was sent again, how long a `retryAfter` holds the room), and which groups this device holds out of sync or behind a gap; read without the agent's lock ([`status`]; bead mimid-1wgh.138.6) | yes |
+//! | `ban <room> <user> [<expiry>] [<reason>]` | bans the user: the room's "banned" role and every device removed, in one Commit (`Store::ban`, room-policy-04 §8.1.3 `canBan`); the reason and the expiry are kept here only, the expiry a duration as `expire` takes it, with its unit; a user banned already gets the terms given, with nothing sent (`Store::set_ban_terms`) ([`moderation`]; bead mimid-1wgh.138.9) | yes |
+//! | `unban <room> <user>` | the room's "member" role again, no device added (`Store::unban`, §8.1.3 `canUnban`) | yes |
+//! | `role <room> [<user> [<role>]]` | lists the room's roles with who holds each, says a user's, or gives a user any role the room defines but 0 and 1, by number or name (`Store::change_role`, §8.1.3 `canChangeUserRole`) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -88,9 +91,11 @@
 pub mod catalogue;
 pub mod identity;
 pub mod leave;
+pub mod moderation;
 pub mod msgid;
 pub mod status;
 
+pub use moderation::{BAN_USAGE, ROLE_USAGE, UNBAN_USAGE};
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
 pub use status::{MAX_STATUS_ROOMS, status_lines};
 
@@ -206,6 +211,16 @@ pub const HELP: &[&str] = &[
     "  status        what waits to be sent, room by room, and which rooms this",
     "                device holds out of sync or behind a gap: the first thing",
     "                to ask when a message has not arrived",
+    "  ban <room> <user> [<expiry>] [<reason>]  ban someone: the room's banned",
+    "                role and all their devices out, in a Commit the others see;",
+    "                the expiry (90s, 30m, 12h, 7d or 2w) and the reason are kept",
+    "                here only, and this agent lifts the ban when it expires;",
+    "                banning again changes only those terms",
+    "  unban <room> <user>  the room's member role again, in a Commit the others",
+    "                see; no device of theirs is added",
+    "  role <room> [<user> [<role>]]  list the room's roles and who holds each,",
+    "                show someone's, or give someone a role by number or name, in",
+    "                a Commit the others see; the room's policy decides who may",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -249,6 +264,9 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "unplug",
         "msgid",
         "status",
+        "ban",
+        "unban",
+        "role",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -486,6 +504,34 @@ pub enum Command<'a> {
     /// `msgid <id>`: the message a msgid or a message ID names ([`msgid`];
     /// bead mimid-1wgh.138.3). The id as typed.
     Msgid(&'a str),
+    /// `ban <room> <user> [<expiry>] [<reason>]` (bead mimid-1wgh.138.9).
+    Ban {
+        /// The room as typed.
+        room: &'a str,
+        /// The user as typed.
+        user: &'a str,
+        /// The expiry, in seconds from now, if one was given.
+        expiry: Option<u64>,
+        /// The rest of the line, spaces kept, trailing space cut; may be
+        /// empty.
+        reason: &'a str,
+    },
+    /// `unban <room> <user>`.
+    Unban {
+        /// The room as typed.
+        room: &'a str,
+        /// The user as typed.
+        user: &'a str,
+    },
+    /// `role <room> [<user> [<role>]]`.
+    Role {
+        /// The room as typed.
+        room: &'a str,
+        /// The user as typed, if one was given.
+        user: Option<&'a str>,
+        /// The role, the rest of the line trimmed; empty if none.
+        role: &'a str,
+    },
     /// `status`: the outbox and the groups out of sync ([`status`]; bead
     /// mimid-1wgh.138.6).
     Status,
@@ -689,6 +735,37 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("msgid", Some(id)) => Command::Msgid(id),
         ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
         ("status", _) => Command::Status,
+        // Bead mimid-1wgh.138.9.
+        ("ban", Some(room)) => match words.next() {
+            Some(user) => match words.next().map(moderation::ban_word) {
+                None | Some(moderation::BanWord::Reason) => Command::Ban {
+                    room,
+                    user,
+                    expiry: None,
+                    reason: after_words(text, 3).trim_end(),
+                },
+                Some(moderation::BanWord::Expiry(seconds)) => Command::Ban {
+                    room,
+                    user,
+                    expiry: Some(seconds),
+                    reason: after_words(text, 4).trim_end(),
+                },
+                Some(moderation::BanWord::BadExpiry) => Command::Usage(BAN_USAGE.to_owned()),
+            },
+            None => Command::Usage(BAN_USAGE.to_owned()),
+        },
+        ("ban", None) => Command::Usage(BAN_USAGE.to_owned()),
+        ("unban", Some(room)) => match (words.next(), words.next()) {
+            (Some(user), None) => Command::Unban { room, user },
+            _ => Command::Usage(UNBAN_USAGE.to_owned()),
+        },
+        ("unban", None) => Command::Usage(UNBAN_USAGE.to_owned()),
+        ("role", Some(room)) => Command::Role {
+            room,
+            user: words.next(),
+            role: after_words(text, 3).trim(),
+        },
+        ("role", None) => Command::Usage(ROLE_USAGE.to_owned()),
         _ => Command::Unknown(command),
     }
 }
@@ -780,7 +857,52 @@ fn access_words<'a>(words: impl Iterator<Item = &'a str>) -> Option<(Option<bool
     Some((discoverable, open_join))
 }
 
-/// The command word of `text`, in ASCII lowercase, if it is one of
+/// The largest duration `expire` and a ban's expiry take: a year, as mimi-content-10 §9.1
+/// bounds an expiry. INVENTED, NOT FROM SPEC: applying that bound to a
+/// local policy.
+pub const MAX_DURATION_SECS: u64 = crate::expiry::ONE_YEAR_SECS;
+
+/// `off` or `0` as `None`; `<n>[s|m|h|d|w]` (seconds without a unit) as
+/// seconds, up to [`MAX_DURATION_SECS`]; `None` inside for off, outer
+/// `None` for anything else.
+#[must_use]
+pub fn parse_duration(text: &str) -> Option<Option<u64>> {
+    let text = text.to_ascii_lowercase();
+    if text == "off" || text == "0" {
+        return Some(None);
+    }
+    let (digits, unit) = match text.find(|c: char| !c.is_ascii_digit()) {
+        Some(i) => text.split_at(i),
+        None => (text.as_str(), "s"),
+    };
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return None,
+    };
+    let seconds = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+    match seconds {
+        0 => Some(None),
+        s if s <= MAX_DURATION_SECS => Some(Some(s)),
+        _ => None,
+    }
+}
+
+/// `seconds` in the largest unit that divides it.
+#[must_use]
+pub fn show_duration(seconds: u64) -> String {
+    for (unit, name) in [(604_800, "w"), (86_400, "d"), (3600, "h"), (60, "m")] {
+        if seconds.is_multiple_of(unit) {
+            return format!("{}{name}", seconds / unit);
+        }
+    }
+    format!("{seconds}s")
+}
+
+/// Whether `text` is a command only the IRC front end
 /// [`IRC_ONLY`] (decision mimid-1wgh.220).
 #[must_use]
 pub fn irc_only(text: &str) -> Option<String> {
@@ -1026,6 +1148,14 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Unplug(room) => leave::unplug(caller, room).await,
         Command::Msgid(id) => msgid::msgid(caller, id),
         Command::Status => status::status(caller),
+        Command::Ban {
+            room,
+            user,
+            expiry,
+            reason,
+        } => moderation::ban(caller, room, user, expiry, reason).await,
+        Command::Unban { room, user } => moderation::unban(caller, room, user).await,
+        Command::Role { room, user, role } => moderation::role(caller, room, user, role).await,
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(

@@ -57,9 +57,13 @@ pub fn usage(command: &str, room: &str, user: &str) -> String {
 
 /// The key and URI of the active room `name` names: a room URI, a
 /// number of the last `catalogue` listing, the front end's name for a
-/// room, or the other user of a one-to-one room. `None` after saying why
-/// it names none.
-fn active_room<C: Caller + Send>(caller: &mut C, name: &str) -> Option<(Key, String)> {
+/// room, or, if `direct`, the other user of a one-to-one room. `None`
+/// after saying why it names none.
+pub(super) fn active_room<C: Caller + Send>(
+    caller: &mut C,
+    name: &str,
+    direct: bool,
+) -> Option<(Key, String)> {
     let store = caller.store();
     let uri = if let Some(uri) = scan::room_uri(name) {
         Some(uri)
@@ -93,7 +97,7 @@ fn active_room<C: Caller + Send>(caller: &mut C, name: &str) -> Option<(Key, Str
             };
             key
         }
-        None if name.starts_with(['#', '&']) => {
+        None if !direct || name.starts_with(['#', '&']) => {
             let forms = caller.room_forms();
             caller.say(&format!("{name:?} names no room here; give {forms}"));
             return None;
@@ -114,7 +118,7 @@ fn active_room<C: Caller + Send>(caller: &mut C, name: &str) -> Option<(Key, Str
 
 /// `leave <room>`: off the participant list, with every device.
 pub(super) async fn leave<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name) else {
+    let Some((key, uri)) = active_room(caller, name, true) else {
         return;
     };
     let room = label(caller, &uri);
@@ -140,7 +144,7 @@ pub(super) async fn leave<C: Caller + Send>(caller: &mut C, name: &str) {
 
 /// `unplug <room>`: every device out of the group, still a participant.
 pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
-    let Some((key, uri)) = active_room(caller, name) else {
+    let Some((key, uri)) = active_room(caller, name, true) else {
         return;
     };
     let room = label(caller, &uri);

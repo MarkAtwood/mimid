@@ -19,6 +19,7 @@
 //! | Call signalling | [`Store::send_call_signal`] | `send_call_signal` |
 //! | One-to-one rooms | [`Store::open_direct`], [`Store::direct_room`] | `host_room` (`HostOptions::direct`), `invite` |
 //! | Invite, remove, change roles, leave | [`Store::change_members`] | `invite`, `remove`, `change_role`, `leave` |
+//! | Give any role the room defines | [`Store::change_role`] | `change_role` |
 //! | Leave a room | [`Store::leave`] | `leave` |
 //! | Set a room's subject | [`Store::set_subject`] | `set_room_subject` |
 //! | Set a room's access | [`Store::set_room_access`] | `set_room_access` |
@@ -1281,6 +1282,36 @@ impl Store {
         }
         self.want_sync();
         result
+    }
+
+    /// Gives `user` role `role_index` of room `key`, any role the room's
+    /// policy defines but 0 and 1 (`Agent::change_role`; room-policy-04
+    /// §8.1.3 `canChangeUserRole`), where [`Store::change_members`] takes
+    /// only a [`Role`]. The hub's room policy decides; the room's
+    /// participants are then read again from the agent.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], [`ActionError::OwnRole`] if `user` is
+    /// the user, and [`ActionError::Agent`]: role 0 or 1, a user who is no
+    /// participant or holds the role already, or the hub's refusal. A
+    /// change the agent queued is [`Outcome::Queued`].
+    pub async fn change_role(
+        &self,
+        key: &str,
+        user: &str,
+        role_index: u32,
+    ) -> Result<Outcome, ActionError> {
+        let uri = self.room_uri(key)?;
+        if user == self.user {
+            return Err(ActionError::OwnRole);
+        }
+        let mut agent = self.agent.lock().await;
+        let result = update_outcome(agent.change_role(&uri, user, role_index).await);
+        self.refresh_participants(&agent, key, &uri);
+        self.record([Change::RoomChanged(key.to_owned())]);
+        self.want_sync();
+        Ok(result?)
     }
 
     /// Sets the subject of room `key` (protocol-07 §7.6 `room_subject`)
