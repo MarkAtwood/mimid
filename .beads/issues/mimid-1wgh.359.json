@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.359",
+  "title": "Decision: fanout runs one worker per destination domain (the hub's own included); batching per §5.5 later",
+  "description": "Mark 2026-12-06, after the latency run (mimid-1wgh.46.23) showed alice's own delivery waiting behind Haven's 25 ms notify because one worker serves every (room, domain) queue in turn (crates/mimid-server/src/hub/fanout.rs; its Limitations already noted a slow peer delays the others by up to REQUEST_TIMEOUT per attempt). Constraint kept: each (room, domain) queue stays FIFO, only its head attempted (protocol-07 §5.5, decision mimid-1wgh.6.19). Readings: A local deliveries first (fixes the measured case only); B one worker per destination domain, local as its own (a slow or dead peer delays only itself; backoff per destination); C every queue concurrently with a global cap (most complex, little over B); D concatenate a room's queued FanoutMessages into one request (§5.5 allows; throughput, not latency). CHOSEN: B now, D later. INVENTED, NOT FROM SPEC: the scheduling; the draft fixes only per-queue order.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:34:35.961773373Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:34:36.395691292Z",
+  "closed_at": "2026-12-06T21:34:36.395691292Z",
+  "close_reason": "Mark 2026-12-06: B now, D later.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.359",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:34:36.009231682Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

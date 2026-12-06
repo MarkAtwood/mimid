@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.83",
+  "title": "Fanout: one worker per destination domain, the hub's own included (decision mimid-1wgh.359)",
+  "description": "Implement decision mimid-1wgh.359 option B in crates/mimid-server/src/hub/fanout.rs: a worker per destination domain (the hub's own domain through LocalDelivery is its own worker), each serving its (room, domain) queues FIFO with only the head attempted, backoff and Retry-After per destination, parked domains as today; workers share the store's single writer; FanoutHandle::passed / Hub::fanout observables keep working for tests. Regression test first: with one peer that never answers (or answers slowly, made observable without sleeps), a local delivery and a delivery to a second peer still complete. Update the module's Limitations (drop the slow-peer line, keep throughput/batching as D's upgrade path).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:34:36.493523243Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:34:36.493523243Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.83",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:34:36.540437244Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

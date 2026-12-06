@@ -1,0 +1,16 @@
+{
+  "id": "mimid-9ebz",
+  "title": "mimid-agent: trust a private CA for its own server (live stream TLS), as mimid's [peer_tls] roots does for peers",
+  "description": "Mark 2026-12-06: 'add a \"private ca\" options to mimid and mimid agent'. Found by the latency run (mimid-1wgh.46.23): mimid-agent's live-stream connection (mimid-agent-core stream.rs connect_async_with_config) trusts only the Web PKI roots and has no setting for a private CA, so the run had to put socat in front of mimid's server. mimid's server already has this for peers: [peer_tls] roots ('PEM files of CAs trusted for peers' server certificates, in addition to the system's', crates/mimid-server/src/tls.rs PeerTlsConfig) and, inbound, [provider_auth] pkix_anchors. Add the agent's equivalent: PEM CA files trusted for its server's certificate in addition to the system's, named consistently with [peer_tls] roots (decide the table: the agent's server/stream section), validated at Config::check (a missing or unparsable file refuses to start, naming the file), used for every TLS connection the agent makes to its own server. Check whether mimid's server has any outbound TLS that is NOT covered by [peer_tls] roots (e.g. ACME, DNS-over-HTTPS, telemetry export) and say so; add roots there only if the server makes such connections to operator-chosen hosts. Tests: an agent reaching a server whose certificate is from a throwaway CA, refused without the setting and accepted with it; a bad PEM path refused at start. Docs: docs/operating.md, the agent's sample config, the latency harness can then drop socat (tools/interop/haven/latency).",
+  "status": "in_progress",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:32:43.507083394Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:33:07.940420746Z",
+  "started_at": "2026-12-06T21:33:07.940420746Z",
+  "lease_expires_at": "2026-12-06T21:38:07.940420746Z",
+  "heartbeat_at": "2026-12-06T21:33:07.940420746Z"
+}

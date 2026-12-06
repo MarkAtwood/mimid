@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.46.26",
+  "title": "Latency run, second half: a room hosted on Haven's hub (erin creates it, invites alice), timed the same way",
+  "description": "Mark 2026-12-06: 'yes to building the \"create room on haven side\" tooling'. The latency harness (tools/interop/haven/latency, mimid-1wgh.46.23) timed only a mimid-hosted room. Build the Haven-hosted direction: erin (Haven client, mimi-core + OpenMLS at c1a0e33) creates a room on mimihubd, signs a KeyMaterialRequest for alice, fetches alice's KeyPackage through the hubs, commits an Add with the participant-list AppDataUpdate (room-policy-04 / protocol-07 §3), seeds the hub's tree tracking (Full GroupInfo and full tree, so Haven's untracked_rooms='refuse' default takes it), and sends; alice's agent joins from the Welcome via mimid's follower; then the same N\u003e=200 echo exchanges with per-hop timestamps on one clock. Known Haven differences to expect: mimid-1wgh.46.24 (tree dropped from the Welcome on the lane), 46.25 (502 on a franked SubmitMessageResponse), havenmessenger/interop#24 (no open-join room). Start only after the TCP_NODELAY / private-CA work (mimid-6z9i, mimid-9ebz) is merged, since that changes the same harness.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:33:29.431394964Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:33:29.431394964Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.26",
+      "depends_on_id": "mimid-1wgh.46",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:33:29.4816548Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
