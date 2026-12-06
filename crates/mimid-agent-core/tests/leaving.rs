@@ -155,7 +155,7 @@ async fn the_next_member_commits_a_leave_the_first_has_not() {
     })
     .await;
     assert_eq!(carol.participants(&room).unwrap(), [ALICE, BOB, CAROL]);
-    tokio::time::sleep(stagger * 2).await;
+    tokio::time::sleep(stagger * 2).await; // clock is the event: carol's commit stagger runs out
     let committed = carol.poll().await.unwrap();
     assert!(
         committed.iter().any(|e| matches!(

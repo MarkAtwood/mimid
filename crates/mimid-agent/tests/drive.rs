@@ -342,27 +342,17 @@ async fn a_file_is_sent_and_written_out_on_the_other_side() {
     assert_eq!(attachments[0]["bytes"], 25, "{attachments:#?}");
     assert_eq!(messages[0]["text"], "have these", "{messages:#?}");
 
-    // And he writes it out, once his agent has fetched the content: an
-    // attachment arrives as a reference and the bytes follow.
+    // And he writes it out. A received message is recorded with an
+    // attachment only once its content is in the blob store (the sync
+    // fetches it before the round that writes the record), so the wait
+    // above for the attachment is the wait for the bytes: one fetch.
     let out = dir.join("got.txt");
-    let mut wrote = None;
-    for _ in 0..50 {
-        let words = ["fetch", &uri, &seq, out.to_str().unwrap()];
-        let said: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
-        let mut body = Vec::new();
-        let mut with_at = said.clone();
-        with_at.push("--at".to_owned());
-        with_at.push(b.to_string());
-        if mimid_agent::dump::drive(&bob_config, &with_at, &mut body)
-            .await
-            .is_ok()
-        {
-            wrote = Some(serde_json::from_slice::<Value>(&body).unwrap());
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    let wrote = wrote.expect("the attachment to arrive");
+    let wrote = did(
+        &bob_config,
+        b,
+        &["fetch", &uri, &seq, out.to_str().unwrap()],
+    )
+    .await;
     assert_eq!(wrote["bytes"], 25, "{wrote:#?}");
     assert_eq!(
         std::fs::read(&out).unwrap(),

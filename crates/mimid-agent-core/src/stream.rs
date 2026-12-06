@@ -1888,10 +1888,12 @@ pub(crate) mod tests {
         );
         // Past the first delay's ceiling, the next transfer tries again;
         // that open fails too, and the delay doubles.
-        tokio::time::sleep(BULK_REOPEN.ceiling(1) + Duration::from_millis(50)).await;
+        let past = BULK_REOPEN.ceiling(1) + Duration::from_millis(50);
+        tokio::time::sleep(past).await; // clock is the event: the reopen delay runs out
         assert!(fetch().await.is_err());
         assert_eq!(taken.load(Ordering::SeqCst), 3);
-        tokio::time::sleep(BULK_REOPEN.ceiling(1) * 9 / 10).await;
+        let within = BULK_REOPEN.ceiling(1) * 9 / 10;
+        tokio::time::sleep(within).await; // clock is the event: still inside the doubled delay
         assert!(fetch().await.is_err());
         assert_eq!(taken.load(Ordering::SeqCst), 3, "the delay did not grow");
         stream.close().await;
@@ -2017,11 +2019,11 @@ pub(crate) mod tests {
         stream.keeper.abort();
         let socket = accepted.recv().await.unwrap();
         drop(socket);
-        let lost = tokio::time::Instant::now();
-        while stream.link.connection.lock().await.alive() {
-            assert!(lost.elapsed() < Duration::from_secs(5), "never lost");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        // The reader and writer notify `lost` when the connection goes;
+        // the bound is a liveness one, as elsewhere in this module.
+        tokio::time::timeout(Duration::from_secs(5), stream.link.lost())
+            .await
+            .expect("never lost");
         let wake = stream.wake();
         // Whatever woke it before this point is not what is tested.
         let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
@@ -2133,7 +2135,7 @@ pub(crate) mod tests {
                 .send(Message::Binary(hello.encode().into()))
                 .await
                 .unwrap();
-            tokio::time::sleep(SPEAKS_AFTER).await;
+            tokio::time::sleep(SPEAKS_AFTER).await; // clock is the event: the provider's silence, an input
             socket.send(Message::Ping(Vec::new().into())).await.unwrap();
             let _ = spoke.send(tokio::time::Instant::now());
             // Held open and never read from or written to again.
@@ -2166,9 +2168,11 @@ pub(crate) mod tests {
             u64::MAX
         });
         let last_heard = last_heard.await.unwrap();
-        tokio::time::sleep_until(last_heard + silent - Duration::from_secs(1)).await;
+        let before = last_heard + silent - Duration::from_secs(1);
+        tokio::time::sleep_until(before).await; // clock is the event: just before the idle limit
         let alive_before = connection.alive();
-        tokio::time::sleep_until(last_heard + silent + SLACK).await;
+        let after = last_heard + silent + SLACK;
+        tokio::time::sleep_until(after).await; // clock is the event: just past the idle limit
         let alive = connection.alive();
         let sent = if sender.is_finished() {
             sender.await.unwrap()

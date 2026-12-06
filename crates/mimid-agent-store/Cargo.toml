@@ -76,5 +76,10 @@ mimid-agent-core = { path = "../mimid-agent-core", features = ["fail-points"] }
 mimid-live = { path = "../mimid-live" }
 # The hub the crash tests' agents talk to.
 mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
+# inotify, so a test waits for the kernel to say a blob's file appeared
+# rather than looking at the directory every few milliseconds
+# (tests/attachments_unlocked.rs; bead mimid-67e0). The version and
+# features mimid-agent has.
+rustix = { version = "=1.1.5", default-features = false, features = ["std", "fs"] }
 tempfile = "=3.23.0"
 tokio.workspace = true

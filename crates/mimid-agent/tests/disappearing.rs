@@ -251,7 +251,8 @@ async fn a_deletion_due_while_stopped_happens_at_start() {
     // bob's daemon is stopped, so nothing will be published until it
     // starts again. One sleep to the deadline, not a loop around it.
     let deadline = mimid_agent_store::convert::parse_utc_date(&at).unwrap();
-    tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now_ms()) + 1)).await;
+    let wait = Duration::from_millis(deadline.saturating_sub(now_ms()) + 1);
+    tokio::time::sleep(wait).await; // clock is the event: the message falls due at `at`
 
     let bob = Running::start(&bob_config).await;
     let b = bob.client().await;

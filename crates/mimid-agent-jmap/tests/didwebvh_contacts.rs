@@ -418,8 +418,13 @@ async fn a_did_bound_again_after_it_was_cleared_sets_did_changed_at() {
     assert!(cleared_at.is_string(), "{cleared}");
 
     // Added again: a did:webvh device of alice's in room three. The
-    // millisecond clock must move on for the new time to differ.
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // millisecond clock must move past the cleared time for the new time
+    // to differ: one sleep to the next millisecond, from the value read.
+    let cleared_ms =
+        mimid_agent_store::convert::parse_utc_date(cleared_at.as_str().unwrap()).unwrap();
+    let wait = (cleared_ms + 1).saturating_sub(mimid_agent_store::sync::now_ms());
+    let wait = std::time::Duration::from_millis(wait);
+    tokio::time::sleep(wait).await; // clock is the event: the millisecond after `didChangedAt`
     let mut again = agent(&server, ALICE, dir.path(), "alice-again").await;
     let (again_log, _) = controller(0x22, &again);
     again

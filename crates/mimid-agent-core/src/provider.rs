@@ -1271,26 +1271,28 @@ mod tests {
         accepted: &mut tokio::sync::mpsc::UnboundedReceiver<Socket>,
         url: &str,
     ) -> Socket {
-        let started = tokio::time::Instant::now();
-        loop {
-            assert!(started.elapsed() < PROMPTLY, "no connection for {url}");
-            let mut fetch = spawn_fetch(handle, url);
-            tokio::select! {
-                socket = accepted.recv() => {
-                    let mut socket = socket.unwrap();
-                    answer_fetch(&mut socket).await;
-                    assert_eq!(fetch.await.unwrap().unwrap(), url.as_bytes());
-                    return socket;
-                }
-                done = &mut fetch => {
-                    assert!(done.unwrap().is_err(), "answered on no new connection");
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                () = tokio::time::sleep(PROMPTLY) => {
-                    panic!("the fetch opened no connection of its own");
+        // A fetch that fails on the old connection is what makes the
+        // agent see it go, so the next one opens a new connection at
+        // once: no pause between them. PROMPTLY bounds the whole, as a
+        // liveness bound, not a latency.
+        tokio::time::timeout(PROMPTLY, async {
+            loop {
+                let mut fetch = spawn_fetch(handle, url);
+                tokio::select! {
+                    socket = accepted.recv() => {
+                        let mut socket = socket.unwrap();
+                        answer_fetch(&mut socket).await;
+                        assert_eq!(fetch.await.unwrap().unwrap(), url.as_bytes());
+                        return socket;
+                    }
+                    done = &mut fetch => {
+                        assert!(done.unwrap().is_err(), "answered on no new connection");
+                    }
                 }
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the fetch for {url} opened no connection of its own"))
     }
 
     /// Decision mimid-1wgh.184: the connection for attachments is opened

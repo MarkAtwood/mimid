@@ -164,7 +164,14 @@ async fn a_held_request_waits_for_its_release_and_every_request_is_counted() {
         .await
         .expect("ListKeyPackages did not answer")
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A bounded negative, with no refutation to race: the held request
+    // is parked inside the stream before it is sent, and the only sign
+    // of it going early would be its answer. That has no order against
+    // the ListKeyPackages answered above, because mimid-server answers
+    // each request on a task of its own, and nothing else on the stream
+    // or at the server marks it. So this wait is a clock: it can let a
+    // broken hold pass, never fail a working one.
+    tokio::time::sleep(Duration::from_millis(100)).await; // clock is the event: a bounded negative, argued above
     assert!(!call.is_finished(), "the held request was answered");
     held.release();
     tokio::time::timeout(ANSWERS_WITHIN, call)

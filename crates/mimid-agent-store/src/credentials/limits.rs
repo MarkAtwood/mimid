@@ -99,6 +99,9 @@ pub struct Failure {
 #[derive(Debug, Default)]
 pub struct Limiter {
     inner: Mutex<Inner>,
+    /// Woken each time a connection stops being counted
+    /// ([`Limiter::until_unauthenticated_at_most`]).
+    released: tokio::sync::Notify,
 }
 
 impl Limiter {
@@ -190,6 +193,26 @@ impl Limiter {
     pub fn unauthenticated(&self) -> usize {
         self.inner().total
     }
+
+    /// Waits until at most `count` connections are counted as not logged
+    /// in ([`Limiter::unauthenticated`]), woken each time one logs in or
+    /// closes rather than looking again on a clock.
+    ///
+    /// For a caller that must know a closed connection's place is free
+    /// before it opens the next: a front end notices a close only when
+    /// its read fails, and the client that closed has no way to see
+    /// that moment.
+    pub async fn until_unauthenticated_at_most(&self, count: usize) {
+        loop {
+            // Made before the look: `notify_waiters` wakes a `Notified`
+            // from its creation, so a release in between is not missed.
+            let released = self.released.notified();
+            if self.unauthenticated() <= count {
+                return;
+            }
+            released.await;
+        }
+    }
 }
 
 /// A connection counted against the caps until it logs in or closes.
@@ -201,14 +224,17 @@ pub struct Unauthenticated {
 
 impl Drop for Unauthenticated {
     fn drop(&mut self) {
-        let mut inner = self.limiter.inner();
-        inner.total = inner.total.saturating_sub(1);
-        if let Some(count) = inner.unauthenticated.get_mut(&self.source) {
-            *count -= 1;
-            if *count == 0 {
-                inner.unauthenticated.remove(&self.source);
+        {
+            let mut inner = self.limiter.inner();
+            inner.total = inner.total.saturating_sub(1);
+            if let Some(count) = inner.unauthenticated.get_mut(&self.source) {
+                *count -= 1;
+                if *count == 0 {
+                    inner.unauthenticated.remove(&self.source);
+                }
             }
         }
+        self.limiter.released.notify_waiters();
     }
 }
 
@@ -300,5 +326,25 @@ mod tests {
         assert_eq!(limiter.unauthenticated(), 2);
         drop((one, three));
         assert_eq!(limiter.unauthenticated(), 0);
+    }
+
+    /// A waiter for the count is woken by the connection that goes,
+    /// from another task, and returns at once when the count is already
+    /// low enough.
+    #[tokio::test]
+    async fn a_waiter_for_the_count_is_woken_when_a_connection_goes() {
+        let limiter = Arc::new(Limiter::new());
+        limiter.until_unauthenticated_at_most(0).await;
+        let one = limiter.admit("192.0.2.1".parse().unwrap()).unwrap();
+        let two = limiter.admit("192.0.2.1".parse().unwrap()).unwrap();
+        let waiter = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move { limiter.until_unauthenticated_at_most(1).await }
+        });
+        let closer = tokio::spawn(async move { drop(one) });
+        closer.await.unwrap();
+        waiter.await.unwrap();
+        assert_eq!(limiter.unauthenticated(), 1);
+        drop(two);
     }
 }

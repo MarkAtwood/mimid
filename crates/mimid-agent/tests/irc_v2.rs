@@ -1007,12 +1007,27 @@ async fn web_push_reaches_a_fake_push_service() {
     );
     a.send(&format!("PRIVMSG {BOB_NICK} :no push")).await;
     privmsg_from(&mut b, ALICE_MASK).await;
-    // A bound, not a guessed latency: the claim is that no push is
-    // made, and a negative has to be bounded by something. bob's
-    // connection has already shown the line, so the push, if it were
-    // coming, would be made from the same delivery.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(service.received.try_recv().is_err());
+    // The claim that nothing was pushed, made observable as an order, as
+    // for the channel message above: bob registers again, and alice's
+    // next line is pushed. A push of "no push" would have been made
+    // before that, from a delivery before the REGISTER was even sent, so
+    // the first push the service sees is the one that says which.
+    b.send(&format!(
+        "WEBPUSH REGISTER {endpoint} {}",
+        keys.register_keys()
+    ))
+    .await;
+    b.until_command("WEBPUSH").await;
+    a.send(&format!("PRIVMSG {BOB_NICK} :pushed again")).await;
+    let pushed = service.next().await;
+    let msg = Msg::parse(&String::from_utf8(keys.decrypt(&pushed.body)).unwrap());
+    assert_eq!(
+        msg.params,
+        [BOB_NICK, "pushed again"],
+        "a line sent while unregistered was pushed"
+    );
+    b.send(&format!("WEBPUSH UNREGISTER {endpoint}")).await;
+    b.until_command("WEBPUSH").await;
 
     // Refusals.
     for bad in [
