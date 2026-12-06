@@ -21,7 +21,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use mimi_mls::mls_didwebvh::PublicKey;
 use mimi_mls::mls_didwebvh::controller::{DidLog, Parameters, UpdateKey};
@@ -126,11 +125,20 @@ fn key(agent: &Agent) -> PublicKey {
     agent.signature_public_key().try_into().unwrap()
 }
 
-/// Polls `agent` until `found` picks an event, for up to ten seconds.
-/// Problems fail the test.
+/// Polls `agent` until `found` picks an event. Problems fail the test.
+///
+/// A poll that read events is repeated at once; one that read nothing
+/// waits for the agent's live stream to have something
+/// (`Agent::stream_wake`, whose `notify_one` keeps a permit, so a
+/// `Deliver` that came during the poll is not missed). No deadline: an
+/// event that never comes hangs, and the CI job's limit bounds it (bead
+/// mimid-67e0).
 async fn poll_until<T>(agent: &mut Agent, mut found: impl FnMut(&Event) -> Option<T>) -> T {
-    for _ in 0..100 {
-        for event in agent.poll().await.unwrap() {
+    let wake = agent.stream_wake();
+    loop {
+        let events = agent.poll().await.unwrap();
+        let read = !events.is_empty();
+        for event in events {
             if let Event::Problem { room, description } = &event {
                 panic!("{}: problem in {room:?}: {description}", agent.user());
             }
@@ -138,9 +146,10 @@ async fn poll_until<T>(agent: &mut Agent, mut found: impl FnMut(&Event) -> Optio
                 return value;
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !read {
+            wake.notified().await;
+        }
     }
-    panic!("{}: the expected event never came", agent.user());
 }
 
 #[tokio::test]

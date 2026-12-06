@@ -77,14 +77,16 @@ fn log(device: &Agent) -> DidLog {
 /// joins it; returns its URI once bob is in.
 async fn room_with_bob(agent: &mut Agent, name: &str, bob: &common::Running) -> String {
     let room = agent.host_room(&HostOptions::named(name)).await.unwrap();
-    // bob's daemon publishes its KeyPackages when it starts; an invite
-    // before that finds none, and is tried again.
-    let mut tries = 0;
-    while let Err(error) = agent.invite(&room, BOB).await {
-        tries += 1;
-        assert!(tries < 400, "invite never went through: {error}");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    // bob's daemon publishes its KeyPackages in its runner's rounds: the
+    // top-up comes before each round is published (`Store::sync_rounds`),
+    // so once one round has ended they are there, and an invite that
+    // fails after it fails the test.
+    bob.store
+        .sync_rounds()
+        .wait_for(|round| round.number > 0)
+        .await
+        .expect("bob's runner stopped before its first round");
+    agent.invite(&room, BOB).await.unwrap();
     common::until_store("bob to join", &bob.store, |s| {
         s.state()
             .rooms
@@ -288,8 +290,15 @@ async fn identity_verify_accept_and_marked_lines_over_irc() {
 
 /// Has `second`, a device of alice's whose first device recorded `room`
 /// as accepted, join it by external Commit.
-async fn join_own_room(second: &mut Agent, room: &str) {
-    for _ in 0..400 {
+///
+/// A poll that read something is followed at once by another look; one
+/// that read nothing waits for the server to change or `second`'s live
+/// stream to have something. No refutation: the join has no outcome
+/// that decides against it, so a join that never comes hangs, bounded
+/// by the CI job (bead mimid-67e0).
+async fn join_own_room(server: &Server, second: &mut Agent, room: &str) {
+    let mut look = server.look().wake(second.stream_wake());
+    loop {
         second.join_own_rooms().await.unwrap();
         if second
             .rooms()
@@ -299,10 +308,10 @@ async fn join_own_room(second: &mut Agent, room: &str) {
             return;
         }
         if second.poll().await.unwrap().is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            look.again(&format!("alice's second device to join {room}"))
+                .await;
         }
     }
-    panic!("alice's second device never joined {room}");
 }
 
 /// Regression test for bead mimid-7n7n.28: a new device of a contact who
@@ -341,7 +350,7 @@ async fn a_new_device_in_several_shared_rooms_is_one_service_notice() {
     a1.join_own_rooms().await.unwrap();
     let mut a2 = device(&server, dir, "alice-2").await;
     for room in &rooms {
-        join_own_room(&mut a2, room).await;
+        join_own_room(&server, &mut a2, room).await;
     }
     let print = device_fingerprint(a2.signature_public_key(), ALICE).unwrap();
     let text = mimid_agent_store::notice::new_device_notice(ALICE, Some(print.digits()), false);

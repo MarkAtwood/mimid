@@ -664,12 +664,13 @@ async fn sasl_numerics_and_account_required() {
     // §7.1: at most 8 connections not logged in from one source; the
     // ones above have closed or logged in.
     drop((irc, long));
-    // A bound with nothing to wait on: the front end notices a closed
-    // connection when its read fails, and publishes nothing when it
-    // drops one from the per-source count. The count below is the
-    // assertion -- a close not yet noticed makes the ninth connection
-    // succeed, and the test fails rather than passing on a race.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // The front end notices a closed connection when its read fails;
+    // the limiter says when every one above has left the count.
+    alice
+        .credentials
+        .limiter()
+        .until_unauthenticated_at_most(0)
+        .await;
     let mut waiting = Vec::new();
     for _ in 0..8 {
         let mut c = Irc::connect(addr).await;

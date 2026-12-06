@@ -321,6 +321,37 @@ async fn a_send_completes_while_a_received_attachment_fetch_is_held() {
 }
 
 /// How many blobs bob's blob store in `dir` holds.
+/// The names of the files that appear in `dir` from now on, created or
+/// moved in, as inotify reports them. The watch is in place when this
+/// returns; a thread of its own reads it, and ends at the first event
+/// after the receiver is dropped.
+fn appearing(dir: &Path) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+
+    let fd = inotify::init(CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&fd, dir, WatchFlags::CREATE | WatchFlags::MOVED_TO).unwrap();
+    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let mut buffer = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&fd, &mut buffer);
+        loop {
+            match reader.next() {
+                Ok(event) => {
+                    let Some(name) = event.file_name() else {
+                        continue;
+                    };
+                    if send.send(name.to_string_lossy().into_owned()).is_err() {
+                        return;
+                    }
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Err(error) => panic!("reading the inotify watch: {error}"),
+            }
+        }
+    });
+    receive
+}
+
 fn blobs_on_disk(dir: &Path) -> usize {
     std::fs::read_dir(dir.join("bob-blobs"))
         .unwrap()
@@ -450,11 +481,25 @@ async fn a_crash_between_the_phases_redelivers_without_a_second_blob() {
         sync_held_at_the_fetch(&server, &bob, &mut alice, &uri, "crash", b"a file").await;
     // The second phase waits for the agent, which this test holds, once
     // the fetch has put the blob.
+    let mut appearing = appearing(&dir.path().join("bob-blobs"));
+    let mut syncing = syncing;
     let agent = bob.agent().lock().await;
     held.release();
+    // The kernel says when the blob's file is renamed into place. The
+    // sync ending is the other outcome: held at the agent before its
+    // second phase, it can only end by failing.
     tokio::time::timeout(ANSWERS_WITHIN, async {
-        while blobs_on_disk(dir.path()) == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            tokio::select! {
+                name = appearing.recv() => {
+                    if name.expect("the directory watch ended").starts_with('s') {
+                        return;
+                    }
+                }
+                ended = &mut syncing => {
+                    panic!("the sync ended before it put the blob: {:?}", ended.map(|r| r.map(drop)))
+                }
+            }
         }
     })
     .await

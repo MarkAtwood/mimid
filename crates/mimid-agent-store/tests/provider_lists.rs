@@ -330,15 +330,34 @@ async fn a_reconnect_lists_the_chats_again() {
     for connection in connections.lock().unwrap().drain(..) {
         connection.abort();
     }
-    // The sync that finds the connection lost may fail; one after it
-    // opens a new connection and subscribes.
-    for _ in 0..50 {
-        if bob.sync().await.is_ok() && sent(&bob, OpKind::ListChats) > before {
+    // A sync before the agent has seen the connection go reads the old
+    // connection's feed and sends nothing; one that finds it lost may
+    // fail. Either way the stream's wake comes once the reconnection
+    // delay has run out (`Stream::wake`), and the sync then opens a new
+    // connection and subscribes. The sync after that `Subscribe` takes
+    // the notices its `Ack` set, so it lists: a sync that STARTED with
+    // the new subscription in place and listed nothing is the failure,
+    // decided then rather than waited on.
+    let subscribed = sent(&bob, OpKind::Subscribe);
+    let wake = bob.stream_wake();
+    loop {
+        let woken = wake.notified();
+        let resubscribed = sent(&bob, OpKind::Subscribe) > subscribed;
+        let synced = bob.sync().await;
+        if synced.is_ok() && sent(&bob, OpKind::ListChats) > before {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !(synced.is_ok() && resubscribed),
+            "a sync on the new subscription did not list the Chats"
+        );
+        // This sync subscribed again: the next one lists, with no
+        // further wake to come.
+        if sent(&bob, OpKind::Subscribe) > subscribed {
+            continue;
+        }
+        woken.await;
     }
-    panic!("no sync after the reconnect listed the Chats");
 }
 
 /// Long enough for anything the in-process server answers; a send that

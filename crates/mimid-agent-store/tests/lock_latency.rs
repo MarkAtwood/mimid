@@ -144,6 +144,8 @@ struct Server {
     accounts: BTreeMap<&'static str, String>,
     store: mimid_server::store::Store,
     changes: common::Changes,
+    /// The hub, whose fanout worker announces each pass.
+    hub: Arc<Hub>,
 }
 
 /// a.example's stack as in tests/messages_lost.rs.
@@ -204,7 +206,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
     )
     .unwrap();
     let changes = common::Changes::of(&follower);
-    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    let app = router(directory(&base), Arc::clone(&hub), follower).merge(stream_routes);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Server {
         base: base_text,
@@ -213,6 +215,7 @@ async fn server(dir: &Path, users: &[&'static str]) -> Server {
         accounts,
         store,
         changes,
+        hub,
     }
 }
 
@@ -257,7 +260,7 @@ fn shaped_pipe(
     });
     tokio::spawn(async move {
         while let Some((due, bytes)) = receive.recv().await {
-            tokio::time::sleep_until(due).await;
+            tokio::time::sleep_until(due).await; // clock is the event: the link's modelled latency
             if to.write_all(&bytes).await.is_err() {
                 return;
             }
@@ -354,7 +357,6 @@ struct Bench {
     alice: Agent,
     room: String,
     key: Key,
-    link: Link,
     server: Server,
 }
 
@@ -393,7 +395,6 @@ impl Bench {
             alice,
             room,
             key,
-            link,
             server,
         }
     }
@@ -404,11 +405,32 @@ impl Bench {
         self.bob.sync().await.unwrap();
     }
 
-    /// Until what alice just sent reached bob's stream: bob's agent is on
-    /// the same server, and the stream's Deliver comes after the hub
-    /// accepted it.
+    /// Until what alice just sent is in bob's live stream, so the sync
+    /// timed next receives it: the hub's fanout worker has delivered it
+    /// to the follower (its outbox is empty after a pass), and then a
+    /// `Barrier` on bob's stream, whose `Ack` comes after every `Deliver`
+    /// of a Message stored before it (decision mimid-1wgh.183), over the
+    /// same link.
+    ///
+    /// No refutation: a fanout row that never leaves hangs here, and the
+    /// work's own check (`r.messages`) fails if the barrier let any
+    /// message through late.
     async fn let_deliver(&self) {
-        tokio::time::sleep(Duration::from_millis(200) + self.link.latency * 2).await;
+        let passed = self
+            .server
+            .hub
+            .fanout()
+            .expect("the stack gave its hub the fanout worker")
+            .passed()
+            .clone();
+        loop {
+            let next_pass = passed.notified();
+            if self.server.store.outbox_heads().await.unwrap().is_empty() {
+                break;
+            }
+            next_pass.await;
+        }
+        self.bob.provider().barrier().await.unwrap();
     }
 
     async fn send(&self, text: &str) -> Duration {

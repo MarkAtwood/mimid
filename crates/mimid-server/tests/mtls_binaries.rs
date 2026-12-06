@@ -691,11 +691,11 @@ impl Agent {
             if let Some(message) = self.queue.pop_front() {
                 return message;
             }
-            tokio::select! {
-                _ = self.read(None) => {}
-                () = tokio::time::sleep_until(deadline.into()) => {
-                    panic!("no fanout was delivered within {WAIT:?}")
-                }
+            if tokio::time::timeout_at(deadline.into(), self.read(None))
+                .await
+                .is_err()
+            {
+                panic!("no fanout was delivered within {WAIT:?}")
             }
         }
     }
