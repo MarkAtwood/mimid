@@ -434,13 +434,18 @@ async fn destroying_a_direct_chat_hides_it_until_the_next_message() {
     let p = pair(&["message-tags"]).await;
     let alice = p.alice.client().await;
     let bob = p.bob.client().await;
-    let bob_contact = alice
-        .get("ChatContact", None)
-        .await
-        .into_iter()
-        .find(|c| c["identity"] == json!(BOB))
-        .unwrap()["id"]
-        .clone();
+    // As above: the ChatContact is made at a sync `pair` does not wait
+    // for, so this waits for it (bead mimid-m428).
+    let bob_contact =
+        common::until_probe("alice's ChatContact for bob", &p.alice.store, || async {
+            alice
+                .get("ChatContact", None)
+                .await
+                .into_iter()
+                .find(|c| c["identity"] == json!(BOB))
+        })
+        .await["id"]
+            .clone();
     let id = alice
         .create("Chat", json!({"kind": "direct", "contactId": bob_contact}))
         .await["id"]
