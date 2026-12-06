@@ -2,15 +2,15 @@
   "id": "mimid-esdx",
   "title": "Self-room ops carry their base version; a concurrent block wins; a concurrent rename is noticed",
   "description": "Implements decision mimid-1wgh.350 (read it in full: the readings, the per-register rules and the consequences list). Code: crates/mimid-agent-store/src/self_state (codec.rs, merge.rs, merge_tests.rs, snapshot.rs, apply.rs), docs/design/self-room.md §5. The merge must stay order-independent across every arrival order of ops and snapshots; prove it with tests that permute arrival orders.",
-  "status": "in_progress",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T04:17:15.25952018Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T04:17:35.135231014Z",
+  "updated_at": "2026-12-06T05:04:56.62696031Z",
   "started_at": "2026-12-06T04:17:35.135231014Z",
-  "lease_expires_at": "2026-12-06T04:22:35.135231014Z",
-  "heartbeat_at": "2026-12-06T04:17:35.135231014Z"
+  "closed_at": "2026-12-06T05:04:56.62696031Z",
+  "close_reason": "Built in commit 796e3f8b (branch worktree-agent-a59bcf2cb89589de9): ops carry base (Version/null, absent = older device); block register blocked iff newest block \u003e newest unblock base, kept as (version, deciding version), order-independent; concurrent rename raises NameReplaced once where the replaced name was shown; self-room.md §5 updated."
 }
