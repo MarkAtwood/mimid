@@ -356,6 +356,10 @@ impl Session {
         // mimid-1wgh.138.17) name a room the same way, and a one-to-one
         // room, a query here, by its other user's nick, sent as the user's
         // URI.
+        // `decline`, `delete-local` and `forget-read` (bead
+        // mimid-1wgh.138.8) too, a pending invite by the channel its
+        // INVITE named; `&invite-<number>` is no channel and goes as
+        // typed, for the agent to read.
         // `Some(room)` for a catalogue command, the room it names if any.
         let catalogue: Option<Option<&str>> = match &command {
             Command::Lookup { room, .. }
@@ -364,14 +368,17 @@ impl Session {
             | Command::Access { room, .. }
             | Command::Leave(room)
             | Command::Unplug(room)
-            | Command::Plug(room) => Some(Some(*room)),
+            | Command::Plug(room)
+            | Command::Decline(room)
+            | Command::DeleteLocal(room)
+            | Command::ForgetRead(room) => Some(Some(*room)),
             Command::Catalogue(_) | Command::Create { .. } => Some(None),
             _ => None,
         };
         if let Some(room) = catalogue {
             let verb = text.split_whitespace().next().unwrap_or_default();
             let sent = match room {
-                Some(room) if room.starts_with(['#', '&']) => {
+                Some(room) if room.starts_with(['#', '&']) && !room.starts_with("&invite-") => {
                     let Some(uri) = self.room_uri_named(room) else {
                         self.service_says(&format!("{room}: no such channel here"));
                         return None;
@@ -382,7 +389,11 @@ impl Session {
                 Some(name)
                     if matches!(
                         command,
-                        Command::Leave(_) | Command::Unplug(_) | Command::Plug(_)
+                        Command::Leave(_)
+                            | Command::Unplug(_)
+                            | Command::Plug(_)
+                            | Command::DeleteLocal(_)
+                            | Command::ForgetRead(_)
                     ) && mimid_agent_store::catalogue::scan::room_uri(name).is_none()
                         && !name.bytes().all(|b| b.is_ascii_digit()) =>
                 {

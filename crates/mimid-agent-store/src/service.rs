@@ -64,6 +64,9 @@
 //! | `ban <room> <user> [<expiry>] [<reason>]` | bans the user: the room's "banned" role and every device removed, in one Commit (`Store::ban`, room-policy-04 §8.1.3 `canBan`); the reason and the expiry are kept here only, the expiry a duration as `expire` takes it, with its unit; a user banned already gets the terms given, with nothing sent (`Store::set_ban_terms`) ([`moderation`]; bead mimid-1wgh.138.9) | yes |
 //! | `unban <room> <user>` | the room's "member" role again, no device added (`Store::unban`, §8.1.3 `canUnban`) | yes |
 //! | `role <room> [<user> [<role>]]` | lists the room's roles with who holds each, says a user's, or gives a user any role the room defines but 0 and 1, by number or name (`Store::change_role`, §8.1.3 `canChangeUserRole`) | yes |
+//! | `decline <invite>` | declines a pending invite, named by its number, `&invite-<number>`, the channel its INVITE named or its room URI: the Welcome is dropped, nothing is sent (`Store::decline_invite`) ([`housekeeping`]; bead mimid-1wgh.138.8) | yes |
+//! | `delete-local <room>` | deletes the room's record here with its messages, bans and read positions; nothing is sent, the user does not leave, and a room the user is still in gets a new record at the next sync (`Store::forget_room`); not `forget-room`, the catalogue's ([`housekeeping`]) | yes |
+//! | `forget-read <room>` | deletes the room's read positions here; nothing is sent, messages read stay read (`Store::forget_read_position`) ([`housekeeping`]) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -90,6 +93,7 @@
 //!   methods of its own for each.
 
 pub mod catalogue;
+pub mod housekeeping;
 pub mod identity;
 pub mod leave;
 pub mod moderation;
@@ -226,6 +230,15 @@ pub const HELP: &[&str] = &[
     "  role <room> [<user> [<role>]]  list the room's roles and who holds each,",
     "                show someone's, or give someone a role by number or name, in",
     "                a Commit the others see; the room's policy decides who may",
+    "  decline <invite>  turn down a pending invite, named by the number",
+    "                invites printed, its channel or its room URI; local only:",
+    "                nothing is sent and the inviter is not told",
+    "  delete-local <room>  delete the room's messages and record from this",
+    "                agent; local only: nothing is sent, you do not leave (a room",
+    "                you are in comes back empty at the next sync), and it is not",
+    "                forget-room, which is the catalogue's",
+    "  forget-read <room>  forget where you read up to in the room; local only:",
+    "                nothing is sent, and messages read stay read",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -273,6 +286,9 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "ban",
         "unban",
         "role",
+        "decline",
+        "delete-local",
+        "forget-read",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -544,6 +560,15 @@ pub enum Command<'a> {
     /// `status`: the outbox and the groups out of sync ([`status`]; bead
     /// mimid-1wgh.138.6).
     Status,
+    /// `decline <invite>`: a pending invite declined ([`housekeeping`];
+    /// bead mimid-1wgh.138.8). The invite as typed.
+    Decline(&'a str),
+    /// `delete-local <room>`: the room's data deleted here
+    /// ([`housekeeping`]). The room as typed.
+    DeleteLocal(&'a str),
+    /// `forget-read <room>`: the room's read positions deleted here
+    /// ([`housekeeping`]). The room as typed.
+    ForgetRead(&'a str),
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -741,6 +766,14 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         // Bead mimid-1wgh.138.17.
         ("plug", Some(room)) if words.next().is_none() => Command::Plug(room),
         ("leave" | "unplug" | "plug", _) => {
+            Command::Usage(leave::usage(&command, dialect.room, dialect.user))
+        }
+        // Bead mimid-1wgh.138.8.
+        ("decline", Some(invite)) if words.next().is_none() => Command::Decline(invite),
+        ("decline", _) => Command::Usage(housekeeping::decline_usage(dialect)),
+        ("delete-local", Some(room)) if words.next().is_none() => Command::DeleteLocal(room),
+        ("forget-read", Some(room)) if words.next().is_none() => Command::ForgetRead(room),
+        ("delete-local" | "forget-read", _) => {
             Command::Usage(leave::usage(&command, dialect.room, dialect.user))
         }
         ("msgid", Some(id)) => Command::Msgid(id),
@@ -1160,6 +1193,9 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Plug(room) => leave::plug(caller, room).await,
         Command::Msgid(id) => msgid::msgid(caller, id),
         Command::Status => status::status(caller),
+        Command::Decline(invite) => housekeeping::decline(caller, invite).await,
+        Command::DeleteLocal(room) => housekeeping::delete_local(caller, room).await,
+        Command::ForgetRead(room) => housekeeping::forget_read(caller, room).await,
         Command::Ban {
             room,
             user,

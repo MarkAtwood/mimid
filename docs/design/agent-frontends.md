@@ -1574,6 +1574,26 @@ From docs/irc-lessons.md "Must do":
   catalogue number, not a one-to-one room's other user; outside the
   agent's process the IRC front end sends the channel and the nick as
   URIs. The system Chat takes all three.
+  `decline <invite>`, `delete-local <room>` and `forget-read <room>`
+  (bead mimid-1wgh.138.8) are the store's local housekeeping, which
+  only a JMAP destroy reached before. `decline` drops a pending
+  invite's Welcome without joining (`Store::decline_invite`); the
+  invite is named by the number `invites` printed, by
+  `&invite-<number>`, by the channel its INVITE line named, or by its
+  room's URI. `delete-local` deletes the room's record here with its
+  messages, bans and read positions (`Store::forget_room`, §7.9); it is
+  not `forget-room`, which deletes the catalogue's entry, and the name
+  says where it acts so the two are not taken for each other. A room
+  the agent is still in gets a new, empty record at the next sync, and
+  the answer says so and names `leave` and `unplug`; a room it is out
+  of stays gone. `forget-read` deletes the room's read positions
+  (`Store::forget_read_position`); messages already read stay read.
+  None sends anything, so no other member and none of the user's other
+  devices sees any of them; each answer says so, and says what it does
+  not do. A `<room>` is named as for `leave`, a one-to-one room by its
+  other user too; outside the agent's process the IRC front end sends a
+  channel, an invite's channel among them, as its room's URI, and
+  `&invite-<number>` as typed. The system Chat takes all three.
 
 #### Which class each Modern verb is in
 

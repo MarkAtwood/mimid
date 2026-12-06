@@ -78,7 +78,7 @@ pub(super) fn active_room<C: Caller + Send>(
 /// As [`active_room`], of a room with a record here in any status if not
 /// `active`, one that is not active preferred for a one-to-one room;
 /// with the record's status.
-fn room_named<C: Caller + Send>(
+pub(super) fn room_named<C: Caller + Send>(
     caller: &mut C,
     name: &str,
     direct: bool,

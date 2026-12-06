@@ -674,3 +674,65 @@ fn ban_unban_and_role_parse() {
         );
     }
 }
+
+/// Bead mimid-1wgh.138.8: `decline`, `delete-local` and `forget-read`
+/// take one word each, in any ASCII case; anything else is their usage.
+/// None is IRC's alone, and the system Chat's help lists all three. The
+/// local delete's word is not `forget-room`'s, which is the catalogue's.
+#[test]
+fn local_housekeeping_parses() {
+    assert_eq!(parse("decline 3", &IRC), Command::Decline("3"));
+    assert_eq!(
+        parse(" DECLINE\t&invite-3 ", &IRC),
+        Command::Decline("&invite-3")
+    );
+    assert_eq!(parse("decline #plans", &IRC), Command::Decline("#plans"));
+    assert_eq!(
+        parse("delete-local #plans", &IRC),
+        Command::DeleteLocal("#plans")
+    );
+    assert_eq!(
+        parse("Delete-Local mimi://a.example/r/x", &IRC),
+        Command::DeleteLocal("mimi://a.example/r/x")
+    );
+    assert_eq!(
+        parse("forget-read bob-a-s5ov", &IRC),
+        Command::ForgetRead("bob-a-s5ov")
+    );
+    assert_eq!(
+        parse("forget-room #plans", &IRC),
+        Command::ForgetRoom("#plans")
+    );
+    for text in ["decline", "decline 3 4"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(housekeeping::decline_usage(&IRC)),
+            "{text}"
+        );
+    }
+    for (text, command) in [
+        ("delete-local", "delete-local"),
+        ("delete-local #c #d", "delete-local"),
+        ("forget-read", "forget-read"),
+        ("forget-read #c now", "forget-read"),
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(leave::usage(command, IRC_ROOM, IRC.user)),
+            "{text}"
+        );
+    }
+    assert!(housekeeping::decline_usage(&IRC).contains("&invite-<number>"));
+    for word in ["decline", "delete-local", "forget-read"] {
+        assert_eq!(irc_only(&format!("{word} x")), None);
+        assert!(
+            help_for_system_chat()
+                .iter()
+                .any(|l| l.starts_with(&format!("  {word} "))),
+            "{word}"
+        );
+    }
+    let help = HELP.join("\n");
+    assert!(help.contains("delete-local <room>"), "{help}");
+    assert!(help.contains("local only"), "{help}");
+}
