@@ -42,16 +42,14 @@ fn commands_parse_as_the_irc_service_read_them() {
     assert_eq!(
         parse("burn #c   hi  there ", &IRC),
         Command::Burn {
-            channel: "#c",
+            room: "#c",
             text: "hi  there "
         }
     );
+    // Bead mimid-1wgh.138.14: no text is the usage, not an empty send.
     assert_eq!(
-        parse("burn #c", &IRC),
-        Command::Burn {
-            channel: "#c",
-            text: ""
-        }
+        parse("burn #c  ", &IRC),
+        Command::Usage("usage: burn #channel <text>".to_owned())
     );
     assert_eq!(
         parse("call #c", &IRC),
@@ -60,14 +58,14 @@ fn commands_parse_as_the_irc_service_read_them() {
     assert_eq!(
         parse("kick #c bob why", &IRC),
         Command::Kick {
-            channel: "#c",
+            room: "#c",
             nicks: "bob"
         }
     );
     assert_eq!(
         parse("link #c m1 x", &IRC),
         Command::Link {
-            channel: "#c",
+            room: "#c",
             msgid: "m1",
             index: None
         }
@@ -242,9 +240,25 @@ fn the_system_chat_help_lists_what_it_takes() {
         *SYSTEM_CHAT_CREATE_HELP
     );
     assert_eq!(text.matches("  create").count(), 1, "{text}");
+    // The room commands in the system Chat's form (bead
+    // mimid-1wgh.138.14), each once.
+    for (word, entry) in SYSTEM_CHAT_ROOM_HELP {
+        let at = help
+            .iter()
+            .position(|l| l.trim_start().starts_with(word))
+            .unwrap_or_else(|| panic!("{word}: {text}"));
+        assert_eq!(help[at..at + entry.len()], **entry, "{word}");
+        assert_eq!(
+            help.iter()
+                .filter(|l| l.starts_with(&format!("  {word} ")))
+                .count(),
+            1,
+            "{word}: {text}"
+        );
+    }
     for gone in [
-        "  burn",
         "  tailnet",
+        "  dcc",
         "  xdcc",
         "DCC",
         "  password add",
@@ -921,4 +935,77 @@ fn repair_verbs_parse() {
     let help = HELP.join("\n");
     assert!(help.contains("resync <room>"), "{help}");
     assert!(help.contains("epoch authenticator"), "{help}");
+}
+
+/// Bead mimid-1wgh.138.14: the room commands are no longer IRC's alone;
+/// only `tailnet`, `dcc` and `xdcc` are, and the system Chat's usage
+/// lines name a `<room>` and a `<user>`, never a channel or a nick.
+#[test]
+fn the_room_commands_are_shared_and_read_rooms_by_any_name() {
+    for word in [
+        "invites", "rooms", "expire", "burn", "call", "report", "remove", "kick", "link",
+    ] {
+        assert_eq!(irc_only(&format!("{word} x y")), None, "{word}");
+    }
+    for word in ["tailnet", "dcc", "xdcc"] {
+        assert_eq!(irc_only(&format!("{word} x")).as_deref(), Some(word));
+    }
+    const CHAT: Dialect = Dialect {
+        user: "user URI or name@domain",
+        short: "user",
+        room: "a room URI",
+        room_name: RoomName::Text,
+    };
+    assert_eq!(
+        parse("expire mimi://a.example/r/x 2h", &CHAT),
+        Command::Expire {
+            room: "mimi://a.example/r/x",
+            duration: Some("2h")
+        }
+    );
+    assert_eq!(
+        parse("report 3 01ARZ3NDEKTSV4RRFFQ69G5FAV 7 spam", &CHAT),
+        Command::Report {
+            room: "3",
+            rest: vec!["01ARZ3NDEKTSV4RRFFQ69G5FAV", "7", "spam"]
+        }
+    );
+    assert_eq!(
+        parse("remove r bob@a.example,carol@a.example why", &CHAT),
+        Command::Remove {
+            room: "r",
+            nicks: "bob@a.example,carol@a.example"
+        }
+    );
+    for (text, usage) in [
+        ("expire", "usage: expire <room> [<duration> or off]"),
+        ("burn r", "usage: burn <room> <text>"),
+        (
+            "report",
+            "usage: report <room> <msgid>... [<reason 0-255>] [<note>]",
+        ),
+        ("kick r", "usage: kick <room> <user> [<reason>]"),
+        ("remove", "usage: remove <room> <user> [<reason>]"),
+        ("link r", "usage: link <room> <msgid> [<n>]"),
+        ("call r", CALL_USAGE_ROOM),
+    ] {
+        assert_eq!(
+            parse(text, &CHAT),
+            Command::Usage(usage.to_owned()),
+            "{text}"
+        );
+    }
+    // IRC's usage lines as they were.
+    assert_eq!(
+        parse("remove #c", &IRC),
+        Command::Usage("usage: remove #channel <nick> [<reason>]".to_owned())
+    );
+    assert_eq!(
+        parse("link", &IRC),
+        Command::Usage("usage: link #channel <msgid> [<n>]".to_owned())
+    );
+    assert_eq!(
+        parse("expire", &IRC),
+        Command::Usage("usage: expire #channel [<duration> or off]".to_owned())
+    );
 }

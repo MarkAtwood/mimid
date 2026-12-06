@@ -22,16 +22,35 @@
 //! or, on JMAP, says it is not available there ([`irc_only`]; decision
 //! mimid-1wgh.220).
 //!
+//! Which commands are IRC's alone was decided verb by verb (bead
+//! mimid-1wgh.138.14, after Mark 2026-12-06: "the mimid is allowed to be
+//! powerful"): a command stays IRC's only if it means nothing outside an
+//! IRC connection.
+//!
+//! - `tailnet` and `tailnet deny`: IRC's. Tailnet identity lets in IRC
+//!   connections only (JMAP keeps its credential;
+//!   docs/design/frontend-auth.md §4.6), and what `tailnet` lists is the
+//!   IRC front end's sessions and the node rules it was handed; elsewhere
+//!   there is nothing to list or deny.
+//! - `dcc` and `xdcc`: IRC's. Both offer a transfer over a DCC connection
+//!   to the IRC client that asked, and `xdcc`'s numbers are kept on that
+//!   connection.
+//! - `invites` and `rooms`: shared ([`rooms`]), naming rooms by URI and
+//!   name; IRC answers both itself, by the channel names only it holds.
+//! - `expire`, `burn`, `call`, `report`, `remove`, `kick` and `link`:
+//!   shared ([`rooms`]), a room named by URI, catalogue number or the
+//!   front end's own name for it, a message by msgid or message ID.
+//!
 //! | Command | Does | System Chat |
 //! |---|---|---|
 //! | `help` | lists these commands | yes, the ones it takes |
 //! | `tailnet` | whether the tailnet node let this connection in (docs/design/frontend-auth.md §4.6) | no |
 //! | `allow <nick, user URI or user@domain>` | consents to the user: their invites are joined from the next sync (`Store::allow`) | yes |
 //! | `deny <nick, user URI or user@domain>` | refuses the user: they may no longer fetch the user's KeyPackages to invite them, and their invites are not joined (`Store::deny`) | yes |
-//! | `invites` | lists the pending invites, each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` | no |
-//! | `expire <#channel> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21) | no |
-//! | `burn <#channel> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | no |
-//! | `call <#channel> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) | no |
+//! | `invites` | lists the pending invites; on IRC each accepted by JOIN of the channel name it is shown under (§7.13) or of `&invite-<number>` ([`rooms`]) | yes, by number, inviter and room |
+//! | `expire <room> [<duration> or off]` | shows or sets the room's local expiry policy: messages older than the duration are deleted here (`Store::set_message_expiry`, §7.21; [`rooms`]) | yes |
+//! | `burn <room> <text>` | sends `text` to be deleted by each mimid recipient once read; the user's own copy stays (`Store::send_with`, §7.22) | yes |
+//! | `call <room> <url> [<description>]` | sends a call to join: `url`, which must be `https` or `wss`, as mimi-content-10 §5.10 has it (`Store::send_call`, §7.24) | yes |
 //! | `devices [<user>]` | lists the user's devices, the clients the server has bound to the account (`Store::devices`; docs/design/binary-live-stream.md §10.1), each with its fingerprint; or a contact's, with fingerprint, credential and trust ([`identity`]) | yes |
 //! | `forget-device <id>` | forgets another device, such as a lost one: the server unbinds it and its leaves leave every room this device shares with it (`Store::forget_device`) | yes |
 //! | `identity <user>` | what is known of a user's identity: their did:webvh DID and when it last changed, the comparison code to read with them (or their half alone, or that there is nothing per-user to verify), and each device with its fingerprint and trust ([`identity`]) | yes |
@@ -40,7 +59,7 @@
 //! | `unverify <user> [<digits>]` | the reverse of either | yes |
 //! | `accept <user> <scid>` | accepts the did:webvh identity the contact presents in place of the pinned one (`Store::accept_identity`) | yes |
 //! | `accept <user> basic [confirm]` | warns; with `confirm`, accepts the contact without a did:webvh identity (decision mimid-1wgh.210) | yes |
-//! | `rooms` | the user's rooms, by the channel name this client knows them under, with their state: in, leaving, or left | no |
+//! | `rooms` | the user's rooms with their state: in, leaving, or left; on IRC by the channel name this client knows them under ([`rooms`]) | yes, by URI and name |
 //! | `version` | this front end's version | yes |
 //! | `whoami` | which agent this is: the user, where its state lives, the binding, this front end | yes |
 //! | `sync` | syncs now, and says what the sync did | yes |
@@ -53,9 +72,9 @@
 //! | `passwords` | lists the credentials: names, kinds, when made and last used; never a secret (docs/design/frontend-auth.md §3.6) | yes |
 //! | `password add <name>` | makes an app password and shows it once, with a warning that the client may log the line (decision A5) | refused (decision mimid-1wgh.221) |
 //! | `password revoke <name>` | revokes an app password; its connections close, this one included if it used it | yes |
-//! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) | no |
-//! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | no |
-//! | `report <#channel> <msgid>... [<reason>]` | reports messages to the room's hub as abusive | no |
+//! | `remove <room> <user>[,<user>...] [<reason>]` | as IRC's `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182; [`rooms`]) | yes |
+//! | `kick <room> <user>[,<user>...] [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | yes |
+//! | `report <room> <msgid>... [<reason>]` | reports messages to the room's hub as abusive (`Store::report`) | yes |
 //! | `leave <room>` | leaves the room: off its participant list, with every device (`Store::leave`); refused in a fixed-membership room, citing room-policy-04 §5 and naming `unplug` ([`leave`]; bead mimid-1wgh.138.2) | yes |
 //! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
 //! | `plug <room>` | undoes `unplug` from the device that ran it: this device rejoins by external Commit, the user still a participant (`Store::rejoin_unplugged`, room-policy-04 §8.1.1 `canAddOwnClient`); refused on a device that did not unplug the room, so a kicked user is not let back ([`leave`]; bead mimid-1wgh.138.17) | yes |
@@ -80,7 +99,8 @@
 //! | `did-webvh refresh` | reads the configured did:webvh log file now and takes it, as the watch of the file does (`Store::refresh_did_webvh`) | yes |
 //! | `epoch <room>` | the room's MLS epoch at this device and its epoch authenticator (RFC 9420 §8.7), to compare with another member out of band (`Store::epoch`) | yes |
 //! | `resync <room>` | rejoins by external Commit a room whose group this device holds out of sync or that is behind a gap (`Store::resync`; decision mimid-1wgh.4.60) | yes |
-//! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
+//! | `link <room> <msgid> [<n>]` | a link to an attachment of a message, served by the agent's HTTP listener, which expires ([`rooms::LINK_LIFETIME`]) | yes |
+//! | `dcc`, `xdcc` | offer an attachment to an IRC client over DCC | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
 //! on both front ends; a nick only on IRC.
@@ -100,10 +120,8 @@
 //! - The help text ([`HELP`]) is written for IRC: its prose names IRC
 //!   verbs. A front end that takes fewer commands shows the entries of
 //!   those it takes ([`help_for_system_chat`]) with prose of its own.
-//! - The commands that name a room by its IRC channel, a message by its
-//!   IRC `msgid`, or act on the IRC connection are IRC's alone
-//!   ([`IRC_ONLY`]): JMAP Chat names rooms and messages by id and has
-//!   methods of its own for each.
+//! - The commands that act on the IRC connection are IRC's alone
+//!   ([`IRC_ONLY`]): `tailnet`, `dcc` and `xdcc`.
 
 pub mod catalogue;
 pub mod contacts;
@@ -113,12 +131,14 @@ pub mod leave;
 pub mod moderation;
 pub mod msgid;
 pub mod repair;
+pub mod rooms;
 pub mod status;
 
 pub use contacts::{ConsentVerb, ContactVerb};
 pub use moderation::{BAN_USAGE, ROLE_USAGE, UNBAN_USAGE};
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
 pub use repair::{DID_WEBVH_USAGE, KEY_PACKAGES_USAGE, KeyPackagesVerb, MAX_PUBLISH_KEY_PACKAGES};
+pub use rooms::{LINK_LIFETIME, message_in_room};
 pub use status::{MAX_STATUS_ROOMS, status_lines};
 
 use std::sync::Arc;
@@ -140,14 +160,11 @@ use crate::sync::now_ms;
 /// of [`crate::content`]'s size is not split into words.
 pub const MAX_COMMAND_BYTES: usize = 1024;
 
-/// The commands only the IRC front end serves: each names a room by the
-/// channel IRC shows it under, a message by its IRC `msgid` tag, an
-/// attachment by a DCC pack, or asks about the IRC connection (decision
-/// mimid-1wgh.220). Lowercase command words.
-pub const IRC_ONLY: &[&str] = &[
-    "tailnet", "invites", "rooms", "expire", "burn", "call", "report", "remove", "kick", "link",
-    "dcc", "xdcc",
-];
+/// The commands only the IRC front end serves: each acts on the IRC
+/// connection, the tailnet nodes that let it in or a DCC transfer to it
+/// (decision mimid-1wgh.220; bead mimid-1wgh.138.14, which gave every
+/// other command the system Chat too). Lowercase command words.
+pub const IRC_ONLY: &[&str] = &["tailnet", "dcc", "xdcc"];
 
 /// The help text, one line each. IRC sends it as NOTICEs and as the
 /// `HELP` verb's 705s; the system Chat shows the entries of the commands
@@ -298,7 +315,8 @@ pub const HELP: &[&str] = &[
 /// command entry, with its continuation lines, of a command it takes.
 /// Not the IRC prose at the end, nor `password add` (decision
 /// mimid-1wgh.221). `create` shows [`SYSTEM_CHAT_CREATE_HELP`] in place
-/// of IRC's entry, whose name is a `#channel` (decision mimid-1wgh.344).
+/// of IRC's entry, whose name is a `#channel` (decision mimid-1wgh.344),
+/// and each room command its entry of [`SYSTEM_CHAT_ROOM_HELP`].
 #[must_use]
 pub fn help_for_system_chat() -> Vec<&'static str> {
     const TAKEN: &[&str] = &[
@@ -358,6 +376,11 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
                 keep = false;
                 continue;
             }
+            if let Some((_, entry)) = SYSTEM_CHAT_ROOM_HELP.iter().find(|(word, _)| names(word)) {
+                lines.extend_from_slice(entry);
+                keep = false;
+                continue;
+            }
             keep = TAKEN.iter().any(|taken| names(taken));
             if keep {
                 lines.push(line);
@@ -372,6 +395,70 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
     }
     lines
 }
+
+/// The system Chat's help entries for the room commands (bead
+/// mimid-1wgh.138.14), in place of IRC's, which name a `#channel`, a
+/// nick and IRC verbs: each command word with its lines.
+pub const SYSTEM_CHAT_ROOM_HELP: &[(&str, &[&str])] = &[
+    (
+        "invites",
+        &["  invites       list pending invites, numbered; decline <n> turns one down"],
+    ),
+    (
+        "expire",
+        &[
+            "  expire <room> [<duration>|off]  show or set how long messages are kept",
+            "                here: 90s, 30m, 12h, 7d or 2w; off keeps them",
+        ],
+    ),
+    (
+        "burn",
+        &[
+            "  burn <room> <text>  send text that each mimid recipient deletes once",
+            "                read; your own copy stays; other software keeps it",
+        ],
+    ),
+    (
+        "call",
+        &[
+            "  call <room> <url> [<description>]  send a call to join: a link to a call",
+            "                hosted elsewhere, which must be https:// or wss://",
+        ],
+    ),
+    (
+        "rooms",
+        &["  rooms         list your rooms and their state, the ones you have left included"],
+    ),
+    (
+        "remove",
+        &[
+            "  remove <room> <user> [<reason>]  take someone off the room's participant",
+            "                list with all their devices: only a new invite brings them",
+            "                back; the reason is not sent",
+        ],
+    ),
+    (
+        "kick",
+        &[
+            "  kick <room> <user> [<reason>]  take someone's devices out of the room;",
+            "                they stay a participant, and their devices can rejoin",
+        ],
+    ),
+    (
+        "report",
+        &[
+            "  report <room> <msgid>... [<reason>]  report messages to the room's hub",
+            "                as abusive; <reason> is a number 0-255, then free text",
+        ],
+    ),
+    (
+        "link",
+        &[
+            "  link <room> <msgid> [<n>]  a link to attachment <n> (default 1) of a",
+            "                message, to open in a browser; it expires",
+        ],
+    ),
+];
 
 /// The system Chat's help entry for `create`, whose name is free text
 /// there ([`RoomName::Text`]; decision mimid-1wgh.344).
@@ -389,6 +476,12 @@ pub const SYSTEM_CHAT_CREATE_HELP: &[&str] = &[
 /// could join (bead mimid-1wgh.114.6 item 2). The link kind of call,
 /// which is what this command sends, needs somewhere to point.
 pub const CALL_USAGE: &str = "usage: call #channel <url> [<description>] \u{2014} a URL is required:      IRC can send a link to a call hosted elsewhere, but cannot host one itself";
+
+/// [`CALL_USAGE`] where a `<room>` is not a `#channel` ([`RoomName::Text`],
+/// the system Chat): a URL is required for the same reason, said without
+/// IRC's words.
+pub const CALL_USAGE_ROOM: &str = "usage: call <room> <url> [<description>] \u{2014} a URL is \
+     required: this sends a link to a call hosted elsewhere, https:// or wss://";
 
 /// How a front end names a user and a room in the usage lines of the
 /// commands that take one, and how its `create` reads a room's name.
@@ -451,55 +544,55 @@ pub enum Command<'a> {
     Sync,
     /// `invites`.
     Invites,
-    /// `expire #channel [<duration>]`.
+    /// `expire <room> [<duration>]` ([`rooms`]).
     Expire {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The duration, if one was given.
         duration: Option<&'a str>,
     },
-    /// `burn #channel <text>`: the text is the rest of the line as sent,
-    /// spaces kept; it may be empty.
+    /// `burn <room> <text>`: the text is the rest of the line as sent,
+    /// spaces kept; never empty.
     Burn {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The text.
         text: &'a str,
     },
-    /// `call #channel <url> [<description>]`.
+    /// `call <room> <url> [<description>]`.
     Call {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The URL as typed.
         url: &'a str,
         /// The rest of the line, spaces kept, trailing space cut.
         description: &'a str,
     },
-    /// `report #channel <words>...`.
+    /// `report <room> <words>...`.
     Report {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The message ids, then the reason and note.
         rest: Vec<&'a str>,
     },
-    /// `remove #channel <nick>`, or `kick` with [`Command::Kick`].
+    /// `remove <room> <user>`, or `kick` with [`Command::Kick`].
     Remove {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The nick or nicks as typed.
         nicks: &'a str,
     },
-    /// `kick #channel <nick>`.
+    /// `kick <room> <user>`.
     Kick {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The nick or nicks as typed.
         nicks: &'a str,
     },
-    /// `link #channel <msgid> [<n>]`.
+    /// `link <room> <msgid> [<n>]`.
     Link {
-        /// The channel as typed.
-        channel: &'a str,
+        /// The room as typed.
+        room: &'a str,
         /// The message id as typed.
         msgid: &'a str,
         /// The attachment's number, if one parsed.
@@ -695,60 +788,58 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("whoami", _) => Command::Whoami,
         ("sync", _) => Command::Sync,
         ("invites", _) => Command::Invites,
-        ("expire", Some(channel)) => Command::Expire {
-            channel,
+        // The room commands (bead mimid-1wgh.138.14): a `<room>` is a
+        // `#channel` in IRC's usage lines.
+        ("expire", Some(room)) => Command::Expire {
+            room,
             duration: words.next(),
         },
-        ("burn", Some(channel)) => Command::Burn {
-            channel,
+        ("burn", Some(room)) if !after_words(text, 2).is_empty() => Command::Burn {
+            room,
             text: after_words(text, 2),
         },
-        ("call", Some(channel)) => match words.next() {
+        ("call", Some(room)) => match words.next() {
             Some(url) => Command::Call {
-                channel,
+                room,
                 url,
                 description: after_words(text, 3).trim_end(),
             },
-            None => Command::Usage(CALL_USAGE.to_owned()),
+            None => Command::Usage(call_usage(dialect)),
         },
-        ("call", None) => Command::Usage(CALL_USAGE.to_owned()),
-        ("expire", None) => Command::Usage("usage: expire #channel [<duration> or off]".to_owned()),
-        ("burn", None) => Command::Usage("usage: burn #channel <text>".to_owned()),
-        ("report", Some(channel)) => Command::Report {
-            channel,
+        ("call", None) => Command::Usage(call_usage(dialect)),
+        ("expire", None) => Command::Usage(format!(
+            "usage: expire {} [<duration> or off]",
+            room_word(dialect)
+        )),
+        ("burn", _) => Command::Usage(format!("usage: burn {} <text>", room_word(dialect))),
+        ("report", Some(room)) => Command::Report {
+            room,
             rest: words.collect(),
         },
-        ("report", None) => {
-            Command::Usage("usage: report #channel <msgid>... [<reason 0-255>] [<note>]".to_owned())
-        }
-        ("remove" | "kick", Some(channel)) => match words.next() {
-            Some(nicks) if command == "kick" => Command::Kick { channel, nicks },
-            Some(nicks) => Command::Remove { channel, nicks },
-            None => Command::Usage(format!("usage: {command} #channel <nick> [<reason>]")),
+        ("report", None) => Command::Usage(format!(
+            "usage: report {} <msgid>... [<reason 0-255>] [<note>]",
+            room_word(dialect)
+        )),
+        ("remove" | "kick", Some(room)) => match words.next() {
+            Some(nicks) if command == "kick" => Command::Kick { room, nicks },
+            Some(nicks) => Command::Remove { room, nicks },
+            None => Command::Usage(take_out_usage(&command, dialect)),
         },
-        ("remove" | "kick", None) => {
-            Command::Usage(format!("usage: {command} #channel <nick> [<reason>]"))
-        }
-        ("link" | "dcc", Some(channel)) => {
+        ("remove" | "kick", None) => Command::Usage(take_out_usage(&command, dialect)),
+        ("link" | "dcc", Some(room)) => {
             let msgid = words.next();
             let index = words.next().and_then(|n| n.parse::<usize>().ok());
             match msgid {
-                Some(msgid) if command == "link" => Command::Link {
-                    channel,
-                    msgid,
-                    index,
-                },
+                Some(msgid) if command == "link" => Command::Link { room, msgid, index },
                 Some(msgid) => Command::Dcc {
-                    channel,
+                    channel: room,
                     msgid,
                     index,
                 },
-                None => Command::Usage(format!("usage: {command} #channel <msgid> [<n>]")),
+                None => Command::Usage(attachment_usage(&command, dialect)),
             }
         }
-        ("link" | "dcc", None) => {
-            Command::Usage(format!("usage: {command} #channel <msgid> [<n>]"))
-        }
+        ("link" | "dcc", None) => Command::Usage(attachment_usage(&command, dialect)),
         ("xdcc", sub) => {
             let what = sub.unwrap_or("").to_ascii_lowercase();
             let arg = words.next();
@@ -920,6 +1011,37 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("role", None) => Command::Usage(ROLE_USAGE.to_owned()),
         _ => Command::Unknown(command),
     }
+}
+
+/// How a usage line of a room command names the room: `#channel` where
+/// `create` takes a channel's name, else `<room>`.
+fn room_word(dialect: &Dialect) -> &'static str {
+    match dialect.room_name {
+        RoomName::Channel => "#channel",
+        RoomName::Text => "<room>",
+    }
+}
+
+/// The usage of `call` on a front end that speaks `dialect`.
+fn call_usage(dialect: &Dialect) -> String {
+    match dialect.room_name {
+        RoomName::Channel => CALL_USAGE.to_owned(),
+        RoomName::Text => CALL_USAGE_ROOM.to_owned(),
+    }
+}
+
+/// The usage of `remove` or `kick` (`command`).
+fn take_out_usage(command: &str, dialect: &Dialect) -> String {
+    format!(
+        "usage: {command} {} <{}> [<reason>]",
+        room_word(dialect),
+        dialect.short
+    )
+}
+
+/// The usage of `link` or `dcc` (`command`).
+fn attachment_usage(command: &str, dialect: &Dialect) -> String {
+    format!("usage: {command} {} <msgid> [<n>]", room_word(dialect))
 }
 
 /// The usage of `lookup` on a front end that speaks `dialect`.
@@ -1198,6 +1320,20 @@ pub trait Caller {
         let _ = n;
         None
     }
+    /// Tells the user of `message`, which a command sent from them to the
+    /// room shown as `room` (`burn`, `call`). The default says what was
+    /// sent, or that it waits to be; a front end that shows the user's
+    /// own line, as IRC does, says only the second.
+    fn command_sent(&mut self, room: &str, message: &Message) {
+        if message.delivery.is_delivered() {
+            self.say(&format!("sent to {room}: msgid {}", message.sender_msg_id));
+        } else {
+            self.say(&format!(
+                "not sent yet: your message to {room} is queued and is sent when your provider \
+                 can be reached"
+            ));
+        }
+    }
     /// Whether to tell the user what a look-up reveals before this one
     /// (docs/design/room-catalogue.md §5.1 rule 5): once per connection
     /// where there is one, so the default, for a front end without
@@ -1210,7 +1346,9 @@ pub trait Caller {
 /// Runs `command` if it means the same on every front end, answering
 /// through `caller`, and returns `None`; returns it unrun otherwise
 /// (`help`, `password add` and the [`IRC_ONLY`] commands), for the front
-/// end to answer.
+/// end to answer. A front end that answers one of these itself (IRC's
+/// `rooms` and `invites`, by its channel names) does so before calling
+/// this.
 pub async fn run<'a, C: Caller + Send>(
     caller: &mut C,
     command: Command<'a>,
@@ -1322,6 +1460,20 @@ pub async fn run<'a, C: Caller + Send>(
         } => moderation::ban(caller, room, user, expiry, reason).await,
         Command::Unban { room, user } => moderation::unban(caller, room, user).await,
         Command::Role { room, user, role } => moderation::role(caller, room, user, role).await,
+        // Bead mimid-1wgh.138.14 (the `rooms` module).
+        Command::Rooms => rooms::rooms(caller),
+        Command::Invites => rooms::invites(caller),
+        Command::Expire { room, duration } => rooms::expire(caller, room, duration).await,
+        Command::Burn { room, text } => rooms::burn(caller, room, text).await,
+        Command::Call {
+            room,
+            url,
+            description,
+        } => rooms::call(caller, room, url, description).await,
+        Command::Report { room, rest } => rooms::report(caller, room, &rest).await,
+        Command::Remove { room, nicks } => rooms::take_out(caller, false, room, nicks).await,
+        Command::Kick { room, nicks } => rooms::take_out(caller, true, room, nicks).await,
+        Command::Link { room, msgid, index } => rooms::link(caller, room, msgid, index),
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(

@@ -463,19 +463,6 @@ pub(crate) enum Who {
     Unknown,
 }
 
-/// How [`Session::take_out`] takes users out of a room (decision
-/// mimid-1wgh.182).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum TakeOut {
-    /// Off the participant list, every client with them, in one Commit
-    /// each: room-policy-04 §8.1.2 `canRemoveParticipant`. `KICK` and the
-    /// service's `remove`.
-    Remove,
-    /// Every client out of the group, the user still a participant:
-    /// room-policy-04 §8.1.2 `canKick`. The service's `kick`.
-    Kick,
-}
-
 /// Why [`Session::take_out`] took nobody out, or stopped.
 #[derive(Debug)]
 pub(crate) enum TakeOutError {
@@ -3443,7 +3430,7 @@ impl Session {
             self.numeric("461", &["KICK", "Not enough parameters"]);
             return;
         };
-        match self.take_out(channel, nicks, TakeOut::Remove).await {
+        match self.take_out(channel, nicks).await {
             // Queued is not failed (bead mimid-7n7n.26).
             Ok(Outcome::Queued) => self.tell_if_change_queued(
                 &format!("your removal of {nicks} from {channel}"),
@@ -3462,16 +3449,14 @@ impl Session {
         }
     }
 
-    /// Takes the users `nicks` (comma-separated nicks or user URIs) out of
-    /// the room shown as `channel`, as `how` says: the shared part of
-    /// `KICK` and the service's `remove` and `kick` (decision
-    /// mimid-1wgh.182). Nothing is sent unless every name is known.
-    pub(crate) async fn take_out(
-        &mut self,
-        channel: &str,
-        nicks: &str,
-        how: TakeOut,
-    ) -> Result<Outcome, TakeOutError> {
+    /// Takes the users `nicks` (comma-separated nicks or user URIs) off
+    /// the participant list of the room shown as `channel`, every client
+    /// with them, in one Commit each (room-policy-04 §8.1.2
+    /// `canRemoveParticipant`; decision mimid-1wgh.182): `KICK`. The
+    /// service's `remove` and `kick` are the shared module's
+    /// (`mimid_agent_store::service::rooms`). Nothing is sent unless every
+    /// name is known.
+    async fn take_out(&mut self, channel: &str, nicks: &str) -> Result<Outcome, TakeOutError> {
         let key = self.shown_room(channel).ok_or(TakeOutError::NoChannel)?;
         let mut users = Vec::new();
         for nick in nicks.split(',').filter(|n| !n.is_empty()) {
@@ -3484,15 +3469,12 @@ impl Session {
             return Err(TakeOutError::NoNick(nicks.to_owned()));
         }
         let store = self.store();
-        let result = match how {
-            TakeOut::Remove => {
-                let mut changes = MemberChanges::new();
-                changes.remove = users;
-                store.change_members(&key, &changes).await
-            }
-            TakeOut::Kick => store.kick(&key, &users).await,
-        };
-        let outcome = result.map_err(TakeOutError::Failed)?;
+        let mut changes = MemberChanges::new();
+        changes.remove = users;
+        let outcome = store
+            .change_members(&key, &changes)
+            .await
+            .map_err(TakeOutError::Failed)?;
         self.save().await;
         Ok(outcome)
     }
