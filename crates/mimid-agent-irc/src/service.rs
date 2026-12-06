@@ -27,9 +27,13 @@
 //! # Limitations
 //!
 //! - English only.
-//! - Rooms are left with PART (§7.1), so the service has no `leave`.
-//!   They are made with JOIN, or with `create` for a room that may be
-//!   found or joined from outside (docs/design/room-catalogue.md §7.1).
+//! - PART of a channel is `leave` (§7.1) and PART of a query only hides
+//!   it (§7.32), so PART cannot ask for room-policy-04 §5's other way
+//!   out, removing every device and staying a participant: that is the
+//!   service's `unplug`, and `leave` is there beside it so the two are
+//!   named apart (bead mimid-1wgh.138.2). Rooms are made with JOIN, or
+//!   with `create` for a room that may be found or joined from outside
+//!   (docs/design/room-catalogue.md §7.1).
 //! - Outside the agent's process the room catalogue's commands
 //!   (`catalogue`, `lookup`, `join`, `forget-room`, `create`, `access`)
 //!   run at the agent, a channel of a room shown here sent as its URI;
@@ -346,25 +350,38 @@ impl Session {
         // catalogue; a channel of a room shown here is sent as its URI,
         // and a number is the agent's to refuse, since it keeps no
         // listing (decision mimid-1wgh.343 item 10).
+        // `leave` and `unplug` (bead mimid-1wgh.138.2) name a room the same
+        // way, and a one-to-one room, a query here, by its other user's
+        // nick, sent as the user's URI.
         // `Some(room)` for a catalogue command, the room it names if any.
         let catalogue: Option<Option<&str>> = match &command {
             Command::Lookup { room, .. }
             | Command::Join(room)
             | Command::ForgetRoom(room)
-            | Command::Access { room, .. } => Some(Some(*room)),
+            | Command::Access { room, .. }
+            | Command::Leave(room)
+            | Command::Unplug(room) => Some(Some(*room)),
             Command::Catalogue(_) | Command::Create { .. } => Some(None),
             _ => None,
         };
         if let Some(room) = catalogue {
+            let verb = text.split_whitespace().next().unwrap_or_default();
             let sent = match room {
                 Some(room) if room.starts_with(['#', '&']) => {
                     let Some(uri) = self.room_uri_named(room) else {
                         self.service_says(&format!("{room}: no such channel here"));
                         return None;
                     };
-                    let verb = text.split_whitespace().next().unwrap_or_default();
                     let rest = service::after_words(text, 2);
                     format!("{verb} {uri} {rest}").trim_end().to_owned()
+                }
+                Some(name)
+                    if matches!(command, Command::Leave(_) | Command::Unplug(_))
+                        && mimid_agent_store::catalogue::scan::room_uri(name).is_none()
+                        && !name.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    let uri = self.service_user(name)?;
+                    format!("{verb} {uri}")
                 }
                 _ => text.to_owned(),
             };

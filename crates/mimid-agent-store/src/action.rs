@@ -1373,6 +1373,37 @@ impl Store {
         Ok(outcome)
     }
 
+    /// Removes every device of the user from room `key`, the user staying
+    /// a participant (`Agent::remove_own_clients`): room-policy-04 §5, "a
+    /// user can remove all its clients from the associated MLS group",
+    /// the only way out of a fixed-membership room, a one-to-one room
+    /// among them, and §8.1.2 `canRemoveOwnClient` in any room. The
+    /// other members see a Commit that removes the user's devices and
+    /// leaves the participant list as it was. As with [`Store::leave`],
+    /// the record stays, as leaving, and becomes left at the sync that
+    /// reads that Commit; no later sync brings the room back.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the
+    /// room is not active at the agent, no client of another user is in
+    /// it to commit the removal, or sending fails. A removal the agent
+    /// queued is [`Outcome::Queued`], and the record stays active until
+    /// the sync after the agent has sent it.
+    pub async fn remove_own_clients(&self, key: &str) -> Result<Outcome, ActionError> {
+        let uri = self.room_uri(key)?;
+        let mut agent = self.agent.lock().await;
+        let outcome = update_outcome(agent.remove_own_clients(&uri).await)?;
+        if outcome == Outcome::Accepted {
+            if let Some(room) = self.state().rooms.get_mut(key) {
+                room.status = Status::Leaving;
+            }
+            self.record([Change::RoomLeft(key.to_owned())]);
+        }
+        self.want_sync();
+        Ok(outcome)
+    }
+
     /// Refuses a leave of `uri` if it is a fixed-membership room, read
     /// from its `base_room_policy` (`Agent::is_fixed_membership`), before
     /// the agent is asked to send anything: room-policy-04 §5, "Ordinary

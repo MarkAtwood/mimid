@@ -117,6 +117,15 @@
 //!   room whose only other members are the user's own devices is left at
 //!   once on this device and its other devices stay. The same rule makes
 //!   another user's client commit a member's credential Update proposal.
+//! - [`Agent::remove_own_clients`] (room-policy-04 §5, §8.1.2
+//!   `canRemoveOwnClient`) is refused when no client of another user is
+//!   in the group, since nobody could commit it. Its participant stays
+//!   listed with no client, and nothing in mimid brings the user's
+//!   devices back into the room: [`Agent::join_own_rooms`] skips it,
+//!   since the record of the user's acceptance is withdrawn,
+//!   [`Agent::join_open`] refuses a participant with no client in the
+//!   group, as after a kick, and a new invite cannot add a user who is
+//!   still a participant. Whether it should is bead mimid-1wgh.138.17.
 //! - A device whose leave the hub accepted cannot follow the group into
 //!   a later epoch (bead mimid-1wgh.198). If a Commit that keeps it is
 //!   ever ordered (mimid's hub refuses one, decision mimid-1wgh.6.5; a hub

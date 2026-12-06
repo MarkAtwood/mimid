@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.138.17",
+  "title": "unplug has no way back: a participant with no clients cannot rejoin or be invited",
+  "description": "Found while building bead mimid-1wgh.138.2 (service verbs leave and unplug; Agent::remove_own_clients, room-policy-04 §5 / §8.1.2 canRemoveOwnClient).\n\nAfter unplug, the user is still in the participant list and has no client in the group. Nothing in mimid brings their devices back:\n- Agent::join_own_rooms skips the room: the record of the user's acceptance is withdrawn (decision mimid-1wgh.63 item 6). Intended.\n- Agent::join_open (service join \u003croom\u003e) refuses before sending: \"no client of \u003cuser\u003e is in \u003croom\u003e\", the same rule that keeps a kicked user out (decision mimid-1wgh.61 item 3). Test: crates/mimid-agent-core/tests/own_clients.rs bob_unplugs.\n- Agent::invite refuses a user who is already a participant.\n- For a one-to-one room, Store::open_direct with the same person would host a new room, which the hub refuses (one fixed-membership room per participant set, room-policy-04 §5), so writing to that person again fails.\n\nThe spec's reading (decision mimid-1wgh.136 notes; protocol-07 around the External Commit text) is that a participant with no clients may rejoin by External Commit (canAddOwnClient). mimid's agent declines that only because it cannot tell an unplugged user from a kicked one: both leave the user listed with no clients.\n\nQUESTION FOR MARK: should a user who unplugged be able to come back, and by what? Options: (1) as now, unplug is permanent from mimid's side, say so in the answer (it does) and leave it; (2) join \u003croom\u003e / open_direct rejoin by External Commit when this device's own state says the user unplugged (a local record, like state.withdrawn, distinguishes it from a kick); (3) the hub records who removed the last client (self vs another) and the agent asks it. (2) is client-side, like the kick discriminator of bead mimid-xd9l.\n\nUntil decided, the unplug answer and docs/agent.md say nothing brings the devices back.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:46:00.802063921Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:46:00.802063921Z",
+  "labels": [
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.17",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:46:00.856265972Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+//! Removing all of this user's clients from a room while staying a
+//! participant (bead mimid-1wgh.138.2), through a mimid server on
+//! loopback: room-policy-04 §5, "Ordinary users cannot leave or be
+//! removed, however a user can remove all its clients from the
+//! associated MLS group", by §8.1.2 `canRemoveOwnClient`, which "cannot
+//! be committed by the leaving user".
+//!
+//! Oracles:
+//!
+//! - The hub's room policy: it accepts the proposals and the other
+//!   user's Commit of them, and the participant list it holds afterwards
+//!   still names the user, in the role it had.
+//! - The leaves the other member sees: none of the user's.
+//! - Each of the user's devices gets `Event::Left`.
+//! - The room does not come back: `Agent::join_own_rooms` on each of the
+//!   user's devices, and on a new one, joins nothing (decision
+//!   mimid-1wgh.63 item 6: a device that left withdraws the record of
+//!   the user's acceptance). Nor does `Agent::join_open`, the user's own
+//!   request, while the group holds no client of the user.
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use common::{ALICE, BOB, Server, catch_up, device, leaves, poll_until, server};
+use mimid_agent_core::{Agent, AgentError, Event, HostOptions, RoomStatus};
+
+/// `agent` joins `room` from the invite it got.
+async fn accept(agent: &mut Agent, server: &Server, room: &str) {
+    let number = poll_until(agent, server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    assert_eq!(agent.join(number).unwrap(), room);
+}
+
+/// The users of the participant list the hub holds for `room`, in order.
+async fn hub_users(server: &Server, room: &str) -> Vec<String> {
+    server
+        .hub
+        .room_summaries(Some(room))
+        .await
+        .remove(0)
+        .participants
+        .unwrap()
+        .into_iter()
+        .map(|(user, _)| String::from_utf8(user).unwrap())
+        .collect()
+}
+
+/// `agent` reads Commits until it is out of `room`.
+async fn left(agent: &mut Agent, server: &Server, room: &str) {
+    poll_until(agent, server, |e| match e {
+        Event::Left { room: r } if r == room => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// alice hosts a room with `options` and adds bob; bob has a second
+/// device, which joins by external Commit. Then bob removes all his
+/// clients, alice commits it, and the room stays out of bob's devices.
+async fn bob_unplugs(options: &HostOptions) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(options).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    accept(&mut bob, &server, &room).await;
+    catch_up(&mut bob, &alice, &server, &room).await;
+    // bob records the room as accepted, so his second device joins it.
+    bob.join_own_rooms().await.unwrap();
+    let mut bob2 = device(&server, BOB, dir.path(), "bob2").await;
+    let own = bob2.join_own_rooms().await.unwrap();
+    assert_eq!(own.joined, std::slice::from_ref(&room), "{own:?}");
+    catch_up(&mut alice, &bob2, &server, &room).await;
+    catch_up(&mut bob, &bob2, &server, &room).await;
+    assert_eq!(
+        leaves(&alice, &room),
+        [
+            (ALICE.to_owned(), None),
+            (BOB.to_owned(), None),
+            (BOB.to_owned(), None)
+        ]
+    );
+    let before = server
+        .hub
+        .room_summaries(Some(&room))
+        .await
+        .remove(0)
+        .participants;
+
+    bob.remove_own_clients(&room).await.unwrap();
+    assert_eq!(bob.rooms()[0].status, RoomStatus::Leaving);
+    // alice, the one client of another user, commits it.
+    poll_until(&mut alice, &server, |e| match e {
+        Event::MembersChanged {
+            room: r,
+            committer: Some(c),
+            participants,
+            ..
+        } if *r == room && c == ALICE => Some(participants.clone()),
+        _ => None,
+    })
+    .await;
+    left(&mut bob, &server, &room).await;
+    left(&mut bob2, &server, &room).await;
+    for agent in [&bob, &bob2] {
+        let state = agent.rooms().into_iter().find(|r| r.uri == room).unwrap();
+        assert_eq!(state.status, RoomStatus::Left);
+    }
+
+    // bob is still a participant, in the role he had; none of his
+    // clients is in the group.
+    assert_eq!(
+        server
+            .hub
+            .room_summaries(Some(&room))
+            .await
+            .remove(0)
+            .participants,
+        before
+    );
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    assert_eq!(alice.participants(&room).unwrap(), [ALICE, BOB]);
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+
+    // Nothing brings the room back: not the next pass of either device,
+    // nor a new device of bob's.
+    for agent in [&mut bob, &mut bob2] {
+        let own = agent.join_own_rooms().await.unwrap();
+        assert!(own.joined.is_empty(), "{own:?}");
+        assert!(own.failed.is_empty(), "{own:?}");
+    }
+    let mut bob3 = device(&server, BOB, dir.path(), "bob3").await;
+    let own = bob3.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    assert!(own.failed.is_empty(), "{own:?}");
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+
+    // Nor does asking: with no client of bob's in the group, his
+    // external Commit is refused before it is sent, as after a kick
+    // (decision mimid-1wgh.61 item 3). Whether a user who unplugged
+    // should have a way back is bead mimid-1wgh.138.17.
+    let refused = bob.join_open(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("no client of")),
+        "{refused:?}"
+    );
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+}
+
+/// A one-to-one room (room-policy-04 §5): bob cannot leave it, and can
+/// remove his clients from it.
+#[tokio::test]
+async fn a_user_removes_all_its_clients_from_a_one_to_one_room() {
+    bob_unplugs(&HostOptions::direct()).await;
+}
+
+/// An ordinary room: the same, and bob stays a participant.
+#[tokio::test]
+async fn a_user_removes_all_its_clients_from_an_ordinary_room() {
+    bob_unplugs(&HostOptions::named("ordinary")).await;
+}
+
+/// In a one-to-one room, `leave` is refused (§5) and nothing is sent.
+#[tokio::test]
+async fn leaving_a_one_to_one_room_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::direct()).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    accept(&mut bob, &server, &room).await;
+    catch_up(&mut bob, &alice, &server, &room).await;
+    let epoch = bob.epoch(&room).unwrap();
+    let refused = bob.leave(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("room-policy-04 §5")),
+        "{refused:?}"
+    );
+    assert_eq!(bob.rooms()[0].status, RoomStatus::Active);
+    assert_eq!(bob.epoch(&room).unwrap(), epoch);
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+}
+
+/// With no client of another user in the group, nobody could commit the
+/// removal, so it is refused and nothing is sent.
+#[tokio::test]
+async fn removing_ones_clients_with_nobody_to_commit_it_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let room = alice.host_room(&HostOptions::named("alone")).await.unwrap();
+    let refused = alice.remove_own_clients(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert_eq!(alice.rooms()[0].status, RoomStatus::Active);
+    assert!(matches!(
+        alice.remove_own_clients("mimi://a.example/r/nowhere").await,
+        Err(AgentError::NoSuchRoom(_))
+    ));
+}

@@ -4613,15 +4613,17 @@ impl Agent {
         }
         // A leave an earlier call left without an answer is sent again,
         // not built again.
-        let waiting = outbox::all(self.connection())
-            .map_err(|e| self.dir.database_error("reading the outbox", e))?
-            .into_iter()
-            .find(|entry| {
-                entry.room == room && matches!(entry.finish, Some(outbox::Finish::Leave { .. }))
-            });
-        if let Some(entry) = waiting {
-            self.send_update(&entry, "leave", false).await?;
-            return self.send_unbinds().await;
+        match self.waiting_departure(room)? {
+            Some(entry) if matches!(entry.finish, Some(outbox::Finish::Leave { .. })) => {
+                self.send_update(&entry, "leave", false).await?;
+                return self.send_unbinds().await;
+            }
+            Some(_) => {
+                return Err(AgentError::Invalid(format!(
+                    "the removal of your clients from {room} is still being sent"
+                )));
+            }
+            None => {}
         }
         let list = participants(self.member(room)?)?;
         let index = list
@@ -4644,7 +4646,7 @@ impl Agent {
         // One transaction: the proposals OpenMLS stores and the outbox
         // entry with the leave.
         let entry = self.in_transaction(|agent| {
-            let request = agent.leave_request(room, index)?;
+            let request = agent.leave_request(room, Some(index))?;
             agent.queue_update(
                 room,
                 outbox::Kind::Proposals,
@@ -4657,10 +4659,98 @@ impl Agent {
         self.send_unbinds().await
     }
 
+    /// Starts removing every client of this user from `room` while the
+    /// user stays a participant: room-policy-04 §5, "a user can remove
+    /// all its clients from the associated MLS group", which is the only
+    /// way out of a fixed-membership room, a one-to-one room among them;
+    /// in any room it is §8.1.2 `canRemoveOwnClient`. A Remove of this
+    /// client and of each other client of this user, sent together as
+    /// proposals, as [`Agent::leave`] sends them but without the
+    /// participant-list update: the participant list does not change.
+    /// [`Agent::kick`] does the same to another user's clients.
+    ///
+    /// The rest is as for [`Agent::leave`]: the proposals go through the
+    /// outbox, the room is `Leaving` from the hub's acceptance, when this
+    /// device stops following later epochs, until a client of another
+    /// user commits them ([`Event::Left`]; decision mimid-1wgh.214). From
+    /// that acceptance the room is withdrawn from the record of the
+    /// user's acceptance (decision mimid-1wgh.63 item 6), so
+    /// [`Agent::join_own_rooms`] on no device of the user brings it back.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::NoSuchRoom`] if the room is not active,
+    /// [`AgentError::Invalid`] if no client of another user is in the
+    /// group to commit the removal, or a leave of the room is still being
+    /// sent, the hub's refusal (the room policy),
+    /// [`AgentError::UpdateQueued`] if the proposals are queued, and the
+    /// errors of reaching the server.
+    pub async fn remove_own_clients(&mut self, room: &str) -> Result<(), AgentError> {
+        if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Err(AgentError::NoSuchRoom(room.to_owned()));
+        }
+        match self.waiting_departure(room)? {
+            Some(entry) if entry.finish == Some(outbox::Finish::RemoveOwnClients) => {
+                return self
+                    .send_update(&entry, "removal of own clients", false)
+                    .await;
+            }
+            Some(_) => {
+                return Err(AgentError::Invalid(format!(
+                    "a leave of {room} is still being sent"
+                )));
+            }
+            None => {}
+        }
+        // RFC 9420 §12.2: no client of this user can commit the Removes,
+        // so a client of another user must be there to (room-policy-04
+        // §8.1.2: "this action cannot be committed by the leaving user").
+        let me = normalized_uri(&self.me).into_owned();
+        if !leaf_users(self.member(room)?)
+            .iter()
+            .any(|client| normalized_uri(&client.user) != me)
+        {
+            return Err(AgentError::Invalid(format!(
+                "no client of another user is in {room} to commit the removal of yours"
+            )));
+        }
+        let entry = self.in_transaction(|agent| {
+            let request = agent.leave_request(room, None)?;
+            agent.queue_update(
+                room,
+                outbox::Kind::Proposals,
+                &request,
+                Some(&outbox::Finish::RemoveOwnClients),
+            )
+        })?;
+        self.send_update(&entry, "removal of own clients", false)
+            .await
+    }
+
+    /// The outbox entry of a leave or a removal of this user's clients of
+    /// `room` that an earlier call left without an answer, if any.
+    fn waiting_departure(&self, room: &str) -> Result<Option<outbox::Pending>, AgentError> {
+        Ok(outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .find(|entry| {
+                entry.room == room
+                    && matches!(
+                        entry.finish,
+                        Some(outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients)
+                    )
+            }))
+    }
+
     /// The UpdateRequest of a leave of `room` (see [`Agent::leave`]), the
-    /// user at `index` in its participant list; the proposals are stored
-    /// in the group.
-    fn leave_request(&mut self, room: &str, index: u32) -> Result<UpdateRequest, AgentError> {
+    /// user at `index` in its participant list, or with `None` of a
+    /// removal of this user's clients ([`Agent::remove_own_clients`]); the
+    /// proposals are stored in the group.
+    fn leave_request(
+        &mut self,
+        room: &str,
+        index: Option<u32>,
+    ) -> Result<UpdateRequest, AgentError> {
         let member = self
             .members
             .get_mut(room)
@@ -4683,11 +4773,13 @@ impl Agent {
                     .map_err(|e| AgentError::mls("building a Remove of another own client", e))?,
             );
         }
-        more.push(
-            member
-                .propose_app_data_update(&self.identity, &list_change(vec![index], &[], ROLE)?)
-                .map_err(|e| AgentError::mls("building the leave proposal", e))?,
-        );
+        if let Some(index) = index {
+            more.push(
+                member
+                    .propose_app_data_update(&self.identity, &list_change(vec![index], &[], ROLE)?)
+                    .map_err(|e| AgentError::mls("building the leave proposal", e))?,
+            );
+        }
         let request = UpdateRequest {
             bundle: HandshakeBundle::Proposal {
                 proposal_or_commit: MLSMessage::tls_deserialize_exact(&remove[..])
@@ -6571,7 +6663,14 @@ impl Agent {
             (outbox::Kind::Commit, _) => {
                 return self.commit_accepted(entry.id, ids, again, accepted_at);
             }
-            (outbox::Kind::Proposals, Some(outbox::Finish::Leave { alone })) => {
+            (
+                outbox::Kind::Proposals,
+                Some(finish @ (outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients)),
+            ) => {
+                // A removal of this user's clients needs another user's
+                // client to commit it, as a leave by a user who is not
+                // the last participant does.
+                let alone = matches!(finish, outbox::Finish::Leave { alone: true });
                 if let Some(r) = self.state.rooms.get_mut(room)
                     && r.status == RoomStatus::Active
                 {
@@ -6589,12 +6688,12 @@ impl Agent {
                     // Commit of this device's can be pending (OpenMLS
                     // refuses proposals while one is), so the outbox
                     // holds nothing that needs the next epoch.
-                    if !*alone && let Some(member) = self.members.get_mut(room) {
+                    if !alone && let Some(member) = self.members.get_mut(room) {
                         member
                             .forget_later_epochs(&self.identity)
                             .map_err(|e| AgentError::mls("forgetting the later epochs", e))?;
                     }
-                    if *alone {
+                    if alone {
                         self.finish_leaving(room);
                         // binary-live-stream.md Section 8.1: no member is
                         // left to commit the Remove, so no Commit will

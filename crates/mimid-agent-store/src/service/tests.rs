@@ -440,6 +440,48 @@ fn the_catalogue_commands_parse() {
     }
 }
 
+/// Bead mimid-1wgh.138.2: `leave` and `unplug` take one room each, in any
+/// ASCII case; anything else is their usage, which says a one-to-one
+/// room is named by its other user. Both are the system Chat's too.
+#[test]
+fn leave_and_unplug_parse() {
+    assert_eq!(parse("leave #c", &IRC), Command::Leave("#c"));
+    assert_eq!(
+        parse("LEAVE bob-a-s5ov", &IRC),
+        Command::Leave("bob-a-s5ov")
+    );
+    assert_eq!(
+        parse("unplug mimi://a.example/r/x", &IRC),
+        Command::Unplug("mimi://a.example/r/x")
+    );
+    assert_eq!(parse(" Unplug\t3 ", &IRC), Command::Unplug("3"));
+    for (text, command) in [
+        ("leave", "leave"),
+        ("leave #c now", "leave"),
+        ("unplug", "unplug"),
+        ("unplug #c #d", "unplug"),
+    ] {
+        let Command::Usage(line) = parse(text, &IRC) else {
+            panic!("{text}");
+        };
+        assert_eq!(line, leave::usage(command, IRC_ROOM, IRC.user), "{text}");
+        assert!(
+            line.starts_with(&format!("usage: {command} <room>")),
+            "{line}"
+        );
+        assert!(line.contains("one-to-one room the other user"), "{line}");
+    }
+    assert_eq!(irc_only("leave #c"), None);
+    assert_eq!(irc_only("unplug #c"), None);
+    let help = help_for_system_chat().join("\n");
+    assert!(help.contains("  leave <room>"), "{help}");
+    assert!(help.contains("  unplug <room>"), "{help}");
+    assert!(
+        help.contains("                participant; the others see"),
+        "{help}"
+    );
+}
+
 /// Oracle: decision mimid-1wgh.315's words for each way a room is met,
 /// and mimid-1wgh.343 item 3 for one the user asked about; the date is
 /// UTC (1 000 000 000 s is 2001-09-09T01:46:40Z).
