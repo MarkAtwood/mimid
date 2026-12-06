@@ -2,11 +2,15 @@
   "id": "mimid-zajs",
   "title": "Outbox: unauthorized holds the entry; a per-room not-before honours retryAfter; fanout-sequence parse failure is ignored as absent, logged WARN",
   "description": "Implements Mark's answers of 2026-12-06 on mimid-xqh1 (items 2 and 3) and decision mimid-1wgh.37.104.19. (1) mimid-agent-core AgentError::request_outcome: unauthorized -\u003e RetryLater; the entry is resent once a sync succeeds with a working credential; test: a provider answering unauthorized then accepting keeps and resends the same bytes. (2) rateLimited with retryAfter (any length the stream does not wait out itself) records a not-before for the held room (crate::backoff); finish_outbox skips that room's entries until then while other rooms go on; test with a controllable clock or by the recorded not-before, no sleeps, no per-wait timeouts; binary-live-stream.md §5.6 cited. (3) ~/PROJECT/ietf-mimi-catchup draft: a mimi-fanout-sequence field that fails to parse is ignored, the same as an absent field (Mark approved this edit); mimid-server http.rs fanout_sequence: the parse failure is logged as a rate-limited WARN (mimid-telemetry's refusal rate limiting if it fits) instead of DEBUG. Update agent-frontends.md §3 step 10 and error.rs docs.",
-  "status": "open",
+  "status": "in_progress",
   "priority": 2,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T04:13:17.468440706Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T04:13:17.468440706Z"
+  "updated_at": "2026-12-06T04:13:37.289918049Z",
+  "started_at": "2026-12-06T04:13:37.289918049Z",
+  "lease_expires_at": "2026-12-06T04:18:37.289918049Z",
+  "heartbeat_at": "2026-12-06T04:13:37.289918049Z"
 }
