@@ -564,6 +564,53 @@ fn fanout_message_arms() {
     }
 }
 
+/// protocol-07 §5.5 L2043-2054: the hub fans a handshake out as it
+/// received it, "a SemiPrivateMessage or PublicMessage containing a
+/// proposal or commit", and `moreProposals` may hold either. The
+/// content type the frame carries in the clear picks the arm (bead
+/// mimid-1wgh.4.79.13).
+#[test]
+fn fanout_accepts_a_semiprivate_handshake() {
+    let mut semiprivate_commit = SEMIPRIVATE_PROPOSAL.to_vec();
+    assert_eq!(semiprivate_commit[16], 0x02, "the content_type octet");
+    semiprivate_commit[16] = 0x03; // content_type: commit(3)
+
+    let proposal = cat(&[
+        TIMESTAMP,
+        SEMIPRIVATE_PROPOSAL,
+        &[0x2c], // moreProposals<V>: 44 bytes
+        SEMIPRIVATE_PROPOSAL,
+    ]);
+    let expected = FanoutMessage {
+        timestamp: TIMESTAMP_VALUE,
+        event: FanoutEvent::Proposal {
+            message: mls(SEMIPRIVATE_PROPOSAL),
+            more_proposals: vec![mls(SEMIPRIVATE_PROPOSAL)],
+        },
+    };
+    check_fixture(&proposal, &expected);
+    check_truncation_and_trailing::<FanoutMessage>(&proposal);
+
+    let commit = cat(&[TIMESTAMP, &semiprivate_commit, &[0x00]]); // externalProposals<V>: empty
+    let expected = FanoutMessage {
+        timestamp: TIMESTAMP_VALUE,
+        event: FanoutEvent::Commit {
+            message: mls(&semiprivate_commit),
+            external_proposals: vec![],
+        },
+    };
+    check_fixture(&commit, &expected);
+    check_truncation_and_trailing::<FanoutMessage>(&commit);
+
+    // A semiprivate commit does not go in a proposal list.
+    decode_err::<FanoutMessage>(&cat(&[
+        TIMESTAMP,
+        SEMIPRIVATE_PROPOSAL,
+        &[0x2c],
+        &semiprivate_commit,
+    ]));
+}
+
 #[test]
 fn fanout_rejects_message_without_an_arm() {
     // PublicMessage application, PrivateMessage proposal, GroupInfo and

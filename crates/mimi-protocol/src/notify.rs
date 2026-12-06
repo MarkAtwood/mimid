@@ -18,12 +18,12 @@ fn decoding_error(message: &str) -> tls_codec::Error {
 /// The spec's arms name content types, not wire formats. They are mapped
 /// as decision mimid-1wgh.5.24 records: `application` is a PrivateMessage
 /// carrying an application message, `welcome` an `mls_welcome`, and
-/// `proposal` and `commit` a PublicMessage carrying that content type.
-/// Every other message is rejected, by decoding and by encoding.
-/// `moreProposals` and `externalProposals` entries must be PublicMessage
-/// proposals (decision mimid-1wgh.5.51); either list may be empty
-/// (decision mimid-1wgh.5.49). A SemiPrivateMessage cannot be decoded and
-/// is rejected (decision mimid-1wgh.4.12).
+/// `proposal` and `commit` a PublicMessage or SemiPrivateMessage carrying
+/// that content type (L2043-2044). Every other message is rejected, by
+/// decoding and by encoding. `moreProposals` and `externalProposals`
+/// entries must be PublicMessage or SemiPrivateMessage proposals
+/// (decision mimid-1wgh.5.51; L2053-2054); either list may be empty
+/// (decision mimid-1wgh.5.49).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FanoutEvent {
     /// `case application`.
@@ -42,14 +42,14 @@ pub enum FanoutEvent {
     },
     /// `case proposal`.
     Proposal {
-        /// A PublicMessage carrying a proposal.
+        /// A PublicMessage or SemiPrivateMessage carrying a proposal.
         message: MLSMessage,
         /// `MLSMessage moreProposals<V>`.
         more_proposals: Vec<MLSMessage>,
     },
     /// `case commit`.
     Commit {
-        /// A PublicMessage carrying a commit.
+        /// A PublicMessage or SemiPrivateMessage carrying a commit.
         message: MLSMessage,
         /// `MLSMessage externalProposals<V>`: the hub's replacement
         /// proposals stapled to an external commit.
@@ -78,12 +78,17 @@ fn arm_of(message: &MLSMessage) -> Result<Arm, tls_codec::Error> {
             }
         }
         WireFormat::MlsWelcome => Ok(Arm::Welcome),
-        WireFormat::MlsPublicMessage => match handshake_content_type(message)? {
-            ContentType::Commit => Ok(Arm::Commit),
-            _ => Ok(Arm::Proposal),
-        },
+        // protocol-07 §5.5 L2043-2044: "a SemiPrivateMessage or
+        // PublicMessage containing a proposal or commit"; bead
+        // mimid-1wgh.4.79.13.
+        WireFormat::MlsPublicMessage | WireFormat::MlsSemiPrivateMessage => {
+            match handshake_content_type(message)? {
+                ContentType::Commit => Ok(Arm::Commit),
+                _ => Ok(Arm::Proposal),
+            }
+        }
         _ => Err(decoding_error(
-            "fanout message is not a PrivateMessage, PublicMessage or Welcome",
+            "fanout message is not a PrivateMessage, PublicMessage, SemiPrivateMessage or Welcome",
         )),
     }
 }
