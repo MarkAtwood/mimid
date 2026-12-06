@@ -1,12 +1,15 @@
 //! The service's `leave` and `unplug` over IRC (bead mimid-1wgh.138.2),
-//! through `/msg *mimid` and the raw verb `MIMID`, against two daemons
-//! on one in-process mimid server (a.example), whose hub decides.
+//! and `plug`, which undoes `unplug` (bead mimid-1wgh.138.17), through
+//! `/msg *mimid` and the raw verb `MIMID`, against two daemons on one
+//! in-process mimid server (a.example), whose hub decides.
 //!
 //! Oracles: room-policy-04 §5 ("Ordinary users cannot leave or be
 //! removed, however a user can remove all its clients from the
 //! associated MLS group"); §8.1.2 `canRemoveOwnClient` ("without
-//! changing the Participant list") and `canRemoveSelf`; the records of
-//! both daemons' stores and the leaves alice's agent holds.
+//! changing the Participant list") and `canRemoveSelf`; §8.1.1
+//! `canAddOwnClient`, by which the hub takes bob's device back; the
+//! records of both daemons' stores, the leaves alice's agent holds, and
+//! messages each IRC client receives from the other after `plug`.
 
 #![forbid(unsafe_code)]
 
@@ -101,6 +104,15 @@ async fn leaf_users(daemon: &Running, uri: &str) -> Vec<String> {
     users
 }
 
+/// `from` writes `text` to `target`; `to` receives it from `mask`.
+async fn says(from: &mut Irc, target: &str, text: &str, to: &mut Irc, mask: &str) {
+    from.send(&format!("PRIVMSG {target} :{text}")).await;
+    to.until(&format!("{text:?} from {mask}"), |m| {
+        m.command == "PRIVMSG" && m.source == mask && m.text() == text
+    })
+    .await;
+}
+
 /// alice hosts `channel` and invites bob, whose daemon joins it.
 async fn shared_channel(a: &mut Irc, b: &mut Irc, alice: &Running, channel: &str) -> String {
     a.send(&format!("JOIN {channel}")).await;
@@ -155,7 +167,10 @@ async fn leave_and_unplug_through_the_service() {
     let unplugged = notice(&mut b).await;
     assert!(
         unplugged.text().contains("you stay a participant")
-            && unplugged.text().contains("The other members see it"),
+            && unplugged.text().contains("The other members see it")
+            && unplugged
+                .text()
+                .contains(&format!("plug {ALICE_NICK} on this device")),
         "{}",
         unplugged.raw
     );
@@ -173,8 +188,13 @@ async fn leave_and_unplug_through_the_service() {
     let planning = shared_channel(&mut a, &mut b, &alice, "#planning").await;
     b.send("PRIVMSG *mimid :unplug #planning").await;
     let unplugged = notice(&mut b).await;
+    // The channel goes with the room, so the answer names its URI for
+    // plug.
     assert!(
-        unplugged.text().starts_with("unplugging #planning"),
+        unplugged.text().starts_with("unplugging #planning")
+            && unplugged
+                .text()
+                .contains(&format!("plug {planning} on this device")),
         "{}",
         unplugged.raw
     );
@@ -187,6 +207,58 @@ async fn leave_and_unplug_through_the_service() {
         record(&alice.store, &planning),
         Some((RoomStatus::Active, both.clone()))
     );
+    b.send("MIMID plug #planning").await;
+    let gone = notice(&mut b).await;
+    assert!(
+        gone.text().contains("names no room") && gone.text().contains("give the URI"),
+        "{}",
+        gone.raw
+    );
+
+    // plug, by the raw verb and the one-to-one room's nick: bob's device
+    // rejoins it, still a participant, and the two write to each other.
+    b.send(&format!("MIMID plug {ALICE_NICK}")).await;
+    let plugged = notice(&mut b).await;
+    assert!(
+        plugged.text().starts_with("plugging")
+            && plugged.text().contains("The other members see it"),
+        "{}",
+        plugged.raw
+    );
+    common::until_store("bob's one-to-one room to be active", &bob.store, |s| {
+        record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Active)
+    })
+    .await;
+    assert_eq!(leaf_users(&alice, &direct).await, [ALICE, BOB]);
+    says(&mut a, "bob@a.example", "welcome back", &mut b, ALICE_MASK).await;
+    says(&mut b, ALICE_NICK, "glad to be", &mut a, BOB_MASK).await;
+
+    // plug through /msg *mimid, by the URI.
+    b.send(&format!("PRIVMSG *mimid :plug {planning}")).await;
+    let plugged = notice(&mut b).await;
+    assert!(
+        plugged
+            .text()
+            .starts_with(&format!("plugging {planning} back in")),
+        "{}",
+        plugged.raw
+    );
+    common::until_store("bob's #planning to be active", &bob.store, |s| {
+        record(s, &planning).is_some_and(|(status, _)| status == RoomStatus::Active)
+    })
+    .await;
+    assert_eq!(leaf_users(&alice, &planning).await, [ALICE, BOB]);
+    assert_eq!(
+        record(&alice.store, &planning),
+        Some((RoomStatus::Active, both.clone()))
+    );
+    says(&mut a, "#planning", "agenda", &mut b, ALICE_MASK).await;
+    says(&mut b, "#planning", "noted", &mut a, BOB_MASK).await;
+
+    // A room that is plugged in already says so, and sends nothing.
+    b.send("MIMID plug #planning").await;
+    let again = notice(&mut b).await;
+    assert!(again.text().contains("is not unplugged"), "{}", again.raw);
 
     // leave through MIMID takes bob off the list.
     let other = shared_channel(&mut a, &mut b, &alice, "#other").await;
@@ -202,6 +274,19 @@ async fn leave_and_unplug_through_the_service() {
         record(s, &other).is_some_and(|(_, users)| users == [ALICE])
     })
     .await;
+    // A room bob left, not unplugged, is not plugged back in.
+    common::until_store("bob's #other to be left", &bob.store, |s| {
+        record(s, &other).is_some_and(|(status, _)| status == RoomStatus::Left)
+    })
+    .await;
+    b.send(&format!("MIMID plug {other}")).await;
+    let refused = notice(&mut b).await;
+    assert!(
+        refused.text().contains("was not plugged back in")
+            && refused.text().contains("did not unplug"),
+        "{}",
+        refused.raw
+    );
 
     // A name that is no room, and no one-to-one room with a user.
     b.send("MIMID unplug #nowhere").await;
@@ -305,6 +390,32 @@ async fn leave_and_unplug_outside_the_agents_process() {
         record(&alice.store, &planning),
         Some((RoomStatus::Active, vec![ALICE.to_owned(), BOB.to_owned()]))
     );
+
+    // plug goes the same way: the nick as alice's URI, the channel as its
+    // room's URI.
+    b.send(&format!("MIMID plug {ALICE_NICK}")).await;
+    let plugged = notice(&mut b).await;
+    assert!(plugged.text().starts_with("plugging"), "{}", plugged.raw);
+    common::until_store("bob's one-to-one room to be active", &bob.store, |s| {
+        record(s, &direct).is_some_and(|(status, _)| status == RoomStatus::Active)
+    })
+    .await;
+    assert_eq!(leaf_users(&alice, &direct).await, [ALICE, BOB]);
+    b.send(&format!("PRIVMSG *mimid :plug {planning}")).await;
+    let plugged = notice(&mut b).await;
+    assert!(
+        plugged
+            .text()
+            .starts_with(&format!("plugging {planning} back in")),
+        "{}",
+        plugged.raw
+    );
+    common::until_store("bob's #planning to be active", &bob.store, |s| {
+        record(s, &planning).is_some_and(|(status, _)| status == RoomStatus::Active)
+    })
+    .await;
+    assert_eq!(leaf_users(&alice, &planning).await, [ALICE, BOB]);
+    says(&mut a, "#planning", "agenda", &mut b, ALICE_MASK).await;
 
     stop.send_replace(true);
     serving.await.unwrap();

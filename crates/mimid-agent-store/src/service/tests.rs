@@ -482,6 +482,33 @@ fn leave_and_unplug_parse() {
     );
 }
 
+/// Bead mimid-1wgh.138.17: `plug` takes one room, as `unplug` does, and
+/// its usage is theirs; the system Chat takes it, and its help entry is
+/// not `unplug`'s.
+#[test]
+fn plug_parses() {
+    assert_eq!(parse("plug #c", &IRC), Command::Plug("#c"));
+    assert_eq!(
+        parse(" PLUG\tbob-a-s5ov ", &IRC),
+        Command::Plug("bob-a-s5ov")
+    );
+    assert_eq!(
+        parse("plug mimi://a.example/r/x", &IRC),
+        Command::Plug("mimi://a.example/r/x")
+    );
+    for text in ["plug", "plug #c #d"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(leave::usage("plug", IRC_ROOM, IRC.user)),
+            "{text}"
+        );
+    }
+    assert_eq!(irc_only("plug #c"), None);
+    let help = help_for_system_chat().join("\n");
+    assert!(help.contains("\n  plug <room>"), "{help}");
+    assert!(help.contains("plug on the same device undoes it"), "{help}");
+}
+
 /// Oracle: decision mimid-1wgh.315's words for each way a room is met,
 /// and mimid-1wgh.343 item 3 for one the user asked about; the date is
 /// UTC (1 000 000 000 s is 2001-09-09T01:46:40Z).
