@@ -1068,7 +1068,8 @@ impl Store {
     ///   that is gone.
     /// - **Removed with it**: every blob the account uploaded (bead
     ///   mimid-1wgh.177.1.12). `blob.account_id` references the
-    ///   account, so the account cannot go while they stay. A blob is
+    ///   account, so the account cannot go while they stay. Their files
+    ///   are deleted after the rows are committed. A blob is
     ///   also served at `/assets/{blobId}` to whoever has the link, and
     ///   other members' messages may carry one, so their links stop
     ///   working; the answer counts the blobs and their octets so the
@@ -1124,13 +1125,18 @@ impl Store {
             .await?;
         gone.clients = done.rows_affected();
         let (blobs, octets): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), COALESCE(SUM(length(bytes)), 0) FROM blob WHERE account_id = ?1",
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM blob WHERE account_id = ?1",
         )
         .bind(&account_id)
         .fetch_one(&mut *tx)
         .await?;
         gone.blobs = from_sql_int(blobs)?;
         gone.blob_octets = from_sql_int(octets)?;
+        let blob_ids: Vec<String> =
+            sqlx::query_scalar("SELECT blob_id FROM blob WHERE account_id = ?1")
+                .bind(&account_id)
+                .fetch_all(&mut *tx)
+                .await?;
         sqlx::query("DELETE FROM blob WHERE account_id = ?1")
             .bind(&account_id)
             .execute(&mut *tx)
@@ -1145,6 +1151,9 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        // The files after the rows: a crash between leaves files no row
+        // names, which the blob sweep deletes once expired.
+        self.remove_blob_files(&blob_ids).await;
         Ok(Some(gone))
     }
 }

@@ -27,7 +27,9 @@ use mimid_live::{AckResult, code};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::hub::Clock;
-use mimid_server::store::{BearerToken, BlobId, BlobQuota, ExpiredBlobs, MAX_BLOB_LEN, Store};
+use mimid_server::store::{
+    BLOBS_DIR, BearerToken, BlobId, BlobQuota, ExpiredBlobs, MAX_BLOB_LEN, Store,
+};
 use mimid_server::stream::blobs::BlobSweeper;
 use mimid_server::stream::{self, StreamOptions};
 use serde_json::{Value, json};
@@ -63,7 +65,7 @@ impl Clock for ManualClock {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: Store,
     base: String,
     clock: Arc<ManualClock>,
@@ -100,7 +102,7 @@ async fn fixture_with(mut options: StreamOptions) -> Fixture {
     .unwrap();
     let base = listener.serve(app);
     Fixture {
-        _dir: dir,
+        dir,
         store,
         base,
         clock,
@@ -368,6 +370,104 @@ async fn a_sweep_logs_counts_not_blobs() {
         for id in &ids {
             assert!(!line.contains(id.as_str()), "{line}");
         }
+    }
+    f.store.close().await;
+}
+
+impl Fixture {
+    /// The path of blob `blob_id`'s file.
+    fn blob_file(&self, blob_id: &str) -> std::path::PathBuf {
+        self.dir.path().join(BLOBS_DIR).join(blob_id)
+    }
+}
+
+/// A blob of [`MAX_BLOB_LEN`] octets is streamed from its file (bead
+/// mimid-1wgh.14.8) and arrives whole, with the Content-Length a body
+/// read into memory had. Oracle: the octets as stored, a pattern that
+/// differs from chunk to chunk.
+#[tokio::test]
+async fn the_asset_server_streams_a_blob_of_the_largest_size() {
+    let f = fixture().await;
+    let octets: Vec<u8> = (0..MAX_BLOB_LEN)
+        .map(|i| u8::try_from(i * 31 % 251).unwrap())
+        .collect();
+    let id = f
+        .store
+        .insert_blob(
+            &f.alice_id,
+            "application/octet-stream",
+            &octets,
+            10_000,
+            BlobQuota::default(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = f.asset(id.as_str()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-length").unwrap(),
+        &MAX_BLOB_LEN.to_string()
+    );
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "application/octet-stream"
+    );
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(body.len(), MAX_BLOB_LEN);
+    assert!(
+        body == octets,
+        "the streamed octets differ from the stored ones"
+    );
+    f.store.close().await;
+}
+
+/// A blob whose file is gone (deleted by hand here) is 404 with the
+/// problem body, as an unknown id: never a server failure.
+#[tokio::test]
+async fn a_blob_whose_file_is_gone_is_404_not_500() {
+    let f = fixture().await;
+    let mut alice = f.alice().await;
+    let (blob_id, _, _) = upload(&mut alice, ciphertext(), None).await.unwrap();
+    std::fs::remove_file(f.blob_file(&blob_id)).unwrap();
+    let (status, headers, body) = f.asset(&blob_id).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        headers.get("content-type").unwrap(),
+        "application/problem+json"
+    );
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), not_found());
+    let id = BlobId::parse(&blob_id).unwrap();
+    assert_eq!(f.store.asset(&id).await.unwrap(), None);
+    f.store.close().await;
+}
+
+/// No request path reaches a file outside the blobs directory, nor a
+/// file in it that no row names (a crash between the file and the row):
+/// every one is 404.
+#[tokio::test]
+async fn hostile_asset_ids_and_files_without_rows_are_404() {
+    let f = fixture().await;
+    // A file named like a blob, with no row, and its temporary name.
+    let orphan = "AAECAwQFBgcICQoLDA0ODw";
+    std::fs::write(f.blob_file(orphan), b"no row").unwrap();
+    std::fs::write(f.blob_file(&format!(".{orphan}.tmp")), b"half").unwrap();
+    for id in [
+        orphan,
+        ".AAECAwQFBgcICQoLDA0ODw.tmp",
+        "..%2Fmimid.sqlite",
+        "..%2F..%2F..%2Fetc%2Fpasswd",
+        "%2e%2e",
+        "......................",
+        "mimid.sqlite",
+    ] {
+        // Some never reach the handler: the client or the router takes
+        // the dot segments out, and the router's own 404 has no body.
+        let (status, _, body) = f.asset(id).await;
+        assert_eq!(status, 404, "{id}");
+        assert!(
+            body.is_empty() || serde_json::from_slice::<Value>(&body).unwrap() == not_found(),
+            "{id}: {body:?}"
+        );
     }
     f.store.close().await;
 }

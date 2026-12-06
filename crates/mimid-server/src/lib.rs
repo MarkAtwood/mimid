@@ -38,7 +38,9 @@
 //! - Attachments (bead mimid-1wgh.14): the server stores encrypted blobs
 //!   and serves them at an unauthenticated asset URL, and fetches a
 //!   room's attachments for its members through the room's hub
-//!   ([`stream::blobs`]). Every blob is deleted a fixed lifetime after
+//!   ([`stream::blobs`]). The blobs are files in a `blobs` directory
+//!   beside the database, not rows in it (bead mimid-1wgh.14.8). Every
+//!   blob is deleted a fixed lifetime after
 //!   upload (30 days by default, `blob_lifetime_secs`; decision
 //!   mimid-1wgh.67), whether or not a message still names it, and the
 //!   ExternalPart does not say so. room-policy-04's `asset_policy` is not
