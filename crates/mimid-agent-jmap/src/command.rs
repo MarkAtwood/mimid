@@ -12,9 +12,12 @@
 //! - A user is named by user URI or `name@domain`, and the lines an
 //!   answer asks to type back name them as `name@domain` where that
 //!   stands for their URI, else by URI. This front end knows no nicks.
-//! - The commands of [`IRC_ONLY`], which name a room by its IRC channel,
-//!   a message by its IRC `msgid` or ask about the IRC connection,
-//!   answer that they are IRC's (decision mimid-1wgh.220).
+//! - The commands of [`IRC_ONLY`] (`tailnet`, `dcc`, `xdcc`), which act
+//!   on the IRC connection, answer that they are IRC's (decision
+//!   mimid-1wgh.220). Every other room command is taken (bead
+//!   mimid-1wgh.138.14): a room is named as below, a message by its
+//!   `senderMsgId` or its message ID (64 hex digits), and `burn` and
+//!   `call` answer with the msgid of what they sent.
 //! - `password add` is refused: its answer would carry a secret, and an
 //!   answer is a stored notice that every client of the account reads,
 //!   a push may carry and IRC replays (decision mimid-1wgh.221).
@@ -80,8 +83,9 @@ const HELP_HERE: &[&str] = &[
      mimi://domain/u/name.",
     "A <room> is a room URI (mimi://domain/r/id), the id of its Chat, or the number the last \
      catalogue listing here printed.",
-    "The room commands (invites, rooms, expire, burn, call, report, remove, kick, link, dcc, \
-     xdcc) and tailnet are IRC's: your client does each with the room's Chat.",
+    "A <msgid> is a message's senderMsgId, as your client shows it, or its message ID (64 hex \
+     digits).",
+    "tailnet, dcc and xdcc are IRC's: they act on an IRC connection.",
     "password add is not taken here: make an app password with AppPassword/set or \
      `mimid-agent <config> app-password add`.",
 ];
@@ -255,9 +259,8 @@ pub(crate) async fn answer(
     };
     if let Some(word) = service::irc_only(text) {
         chat.say(&format!(
-            "{word} is a command of the IRC front end: it names a room by its IRC channel, a \
-             message by its IRC msgid, or asks about the IRC connection. Your client does it \
-             with the room's Chat; or /msg *mimid {word} from IRC."
+            "{word} is a command of the IRC front end: it acts on the IRC connection, the \
+             tailnet node that let it in or a DCC transfer to it. /msg *mimid {word} from IRC."
         ));
         return chat.lines;
     }

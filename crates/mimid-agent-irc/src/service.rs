@@ -18,11 +18,14 @@
 //! ([`mimid_agent_store::service`], whose table lists them), since the
 //! JMAP system Chat takes them too (bead mimid-7n7n.31). This module is
 //! IRC's part: the [`Caller`] that answers in NOTICEs and names a user by
-//! nick, and the commands only IRC serves: `help` with IRC's prose,
-//! `tailnet`, `invites`, `rooms`, the room commands (`expire`, `burn`,
-//! `call`, `report`, `remove`, `kick`), `link`, `dcc`, `xdcc`, and
-//! `password add`, which the system Chat refuses (decision
-//! mimid-1wgh.221).
+//! nick and a room by channel, and the commands only IRC serves: `help`
+//! with IRC's prose, `tailnet`, `dcc`, `xdcc`, and `password add`, which
+//! the system Chat refuses (decision mimid-1wgh.221). `rooms` and
+//! `invites` are answered here too, by the channel names this front end
+//! holds, though the system Chat takes both; the room commands (`expire`,
+//! `burn`, `call`, `report`, `remove`, `kick`, `link`) are the shared
+//! module's, a channel this connection does not show refused here first
+//! with IRC's words (bead mimid-1wgh.138.14).
 //!
 //! # Limitations
 //!
@@ -42,21 +45,24 @@
 //!   mimid-1wgh.343 item 10).
 //! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
 //!   neither MIMI operation carries one.
+//! - Outside the agent's process the room commands but `call` run at the
+//!   agent, a channel sent as its room URI and a nick as its user's URI,
+//!   and answer with URIs; a line `burn` sent is shown as one from the
+//!   user's other device would be, also without `echo-message`. `call`
+//!   is refused there (decision mimid-1wgh.301), though the agent's
+//!   `Service` now takes it by room URI: bead mimid-1wgh.138.21.
 
 use std::sync::Arc;
 
-use crate::command::{TakeOut, TakeOutError, Who};
+use crate::command::Who;
 use crate::conn::{Agent, Session, VERSION, one_line};
 use crate::line::Out;
 use crate::locks::Locks;
 use mimid_agent_store::Store;
-use mimid_agent_store::action::{ActionError, Outcome};
-use mimid_agent_store::api::{AGENT_DOWN, BlobAccessError, RemoteError};
+use mimid_agent_store::api::{BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
-use mimid_agent_store::record::{Call, Invite, MessageExpiry, RoomStatus};
-use mimid_agent_store::service::{
-    self, Caller, Command, Dialect, IRC_ROOM, RoomName, parse_duration, show_duration,
-};
+use mimid_agent_store::record::{Invite, RoomStatus};
+use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName};
 
 /// The help text, one NOTICE a line, and the lines the `HELP` verb
 /// returns as 705s (`crate::command`): one source, so the two paths
@@ -70,11 +76,6 @@ const DIALECT: Dialect = Dialect {
     room: IRC_ROOM,
     room_name: RoomName::Channel,
 };
-
-/// How long a link from `link` is good for: long enough to switch to a
-/// browser and open it, short enough that a line left in a log is not a
-/// lasting key. INVENTED VALUE, NOT FROM SPEC.
-pub const LINK_LIFETIME: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// The most packs one `xdcc list` numbers. INVENTED, NOT FROM SPEC:
 /// ircdocs-dcc.md describes XDCC in a paragraph and bounds nothing
@@ -142,39 +143,6 @@ impl Session {
         }
     }
 
-    /// `remove` or `kick` (`command`) of `nicks` from `channel`, through
-    /// [`Session::take_out`] (decision mimid-1wgh.182).
-    async fn take_out_service(&mut self, command: &str, channel: &str, nicks: &str) {
-        let how = if command == "kick" {
-            TakeOut::Kick
-        } else {
-            TakeOut::Remove
-        };
-        match self.take_out(channel, nicks, how).await {
-            // Queued is not failed (bead mimid-7n7n.26).
-            Ok(Outcome::Queued) => self.service_says(&format!(
-                "not sent yet: your {command} of {nicks} in {channel} is queued and will be \
-                 sent when your provider can be reached"
-            )),
-            Ok(_) if command == "kick" => self.service_says(&format!(
-                "kicked {nicks} from {channel}: their devices left; they stay a participant \
-                 and their devices can rejoin"
-            )),
-            Ok(_) => self.service_says(&format!(
-                "removed {nicks} from {channel}: only a new invite brings them back"
-            )),
-            Err(TakeOutError::NoChannel) => {
-                self.service_says(&format!("{channel}: no such channel here"));
-            }
-            Err(TakeOutError::NoNick(nick)) => self.service_says(&format!(
-                "{nick} is no nick here; give a nick or a user URI (mimi://<domain>/u/<name>)"
-            )),
-            Err(TakeOutError::Failed(error)) => {
-                self.service_says(&format!("{command} {nicks} from {channel} failed: {error}"));
-            }
-        }
-    }
-
     /// A NOTICE from the service to the user.
     pub(crate) fn service_says(&mut self, text: &str) {
         let me = self.me();
@@ -190,12 +158,20 @@ impl Session {
         let shared = Arc::clone(&self.shared);
         let command = match &shared.agent {
             Agent::InProcess { store, credentials } => {
-                let mut caller = InProcess {
-                    session: self,
-                    store: Arc::clone(store),
-                    credentials: Arc::clone(credentials),
-                };
-                service::run(&mut caller, service::parse(text, &DIALECT)).await
+                let command = service::parse(text, &DIALECT);
+                if matches!(command, Command::Rooms | Command::Invites) {
+                    Some(command)
+                } else if let Some(channel) = self.channel_not_shown(&command) {
+                    self.service_says(&format!("{channel}: no such channel here"));
+                    None
+                } else {
+                    let mut caller = InProcess {
+                        session: self,
+                        store: Arc::clone(store),
+                        credentials: Arc::clone(credentials),
+                    };
+                    service::run(&mut caller, command).await
+                }
             }
             Agent::Remote(client) => self.service_at_agent(client, text).await,
         };
@@ -274,38 +250,8 @@ impl Session {
                     self.service_says(&format!("invite {number} from {from}: {how}"));
                 }
             }
-            Command::Expire { channel, duration } => self.expire(channel, duration).await,
-            Command::Burn { channel, text } => self.burn(channel, text).await,
-            Command::Call {
-                channel,
-                url,
-                description,
-            } => self.call(channel, url, description).await,
-            // Bead mimid-i0id.7: the service's own Limitations said
-            // reports had no command in v1, so abuse reporting was
-            // JMAP-only.
-            Command::Report { channel, rest } => {
-                let rest: Vec<String> = rest.into_iter().map(str::to_owned).collect();
-                self.report(channel, &rest).await;
-            }
-            // Decision mimid-1wgh.182: `remove` is KICK, and `kick` keeps
-            // the MIMI kick, which KICK no longer does, an IRC route. A
-            // reason after the nick is taken and not sent: neither MIMI
-            // operation has a field for one.
-            Command::Remove { channel, nicks } => {
-                self.take_out_service("remove", channel, nicks).await;
-            }
-            Command::Kick { channel, nicks } => {
-                self.take_out_service("kick", channel, nicks).await;
-            }
-            // Bead mimid-i0id.9: IRC has no attachment story, and DCC is
-            // not it; the agent already serves the blob over its loopback
-            // listener behind an HMAC link.
-            Command::Link {
-                channel,
-                msgid,
-                index,
-            } => self.attachment_link(channel, msgid, index).await,
+            // Outside the agent's process only: in it `run` sends the call.
+            Command::Call { room, .. } => self.call_out_of_process(room),
             Command::Dcc {
                 channel,
                 msgid,
@@ -407,6 +353,63 @@ impl Session {
                     format!("{verb} {uri}")
                 }
                 _ => text.to_owned(),
+            };
+            match client.service(&sent).await {
+                Ok(lines) => {
+                    for line in lines {
+                        self.service_says(&line);
+                    }
+                }
+                Err(error) => self.service_says(&agent_did_not_answer(&error)),
+            }
+            return None;
+        }
+        // The room commands (bead mimid-1wgh.138.14) name a room, sent as
+        // its URI if it is a channel here, and a one-to-one room by its
+        // other user's nick, sent as the user's URI; `remove` and `kick`
+        // then name users, each sent as the user's URI; the rest of the
+        // line goes as typed. `call` stays here: decision mimid-1wgh.301.
+        let room_command = match &command {
+            Command::Expire { room, .. }
+            | Command::Burn { room, .. }
+            | Command::Report { room, .. }
+            | Command::Link { room, .. } => Some((*room, None)),
+            Command::Remove { room, nicks } | Command::Kick { room, nicks } => {
+                Some((*room, Some(*nicks)))
+            }
+            _ => None,
+        };
+        if let Some((room, users)) = room_command {
+            let verb = text.split_whitespace().next().unwrap_or_default();
+            let room = if room.starts_with(['#', '&']) {
+                let Some(uri) = self.room_uri_named(room) else {
+                    self.service_says(&format!("{room}: no such channel here"));
+                    return None;
+                };
+                uri
+            } else if users.is_none()
+                && mimid_agent_store::catalogue::scan::room_uri(room).is_none()
+                && !room.bytes().all(|b| b.is_ascii_digit())
+            {
+                self.service_user(room)?
+            } else {
+                room.to_owned()
+            };
+            let sent = match users {
+                Some(users) => {
+                    let mut uris = Vec::new();
+                    for user in users.split(',').filter(|u| !u.is_empty()) {
+                        uris.push(self.service_user(user)?);
+                    }
+                    let rest = service::after_words(text, 3);
+                    format!("{verb} {room} {} {rest}", uris.join(","))
+                        .trim_end()
+                        .to_owned()
+                }
+                None => {
+                    let rest = service::after_words(text, 2);
+                    format!("{verb} {room} {rest}").trim_end().to_owned()
+                }
             };
             match client.service(&sent).await {
                 Ok(lines) => {
@@ -609,155 +612,6 @@ impl Session {
             )),
             Ok(false) => self.service_says(&format!("{node} was denied already")),
             Err(why) => self.service_says(&format!("tailnet deny {node} failed: {why}")),
-        }
-    }
-
-    /// `expire #channel [duration|off]` (docs/design/agent-frontends.md
-    /// §7.21): shows or sets the room's local expiry policy.
-    async fn expire(&mut self, channel: &str, duration: Option<&str>) {
-        let Some(key) = self.shown_room(channel) else {
-            self.service_says(&format!("{channel}: no such channel here"));
-            return;
-        };
-        let store = self.store();
-        let Some(duration) = duration else {
-            let now = store
-                .state()
-                .rooms
-                .get(&key)
-                .and_then(|r| r.message_expiry_seconds);
-            self.service_says(&match now {
-                Some(seconds) => format!(
-                    "{channel}: messages are deleted here {} after they arrive",
-                    show_duration(seconds)
-                ),
-                None => format!("{channel}: messages are kept"),
-            });
-            return;
-        };
-        let Some(seconds) = parse_duration(duration) else {
-            self.service_says(&format!(
-                "{duration:?} is no duration; give 90s, 30m, 12h, 7d, 2w, or off"
-            ));
-            return;
-        };
-        if let Err(error) = store.set_message_expiry(&key, seconds).await {
-            self.service_says(&format!("{channel}: the policy was not changed: {error}"));
-            return;
-        }
-        self.save().await;
-        self.service_says(&match seconds {
-            Some(seconds) => format!(
-                "{channel}: messages are deleted here {} after they arrive;                  others in the room keep their own copies",
-                show_duration(seconds)
-            ),
-            None => format!("{channel}: messages are kept"),
-        });
-    }
-
-    /// `burn #channel text` (docs/design/agent-frontends.md §7.22): sends
-    /// `text` with burnOnRead.
-    /// `report #channel <msgid>... [<reason>] [<note>]`: the messages to
-    /// the room's hub as abusive (bead mimid-i0id.7).
-    ///
-    /// The words after the ids are the reason, if the first parses as a
-    /// number 0 to 255 (the protocol-07 §5.9 `AbuseType`; the draft
-    /// defines no codes yet, decision mimid-1wgh.5.32), and the rest a
-    /// note. A message that kept nothing cannot be reported, and says so.
-    async fn report(&mut self, channel: &str, rest: &[String]) {
-        let Some(room) = self.shown_room(channel) else {
-            self.service_says(&format!("{channel}: no such channel here"));
-            return;
-        };
-        // The ids come first; the first word that is not a known message
-        // of this room begins the reason and note.
-        let mut keys = Vec::new();
-        let mut tail = rest;
-        while let Some((word, more)) = tail.split_first() {
-            match self.message_of_msgid(&room, word) {
-                Some(key) => {
-                    keys.push(key);
-                    tail = more;
-                }
-                None => break,
-            }
-        }
-        if keys.is_empty() {
-            self.service_says(
-                "give at least one message id of that channel (the msgid tag of its line)",
-            );
-            return;
-        }
-        let (reason, note) = match tail.split_first() {
-            Some((first, more)) => match first.parse::<u8>() {
-                Ok(code) => (code, more.join(" ")),
-                Err(_) => (0, tail.join(" ")),
-            },
-            None => (0, String::new()),
-        };
-
-        let reason = mimid_agent_store::AbuseType(reason);
-        match self.store().report(&keys, reason, &note).await {
-            Ok(reported) => {
-                self.service_says(&format!(
-                    "reported {} message(s) to the room's hub: {reported:?}",
-                    keys.len()
-                ));
-            }
-            Err(error) => {
-                self.service_says(&format!("report failed: {error}"));
-                self.service_says(
-                    "  a message you sent, or one stored before franks were kept, \
-                     cannot be reported",
-                );
-            }
-        }
-    }
-
-    /// `link #channel <msgid> [<n>]`: a link to the message's nth
-    /// attachment, default the first (bead mimid-i0id.9).
-    async fn attachment_link(&mut self, channel: &str, msgid: &str, index: Option<usize>) {
-        let Some(room) = self.shown_room(channel) else {
-            self.service_says(&format!("{channel}: no such channel here"));
-            return;
-        };
-        let Some(key) = self.message_of_msgid(&room, msgid) else {
-            self.service_says(&format!("{msgid} is no message of {channel}"));
-            return;
-        };
-        let nth = index.unwrap_or(1).max(1);
-        let attachment = {
-            let state = self.shared.store.state();
-            state
-                .messages
-                .get(&key)
-                .and_then(|m| m.attachments.get(nth - 1).cloned())
-        };
-        let Some(attachment) = attachment else {
-            self.service_says(&format!("that message has no attachment {nth}"));
-            return;
-        };
-        let link = self
-            .shared
-            .store
-            .attachment_link(&key, &attachment.blob_id, crate::service::LINK_LIFETIME)
-            .await;
-        if link.is_none() && self.shared.agent.is_down() {
-            self.service_says(&format!("no link: {AGENT_DOWN}"));
-            return;
-        }
-        match link {
-            Some(url) => {
-                self.service_says(&format!("{}: {url}", attachment.file_name));
-                self.service_says(
-                    "  that link carries its own authority and expires;                      do not paste it into a room",
-                );
-            }
-            // No links means no HTTP listener (`[jmap]` off and no
-            // `listen`), which is a configuration, not a failure.
-            None => self.service_says(
-                "no attachment links: this agent serves no HTTP listener to hand them out",
-            ),
         }
     }
 
@@ -996,82 +850,36 @@ impl Session {
             }
         });
     }
-
-    async fn burn(&mut self, channel: &str, text: &str) {
-        let Some(key) = self.shown_room(channel) else {
-            self.service_says(&format!("{channel}: no such channel here"));
-            return;
-        };
-        if text.is_empty() {
-            self.service_says("usage: burn #channel <text>");
-            return;
-        }
-        let store = self.store();
-        let message_key = store.new_key();
-        let expiry = MessageExpiry {
-            burn_on_read: true,
-            ..MessageExpiry::default()
-        };
-        self.own_sends.insert(message_key.clone());
-        match store
-            .send_with(message_key.clone(), &key, text, &[], expiry)
-            .await
-        {
-            Ok(sent) => {
-                self.tell_if_queued(channel, &sent);
-                self.save().await;
-            }
-            Err(error) => {
-                self.own_sends.remove(&message_key);
-                self.service_says(&format!("{channel}: not sent: {error}"));
-            }
-        }
-    }
 }
 
 impl Session {
-    /// `call #channel url [description]` (docs/design/agent-frontends.md
-    /// §7.24): sends a call to join.
-    async fn call(&mut self, channel: &str, url: &str, description: &str) {
-        let Some(key) = self.shown_room(channel) else {
+    /// `call` outside the agent's process, where the front-end protocol
+    /// has no request for a call (decision mimid-1wgh.286) and the
+    /// command is not sent to the agent (decision mimid-1wgh.301): a
+    /// channel not shown here is said so, else that it is not sent.
+    fn call_out_of_process(&mut self, channel: &str) {
+        if self.shown_room(channel).is_none() {
             self.service_says(&format!("{channel}: no such channel here"));
             return;
-        };
-        let store = self.store();
-        let message_key = store.new_key();
-        let call = Call {
-            url: url.to_owned(),
-            description: description.to_owned(),
-            expires: None,
-        };
-        self.own_sends.insert(message_key.clone());
-        match store
-            .send_call(
-                message_key.clone(),
-                &key,
-                "",
-                &call,
-                MessageExpiry::default(),
-            )
-            .await
-        {
-            Ok(sent) => {
-                self.tell_if_queued(channel, &sent);
-                self.save().await;
-            }
-            // Outside the agent's process: the front-end protocol has no
-            // request for a call (decision mimid-1wgh.286), and `call`
-            // names a channel, which the agent's `Service` refuses as
-            // this front end's (decision mimid-1wgh.301).
-            Err(ActionError::Remote(RemoteError::NotOverTheSocket(_))) => {
-                self.own_sends.remove(&message_key);
-                self.service_says(&format!("{channel}: not sent: {NO_CALL_OUT_OF_PROCESS}"));
-            }
-            Err(error) => {
-                self.own_sends.remove(&message_key);
-                self.service_says(&format!("{channel}: not sent: {error}"));
-            }
         }
+        self.service_says(&format!("{channel}: not sent: {NO_CALL_OUT_OF_PROCESS}"));
+    }
+
+    /// The room a room command names as a channel this connection does
+    /// not show, for the service to refuse with IRC's words before the
+    /// shared module runs it (bead mimid-1wgh.138.14).
+    fn channel_not_shown<'a>(&self, command: &Command<'a>) -> Option<&'a str> {
+        let room = match command {
+            Command::Expire { room, .. }
+            | Command::Burn { room, .. }
+            | Command::Call { room, .. }
+            | Command::Report { room, .. }
+            | Command::Remove { room, .. }
+            | Command::Kick { room, .. }
+            | Command::Link { room, .. } => *room,
+            _ => return None,
+        };
+        (room.starts_with(['#', '&']) && self.shown_room(room).is_none()).then_some(room)
     }
 }
 
@@ -1155,6 +963,14 @@ impl Caller for InProcess<'_> {
 
     fn warn_before_lookup(&mut self) -> bool {
         !std::mem::replace(&mut self.session.lookup_warned, true)
+    }
+
+    /// The line itself is the answer: it is this connection's own send,
+    /// shown as an echo only with `echo-message`, and a send that waits
+    /// is said so as for any line.
+    fn command_sent(&mut self, room: &str, message: &mimid_agent_store::record::Message) {
+        self.session.own_sends.insert(message.key.clone());
+        self.session.tell_if_queued(room, message);
     }
 }
 

@@ -20,7 +20,7 @@
 mod common;
 
 use common::irc::{Irc, Msg};
-use common::{ALICE, Client, Running, config, server};
+use common::{ALICE, BOB, Client, Running, config, server, until_store};
 use mimid_agent_store::reachability::reachability_notice;
 
 /// The caps a history-reading client asks for.
@@ -332,5 +332,289 @@ async fn no_password_is_shown_or_kept_in_the_system_chat() {
             );
         }
     }
+    alice.stop().await;
+}
+
+/// Writes `text` in the system Chat over JMAP; the body of the one
+/// notice that answers it.
+async fn ask(client: &Client, chat: &str, text: &str) -> String {
+    let before: Vec<serde_json::Value> = client.messages(chat).await;
+    let request = command(client, chat, text).await;
+    let new: Vec<serde_json::Value> = client
+        .messages(chat)
+        .await
+        .into_iter()
+        .filter(|m| m["id"] != request.as_str() && !before.iter().any(|b| b["id"] == m["id"]))
+        .collect();
+    assert_eq!(new.len(), 1, "one answer to {text:?}: {new:#?}");
+    assert_ne!(new[0]["senderId"], client.account.as_str(), "the server's");
+    new[0]["body"].as_str().unwrap().to_owned()
+}
+
+/// The key of `store`'s active room `uri`, which is its Chat's id.
+fn active(store: &mimid_agent_store::Store, uri: &str) -> Option<String> {
+    store
+        .state()
+        .rooms
+        .values()
+        .find(|r| r.uri == uri && r.status == mimid_agent_store::record::RoomStatus::Active)
+        .map(|r| r.key.clone())
+}
+
+/// Bead mimid-1wgh.138.14: the room commands IRC alone took are taken in
+/// the system Chat, a room named by URI or Chat id, a message by its
+/// msgid or message ID, each doing the real thing at the hub; `tailnet`,
+/// `dcc` and `xdcc` stay IRC's, with their answer.
+///
+/// Oracles: what bob's agent receives (the burn rule, the call), what
+/// alice's store and bob's hold after each change (the expiry policy,
+/// bob's devices and participation), the hub's answer to the report, and
+/// the attachment's bytes fetched by the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_commands_work_in_the_system_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    // alice's daemon leaves bob's invites pending; bob's takes hers.
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let bob = Running::start(&config(&server, BOB, dir.path(), "any")).await;
+    alice.store.tell_reachability(false).await;
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+
+    // help lists them in this Chat's form.
+    let help = ask(&client, &chat, "help").await;
+    for entry in [
+        "  rooms ",
+        "  invites ",
+        "  expire <room>",
+        "  burn <room> <text>",
+        "  call <room> <url>",
+        "  report <room> <msgid>",
+        "  remove <room> <user>",
+        "  kick <room> <user>",
+        "  link <room> <msgid>",
+    ] {
+        assert!(help.contains(entry), "{entry}: {help}");
+    }
+    assert!(!help.contains('#'), "{help}");
+
+    // alice hosts a room with bob, whose daemon joins it.
+    let deck = alice
+        .store
+        .create_room(alice.store.new_key(), "deck", &[BOB.to_owned()])
+        .await
+        .unwrap();
+    let uri = deck.uri.clone();
+    until_store("bob in deck", &bob.store, |s| active(s, &uri).is_some()).await;
+
+    // rooms: by URI and name, with its state.
+    let rooms = ask(&client, &chat, "rooms").await;
+    assert!(rooms.contains(&format!("{uri} \"deck\"  in")), "{rooms}");
+
+    // invites: bob's invite to alice waits, and is listed by number.
+    let bside = bob
+        .store
+        .create_room(bob.store.new_key(), "bside", &[ALICE.to_owned()])
+        .await
+        .unwrap();
+    until_store("alice's pending invite", &alice.store, |s| {
+        !s.state().invites.is_empty()
+    })
+    .await;
+    let number = alice.store.state().invites[0].number;
+    let invites = ask(&client, &chat, "invites").await;
+    assert!(
+        invites.starts_with(&format!("invite {number} from bob@a.example ({BOB})")),
+        "{invites}"
+    );
+    assert!(invites.contains(&bside.uri), "{invites}");
+    assert!(invites.contains(&format!("decline {number}")), "{invites}");
+
+    // expire, by the room's Chat id: the local policy is set and shown.
+    assert_eq!(
+        ask(&client, &chat, &format!("expire {} 2h", deck.key)).await,
+        format!(
+            "{uri} \"deck\": messages are deleted here 2h after they arrive; others in the room \
+             keep their own copies"
+        )
+    );
+    assert_eq!(
+        alice.store.state().rooms[&deck.key].message_expiry_seconds,
+        Some(7200)
+    );
+    assert_eq!(
+        ask(&client, &chat, &format!("expire {uri}")).await,
+        format!("{uri} \"deck\": messages are deleted here 2h after they arrive")
+    );
+    assert_eq!(
+        ask(&client, &chat, &format!("expire {uri} off")).await,
+        format!("{uri} \"deck\": messages are kept")
+    );
+    assert_eq!(
+        alice.store.state().rooms[&deck.key].message_expiry_seconds,
+        None
+    );
+
+    // burn: sent with the read rule, which bob's agent receives.
+    let burned = ask(&client, &chat, &format!("burn {uri}  read  once")).await;
+    assert!(
+        burned.starts_with(&format!("sent to {uri} \"deck\": msgid ")),
+        "{burned}"
+    );
+    until_store("bob's burn-on-read message", &bob.store, |s| {
+        s.state()
+            .messages
+            .values()
+            .any(|m| m.body == "read  once" && m.expiry.burn_on_read)
+    })
+    .await;
+
+    // call: a link to a call hosted elsewhere.
+    let called = ask(
+        &client,
+        &chat,
+        &format!("call {uri} https://meet.example/abc stand up"),
+    )
+    .await;
+    assert!(called.starts_with("sent to "), "{called}");
+    until_store("bob's call", &bob.store, |s| {
+        s.state().messages.values().any(|m| {
+            m.calls
+                .iter()
+                .any(|c| c.url == "https://meet.example/abc" && c.description == "stand up")
+        })
+    })
+    .await;
+    let refused = ask(&client, &chat, &format!("call {uri} http://meet.example/x")).await;
+    assert!(refused.contains("not sent"), "{refused}");
+    assert_eq!(
+        ask(&client, &chat, &format!("call {uri}")).await,
+        mimid_agent_store::service::CALL_USAGE_ROOM
+    );
+
+    // report: two of bob's messages, by msgid and by message ID, to the
+    // hub, which answers.
+    let bob_deck = active(&bob.store, &uri).unwrap();
+    for text in ["spam one", "spam two"] {
+        bob.store
+            .send(bob.store.new_key(), &bob_deck, text, &[])
+            .await
+            .unwrap();
+    }
+    until_store("bob's two lines at alice", &alice.store, |s| {
+        s.state()
+            .messages
+            .values()
+            .filter(|m| m.body.starts_with("spam ") && m.mimi_id.is_some())
+            .count()
+            == 2
+    })
+    .await;
+    let (msgid, id) = {
+        let state = alice.store.state();
+        let of = |body: &str| {
+            state
+                .messages
+                .values()
+                .find(|m| m.body == body)
+                .unwrap()
+                .clone()
+        };
+        (
+            of("spam one").sender_msg_id,
+            mimid_agent_store::blobs::hex(&of("spam two").mimi_id.unwrap().0),
+        )
+    };
+    let reported = ask(&client, &chat, &format!("report {uri} {msgid} {id} 3 junk")).await;
+    assert!(
+        reported.starts_with("reported 2 message(s) to the room's hub: "),
+        "{reported}"
+    );
+    let none = ask(&client, &chat, &format!("report {uri} nothing")).await;
+    assert!(
+        none.starts_with("give at least one message id of"),
+        "{none}"
+    );
+
+    // link: a link the agent serves, to the attachment's bytes.
+    let content = b"%PDF-1.7 not really".to_vec();
+    let upload = client.session["uploadUrl"]
+        .as_str()
+        .unwrap()
+        .replace("{accountId}", &client.account);
+    let uploaded = client
+        .http
+        .post(upload)
+        .bearer_auth(alice.token().trim())
+        .header("content-type", "application/pdf")
+        .body(content.clone())
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let uploaded: serde_json::Value = serde_json::from_slice(&uploaded).unwrap();
+    let blob = uploaded["blobId"].as_str().unwrap().to_owned();
+    let sent = client
+        .create(
+            "Message",
+            serde_json::json!({"chatId": deck.key, "body": "the file",
+                "sentAt": "2026-12-06T12:00:00Z",
+                "attachments": [{"blobId": blob, "filename": "deck.pdf",
+                "contentType": "application/pdf", "size": content.len(),
+                "sha256": blob.strip_prefix('s').unwrap()}]}),
+        )
+        .await;
+    let sent = sent["id"].as_str().unwrap().to_owned();
+    until_store("the file accepted", &alice.store, |s| {
+        s.state().messages[&sent].delivery.is_delivered()
+    })
+    .await;
+    let file_msgid = alice.store.state().messages[&sent].sender_msg_id.clone();
+    let linked = ask(&client, &chat, &format!("link {uri} {file_msgid}")).await;
+    let url = linked
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("deck.pdf: "))
+        .unwrap_or_else(|| panic!("{linked}"))
+        .to_owned();
+    let got = reqwest::get(&url).await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().to_vec(), content);
+    let second = ask(&client, &chat, &format!("link {uri} {file_msgid} 2")).await;
+    assert_eq!(second, "that message has no attachment 2");
+
+    // kick: bob's devices leave; he stays a participant.
+    let kicked = ask(&client, &chat, &format!("kick {uri} bob@a.example")).await;
+    assert!(
+        kicked.starts_with(&format!("kicked bob@a.example from {uri} \"deck\"")),
+        "{kicked}"
+    );
+    until_store("bob kicked", &bob.store, |s| active(s, &uri).is_none()).await;
+    let participant = |s: &mimid_agent_store::Store| {
+        s.state().rooms[&deck.key]
+            .participants
+            .iter()
+            .any(|p| p.user == BOB)
+    };
+    assert!(participant(&alice.store), "still a participant");
+
+    // remove: off the participant list too.
+    let removed = ask(&client, &chat, &format!("remove {uri} {BOB}")).await;
+    assert!(removed.starts_with("removed "), "{removed}");
+    until_store("bob removed", &alice.store, |s| !participant(s)).await;
+
+    // IRC's alone, as before.
+    let dcc = format!("dcc {uri} {file_msgid}");
+    for text in ["tailnet", "tailnet deny n1", dcc.as_str(), "xdcc list"] {
+        let answer = ask(&client, &chat, text).await;
+        assert!(
+            answer.contains("is a command of the IRC front end"),
+            "{text}: {answer}"
+        );
+    }
+
+    bob.stop().await;
     alice.stop().await;
 }

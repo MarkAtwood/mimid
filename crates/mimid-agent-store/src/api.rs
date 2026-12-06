@@ -38,7 +38,10 @@
 //!   [`crate::service::run`], whose `Caller` hands out the `Store` and
 //!   `Credentials` themselves (outside the process those commands go to
 //!   the agent as `Service`). A test lists IRC's calls and requires each
-//!   to be here (tests/frontend_api.rs).
+//!   to be here (tests/frontend_api.rs). Six methods IRC called until the
+//!   shared service took its room commands (bead mimid-1wgh.138.14) stay
+//!   for other front ends: `attachment_link`, `kick`, `report`,
+//!   `send_call`, `send_with` and `set_message_expiry`.
 //! - An [`Authenticator`] over the socket makes its [`Login`] from the
 //!   agent's answer ([`Login::from_agent`]), which
 //!   [`Credentials::mint_ticket`] refuses, so a WebSocket ticket still

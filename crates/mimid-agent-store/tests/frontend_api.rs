@@ -325,8 +325,11 @@ async fn the_socket_service_takes_uris_and_refuses_nicks() {
     let lines = run("identity mimi://a.example/u/bob").await;
     assert!(!lines.iter().any(|l| l.contains("is no user")), "{lines:?}");
     // The front end's own commands are its to answer.
-    let lines = run("rooms").await;
+    let lines = run("xdcc list").await;
     assert!(lines[0].contains("front end"), "{lines:?}");
+    // The room commands are the agent's (bead mimid-1wgh.138.14).
+    let lines = run("rooms").await;
+    assert_eq!(lines, ["no rooms; create <name> hosts one"]);
     // password add is taken, and needs the credential table.
     let lines = run("password add phone").await;
     assert_eq!(lines, ["this front end was given no credential table"]);
@@ -622,9 +625,24 @@ fn the_traits_cover_what_irc_calls() {
         missing.is_empty(),
         "IRC calls store.{missing:?}, not in StoreApi"
     );
+    // What IRC's service commands called before the shared service took
+    // them (bead mimid-1wgh.138.14): it runs them on the `Store` in
+    // process and sends them to the agent outside it, but a Rust front
+    // end over the socket still has them, and the front-end protocol
+    // carries each.
+    let shared_service: BTreeSet<&str> = [
+        "attachment_link",
+        "kick",
+        "report",
+        "send_call",
+        "send_with",
+        "set_message_expiry",
+    ]
+    .into_iter()
+    .collect();
     let unused: Vec<_> = store_api
         .iter()
-        .filter(|m| !store_calls.contains(*m))
+        .filter(|m| !store_calls.contains(*m) && !shared_service.contains(m.as_str()))
         .collect();
     assert!(
         unused.is_empty(),

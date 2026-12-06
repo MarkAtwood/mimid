@@ -94,7 +94,7 @@
 //!   seen on another (draft-atwood-jmap-chat-00 §The System Chat: it is
 //!   "never sent to another server").
 //! - The system Chat's commands are the IRC service's less those that
-//!   name an IRC object ([`service::IRC_ONLY`]), and `password add` is
+//!   act on the IRC connection ([`service::IRC_ONLY`]), and `password add` is
 //!   refused there ([`service`]).
 //! - See each module for its own limits.
 
