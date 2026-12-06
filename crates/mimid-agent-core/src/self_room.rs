@@ -253,6 +253,16 @@ pub fn leaf_may_write(own_scid: Option<&str>, binding: &SenderBinding) -> bool {
     }
 }
 
+/// Of `rooms`, self rooms of the user's, the one the user's devices
+/// converge on: the smallest room URI compared as octets (self-room.md
+/// §4.3; decision mimid-1wgh.232). The one comparison both the kept room
+/// of [`crate::Agent::self_room`] and the choice of which self room an
+/// own-rooms pass joins go through (bead mimid-36b2).
+pub(crate) fn kept<'a>(rooms: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    // `str`'s order is the octet order of its UTF-8.
+    rooms.into_iter().min()
+}
+
 #[cfg(test)]
 mod tests {
     //! Oracle: every component is hand-encoded below from its TLS

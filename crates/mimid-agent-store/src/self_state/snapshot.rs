@@ -466,19 +466,23 @@ impl Store {
     /// Two self rooms or more (§4.3): a snapshot into the kept one, then
     /// each other is left.
     async fn converge_self_rooms(&self, agent: &mut Agent, report: &mut SyncReport) {
-        let rooms = agent.self_rooms();
-        let Some((keep, others)) = rooms.split_first() else {
+        let Some(keep) = agent.self_room() else {
             return;
         };
+        let others: Vec<String> = agent
+            .self_rooms()
+            .into_iter()
+            .filter(|room| *room != keep)
+            .collect();
         if others.is_empty() {
             return;
         }
-        if !self.send_snapshot(agent, keep, report).await {
+        if !self.send_snapshot(agent, &keep, report).await {
             return;
         }
         // The snapshot carries whatever came in the other rooms so far.
         self.state().self_room_watch.forward = false;
-        for room in others {
+        for room in &others {
             match agent.abandon_self_room(room).await {
                 Ok(true) => {
                     self.state().self_room_watch.leaves.remove(room);

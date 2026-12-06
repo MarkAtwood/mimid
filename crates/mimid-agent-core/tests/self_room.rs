@@ -327,3 +327,88 @@ async fn a_failed_join_in_the_pass_creates_nothing() {
         "no self room was made, so none is recorded"
     );
 }
+
+/// self-room.md §4.3 (bead mimid-36b2): two devices that each made a self
+/// room converge on the one with the smaller URI, so the device in the
+/// smaller one does not join the larger, which the other device is about
+/// to leave and unbind; the device in the larger one joins the smaller.
+/// The expected room is the smaller URI compared as octets, worked out
+/// here from the URIs, not by the agent.
+#[tokio::test]
+async fn a_device_joins_only_the_self_room_convergence_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut a1 = device(&server, ALICE, dir.path(), "a1").await;
+    let mut a2 = second_device(&server, dir.path(), true).await;
+    a1.set_self_room_enabled(true);
+    let r1 = a1.host_room(&HostOptions::self_room()).await.unwrap();
+    let r2 = a2.host_room(&HostOptions::self_room()).await.unwrap();
+    let (small, large, mut in_small, mut in_large) = if r1.as_bytes() < r2.as_bytes() {
+        (r1, r2, a1, a2)
+    } else {
+        (r2, r1, a2, a1)
+    };
+
+    // Each pass records the device's own room accepted. The first finds
+    // the other room not accepted yet; the second finds the smaller one
+    // and joins it.
+    let first = in_small.join_own_rooms().await.unwrap();
+    assert!(first.joined.is_empty(), "{first:?}");
+    let second = in_large.join_own_rooms().await.unwrap();
+    assert_eq!(second.joined, std::slice::from_ref(&small), "{second:?}");
+    assert_eq!(
+        accepted_rooms(&server, ALICE).await,
+        [small.clone(), large.clone()]
+    );
+
+    // The device in the smaller room passes the larger one over.
+    let third = in_small.join_own_rooms().await.unwrap();
+    assert!(
+        third.joined.is_empty() && third.failed.is_empty(),
+        "{third:?}"
+    );
+    let [(skipped, why)] = third.skipped.as_slice() else {
+        panic!("{third:?}");
+    };
+    assert_eq!(skipped, &large);
+    assert!(why.contains("self room"), "{why}");
+    assert_eq!(in_small.self_rooms(), std::slice::from_ref(&small));
+    assert_eq!(in_large.clients(&large).unwrap().len(), 1, "no second leaf");
+}
+
+/// self-room.md §4.3 (bead mimid-36b2): a device in no self room that
+/// finds two of its user's in one pass joins only the one with the
+/// smaller URI.
+#[tokio::test]
+async fn a_new_device_finding_two_self_rooms_joins_the_smaller() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let mut a1 = device(&server, ALICE, dir.path(), "a1").await;
+    a1.set_self_room_enabled(true);
+    let mut made = [
+        a1.host_room(&HostOptions::self_room()).await.unwrap(),
+        a1.host_room(&HostOptions::self_room()).await.unwrap(),
+    ];
+    made.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let [small, large] = made;
+    // a1's pass records both accepted; it is in both already.
+    let recorded = a1.join_own_rooms().await.unwrap();
+    assert!(recorded.joined.is_empty(), "{recorded:?}");
+    assert_eq!(
+        accepted_rooms(&server, ALICE).await,
+        [small.clone(), large.clone()]
+    );
+
+    let mut a2 = second_device(&server, dir.path(), true).await;
+    let outcome = a2.join_own_rooms().await.unwrap();
+    assert_eq!(outcome.joined, std::slice::from_ref(&small), "{outcome:?}");
+    assert!(outcome.failed.is_empty(), "{outcome:?}");
+    let [(skipped, why)] = outcome.skipped.as_slice() else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(skipped, &large);
+    assert!(why.contains("self room"), "{why}");
+    assert_eq!(outcome.self_room_created, None);
+    assert_eq!(a2.self_rooms(), std::slice::from_ref(&small));
+    assert_eq!(a1.clients(&large).unwrap().len(), 1, "no second leaf");
+}
