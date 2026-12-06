@@ -843,6 +843,10 @@ struct FailPoints {
     counts: Mutex<HashMap<OpKind, u64>>,
     holds: Mutex<HashMap<OpKind, Hold>>,
     fails: Mutex<std::collections::HashSet<OpKind>>,
+    answers: Mutex<Vec<Answered>>,
+    /// Each `Update` about to be sent, by its room, with its
+    /// UpdateRequest's bytes, oldest first.
+    updates: Mutex<Vec<(String, Vec<u8>)>>,
     reconnections: Mutex<Vec<Reconnection>>,
     /// Notified at each entry of `reconnections`.
     reconnected: Notify,
@@ -873,6 +877,18 @@ pub enum Reconnection {
     },
 }
 
+/// Test only (feature `fail-points`): the next `times` requests of `kind`,
+/// for `room` if given, are answered with an `Error` of `code` without
+/// being sent ([`Stream::answer_requests`]).
+#[cfg(feature = "fail-points")]
+#[derive(Debug)]
+struct Answered {
+    kind: OpKind,
+    room: Option<String>,
+    code: String,
+    times: u32,
+}
+
 /// For a kind held: the sender that says the request has arrived, and
 /// the receiver that lets it go.
 #[cfg(feature = "fail-points")]
@@ -897,6 +913,33 @@ impl FailPoints {
             ));
         }
         Ok(())
+    }
+
+    /// Records `op` if it is an `Update` ([`Stream::update_requests`]).
+    fn saw(&self, op: &Op) {
+        if let Op::Update { room, request } = op {
+            lock(&self.updates).push((room.clone(), request.clone()));
+        }
+    }
+
+    /// The `Error` a test asked to answer `op` with in place of the
+    /// provider ([`Stream::answer_requests`]), counting one use of it.
+    fn answer_instead(&self, op: &Op) -> Option<ErrorMessage> {
+        let room = match op {
+            Op::Send { room, .. } | Op::Update { room, .. } => Some(room.as_str()),
+            _ => None,
+        };
+        let mut answers = lock(&self.answers);
+        let answer = answers.iter_mut().find(|answer| {
+            answer.kind == op.kind() && answer.room.as_deref().is_none_or(|r| Some(r) == room)
+        })?;
+        answer.times = answer.times.saturating_sub(1);
+        let error = ErrorMessage {
+            detail: Some("fail point: answered in place of the provider".to_owned()),
+            ..ErrorMessage::new(None, &answer.code)
+        };
+        answers.retain(|answer| answer.times > 0);
+        Some(error)
     }
 
     /// Records a step of the reconnection task.
@@ -1357,7 +1400,13 @@ impl Stream {
     ) -> Result<Result<AckResult, ErrorMessage>, AgentError> {
         let mut attempt = 0;
         loop {
+            #[cfg(feature = "fail-points")]
+            self.link.points.saw(&op);
             self.link.before_request(op.kind()).await?;
+            #[cfg(feature = "fail-points")]
+            if let Some(error) = self.link.points.answer_instead(&op) {
+                return Ok(Err(error));
+            }
             let answer = if bulk {
                 let (connection, _in_use) = self.bulk().await?;
                 connection.call(method, op.clone()).await?
@@ -1437,6 +1486,34 @@ impl Stream {
     #[cfg(feature = "fail-points")]
     pub fn fail_next_request(&self, kind: OpKind) {
         lock(&self.link.points.fails).insert(kind);
+    }
+
+    /// Test only: each `Update` this stream was asked to send, oldest
+    /// first, by its room, with its UpdateRequest's bytes, those failed or
+    /// answered by a fail point included.
+    #[cfg(feature = "fail-points")]
+    pub fn update_requests(&self) -> Vec<(String, Vec<u8>)> {
+        lock(&self.link.points.updates).clone()
+    }
+
+    /// Test only: answers the next `times` requests of `kind`, those for
+    /// `room` only if given (a `Send` or an `Update`), with an `Error` of
+    /// `code`, as the provider would, without sending them; a `rateLimited`
+    /// so answered is not waited out. `times` 0 ends an earlier call's
+    /// answers for the same `kind` and `room`. They are counted all the
+    /// same.
+    #[cfg(feature = "fail-points")]
+    pub fn answer_requests(&self, kind: OpKind, room: Option<&str>, code: &str, times: u32) {
+        let mut answers = lock(&self.link.points.answers);
+        answers.retain(|answer| answer.kind != kind || answer.room.as_deref() != room);
+        if times > 0 {
+            answers.push(Answered {
+                kind,
+                room: room.map(str::to_owned),
+                code: code.to_owned(),
+                times,
+            });
+        }
     }
 
     /// Test only: how long the connection for attachments stays open

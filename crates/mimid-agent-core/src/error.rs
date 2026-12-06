@@ -139,12 +139,16 @@ pub enum AgentError {
         reason: String,
     },
     /// A message was encrypted and kept in the outbox, but the provider
-    /// could not be asked to send it, or its answer was lost (`cause`):
-    /// whether the hub has it is not known. This is not a refusal. The
-    /// next [`crate::Agent::receive`] sends the same bytes again, and the
+    /// could not be asked to send it, its answer was lost, or the provider
+    /// asked for it later (`cause`, whose
+    /// [`AgentError::request_outcome`] is not
+    /// [`RequestOutcome::Refused`]): whether the hub has it is not known,
+    /// or it does not yet. This is not a refusal. The next
+    /// [`crate::Agent::receive`] sends the same bytes again, and the
     /// message then arrives as [`crate::Event::Sent`] under `message_id`,
-    /// or, if the hub refuses it then, as [`crate::Event::Unsent`]
-    /// (module `outbox`; bead mimid-7n7n.19).
+    /// or, if the hub or the provider refuses it then, as
+    /// [`crate::Event::Unsent`] (module `outbox`; bead mimid-7n7n.19;
+    /// decision mimid-1wgh.349).
     #[error("{cause}; the message is queued and is sent when the provider can be reached")]
     Queued {
         /// The message's MIMI message ID (mimi-content-10 §3.3).
@@ -154,14 +158,17 @@ pub enum AgentError {
     },
     /// A Commit or proposals of this device (a membership or role
     /// change, a subject change, a leave) were made and kept in the
-    /// outbox, but the provider could not be asked to send them, or its
-    /// answer was lost (`cause`): whether the hub has them is not known.
-    /// This is not a refusal. The group keeps the pending Commit or the
-    /// proposals, and the next [`crate::Agent::receive`] sends the same
-    /// bytes again; the change then arrives as it does for a Commit an
-    /// earlier attempt left ([`crate::Event::MembersChanged`], a room
-    /// leaving), or, if the hub refuses it then, as an
-    /// [`crate::Event::Problem`] (module `outbox`; bead mimid-7n7n.26).
+    /// outbox, but the provider could not be asked to send them, their
+    /// answer was lost, or the provider asked for them later (`cause`,
+    /// whose [`AgentError::request_outcome`] is not
+    /// [`RequestOutcome::Refused`]): whether the hub has them is not
+    /// known, or it does not yet. This is not a refusal. The group keeps
+    /// the pending Commit or the proposals, and the next
+    /// [`crate::Agent::receive`] sends the same bytes again; the change
+    /// then arrives as it does for a Commit an earlier attempt left
+    /// ([`crate::Event::MembersChanged`], a room leaving), or, if the hub
+    /// or the provider refuses it then, as an [`crate::Event::Problem`]
+    /// (module `outbox`; bead mimid-7n7n.26; decision mimid-1wgh.349).
     #[error("{what}: {cause}; it is queued and is sent when the provider can be reached")]
     UpdateQueued {
         /// The operation and its room.
@@ -242,7 +249,52 @@ pub enum AgentError {
     },
 }
 
+/// What a failed request says about whether the server applied it
+/// (decision mimid-1wgh.349): [`AgentError::request_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestOutcome {
+    /// No answer came (the connection was lost, the request timed out,
+    /// the answer did not decode), or the provider answered `serverFail`,
+    /// which says the request may have had an effect
+    /// (docs/design/binary-live-stream.md §5.4): whether the server
+    /// applied it is not known. The same bytes may be sent again; the
+    /// provider answers a request its hub already accepted from its
+    /// record (findings log F11).
+    Unknown,
+    /// The provider answered `serverUnavailable` or `rateLimited`: the
+    /// request was not applied, and may pass if made again later.
+    RetryLater,
+    /// The provider or the hub answered with any other error: the request
+    /// was not applied (RFC 8620 §3.6.2: a method-level error leaves the
+    /// server's state unchanged), and making it again does not help.
+    Refused,
+}
+
 impl AgentError {
+    /// What this error, as the result of a request to the provider, says
+    /// about whether the server applied it (decision mimid-1wgh.349).
+    /// Only the server's answers are definite: an [`AgentError::Method`]
+    /// other than `serverFail`, `serverUnavailable` and `rateLimited`, and
+    /// an [`AgentError::Refused`], are [`RequestOutcome::Refused`]. Every
+    /// other error, including one this agent made itself, is
+    /// [`RequestOutcome::Unknown`].
+    #[must_use]
+    pub fn request_outcome(&self) -> RequestOutcome {
+        use mimid_live::code;
+        match self {
+            Self::Method { kind, .. } => match kind.as_str() {
+                code::SERVER_UNAVAILABLE | code::RATE_LIMITED => RequestOutcome::RetryLater,
+                // "The request may have had an effect" (§5.4), unlike
+                // the RFC 8620 errors the decision's rule rests on.
+                code::SERVER_FAIL => RequestOutcome::Unknown,
+                _ => RequestOutcome::Refused,
+            },
+            Self::Refused { .. } => RequestOutcome::Refused,
+            _ => RequestOutcome::Unknown,
+        }
+    }
+
     pub(crate) fn mls(what: impl Into<String>, source: impl Into<Source>) -> Self {
         Self::Mls {
             what: what.into(),
@@ -284,4 +336,60 @@ fn list_credential_types(types: &[u16]) -> String {
         .map(|t| format!("{t:#06x}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn method(kind: &str) -> AgentError {
+        AgentError::Method {
+            method: "Room/update".to_owned(),
+            kind: kind.to_owned(),
+            description: String::new(),
+            retry_after: None,
+        }
+    }
+
+    /// Decision mimid-1wgh.349, for the codes of
+    /// docs/design/binary-live-stream.md §5.4 a request can be answered
+    /// with, and for a code not defined yet.
+    #[test]
+    fn each_answer_is_classed_as_the_decision_says() {
+        use mimid_live::code;
+        for kind in [code::SERVER_UNAVAILABLE, code::RATE_LIMITED] {
+            assert_eq!(method(kind).request_outcome(), RequestOutcome::RetryLater);
+        }
+        assert_eq!(
+            method(code::SERVER_FAIL).request_outcome(),
+            RequestOutcome::Unknown
+        );
+        for kind in [
+            code::INVALID_ARGUMENTS,
+            code::FORBIDDEN,
+            code::NOT_FOUND,
+            code::UNAUTHORIZED,
+            code::TOO_LARGE,
+            "overQuota",
+            "aCodeNotYetDefined",
+        ] {
+            assert_eq!(
+                method(kind).request_outcome(),
+                RequestOutcome::Refused,
+                "{kind}"
+            );
+        }
+        let refused = AgentError::Refused {
+            what: "Room/send".to_owned(),
+            reason: code::EPOCH_TOO_OLD.to_owned(),
+        };
+        assert_eq!(refused.request_outcome(), RequestOutcome::Refused);
+        let lost = AgentError::Stream {
+            what: "Room/update".to_owned(),
+            detail: "closed".to_owned(),
+        };
+        assert_eq!(lost.request_outcome(), RequestOutcome::Unknown);
+        let malformed = AgentError::malformed("Room/update", "an Ack of another kind");
+        assert_eq!(malformed.request_outcome(), RequestOutcome::Unknown);
+    }
 }
