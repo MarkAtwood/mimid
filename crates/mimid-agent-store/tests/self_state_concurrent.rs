@@ -9,6 +9,9 @@
 //!   laptop unblocks and blocks her again; the phone's unblock, made
 //!   against the older block and stamped last, does not lift the
 //!   laptop's block, on either device.
+//! - An unblock made while this device's own block is still queued
+//!   lifts it, though the block may leave in an earlier message than the
+//!   unblock (bead mimid-c8du).
 //! - A rename collision: the phone renames carol offline, the laptop
 //!   renames her too; the phone's, stamped last, wins on both, and the
 //!   laptop, which showed its own name, is told once which name replaced
@@ -30,8 +33,8 @@ use std::time::Duration;
 
 use mimid_agent_core::{Agent, AgentConfig};
 use mimid_agent_store::record::NoticeKind;
-use mimid_agent_store::self_state::codec::{Base, Op, Version};
-use mimid_agent_store::self_state::merge::Key;
+use mimid_agent_store::self_state::codec::{Base, Op, SelfState, Version};
+use mimid_agent_store::self_state::merge::{Key, SelfStateTable};
 use mimid_agent_store::{InvitePolicy, Store};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
@@ -376,4 +379,69 @@ async fn a_rename_collision_is_noticed_once_where_the_name_changed() {
     assert_eq!(person(&phone, CAROL).unwrap().1.as_deref(), Some("Cee"));
     assert!(names_replaced(&phone).is_empty());
     assert_eq!(names_replaced(&laptop), notice);
+}
+
+/// Bead mimid-c8du: an op made while this device's own earlier op for the
+/// key is still in its queue, not yet sent, takes no base from the table,
+/// which does not hold the queued op; with one it would be concurrent
+/// with it. The sending loop keeps the queue's first message there until
+/// the outbox has it, so an unblock made while that block is being sent
+/// goes in a message of its own after it, and with a base every device
+/// would merge the block as unseen by the unblock and keep carol blocked.
+///
+/// Oracle: decision mimid-1wgh.350, an unblock lifts every block it saw,
+/// and the user saw their own block; the two queued ops are merged into
+/// an empty table as two messages in the order made, as the hub would
+/// stamp them, which is the order the race sends them in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unblock_made_while_this_devices_block_is_queued_lifts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir).await;
+    let laptop = device(&server, dir, "laptop").await;
+    settle(&server, "the laptop's self room", &[&laptop], async || {
+        self_room(&laptop).await.is_some()
+    })
+    .await;
+    let carol = laptop.new_key();
+    laptop.add_person(carol.clone(), CAROL, None);
+    sync_alone(&server, "carol's contact echoed", &laptop).await;
+    let key = Key::Block(CAROL.to_owned());
+    assert_eq!(register(&laptop, &key), None, "no block register yet");
+
+    // Blocked, and unblocked before the block has gone.
+    assert!(laptop.block_person(&carol, true));
+    assert!(laptop.block_person(&carol, false));
+    let queued: Vec<Op> = laptop
+        .state()
+        .self_state_queue
+        .iter()
+        .flat_map(|message| {
+            let body = mimid_agent_store::blobs::unhex(&message.body).unwrap();
+            match SelfState::decode(&body).unwrap() {
+                SelfState::Ops(ops) => ops,
+                SelfState::Snapshot(_) => panic!("ops queued"),
+            }
+        })
+        .collect();
+    let [Op::Block(block), Op::Block(unblock)] = queued.as_slice() else {
+        panic!("a block and an unblock queued: {queued:?}")
+    };
+    assert!(block.blocked && !unblock.blocked);
+
+    // Sent apart, block first: the unblock lifts it.
+    let version = |at: u64| Version {
+        accepted_at: at,
+        message_id: mimi_content::MessageId([u8::try_from(at).unwrap(); 32]),
+    };
+    let mut table = SelfStateTable::new();
+    let _ = table.apply_ops(version(1), &queued[..1]);
+    let _ = table.apply_ops(version(2), &queued[1..]);
+    let Some(Op::Block(merged)) = table.get(&key).map(|e| e.entry.clone()) else {
+        panic!("a block register")
+    };
+    assert!(
+        !merged.blocked,
+        "the unblock saw the block it follows: {unblock:?}"
+    );
 }

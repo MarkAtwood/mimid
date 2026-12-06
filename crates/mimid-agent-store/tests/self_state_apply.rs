@@ -302,9 +302,11 @@ async fn a_block_survives_forgetting_the_contact() {
     let seq = store.last_seq();
     store.forget_person(&dave).unwrap();
     assert_eq!(queued(&store), before + 1, "the forget is one message");
+    // Made while the add's Contact op is still queued: no base (bead
+    // mimid-c8du; decision mimid-1wgh.350).
     assert_eq!(
         queued_op(&store, before),
-        SelfState::Ops(vec![made_against_nothing(forget(DAVE))]),
+        SelfState::Ops(vec![forget(DAVE)]),
         "holding the Contact op alone"
     );
     assert_eq!(person(&store, DAVE), None, "no contact");
@@ -354,9 +356,11 @@ async fn an_action_queues_one_op_and_its_echo_is_not_queued_again() {
     assert!(store.block_person(&dave, true));
     assert!(store.block_person(&dave, true), "unchanged");
     assert_eq!(queued(&store), 3, "one message per change");
+    // The rename is made while the add is still queued: no base (bead
+    // mimid-c8du); the block is the first op for its key.
     assert_eq!(
         queued_op(&store, 1),
-        SelfState::Ops(vec![made_against_nothing(contact(DAVE, Some("Dave")))])
+        SelfState::Ops(vec![contact(DAVE, Some("Dave"))])
     );
     assert_eq!(
         queued_op(&store, 2),
