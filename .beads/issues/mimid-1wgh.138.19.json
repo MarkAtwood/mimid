@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.19",
+  "title": "plug brings back only the device that unplugged, not the user's other devices it took out",
+  "description": "Found building bead mimid-1wgh.138.17 (plug \u003croom\u003e, Agent::rejoin_unplugged). unplug removes every client of the user; plug rejoins only the device that ran unplug, since its local record (agent state 'unplugged') is what tells an unplug from a kick. After the rejoin, record_acceptance marks the room accepted again, so a NEW device of the user joins it by join_own_rooms. But the user's other devices that unplug took out keep the room in their state as Left, and join_chats skips every room in state.rooms, so they never rejoin, and they have no unplug record, so plug refuses them too. Options: (1) join_chats also considers a Left room whose acceptance is recorded, not pending withdrawal (state.withdrawn) and not a left self room; the 'another client of this user is in the group' check (decision mimid-1wgh.61 item 3) still keeps a kicked user out. This also changes what a device that fell out after a gap does (recover_gaps: 'needs a new invite') when another device of the user is still in. (2) a device removed by a Remove proposed by a client of its own user records the unplug too. (3) leave it: plug on each device is not possible; say so.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T12:21:44.521308621Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T12:21:44.521308621Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.19",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T12:21:44.573500252Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

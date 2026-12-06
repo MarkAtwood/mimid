@@ -58,6 +58,7 @@
 //! | `report <#channel> <msgid>... [<reason>]` | reports messages to the room's hub as abusive | no |
 //! | `leave <room>` | leaves the room: off its participant list, with every device (`Store::leave`); refused in a fixed-membership room, citing room-policy-04 §5 and naming `unplug` ([`leave`]; bead mimid-1wgh.138.2) | yes |
 //! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
+//! | `plug <room>` | undoes `unplug` from the device that ran it: this device rejoins by external Commit, the user still a participant (`Store::rejoin_unplugged`, room-policy-04 §8.1.1 `canAddOwnClient`); refused on a device that did not unplug the room, so a kicked user is not let back ([`leave`]; bead mimid-1wgh.138.17) | yes |
 //! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
 //! | `status` | what waits in the agent's outbox, room by room (each kind of entry, how often the oldest was sent again, how long a `retryAfter` holds the room), and which groups this device holds out of sync or behind a gap; read without the agent's lock ([`status`]; bead mimid-1wgh.138.6) | yes |
 //! | `ban <room> <user> [<expiry>] [<reason>]` | bans the user: the room's "banned" role and every device removed, in one Commit (`Store::ban`, room-policy-04 §8.1.3 `canBan`); the reason and the expiry are kept here only, the expiry a duration as `expire` takes it, with its unit; a user banned already gets the terms given, with nothing sent (`Store::set_ban_terms`) ([`moderation`]; bead mimid-1wgh.138.9) | yes |
@@ -203,7 +204,11 @@ pub const HELP: &[&str] = &[
     "  unplug <room>  take every device of yours out of the room and stay a",
     "                participant; the others see a Commit that removes your",
     "                devices; the one way out of a one-to-one room, named by",
-    "                the other user; nothing brings your devices back yet",
+    "                the other user; plug on the same device undoes it",
+    "  plug <room>   bring this device back into a room it unplugged, named by",
+    "                the URI unplug gave or the other user; the others see a",
+    "                Commit that adds it; a new device of yours joins too,",
+    "                your other devices unplug took out do not",
     "  msgid <id>    the message a msgid your client shows, or a message ID",
     "                (64 hex digits) from a trace, names: both ids, its room,",
     "                sender and when the hub accepted it; a message expired or",
@@ -262,6 +267,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "access",
         "leave",
         "unplug",
+        "plug",
         "msgid",
         "status",
         "ban",
@@ -501,6 +507,9 @@ pub enum Command<'a> {
     /// `unplug <room>`: every device out, still a participant ([`leave`];
     /// room-policy-04 §5). The room as typed.
     Unplug(&'a str),
+    /// `plug <room>`: this device back into a room it unplugged
+    /// ([`leave`]; bead mimid-1wgh.138.17). The room as typed.
+    Plug(&'a str),
     /// `msgid <id>`: the message a msgid or a message ID names ([`msgid`];
     /// bead mimid-1wgh.138.3). The id as typed.
     Msgid(&'a str),
@@ -729,7 +738,9 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         // Bead mimid-1wgh.138.2.
         ("leave", Some(room)) if words.next().is_none() => Command::Leave(room),
         ("unplug", Some(room)) if words.next().is_none() => Command::Unplug(room),
-        ("leave" | "unplug", _) => {
+        // Bead mimid-1wgh.138.17.
+        ("plug", Some(room)) if words.next().is_none() => Command::Plug(room),
+        ("leave" | "unplug" | "plug", _) => {
             Command::Usage(leave::usage(&command, dialect.room, dialect.user))
         }
         ("msgid", Some(id)) => Command::Msgid(id),
@@ -1146,6 +1157,7 @@ pub async fn run<'a, C: Caller + Send>(
         } => catalogue::access(caller, room, discoverable, open_join).await,
         Command::Leave(room) => leave::leave(caller, room).await,
         Command::Unplug(room) => leave::unplug(caller, room).await,
+        Command::Plug(room) => leave::plug(caller, room).await,
         Command::Msgid(id) => msgid::msgid(caller, id),
         Command::Status => status::status(caller),
         Command::Ban {

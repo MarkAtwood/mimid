@@ -17,12 +17,18 @@
 //!   mimid-1wgh.63 item 6: a device that left withdraws the record of
 //!   the user's acceptance). Nor does `Agent::join_open`, the user's own
 //!   request, while the group holds no client of the user.
+//! - The way back (bead mimid-1wgh.138.17): `Agent::rejoin_unplugged` on
+//!   the device that unplugged joins by external Commit (§8.1.1
+//!   `canAddOwnClient`, the user still a participant); the hub accepts
+//!   it, the other member sees the leaf, and messages go both ways. It
+//!   is refused on a device that did not unplug the room, so a kicked
+//!   user, whom the group shows the same way, does not come back by it.
 
 #![forbid(unsafe_code)]
 
 mod common;
 
-use common::{ALICE, BOB, Server, catch_up, device, leaves, poll_until, server};
+use common::{ALICE, BOB, Server, catch_up, device, leaves, poll_until, sends, server};
 use mimid_agent_core::{Agent, AgentError, Event, HostOptions, RoomStatus};
 
 /// `agent` joins `room` from the invite it got.
@@ -60,8 +66,10 @@ async fn left(agent: &mut Agent, server: &Server, room: &str) {
 
 /// alice hosts a room with `options` and adds bob; bob has a second
 /// device, which joins by external Commit. Then bob removes all his
-/// clients, alice commits it, and the room stays out of bob's devices.
-async fn bob_unplugs(options: &HostOptions) {
+/// clients, alice commits it, and the room stays out of bob's devices
+/// until bob's first device rejoins it, which only that device can. With
+/// `kick`, alice then kicks bob, and nothing brings him back.
+async fn bob_unplugs(options: &HostOptions, kick: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
     let mut alice = device(&server, ALICE, dir.path(), "alice").await;
@@ -141,13 +149,89 @@ async fn bob_unplugs(options: &HostOptions) {
     assert!(own.failed.is_empty(), "{own:?}");
     assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
 
-    // Nor does asking: with no client of bob's in the group, his
-    // external Commit is refused before it is sent, as after a kick
-    // (decision mimid-1wgh.61 item 3). Whether a user who unplugged
-    // should have a way back is bead mimid-1wgh.138.17.
+    // Nor does join: with no client of bob's in the group, his external
+    // Commit is refused before it is sent, as after a kick (decision
+    // mimid-1wgh.61 item 3).
     let refused = bob.join_open(&room).await;
     assert!(
         matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("no client of")),
+        "{refused:?}"
+    );
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+
+    // The way back is the device that unplugged: bob's second device,
+    // whose client bob's first removed, has no record of an unplug, nor
+    // has alice, who is in the room.
+    for agent in [&mut bob2, &mut alice] {
+        let refused = agent.rejoin_unplugged(&room).await;
+        assert!(
+            matches!(&refused, Err(AgentError::Invalid(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+
+    // bob's first device rejoins by external Commit: the hub accepts it,
+    // the participant list is as it was, and alice sees his leaf.
+    bob.rejoin_unplugged(&room).await.unwrap();
+    let state = bob.rooms().into_iter().find(|r| r.uri == room).unwrap();
+    assert_eq!(state.status, RoomStatus::Active);
+    catch_up(&mut alice, &bob, &server, &room).await;
+    assert_eq!(
+        leaves(&alice, &room),
+        [(ALICE.to_owned(), None), (BOB.to_owned(), None)]
+    );
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    sends(
+        &mut alice,
+        &server,
+        &room,
+        "welcome back",
+        ALICE,
+        &mut [&mut bob],
+    )
+    .await;
+    sends(&mut bob, &server, &room, "thanks", BOB, &mut [&mut alice]).await;
+    // Plugged in, there is nothing to plug back.
+    let refused = bob.rejoin_unplugged(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
+        "{refused:?}"
+    );
+    // bob's next pass records the room accepted again, so his device
+    // that was never in it joins; his second device, which the unplug
+    // took out, does not (bead mimid-1wgh.138.19).
+    bob.join_own_rooms().await.unwrap();
+    let own = bob3.join_own_rooms().await.unwrap();
+    assert_eq!(own.joined, std::slice::from_ref(&room), "{own:?}");
+    let own = bob2.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    catch_up(&mut alice, &bob3, &server, &room).await;
+    catch_up(&mut bob, &bob3, &server, &room).await;
+    assert_eq!(
+        leaves(&alice, &room),
+        [
+            (ALICE.to_owned(), None),
+            (BOB.to_owned(), None),
+            (BOB.to_owned(), None)
+        ]
+    );
+
+    if !kick {
+        return;
+    }
+    // A kick leaves bob listed with no client, as the unplug did, but no
+    // device of his unplugged the room since: no sync brings him back,
+    // and neither does a rejoin (decision mimid-1wgh.61 item 3).
+    alice.kick(&room, BOB).await.unwrap();
+    left(&mut bob, &server, &room).await;
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    let own = bob.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    assert!(own.failed.is_empty(), "{own:?}");
+    let refused = bob.rejoin_unplugged(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
         "{refused:?}"
     );
     assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
@@ -157,13 +241,13 @@ async fn bob_unplugs(options: &HostOptions) {
 /// remove his clients from it.
 #[tokio::test]
 async fn a_user_removes_all_its_clients_from_a_one_to_one_room() {
-    bob_unplugs(&HostOptions::direct()).await;
+    bob_unplugs(&HostOptions::direct(), false).await;
 }
 
 /// An ordinary room: the same, and bob stays a participant.
 #[tokio::test]
 async fn a_user_removes_all_its_clients_from_an_ordinary_room() {
-    bob_unplugs(&HostOptions::named("ordinary")).await;
+    bob_unplugs(&HostOptions::named("ordinary"), true).await;
 }
 
 /// In a one-to-one room, `leave` is refused (§5) and nothing is sent.

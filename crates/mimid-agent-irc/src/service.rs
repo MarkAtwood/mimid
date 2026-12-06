@@ -352,9 +352,10 @@ impl Session {
         // catalogue; a channel of a room shown here is sent as its URI,
         // and a number is the agent's to refuse, since it keeps no
         // listing (decision mimid-1wgh.343 item 10).
-        // `leave` and `unplug` (bead mimid-1wgh.138.2) name a room the same
-        // way, and a one-to-one room, a query here, by its other user's
-        // nick, sent as the user's URI.
+        // `leave`, `unplug` and `plug` (beads mimid-1wgh.138.2,
+        // mimid-1wgh.138.17) name a room the same way, and a one-to-one
+        // room, a query here, by its other user's nick, sent as the user's
+        // URI.
         // `Some(room)` for a catalogue command, the room it names if any.
         let catalogue: Option<Option<&str>> = match &command {
             Command::Lookup { room, .. }
@@ -362,7 +363,8 @@ impl Session {
             | Command::ForgetRoom(room)
             | Command::Access { room, .. }
             | Command::Leave(room)
-            | Command::Unplug(room) => Some(Some(*room)),
+            | Command::Unplug(room)
+            | Command::Plug(room) => Some(Some(*room)),
             Command::Catalogue(_) | Command::Create { .. } => Some(None),
             _ => None,
         };
@@ -378,8 +380,10 @@ impl Session {
                     format!("{verb} {uri} {rest}").trim_end().to_owned()
                 }
                 Some(name)
-                    if matches!(command, Command::Leave(_) | Command::Unplug(_))
-                        && mimid_agent_store::catalogue::scan::room_uri(name).is_none()
+                    if matches!(
+                        command,
+                        Command::Leave(_) | Command::Unplug(_) | Command::Plug(_)
+                    ) && mimid_agent_store::catalogue::scan::room_uri(name).is_none()
                         && !name.bytes().all(|b| b.is_ascii_digit()) =>
                 {
                     let uri = self.service_user(name)?;

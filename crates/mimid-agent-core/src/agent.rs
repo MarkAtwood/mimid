@@ -768,6 +768,10 @@ enum JoinAs {
         /// The group this device has for the room is replaced.
         rejoin: bool,
     },
+    /// A new client of a participant who has none in the group, because
+    /// this device removed them all ([`Agent::rejoin_unplugged`]; §8.1.1
+    /// `canAddOwnClient`).
+    Unplugged,
     /// A user not in the participant list, who adds itself to it in
     /// `role` (§8.1.1 `canOpenJoin`; [`Agent::join_open`]).
     Open {
@@ -3599,6 +3603,109 @@ impl Agent {
         joined
     }
 
+    /// Brings this device back into `room` after
+    /// [`Agent::remove_own_clients`] on it took every client of the user
+    /// out (bead mimid-1wgh.138.17; INVENTED, NOT FROM SPEC as a
+    /// request): an external Commit adding this client, the user still a
+    /// participant (room-policy-04 §8.1.1 `canAddOwnClient`, which the
+    /// default and the one-to-one member roles hold), with no change to
+    /// the participant list. The other members see it as the Commit that
+    /// adds this device. It goes through the outbox as every external
+    /// Commit does, and the room is joined when the hub accepts it, as
+    /// [`Agent::join_open`] joins one; that acceptance clears the record
+    /// of the unplug, and the next [`Agent::join_own_rooms`] marks the
+    /// room accepted again, so a new device of the user joins it too. The
+    /// user's other devices that the unplug took out do not: they hold
+    /// the room as left, which [`Agent::join_own_rooms`] skips, and have
+    /// no record of the unplug (bead mimid-1wgh.138.19).
+    ///
+    /// Only the device that unplugged the room may: a user whom another
+    /// member kicked is also listed with no client, and
+    /// [`Agent::join_own_rooms`] and [`Agent::join_open`] keep that user
+    /// out (decision mimid-1wgh.61 item 3). This device's own record of
+    /// the unplug is what tells the two apart.
+    ///
+    /// # Errors
+    ///
+    /// Before anything is sent: [`AgentError::NotReached`] without the
+    /// provider; [`AgentError::Invalid`] for a room this device is in, or
+    /// whose removal it has not seen committed yet, or that it did not
+    /// unplug, or whose external Commit is already waiting in the outbox.
+    /// After the GroupInfo request, as [`Agent::join_open`], and
+    /// [`AgentError::Invalid`] if the user is no longer a participant.
+    #[tracing::instrument(
+        level = "debug",
+        name = "agent_rejoin_unplugged",
+        skip_all,
+        fields(room = room)
+    )]
+    pub async fn rejoin_unplugged(&mut self, room: &str) -> Result<(), AgentError> {
+        self.require_provider("rejoining a room")?;
+        match self.state.rooms.get(room).map(|r| r.status) {
+            Some(RoomStatus::Active) => {
+                return Err(AgentError::Invalid(format!(
+                    "this device is in {room} already"
+                )));
+            }
+            Some(RoomStatus::Leaving) => {
+                return Err(AgentError::Invalid(format!(
+                    "the removal of this user's devices from {room} is not committed yet"
+                )));
+            }
+            Some(RoomStatus::Left) | None => {}
+        }
+        if !self.state.unplugged.iter().any(|r| r == room) {
+            return Err(AgentError::Invalid(format!(
+                "this device did not unplug {room}: only the device that unplugged a room \
+                 can plug it back in, and devices another member removed do not come back so"
+            )));
+        }
+        let waiting = outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.kind == outbox::Kind::ExternalCommit && entry.room == room);
+        if waiting {
+            return Err(AgentError::Invalid(format!(
+                "a join of {room} is waiting for its answer"
+            )));
+        }
+        let opened = self
+            .fetch_group_info(room, RequestKey::Fresh)
+            .await
+            .map_err(FetchFailure::into_error)?;
+        let (_, participants) = crate::lookup::verified(room, &opened)?;
+        let me = normalized_uri(&self.me);
+        if !participants
+            .iter()
+            .any(|pair| normalized_uri(&String::from_utf8_lossy(&pair.user)) == me)
+        {
+            return Err(AgentError::Invalid(format!(
+                "{} is no longer a participant of {room}",
+                self.me
+            )));
+        }
+        let invited = self.invited_groups();
+        let mut kept = self.self_room();
+        let joined = self
+            .join_opened(room, opened, &invited, JoinAs::Unplugged, false, &mut kept)
+            .await
+            .map_err(|(error, _)| error);
+        match &joined {
+            Ok(()) => tracing::info!(
+                name: "unplugged_room_rejoined",
+                room_id = room,
+                "rejoined a room this device had unplugged, by external Commit"
+            ),
+            Err(error) => tracing::info!(
+                name: "unplugged_room_not_rejoined",
+                room_id = room,
+                error = error as &dyn std::error::Error,
+                "a room this device had unplugged was not rejoined"
+            ),
+        }
+        joined
+    }
+
     /// The MLS group IDs of this device's pending invites, and of the
     /// Welcomes waiting for their tree.
     fn invited_groups(&self) -> std::collections::BTreeSet<Vec<u8>> {
@@ -3690,7 +3797,7 @@ impl Agent {
         // room-policy-04 §8.1.1 canOpenJoin: the joiner "can add itself",
         // which it does in its own external Commit (bead mimid-1wgh.4.80).
         let app_updates = match join_as {
-            JoinAs::OwnClient { .. } => Vec::new(),
+            JoinAs::OwnClient { .. } | JoinAs::Unplugged => Vec::new(),
             JoinAs::Open { role } => {
                 vec![list_change(vec![], &[self.me.as_str()], role).map_err(never)?]
             }
@@ -3841,6 +3948,11 @@ impl Agent {
             .group_rooms
             .insert(group_id.to_owned(), room.to_owned());
         self.members.insert(room.to_owned(), member);
+        // Back in: the next unplug records it again, and the record of
+        // the user's acceptance is set by the next Agent::join_own_rooms
+        // (record_acceptance), not removed.
+        self.state.unplugged.retain(|r| r != room);
+        self.state.withdrawn.retain(|r| r != room);
         self.state.rooms.insert(
             room.to_owned(),
             Room {
@@ -3916,8 +4028,10 @@ impl Agent {
             )));
         }
         // Decision mimid-1wgh.61 item 3: another client of this user is
-        // in the group. A rejoin replaces this device's own leaf, and an
-        // open join adds a user who has no client in it yet.
+        // in the group. A rejoin replaces this device's own leaf, an open
+        // join adds a user who has no client in it yet, and a rejoin
+        // after an unplug one whose clients this device removed (bead
+        // mimid-1wgh.138.17).
         let me = normalized_uri(&self.me);
         let own_leaf = member.own_leaf_index();
         if join_as == (JoinAs::OwnClient { rejoin: false })
@@ -4680,7 +4794,9 @@ impl Agent {
     /// user commits them ([`Event::Left`]; decision mimid-1wgh.214). From
     /// that acceptance the room is withdrawn from the record of the
     /// user's acceptance (decision mimid-1wgh.63 item 6), so
-    /// [`Agent::join_own_rooms`] on no device of the user brings it back.
+    /// [`Agent::join_own_rooms`] on no device of the user brings it back,
+    /// and this device records the unplug, so [`Agent::rejoin_unplugged`]
+    /// here can (bead mimid-1wgh.138.17).
     ///
     /// # Errors
     ///
@@ -6737,6 +6853,13 @@ impl Agent {
                 {
                     r.status = RoomStatus::Leaving;
                     self.withdraw(room);
+                    // Bead mimid-1wgh.138.17: what Agent::rejoin_unplugged
+                    // asks for.
+                    if *finish == outbox::Finish::RemoveOwnClients
+                        && !self.state.unplugged.iter().any(|r| r == room)
+                    {
+                        self.state.unplugged.push(room.to_owned());
+                    }
                     self.commit_waits.remove(room);
                     // The leave is real now, not when a member commits it
                     // (bead mimid-1wgh.198): this device forgets what

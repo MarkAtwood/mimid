@@ -1519,8 +1519,16 @@ From docs/irc-lessons.md "Must do":
   the group and leaves the user a participant (§8.1.2
   `canRemoveOwnClient`, `Store::remove_own_clients`), the one way out
   of a one-to-one room, which is named by its other user's nick since it
-  has no channel. Each answer says what the other members see, a Commit
-  in both cases. The system Chat takes both.
+  has no channel. `plug <room>` (bead mimid-1wgh.138.17; Mark chose it
+  2026-12-06) undoes `unplug` on the device that ran it: that device
+  rejoins by external Commit, the user still a participant (§8.1.1
+  `canAddOwnClient`, `Store::rejoin_unplugged`). The agent's own record
+  of the unplug is what tells it from a kick, which leaves the user
+  listed with no client too, so a kicked user is not let back by it and
+  the user's other devices that the unplug took out cannot plug either
+  (bead mimid-1wgh.138.19); a new device of the user joins once the
+  room is accepted again. Each answer says what the other members see,
+  a Commit in all three cases. The system Chat takes all three.
   Every command reaches the service three ways, all one handler: `/msg
   *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
   ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
@@ -2516,10 +2524,14 @@ Added on 2026-11-20:
       record of the user's acceptance is withdrawn (decision
       mimid-1wgh.63 item 6), so no sync brings it back; nor does
       `Agent::join_open`, which refuses a participant with no client in
-      the group as after a kick, and whether anything should is bead
-      mimid-1wgh.138.17. The service's
-      `unplug` and `leave` (§4, Commands in v1) are the front ends'
-      words for the two.
+      the group as after a kick. `Agent::rejoin_unplugged` and
+      `Store::rejoin_unplugged` do, on the device that unplugged only
+      (bead mimid-1wgh.138.17): from the hub's acceptance of the Removes
+      that device keeps the room in its state's `unplugged` list, the
+      external Commit adds its client with no change to the participant
+      list, and the join's acceptance clears the entry. The service's
+      `unplug`, `plug` and `leave` (§4, Commands in v1) are the front
+      ends' words for them.
       `Room::direct` is set from the policy when a room is first seen
       (`Agent::is_direct`), no longer from a name and a count;
       `Store::set_direct` is gone. `Store::direct_room` finds the active

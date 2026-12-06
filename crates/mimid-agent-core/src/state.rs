@@ -285,6 +285,14 @@ pub(crate) struct State {
     /// (decision mimid-1wgh.63 item 6).
     #[serde(default)]
     pub withdrawn: Vec<String>,
+    /// Rooms from which this device removed every client of the user
+    /// ([`crate::Agent::remove_own_clients`], from the hub's acceptance),
+    /// which [`crate::Agent::rejoin_unplugged`] may rejoin, until a join
+    /// of the room is accepted. INVENTED, NOT FROM SPEC (bead
+    /// mimid-1wgh.138.17): what tells an unplug from a kick, which leave
+    /// the group looking the same.
+    #[serde(default)]
+    pub unplugged: Vec<String>,
     /// Rooms whose Chat the next [`crate::Agent::receive`] unbinds: a
     /// Commit this device processed removed the last of the account's
     /// clients from the group, or the user left the room as its last
@@ -624,6 +632,7 @@ impl StateDir {
             pinned_scids: BTreeMap::new(),
             presented_scids: Vec::new(),
             withdrawn: Vec::new(),
+            unplugged: Vec::new(),
             unbind: Vec::new(),
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
@@ -1033,6 +1042,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "pinned_scids": state.pinned_scids,
         "presented_scids": state.presented_scids,
         "withdrawn": state.withdrawn,
+        "unplugged": state.unplugged,
         "unbind": state.unbind,
         "next_invite": state.next_invite,
     }))

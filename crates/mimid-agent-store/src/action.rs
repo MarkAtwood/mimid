@@ -1412,7 +1412,8 @@ impl Store {
     /// other members see a Commit that removes the user's devices and
     /// leaves the participant list as it was. As with [`Store::leave`],
     /// the record stays, as leaving, and becomes left at the sync that
-    /// reads that Commit; no later sync brings the room back.
+    /// reads that Commit; no later sync brings the room back, only
+    /// [`Store::rejoin_unplugged`] here.
     ///
     /// # Errors
     ///
@@ -1431,6 +1432,29 @@ impl Store {
             }
             self.record([Change::RoomLeft(key.to_owned())]);
         }
+        self.want_sync();
+        Ok(outcome)
+    }
+
+    /// Brings this device back into room `key` after
+    /// [`Store::remove_own_clients`] on it (`Agent::rejoin_unplugged`;
+    /// bead mimid-1wgh.138.17): an external Commit adding this device, the
+    /// user still a participant (room-policy-04 §8.1.1
+    /// `canAddOwnClient`), which the other members see. The record becomes
+    /// active again at the sync after the hub accepts it, as for any room
+    /// the agent is back in.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the
+    /// agent is in the room, did not unplug it, or the user is no longer
+    /// a participant, or the hub refuses the Commit. A Commit the agent
+    /// queued is [`Outcome::Queued`].
+    pub async fn rejoin_unplugged(&self, key: &str) -> Result<Outcome, ActionError> {
+        let uri = self.room_uri(key)?;
+        let mut agent = self.agent.lock().await;
+        let outcome = update_outcome(agent.rejoin_unplugged(&uri).await)?;
+        drop(agent);
         self.want_sync();
         Ok(outcome)
     }

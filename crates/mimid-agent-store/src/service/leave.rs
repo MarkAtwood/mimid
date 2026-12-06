@@ -1,6 +1,7 @@
 //! `leave <room>` and `unplug <room>` (INVENTED, NOT FROM SPEC; bead
 //! mimid-1wgh.138.2): the two ways out of a room MIMI has, which IRC's
-//! PART cannot tell apart.
+//! PART cannot tell apart; and `plug <room>`, the way back from `unplug`
+//! (bead mimid-1wgh.138.17).
 //!
 //! - `leave` takes the user off the room's participant list, with every
 //!   device ([`Store::leave`], protocol-07 §3.5, room-policy-04 §8.1.2
@@ -12,14 +13,19 @@
 //!   §5: "a user can remove all its clients from the associated MLS
 //!   group"; §8.1.2 `canRemoveOwnClient`). The only way out of a
 //!   one-to-one room.
+//! - `plug` undoes `unplug` from the device that ran it: this device
+//!   rejoins by external Commit, the user still a participant
+//!   ([`Store::rejoin_unplugged`], §8.1.1 `canAddOwnClient`). A user
+//!   whose devices another member kicked is listed the same way and is
+//!   not let back by it.
 //!
 //! The names differ in their first letter and in kind, so neither reads
 //! as the other: "leave" is what a user says of a group they are done
 //! with, "unplug" is about devices, and neither is `kick`, `remove` or
 //! `forget-device`, which act on others or on one device.
 //!
-//! Each answer says what the other members see, because both are an MLS
-//! Commit they receive: a user who thinks either is private is wrong.
+//! Each answer says what the other members see, because each is an MLS
+//! Commit they receive: a user who thinks one is private is wrong.
 //!
 //! A room is named as for the catalogue's commands, by its URI, the
 //! number `catalogue` printed or the front end's own name for it, and a
@@ -28,15 +34,17 @@
 //!
 //! # Limitations
 //!
-//! - Nothing brings a user's devices back after `unplug`: the agent
-//!   rejoins no room of a participant with no client in its group, as
-//!   after a kick, and the answer says so. Whether it should is bead
-//!   mimid-1wgh.138.17, Mark's.
+//! - `plug` works only on the device that ran `unplug`: the agent's
+//!   record of the unplug is what tells it from a kick. Once it has, a
+//!   new device of the user joins the room at its next sync, but the
+//!   user's other devices that `unplug` took out do not, and `plug`
+//!   refuses them: bead mimid-1wgh.138.19.
 //! - A one-to-one room hidden here ([`Store::hide_room`]) has no record,
-//!   so neither command finds it.
+//!   so no command here finds it.
 //!
 //! [`Store::leave`]: crate::Store::leave
 //! [`Store::remove_own_clients`]: crate::Store::remove_own_clients
+//! [`Store::rejoin_unplugged`]: crate::Store::rejoin_unplugged
 //! [`Store::hide_room`]: crate::Store::hide_room
 
 use super::Caller;
@@ -45,7 +53,7 @@ use crate::action::{ActionError, Outcome};
 use crate::catalogue::scan;
 use crate::record::{Key, RoomStatus};
 
-/// The usage of `leave` or `unplug` (`command`) on a front end whose
+/// The usage of `leave`, `unplug` or `plug` (`command`) on a front end whose
 /// `<room>` is `room` and whose user is `user`.
 #[must_use]
 pub fn usage(command: &str, room: &str, user: &str) -> String {
@@ -64,6 +72,19 @@ pub(super) fn active_room<C: Caller + Send>(
     name: &str,
     direct: bool,
 ) -> Option<(Key, String)> {
+    room_named(caller, name, direct, true).map(|(key, uri, _)| (key, uri))
+}
+
+/// As [`active_room`], of a room with a record here in any status if not
+/// `active`, one that is not active preferred for a one-to-one room;
+/// with the record's status.
+fn room_named<C: Caller + Send>(
+    caller: &mut C,
+    name: &str,
+    direct: bool,
+    active: bool,
+) -> Option<(Key, String, RoomStatus)> {
+    let wanted = |status: RoomStatus| !active || status == RoomStatus::Active;
     let store = caller.store();
     let uri = if let Some(uri) = scan::room_uri(name) {
         Some(uri)
@@ -87,9 +108,7 @@ pub(super) fn active_room<C: Caller + Send>(
                 .state()
                 .rooms
                 .values()
-                .find(|r| {
-                    r.status == RoomStatus::Active && scan::room_uri(&r.uri).as_ref() == Some(&uri)
-                })
+                .find(|r| wanted(r.status) && scan::room_uri(&r.uri).as_ref() == Some(&uri))
                 .map(|r| r.key.clone());
             let Some(key) = found else {
                 caller.say(&format!("you are not in {uri}"));
@@ -99,12 +118,24 @@ pub(super) fn active_room<C: Caller + Send>(
         }
         None if !direct || name.starts_with(['#', '&']) => {
             let forms = caller.room_forms();
-            caller.say(&format!("{name:?} names no room here; give {forms}"));
+            // A room this device is out of has no channel on IRC.
+            let hint = if active {
+                ""
+            } else {
+                "; a room you unplugged has no channel until you are back in it, so give the URI \
+                 unplug's answer named"
+            };
+            caller.say(&format!("{name:?} names no room here; give {forms}{hint}"));
             return None;
         }
         None => {
             let user = caller.user(name)?;
-            let Some(key) = store.direct_room(&user) else {
+            let found = if active {
+                store.direct_room(&user)
+            } else {
+                unplugged_direct_room(&store, &user)
+            };
+            let Some(key) = found else {
                 let handle = caller.handle(&user);
                 caller.say(&format!("you have no one-to-one room with {handle}"));
                 return None;
@@ -112,8 +143,29 @@ pub(super) fn active_room<C: Caller + Send>(
             key
         }
     };
-    let uri = store.state().rooms.get(&key)?.uri.clone();
-    Some((key, uri))
+    let (uri, status) = store
+        .state()
+        .rooms
+        .get(&key)
+        .map(|r| (r.uri.clone(), r.status))?;
+    Some((key, uri, status))
+}
+
+/// The key of the one-to-one room with `user` that is not active here,
+/// the oldest by key, or else the active one ([`crate::Store::direct_room`]).
+fn unplugged_direct_room(store: &crate::Store, user: &str) -> Option<Key> {
+    let state = store.state();
+    let me = state.user.clone();
+    let mut keys: Vec<&Key> = state
+        .rooms
+        .values()
+        .filter(|r| r.status != RoomStatus::Active && r.direct_peer(&me) == Some(user))
+        .map(|r| &r.key)
+        .collect();
+    keys.sort();
+    keys.first()
+        .map(|key| (*key).clone())
+        .or_else(|| state.direct_room(user).cloned())
 }
 
 /// `leave <room>`: off the participant list, with every device.
@@ -148,6 +200,22 @@ pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
         return;
     };
     let room = label(caller, &uri);
+    // What `plug` takes back: a one-to-one room's other user still names
+    // it, but a channel goes with the room (bead mimid-1wgh.138.17).
+    let direct = caller
+        .store()
+        .state()
+        .rooms
+        .get(&key)
+        .is_some_and(|r| r.direct);
+    let by_user = scan::room_uri(name).is_none()
+        && !name.starts_with(['#', '&'])
+        && !name.bytes().all(|b| b.is_ascii_digit());
+    let back = if direct && by_user {
+        name.to_owned()
+    } else {
+        uri.clone()
+    };
     match caller.store().remove_own_clients(&key).await {
         Ok(Outcome::Queued) => caller.say(&format!(
             "not sent yet: the removal of your devices from {room} is queued and is sent when \
@@ -156,10 +224,36 @@ pub(super) async fn unplug<C: Caller + Send>(caller: &mut C, name: &str) {
         Ok(_) => caller.say(&format!(
             "unplugging {room}: every device of yours leaves it and you stay a participant \
              (room-policy-04 §5). The other members see it: a Commit removes your devices, and \
-             the participant list still names you. You receive nothing from it, and nothing here \
-             brings your devices back yet: no device of yours rejoins it, join refuses it, and \
-             a participant cannot be invited"
+             the participant list still names you. You receive nothing from it until plug {back} \
+             on this device brings your devices back"
         )),
         Err(error) => caller.say(&format!("{room} was not unplugged: {error}")),
+    }
+}
+
+/// `plug <room>`: this device back into a room it unplugged.
+pub(super) async fn plug<C: Caller + Send>(caller: &mut C, name: &str) {
+    let Some((key, uri, status)) = room_named(caller, name, true, false) else {
+        return;
+    };
+    let room = label(caller, &uri);
+    if status == RoomStatus::Active {
+        caller.say(&format!(
+            "{room} is not unplugged: your devices are in it; nothing was sent"
+        ));
+        return;
+    }
+    match caller.store().rejoin_unplugged(&key).await {
+        Ok(Outcome::Queued) => caller.say(&format!(
+            "not sent yet: your return to {room} is queued and is sent when your provider can be \
+             reached"
+        )),
+        Ok(_) => caller.say(&format!(
+            "plugging {room} back in: this device rejoins it, you still a participant \
+             (room-policy-04 §8.1.1 canAddOwnClient). The other members see it: a Commit adds \
+             your device back, and the participant list is as it was. A new device of yours \
+             joins it too; your other devices that unplug took out stay out"
+        )),
+        Err(error) => caller.say(&format!("{room} was not plugged back in: {error}")),
     }
 }

@@ -120,12 +120,15 @@
 //! - [`Agent::remove_own_clients`] (room-policy-04 §5, §8.1.2
 //!   `canRemoveOwnClient`) is refused when no client of another user is
 //!   in the group, since nobody could commit it. Its participant stays
-//!   listed with no client, and nothing in mimid brings the user's
-//!   devices back into the room: [`Agent::join_own_rooms`] skips it,
-//!   since the record of the user's acceptance is withdrawn,
-//!   [`Agent::join_open`] refuses a participant with no client in the
-//!   group, as after a kick, and a new invite cannot add a user who is
-//!   still a participant. Whether it should is bead mimid-1wgh.138.17.
+//!   listed with no client. Only [`Agent::rejoin_unplugged`] on the
+//!   device that removed them brings the user's devices back, and only
+//!   that device: [`Agent::join_own_rooms`] skips the room, since the
+//!   record of the user's acceptance is withdrawn, [`Agent::join_open`]
+//!   refuses a participant with no client in the group, as after a kick,
+//!   and a new invite cannot add a user who is still a participant. Once
+//!   it has rejoined, a new device of the user joins by its next
+//!   [`Agent::join_own_rooms`], but the user's other devices that the
+//!   unplug took out stay out (bead mimid-1wgh.138.19).
 //! - A device whose leave the hub accepted cannot follow the group into
 //!   a later epoch (bead mimid-1wgh.198). If a Commit that keeps it is
 //!   ever ordered (mimid's hub refuses one, decision mimid-1wgh.6.5; a hub
