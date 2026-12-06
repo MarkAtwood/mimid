@@ -3713,17 +3713,17 @@ impl Agent {
     ///
     /// The recovery is the one decision mimid-1wgh.4.60 names for a member
     /// out of sync, "a fresh Member via join_external or join_welcome",
-    /// and the one [`Agent::recover_gaps`] makes for a gap: an external
+    /// and the one `Agent::recover_gaps` makes for a gap: an external
     /// Commit that adds this device at the room's current epoch and
     /// removes its old leaf (a resync, RFC 9420 §12.4.3.2), which every
     /// member sees. It goes through the outbox as every external Commit
     /// does, and the room is joined when the hub accepts it
-    /// ([`Agent::joined_externally`] clears the out-of-sync mark and the
+    /// (`Agent::joined_externally` clears the out-of-sync mark and the
     /// gap, and reports the messages a gap lost). The old group is
     /// replaced by the new one in the transaction that queues the Commit,
     /// as for the gap's rejoin, and kept if the Commit cannot be made.
     ///
-    /// Unlike [`Agent::recover_gaps`], a failure does not leave the room:
+    /// Unlike `Agent::recover_gaps`, a failure does not leave the room:
     /// it is the answer to the user. One before the Commit is made (no
     /// GroupInfo, pending proposals) leaves the group as it was, and a gap
     /// is tried again by the next sync, as before; a Commit the hub
