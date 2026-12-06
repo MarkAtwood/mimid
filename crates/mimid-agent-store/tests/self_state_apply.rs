@@ -24,7 +24,7 @@ use mimi_content::MessageId;
 use mimid_agent_core::{Agent, AgentConfig, HostOptions};
 use mimid_agent_store::record::NoticeKind;
 use mimid_agent_store::self_state::codec::{
-    Block, Contact, Op, SelfState, UnknownOp, Version, VersionedEntry,
+    Base, Block, Contact, Op, SelfState, UnknownOp, Version, VersionedEntry,
 };
 use mimid_agent_store::self_state::merge::{Key, MAX_SELF_STATE_ENTRIES, SelfStateTable};
 use mimid_agent_store::{Change, InvitePolicy, Store};
@@ -151,6 +151,7 @@ fn block(user: &str, blocked: bool) -> Op {
     Op::Block(Block {
         user: user.to_owned(),
         blocked,
+        base: None,
     })
 }
 
@@ -159,6 +160,7 @@ fn contact(user: &str, name: Option<&str>) -> Op {
         user: user.to_owned(),
         present: true,
         name: name.map(str::to_owned),
+        base: None,
     })
 }
 
@@ -167,6 +169,7 @@ fn forget(user: &str) -> Op {
         user: user.to_owned(),
         present: false,
         name: None,
+        base: None,
     })
 }
 
@@ -186,6 +189,17 @@ fn queued(store: &Store) -> usize {
 }
 
 /// The `i`th queued message, decoded.
+/// `op` as this device queues it with no entry for its key in the table:
+/// `base` null (decision mimid-1wgh.350).
+fn made_against_nothing(mut op: Op) -> Op {
+    match &mut op {
+        Op::Block(b) => b.base = Some(Base::NoEntry),
+        Op::Contact(c) => c.base = Some(Base::NoEntry),
+        _ => unreachable!(),
+    }
+    op
+}
+
 fn queued_op(store: &Store, i: usize) -> SelfState {
     let body = store.state().self_state_queue[i].body.clone();
     let octets: Vec<u8> = (0..body.len())
@@ -290,7 +304,7 @@ async fn a_block_survives_forgetting_the_contact() {
     assert_eq!(queued(&store), before + 1, "the forget is one message");
     assert_eq!(
         queued_op(&store, before),
-        SelfState::Ops(vec![forget(DAVE)]),
+        SelfState::Ops(vec![made_against_nothing(forget(DAVE))]),
         "holding the Contact op alone"
     );
     assert_eq!(person(&store, DAVE), None, "no contact");
@@ -331,7 +345,7 @@ async fn an_action_queues_one_op_and_its_echo_is_not_queued_again() {
     assert_eq!(queued(&store), 1);
     assert_eq!(
         queued_op(&store, 0),
-        SelfState::Ops(vec![contact(DAVE, None)])
+        SelfState::Ops(vec![made_against_nothing(contact(DAVE, None))])
     );
     // The same name again is no change, and sends nothing.
     assert!(store.rename_person(&dave, None));
@@ -342,11 +356,11 @@ async fn an_action_queues_one_op_and_its_echo_is_not_queued_again() {
     assert_eq!(queued(&store), 3, "one message per change");
     assert_eq!(
         queued_op(&store, 1),
-        SelfState::Ops(vec![contact(DAVE, Some("Dave"))])
+        SelfState::Ops(vec![made_against_nothing(contact(DAVE, Some("Dave")))])
     );
     assert_eq!(
         queued_op(&store, 2),
-        SelfState::Ops(vec![block(DAVE, true)])
+        SelfState::Ops(vec![made_against_nothing(block(DAVE, true))])
     );
     // Kept with the records until sent.
     store.save().await.unwrap();

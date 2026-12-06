@@ -697,13 +697,15 @@ pub enum NoticeKind {
     /// A contact name this device gave and sent into the self room when
     /// it migrated was replaced by another device's name for the same
     /// contact (docs/design/self-room.md §9; [`crate::self_state::migrate`];
-    /// decisions mimid-1wgh.238, mimid-1wgh.256). INVENTED, NOT FROM
-    /// SPEC.
+    /// decisions mimid-1wgh.238, mimid-1wgh.256), or a name this device
+    /// showed was replaced by a rename made without seeing it (§5.2;
+    /// [`crate::self_state::apply`]; decision mimid-1wgh.350). INVENTED,
+    /// NOT FROM SPEC.
     #[serde(rename_all = "camelCase")]
     NameReplaced {
         /// The contact's user URI, normalized.
         user: String,
-        /// The name this device gave, which lost.
+        /// The name this device gave or showed, which lost.
         replaced: String,
         /// The name that replaced it.
         by: String,

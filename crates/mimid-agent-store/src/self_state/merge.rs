@@ -8,10 +8,12 @@
 //!
 //! - Every entry has a [`Version`], `(accepted_at, MessageId)` of the
 //!   message that carried its op, compared in that order (§5.1).
-//! - `block/<user>` and `contact/<user>` are last-writer-wins registers.
-//!   Unblocking (`blocked` false) and forgetting (`present` false) are
-//!   tombstones: values kept like any other, so that an older `true` in
-//!   a snapshot cannot undo them (§5.2).
+//! - `contact/<user>` is a last-writer-wins register. Forgetting
+//!   (`present` false) is a tombstone: a value kept like any other, so
+//!   that an older `true` in a snapshot cannot undo it (§5.2).
+//! - `block/<user>` is last-writer-wins too, except that a block wins
+//!   over every unblock concurrent with it (`BlockRegister`; decision
+//!   mimid-1wgh.350). Unblocking (`blocked` false) is its tombstone.
 //! - `read/<room>` holds the furthest message read in the room, by that
 //!   message's `(accepted_at, MessageId)`; it never moves back (§5.2).
 //! - An op of a kind this version does not know is kept by its exact
@@ -21,10 +23,36 @@
 //!   evicted. A change at or below the watermark for a block or contact
 //!   key with no entry is ignored (§5.4; decision mimid-1wgh.239).
 //!
+//! **Concurrency** (decision mimid-1wgh.350). An op carries `base`, the
+//! version its device's register held for the key when the user made it
+//! ([`super::codec::Base`]). The op has seen every op for the key at or
+//! below its base, and none above: those it is concurrent with. Since the
+//! hub orders every op of the room, "at or below" is a comparison of
+//! versions, and the outcome is defined over the set of ops received,
+//! not over the order they came in:
+//!
+//! - A block register is blocked if and only if its newest block is
+//!   newer than the newest base of all its unblocks (their *cover*): no
+//!   unblock saw that block. An unblock covers every block at or below
+//!   its base; a block is a block whatever it saw; an unblock without a
+//!   base (from an older device) covers everything up to itself, as
+//!   last-writer-wins did. The register's version is the newest version
+//!   among its ops, which is the base a new op of this device's is made
+//!   against.
+//! - A contact register is last-writer-wins as before. An op that wins it
+//!   and was made against an older version than the one it replaces (a
+//!   rename made without seeing the name it replaces) is reported in
+//!   [`Merged::replaced_concurrently`], for the notice of
+//!   [`super::apply`]. A contact entry keeps no base.
+//! - A read register is unchanged: a maximum cannot conflict.
+//!
 //! Whatever order the same ops and snapshot entries arrive in, and however
 //! often, the table ends the same, short of the cap: every register's
-//! winner is the maximum of a total order (decision mimid-1wgh.242), and
-//! an Ops message is first cut to its last op per key.
+//! state is the join of what it received in a join-semilattice. For a
+//! block register the state is the newest version, and the newest block
+//! if blocked or the cover if not (`BlockRegister`); for the others,
+//! the maximum of a total order (decision mimid-1wgh.242). An Ops message
+//! is first cut to its last op per key.
 //!
 //! The table remembers which keys changed since [`SelfStateTable::written`]
 //! was last called, so that [`crate::db::write_self_state`] writes only
@@ -54,7 +82,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mimid_agent_core::uri::normalized_uri;
 
-use super::codec::{Op, Snapshot, Version, VersionedEntry};
+use super::codec::{Base, Block, Op, Snapshot, Version, VersionedEntry};
 
 /// The most entries a device keeps (§5.4; INVENTED, decision
 /// mimid-1wgh.233).
@@ -164,18 +192,18 @@ pub fn is_tombstone(entry: &VersionedEntry) -> bool {
 }
 
 /// Whether `new` beats `old` under the same key: the total order whose
-/// maximum each register keeps (§5.2; decision mimid-1wgh.242).
+/// maximum each register but a block register keeps (§5.2; decision
+/// mimid-1wgh.242). A block register is [`BlockRegister`]'s.
 ///
-/// - Block and contact: the newer version; on the same version, which only
-///   one message can carry, the greater value (`true` over `false`,
-///   present over absent, then the name).
+/// - Contact: the newer version; on the same version, which only one
+///   message can carry, the greater value (present over absent, then the
+///   name).
 /// - Read: the read message's `(accepted_at, MessageId)`; on the same
 ///   message, the earlier `read_at`, since the first read starts a
 ///   burn-on-read clock (decision mimid-1wgh.225); then the newer version.
 /// - Unknown: the newer version (the bytes are the key, so equal).
 fn beats(new: &VersionedEntry, old: &VersionedEntry) -> bool {
     let order = match (&new.entry, &old.entry) {
-        (Op::Block(n), Op::Block(o)) => (new.version(), n.blocked).cmp(&(old.version(), o.blocked)),
         (Op::Contact(n), Op::Contact(o)) => {
             (new.version(), n.present, &n.name).cmp(&(old.version(), o.present, &o.name))
         }
@@ -196,6 +224,181 @@ fn beats(new: &VersionedEntry, old: &VersionedEntry) -> bool {
     order == Ordering::Greater
 }
 
+/// How an incoming block entry's `base` is read: an op's, or a snapshot
+/// entry's, which is a register's state (decision mimid-1wgh.350).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// An op of an Ops message, versioned by its message.
+    Op,
+    /// A snapshot entry, or an entry of this table.
+    Entry,
+}
+
+/// The state of a `block/<user>` register, as a join-semilattice
+/// (decision mimid-1wgh.350; module documentation). INVENTED, NOT FROM
+/// SPEC.
+///
+/// Of the ops it holds, `top` is the newest version, `newest_block` the
+/// newest block's version, and `cover` the newest version any unblock was
+/// made against. Joining two states takes the greatest of each. The
+/// register is blocked if and only if `newest_block` is newer than
+/// `cover`.
+///
+/// Of `newest_block` and `cover`, only the one that decides is kept. When
+/// blocked, the cover is older than every block to come and cannot
+/// decide again; when unblocked, every block held is at or below the
+/// cover and stays covered whatever comes. Dropping the other commutes
+/// with the join, so a table that keeps only one ends the same as one
+/// that kept both. As an entry ([`BlockRegister::entry`]) the register is
+/// `top`, the value, and in `base` the one kept:
+///
+/// | State | `blocked` | `base` |
+/// |---|---|---|
+/// | blocked, newest block at `top` | true | absent |
+/// | blocked, newest block older than `top` | true | that block's version |
+/// | unblocked, cover at `top` | false | absent |
+/// | unblocked, cover older than `top` | false | the cover |
+/// | unblocked, no cover | false | `null` |
+///
+/// An op reads as: a block at `v`, newest block `v`, whatever its base;
+/// an unblock at `v` made against `b`, cover `b` (`null`: none; absent,
+/// an older device's: `v`, which covers everything up to it, as
+/// last-writer-wins did). An unblock's entry reads the same as its op,
+/// so the two readings differ only for a block with a base. A base newer
+/// than its own version, which only a faulty device sends, counts as that
+/// version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockRegister {
+    top: Version,
+    newest_block: Option<Version>,
+    cover: Option<Version>,
+}
+
+impl BlockRegister {
+    /// The state `entry`, whose op is `block`, contributes, read as
+    /// `reading`.
+    fn of(entry: &VersionedEntry, block: &Block, reading: Reading) -> Self {
+        let top = entry.version();
+        if block.blocked {
+            let newest = match (reading, block.base) {
+                (Reading::Entry, Some(Base::Held(b))) => b.min(top),
+                _ => top,
+            };
+            Self {
+                top,
+                newest_block: Some(newest),
+                cover: None,
+            }
+        } else {
+            let cover = match block.base {
+                None => Some(top),
+                Some(Base::NoEntry) => None,
+                Some(Base::Held(b)) => Some(b.min(top)),
+            };
+            Self {
+                top,
+                newest_block: None,
+                cover,
+            }
+        }
+    }
+
+    fn join(self, other: Self) -> Self {
+        Self {
+            top: self.top.max(other.top),
+            newest_block: self.newest_block.max(other.newest_block),
+            cover: self.cover.max(other.cover),
+        }
+    }
+
+    /// Whether no unblock saw the newest block.
+    fn blocked(&self) -> bool {
+        self.newest_block > self.cover
+    }
+
+    /// The register as an entry for `user` (the table in the type's
+    /// documentation).
+    fn entry(&self, user: String) -> VersionedEntry {
+        let blocked = self.blocked();
+        let base = if blocked {
+            self.newest_block.filter(|b| *b != self.top).map(Base::Held)
+        } else {
+            match self.cover {
+                Some(c) if c == self.top => None,
+                Some(c) => Some(Base::Held(c)),
+                None => Some(Base::NoEntry),
+            }
+        };
+        VersionedEntry {
+            accepted_at: self.top.accepted_at,
+            message_id: self.top.message_id,
+            entry: Op::Block(Block {
+                user,
+                blocked,
+                base,
+            }),
+        }
+    }
+}
+
+/// The block register `old` (the table's entry, if any) joined with
+/// `incoming`, whose op is `block`, read as `reading`, as an entry. Its
+/// user URI is the one the newest version carried; of two at one
+/// version, the greater.
+fn merged_block(
+    old: Option<&VersionedEntry>,
+    incoming: &VersionedEntry,
+    block: &Block,
+    reading: Reading,
+) -> VersionedEntry {
+    let new = BlockRegister::of(incoming, block, reading);
+    let Some((old_entry, Op::Block(old_block))) = old.map(|e| (e, &e.entry)) else {
+        return new.entry(block.user.clone());
+    };
+    let held = BlockRegister::of(old_entry, old_block, Reading::Entry);
+    let user = match incoming.version().cmp(&old_entry.version()) {
+        Ordering::Greater => &block.user,
+        Ordering::Less => &old_block.user,
+        Ordering::Equal => (&block.user).max(&old_block.user),
+    };
+    held.join(new).entry(user.clone())
+}
+
+/// `entry` as the table keeps it: a contact without its base, which only
+/// the merge of its op reads (decision mimid-1wgh.350).
+fn kept_form(mut entry: VersionedEntry) -> VersionedEntry {
+    if let Op::Contact(contact) = &mut entry.entry {
+        contact.base = None;
+    }
+    entry
+}
+
+/// Whether the op `incoming`, of a contact, was made against an older
+/// version than `held`, the entry it replaces: made without seeing it
+/// (decision mimid-1wgh.350). An op without a base, from an older device,
+/// was not.
+fn made_without_seeing(incoming: &VersionedEntry, held: &VersionedEntry) -> bool {
+    match &incoming.entry {
+        Op::Contact(contact) => match contact.base {
+            None => false,
+            Some(Base::NoEntry) => true,
+            Some(Base::Held(base)) => base < held.version(),
+        },
+        _ => false,
+    }
+}
+
+/// A contact entry that replaced another, set by an op made against an
+/// older version than the one it replaced: a rename that did not see the
+/// name it replaces (decision mimid-1wgh.350).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedConcurrently {
+    /// The entry the key held.
+    pub replaced: VersionedEntry,
+    /// The entry that replaced it.
+    pub by: VersionedEntry,
+}
+
 /// What a merge did, for the caller to apply to the store (step 7) and to
 /// count.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,6 +417,9 @@ pub struct Merged {
     pub refused_full: usize,
     /// Tombstones evicted to make room.
     pub evicted: usize,
+    /// Contact entries replaced by an op made without seeing them, in
+    /// the order merged (decision mimid-1wgh.350).
+    pub replaced_concurrently: Vec<ReplacedConcurrently>,
 }
 
 /// The self-state registers of one device (see the module documentation).
@@ -347,7 +553,7 @@ impl SelfStateTable {
                 message_id: version.message_id,
                 entry: last[&key].clone(),
             };
-            self.merge(key, entry, &mut merged);
+            self.merge(key, entry, Reading::Op, &mut merged);
         }
         merged
     }
@@ -358,7 +564,12 @@ impl SelfStateTable {
     pub fn apply_snapshot(&mut self, snapshot: &Snapshot) -> Merged {
         let mut merged = Merged::default();
         for entry in &snapshot.entries {
-            self.merge(Key::of(&entry.entry), entry.clone(), &mut merged);
+            self.merge(
+                Key::of(&entry.entry),
+                entry.clone(),
+                Reading::Entry,
+                &mut merged,
+            );
         }
         merged
     }
@@ -405,15 +616,30 @@ impl SelfStateTable {
         self.raise_watermark(watermark);
     }
 
-    fn merge(&mut self, key: Key, entry: VersionedEntry, merged: &mut Merged) {
-        if let Some(old) = self.entries.get(&key) {
-            if beats(&entry, old) {
-                self.remove(&key);
-                self.insert(key, entry.clone());
-                merged.applied.push(entry);
-            } else {
+    fn merge(&mut self, key: Key, incoming: VersionedEntry, reading: Reading, merged: &mut Merged) {
+        let old = self.entries.get(&key);
+        let entry = match &incoming.entry {
+            Op::Block(block) => merged_block(old, &incoming, block, reading),
+            _ => kept_form(incoming.clone()),
+        };
+        if let Some(old) = old {
+            let wins = match &entry.entry {
+                Op::Block(_) => entry != *old,
+                _ => beats(&entry, old),
+            };
+            if !wins {
                 merged.stale += 1;
+                return;
             }
+            if reading == Reading::Op && made_without_seeing(&incoming, old) {
+                merged.replaced_concurrently.push(ReplacedConcurrently {
+                    replaced: old.clone(),
+                    by: entry.clone(),
+                });
+            }
+            self.remove(&key);
+            self.insert(key, entry.clone());
+            merged.applied.push(entry);
             return;
         }
         if key.holds_tombstones() && self.watermark.is_some_and(|w| entry.version() <= w) {

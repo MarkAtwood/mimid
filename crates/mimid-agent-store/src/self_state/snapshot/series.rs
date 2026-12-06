@@ -18,8 +18,9 @@
 //!   watermark marks its last message (decision mimid-1wgh.241), and no
 //!   message says how many follow. So the series is judged after each of
 //!   its messages, on what it has carried so far: it cancels once that
-//!   union holds every entry of this device's table, at the version held
-//!   here, and a watermark at least this device's. Every message of a
+//!   union holds every entry of this device's table, as held here (its
+//!   version, and for a block register the base that decides it;
+//!   decision mimid-1wgh.350), and a watermark at least this device's. Every message of a
 //!   series came after the last Commit, so the new leaf has had each one;
 //!   the messages still to come could only add entries this device does
 //!   not hold, which its own snapshot would not carry either.
@@ -52,8 +53,8 @@ pub(crate) struct SnapshotSeries {
 struct Series {
     /// The greatest key in it; the next message starts after it.
     last: Key,
-    /// Each entry it carried, by key, at the version it carried.
-    versions: BTreeMap<Key, Version>,
+    /// Each entry it carried, by key, as it carried it.
+    entries: BTreeMap<Key, VersionedEntry>,
     /// The watermark it carried, if any.
     watermark: Option<Version>,
 }
@@ -68,8 +69,8 @@ impl SnapshotSeries {
     /// `entries` as received, of which those `kept` are merged here (the
     /// rest, read entries while reads are not shared, are not), and its
     /// `watermark`. Then returns whether the sender's series so far holds
-    /// `table`, which has merged this message: every entry, at the
-    /// version held here, and a watermark at least `table`'s. A series
+    /// `table`, which has merged this message: every entry as held here,
+    /// and a watermark at least `table`'s. A series
     /// that does is ended, so the next message from that sender starts
     /// another.
     pub(crate) fn add(
@@ -92,7 +93,7 @@ impl SnapshotSeries {
                 id.clone(),
                 Series {
                     last: last.clone(),
-                    versions: BTreeMap::new(),
+                    entries: BTreeMap::new(),
                     watermark: None,
                 },
             );
@@ -103,20 +104,20 @@ impl SnapshotSeries {
         series.last = last.clone();
         for (key, entry) in keys.into_iter().zip(entries) {
             if kept(&entry.entry) {
-                series.versions.insert(key, entry.version());
+                series.entries.insert(key, entry.clone());
             }
         }
         if watermark.is_some() {
             series.watermark = series.watermark.max(watermark);
         }
-        if series.versions.len() > MAX_SELF_STATE_ENTRIES {
+        if series.entries.len() > MAX_SELF_STATE_ENTRIES {
             self.series.remove(&id);
             return false;
         }
         let holds = series.watermark >= table.watermark()
             && table
                 .entries()
-                .all(|(key, held)| series.versions.get(key) == Some(&held.version()));
+                .all(|(key, held)| series.entries.get(key) == Some(held));
         if holds {
             self.series.remove(&id);
         }
@@ -139,6 +140,7 @@ mod tests {
             entry: Op::Block(Block {
                 user: format!("mimi://a.example/u/{n:05}"),
                 blocked: true,
+                base: None,
             }),
         }
     }

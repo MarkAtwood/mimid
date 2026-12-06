@@ -608,8 +608,11 @@ async fn a_forget_holds_against_the_adds_echo() {
 /// Entries from another device, older than A's queued ops for the same
 /// keys, are merged and not applied, for a name and for a block alike:
 /// A's rename is not undone by an older name, and A's unblock is not
-/// undone by an older block (decision mimid-1wgh.258 held only
-/// unblocks). Once A's own ops come back, record and register agree.
+/// undone by an older block while it is on its way (decision
+/// mimid-1wgh.258 held only unblocks). Once A's own ops come back, record
+/// and register agree: on A's name, which is newer, and on the other
+/// device's block, which A's unblock was made without seeing and so does
+/// not lift (decision mimid-1wgh.350).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
     let dir = tempfile::tempdir().unwrap();
@@ -650,10 +653,12 @@ async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
                 user: CAROL.into(),
                 present: true,
                 name: Some("Theirs".into()),
+                base: None,
             }),
             Op::Block(Block {
                 user: CAROL.into(),
                 blocked: true,
+                base: None,
             }),
         ],
     );
@@ -665,8 +670,9 @@ async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
         if shown != Some(Some("Mine".into())) {
             return Err(format!("carol shows {shown:?}"));
         }
-        if a.state().is_blocked(CAROL) {
-            return Err("carol is blocked again".into());
+        let pending = a.state().op_pending(&Key::Block(CAROL.into()));
+        if pending && a.state().is_blocked(CAROL) {
+            return Err("carol is blocked before A's unblock came back".into());
         }
         Ok(())
     };
@@ -676,11 +682,13 @@ async fn an_older_entry_from_another_device_waits_for_this_devices_op() {
         "A's rename and unblock of carol echoed",
         |a| {
             contact_register(a, CAROL) == Some((true, Some("Mine".into())))
-                && block_register(a, CAROL) == Some(false)
+                && !a.state().op_pending(&Key::Block(CAROL.into()))
         },
         mine,
     )
     .await;
+    assert_eq!(block_register(&a, CAROL), Some(true), "the block wins");
+    assert!(a.state().is_blocked(CAROL), "and the record agrees");
 }
 
 // Bug mimid-pdcx: the queue is coalesced per sync round. Each key's

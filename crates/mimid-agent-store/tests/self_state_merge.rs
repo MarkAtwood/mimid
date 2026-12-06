@@ -31,6 +31,7 @@ fn block(user: &str, blocked: bool) -> Op {
     Op::Block(Block {
         user: user.to_owned(),
         blocked,
+        base: None,
     })
 }
 
@@ -59,6 +60,7 @@ fn small_table() -> SelfStateTable {
                 user: BOB.to_owned(),
                 present: true,
                 name: Some("Bob \u{202e}".to_owned()),
+                base: None,
             }),
             Op::Read(Read {
                 room: "mimi://a.example/r/team".to_owned(),
@@ -93,6 +95,7 @@ fn the_table_reads_back_as_written() {
             user: BOB.to_owned(),
             present: false,
             name: None,
+            base: None,
         })],
     );
     assert_eq!(db.save_self_state(&mut table).unwrap(), 1);

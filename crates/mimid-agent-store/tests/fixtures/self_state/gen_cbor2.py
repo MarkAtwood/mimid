@@ -67,6 +67,30 @@ FIXTURES = {
             ],
         ],
     ],
+    # Decision mimid-1wgh.350: ops and a snapshot entry with a base.
+    "ops-base": [
+        1,
+        [
+            0,
+            [
+                [0, BOB, False, [1764806405000, message_id(0x55)]],
+                [1, EVE, True, "Eve", None],
+            ],
+        ],
+    ],
+    "snapshot-base": [
+        1,
+        [
+            1,
+            [
+                [
+                    1764806500000,
+                    message_id(0x66),
+                    [0, BOB, True, [1764806405000, message_id(0x55)]],
+                ],
+            ],
+        ],
+    ],
     "snapshot-watermark": [
         1,
         [

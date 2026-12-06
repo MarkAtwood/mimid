@@ -31,8 +31,19 @@
 //! `*_here` halves of the same actions ([`crate::self_state::apply`]),
 //! which queue nothing, so nothing received is sent back.
 //!
+//! Each Block and Contact op carries its `base`, the version the
+//! self-state table held for its key when the user made the change
+//! ([`with_base`]; decision mimid-1wgh.350), fixed then: a queued op
+//! sent after other devices' ops were merged still says what the user
+//! had seen.
+//!
 //! # Limitations
 //!
+//! - An op made while this device's earlier op for the same key is sent
+//!   and not yet back goes without a base, and is merged as
+//!   last-writer-wins merges it: concurrent ops from other devices that
+//!   the hub stamped between the two do not win over it
+//!   ([`with_base`]; decision mimid-1wgh.350).
 //! - A read op ([`read_op`], built by [`Store::set_read_position`]) is
 //!   not queued at once: with `[self_room] share_reads` it is held and
 //!   sent with the others after `READ_SYNC_DELAY` (or the cap,
@@ -59,8 +70,8 @@ use mimi_content::{Disposition, Extensions, MimiContent, NestedPart, Part};
 use mimid_agent_core::{Agent, AgentError};
 use serde::{Deserialize, Serialize};
 
-use super::codec::{MAX_OPS_PER_MESSAGE, Op, Read, SELF_STATE_MEDIA_TYPE, SelfState};
-use super::merge::Key;
+use super::codec::{Base, MAX_OPS_PER_MESSAGE, Op, Read, SELF_STATE_MEDIA_TYPE, SelfState};
+use super::merge::{Key, SelfStateTable};
 use crate::record::ReadPosition;
 use crate::state::State;
 use crate::store::Store;
@@ -101,6 +112,35 @@ pub fn read_op(state: &State, position: &ReadPosition, read_at: u64) -> Option<R
         message_id: mimi_content::MessageId(named.2.0),
         read_at,
     })
+}
+
+/// `op`, a change the user makes now, with its `base`: the version
+/// `table` holds for its key, or `null` if it holds none (§5.2; INVENTED,
+/// NOT FROM SPEC: decision mimid-1wgh.350). A read op takes none: its
+/// register keeps a maximum, which cannot conflict.
+///
+/// `in_flight`: this device has an op for the key sent and not yet back
+/// from the self room ([`crate::State::unechoed_ops`]). The table does
+/// not hold that op's version yet, and a base from the table would make
+/// the new op concurrent with this device's own earlier one, so that an
+/// unblock right after a block would not lift it. The op then goes
+/// without a base, which the merge reads as last-writer-wins does.
+#[must_use]
+pub fn with_base(mut op: Op, table: &SelfStateTable, in_flight: bool) -> Op {
+    let base = if in_flight {
+        None
+    } else {
+        Some(match table.get(&Key::of(&op)) {
+            Some(held) => Base::Held(held.version()),
+            None => Base::NoEntry,
+        })
+    };
+    match &mut op {
+        Op::Block(block) => block.base = base,
+        Op::Contact(contact) => contact.base = base,
+        Op::Read(_) | Op::Unknown(_) => {}
+    }
+    op
 }
 
 /// `ops` as encoded `Ops` messages, in order, each at most
@@ -238,6 +278,7 @@ impl Store {
         if !self.self_room_live() {
             return;
         }
+        let op = self.with_base(op);
         let body = match SelfState::Ops(vec![op]).encode() {
             Ok(body) => body,
             Err(error) => {
@@ -255,6 +296,15 @@ impl Store {
             migration: false,
         });
         self.want_sync();
+    }
+
+    /// `op` with its `base` ([`with_base`]), from the self-state table and
+    /// this device's ops not yet back.
+    fn with_base(&self, op: Op) -> Op {
+        let in_flight = Key::of(&op)
+            .name()
+            .is_some_and(|name| self.state().unechoed_ops.contains_key(&name));
+        with_base(op, &self.self_state(), in_flight)
     }
 
     /// What [`Store::set_read_position`] does with its read op: holds it
@@ -505,6 +555,7 @@ mod tests {
         Op::Block(Block {
             user: user.to_owned(),
             blocked,
+            base: None,
         })
     }
 
@@ -513,6 +564,7 @@ mod tests {
             user: user.to_owned(),
             present: true,
             name: Some(name.to_owned()),
+            base: None,
         })
     }
 

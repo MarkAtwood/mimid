@@ -2291,6 +2291,7 @@ impl Store {
             user: person.user.clone(),
             present: true,
             name: person.display_name.clone(),
+            base: None,
         }));
         person
     }
@@ -2339,6 +2340,7 @@ impl Store {
                 user,
                 present: true,
                 name: display_name,
+                base: None,
             }));
         }
         true
@@ -2376,7 +2378,11 @@ impl Store {
             return false;
         };
         if changed {
-            self.queue_self_state(Op::Block(Block { user, blocked }));
+            self.queue_self_state(Op::Block(Block {
+                user,
+                blocked,
+                base: None,
+            }));
         }
         true
     }
@@ -2414,6 +2420,7 @@ impl Store {
             user: person.user.clone(),
             present: false,
             name: None,
+            base: None,
         }));
         Some(person)
     }

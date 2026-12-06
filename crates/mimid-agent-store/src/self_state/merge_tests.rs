@@ -4,7 +4,7 @@
 use mimi_content::MessageId;
 
 use super::*;
-use crate::self_state::codec::{Block, Contact, Read, SelfState, UnknownOp};
+use crate::self_state::codec::{Base, Block, Contact, Read, SelfState, UnknownOp};
 
 /// A fixed-seed xorshift64.
 struct Rng(u64);
@@ -45,7 +45,18 @@ fn block(user: &str, blocked: bool) -> Op {
     Op::Block(Block {
         user: user.to_owned(),
         blocked,
+        base: None,
     })
+}
+
+/// `op`, a block or contact, with `base`.
+fn based(mut op: Op, base: Option<Base>) -> Op {
+    match &mut op {
+        Op::Block(b) => b.base = base,
+        Op::Contact(c) => c.base = base,
+        _ => unreachable!("only blocks and contacts carry a base"),
+    }
+    op
 }
 
 fn contact(user: &str, name: Option<&str>) -> Op {
@@ -53,6 +64,7 @@ fn contact(user: &str, name: Option<&str>) -> Op {
         user: user.to_owned(),
         present: name.is_some(),
         name: name.map(str::to_owned),
+        base: None,
     })
 }
 
@@ -105,13 +117,27 @@ const USERS: [&str; 3] = [
 ];
 const ROOMS: [&str; 2] = ["mimi://a.example/r/one", "mimi://b.example/r/two"];
 
+/// A base an op may carry: absent (an older device's), `null`, or one
+/// of few versions, so that equal and crossing ones occur (decision
+/// mimid-1wgh.350).
+fn random_base(rng: &mut Rng) -> Option<Base> {
+    match rng.below(4) {
+        0 => None,
+        1 => Some(Base::NoEntry),
+        _ => Some(Base::Held(v(rng.below(8), rng.below(3) as u8))),
+    }
+}
+
 fn random_op(rng: &mut Rng) -> Op {
     let user = USERS[rng.below(3) as usize];
     let room = ROOMS[rng.below(2) as usize];
     match rng.below(6) {
-        0 => block(user, rng.below(2) == 0),
-        1 => contact(user, None),
-        2 => contact(user, Some(["Al", "Bo", "Cy"][rng.below(3) as usize])),
+        0 => based(block(user, rng.below(2) == 0), random_base(rng)),
+        1 => based(contact(user, None), random_base(rng)),
+        2 => based(
+            contact(user, Some(["Al", "Bo", "Cy"][rng.below(3) as usize])),
+            random_base(rng),
+        ),
         // Few positions and read times, so equal ones occur.
         3 | 4 => read(room, rng.below(4), rng.below(3) as u8, 100 + rng.below(3)),
         _ => unknown(3 + rng.below(2) as u8, rng.below(2) as u8),
@@ -554,4 +580,370 @@ fn one_version_with_two_values_converges() {
         let _ = b_then_a.apply_snapshot(&a);
         assert_eq!(state(&a_then_b), state(&b_then_a), "{a:?} {b:?}");
     }
+}
+
+// Decision mimid-1wgh.350: each op carries the version it was made
+// against; a block wins over every unblock concurrent with it, and a
+// rename that did not see the name it replaces is reported.
+
+const X: &str = "mimi://b.example/u/x";
+
+fn held(version: Version) -> Option<Base> {
+    Some(Base::Held(version))
+}
+
+fn ops(version: Version, op: Op) -> Delivery {
+    Delivery::Ops(version, vec![op])
+}
+
+/// The snapshot a device sends after merging `seen`, in that order, as
+/// one message.
+fn snapshot_after(seen: &[&Delivery]) -> Delivery {
+    let mut sender = SelfStateTable::new();
+    for d in seen {
+        let _ = deliver(&mut sender, d);
+    }
+    Delivery::Snapshot(snapshot(sender.entries().map(|(_, e)| e.clone()).collect()))
+}
+
+/// Calls `visit` with every permutation of `items`.
+fn permute(items: &mut [usize], k: usize, visit: &mut impl FnMut(&[usize])) {
+    if k == items.len() {
+        visit(items);
+        return;
+    }
+    for i in k..items.len() {
+        items.swap(k, i);
+        permute(items, k + 1, visit);
+        items.swap(k, i);
+    }
+}
+
+/// Merges `deliveries` in every order there is, checks that each ends in
+/// the same table, and returns that table.
+fn every_order_agrees(deliveries: &[Delivery]) -> SelfStateTable {
+    let mut reference: Option<SelfStateTable> = None;
+    let mut order: Vec<usize> = (0..deliveries.len()).collect();
+    let mut orders = 0usize;
+    permute(&mut order, 0, &mut |order| {
+        let mut table = SelfStateTable::new();
+        for &i in order {
+            let _ = deliver(&mut table, &deliveries[i]);
+        }
+        match &reference {
+            None => reference = Some(table),
+            Some(r) => assert_eq!(state(&table), state(r), "order {order:?}"),
+        }
+        orders += 1;
+    });
+    assert_eq!(orders, (1..=deliveries.len()).product::<usize>());
+    reference.expect("at least one order")
+}
+
+/// Whether `table` holds `user` blocked.
+fn blocked(table: &SelfStateTable, user: &str) -> bool {
+    match table.get(&Key::of(&block(user, true))).map(|e| &e.entry) {
+        Some(Op::Block(b)) => b.blocked,
+        _ => false,
+    }
+}
+
+/// The decision's case. A block from 07:00 both devices saw; the phone
+/// goes offline and at 09:30 unblocks, against 07:00, queued; the laptop
+/// unblocks at 09:45 and blocks again at 10:00; the phone comes back at
+/// 11:00 and the hub stamps its unblock then. The phone's unblock saw
+/// neither of the laptop's changes, so the 10:00 block wins. Snapshots
+/// of the laptop's table before the phone's op, and of a third device's
+/// after it, arrive in every order too.
+#[test]
+fn an_offline_unblock_arriving_last_loses_to_a_later_block() {
+    let b0700 = ops(v(700, 1), based(block(X, true), Some(Base::NoEntry)));
+    let u0945 = ops(v(945, 2), based(block(X, false), held(v(700, 1))));
+    let b1000 = ops(v(1000, 3), based(block(X, true), held(v(945, 2))));
+    let u1100 = ops(v(1100, 4), based(block(X, false), held(v(700, 1))));
+    let laptop = snapshot_after(&[&b0700, &u0945, &b1000]);
+    let third = snapshot_after(&[&b0700, &u0945, &b1000, &u1100]);
+    let table = every_order_agrees(&[b0700, u0945, b1000, u1100, laptop, third]);
+    assert!(blocked(&table, X), "the 10:00 block holds");
+    // The register's version is the newest op's, the base a new op here
+    // is made against; the block that decides is kept beside it.
+    assert_eq!(
+        table.get(&Key::of(&block(X, true))),
+        Some(&entry(v(1100, 4), based(block(X, true), held(v(1000, 3)))))
+    );
+
+    // Under last-writer-wins, which an op without a base still gets,
+    // the phone's unblock would have won.
+    let mut lww = SelfStateTable::new();
+    for (at, value) in [(700, true), (945, false), (1000, true), (1100, false)] {
+        let _ = lww.apply_ops(v(at, 0), &[block(X, value)]);
+    }
+    assert!(!blocked(&lww, X));
+
+    // Once a device that saw it all unblocks, against 11:00, it is lifted.
+    let mut after = table.clone();
+    let merged = after.apply_ops(v(1200, 5), &[based(block(X, false), held(v(1100, 4)))]);
+    assert_eq!(merged.applied.len(), 1);
+    assert!(!blocked(&after, X));
+}
+
+/// The mirror: a block made without seeing an unblock wins over it,
+/// whichever of the two the hub stamps first.
+#[test]
+fn a_concurrent_block_wins_over_an_unblock_either_way() {
+    let u0600 = ops(v(600, 1), based(block(X, false), Some(Base::NoEntry)));
+    let b0700 = ops(v(700, 2), based(block(X, true), held(v(600, 1))));
+    // The laptop lifts its own block.
+    let u0800 = ops(v(800, 3), based(block(X, false), held(v(700, 2))));
+    // The phone, which saw only 06:00, blocks: stamped after the
+    // laptop's unblock, or before it.
+    for phone in [v(900, 4), v(750, 4)] {
+        let b_phone = ops(phone, based(block(X, true), held(v(600, 1))));
+        let snap = snapshot_after(&[&u0600, &b0700, &u0800]);
+        let table =
+            every_order_agrees(&[u0600.clone(), b0700.clone(), u0800.clone(), b_phone, snap]);
+        assert!(blocked(&table, X), "phone's block at {phone:?}");
+    }
+    // The same unblock made after seeing the phone's block lifts it.
+    let b_phone = ops(v(750, 4), based(block(X, true), held(v(600, 1))));
+    let u_seen = ops(v(800, 3), based(block(X, false), held(v(750, 4))));
+    let table = every_order_agrees(&[u0600, b0700, b_phone, u_seen]);
+    assert!(!blocked(&table, X));
+}
+
+/// A rename made without seeing the name it replaces wins as last
+/// writer, in every order, and is reported once when merged in hub
+/// order; a rename made against the current version, an op without a
+/// base and a snapshot entry are not reported.
+#[test]
+fn a_concurrent_rename_wins_and_is_reported() {
+    let c0700 = ops(
+        v(700, 1),
+        based(contact(X, Some("Bob")), Some(Base::NoEntry)),
+    );
+    let c0800 = ops(v(800, 2), based(contact(X, Some("Bobby")), held(v(700, 1))));
+    let c0900 = ops(
+        v(900, 3),
+        based(contact(X, Some("Robert")), held(v(700, 1))),
+    );
+    let snap = snapshot_after(&[&c0700, &c0800]);
+    let table = every_order_agrees(&[c0700.clone(), c0800.clone(), c0900.clone(), snap]);
+    // Kept without its base: a contact's base matters only to the merge
+    // of its own op.
+    assert_eq!(
+        table.get(&Key::of(&contact(X, None))),
+        Some(&entry(v(900, 3), contact(X, Some("Robert"))))
+    );
+
+    let mut hub_order = SelfStateTable::new();
+    for d in [&c0700, &c0800] {
+        let merged = deliver(&mut hub_order, d);
+        assert!(merged.replaced_concurrently.is_empty());
+    }
+    let merged = deliver(&mut hub_order, &c0900);
+    assert_eq!(
+        merged.replaced_concurrently,
+        [ReplacedConcurrently {
+            replaced: entry(v(800, 2), contact(X, Some("Bobby"))),
+            by: entry(v(900, 3), contact(X, Some("Robert"))),
+        }]
+    );
+    // Again: stale, nothing reported.
+    let merged = deliver(&mut hub_order, &c0900);
+    assert!(merged.replaced_concurrently.is_empty() && merged.applied.is_empty());
+    // Made against the current version: a plain rename.
+    let sequential = ops(v(1000, 4), based(contact(X, Some("Rob")), held(v(900, 3))));
+    assert!(
+        deliver(&mut hub_order, &sequential)
+            .replaced_concurrently
+            .is_empty()
+    );
+    // From an older device, no base: as last-writer-wins, unreported.
+    let legacy = ops(v(1100, 5), contact(X, Some("Bert")));
+    assert!(
+        deliver(&mut hub_order, &legacy)
+            .replaced_concurrently
+            .is_empty()
+    );
+    // A snapshot entry carries no op's base: unreported.
+    let mut from_snapshot = SelfStateTable::new();
+    let _ = deliver(&mut from_snapshot, &c0800);
+    let late = Delivery::Snapshot(snapshot(vec![entry(v(900, 3), contact(X, Some("Robert")))]));
+    let merged = deliver(&mut from_snapshot, &late);
+    assert_eq!(merged.applied.len(), 1);
+    assert!(merged.replaced_concurrently.is_empty());
+}
+
+/// Ops each made against the version current when it was made, applied
+/// in hub order, end as last-writer-wins by version would: the last op of
+/// each key wins, and none is reported. So do the same ops without a
+/// base, from older devices.
+#[test]
+fn sequential_and_baseless_ops_are_last_writer_wins() {
+    let mut rng = Rng(0x5eed_0f5e_9000_0001);
+    for case in 0..500 {
+        let mut sequential = SelfStateTable::new();
+        let mut baseless = SelfStateTable::new();
+        let mut last: BTreeMap<Key, Op> = BTreeMap::new();
+        let mut deliveries = Vec::new();
+        for step in 0..1 + rng.below(10) {
+            let user = USERS[rng.below(3) as usize];
+            let op = match rng.below(3) {
+                0 => block(user, rng.below(2) == 0),
+                1 => contact(user, None),
+                _ => contact(user, Some(["Al", "Bo"][rng.below(2) as usize])),
+            };
+            let key = Key::of(&op);
+            let base = Some(match sequential.get(&key) {
+                Some(e) => Base::Held(e.version()),
+                None => Base::NoEntry,
+            });
+            let version = v(10 * step, rng.below(4) as u8);
+            let made = based(op.clone(), base);
+            let merged = sequential.apply_ops(version, std::slice::from_ref(&made));
+            assert!(merged.replaced_concurrently.is_empty(), "case {case}");
+            let _ = baseless.apply_ops(version, std::slice::from_ref(&op));
+            deliveries.push(Delivery::Ops(version, vec![made]));
+            last.insert(key, op);
+        }
+        let value = |op: &Op| match op {
+            Op::Block(b) => (Some(b.blocked), None),
+            Op::Contact(c) => (None, Some((c.present, c.name.clone()))),
+            _ => unreachable!(),
+        };
+        for (key, op) in &last {
+            assert_eq!(
+                value(&sequential.get(key).unwrap().entry),
+                value(op),
+                "case {case}"
+            );
+            assert_eq!(
+                value(&baseless.get(key).unwrap().entry),
+                value(op),
+                "case {case}"
+            );
+        }
+        // And in the reverse order.
+        let mut reversed = SelfStateTable::new();
+        for d in deliveries.iter().rev() {
+            let _ = deliver(&mut reversed, d);
+        }
+        assert_eq!(state(&reversed), state(&sequential), "case {case}");
+    }
+}
+
+/// Ops without a base keep today's behaviour beside ones with: a
+/// baseless unblock covers every block before it, and a baseless block
+/// is a block.
+#[test]
+fn an_op_without_a_base_is_made_against_everything_before_it() {
+    let b1000 = ops(v(1000, 3), based(block(X, true), held(v(945, 2))));
+    let legacy_unblock = ops(v(1100, 4), block(X, false));
+    let table = every_order_agrees(&[b1000.clone(), legacy_unblock]);
+    assert!(!blocked(&table, X));
+    let based_unblock = ops(v(1100, 4), based(block(X, false), held(v(945, 2))));
+    let legacy_block = ops(v(1200, 5), block(X, true));
+    let table = every_order_agrees(&[b1000, based_unblock, legacy_block]);
+    assert!(blocked(&table, X));
+}
+
+/// The rule over the set, written out directly: blocked if and only if
+/// some block is newer than every unblock's base (an absent base being
+/// the unblock's own version, `null` none). Random block histories,
+/// merged in random orders with snapshots of random subsets among them,
+/// agree with it and with one another.
+#[test]
+fn the_block_register_is_the_rule_over_the_set() {
+    let mut rng = Rng(0x0bad_cafe_1234_5678);
+    for case in 0..3000 {
+        let mut made: Vec<(Version, Op)> = Vec::new();
+        for _ in 0..1 + rng.below(6) {
+            let version = Version {
+                accepted_at: rng.below(10),
+                message_id: rng.id(),
+            };
+            let base = match rng.below(4) {
+                0 => None,
+                1 => Some(Base::NoEntry),
+                _ => held(v(rng.below(10), rng.below(3) as u8)),
+            };
+            made.push((version, based(block(X, rng.below(2) == 0), base)));
+        }
+        let cover = |version: &Version, op: &Op| match op {
+            Op::Block(b) if !b.blocked => match b.base {
+                None => Some(*version),
+                Some(Base::NoEntry) => None,
+                Some(Base::Held(base)) => Some(base.min(*version)),
+            },
+            _ => None,
+        };
+        let oracle = made.iter().any(|(kv, k)| {
+            matches!(k, Op::Block(b) if b.blocked)
+                && made.iter().all(|(uv, u)| cover(uv, u) < Some(*kv))
+        });
+        let mut deliveries: Vec<Delivery> = made
+            .iter()
+            .map(|(version, op)| Delivery::Ops(*version, vec![op.clone()]))
+            .collect();
+        for _ in 0..rng.below(3) {
+            let seen: Vec<&Delivery> = deliveries.iter().filter(|_| rng.below(2) == 0).collect();
+            if !seen.is_empty() {
+                let snap = snapshot_after(&seen);
+                deliveries.push(snap);
+            }
+        }
+        let top = made.iter().map(|(version, _)| *version).max();
+        let mut reference: Option<SelfStateTable> = None;
+        for _ in 0..4 {
+            for i in (1..deliveries.len()).rev() {
+                deliveries.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            let mut table = SelfStateTable::new();
+            for d in &deliveries {
+                let _ = deliver(&mut table, d);
+            }
+            assert_eq!(blocked(&table, X), oracle, "case {case}: {made:?}");
+            assert_eq!(
+                table
+                    .get(&Key::of(&block(X, true)))
+                    .map(VersionedEntry::version),
+                top,
+                "case {case}"
+            );
+            match &reference {
+                None => reference = Some(table),
+                Some(r) => assert_eq!(state(&table), state(r), "case {case}"),
+            }
+        }
+    }
+}
+
+/// A snapshot entry of a block register whose deciding block is older
+/// than its version goes through the codec unchanged, and a device that
+/// takes it decides as the sender does, then and after.
+#[test]
+fn a_block_register_survives_a_snapshot_round_trip() {
+    let b1000 = ops(v(1000, 3), based(block(X, true), held(v(945, 2))));
+    let u1100 = ops(v(1100, 4), based(block(X, false), held(v(700, 1))));
+    let Delivery::Snapshot(sent) = snapshot_after(&[&b1000, &u1100]) else {
+        unreachable!()
+    };
+    let encoded = SelfState::Snapshot(sent.clone()).encode().unwrap();
+    let Ok(SelfState::Snapshot(back)) = SelfState::decode(&encoded) else {
+        panic!("decodes");
+    };
+    assert_eq!(back, sent);
+    let mut receiver = SelfStateTable::new();
+    let _ = receiver.apply_snapshot(&back);
+    let mut sender = SelfStateTable::new();
+    let _ = deliver(&mut sender, &b1000);
+    let _ = deliver(&mut sender, &u1100);
+    assert!(blocked(&receiver, X));
+    assert_eq!(state(&receiver), state(&sender));
+    // An unblock made against 10:00 lifts it on both.
+    let lift = [based(block(X, false), held(v(1000, 3)))];
+    let _ = sender.apply_ops(v(1200, 5), &lift);
+    let _ = receiver.apply_ops(v(1200, 5), &lift);
+    assert!(!blocked(&sender, X));
+    assert_eq!(state(&receiver), state(&sender));
 }

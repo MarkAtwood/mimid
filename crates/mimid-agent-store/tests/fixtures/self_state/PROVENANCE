@@ -2,10 +2,13 @@
 #
 # Source: the CDDL of docs/design/self-room.md §6.2 (decision
 # mimid-1wgh.231), with the snapshot's optional watermark of decision
-# mimid-1wgh.241. Nothing here was produced by the code under test
-# (crates/mimid-agent-store/src/self_state/codec.rs).
+# mimid-1wgh.241, and the ops' optional base of decision mimid-1wgh.350
+# (ops-base, snapshot-base, added 2026-12-05 by bead mimid-esdx; the
+# other files regenerated then byte for byte). Nothing here was produced
+# by the code under test (crates/mimid-agent-store/src/self_state/codec.rs).
 #
-# *.hex: hand-encoded on 2026-12-03, byte by byte from the diagnostic
+# *.hex: hand-encoded on 2026-12-03 (ops-base and snapshot-base on
+# 2026-12-05), byte by byte from the diagnostic
 # notation at the top of each file, with a comment on each line. Format:
 # hex digits, whitespace ignored, ';' starts a comment. The hex of the
 # URI and name strings and of the integers above 2^32 was taken from
@@ -25,7 +28,7 @@
 # below with its SHA-256.
 #
 # SHA-256                                                           file
-149bfe418f51de424cd00672d49ab91ebe6904957d81378e01e5b28ebf484124  gen_cbor2.py
+da8815c26a300103d6acfce5c62be0704521b367bed08ed884b326d83a34593f  gen_cbor2.py
 98803813a09e068d800678b4d6513b2df55f9d6091c8b4d138203144dc1215f5  ops-block.hex
 cd79d538de88dead4a2d300ba5a42fec35d189344f4866ef8067abffd3b49bea  ops-block.cbor
 11f0c77461ebd85871093c05d939c28522ab5bcd7671fde06606e0aa4fe8ca3b  ops-contact.hex
@@ -36,5 +39,9 @@ d5e8892cf1cd2370d773fad7a3994699528bda25a424deb0e1762af6dcd95538  ops-unknown.he
 aab337e4316732f859d388758b809e3a59b3a00b6be27b3f800bf72785aee612  ops-unknown.cbor
 780c2b7feb830c80a01916fe038d6fb5c9120d9b09f45c0da01d69f2fa81b5fa  snapshot.hex
 e9982072c322fbb3b0f3b4f8327ac3c43e2ddfca737bc084100c4b06745d82e4  snapshot.cbor
+7c71633e840c38cd07911124c9aab2fd2b6fb49f5b54d59823aa6d4a85dd4a56  ops-base.hex
+fa6b20672b021b5fec7c14552f58568e1cbed8297dd7eb801a6229515a4438f3  ops-base.cbor
+d4012eed46ae822a4bcfdb4d482cdd60fbc62dea1906d4be8ee5275f85db3a2a  snapshot-base.hex
+edcfd386a67b5f94be67bbead279a82bc2caef12e6a03fbff986c9dd1f50210a  snapshot-base.cbor
 8a5d885be1d53c411e54aa4ebb18edefa2e3941db8f22e0afaebbc2e3dcab937  snapshot-watermark.hex
 4162513f30b7101de6d5c5b77f9a6bc79ccfbb8ddabe4ecf1ac1ab4d59eb1d71  snapshot-watermark.cbor

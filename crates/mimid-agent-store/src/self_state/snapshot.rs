@@ -592,6 +592,7 @@ mod tests {
             entry: Op::Block(Block {
                 user: format!("mimi://a.example/u/{n:05}"),
                 blocked: true,
+                base: None,
             }),
         }
     }
