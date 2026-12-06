@@ -508,6 +508,36 @@ async fn what_the_socket_does_not_carry_is_answered() {
         "{lines:#?}"
     );
 
+    // `msgid` runs at the agent, which holds the records (bead
+    // mimid-1wgh.138.3), by the raw verb as by the nick; the room comes
+    // back as its URI, the agent having no channel for it.
+    irc.send("PRIVMSG #calls :find me again").await;
+    let echo = irc
+        .until("the echo", |m| {
+            m.command == "PRIVMSG" && m.text() == "find me again"
+        })
+        .await;
+    let msgid = echo.tags["msgid"].clone();
+    for asked in [
+        format!("MIMID msgid {msgid}"),
+        format!("PRIVMSG *mimid :msgid {msgid}"),
+    ] {
+        irc.send(&asked).await;
+        let lines = irc.sync().await;
+        let said: Vec<&str> = lines
+            .iter()
+            .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+            .map(Msg::text)
+            .collect();
+        assert!(
+            said.len() == 4
+                && said[0].starts_with(&format!("msgid {msgid} is message "))
+                && said[1].starts_with("  room: mimi://a.example/r/")
+                && said[2] == format!("  from: {ALICE}"),
+            "{asked}: {said:#?}"
+        );
+    }
+
     drop(irc);
     remote.stop().await;
     alice.stop().await;

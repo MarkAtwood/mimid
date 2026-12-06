@@ -89,6 +89,14 @@ fn commands_parse_as_the_irc_service_read_them() {
     );
     assert_eq!(parse("tailnet deny n1", &IRC), Command::TailnetDeny("n1"));
     assert_eq!(parse("frob", &IRC), Command::Unknown("frob".to_owned()));
+    // Bead mimid-1wgh.138.3: either form of a message's id, as typed;
+    // the handler, not the parser, says which form it is.
+    assert_eq!(
+        parse("MSGID 01ARZ3NDEKTSV4RRFFQ69G5FAV", &IRC),
+        Command::Msgid("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    );
+    assert_eq!(parse("msgid x y", &IRC), Command::Msgid("x"));
+    assert_eq!(parse("msgid", &IRC), Command::Usage(MSGID_USAGE.to_owned()));
 }
 
 /// Hostile text (AGENTS.md, "Test hostile input"): at and past the

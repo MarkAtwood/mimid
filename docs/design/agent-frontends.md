@@ -1510,6 +1510,16 @@ From docs/irc-lessons.md "Must do":
   is the MIMI kick, which takes their clients out and leaves them a
   participant: KICK became a removal, so the kick needed a route of its
   own (decision mimid-1wgh.182). `MODE #c +b` bans (The mapping, above).
+  Every command reaches the service three ways, all one handler: `/msg
+  *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
+  ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
+  in the same NOTICEs from the service nick, and none before registration.
+  `msgid <id>` (bead mimid-1wgh.138.3) turns the msgid a client shows, or
+  the hex message ID a trace carries, back into the message: both ids,
+  its room, its sender and when the hub accepted it, from the records
+  only; for a message expired or deleted here it says what the msgid
+  itself holds (the acceptance time and octets 1 to 10 of the ID) and no
+  more.
 
 #### Which class each Modern verb is in
 

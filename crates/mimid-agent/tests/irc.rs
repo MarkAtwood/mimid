@@ -2796,6 +2796,81 @@ async fn the_service_answers_the_nick_and_the_raw_verb() {
     alice.stop().await;
 }
 
+/// Bead mimid-1wgh.138.3: the msgid tag a client was shown turns back
+/// into its message, by every path to the service (the nick, the raw
+/// verb, SQUERY), with the room named by its channel here; and the hex
+/// message ID it answers with turns back into the same message.
+///
+/// Oracles: the tag on the echo the client received, and the channel
+/// and nick this connection uses; the store's own record for the ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn msgid_names_the_message_a_client_was_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), ALICE_NICK, &ALL_CAPS).await;
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send("PRIVMSG #lobby :find me again").await;
+    let echo = a
+        .until("the echo", |m| {
+            m.command == "PRIVMSG" && m.text() == "find me again"
+        })
+        .await;
+    let msgid = echo.tags["msgid"].clone();
+    let (id, uri) = {
+        let state = alice.store.state();
+        let record = state
+            .messages
+            .values()
+            .find(|m| m.sender_msg_id == msgid)
+            .expect("the record of the echoed message");
+        (
+            record.mimi_id.expect("its message ID"),
+            state.rooms[&record.room].uri.clone(),
+        )
+    };
+    let id: String = id.0.iter().map(|o| format!("{o:02x}")).collect();
+
+    let mut answers = Vec::new();
+    for asked in [
+        format!("PRIVMSG *mimid :msgid {msgid}"),
+        format!("MIMID msgid {msgid}"),
+        format!("SQUERY *mimid :msgid {msgid}"),
+        format!("MIMID msgid {id}"),
+    ] {
+        a.send(&asked).await;
+        let said: Vec<String> = a
+            .sync()
+            .await
+            .iter()
+            .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+            .map(|m| m.text().to_owned())
+            .collect();
+        answers.push(said);
+    }
+    assert_eq!(
+        answers[0][..3],
+        [
+            format!("msgid {msgid} is message {id}"),
+            format!("  room: #lobby {uri}"),
+            format!("  from: {ALICE_NICK} {ALICE}"),
+        ],
+        "{answers:#?}"
+    );
+    assert!(
+        answers[0][3].starts_with("  accepted by the hub: "),
+        "{answers:#?}"
+    );
+    for other in &answers[1..] {
+        assert_eq!(*other, answers[0], "every path answers alike");
+    }
+
+    a.send("MIMID msgid nonsense").await;
+    assert!(service_says(&mut a).await.contains("neither a msgid"));
+    alice.stop().await;
+}
+
 /// Disappearing messages from IRC (docs/design/agent-frontends.md §7.21,
 /// §7.22): `/msg *mimid burn` sends a burn-on-read message, which bob's
 /// daemon deletes once his IRC client got it, alice's copy staying; a

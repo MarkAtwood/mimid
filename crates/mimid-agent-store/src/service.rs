@@ -56,6 +56,7 @@
 //! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) | no |
 //! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | no |
 //! | `report <#channel> <msgid>... [<reason>]` | reports messages to the room's hub as abusive | no |
+//! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -83,6 +84,9 @@
 
 pub mod catalogue;
 pub mod identity;
+pub mod msgid;
+
+pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
 
 use std::sync::Arc;
 
@@ -182,6 +186,10 @@ pub const HELP: &[&str] = &[
     "                a transfer rather than a link; local to this host",
     "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
     "                message, to open in a browser; it expires",
+    "  msgid <id>    the message a msgid your client shows, or a message ID",
+    "                (64 hex digits) from a trace, names: both ids, its room,",
+    "                sender and when the hub accepted it; a message expired or",
+    "                deleted here is not kept, so only what the msgid holds is said",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -221,6 +229,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "join",
         "forget-room",
         "access",
+        "msgid",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -449,6 +458,9 @@ pub enum Command<'a> {
         /// `open` true, `invite` false.
         open_join: Option<bool>,
     },
+    /// `msgid <id>`: the message a msgid or a message ID names ([`msgid`];
+    /// bead mimid-1wgh.138.3). The id as typed.
+    Msgid(&'a str),
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -640,6 +652,8 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             None => Command::Usage(ACCESS_USAGE.to_owned()),
         },
         ("access", None) => Command::Usage(ACCESS_USAGE.to_owned()),
+        ("msgid", Some(id)) => Command::Msgid(id),
+        ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
         _ => Command::Unknown(command),
     }
 }
@@ -973,6 +987,7 @@ pub async fn run<'a, C: Caller + Send>(
             discoverable,
             open_join,
         } => catalogue::access(caller, room, discoverable, open_join).await,
+        Command::Msgid(id) => msgid::msgid(caller, id),
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(
