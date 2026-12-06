@@ -702,7 +702,7 @@ fn update_request_extensions_follow_the_bundle() {
     assert_eq!(request.encode(WireProfile::Draft07, &none).unwrap(), wire);
     assert_eq!(
         UpdateRequest::decode(WireProfile::Draft07, &wire).unwrap(),
-        (request.clone(), none.clone())
+        (request.clone(), none.clone().into())
     );
     // The #190 profile: the bundle, then the dictionary.
     let with = cat(&[&wire, EXT_WIRE]);
@@ -712,7 +712,7 @@ fn update_request_extensions_follow_the_bundle() {
     );
     assert_eq!(
         UpdateRequest::decode(WireProfile::Extensions190, &with).unwrap(),
-        (request.clone(), ext())
+        (request.clone(), ext().into())
     );
     assert_eq!(
         request.encode(WireProfile::Extensions190, &none).unwrap(),
@@ -741,11 +741,11 @@ fn update_response_extensions_follow_the_error_description() {
     );
     assert_eq!(
         UpdateRoomResponse::decode(WireProfile::Extensions190, &with).unwrap(),
-        (response.clone(), ext())
+        (response.clone(), ext().into())
     );
     assert_eq!(
         UpdateRoomResponse::decode(WireProfile::Draft07, &wire).unwrap(),
-        (response.clone(), none)
+        (response.clone(), none.into())
     );
     assert!(response.encode(WireProfile::Draft07, &ext()).is_err());
     // An unknown component is carried, for the receiver to ignore.
@@ -757,6 +757,6 @@ fn update_response_extensions_follow_the_error_description() {
         UpdateRoomResponse::decode(WireProfile::Extensions190, &bytes)
             .unwrap()
             .1,
-        unknown
+        unknown.into()
     );
 }

@@ -22,7 +22,8 @@ use mimi_mls::wire::{
 use mimi_protocol::tls_codec::{self, Deserialize, Serialize, Size};
 use mimi_protocol::{
     ClientKeyMaterial, Error, IdentifierUri, KeyMaterialClientCode, KeyMaterialRequest,
-    KeyMaterialRequestTbs, KeyMaterialResponse, KeyMaterialUserCode, Protocol, WireProfile,
+    KeyMaterialRequestTbs, KeyMaterialResponse, KeyMaterialUserCode, Protocol, ReceivedExtensions,
+    WireProfile,
 };
 
 const ORACLE: &str = include_str!("fixtures/key_material/key_material_gen.out");
@@ -806,11 +807,11 @@ fn request_extensions_follow_the_signature() {
         with
     );
     let (decoded, got) = KeyMaterialRequest::decode(WireProfile::Extensions190, &with).unwrap();
-    assert_eq!((&decoded, &got), (&request, &ext()));
+    assert_eq!((&decoded, &got), (&request, &ext().into()));
     decoded.verify().unwrap();
     assert_eq!(
         KeyMaterialRequest::decode(WireProfile::Draft07, &plain).unwrap(),
-        (request.clone(), none)
+        (request.clone(), none.into())
     );
 
     // protocol-07 has no field for them; and its decoder sees trailing bytes.
@@ -864,15 +865,16 @@ fn client_extensions_follow_each_client_uri() {
 
     let (decoded, got) = KeyMaterialResponse::decode(WireProfile::Extensions190, &with).unwrap();
     assert_eq!(decoded, response);
-    assert_eq!(got, exts);
+    let received: Vec<ReceivedExtensions> = exts.iter().cloned().map(Into::into).collect();
+    assert_eq!(got, received);
     let (_, divergence, got) =
         KeyMaterialResponse::decode_for_requester_with(WireProfile::Extensions190, &with).unwrap();
-    assert_eq!((divergence, got), (None, exts.to_vec()));
+    assert_eq!((divergence, got), (None, received));
     assert_eq!(
         KeyMaterialResponse::decode(WireProfile::Draft07, &plain)
             .unwrap()
             .1,
-        vec![none.clone(), none]
+        vec![ReceivedExtensions::default(); 2]
     );
 
     // One dictionary per client or none; protocol-07 cannot carry them.

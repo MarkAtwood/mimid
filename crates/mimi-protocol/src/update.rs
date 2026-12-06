@@ -9,7 +9,7 @@ use mimi_mls::wire::{
 use tls_codec::{Deserialize, Serialize, Size, TlsDeserialize, TlsSerialize, TlsSize};
 
 use crate::Utf8String;
-use crate::wire_profile::{WireProfile, exact};
+use crate::wire_profile::{ReceivedExtensions, WireProfile, exact};
 
 fn decoding_error(message: &str) -> tls_codec::Error {
     tls_codec::Error::DecodingError(message.to_owned())
@@ -271,7 +271,8 @@ impl UpdateRequest {
     /// # Errors
     ///
     /// A tls_codec error if the bundle cannot be encoded, or if
-    /// `extensions` is not empty under [`WireProfile::Draft07`].
+    /// `extensions` is not empty under [`WireProfile::Draft07`] or over the caps
+    /// (decision mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -285,13 +286,16 @@ impl UpdateRequest {
     /// Decodes all of `bytes` under `profile`: the request and its
     /// extensions (empty under [`WireProfile::Draft07`]).
     ///
+    /// An extensions dictionary over the caps or malformed inside is
+    /// dropped, not refused (decision mimid-1wgh.353).
+    ///
     /// # Errors
     ///
     /// A tls_codec error for anything malformed, or trailing bytes.
     pub fn decode(
         profile: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Self, AppDataDictionary), tls_codec::Error> {
+    ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         exact(bytes, |reader| {
             let request = Self::tls_deserialize(reader)?;
             Ok((request, profile.read_extensions(reader)?))
@@ -396,7 +400,8 @@ impl UpdateRoomResponse {
     /// # Errors
     ///
     /// A tls_codec error if a field cannot be encoded, or if `extensions`
-    /// is not empty under [`WireProfile::Draft07`].
+    /// is not empty under [`WireProfile::Draft07`] or over the caps
+    /// (decision mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -410,13 +415,16 @@ impl UpdateRoomResponse {
     /// Decodes all of `bytes` under `profile`: the response and its
     /// extensions (empty under [`WireProfile::Draft07`]).
     ///
+    /// An extensions dictionary over the caps or malformed inside is
+    /// dropped, not refused (decision mimid-1wgh.353).
+    ///
     /// # Errors
     ///
     /// A tls_codec error for anything malformed, or trailing bytes.
     pub fn decode(
         profile: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Self, AppDataDictionary), tls_codec::Error> {
+    ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         exact(bytes, |reader| Self::read(reader, profile))
     }
 
@@ -453,7 +461,7 @@ impl UpdateRoomResponse {
     fn read<R: Read>(
         bytes: &mut R,
         profile: WireProfile,
-    ) -> Result<(Self, AppDataDictionary), tls_codec::Error> {
+    ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         let response_code = UpdateResponseCode::tls_deserialize(bytes)?;
         let error_description = Utf8String::tls_deserialize(bytes)?;
         let extensions = profile.read_extensions(bytes)?;

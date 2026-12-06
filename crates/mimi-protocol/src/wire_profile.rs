@@ -1,18 +1,55 @@
 //! Which encoding of the messages the #190 extension points change
-//! (bead mimid-1wgh.55.5).
+//! (bead mimid-1wgh.55.5; decision mimid-1wgh.353).
 //!
-//! The draft change on MarkAtwood/mimi-protocol branch
-//! `extension-points-190` (for mimi-protocol issue 190) adds an
-//! `AppDataDictionary` extension point to `KeyMaterialRequest` (after the
-//! signature, outside its TBS), `ClientKeyMaterial`, `UpdateRequest` and `UpdateRoomResponse`.
-//! That is a wire change, so each of those messages has a
-//! profile-aware encoder and decoder, taking or returning the extensions
-//! beside the message; the `tls_codec` traits stay protocol-07.
+//! INVENTED, NOT FROM SPEC. Draft PR ietf-wg-mimi/mimi-protocol#220 (for
+//! mimi-protocol issue 190, not adopted) adds an `AppDataDictionary`
+//! extension point (mls-extensions-11 §4.6) to four protocol-07 messages:
+//!
+//! | Message | Field | Where |
+//! |---|---|---|
+//! | `KeyMaterialRequest` (§5.2) | `key_material_request_extensions` | after the signature, outside its TBS |
+//! | `ClientKeyMaterial` (§5.2) | `client_key_material_extensions` | after `clientUri` |
+//! | `UpdateRequest` (§5.3) | `update_extensions` | after the bundle |
+//! | `UpdateRoomResponse` (§5.3) | `update_response_extensions` | after `errorDescription` |
+//!
+//! That is a wire change, so each of those messages has a profile-aware
+//! encoder and decoder, taking the extensions beside the message on the
+//! way out and returning them as [`ReceivedExtensions`] on the way in; the
+//! `tls_codec` traits stay protocol-07. Which profile a peer speaks is
+//! the caller's configuration, protocol-07 unless the peer opted in: the
+//! two encodings cannot be told apart from the bytes (decision
+//! mimid-1wgh.353).
+//!
+//! A receiver ignores any component it does not recognize (PR #220), and
+//! the decoder keeps every entry it reads, so unknown entries round-trip
+//! unchanged. A dictionary over [`MAX_EXTENSIONS_LEN`] or
+//! [`MAX_EXTENSION_ENTRIES`], or malformed inside, is dropped without
+//! failing the message that carries it, and [`ReceivedExtensions::dropped`]
+//! says why.
+//!
+//! # Adding an entry
+//!
+//! An entry is a `component_id` from the private-use range
+//! 0x8000–0xFFFF (mls-extensions-11 §7.5) until the WG registers one,
+//! named as a constant in this module and marked INVENTED with its own
+//! decision. The sender puts it in the dictionary it passes to a
+//! message's `encode`; the receiver reads it with
+//! `received.dictionary().get(id)` and ignores the rest.
 
 use std::io::Read;
 
 use mimi_mls::wire::AppDataDictionary;
 use tls_codec::{Deserialize, Serialize};
+
+/// The most bytes of `component_data` one extensions dictionary may carry
+/// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.353). A received
+/// dictionary over it is dropped; an outgoing one is refused.
+pub const MAX_EXTENSIONS_LEN: usize = 4096;
+
+/// The most entries one extensions dictionary may carry (INVENTED, NOT
+/// FROM SPEC; decision mimid-1wgh.353). A received dictionary over it is
+/// dropped; an outgoing one is refused.
+pub const MAX_EXTENSION_ENTRIES: usize = 32;
 
 /// The encoding a peer speaks for the messages #190 extends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -21,15 +58,84 @@ pub enum WireProfile {
     /// draft-ietf-mimi-protocol-07 as published: no extension fields.
     #[default]
     Draft07,
-    /// protocol-07 with the #190 extension points. INVENTED, NOT FROM
-    /// SPEC: the draft change is not adopted.
+    /// protocol-07 with the #190 extension points of PR #220. INVENTED,
+    /// NOT FROM SPEC: the draft change is not adopted (decision
+    /// mimid-1wgh.353).
     Extensions190,
+}
+
+/// Why a received extensions dictionary was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DroppedExtensions {
+    /// Its `component_data` is `len` bytes, over [`MAX_EXTENSIONS_LEN`].
+    TooLong {
+        /// The length the dictionary claimed.
+        len: usize,
+    },
+    /// It has `entries` entries, over [`MAX_EXTENSION_ENTRIES`].
+    TooManyEntries {
+        /// How many entries it has.
+        entries: usize,
+    },
+    /// An entry runs past the end of the dictionary or has a malformed
+    /// length, or the entries are not strictly sorted by `component_id`
+    /// (mls-extensions-11 §4.6).
+    Malformed,
+}
+
+/// An extensions field as received: the dictionary, every entry kept as
+/// sent, or the empty dictionary and why the one sent was dropped.
+///
+/// Under [`WireProfile::Draft07`] it is always empty, with nothing
+/// dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ReceivedExtensions {
+    dictionary: AppDataDictionary,
+    dropped: Option<DroppedExtensions>,
+}
+
+impl ReceivedExtensions {
+    /// The dictionary received, or the empty one if it was dropped.
+    pub fn dictionary(&self) -> &AppDataDictionary {
+        &self.dictionary
+    }
+
+    /// Why the dictionary sent was dropped, if it was.
+    pub fn dropped(&self) -> Option<DroppedExtensions> {
+        self.dropped
+    }
+
+    /// Whether the field carried nothing: an empty dictionary, and none
+    /// dropped.
+    pub fn is_empty(&self) -> bool {
+        self.dictionary.is_empty() && self.dropped.is_none()
+    }
+
+    fn dropped_for(reason: DroppedExtensions) -> Self {
+        Self {
+            dictionary: AppDataDictionary::default(),
+            dropped: Some(reason),
+        }
+    }
+}
+
+impl From<AppDataDictionary> for ReceivedExtensions {
+    /// A dictionary received whole.
+    fn from(dictionary: AppDataDictionary) -> Self {
+        Self {
+            dictionary,
+            dropped: None,
+        }
+    }
 }
 
 impl WireProfile {
     /// Writes `extensions` where the profile has the field; under
     /// [`WireProfile::Draft07`] writes nothing and refuses non-empty
-    /// extensions, which that encoding cannot carry.
+    /// extensions, which that encoding cannot carry. Refuses a dictionary
+    /// over [`MAX_EXTENSIONS_LEN`] or [`MAX_EXTENSION_ENTRIES`], which a
+    /// receiver would drop.
     pub(crate) fn write_extensions<W: std::io::Write>(
         self,
         extensions: &AppDataDictionary,
@@ -40,20 +146,152 @@ impl WireProfile {
             Self::Draft07 => Err(tls_codec::Error::EncodingError(
                 "protocol-07 has no field for extensions".to_owned(),
             )),
-            Self::Extensions190 => extensions.tls_serialize(writer),
+            Self::Extensions190 => {
+                let entries = extensions.entries().count();
+                if entries > MAX_EXTENSION_ENTRIES {
+                    return Err(tls_codec::Error::EncodingError(format!(
+                        "{entries} extensions, more than {MAX_EXTENSION_ENTRIES}"
+                    )));
+                }
+                let len = content_len(extensions);
+                if len > MAX_EXTENSIONS_LEN {
+                    return Err(tls_codec::Error::EncodingError(format!(
+                        "{len} bytes of extensions, more than {MAX_EXTENSIONS_LEN}"
+                    )));
+                }
+                extensions.tls_serialize(writer)
+            }
         }
     }
 
     /// Reads the extensions where the profile has the field; empty under
     /// [`WireProfile::Draft07`].
+    ///
+    /// The dictionary's own length is read here, without allocating more
+    /// than [`MAX_EXTENSIONS_LEN`]: a malformed one (a non-minimal
+    /// varint, the invalid 0b11 prefix; RFC 9420 §2.1.2) or one running
+    /// past the end of `bytes` fails the message, whose framing is then
+    /// unknown. Inside that length, anything over the caps or malformed
+    /// is dropped (decision mimid-1wgh.353).
     pub(crate) fn read_extensions<R: Read>(
         self,
         bytes: &mut R,
-    ) -> Result<AppDataDictionary, tls_codec::Error> {
+    ) -> Result<ReceivedExtensions, tls_codec::Error> {
         match self {
-            Self::Draft07 => Ok(AppDataDictionary::default()),
-            Self::Extensions190 => AppDataDictionary::tls_deserialize(bytes),
+            Self::Draft07 => Ok(ReceivedExtensions::default()),
+            Self::Extensions190 => read_dictionary(bytes),
         }
+    }
+}
+
+/// The length of the `component_data` vector's content in `dictionary`'s
+/// encoding.
+fn content_len(dictionary: &AppDataDictionary) -> usize {
+    dictionary
+        .entries()
+        .map(|(_, data)| 2 + varint_len(data.len()) + data.len())
+        .sum()
+}
+
+/// The size of the RFC 9420 §2.1.2 varint encoding `value`.
+fn varint_len(value: usize) -> usize {
+    match value {
+        0..=0x3f => 1,
+        0x40..=0x3fff => 2,
+        _ => 4,
+    }
+}
+
+/// Reads one RFC 9420 §2.1.2 varint, refusing the 0b11 prefix and any
+/// encoding longer than the minimum. Returns the value and its bytes.
+fn read_varint<R: Read>(bytes: &mut R) -> Result<(usize, Vec<u8>), tls_codec::Error> {
+    let mut first = [0u8; 1];
+    read_exact(bytes, &mut first)?;
+    let prefix = first[0] >> 6;
+    if prefix == 3 {
+        return Err(tls_codec::Error::DecodingError(
+            "invalid variable length integer prefix".to_owned(),
+        ));
+    }
+    let len = 1usize << prefix;
+    let mut encoded = vec![first[0]];
+    encoded.resize(len, 0);
+    read_exact(bytes, &mut encoded[1..])?;
+    let value = encoded[1..]
+        .iter()
+        .fold(usize::from(first[0] & 0x3f), |value, &byte| {
+            (value << 8) | usize::from(byte)
+        });
+    if varint_len(value) != len {
+        return Err(tls_codec::Error::DecodingError(
+            "minimum encoding was not used".to_owned(),
+        ));
+    }
+    Ok((value, encoded))
+}
+
+fn read_exact<R: Read>(bytes: &mut R, buf: &mut [u8]) -> Result<(), tls_codec::Error> {
+    bytes
+        .read_exact(buf)
+        .map_err(|_| tls_codec::Error::EndOfStream)
+}
+
+/// Reads one #190 extensions dictionary (decision mimid-1wgh.353).
+fn read_dictionary<R: Read>(bytes: &mut R) -> Result<ReceivedExtensions, tls_codec::Error> {
+    let (len, mut encoded) = read_varint(bytes)?;
+    if len > MAX_EXTENSIONS_LEN {
+        // Skip it without holding it: a claim of up to 2^30 bytes must not
+        // allocate.
+        let wanted = u64::try_from(len).map_err(|_| tls_codec::Error::EndOfStream)?;
+        let skipped = std::io::copy(&mut bytes.take(wanted), &mut std::io::sink())
+            .map_err(|_| tls_codec::Error::EndOfStream)?;
+        if skipped != wanted {
+            return Err(tls_codec::Error::EndOfStream);
+        }
+        return Ok(ReceivedExtensions::dropped_for(
+            DroppedExtensions::TooLong { len },
+        ));
+    }
+    let start = encoded.len();
+    encoded.resize(start + len, 0);
+    read_exact(bytes, &mut encoded[start..])?;
+
+    // Walk the entries before the parser sees them, so that no entry's
+    // claimed length (which the parser would allocate) exceeds what is
+    // there, and count them.
+    let mut rest = &encoded[start..];
+    let mut entries = 0usize;
+    while !rest.is_empty() {
+        let Some(after_id) = rest.get(2..) else {
+            return Ok(ReceivedExtensions::dropped_for(
+                DroppedExtensions::Malformed,
+            ));
+        };
+        rest = after_id;
+        let Ok((data_len, _)) = read_varint(&mut rest) else {
+            return Ok(ReceivedExtensions::dropped_for(
+                DroppedExtensions::Malformed,
+            ));
+        };
+        let Some(after_data) = rest.get(data_len..) else {
+            return Ok(ReceivedExtensions::dropped_for(
+                DroppedExtensions::Malformed,
+            ));
+        };
+        rest = after_data;
+        entries += 1;
+    }
+    if entries > MAX_EXTENSION_ENTRIES {
+        return Ok(ReceivedExtensions::dropped_for(
+            DroppedExtensions::TooManyEntries { entries },
+        ));
+    }
+    // Order and uniqueness (mls-extensions-11 §4.6), and canonical form.
+    match AppDataDictionary::tls_deserialize_exact(&encoded) {
+        Ok(dictionary) => Ok(dictionary.into()),
+        Err(_) => Ok(ReceivedExtensions::dropped_for(
+            DroppedExtensions::Malformed,
+        )),
     }
 }
 

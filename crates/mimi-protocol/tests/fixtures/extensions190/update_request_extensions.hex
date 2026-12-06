@@ -1,0 +1,8 @@
+; The update_extensions field that follows the HandshakeBundle of an
+; UpdateRequest under the #190 profile (PR #220). The test appends it to
+; Haven's protocol-07 fixture ../haven/handshake_bundle_proposal.bin (an
+; UpdateRequest is exactly a HandshakeBundle; decision mimid-1wgh.5.23).
+06                                  ; component_data<V>, length 6
+80 01                               ; component_id = 0x8001
+03                                  ; data<V>, length 3
+61 62 63                            ; "abc"
