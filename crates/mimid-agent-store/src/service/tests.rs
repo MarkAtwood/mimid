@@ -524,3 +524,126 @@ fn how_a_room_was_met_is_said_as_decided() {
     assert_eq!(catalogue::day(1_000_000_000), "2001-09-09");
     assert_eq!(catalogue::day(0), "1970-01-01");
 }
+
+/// Moved from mimid-agent-irc's `service` with `parse_duration`, which a
+/// ban's expiry now reads too (bead mimid-1wgh.138.9).
+#[test]
+fn durations_parse_with_units_and_off() {
+    assert_eq!(parse_duration("off"), Some(None));
+    assert_eq!(parse_duration("OFF"), Some(None));
+    assert_eq!(parse_duration("0"), Some(None));
+    assert_eq!(parse_duration("0h"), Some(None));
+    assert_eq!(parse_duration("90"), Some(Some(90)));
+    assert_eq!(parse_duration("90s"), Some(Some(90)));
+    assert_eq!(parse_duration("30m"), Some(Some(1_800)));
+    assert_eq!(parse_duration("12h"), Some(Some(43_200)));
+    assert_eq!(parse_duration("7d"), Some(Some(604_800)));
+    assert_eq!(parse_duration("2W"), Some(Some(1_209_600)));
+    assert_eq!(parse_duration("365d"), Some(Some(31_536_000)));
+    for bad in [
+        "",
+        "m",
+        "-5",
+        "5x",
+        "1.5h",
+        "366d",
+        "99999999999999999999w",
+        "5 m",
+    ] {
+        assert_eq!(parse_duration(bad), None, "{bad:?}");
+    }
+    assert_eq!(show_duration(90), "90s");
+    assert_eq!(show_duration(1_800), "30m");
+    assert_eq!(show_duration(1_209_600), "2w");
+}
+
+/// Bead mimid-1wgh.138.9: a ban's third word is its expiry only when it
+/// is a duration with its unit; otherwise the reason begins there.
+#[test]
+fn ban_unban_and_role_parse() {
+    assert_eq!(
+        parse("ban #c bob 7d spamming  links ", &IRC),
+        Command::Ban {
+            room: "#c",
+            user: "bob",
+            expiry: Some(604_800),
+            reason: "spamming  links",
+        }
+    );
+    assert_eq!(
+        parse("BAN #c bob", &IRC),
+        Command::Ban {
+            room: "#c",
+            user: "bob",
+            expiry: None,
+            reason: "",
+        }
+    );
+    // A bare number, `off` and a word are the reason's.
+    for (text, reason) in [
+        ("ban #c bob 3 strikes", "3 strikes"),
+        ("ban #c bob off topic", "off topic"),
+        ("ban #c bob spam", "spam"),
+        ("ban #c bob 7days", "7days"),
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Ban {
+                room: "#c",
+                user: "bob",
+                expiry: None,
+                reason,
+            },
+            "{text}"
+        );
+    }
+    // Shaped as an expiry, but zero or past a year: refused whole.
+    for text in ["ban #c bob 0d", "ban #c bob 366d", "ban #c", "ban"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(BAN_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("unban #c bob", &IRC),
+        Command::Unban {
+            room: "#c",
+            user: "bob"
+        }
+    );
+    for text in ["unban", "unban #c", "unban #c bob extra"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(UNBAN_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse("role #c", &IRC),
+        Command::Role {
+            room: "#c",
+            user: None,
+            role: "",
+        }
+    );
+    assert_eq!(
+        parse("role #c bob  floor manager ", &IRC),
+        Command::Role {
+            room: "#c",
+            user: Some("bob"),
+            role: "floor manager",
+        }
+    );
+    assert_eq!(parse("role", &IRC), Command::Usage(ROLE_USAGE.to_owned()));
+    // None is IRC's alone: the system Chat takes all three.
+    for word in ["ban", "unban", "role"] {
+        assert_eq!(irc_only(&format!("{word} x y")), None);
+        assert!(
+            help_for_system_chat()
+                .iter()
+                .any(|l| l.starts_with(&format!("  {word} "))),
+            "{word}"
+        );
+    }
+}
