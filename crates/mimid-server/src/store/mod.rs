@@ -66,8 +66,8 @@ pub use follower_log::{
     AppendedFanout, FanoutKind, FollowerEvent, FollowerPosition, NewFanout, RoomAccess,
 };
 pub use key_packages::{
-    ClaimCandidate, InsertOptions, KeyPackageChanges, KeyPackageClaim, KeyPackageInsert,
-    NewKeyPackage, StoredKeyPackage,
+    ClaimCandidate, InsertOptions, KeyPackageClaim, KeyPackageInsert, NewKeyPackage,
+    StoredKeyPackage,
 };
 pub use keys::{StoredHpkeKey, StoredHubSecret};
 pub use log::{EpochSnapshot, EventKind, NewEvent, OutboxEntry};
@@ -430,7 +430,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27
+                24, 25, 26, 27, 28
             ]
         );
 
@@ -981,6 +981,58 @@ mod tests {
         ] {
             assert_eq!(store.last_accepted_at(room).await.unwrap(), last, "{room}");
         }
+        store.close().await;
+    }
+
+    /// Migration 0028 keeps only each user's highest KeyPackage change,
+    /// so each user's state is the one from before it (bead
+    /// mimid-1wgh.177.1.44). Oracle: the rows as inserted.
+    #[tokio::test]
+    async fn migration_28_keeps_each_users_key_package_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        create_private(&path, WorldAccess::Refuse).unwrap();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!().run_to(27, &pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO key_package_change (modseq, user_uri, ref, destroyed) \
+             VALUES (1, 'mimi://a.example/u/bob', x'01', 0), \
+                    (2, 'mimi://a.example/u/eve', x'02', 0), \
+                    (3, 'mimi://a.example/u/bob', x'01', 1), \
+                    (4, 'mimi://a.example/u/bob', x'03', 0), \
+                    (5, 'mimi://a.example/u/eve', x'02', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let store = Store::open(&path, &domain("a.example")).await.unwrap();
+        let rows: Vec<(i64, String)> =
+            sqlx::query_as("SELECT modseq, user_uri FROM key_package_change ORDER BY modseq")
+                .fetch_all(&store.reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (4, "mimi://a.example/u/bob".to_owned()),
+                (5, "mimi://a.example/u/eve".to_owned())
+            ]
+        );
+        assert_eq!(
+            store
+                .key_package_modseq("mimi://a.example/u/bob")
+                .await
+                .unwrap(),
+            4
+        );
         store.close().await;
     }
 }
