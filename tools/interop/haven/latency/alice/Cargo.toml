@@ -1,0 +1,28 @@
+[package]
+name = "mimid-haven-latency"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not part of any workspace. The orchestrator of the latency
+# run (tools/interop/haven/README, "Latency run"): it starts mimihubd,
+# mimid, mimid-agent and erin, drives alice through the agent's
+# front-end socket, and reads every process's log as it is written.
+[workspace]
+
+[dependencies]
+mimid-agent-store = { path = "../../../../../crates/mimid-agent-store" }
+mimid-frontend-client = { path = "../../../../../crates/mimid-frontend-client" }
+serde_json = "=1.0.154"
+tokio = { version = "1.53.3", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+# Copied from the mimid workspace root so the openmls fork resolves the same.
+# Keep in step with the root Cargo.toml [patch] section when its pins move.
+[patch.crates-io]
+openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }

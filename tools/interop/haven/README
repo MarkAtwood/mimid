@@ -77,6 +77,20 @@ Layout
                   hub's store. Needs HUB_DB_CMD. Run it on the mimid host
                   as public.sh runs b4.sh, against our copy of the hub.
 
+  latency/      the latency run (below): one message from a mimid agent
+                through mimid's hub to mimihubd and a Haven-side client,
+                and the reply back, timed hop by hop
+    run.sh        builds mimihubd, mimid, mimid-agent and both crates in
+                  release, makes a throwaway CA (certs.sh), and runs alice/
+                  in an unprivileged user+network namespace
+    alice/        standalone crate (mimid crates by path, a copy of the root
+                  [patch] section): the orchestrator, which starts every
+                  process, drives alice through the agent's front-end socket
+                  and reads every process's log as it is written
+    erin/         standalone crate (Haven's crates at the pinned commit, no
+                  mimid crate): erin, a member client on mimihubd's client
+                  lane, which answers `ping <n>` with `pong <n>`
+
 Why a namespace and port 443: mimi-hubd builds its directory URLs as
 https://{provider_domain}, with no port (havenmessenger/interop#3). The
 namespace lets socat own haven.localhost:443 without root.
@@ -168,6 +182,34 @@ Probe of Haven's public hub (IETF 127 table)
      /data/cargo/mimid-haven-live-target/release/haven-probe $MIMID_HOST:/home/admin/interop/
   ssh -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes $MIMID_HOST \
      SSL_CERT_FILE=/home/admin/interop/trust.pem /home/admin/interop/haven-probe
+
+Latency run (bead mimid-1wgh.46.23)
+  latency/run.sh, with HAVEN a checkout at the commit erin/Cargo.toml pins.
+  Inside one namespace: mimihubd as haven.localhost ([::]:8443, its client
+  lane on 127.0.0.1:8445 delivering by the provider event stream), mimid's
+  server as mimid.localhost ([::]:8444, TLS), alice's mimid-agent with only
+  its front-end socket, and erin. The two providers trust one throwaway CA
+  and authenticate each other by client certificate. alice makes a room on
+  mimid's hub and invites erin; then N exchanges (default 200, after
+  WARMUP, default 20, left out), one at a time: alice sends `ping <i>`,
+  erin answers `pong <i>`. The table (OUT/latency.md, default
+  latency/out/) gives min, median, p95, max and mean per hop; latency.csv
+  has every exchange; the processes' logs are copied beside them.
+    HAVEN=... ./latency/run.sh
+    HAVEN=... WORK_ROOT=/dev/shm ./latency/run.sh   # state on tmpfs: no fsync cost
+  KEEP_WORK=1 keeps the run's state; MIMID_LOG and AGENT_LOG set RUST_LOG.
+  Requirements: as above, and python3 (erin's TREE_CMD).
+  Accommodations, none of which changes mimid:
+  - HAVEN-ONLY (erin/src/main.rs): mimihubd queues a Welcome for its user
+    without the FanoutMessage's RatchetTreeOption, and mimid's Welcome has
+    no ratchet_tree extension, so erin reads the tree that FanoutMessage
+    carried from mimid's hub store (bead mimid-1wgh.46.24).
+  - mimihubd cannot read a franked SubmitMessageResponse (its DIV-9), so
+    erin's lane submitMessage answers 502 although mimid's hub accepted
+    the reply and delivers it (bead mimid-1wgh.46.25). The table counts
+    the statuses; the run does not depend on them.
+  - mimid-agent trusts the Web PKI roots only, so it reaches its server
+    through socat on loopback (plain to socat, TLS onward).
 
 The driver covers every PeerClient call Haven's directory offers: directory,
 keyMaterial, submitMessage, update (one change; Add beside the change; two

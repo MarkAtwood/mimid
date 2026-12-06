@@ -212,7 +212,7 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps
 RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --no-deps --all-features
 cargo test --workspace --all-features
-for d in tools/interop/{chat,seed,haven/probe,haven/live/driver,haven/room-policy,haven/unicode}; do
+for d in tools/interop/{chat,seed,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
   cargo check --manifest-path "$d/Cargo.toml" --all-targets || break
 done
 ```
