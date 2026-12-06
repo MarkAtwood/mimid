@@ -16,10 +16,12 @@
 //!
 //! For a Commit:
 //!
-//! 4. [`Observer::process`](mimi_mls::observer::Observer::process) stages it. MLS validity alone decides whether
+//! 4. [`Observer::process_as`](mimi_mls::observer::Observer::process_as) stages it. MLS validity alone decides whether
 //!    it can win the epoch (decision mimid-1wgh.6.5); the hub's `apply`
 //!    function for AppDataUpdates is [`components::apply_commit_op`]
-//!    (decision mimid-1wgh.6.53).
+//!    (decision mimid-1wgh.6.53). A Commit sent as a SemiPrivateMessage
+//!    is read with the hub's external receiver key first
+//!    (semiprivatemessage-08 §3.3; bead mimid-1wgh.4.79.13).
 //! 5. An external Commit is refused while proposals are pending (decision
 //!    mimid-1wgh.6.4).
 //! 6. The `From` domain must be the domain of the authenticated
@@ -131,9 +133,13 @@ use std::collections::{BTreeSet, HashSet};
 use std::iter;
 
 use mimi_mls::member::Sender;
-use mimi_mls::observer::{CommitDetail, Observed, ProposalDetail, ProposalKind as MlsProposal};
+use mimi_mls::observer::{
+    CommitDetail, ExternalReceiverKey, Observed, ProposalDetail, ProposalKind as MlsProposal,
+};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
-use mimi_mls::wire::{MLSMessage, ProposalRef, RatchetTreeOption, RatchetTreePresence, Welcome};
+use mimi_mls::wire::{
+    MLSMessage, ProposalRef, RatchetTreeOption, RatchetTreePresence, Welcome, WireFormat,
+};
 use mimi_protocol::{
     FanoutEvent, FanoutMessage, GroupInfoOption, HandshakeBundle, UpdateRequest, UpdateResult,
     UpdateRoomResponse, Utf8String,
@@ -686,10 +692,25 @@ fn stage_commit(
     };
     let domains_before = member_domains(&room.observer);
 
+    // A Commit sent as a SemiPrivateMessage is read with the hub's own
+    // external receiver key and then validated as any other
+    // (semiprivatemessage-08 §3.3; bead mimid-1wgh.4.79.13). One the hub
+    // cannot read fails validation below like any invalid Commit.
+    let receiver_ref = match commit.wire_format() {
+        WireFormat::MlsSemiPrivateMessage => Some(hub.external_receiver_ref()?),
+        _ => None,
+    };
+    let receiver = receiver_ref
+        .as_deref()
+        .map(|reference| ExternalReceiverKey {
+            reference,
+            private_key: hub.signing_key.hpke_private(),
+        });
     // Decision mimid-1wgh.6.5: MLS validity alone picks the winning Commit.
-    match room.observer.process(
+    match room.observer.process_as(
         &room.mls_store,
         commit.as_bytes(),
+        receiver,
         components::apply_commit_op,
     ) {
         Ok(Observed::Commit(_)) => {}

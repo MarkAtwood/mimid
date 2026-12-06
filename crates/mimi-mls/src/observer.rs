@@ -3,7 +3,9 @@
 //! An [`Observer`] is a non-member's view of one MLS group (RFC 9420). It
 //! wraps an OpenMLS `PublicGroup`: the ratchet tree, the GroupContext and the
 //! pending proposals, and no secrets. It validates PublicMessage proposals
-//! and Commits, so that the hub can decide which Commit wins an epoch.
+//! and Commits, and Commits sent as a SemiPrivateMessage to an external
+//! receiver whose key it is given ([`Observer::process_as`]), so that the
+//! hub can decide which Commit wins an epoch.
 //!
 //! A Commit is staged by [`Observer::process`] and applied only by
 //! [`Observer::merge_pending_commit`]. Between the two, the hub checks room
@@ -27,6 +29,10 @@
 //!   [`Observer::from_group_info`] are refused if a leaf misses a required
 //!   component (decisions mimid-krmn.6, mimid-krmn.7).
 //! - PrivateMessages cannot be processed; the hub forwards them unread.
+//! - A SemiPrivateMessage is read only by [`Observer::process_as`];
+//!   [`Observer::process_proposal`] takes PublicMessages alone. As for a
+//!   PublicMessage, a Commit's confirmation tag is not checked, since that
+//!   needs the epoch's confirmation key.
 //! - Proposals from external senders are accepted only for the types OpenMLS
 //!   supports there: Add, Remove, GroupContextExtensions and AppDataUpdate.
 //! - An [`Observer`] cannot be reloaded from the [`Store`] after a restart.
@@ -104,6 +110,18 @@ const EMPTY_SAFE_AAD: [u8; 1] = [0x00];
 
 /// RFC 9420 §12.4.3: the SignWithLabel label of a GroupInfo signature.
 const GROUP_INFO_LABEL: &str = "GroupInfoTBS";
+
+/// One of a group's external receivers, as an [`Observer`] reads
+/// SemiPrivateMessage handshakes with it (semiprivatemessage-08 §3.3).
+#[derive(Clone, Copy, Debug)]
+pub struct ExternalReceiverKey<'a> {
+    /// The receiver's `ExternalReceiverRef`: the hash of its
+    /// `ExternalReceiver` entry ([`crate::wire::ExternalReceiver::reference`]),
+    /// which is how a sender names the receiver's copy of the keys.
+    pub reference: &'a [u8],
+    /// The private key for that entry's `external_receiver_public_key`.
+    pub private_key: &'a label::HpkePrivateKey,
+}
 
 /// The result of [`Observer::process`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,12 +603,43 @@ impl Observer {
         &mut self,
         store: &Store,
         message: &[u8],
+        apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<Observed, ObserverError>
+    where
+        E: Into<ErrorSource>,
+    {
+        self.process_as(store, message, None, apply)
+    }
+
+    /// [`Observer::process`], also taking a SemiPrivateMessage proposal or
+    /// Commit when `receiver` is one of the group's external receivers
+    /// (semiprivatemessage-08 §3.3).
+    ///
+    /// The receiver's copy of the per-message keys is unsealed, both
+    /// hashes are checked and the content is decrypted, and the handshake
+    /// is then validated exactly as a PublicMessage one is. Its signature
+    /// covers a FramedContentTBS carrying the semiprivate wire format
+    /// (decision mimid-1wgh.4.79.9), and the sender is the leaf the
+    /// sealed keys name, looked up in this Observer's own tree. With
+    /// `receiver` `None` this is [`Observer::process`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Observer::process`]; a SemiPrivateMessage that is not
+    /// addressed to `receiver`, does not decrypt, or fails either hash is
+    /// [`ObserverError::Process`], and one with no `receiver` is
+    /// [`ObserverError::UnexpectedMessage`].
+    pub fn process_as<E>(
+        &mut self,
+        store: &Store,
+        message: &[u8],
+        receiver: Option<ExternalReceiverKey<'_>>,
         mut apply: impl FnMut(ComponentId, Option<&[u8]>, ComponentOp<'_>) -> Result<Option<Vec<u8>>, E>,
     ) -> Result<Observed, ObserverError>
     where
         E: Into<ErrorSource>,
     {
-        let processed = self.validate(store, message)?;
+        let processed = self.validate(store, message, receiver)?;
         let provider = &store.provider();
         let sender = convert_sender(processed.sender())?;
 
@@ -677,7 +726,7 @@ impl Observer {
         store: &Store,
         message: &[u8],
     ) -> Result<ProposalDetail, ObserverError> {
-        let processed = self.validate(store, message)?;
+        let processed = self.validate(store, message, None)?;
         match processed.into_content() {
             ProcessedMessageContent::ProposalMessage(proposal)
             | ProcessedMessageContent::ExternalJoinProposalMessage(proposal) => {
@@ -869,29 +918,55 @@ impl Observer {
         encode(&message)
     }
 
-    /// Checks that `message` is a PublicMessage for this group and passes
-    /// MLS validation. Changes nothing.
-    fn validate(&self, store: &Store, message: &[u8]) -> Result<ProcessedMessage, ObserverError> {
+    /// Checks that `message` is a PublicMessage for this group, or a
+    /// SemiPrivateMessage `receiver` can read, and passes MLS validation.
+    /// Changes nothing.
+    fn validate(
+        &self,
+        store: &Store,
+        message: &[u8],
+        receiver: Option<ExternalReceiverKey<'_>>,
+    ) -> Result<ProcessedMessage, ObserverError> {
         if self.pending_commit.is_some() {
             return Err(ObserverError::PendingCommit);
         }
         let bytes = message;
-        let message = MlsMessageIn::tls_deserialize_exact(bytes)
+        let body = MlsMessageIn::tls_deserialize_exact(bytes)
             .map_err(|e| ObserverError::Decode(e.into()))?
-            .try_into_protocol_message()
-            .map_err(|_| ObserverError::UnexpectedMessage)?;
-        if let ProtocolMessage::PrivateMessage(_) = message {
-            return Err(ObserverError::UnexpectedMessage);
-        }
+            .extract();
+        // PrivateMessages, and SemiPrivateMessages with no key to read
+        // them, are refused before the SafeAAD check, as before.
+        let receiver = match (&body, receiver) {
+            (MlsMessageBodyIn::PublicMessage(_), _) => None,
+            (MlsMessageBodyIn::SemiPrivateMessage(_), Some(receiver)) => Some(receiver),
+            _ => return Err(ObserverError::UnexpectedMessage),
+        };
         // Bug mimid-1wgh.33: checked before OpenMLS parses the SafeAAD, as
         // in Member::process.
         if self.group.group_context().safe_aad_required() {
             check_safe_aad(bytes).map_err(|e| ObserverError::Process(e.into()))?;
         }
-        let processed = self
-            .group
-            .process_message(store.provider().crypto(), message)
-            .map_err(|e| ObserverError::Process(e.into()))?;
+        let provider = store.provider();
+        let crypto = provider.crypto();
+        let processed = match (body, receiver) {
+            (MlsMessageBodyIn::PublicMessage(message), _) => self
+                .group
+                .process_message(crypto, ProtocolMessage::from(message))
+                .map_err(|e| ObserverError::Process(e.into()))?,
+            // semiprivatemessage-08 §3.3; bead mimid-1wgh.4.79.13.
+            (MlsMessageBodyIn::SemiPrivateMessage(frame), Some(receiver)) => self
+                .group
+                .process_semiprivate_message(
+                    crypto,
+                    frame,
+                    receiver.reference,
+                    &openmls_traits::types::HpkePrivateKey::from(
+                        receiver.private_key.expose_private_key(),
+                    ),
+                )
+                .map_err(|e| ObserverError::Process(e.into()))?,
+            _ => return Err(ObserverError::UnexpectedMessage),
+        };
         // mls-extensions-11 §4.9: the whole authenticated_data is SafeAAD,
         // as in Member::process.
         if processed.safe_aad().is_some() && !processed.tail_aad().is_empty() {
