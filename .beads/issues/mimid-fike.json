@@ -2,13 +2,15 @@
   "id": "mimid-fike",
   "title": "DCC CHAT would be a query window with the addressing removed, so not built",
   "description": "Mark 2026-11-29: \"how should we do dcc privmsg? another varient of a\nPM?\" The answer from the specification is that it would be a lesser PM,\nand the reason is specific to this agent.\n\nWHAT THE SOCKET CARRIES. ircdocs-dcc.md §\"DCC CHAT\": the query is \"DCC\nCHAT \u003cunused\u003e \u003chost\u003e \u003cport\u003e\", with \"chat\" recommended for \u003cunused\u003e;\naccepting is connecting; and then \"clients will send lines to each other\nseparated by the pair of characters CR and LF. There are no prepended\ncommands or verbs such as PRIVMSG and NOTICE.\" ACTION survives as a\n\"\\x01ACTION \" prefix, which a receiver MUST display as an ACTION.\n\nNO VERBS MEANS NO TAGS, AND TAGS ARE HOW EVERYTHING HERE IS ADDRESSED.\nmimid's IRC rendering hangs off the `msgid` tag on a PRIVMSG: a reply\n(+draft/reply), an edit, a retraction (REDACT), a reaction\n(+draft/react on a TAGMSG), a read marker (MARKREAD), the `link`\ncommand and the `dcc` command added the same day all name a message by\nthat id. A bare line stream can carry none of it, so a DCC CHAT window\nwould be a conversation its user cannot reply to, react to, redact, mark\nread, or pull an attachment from. That is not a variant of a query\nwindow; it is a query window with the addressing removed.\n\nWHAT IT WOULD BUY, and why it is not enough. Freedom from IRC's line\nframing: a long MIMI message is split across PRIVMSG lines today, and on\na socket it would not be. That is cosmetic beside losing the ids. If a\nline-framing-free channel is ever wanted for its own sake -- a long\nmachine-readable payload, say -- an attachment is already that and\ncarries an id.\n\nAND THE HISTORICAL MOTIVATION IS INVERTED. DCC CHAT exists so that the\nserver cannot see the conversation. Here the server is this user's own\nagent, which is the only thing that can decrypt anything; privacy from\nit is not available and would not be wanted. So the feature's original\nreason does not transfer, which is worth stating because it is why this\nlooks like a gap and is not one.\n\nDECIDED: not built. The same conclusion the parent bead reached before\n(\"a query window already is that\"), now with the specification's own\nreason rather than an assertion. Revisit only if message tags reach a\nDCC CHAT socket somehow, which would need a convention no reference\nhere defines.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T09:47:54.944892493Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T09:47:54.944892493Z",
+  "updated_at": "2026-12-06T02:03:00.331863269Z",
+  "closed_at": "2026-12-06T02:03:00.331863269Z",
+  "close_reason": "Recorded 2026-11-29; closed as not built (Mark 2026-12-05).",
   "dependencies": [
     {
       "issue_id": "mimid-fike",

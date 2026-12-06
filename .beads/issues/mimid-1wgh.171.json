@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.171",
   "title": "Decision: a key that is no longer set is notified as an empty value",
   "description": "How a client is told that a metadata key it subscribed to is no longer\nset. Reached while building the notifications of bead mimid-i0id.13.\n\nTHE CONFLICT, in one document and its registry.\n\n~/PROJECT/IETF/specs/ircv3-metadata.md, \"Notifications\": a client\n\"will receive a METADATA message notifying them of the change\". The\nMETADATA server message is `METADATA \u003cTarget\u003e \u003cKey\u003e \u003cVisibility\u003e\n\u003cValue\u003e`, and of values the same document says \"Values can take any\nform, but MUST be encoded using UTF-8. The empty string is a valid\nvalue.\" So the notification form has a value field and no way to say\n\"there is no value\", because the empty string already means something.\n\n~/PROJECT/IETF/specs/ircv3-registry.yml describes the two numerics\notherwise: 761 RPL_KEYVALUE \"Provides user metadata as a response to a\nMETADATA command, or to notify a user's metadata changed\", and 766\nRPL_KEYNOTSET \"Indicates lack of te requested kind of user metadata as a\nresponse to a METADATA command, or a notification it was deleted\"\n(the typo is the registry's). So the registry says a deletion is\nnotified with 766, which the spec's Notifications section does not\nmention at all -- it names only the METADATA message.\n\nTHE TWO READINGS.\n\n(a) The METADATA message with an empty value. Follows the spec's own\n    Notifications section, which is the normative text and names one\n    form. Its cost: a client cannot tell a key cleared from a key set to\n    the empty string, which the same document says is valid.\n(b) 766 RPL_KEYNOTSET as the notification. Follows the registry's\n    description of 766, and distinguishes cleared from empty. Its cost:\n    the spec's Notifications section does not say a numeric is ever sent\n    unsolicited, and 766's parameters are `\u003cTarget\u003e \u003cKey\u003e :key not set`\n    with no visibility field, so a client filtering notifications by\n    visibility has nothing to filter on.\n\nCHOSEN: (a), the METADATA message with an empty value. The Notifications\nsection is the normative text and the registry's line is a description\nof a numeric rather than a rule about when to send one; and this front\nend has exactly one key that can go away -- `display-name`, when the\nuser clears the name they gave a contact -- for which \"the name is now\nempty\" and \"there is no name\" are the same fact to a reader.\n\nWHERE IT REACHES. Only the notification. A `GET` of a key that is not\nset is still 766 with its target and key, which both readings agree on\nand which the tests pin.\n\nWHAT WOULD CHANGE IT: a second key whose empty value means something\ndifferent from its absence. An `avatar` (mimid-jzdg) would be one: an\nempty URL is not the same as no avatar. If that lands, reading (b) is\nthe one to revisit, and this bead is where to start.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T21:28:54.185818038Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T21:28:54.185818038Z",
+  "updated_at": "2026-12-06T02:03:00.08711803Z",
+  "closed_at": "2026-12-06T02:03:00.08711803Z",
+  "close_reason": "Reading (a), as recorded and built; revisit with (b) if a key whose empty value differs from absence lands (mimid-jzdg).",
   "labels": [
     "irc"
   ],

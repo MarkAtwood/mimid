@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.165",
   "title": "Decision: XMPP before Matrix, amending S5",
   "description": "Mark, 2026-11-29: \"i was wrong about 'matrix first' we will do matrix\nlater.\" No reason given, and none is invented here.\n\nS5 (client-survey.md §10, Mark 2026-11-21) read: \"Both second front\nends: Matrix first (without Element X at first), then XMPP.\" It now\nreads XMPP first, Matrix later. Epics: mimid-wmdj (XMPP) before\nmimid-rvqk (Matrix).\n\nWHAT THIS REVERSES, AND WHAT IT DOES NOT. S5 was already an override of\nclient-survey.md §9, which recommended Matrix second and said to \"skip\nXMPP and Delta Chat as front ends\" outright. So §9 is now not taken\ntwice over, and is kept as the record of what was weighed, as\npurple-mimi §2.9 keeps its own.\n\nThe analysis behind §9 is unchanged and still says XMPP is the costlier\nof the two front ends. From the survey's own estimates: Matrix is 4,000\nto 6,000 lines for /v3/sync clients and 7,000 to 9,000 with Element X,\nwith the simplest push (an HTTP POST to the client's pusher URL); XMPP\nis 9,000 to 10,000 plus 1,500 to 2,500 for push, and its push needs\noutbound s2s with a certificate for the agent's domain, which no other\nfront end needs. Reach is the other way for raw installs: Element 1M+,\nElement X 500K+ and FluffyChat 100K+ against Conversations at about\n200K. XMPP first therefore pays the larger cost earlier and takes on\ns2s sooner.\n\nTwo things that come with XMPP going first:\n\n- OMEMO. The agent is the encryption end, so there are no OMEMO keys,\n  and Conversations, Monal and Dino default it on and refuse to send\n  until the user turns it off per account or per chat\n  (client-survey.md §4). That is a documented setup step, and it lands\n  on users sooner now.\n- The gateway shape, which the survey calls the best in it for effort\n  against reach, is unaffected: S6 still puts it on the multi-user host\n  designed in marmot-bridge.md's puppet mode, after the bridge's relay\n  mode works. This decision moves the front end, not the gateway.\n\nDependencies do not move either: mimid-wmdj is still blocked on\nmimid-e13m, front-end authentication that stock clients accept.\n\nPriorities are untouched: both epics are P3 and priority here is for\ndevelopment organizing, so moving them is a separate call.\n",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-29T16:59:04.023772169Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-29T16:59:04.023772169Z",
+  "updated_at": "2026-12-06T02:02:59.621953975Z",
+  "closed_at": "2026-12-06T02:02:59.621953975Z",
+  "close_reason": "Mark 2026-11-29, confirmed closed 2026-12-05: XMPP first, Matrix later.",
   "labels": [
     "agent"
   ],
