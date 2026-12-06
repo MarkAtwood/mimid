@@ -191,6 +191,11 @@ pub trait StoreApi: Send + Sync {
     fn system_chat(&self) -> Option<SystemChat>;
     /// [`Store::record_counts`].
     fn record_counts(&self) -> RecordCounts;
+    /// The lines of the `status` service command, rooms named by URI
+    /// ([`crate::service::status_lines`]; bead mimid-1wgh.138.6): what
+    /// waits in the agent's outbox and which groups are out of sync. A
+    /// future, since over the socket it is the agent's to answer.
+    fn status(&self) -> ApiFuture<'_, Vec<String>>;
     /// [`Store::history`].
     ///
     /// # Errors
@@ -435,6 +440,10 @@ impl StoreApi for Store {
 
     fn record_counts(&self) -> RecordCounts {
         Store::record_counts(self)
+    }
+
+    fn status(&self) -> ApiFuture<'_, Vec<String>> {
+        Box::pin(std::future::ready(crate::service::status_lines(self)))
     }
 
     fn history(

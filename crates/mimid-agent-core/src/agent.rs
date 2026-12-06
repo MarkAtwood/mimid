@@ -1070,6 +1070,10 @@ pub struct Agent {
     /// memory only: after a restart the entries go at the first sync,
     /// and a provider still limiting answers `rateLimited` again.
     outbox_not_before: BTreeMap<String, tokio::time::Instant>,
+    /// What [`crate::backlog::BacklogReader`] reads of the agent's
+    /// memory: the not-before times above and how often each outbox
+    /// entry was sent again. Locked only to update or copy it.
+    published: Arc<std::sync::Mutex<crate::backlog::Published>>,
     /// Test only: how far [`Agent::now`] is ahead of the runtime's clock
     /// ([`Agent::advance_clock`]).
     #[cfg(feature = "fail-points")]
@@ -1236,6 +1240,7 @@ impl Agent {
             binding_generation: 0,
             self_room_enabled: false,
             outbox_not_before: BTreeMap::new(),
+            published: Arc::default(),
             #[cfg(feature = "fail-points")]
             clock_ahead: std::time::Duration::ZERO,
         };
@@ -6437,6 +6442,12 @@ impl Agent {
         let rooms: BTreeSet<&str> = pending.iter().map(|entry| entry.room.as_str()).collect();
         self.outbox_not_before
             .retain(|room, not_before| *not_before > now && rooms.contains(room.as_str()));
+        self.publish_not_before();
+        {
+            let ids: BTreeSet<i64> = pending.iter().map(|entry| entry.id).collect();
+            let mut published = crate::backlog::lock(&self.published);
+            published.sent_again.retain(|id, _| ids.contains(id));
+        }
         for entry in pending {
             // An earlier entry of this room is still waiting (decision
             // mimid-1wgh.349).
@@ -6455,6 +6466,11 @@ impl Agent {
                 continue;
             }
             let id = entry.id;
+            {
+                let mut published = crate::backlog::lock(&self.published);
+                let count = published.sent_again.entry(id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
             let kept = match entry.kind {
                 outbox::Kind::Message => {
                     let Ok(message) = MLSMessage::tls_deserialize_exact(&entry.wire[..]) else {
@@ -6554,6 +6570,51 @@ impl Agent {
         }
         let not_before = self.now() + crate::provider::held_wait(*retry_after);
         self.outbox_not_before.insert(room.to_owned(), not_before);
+        self.publish_not_before();
+    }
+
+    /// Copies [`Agent::outbox_not_before`]'s times into what a
+    /// [`crate::backlog::BacklogReader`] reads, moved from the agent's
+    /// clock ([`Agent::now`]) to the runtime's.
+    fn publish_not_before(&self) {
+        let ahead = self.now() - tokio::time::Instant::now();
+        let times = self
+            .outbox_not_before
+            .iter()
+            .map(|(room, at)| (room.clone(), *at - ahead))
+            .collect();
+        crate::backlog::lock(&self.published).not_before = times;
+    }
+
+    /// What is waiting in the outbox and which groups are out of sync or
+    /// behind a gap, read under the caller's hold of the agent (module
+    /// [`crate::backlog`]; bead mimid-1wgh.138.6). A caller that must not
+    /// wait for the agent reads [`Agent::backlog_reader`]'s instead.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the outbox cannot be read.
+    pub fn backlog(&self) -> Result<crate::backlog::Backlog, AgentError> {
+        let entries = outbox::summary(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        Ok(crate::backlog::build(
+            &entries,
+            &self.state,
+            &crate::backlog::lock(&self.published),
+        ))
+    }
+
+    /// A reader of [`Agent::backlog`] that does not need the agent: it
+    /// opens a connection of its own for each read and copies what the
+    /// agent keeps in memory from what the agent publishes (module
+    /// [`crate::backlog`]).
+    #[must_use]
+    pub fn backlog_reader(&self) -> crate::backlog::BacklogReader {
+        crate::backlog::BacklogReader {
+            path: self.dir.path().to_path_buf(),
+            user: self.me.clone(),
+            published: Arc::clone(&self.published),
+        }
     }
 
     /// Inside a transaction: the hub accepted outbox entry `entry`, the

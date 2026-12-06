@@ -98,6 +98,8 @@ pub struct Store {
     /// The agent's database ([`Agent::database_path`]), where
     /// [`Store::open_database`] keeps the records.
     database: PathBuf,
+    /// [`Store::backlog`]'s reader, which needs no hold of the agent.
+    backlog: mimid_agent_core::backlog::BacklogReader,
     state: Mutex<State>,
     /// The self-state registers (crate::self_state), loaded with the
     /// records and written by the save that writes them.
@@ -216,6 +218,7 @@ impl Store {
         let state_lock = agent.state_lock();
         let stream_wake = agent.stream_wake();
         let provider = agent.provider_handle();
+        let backlog = agent.backlog_reader();
         let self_room_live = agent.self_room_enabled() && agent.self_room().is_some();
         Self {
             self_room_live: std::sync::atomic::AtomicBool::new(self_room_live),
@@ -244,6 +247,7 @@ impl Store {
             consents: Mutex::new((0, None)),
             consent_lists: std::sync::atomic::AtomicU64::new(1),
             database,
+            backlog,
             sync_lock: AsyncMutex::new(()),
             agent: Arc::new(AsyncMutex::new(agent)),
             state: Mutex::new(State::new(user.clone())),
@@ -881,13 +885,31 @@ impl Store {
     /// a sync holds that lock for as long as a sync takes, and a
     /// diagnostic that blocks behind the thing it is diagnosing is worth
     /// less than one that says only what it can see. The outbox's depth
-    /// and which groups are out of sync live in the agent and have no
-    /// accessor (bead mimid-1wgh.138.6), so they are not here.
+    /// and which groups are out of sync live in the agent:
+    /// [`Store::backlog`] reads them, also without the agent's lock.
     #[must_use]
     pub fn record_counts(&self) -> RecordCounts {
         let mut counts = RecordCounts::of(&self.state(), 0);
         counts.change_feed_at = self.last_seq();
         counts
+    }
+
+    /// What waits in the agent's outbox, room by room, and which groups
+    /// this device holds out of sync or behind a gap, for the `status`
+    /// service command and IRC's `STATS a` (bead mimid-1wgh.138.6;
+    /// [`mimid_agent_core::backlog`]).
+    ///
+    /// Read without the agent's lock, from what the agent last committed
+    /// to its database and what it publishes of its memory, on a
+    /// connection opened for the read.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`mimid_agent_core::backlog::BacklogReader::read`].
+    pub fn backlog(
+        &self,
+    ) -> Result<mimid_agent_core::backlog::Backlog, mimid_agent_core::AgentError> {
+        self.backlog.read()
     }
 }
 

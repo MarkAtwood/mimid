@@ -856,8 +856,15 @@ impl Session {
                     self.numeric("242", &[&text]);
                 }
                 if query == "a" {
-                    for line in self.agent_state() {
-                        self.numeric("249", &[&line]);
+                    let mut lines = self.agent_state();
+                    // The outbox and the groups out of sync, which are
+                    // the agent's and not in the records (bead
+                    // mimid-1wgh.138.6): the `status` service command's
+                    // lines, read without the agent's lock.
+                    lines.extend(self.shared.store.status().await);
+                    for line in lines {
+                        // A reason or a room URI is not bounded.
+                        self.numeric_cut("249", &[&line]);
                     }
                 }
                 self.numeric("219", &[&query, "End of STATS report"]);

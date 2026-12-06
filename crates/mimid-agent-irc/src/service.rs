@@ -412,7 +412,10 @@ impl Session {
             | Command::PasswordRevoke(_)
             // Bead mimid-1wgh.138.3: the agent holds the records; a room
             // comes back as its URI, there being no channel there.
-            | Command::Msgid(_) => None,
+            | Command::Msgid(_)
+            // Bead mimid-1wgh.138.6: the outbox and the groups are the
+            // agent's.
+            | Command::Status => None,
             _ => return Some(command),
         };
         let sent = match name {

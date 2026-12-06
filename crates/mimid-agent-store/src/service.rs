@@ -59,6 +59,7 @@
 //! | `leave <room>` | leaves the room: off its participant list, with every device (`Store::leave`); refused in a fixed-membership room, citing room-policy-04 §5 and naming `unplug` ([`leave`]; bead mimid-1wgh.138.2) | yes |
 //! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
 //! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
+//! | `status` | what waits in the agent's outbox, room by room (each kind of entry, how often the oldest was sent again, how long a `retryAfter` holds the room), and which groups this device holds out of sync or behind a gap; read without the agent's lock ([`status`]; bead mimid-1wgh.138.6) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -88,8 +89,10 @@ pub mod catalogue;
 pub mod identity;
 pub mod leave;
 pub mod msgid;
+pub mod status;
 
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
+pub use status::{MAX_STATUS_ROOMS, status_lines};
 
 use std::sync::Arc;
 
@@ -200,6 +203,9 @@ pub const HELP: &[&str] = &[
     "                (64 hex digits) from a trace, names: both ids, its room,",
     "                sender and when the hub accepted it; a message expired or",
     "                deleted here is not kept, so only what the msgid holds is said",
+    "  status        what waits to be sent, room by room, and which rooms this",
+    "                device holds out of sync or behind a gap: the first thing",
+    "                to ask when a message has not arrived",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -242,6 +248,7 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "leave",
         "unplug",
         "msgid",
+        "status",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -479,6 +486,9 @@ pub enum Command<'a> {
     /// `msgid <id>`: the message a msgid or a message ID names ([`msgid`];
     /// bead mimid-1wgh.138.3). The id as typed.
     Msgid(&'a str),
+    /// `status`: the outbox and the groups out of sync ([`status`]; bead
+    /// mimid-1wgh.138.6).
+    Status,
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -678,6 +688,7 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         }
         ("msgid", Some(id)) => Command::Msgid(id),
         ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
+        ("status", _) => Command::Status,
         _ => Command::Unknown(command),
     }
 }
@@ -1014,6 +1025,7 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Leave(room) => leave::leave(caller, room).await,
         Command::Unplug(room) => leave::unplug(caller, room).await,
         Command::Msgid(id) => msgid::msgid(caller, id),
+        Command::Status => status::status(caller),
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(
