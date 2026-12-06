@@ -182,6 +182,12 @@ impl OpError {
         )
     }
 
+    /// `tooLarge` with `id`, saying what was too large (a GroupInfo too
+    /// large to send, decision mimid-1wgh.81).
+    pub(crate) fn too_large(description: impl Into<String>) -> Self {
+        Self::new(mimid_live::code::TOO_LARGE, Some(description.into()))
+    }
+
     /// `forbidden`.
     pub(crate) fn forbidden() -> Self {
         Self::new(mimid_live::code::FORBIDDEN, None)

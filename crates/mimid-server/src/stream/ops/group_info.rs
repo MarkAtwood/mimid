@@ -9,7 +9,8 @@
 //! (bead mimid-1wgh.12.46). The request goes through the follower's relay
 //! ([`Follower::relay_group_info`]), in-process when this server is the
 //! hub, else to the room's hub; a hub that cannot be reached is
-//! `serverUnavailable` (decision JM-6).
+//! `serverUnavailable` (decision JM-6), and this server's hub's GroupInfo
+//! too large to send is `tooLarge` (decision mimid-1wgh.81).
 //!
 //! The answer is the GroupInfoResponse's status and the whole response,
 //! unchanged: the GroupInfo and tree in it are encrypted to the client's
@@ -30,7 +31,8 @@ const METHOD: &str = "GroupInfo/fetch";
 ///
 /// # Errors
 ///
-/// The operation's `invalidArguments`, `serverUnavailable` and `serverFail`.
+/// The operation's `invalidArguments`, `tooLarge`, `serverUnavailable` and
+/// `serverFail`.
 pub(crate) async fn fetch_core(
     follower: &Follower,
     caller: &Account,
