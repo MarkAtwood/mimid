@@ -119,6 +119,17 @@ mimid ships no UI of its own (decision mimid-1wgh.38). Any standard JMAP Chat cl
 - **Test hostile input:** values at and past every limit, deep nesting, huge arrays, invalid UTF-8, null bytes, and bidi or zero-width characters.
 - **A bug fix starts with a regression test**, and that test must fail before the fix.
 - **Tests are fully offline.**
+- **Tests wait on events, never on clocks** (Mark: "i fucking hate
+  sleep loops"; bead mimid-67e0). No `sleep` in a loop, no guessed
+  delay standing in for "it has happened by now": wait on the store's
+  change signal, a `Notify`, a pipe or a child's exit. A claim that
+  something did not happen makes the opposite outcome observable and
+  fails on it, rather than sleeping and checking. A `sleep` is allowed
+  only where the clock is the event (an expiry, a retention window, a
+  recheck falling due), with a `// clock is the event: <why>` comment
+  on the same line, which a test enforces. The same goes for an agent
+  waiting on its own shell: wait for the harness's notice, never a
+  `pgrep -f` loop, which matches its own command line and never ends.
 
 ## Rust conventions
 
