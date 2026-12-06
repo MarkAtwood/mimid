@@ -1541,6 +1541,31 @@ From docs/irc-lessons.md "Must do":
   so it answers while a sync runs. `STATS a` ends with the same lines,
   through `StoreApi::status`, which outside the agent's process is this
   command run at the agent. The system Chat takes it.
+  `ban <room> <user> [<expiry>] [<reason>]`, `unban <room> <user>` and
+  `role <room> [<user> [<role>]]` (bead mimid-1wgh.138.9) carry what
+  `MODE +b` and `MODE ±o` cannot. A ban is room-policy-04 §8.1.3's: role
+  1 "banned" and every client removed, in one Commit (`Store::ban`).
+  The draft has no field for a reason or an expiry, so both are the ban
+  record's alone (draft-atwood-jmap-chat-00 §ChatBan's `reason` and
+  `expiresAt`), kept by this agent and seen by no
+  other member; the agent lifts an expired ban at its next sync, while
+  the user's role may unban. The expiry is a duration as `expire`
+  takes one, with its unit required (`90s`, `30m`, `12h`, `7d`, `2w`, at
+  most a year), so a reason may begin with a bare number; a ban of a user
+  banned already changes only the terms given and sends nothing
+  (`Store::set_ban_terms`, which only JMAP reached before). `unban`
+  gives the room's "member" role and adds no client (§8.1.3 `canUnban`).
+  `role <room>` lists the room's roles by index and name with who holds
+  each; with a user and a role, by index or name, it gives any role but
+  0 and 1 (`Store::change_role`, §8.1.3 `canChangeUserRole`), where `+o`
+  and `-o` reach only the roles that show as admin and member (decision
+  mimid-1wgh.203 part 3). What a role may do is mimid-1wgh.138.4's. None
+  checks the user's own capabilities first: the hub decides each Commit
+  by the room's policy, and its refusal is the answer. Each answer says
+  what the other members see. A `<room>` is a channel, a room URI or a
+  catalogue number, not a one-to-one room's other user; outside the
+  agent's process the IRC front end sends the channel and the nick as
+  URIs. The system Chat takes all three.
 
 #### Which class each Modern verb is in
 
