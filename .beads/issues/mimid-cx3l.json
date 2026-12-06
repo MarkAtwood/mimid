@@ -1,0 +1,22 @@
+{
+  "id": "mimid-cx3l",
+  "title": "Hub accepts a Commit that makes a room parent-dependent on a parent it does not host",
+  "description": "Found by bead mimid-1wgh.55.10 (test refusals_of_policy_changes in crates/mimid-server/tests/hub_refusal_reasons.rs). Hub::create_room refuses a parent-dependent room whose parent_room this hub does not host, or whose participants are not a subset of the parent's (room/check_parent; room-policy-04 §5: 'A parent-dependent room is always hosted on the same Hub as the parent room'; decision mimid-1wgh.110). hub/update.rs stage_commit applies those rules only when the room is already parent-dependent at the start of the epoch (state.base), so a Commit by a holder of canChangeRoomMembershipStyle that replaces base_room_policy with parent_dependant = true and a parent_room elsewhere (or a hosted parent that lacks some participant) is accepted. Every later Commit that changes the participant list is then refused (parent-room-not-hosted, or not-in-parent), and the cascade from a parent never reaches it. Question for Mark: should such a Commit be refused, with the same reasons, checking the new base_room_policy against the hub's rooms as create_room does; or may a room never change parent_dependant/parent_room after creation at all? Either way the test above pins the current behaviour and its comment points here.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T11:33:11.273798708Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T11:33:11.273798708Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-cx3l",
+      "depends_on_id": "mimid-1wgh.55.10",
+      "type": "discovered-from",
+      "created_at": "2026-12-06T11:33:14.085618603Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.18",
+  "title": "status: show how long the oldest outbox entry has waited (needs a timestamp column and the agent's first schema migration)",
+  "description": "From mimid-1wgh.138.6 (commit 0aef5938). status shows a 'sent again' count, which restarts at 0 with the agent, instead of the oldest entry's age: the outbox keeps no timestamp, and adding a column changes mimid-agent-core SCHEMA_VERSION, which the agent refuses with no migration path. Doing this means giving the agent's database a migration path first (the server's store has one: numbered migrations). Worth it beyond this one column.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T11:19:47.295465703Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T11:19:47.295465703Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.18",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T11:19:47.379326861Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
