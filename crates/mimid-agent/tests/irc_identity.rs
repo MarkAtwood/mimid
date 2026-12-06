@@ -49,6 +49,7 @@ async fn device(server: &Server, dir: &Path, name: &str) -> Agent {
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()

@@ -111,7 +111,7 @@ async fn accept_loop(
         };
         let accepted = tokio::select! {
             () = stopped(&mut stop) => return,
-            accepted = listener.accept() => accepted,
+            accepted = crate::tcp::accept(&listener) => accepted,
         };
         let (stream, peer) = match accepted {
             Ok(accepted) => accepted,

@@ -212,6 +212,7 @@ pub async fn device_with(
         full_tree_hubs: Vec::new(),
         did_webvh,
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()

@@ -57,7 +57,7 @@ With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[server_tls]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. So a setting it does not name did not change.
 
@@ -127,6 +127,18 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 | `blob_quota_count` | integer | `256` | The most such uploads. Same rule. |
 
 There is no separate push setting: the live stream delivers as it goes. A stream that ends, or that the server refuses, is opened again by a sync the agent runs 1 second after the loss, then after 2, 4 and so on up to 60 seconds while it stays down (each delay drawn between half and all of that, so the agents of a restarted server do not all come back at once); the delay goes back to 1 second once a connection the server spoke on is lost. A connection refused at its hello (a revoked token: `unauthorized`) or closed before the server said anything more does not reset the delay, so such a stream settles at one try a minute. Any other sync, a fallback poll or one a client's write starts, also opens the stream, and `sync_interval_ms` keeps polling meanwhile. Attachments, sent or received, go over a second connection to the same endpoint, opened at the first transfer and closed after 30 seconds unused, so a large file does not hold up the answers on the first; if it cannot be opened, transfers fail until a delay that grows the same way, from 1 to 60 seconds, has run out. A received attachment that could not be fetched for a reason that may pass (the server down or busy) is tried again at later syncs, after a delay doubling from 30 seconds to an hour, at most 12 times. None of these delays is a setting. There is no `binding` key any more (decision mimid-1wgh.177): a file that still has one is refused at start as having an unknown key, so remove it.
+
+The connections to the server, and every connection the agent's listeners accept (`listen`, `[jmap] listen_tls`, `[irc]`, `[frontend]`), have Nagle's algorithm off (`TCP_NODELAY`): with it on, a small write that follows another not yet acknowledged waits for the peer's delayed ACK, about 40 ms on Linux (bead mimid-6z9i).
+
+### `[server_tls]`
+
+How the agent checks the certificate of an `https` `server_url`. Without the table it accepts a certificate that leads to one of the Web PKI roots compiled into it (the `webpki-roots` bundle), not the operating system's store.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `roots` | list of paths | `[]` | PEM files of CA certificates trusted for the server's certificate, in addition to the Web PKI roots: for a server whose certificate a private CA issued. Each file holds one or more `CERTIFICATE` blocks. The server's `[peer_tls] roots` is the same for its peers. |
+
+The files are read when the configuration is read, at start and at each `REHASH`: one that cannot be read, is larger than 4 MiB, holds no certificate or holds one that is not a usable CA certificate refuses the configuration, and the error names the file. A change needs a restart. Every connection the agent makes to its server, the live stream and the second connection for attachments, uses it.
 
 ### `[jmap]`
 

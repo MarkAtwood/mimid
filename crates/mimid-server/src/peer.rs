@@ -318,6 +318,22 @@ pub struct PeerClient {
 }
 
 /// The contents of a `[peer_tls]` file.
+/// The certificates of every `[peer_tls] roots` file, for the peer
+/// client and the hub's asset client
+/// ([`crate::hub::assets::client_builder`]).
+///
+/// # Errors
+///
+/// [`PeerError::TlsFile`] if a file cannot be read, [`PeerError::Http`]
+/// if one is not a PEM bundle.
+pub fn read_roots(tls: &crate::tls::PeerTlsConfig) -> Result<Vec<reqwest::Certificate>, PeerError> {
+    let mut roots = Vec::new();
+    for path in &tls.roots {
+        roots.extend(reqwest::Certificate::from_pem_bundle(&read(path)?).map_err(PeerError::Http)?);
+    }
+    Ok(roots)
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, PeerError> {
     std::fs::read(path).map_err(|source| PeerError::TlsFile {
         path: path.to_owned(),
@@ -417,12 +433,7 @@ impl PeerClient {
     ) -> Result<Self, PeerError> {
         // The roots are the same for every client; only the identity
         // differs, so they are read once.
-        let mut roots = Vec::new();
-        for path in &tls.roots {
-            roots.extend(
-                reqwest::Certificate::from_pem_bundle(&read(path)?).map_err(PeerError::Http)?,
-            );
-        }
+        let roots = read_roots(tls)?;
         let build = |identity: Option<&crate::tls::TlsConfig>| -> Result<_, PeerError> {
             let mut builder = reqwest::Client::builder()
                 .redirect(redirect::Policy::none())

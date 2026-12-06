@@ -126,6 +126,7 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()
@@ -1579,6 +1580,7 @@ async fn the_store_holds_the_state_lock_until_dropped() {
             full_tree_hubs: Vec::new(),
             did_webvh: Default::default(),
             world_access: Default::default(),
+            server_roots: Vec::new(),
         })
     };
     assert!(matches!(

@@ -268,6 +268,13 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&clock),
     )
     .spawn();
+    // Asset fetches go to peers' asset hosts, so they trust the peer
+    // roots too (bead mimid-9ebz).
+    let peer_roots =
+        mimid_server::peer::read_roots(&config.peer_tls).context("reading [peer_tls] roots")?;
+    let asset_client = mimid_server::hub::assets::client_builder(&peer_roots)
+        .build()
+        .context("building the asset client")?;
     let hub = Arc::new(
         Hub::open_with_requirements(
             store.clone(),
@@ -283,7 +290,8 @@ async fn main() -> anyhow::Result<()> {
         .with_base_url(config.base_url.clone())
         .with_local_key_material(Arc::clone(&key_packages) as _)
         .with_limits(config.field_limits())
-        .with_wire_profiles(wire_profiles.clone()),
+        .with_wire_profiles(wire_profiles.clone())
+        .with_asset_client(asset_client),
     );
     if follower
         .set_relay(Relay::new(Arc::clone(&hub), peers()?))
@@ -370,7 +378,7 @@ async fn main() -> anyhow::Result<()> {
             let mut stopped = local_stopped;
             Some(tokio::spawn(
                 axum::serve(
-                    listener,
+                    mimid_server::net::plain(listener),
                     mimid_server::local::router_with_signer(
                         Arc::clone(&hub),
                         store.clone(),
@@ -479,7 +487,7 @@ async fn main() -> anyhow::Result<()> {
             Some(server) => mimid_server::tls::serve(listener, server, app, shutdown).await,
             // Connection info lets a trusted proxy's address be recognised.
             None => axum::serve(
-                listener,
+                mimid_server::net::plain(listener),
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(shutdown)

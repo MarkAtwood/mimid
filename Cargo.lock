@@ -2721,6 +2721,7 @@ dependencies = [
  "mimid-server",
  "mimid-telemetry",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2729,6 +2730,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 

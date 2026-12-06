@@ -122,6 +122,7 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()
@@ -188,6 +189,7 @@ async fn edits_go_silent_as_the_store_says() {
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap();

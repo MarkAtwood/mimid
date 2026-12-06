@@ -41,6 +41,7 @@ use mimi_protocol::{
 use mimid_live::{AckResult, Op, code};
 
 use crate::AgentError;
+use crate::ServerTls;
 use crate::agent::ReportOutcome;
 use crate::backoff::Backoff;
 use crate::hello::SavedHello;
@@ -755,9 +756,10 @@ fn unexpected(what: &str, result: &AckResult) -> AgentError {
 }
 
 impl Provider {
-    /// Opens the live stream to the server at `server_url` with `token`.
-    pub async fn open(server_url: &str, token: &str) -> Result<Self, AgentError> {
-        let stream = Stream::open(server_url, token).await?;
+    /// Opens the live stream to the server at `server_url` with `token`,
+    /// over TLS accepting the certificates `tls` does.
+    pub async fn open(server_url: &str, token: &str, tls: &ServerTls) -> Result<Self, AgentError> {
+        let stream = Stream::open(server_url, token, tls).await?;
         if let Err(detail) = parse_hub_sender_bytes(&stream.hello().hub_sender) {
             stream.close().await;
             return Err(malformed("ProviderHello", detail));
@@ -769,11 +771,16 @@ impl Provider {
     /// of reach, from the hello it saved (bead mimid-7n7n.18;
     /// [`Stream::offline`]): no connection yet, and every call tries to
     /// open one.
-    pub fn offline(server_url: &str, token: &str, saved: &SavedHello) -> Result<Self, AgentError> {
+    pub fn offline(
+        server_url: &str,
+        token: &str,
+        saved: &SavedHello,
+        tls: &ServerTls,
+    ) -> Result<Self, AgentError> {
         let hello = saved.to_hello();
         parse_hub_sender_bytes(&hello.hub_sender)
             .map_err(|detail| malformed("the saved ProviderHello", detail))?;
-        Ok(Self::over(Stream::offline(server_url, token, hello)?))
+        Ok(Self::over(Stream::offline(server_url, token, hello, tls)?))
     }
 
     fn over(stream: Stream) -> Self {
@@ -1234,7 +1241,9 @@ mod tests {
                 tokio::spawn(serve_stalling(socket, stalled.clone()));
             }
         });
-        let provider = Provider::open(&base, "token").await.unwrap();
+        let provider = Provider::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         let fetch = spawn_fetch(provider.handle(), "https://a.example/assets/big");
         tokio::time::timeout(PROMPTLY, stalls.recv())
             .await
@@ -1305,7 +1314,9 @@ mod tests {
     async fn the_bulk_connection_opens_at_the_first_transfer_and_closes_when_idle() {
         const IDLE: Duration = Duration::from_millis(300);
         let (base, mut accepted) = fake_provider().await;
-        let provider = Provider::open(&base, "token").await.unwrap();
+        let provider = Provider::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         provider.stream().set_bulk_idle(IDLE);
         let handle = provider.handle().clone();
         let mut main = accepted.recv().await.unwrap();
@@ -1358,7 +1369,9 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_bulk_connection_is_opened_again_for_the_next_transfer() {
         let (base, mut accepted) = fake_provider().await;
-        let provider = Provider::open(&base, "token").await.unwrap();
+        let provider = Provider::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         let _main = accepted.recv().await.unwrap();
         let handle = provider.handle().clone();
         let bulk =

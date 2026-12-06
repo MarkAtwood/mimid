@@ -38,8 +38,6 @@
 //! - mimihubd's lines are stamped on arrival here, so a hop ending at one
 //!   includes the pipe (tens of microseconds).
 //! - `F2'` is mimid's own `elapsed_ms`, whole milliseconds.
-//! - The agent reaches its server through socat (see below): one more
-//!   local TLS-terminating hop than a deployment has.
 
 #![forbid(unsafe_code)]
 
@@ -444,35 +442,9 @@ client_certificate = true
     write(&token_file, token["token"].as_str().expect("token"));
     set_mode(&token_file, 0o600);
 
-    // --- the agent's way to its server. mimid-agent trusts the Web PKI
-    // roots only (tokio-tungstenite's webpki-roots), with no setting for
-    // another CA, so it cannot open wss to a server whose certificate
-    // the throwaway CA issued. It reaches the server through socat on
-    // loopback, plain to socat and TLS from socat to mimid's listener: one
-    // more local hop on F1 and R4, and one long-lived connection.
-    let _proxy = spawn(
-        "socat",
-        "socat",
-        &[
-            "-d",
-            "-d",
-            "TCP-LISTEN:8446,bind=127.0.0.1,reuseaddr,fork,nodelay",
-            &format!(
-                "OPENSSL:{MIMID}:8444,cafile={},verify=1,nodelay",
-                c("ca.pem")
-            ),
-        ],
-        &[],
-        &logs,
-        &tx,
-    );
-    lines
-        .until(0, "socat listening", |l| {
-            l.src == "socat" && l.text.contains("listening on")
-        })
-        .await;
-
-    // --- alice's agent, with only the front-end socket.
+    // --- alice's agent, with only the front-end socket. It reaches its
+    // server over wss at mimid's own listener, trusting the throwaway CA
+    // through `[server_tls] roots` (bead mimid-9ebz).
     let state = work.join("agent");
     std::fs::create_dir_all(&state).expect("agent dir");
     set_mode(&state, 0o700);
@@ -480,12 +452,15 @@ client_certificate = true
     write(
         &agent_config,
         &format!(
-            r#"server_url = "http://127.0.0.1:8446"
+            r#"server_url = "https://{MIMID}:8444"
 user_uri = "{ALICE}"
 token_file = "{token}"
 state_dir = "{state}"
 invites = "any"
 key_packages = 2
+
+[server_tls]
+roots = ["{ca}"]
 
 [jmap]
 enabled = false
@@ -495,6 +470,7 @@ enabled = true
 "#,
             token = token_file.display(),
             state = state.display(),
+            ca = c("ca.pem"),
         ),
     );
     let agent_env: Vec<(&str, String)> = vec![

@@ -32,12 +32,12 @@ WORK=$(mktemp -d "$WORK_ROOT/mimid-haven-latency.XXXXXX")
 trap '[ -n "${KEEP_WORK:-}" ] && echo "kept $WORK" >&2 || rm -rf "$WORK"' EXIT
 trap 'exit 130' INT TERM
 "$HERE/certs.sh" "$WORK/certs"
-# The agent and erin trust the throwaway CA for the server's and the
-# lane's certificates; mimid's server and mimihubd are given it in their
-# configuration.
+# Whatever reads the system's roots from SSL_CERT_FILE trusts the
+# throwaway CA; mimid's server, mimihubd, the agent ([server_tls] roots)
+# and erin (LANE_CA) are given it in their configuration.
 export SSL_CERT_FILE=$WORK/certs/ca.pem
 # A PID namespace too, with the orchestrator as its init: when it exits,
 # however it exits, the kernel kills every process it started (the hubs,
-# the agent, socat, erin), so a finished or failed run leaves nothing
+# the agent, erin), so a finished or failed run leaves nothing
 # running, and the trap above removes its state.
 unshare --user --map-root-user --net --pid --fork --kill-child bash -c 'ip link set lo up && exec "$0"' "$TOOL_TARGET/release/mimid-haven-latency"

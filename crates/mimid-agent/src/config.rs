@@ -15,6 +15,9 @@
 //! blob_quota_bytes = 268435456            # optional; unreferenced uploads kept
 //! blob_quota_count = 256                  # optional
 //!
+//! [server_tls]                            # optional
+//! roots = ["/etc/mimid-agent/server-ca.pem"]  # CAs for server_url's certificate
+//!
 //! [jmap]                                  # optional
 //! enabled = true                          # the default
 //! listen_tls = "100.64.1.2:8448"          # optional; needs [tls]
@@ -126,6 +129,14 @@
 //!
 //! `token_file` holds the user's bearer token at `server_url`, as issued by
 //! the server (`mimid admin ... token`); surrounding whitespace is ignored.
+//!
+//! `[server_tls] roots` lists PEM files of CA certificates trusted for the
+//! certificate of an `https` `server_url`, in addition to the Web PKI
+//! roots the agent trusts without it: for a server whose certificate a
+//! private CA issued (bead mimid-9ebz; mimid-server's `[peer_tls] roots`
+//! is the same for its peers). Each file holds one or more `CERTIFICATE`
+//! blocks; one that cannot be read or holds none refuses the
+//! configuration, naming the file. They are read at start.
 //!
 //! `allowed_origins` lists the web origins (RFC 6454 serializations:
 //! lowercase `http` or `https`, a host, an optional port, no path) that may
@@ -321,6 +332,10 @@ pub struct Config {
     pub user_uri: String,
     /// The file holding the user's bearer token at `server_url`.
     pub token_file: PathBuf,
+    /// How the server's TLS certificate is checked; the Web PKI roots
+    /// alone by default.
+    #[serde(default)]
+    pub server_tls: ServerTlsSetting,
     /// The agent's state directory (MLS keys, rooms, the local token).
     pub state_dir: PathBuf,
     /// Open a state directory or file that others on the machine can
@@ -692,6 +707,65 @@ impl DidWebvhSetting {
     }
 }
 
+/// The `[server_tls]` table: the certificates the agent accepts from its
+/// own server (bead mimid-9ebz). INVENTED, NOT FROM SPEC: named after
+/// mimid-server's `[peer_tls]`, whose `roots` does the same for peers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerTlsSetting {
+    /// PEM files of CA certificates trusted for the server's certificate,
+    /// in addition to the Web PKI roots
+    /// (`mimid_agent_core::AgentConfig::server_roots`).
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
+}
+
+/// The largest `[server_tls] roots` file read, in octets. INVENTED, NOT
+/// FROM SPEC: far above any CA bundle.
+pub const MAX_SERVER_ROOTS_FILE_LEN: u64 = 4 * 1024 * 1024;
+
+impl ServerTlsSetting {
+    /// The DER certificates of every `roots` file, in order.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::ServerRoots`], naming the file, for one that cannot
+    /// be read, is larger than [`MAX_SERVER_ROOTS_FILE_LEN`], holds no PEM
+    /// certificate, or holds one that is not a usable CA certificate.
+    pub fn read_roots(&self) -> Result<Vec<Vec<u8>>, ConfigError> {
+        use rustls::pki_types::CertificateDer;
+        use rustls::pki_types::pem::PemObject;
+
+        let mut roots = Vec::new();
+        for path in &self.roots {
+            let refused = |detail: String| ConfigError::ServerRoots {
+                path: path.clone(),
+                detail,
+            };
+            let len = std::fs::metadata(path)
+                .map_err(|e| refused(e.to_string()))?
+                .len();
+            if len > MAX_SERVER_ROOTS_FILE_LEN {
+                return Err(refused(format!(
+                    "larger than {MAX_SERVER_ROOTS_FILE_LEN} octets"
+                )));
+            }
+            let pem = std::fs::read(path).map_err(|e| refused(e.to_string()))?;
+            let found = CertificateDer::pem_slice_iter(&pem)
+                .map(|der| der.map(|der| der.as_ref().to_vec()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| refused(e.to_string()))?;
+            if found.is_empty() {
+                return Err(refused("no PEM certificate".to_owned()));
+            }
+            // Each file on its own, so that the error names it.
+            mimid_agent_core::ServerTls::new(&found).map_err(|e| refused(e.to_string()))?;
+            roots.extend(found);
+        }
+        Ok(roots)
+    }
+}
+
 /// The `[x509]` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -830,7 +904,8 @@ impl Config {
     /// keys, [`ConfigError::NotLoopback`] if `listen` is not a loopback
     /// address, [`ConfigError::NoListen`] with JMAP on and no `listen`,
     /// [`ConfigError::ServerUrl`] if `server_url` is not an `http` or
-    /// `https` URL, [`ConfigError::OutOfRange`] for a `sync_interval_ms` or
+    /// `https` URL, [`ConfigError::ServerRoots`] for a `[server_tls] roots`
+    /// file that cannot be used, [`ConfigError::OutOfRange`] for a `sync_interval_ms` or
     /// `key_packages` outside its bounds, [`ConfigError::Origin`] for a bad
     /// `allowed_origins` entry, [`ConfigError::IrcServerName`] for a bad
     /// `[irc].server_name`, [`ConfigError::NothingServed`] with JMAP
@@ -866,6 +941,7 @@ impl Config {
             server_url,
             user_uri,
             token_file,
+            server_tls,
             state_dir,
             allow_world_access_to_state,
             listen,
@@ -897,6 +973,7 @@ impl Config {
             ("server_url", server_url == &running.server_url),
             ("user_uri", user_uri == &running.user_uri),
             ("token_file", token_file == &running.token_file),
+            ("[server_tls]", server_tls == &running.server_tls),
             ("state_dir", state_dir == &running.state_dir),
             (
                 "allow_world_access_to_state",
@@ -957,6 +1034,7 @@ impl Config {
         if !scheme_ok {
             return Err(ConfigError::ServerUrl(self.server_url.clone()));
         }
+        self.server_tls.read_roots()?;
         if self.sync_interval_ms < MIN_SYNC_INTERVAL_MS {
             return Err(ConfigError::OutOfRange("sync_interval_ms"));
         }
@@ -1159,6 +1237,14 @@ pub enum ConfigError {
     /// `server_url` is not an `http` or `https` URL.
     #[error("server_url {0:?} is not an http or https URL")]
     ServerUrl(String),
+    /// A `[server_tls] roots` file cannot be used.
+    #[error("[server_tls] roots: {}: {detail}", path.display())]
+    ServerRoots {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with it.
+        detail: String,
+    },
     /// A number is outside its bounds.
     #[error("{0} is out of range")]
     OutOfRange(&'static str),
@@ -1885,6 +1971,77 @@ mod tests {
             added("key_packages = 7\nsync_interval_ms = 1000").needs_restart,
             ["sync_interval_ms", "key_packages"]
         );
+    }
+
+    /// `[server_tls] roots` (bead mimid-9ebz): a PEM CA file is read into
+    /// its DER; a file that is missing, holds no certificate or holds a
+    /// block that is no certificate refuses the configuration, naming the
+    /// file; a change needs a restart.
+    #[test]
+    fn server_tls_roots_are_read_and_a_bad_file_is_refused() {
+        let fixture = |name: &str| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tls")
+                .join(name)
+        };
+        let base = config_with_listen("127.0.0.1:8484");
+        let running = Config::parse(&base).unwrap();
+        assert!(running.server_tls.read_roots().unwrap().is_empty());
+        let with = |path: &Path| {
+            Config::parse(&format!(
+                "{base}\n[server_tls]\nroots = [\"{}\"]\n",
+                path.display()
+            ))
+        };
+        let config = with(&fixture("ca.pem")).unwrap();
+        // The oracle: the base64 between the PEM armour, decoded apart
+        // from the parser under test.
+        let pem = std::fs::read_to_string(fixture("ca.pem")).unwrap();
+        let body: String = pem
+            .lines()
+            .skip_while(|l| !l.starts_with("-----BEGIN CERTIFICATE"))
+            .skip(1)
+            .take_while(|l| !l.starts_with("-----END"))
+            .collect();
+        let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, body).unwrap();
+        assert_eq!(config.server_tls.read_roots().unwrap(), [der]);
+        assert_eq!(
+            config.changes_against(&running).needs_restart,
+            ["[server_tls]"]
+        );
+
+        let dir = std::env::temp_dir().join(format!("mimid-server-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let not_a_certificate = dir.join("garbage.pem");
+        std::fs::write(
+            &not_a_certificate,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        for path in [
+            PathBuf::from("/nonexistent/server-ca.pem"),
+            fixture("server.key"),
+            not_a_certificate,
+        ] {
+            match with(&path) {
+                Err(error @ ConfigError::ServerRoots { .. }) => {
+                    let ConfigError::ServerRoots { path: named, .. } = &error else {
+                        unreachable!()
+                    };
+                    assert_eq!(named, &path);
+                    assert!(
+                        error.to_string().contains(&path.display().to_string()),
+                        "{error}"
+                    );
+                }
+                other => panic!("{}: {other:?}", path.display()),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(
+            Config::parse(&format!("{base}\n[server_tls]\nroot = []\n")),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     /// AGENTS.md's limit rule over a file a client can have read again

@@ -367,6 +367,18 @@ async fn write_frames(
     end(&pending, &closer);
 }
 
+/// A TCP connection to `address`, with Nagle's algorithm off
+/// (`TCP_NODELAY`; bead mimid-6z9i): requests are small frames, often
+/// written back to back, and with it on each after the first waits for
+/// the agent's delayed ACK, about 40 ms on Linux. A socket on which it
+/// cannot be set is used anyway, as it was before.
+async fn tcp(address: impl tokio::net::ToSocketAddrs) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(address).await?;
+    // Only slower without it, never wrong.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
 /// A TLS connection to `address` whose certificate `config` must accept
 /// for `server_name`.
 async fn tls(
@@ -374,7 +386,7 @@ async fn tls(
     server_name: &tokio_rustls::rustls::pki_types::ServerName<'static>,
     config: &Arc<tokio_rustls::rustls::ClientConfig>,
 ) -> std::io::Result<Stream> {
-    let tcp = TcpStream::connect(address).await?;
+    let tcp = tcp(address).await?;
     let connector = tokio_rustls::TlsConnector::from(Arc::clone(config));
     let stream = connector.connect(server_name.clone(), tcp).await?;
     Ok(Box::new(stream))
@@ -397,7 +409,7 @@ async fn connect(transport: &Transport) -> Result<(Input, Output), ConnectError>
                     })?;
             Box::new(stream)
         }
-        Transport::Tcp(addr) => Box::new(TcpStream::connect(addr).await.map_err(io)?),
+        Transport::Tcp(addr) => Box::new(tcp(addr).await.map_err(io)?),
         Transport::Tls {
             address,
             server_name,
@@ -706,6 +718,15 @@ mod tests {
             tls: Arc::new(config),
             origin: origin.to_owned(),
         }
+    }
+
+    /// A TCP connection, plain or under TLS or a WebSocket, has Nagle's
+    /// algorithm off.
+    #[tokio::test]
+    async fn tcp_connections_have_nagle_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tcp(listener.local_addr().unwrap()).await.unwrap();
+        assert!(stream.nodelay().unwrap(), "TCP_NODELAY is not set");
     }
 
     /// A URL that is no WebSocket's, a `ws:` one (the agent serves the

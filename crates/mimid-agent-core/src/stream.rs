@@ -96,6 +96,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use crate::AgentError;
+use crate::ServerTls;
 use crate::backoff::Backoff;
 use crate::provider::Fetched;
 use crate::uri::normalized_uri;
@@ -306,12 +307,38 @@ pub(crate) fn method_error(method: &str, error: &ErrorMessage) -> AgentError {
     }
 }
 
+/// Opens the WebSocket at `url`, its messages and frames bounded by
+/// [`MAX_MESSAGE_BYTES`], its certificate checked against `tls` for a
+/// `wss:` URL, with Nagle's algorithm off (`TCP_NODELAY`):
+/// requests are small frames, often written back to back, and with it on
+/// the second waits for the server's delayed ACK of the first, about
+/// 40 ms on Linux (bead mimid-6z9i).
+async fn connect(
+    url: &str,
+    tls: &ServerTls,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_MESSAGE_BYTES);
+    config.max_frame_size = Some(MAX_MESSAGE_BYTES);
+    tokio_tungstenite::connect_async_tls_with_config(url, Some(config), true, Some(tls.connector()))
+        .await
+}
+
 impl Connection {
     /// Connects and says hello. The reader notifies `wake` for what the
     /// agent receives; the reader and the writer each notify `lost` when
     /// they end.
     async fn open(
         url: &str,
+        tls: &ServerTls,
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
@@ -322,12 +349,13 @@ impl Connection {
         let seed = mimi_mls::label::random_array::<8>()
             .map(u64::from_le_bytes)
             .unwrap_or_default();
-        Self::open_seeded(url, token, wake, lost, notices, seed).await
+        Self::open_seeded(url, tls, token, wake, lost, notices, seed).await
     }
 
     /// [`Connection::open`], jittering the keepalive probes from `seed`.
     async fn open_seeded(
         url: &str,
+        tls: &ServerTls,
         token: &str,
         wake: &Arc<Notify>,
         lost: &Arc<Notify>,
@@ -335,27 +363,21 @@ impl Connection {
         seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
-        let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(MAX_MESSAGE_BYTES);
-        config.max_frame_size = Some(MAX_MESSAGE_BYTES);
-        let (socket, _) = tokio::time::timeout(
-            TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(url, Some(config), false),
-        )
-        .await
-        .map_err(|_| stream_error(WHAT, "timed out"))?
-        .map_err(|e| match e {
-            // A server without the stream has no such route.
-            tokio_tungstenite::tungstenite::Error::Http(response)
-                if response.status()
-                    == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
-            {
-                AgentError::StreamOff {
-                    url: url.to_owned(),
+        let (socket, _) = tokio::time::timeout(TIMEOUT, connect(url, tls))
+            .await
+            .map_err(|_| stream_error(WHAT, "timed out"))?
+            .map_err(|e| match e {
+                // A server without the stream has no such route.
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status()
+                        == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
+                {
+                    AgentError::StreamOff {
+                        url: url.to_owned(),
+                    }
                 }
-            }
-            e => stream_error(WHAT, e.to_string()),
-        })?;
+                e => stream_error(WHAT, e.to_string()),
+            })?;
         let (mut sink, mut source) = socket.split();
         let hello = ClientMessage::Hello(ClientHello {
             versions: vec![VERSION],
@@ -690,6 +712,8 @@ pub(crate) struct Stream {
 /// What [`Stream`] shares with its reconnection task.
 struct Link {
     url: String,
+    /// The certificates its `wss:` connections accept.
+    tls: ServerTls,
     token: String,
     /// What the provider said in its last hello, or, before the first
     /// connection of a stream opened offline ([`Stream::offline`]), in
@@ -989,10 +1013,15 @@ impl Drop for Stream {
 }
 
 impl Link {
-    /// A link to `url` with `token`, its current connection `connection`
+    /// A link to `url`, trusting `tls`, with `token`, its current connection `connection`
     /// and the provider's `hello`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per field of the link"
+    )]
     fn new(
         url: String,
+        tls: ServerTls,
         token: &str,
         hello: ProviderHello,
         connection: Connection,
@@ -1002,6 +1031,7 @@ impl Link {
     ) -> Self {
         Self {
             url,
+            tls,
             token: token.to_owned(),
             hello: Mutex::new(hello),
             reached: AtomicBool::new(false),
@@ -1034,8 +1064,15 @@ impl Link {
     /// they end, and takes its hello ([`Link::adopt`]); a connection
     /// whose hello is not taken is closed.
     async fn open_connection(&self, lost: &Arc<Notify>) -> Result<Connection, AgentError> {
-        let (connection, hello) =
-            Connection::open(&self.url, &self.token, &self.wake, lost, &self.notices).await?;
+        let (connection, hello) = Connection::open(
+            &self.url,
+            &self.tls,
+            &self.token,
+            &self.wake,
+            lost,
+            &self.notices,
+        )
+        .await?;
         if let Err(error) = self.adopt(hello) {
             connection.close().await;
             return Err(error);
@@ -1198,15 +1235,26 @@ fn live_url(server_url: &str) -> Result<String, AgentError> {
 }
 
 impl Stream {
-    /// Connects to `<server_url>/mimid/live` and says hello.
-    pub async fn open(server_url: &str, token: &str) -> Result<Self, AgentError> {
+    /// Connects to `<server_url>/mimid/live`, over TLS accepting the
+    /// certificates `tls` does, and says hello.
+    pub async fn open(server_url: &str, token: &str, tls: &ServerTls) -> Result<Self, AgentError> {
         let url = live_url(server_url)?;
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
         let notices = Arc::new(Notices::all());
-        let (connection, hello) = Connection::open(&url, token, &wake, &lost, &notices).await?;
+        let (connection, hello) =
+            Connection::open(&url, tls, token, &wake, &lost, &notices).await?;
         Ok(Self::over(
-            Link::new(url, token, hello, connection, wake, lost, notices),
+            Link::new(
+                url,
+                tls.clone(),
+                token,
+                hello,
+                connection,
+                wake,
+                lost,
+                notices,
+            ),
             true,
         ))
     }
@@ -1221,6 +1269,7 @@ impl Stream {
         server_url: &str,
         token: &str,
         hello: ProviderHello,
+        tls: &ServerTls,
     ) -> Result<Self, AgentError> {
         let url = live_url(server_url)?;
         let notices = Arc::new(Notices::all());
@@ -1228,6 +1277,7 @@ impl Stream {
         Ok(Self::over(
             Link::new(
                 url,
+                tls.clone(),
                 token,
                 hello,
                 connection,
@@ -1702,6 +1752,30 @@ pub(crate) mod tests {
     }
 
     /// A `ProviderHello` for a fake provider, stating `keepalive`.
+    /// The live stream's socket has Nagle's algorithm off: with it on,
+    /// a frame the agent writes while one before it is unacknowledged
+    /// waits for the peer's delayed ACK, about 40 ms on Linux (bead
+    /// mimid-6z9i).
+    #[tokio::test]
+    async fn the_stream_socket_has_nagle_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            mimid_live::PATH
+        );
+        let provider = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (socket, _) = connect(&url, &ServerTls::new(&[]).unwrap()).await.unwrap();
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+            panic!("a ws: URL is plain TCP")
+        };
+        assert!(tcp.nodelay().unwrap(), "TCP_NODELAY is not set");
+        drop(provider.await.unwrap());
+    }
+
     fn provider_hello(keepalive: Option<Keepalive>) -> ProviderHello {
         ProviderHello {
             version: VERSION,
@@ -1793,7 +1867,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn answers_out_of_order_are_matched_by_id() {
         let (base, mut accepted) = fake_provider().await;
-        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
         let mut socket = accepted.recv().await.unwrap();
         let fetch = |url: &str| {
             let stream = Arc::clone(&stream);
@@ -1865,7 +1943,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn failed_bulk_opens_back_off() {
         let (base, taken, kept) = provider_refusing_more().await;
-        let stream = Stream::open(&base, "token").await.unwrap();
+        let stream = Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         let _socket = kept.await.unwrap();
         let fetch = || {
             stream.transfer(
@@ -1934,7 +2014,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn changed_sets_the_notices_it_names() {
         let (base, mut accepted) = fake_provider().await;
-        let stream = Stream::open(&base, "token").await.unwrap();
+        let stream = Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         let mut socket = accepted.recv().await.unwrap();
         assert_eq!(take_all(&stream), Notice::ALL);
         assert_eq!(take_all(&stream), []);
@@ -1954,7 +2036,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn every_subscribe_ack_sets_every_notice() {
         let (base, mut accepted) = fake_provider().await;
-        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
         let mut socket = accepted.recv().await.unwrap();
         take_all(&stream);
         let calling = Arc::clone(&stream);
@@ -1997,7 +2083,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_notice_taken_stays_clear_until_marked() {
         let (base, _accepted) = fake_provider().await;
-        let stream = Stream::open(&base, "token").await.unwrap();
+        let stream = Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         assert!(stream.take_changed(Notice::KeyPackage));
         assert!(!stream.take_changed(Notice::KeyPackage));
         stream.mark_changed(Notice::KeyPackage);
@@ -2015,7 +2103,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_call_that_reconnects_wakes_the_sync() {
         let (base, mut accepted) = fake_provider().await;
-        let stream = Arc::new(Stream::open(&base, "token").await.unwrap());
+        let stream = Arc::new(
+            Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+                .await
+                .unwrap(),
+        );
         stream.keeper.abort();
         let socket = accepted.recv().await.unwrap();
         drop(socket);
@@ -2051,7 +2143,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_call_on_a_connection_already_lost_fails_at_once() {
         let (base, mut accepted) = fake_provider().await;
-        let stream = Stream::open(&base, "token").await.unwrap();
+        let stream = Stream::open(&base, "token", &ServerTls::new(&[]).unwrap())
+            .await
+            .unwrap();
         stream.keeper.abort();
         let connection = Arc::clone(&*stream.link.connection.lock().await);
         drop(accepted.recv().await.unwrap());
@@ -2145,9 +2239,17 @@ pub(crate) mod tests {
         let wake = Arc::new(Notify::new());
         let lost = Arc::new(Notify::new());
         let notices = Arc::new(Notices::all());
-        let (connection, _) = Connection::open_seeded(&url, "token", &wake, &lost, &notices, SEED)
-            .await
-            .unwrap();
+        let (connection, _) = Connection::open_seeded(
+            &url,
+            &ServerTls::new(&[]).unwrap(),
+            "token",
+            &wake,
+            &lost,
+            &notices,
+            SEED,
+        )
+        .await
+        .unwrap();
         let connection = Arc::new(connection);
         let sending = Arc::clone(&connection);
         let sender = tokio::spawn(async move {
@@ -2200,7 +2302,8 @@ pub(crate) mod tests {
         let mut saved = provider_hello(None);
         saved.room_id_prefix = "mimi://a.example/old/".to_owned();
         saved.hub_sender[1] = 9;
-        let stream = Stream::offline(&base, "token", saved.clone()).unwrap();
+        let stream =
+            Stream::offline(&base, "token", saved.clone(), &ServerTls::new(&[]).unwrap()).unwrap();
         assert!(!stream.reached());
         assert_eq!(stream.hello(), saved);
         stream.barrier().await.unwrap();
@@ -2219,7 +2322,7 @@ pub(crate) mod tests {
         let (base, _accepted) = fake_provider().await;
         let mut saved = provider_hello(None);
         saved.user_uri = "mimi://a.example/u/bob".to_owned();
-        let stream = Stream::offline(&base, "token", saved).unwrap();
+        let stream = Stream::offline(&base, "token", saved, &ServerTls::new(&[]).unwrap()).unwrap();
         for _ in 0..2 {
             match stream.barrier().await {
                 Err(AgentError::WrongUser {

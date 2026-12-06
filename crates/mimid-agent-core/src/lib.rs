@@ -239,6 +239,7 @@ pub mod media;
 mod outbox;
 mod provider;
 pub mod self_room;
+mod server_tls;
 mod state;
 mod stream;
 pub mod uri;
@@ -269,6 +270,7 @@ pub use provider::{
     ACCEPTED_NAMESPACE, ChatList, ConsentRecord, KeyPackageList, ProviderHandle,
     PublishedKeyPackage,
 };
+pub use server_tls::ServerTls;
 pub use state::RoomStatus;
 pub use state::{DATABASE_FILE, SCHEMA_VERSION, describe_state, mark_out_of_sync};
 #[cfg(feature = "fail-points")]

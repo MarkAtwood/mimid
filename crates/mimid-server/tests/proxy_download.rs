@@ -60,8 +60,6 @@ async fn asset_server() -> SocketAddr {
 /// a client that trusts the fixture CA and finds assets.b.example at
 /// `addr`.
 async fn hub_router(addr: SocketAddr) -> (Router, tempfile::TempDir) {
-    let dir = tempfile::tempdir().unwrap();
-    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let ca = std::fs::read(format!("{FIXTURES}/ca.pem")).unwrap();
     let client = reqwest::Client::builder()
         .tls_certs_only([reqwest::Certificate::from_pem(&ca).unwrap()])
@@ -70,6 +68,14 @@ async fn hub_router(addr: SocketAddr) -> (Router, tempfile::TempDir) {
         .https_only(true)
         .build()
         .unwrap();
+    hub_router_with(client).await
+}
+
+/// The router of a.example's hub with b.example as its peer, fetching
+/// with `client`.
+async fn hub_router_with(client: reqwest::Client) -> (Router, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let peers = PeerClient::new(
         &domain(),
         BTreeMap::from([(
@@ -128,6 +134,33 @@ async fn a_peer_gets_a_peer_hosted_asset_through_the_hub() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(content_type.as_deref(), Some("image/png"));
     assert_eq!(body, ASSET);
+}
+
+/// The asset client the binary builds trusts `[peer_tls] roots` (bead
+/// mimid-9ebz): a peer's asset host whose certificate the fixture CA
+/// issued is fetched with that CA as a root, and refused at the TLS
+/// layer without it (the fixture CA is in no system store).
+#[tokio::test]
+async fn the_asset_client_trusts_the_peer_roots() {
+    let addr = asset_server().await;
+    let url = format!("https://assets.b.example:{}/a/1", addr.port());
+    let tls: mimid_server::tls::PeerTlsConfig =
+        toml::from_str(&format!("roots = [\"{FIXTURES}/ca.pem\"]")).unwrap();
+    let roots = mimid_server::peer::read_roots(&tls).unwrap();
+    assert_eq!(roots.len(), 1);
+    for (roots, fetched) in [(&[][..], false), (&roots[..], true)] {
+        let client = mimid_server::hub::assets::client_builder(roots)
+            .resolve("assets.b.example", addr)
+            .build()
+            .unwrap();
+        let (app, _dir) = hub_router_with(client).await;
+        let (status, _, body) = get_asset(&app, "mimi@b.example", &url).await;
+        if fetched {
+            assert_eq!((status, body.as_slice()), (StatusCode::OK, ASSET));
+        } else {
+            assert_ne!(status, StatusCode::OK);
+        }
+    }
 }
 
 #[tokio::test]

@@ -208,9 +208,26 @@ async fn accept_tls(
     tls: Option<&(TcpListener, SocketAddr, TlsAcceptor)>,
 ) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
     match tls {
-        Some((listener, _, _)) => listener.accept().await,
+        Some((listener, _, _)) => accept(listener).await,
         None => std::future::pending().await,
     }
+}
+
+/// The next connection on `listener`, with Nagle's algorithm off
+/// (`TCP_NODELAY`; bead mimid-6z9i): the server's lines are small writes,
+/// often several back to back, and with it on each after the first waits
+/// for the client's delayed ACK, about 40 ms on Linux. A socket on which
+/// it cannot be set is served anyway.
+async fn accept(listener: &TcpListener) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(
+            peer = %peer,
+            error = &error as &dyn std::error::Error,
+            "TCP_NODELAY could not be set"
+        );
+    }
+    Ok((stream, peer))
 }
 
 impl IrcFrontEnd {
@@ -452,7 +469,7 @@ impl IrcFrontEnd {
                     ),
                 },
                 () = stopped(&mut stop) => break,
-                accepted = self.listener.accept() => match accepted {
+                accepted = accept(&self.listener) => match accepted {
                     Ok((stream, peer)) => {
                         // Any peer that can reach the address is served;
                         // the credential check before registration ends
@@ -471,5 +488,22 @@ impl IrcFrontEnd {
             }
         }
         while connections.join_next().await.is_some() {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server's end of an IRC connection has Nagle's algorithm off.
+    #[tokio::test]
+    async fn accepted_connections_have_nagle_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = accept(&listener).await.unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert!(stream.nodelay().unwrap(), "TCP_NODELAY is not set");
     }
 }

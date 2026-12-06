@@ -215,7 +215,7 @@ TLS toward peers, when `mimid` connects to their `https` base URLs.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `roots` | list of paths | `[]` | PEM files of CA certificates trusted for peers' server certificates, in addition to the system's. |
+| `roots` | list of paths | `[]` | PEM files of CA certificates trusted for peers' server certificates, in addition to the system's: for requests to peers, and for the asset fetches the hub makes from peers' asset hosts (proxyDownload and a local user's `FetchAsset`). |
 
 `[peer_tls.identity]` (optional): this provider's client certificate. Naming it here presents it to nobody.
 
@@ -503,6 +503,8 @@ On `listen`:
 - `/mimid/live`: the live stream, a WebSocket and the only way this provider's users' agents reach it (decision mimid-1wgh.177), with bearer tokens from `mimid admin token`. It needs no client certificate. A quiet connection is sent a WebSocket Ping every 32 to 48 seconds, and one that has sent nothing at all for two minutes is closed at the next Ping due, between 120 and 168 seconds after it was last heard, so a carrier a middlebox has reaped is noticed without waiting for the next request (decision mimid-1wgh.133). That is the keepalive pair the server states, `minIntervalSeconds` 30 and `maxIdleSeconds` 120; an agent may state its own pair in its hello, and is then probed on that one. The rules are in [binary-live-stream.md §13](design/binary-live-stream.md#13-keepalive). There is no setting for the server's pair;
 - `/assets/<blobId>`: attachments.
 
+Every connection accepted on `listen` and `local_listen`, with `[tls]` or without, has Nagle's algorithm off (`TCP_NODELAY`): the live stream writes small frames back to back, and with it on the second waits for the agent's delayed ACK of the first, about 40 ms on Linux (bead mimid-6z9i). Requests to peers already had it off, as reqwest's default.
+
 There is no JMAP endpoint on the server any more: `/.well-known/jmap` and `/jmap/...` answer `404`. The agent serves JMAP Chat to its own clients locally (see [agent.md](agent.md)). A configuration file that still has `live_stream` is refused at start as having an unknown key; remove the line.
 
 On `local_listen`, loopback only: `/local/v1/...`, the routes `mimid admin` uses.
@@ -511,4 +513,4 @@ One provider sends another at most 4 MiB in a request or response body. See "Lim
 
 ## The user's side: `mimid-agent` and `mimid-irc`
 
-The server serves no user's plaintext. Each user runs `mimid-agent` on their own device, which serves JMAP Chat and, with `[irc]`, IRC (see [agent.md](agent.md)). The agent's IRC server can also run as a program of its own, `mimid-irc <mimid-irc.toml>`, beside the agent and with the same user's account: the agent turns on `[frontend]`, and `mimid-irc` connects to `<agent state_dir>/frontend.sock` with the agent token or an app password, keeps its names and Web Push subscriptions in its own `state_dir`, and serves IRC from its own listeners and certificate files. Nothing changes on the server for either. The configuration, running more than one, and what `REHASH` reads are in [agent.md](agent.md#irc-out-of-the-agents-process-mimid-irc).
+The server serves no user's plaintext. Each user runs `mimid-agent` on their own device, which serves JMAP Chat and, with `[irc]`, IRC (see [agent.md](agent.md)). The agent's IRC server can also run as a program of its own, `mimid-irc <mimid-irc.toml>`, beside the agent and with the same user's account: the agent turns on `[frontend]`, and `mimid-irc` connects to `<agent state_dir>/frontend.sock` with the agent token or an app password, keeps its names and Web Push subscriptions in its own `state_dir`, and serves IRC from its own listeners and certificate files. Nothing changes on the server for either. The configuration, running more than one, and what `REHASH` reads are in [agent.md](agent.md#irc-out-of-the-agents-process-mimid-irc). An agent reaching a server whose certificate a private CA issued names that CA in its own `[server_tls] roots` ([agent.md](agent.md#server_tls)).

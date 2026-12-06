@@ -70,6 +70,7 @@ async fn bob_agent(server: &Server, dir: &Path) -> Agent {
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()

@@ -35,6 +35,7 @@ fn config(
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     }
 }
 
