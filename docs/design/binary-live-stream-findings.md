@@ -369,7 +369,7 @@ went.
 
 **Decision.** Take; mimid-server implements `KeyPackage/changes` and the agent uses it. (Mark, 2026-11-20.)
 
-Built: a `key_package_change` log written by triggers on `key_package` (migration 0013); the KeyPackage state is its highest number for the account; `KeyPackage/changes` is standard `/changes` with `maxChanges`. The agent keeps the ids of its own KeyPackages and drops those `destroyed` names (`Agent::refresh_key_packages`); on the stream, which has no counterpart, it lists them (`ListKeyPackages`).
+Built: a `key_package_change` log written by triggers on `key_package` (migration 0013); the KeyPackage state is its highest number for the account; `KeyPackage/changes` is standard `/changes` with `maxChanges`. The agent keeps the ids of its own KeyPackages and drops those `destroyed` names (`Agent::refresh_key_packages`); on the stream, which has no counterpart, it lists them (`ListKeyPackages`). `KeyPackage/changes` went with the JMAP binding (decision mimid-1wgh.177); since then the log keeps only each account's highest row, the state (migration 0028, bead mimid-1wgh.177.1.44).
 
 ## F10. Nothing bounds the size of the MLS objects a client sends
 

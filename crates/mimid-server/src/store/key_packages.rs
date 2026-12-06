@@ -425,25 +425,11 @@ impl Store {
     }
 }
 
-/// What [`Store::key_package_changes`] found (findings log F9).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyPackageChanges {
-    /// KeyPackageRefs stored since, and still stored.
-    pub created: Vec<Vec<u8>>,
-    /// KeyPackageRefs removed and stored again since.
-    pub updated: Vec<Vec<u8>>,
-    /// KeyPackageRefs stored before and removed since: destroyed, replaced
-    /// or handed out to a keyMaterial request.
-    pub destroyed: Vec<Vec<u8>>,
-    /// The change-log number the client is at after these changes.
-    pub new_modseq: u64,
-    /// Whether more changes follow `new_modseq`.
-    pub has_more: bool,
-}
-
 impl Store {
     /// `user_uri`'s KeyPackage state: the highest number of the change
-    /// log among the user's rows, or 0 (findings log F9).
+    /// log among the user's rows, or 0 (findings log F9). The log keeps
+    /// only that row per user (migration 0028; bead
+    /// mimid-1wgh.177.1.44), so the state is all it can tell.
     ///
     /// # Errors
     ///
@@ -456,82 +442,6 @@ impl Store {
         .fetch_one(&self.reader)
         .await?;
         from_sql_int(modseq)
-    }
-
-    /// The changes to `user_uri`'s KeyPackages after the change-log number
-    /// `since` (findings log F9), at most `max_changes` KeyPackageRefs of
-    /// them; `None` if `since` is ahead of the user's state. A KeyPackage
-    /// stored and removed again since is left out.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlx`] if the query fails, and
-    /// [`StoreError::OutOfRange`] if `since` does not fit SQLite.
-    pub async fn key_package_changes(
-        &self,
-        user_uri: &str,
-        since: u64,
-        max_changes: Option<u64>,
-    ) -> Result<Option<KeyPackageChanges>, StoreError> {
-        let mut tx = self.reader.begin().await?;
-        let current: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(modseq), 0) FROM key_package_change WHERE user_uri = ?",
-        )
-        .bind(user_uri)
-        .fetch_one(&mut *tx)
-        .await?;
-        let current = from_sql_int(current)?;
-        if since > current {
-            return Ok(None);
-        }
-        let rows: Vec<(i64, Vec<u8>, bool)> = sqlx::query_as(
-            "SELECT modseq, ref, destroyed FROM key_package_change \
-             WHERE user_uri = ? AND modseq > ? ORDER BY modseq",
-        )
-        .bind(user_uri)
-        .bind(to_sql_int(since)?)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        // Per ref: whether it was stored at `since` (its first change is a
-        // removal) and whether it is stored now (its last change is not).
-        let mut order: Vec<Vec<u8>> = Vec::new();
-        let mut seen: std::collections::BTreeMap<Vec<u8>, (bool, bool)> =
-            std::collections::BTreeMap::new();
-        let mut new_modseq = since;
-        let mut has_more = false;
-        for (modseq, reference, destroyed) in rows {
-            if !seen.contains_key(&reference) {
-                if max_changes.is_some_and(|max| order.len() as u64 >= max) {
-                    has_more = true;
-                    break;
-                }
-                order.push(reference.clone());
-                seen.insert(reference.clone(), (destroyed, !destroyed));
-            } else if let Some(entry) = seen.get_mut(&reference) {
-                entry.1 = !destroyed;
-            }
-            new_modseq = from_sql_int(modseq)?;
-        }
-        if !has_more {
-            new_modseq = current;
-        }
-        let mut changes = KeyPackageChanges {
-            created: Vec::new(),
-            updated: Vec::new(),
-            destroyed: Vec::new(),
-            new_modseq,
-            has_more,
-        };
-        for reference in order {
-            match seen.get(&reference) {
-                Some((false, true)) => changes.created.push(reference),
-                Some((true, true)) => changes.updated.push(reference),
-                Some((true, false)) => changes.destroyed.push(reference),
-                _ => {}
-            }
-        }
-        Ok(Some(changes))
     }
 }
 
@@ -814,6 +724,77 @@ mod tests {
                 .delete_key_package("mimi://b.example/u/bob", b"r1")
                 .await
                 .unwrap()
+        );
+    }
+
+    async fn change_rows(store: &Store, user_uri: &str) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT modseq FROM key_package_change WHERE user_uri = ? ORDER BY modseq",
+        )
+        .bind(user_uri)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Bead mimid-1wgh.177.1.44: the change log keeps one row per user,
+    /// the one that is the user's KeyPackage state, however many
+    /// KeyPackages are published, destroyed and handed out; the state
+    /// still moves on each, never goes back, and another user's row is
+    /// left alone.
+    #[tokio::test]
+    async fn change_log_keeps_one_row_per_user_and_the_state_still_moves() {
+        let (_dir, store) = open().await;
+        let bob = "mimi://b.example/u/bob";
+        let eve = "mimi://b.example/u/eve";
+        store
+            .insert_key_package(&NewKeyPackage {
+                user_uri: eve,
+                ..new("e1", b"e1", false)
+            })
+            .await
+            .unwrap();
+        let eve_state = store.key_package_modseq(eve).await.unwrap();
+        store
+            .insert_key_package(&new("c1", b"lr", true))
+            .await
+            .unwrap();
+        let last_resort = vec![vec![ClaimCandidate {
+            reference: b"lr",
+            client_id: "c1",
+            last_resort: true,
+        }]];
+        let mut state = store.key_package_modseq(bob).await.unwrap();
+        for round in 0..20u8 {
+            let reference = [b'r', round];
+            store
+                .insert_key_package(&new("c1", &reference, false))
+                .await
+                .unwrap();
+            let published = store.key_package_modseq(bob).await.unwrap();
+            assert!(published > state);
+            assert!(store.delete_key_package(bob, &reference).await.unwrap());
+            let destroyed = store.key_package_modseq(bob).await.unwrap();
+            assert!(destroyed > published);
+            assert_eq!(
+                store
+                    .claim_key_packages(&CLAIM, &last_resort)
+                    .await
+                    .unwrap(),
+                [Some(0)]
+            );
+            let handed_out = store.key_package_modseq(bob).await.unwrap();
+            assert!(handed_out > destroyed);
+            state = handed_out;
+            assert_eq!(
+                change_rows(&store, bob).await,
+                [i64::try_from(state).unwrap()]
+            );
+        }
+        assert_eq!(store.key_package_modseq(eve).await.unwrap(), eve_state);
+        assert_eq!(
+            change_rows(&store, eve).await,
+            [i64::try_from(eve_state).unwrap()]
         );
     }
 }

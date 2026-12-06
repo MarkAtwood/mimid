@@ -10,7 +10,9 @@
 //! The type's state is the highest number of the account's rows in the
 //! KeyPackage change log (`key_package_change`, written by triggers on
 //! every store and removal), so it changes when a KeyPackage is created,
-//! destroyed, replaced or handed out to a keyMaterial request.
+//! destroyed, replaced or handed out to a keyMaterial request. The log
+//! keeps only each account's highest row, as nothing resumes from a state
+//! (bead mimid-1wgh.177.1.44).
 //!
 //! `PublishKeyPackage`: `lastResort` may be given and must equal the
 //! derived value. The KeyPackage must pass
@@ -24,7 +26,8 @@
 //!
 //! # Limitations
 //!
-//! - The change log keeps every row; nothing prunes it.
+//! - The state says only that the KeyPackages changed; the client lists
+//!   them again to learn how.
 
 use std::time::SystemTime;
 
