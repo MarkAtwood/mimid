@@ -39,10 +39,10 @@
 //!
 //! # Limitations
 //!
-//! - An op made while this device's earlier op for the same key is sent
-//!   and not yet back goes without a base, and is merged as
-//!   last-writer-wins merges it: concurrent ops from other devices that
-//!   the hub stamped between the two do not win over it
+//! - An op made while this device's earlier op for the same key is
+//!   queued, or sent and not yet back, goes without a base, and is merged
+//!   as last-writer-wins merges it: concurrent ops from other devices
+//!   that the hub stamped between the two do not win over it
 //!   ([`with_base`]; decision mimid-1wgh.350).
 //! - A read op ([`read_op`], built by [`Store::set_read_position`]) is
 //!   not queued at once: with `[self_room] share_reads` it is held and
@@ -119,12 +119,12 @@ pub fn read_op(state: &State, position: &ReadPosition, read_at: u64) -> Option<R
 /// NOT FROM SPEC: decision mimid-1wgh.350). A read op takes none: its
 /// register keeps a maximum, which cannot conflict.
 ///
-/// `in_flight`: this device has an op for the key sent and not yet back
-/// from the self room ([`crate::State::unechoed_ops`]). The table does
-/// not hold that op's version yet, and a base from the table would make
-/// the new op concurrent with this device's own earlier one, so that an
-/// unblock right after a block would not lift it. The op then goes
-/// without a base, which the merge reads as last-writer-wins does.
+/// `in_flight`: this device has an op for the key queued, or sent and not
+/// yet back from the self room ([`crate::State::op_pending`]). The table
+/// does not hold that op's version yet, and a base from the table would
+/// make the new op concurrent with this device's own earlier one, so
+/// that an unblock right after a block would not lift it. The op then
+/// goes without a base, which the merge reads as last-writer-wins does.
 #[must_use]
 pub fn with_base(mut op: Op, table: &SelfStateTable, in_flight: bool) -> Op {
     let base = if in_flight {
@@ -299,11 +299,13 @@ impl Store {
     }
 
     /// `op` with its `base` ([`with_base`]), from the self-state table and
-    /// this device's ops not yet back.
+    /// this device's ops for the key still queued or not yet back
+    /// ([`State::op_pending`]). A queued op counts as a sent one does: the
+    /// sending loop keeps the queue's first message there until the
+    /// outbox has it, so an op queued meanwhile goes in a message of its
+    /// own after it (bead mimid-c8du).
     fn with_base(&self, op: Op) -> Op {
-        let in_flight = Key::of(&op)
-            .name()
-            .is_some_and(|name| self.state().unechoed_ops.contains_key(&name));
+        let in_flight = self.state().op_pending(&Key::of(&op));
         with_base(op, &self.self_state(), in_flight)
     }
 

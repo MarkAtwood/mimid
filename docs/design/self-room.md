@@ -573,10 +573,13 @@ An op without `base`, from a device built before it, is read as made
 against everything before it: an unblock without one lifts every block
 older than it, as last writer wins did, so mixed devices keep today's
 behaviour. A Block or Contact op made while this device's own earlier
-op for the key is sent and not yet back goes without a base too: the
-register does not hold that op's version yet, and a base from it would
-make the new op concurrent with this device's own (an unblock right
-after a block would not lift it).
+op for the key is queued, or sent and not yet back, goes without a base
+too: the register does not hold that op's version yet, and a base from
+it would make the new op concurrent with this device's own (an unblock
+right after a block would not lift it). A queued op counts as a sent
+one: the sending loop keeps a message in the queue until the outbox has
+it, so an op made meanwhile goes in a later message of its own (bead
+mimid-c8du).
 
 A block register keeps, beside its version (the newest version among
 its ops, which is the base this device's next op is made against), the
