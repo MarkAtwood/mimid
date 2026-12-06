@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.138.7",
+  "title": "The raw MIMID verb: MIMI alias, help line, docs and the out-of-process test",
+  "description": "Mark 2026-12-06 (bd recall irc-quote-mimid-verbs): IRC service commands are reachable as a raw command, /quote MIMID \u003cverb\u003e, routed to the same parser and handlers as /msg *mimid \u003cverb\u003e. Make sure it holds after registration only, on both IRC paths, and that the docs show both forms.",
+  "design": "WHAT EXISTS. The raw verb is already built: commit a59a7497 (Mark 2026-11-22) dispatches `MIMID \u003ccommand\u003e` in crates/mimid-agent-irc/src/command.rs to `Session::service`, the handler `PRIVMSG *mimid` reaches, which hands the text to mimid-agent-store `service` (decision mimid-1wgh.220). tests/irc.rs the_service_answers_the_nick_and_the_raw_verb proves the two forms answer alike in process. So this bead closes the gaps around it, not the plumbing.\n\nGAPS, each with a test that fails first:\n1. `MIMI` as a second name for the verb: the epic's small item (Mark's muscle memory says \"quote mimi\"), same arm, both names in help.\n2. Registration: a raw MIMID/MIMI before registration must be 451 like any other command, never a service answer. register.rs's catch-all already does this; a test pins it so a later arm in the unregistered dispatch cannot leak the service.\n3. Out of process: the dispatch is the same `Session` code over `Agent::Remote`, but nothing tests it there. Add the raw form to the two-paths scenario (tests/irc_two_paths.rs), so the in-process transcript is the oracle for the remote one and for the mimid-irc program.\n4. The help text says nothing of how to reach the service; add one prose line naming both forms (prose lines are IRC's alone; the system Chat filters them).\n5. docs/agent.md documents only `/msg *mimid`; add both forms under [irc]. Rustdoc of service.rs and command.rs names MIMI too.\n\nREPLIES (the choice recorded): the raw form answers exactly as the /msg form does, NOTICEs from `*mimid!mimid@\u003cserver\u003e` to the user's nick, the same lines in the same order, so a client sees one behaviour. No numeric wraps them and no FAIL/NOTE standard reply is used: a reply in a different shape would make the two forms differ, which is what Mark asked against. The cost, already in service.rs: a client may show a NOTICE answering a raw command in its status window; the service nick stays the documented path for `password add`, which shows a secret once. Empty `MIMID` stays 461.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:00:42.250981631Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:05:11.880449382Z",
+  "started_at": "2026-12-06T10:00:45.064946177Z",
+  "closed_at": "2026-12-06T10:05:11.880449382Z",
+  "close_reason": "already exists: command.rs MIMID arm, a59a7497",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.7",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:00:42.359767184Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
