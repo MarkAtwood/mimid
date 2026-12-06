@@ -472,6 +472,7 @@ Its configuration file is its own, TOML, with unknown keys refused:
 
 ```toml
 state_dir = "/home/alice/.local/state/mimid-irc"
+allow_world_access_to_state = false
 socket = "/home/alice/.local/state/mimid-agent/frontend.sock"
 credential_file = "/home/alice/.local/state/mimid-agent/agent-token"
 instance = "mimid-irc"
@@ -493,7 +494,8 @@ recheck_s = 300
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `state_dir` | path | required | Its own state directory, made 0700; one open to group or others is refused. It holds `lock` and `irc.sqlite`. |
+| `state_dir` | path | required | Its own state directory, made 0700. It holds `lock` and `irc.sqlite`, which are held to the agent's rule (see [Files](#files)): a directory or file that others can reach (0o007) is refused, with the path, its mode and the fix, `chmod o-rwx <path>`; one only its group can reach (0o070) opens with a warning, `irc_state_group_access` (`agent_state_group_access` for `lock`), naming the path, its mode and `chmod g-rwx <path>`. |
+| `allow_world_access_to_state` | boolean | `false` | Start with a state directory or `irc.sqlite` (or `lock`) that every user of the machine can reach, with a warning, `irc_state_world_access` (`agent_state_world_access` for `lock`). Without it such a one is refused. `irc.sqlite` holds the Web Push subscriptions, whose endpoints are capabilities, and their VAPID signing key, unencrypted. |
 | `socket` | path | required | The agent's front-end socket, `<agent state_dir>/frontend.sock` or the agent's `[frontend] path`. `mimid-irc` speaks the Unix socket only; the TCP, TLS and WebSocket transports are for other front ends (and `mimid-frontend-client`). |
 | `credential_file` | path | required | A file holding the credential `mimid-irc` presents to the agent: the agent token (the agent's own `agent-token` file, as above) or an app password. It must not be readable by group or others. It is read once, at start: after a token rotation or a revoked password, start `mimid-irc` again. |
 | `instance` | string, 1 to 64 octets | `"mimid-irc"` | The name `mimid-irc` gives the agent. The agent lets one connection of each instance in; a second `mimid-irc` with the same instance is refused (`busy`) after trying again for 7 seconds, which also covers a restart that reaches the agent before it has seen the old connection go. |

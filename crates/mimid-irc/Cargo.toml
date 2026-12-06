@@ -38,3 +38,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 tempfile = "=3.23.0"
+# Captures the state mode warnings as JSON lines (src/lib.rs).
+mimid-telemetry = { path = "../mimid-telemetry", features = ["testing"] }

@@ -4,6 +4,7 @@
 //!
 //! ```toml
 //! state_dir = "/home/alice/.local/state/mimid-irc"      # its lock and irc.sqlite
+//! allow_world_access_to_state = false                   # optional; true opens state others can read
 //! socket = "/home/alice/.local/state/mimid-agent/frontend.sock"
 //! credential_file = "/home/alice/.local/state/mimid-agent/agent-token"
 //! instance = "mimid-irc"                                # the default
@@ -36,6 +37,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use mimid_agent_core::WorldAccess;
 use serde::Deserialize;
 
 /// The default `instance` (decision mimid-1wgh.266). INVENTED, NOT FROM
@@ -71,6 +73,12 @@ pub const MAX_CREDENTIAL_FILE_LEN: u64 = 4096;
 pub struct Config {
     /// The program's own state directory: its lock and `irc.sqlite`.
     pub state_dir: PathBuf,
+    /// Whether a state directory or `irc.sqlite` that every user of the
+    /// machine can access is opened, with a warning. Off by default:
+    /// such a one is refused, and one its group can access only warns
+    /// (bead mimid-9gii; the agent's setting of the same name).
+    #[serde(default)]
+    pub allow_world_access_to_state: bool,
     /// The agent's front-end socket, `<agent state_dir>/frontend.sock`.
     pub socket: PathBuf,
     /// The file holding the credential the program presents in its
@@ -275,6 +283,17 @@ impl Config {
         Ok(())
     }
 
+    /// [`Config::allow_world_access_to_state`] as the state's checks take
+    /// it.
+    #[must_use]
+    pub fn world_access(&self) -> WorldAccess {
+        if self.allow_world_access_to_state {
+            WorldAccess::Allow
+        } else {
+            WorldAccess::Refuse
+        }
+    }
+
     /// The file this was read from; `None` for one built in code.
     #[must_use]
     pub fn loaded_from(&self) -> Option<&Path> {
@@ -294,6 +313,10 @@ impl Config {
             }
         };
         differ("state_dir", self.state_dir != running.state_dir);
+        differ(
+            "allow_world_access_to_state",
+            self.allow_world_access_to_state != running.allow_world_access_to_state,
+        );
         differ("socket", self.socket != running.socket);
         differ(
             "credential_file",
@@ -337,6 +360,20 @@ mod tests {
         assert_eq!(config.tls, None);
         assert!(!config.tailnet.identity);
         assert_eq!(config.loaded_from(), None);
+        assert!(!config.allow_world_access_to_state);
+        assert_eq!(config.world_access(), WorldAccess::Refuse);
+    }
+
+    #[test]
+    fn allow_world_access_to_state_is_read() {
+        let config =
+            Config::parse(&format!("{LEAST}allow_world_access_to_state = true\n")).unwrap();
+        assert_eq!(config.world_access(), WorldAccess::Allow);
+        let running = Config::parse(LEAST).unwrap();
+        assert_eq!(
+            config.changes_against(&running),
+            ["allow_world_access_to_state"]
+        );
     }
 
     #[test]

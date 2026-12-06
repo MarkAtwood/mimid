@@ -10,9 +10,11 @@
 //!
 //! - **a configuration file** ([`config`]), which `REHASH` and SIGHUP
 //!   read again, never the agent's;
-//! - **a state directory**, private (0700), guarded by its own state lock
-//!   (`<state_dir>/lock`, the agent's [`mimid_agent_core::StateLock`]),
-//!   which holds `irc.sqlite`
+//! - **a state directory**, made 0700 and held to the agent's rule for
+//!   its state's modes (bead mimid-9gii): refused when others can reach
+//!   it unless `allow_world_access_to_state`, a warning when its group
+//!   can; guarded by its own state lock (`<state_dir>/lock`, the agent's
+//!   [`mimid_agent_core::StateLock`]), which holds `irc.sqlite`
 //!   ([`mimid_agent_irc::names_db::DbNames`]): the nicks, channel names,
 //!   closed queries and system Chat marks, and the Web Push
 //!   subscriptions and VAPID key (decision mimid-1wgh.290);
@@ -48,6 +50,10 @@
 //!   output only, in the format the other two binaries write.
 //! - Unix only: the state directory's and credential file's modes, the
 //!   agent's socket, and the signals.
+//! - The state's modes are checked once, at start, and only those of the
+//!   directory, `lock` and `irc.sqlite`: SQLite makes `irc.sqlite-wal`
+//!   and `-shm` with the database's mode. They keep out other users of
+//!   the machine and nothing else; `irc.sqlite` is not encrypted.
 
 #![forbid(unsafe_code)]
 
@@ -62,7 +68,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimid_agent_core::{AgentError, StateLock};
+use mimid_agent_core::file_mode::{GROUP_ACCESS, WORLD_ACCESS};
+use mimid_agent_core::{AgentError, StateLock, WorldAccess};
 use mimid_agent_irc::name_store::{NameStore as _, NameStoreError};
 use mimid_agent_irc::names_db::{DATABASE_FILE, DbNames};
 use mimid_agent_irc::{IrcError, IrcFrontEnd, IrcOptions, Reload, WebPushError};
@@ -93,14 +100,31 @@ pub enum ProgramError {
     /// The configuration file.
     #[error(transparent)]
     Config(#[from] ConfigError),
-    /// The state directory could not be made, or is open to group or
-    /// others.
+    /// The state directory could not be made, or is not a directory, or
+    /// `irc.sqlite` is not a file.
     #[error("the state directory {}: {detail}", path.display())]
     StateDir {
-        /// The directory.
+        /// The directory, or the file in it.
         path: PathBuf,
         /// What is wrong.
         detail: String,
+    },
+    /// The state directory or `irc.sqlite` can be reached by every user
+    /// of the machine, and `allow_world_access_to_state` is off (bead
+    /// mimid-9gii).
+    #[error(
+        "{}: has mode {mode:#o}, so every user of this machine can reach it, and mimid-irc's \
+         state holds the Web Push subscriptions, whose endpoints are capabilities, and their \
+         VAPID signing key unencrypted; run `chmod o-rwx {}`, or set \
+         allow_world_access_to_state = true in mimid-irc's configuration if that is meant",
+        path.display(),
+        path.display()
+    )]
+    WorldAccessible {
+        /// The directory or file.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
     },
     /// Another `mimid-irc` holds the state directory's lock.
     #[error("{}: the state directory is in use by another mimid-irc", path.display())]
@@ -144,7 +168,7 @@ pub struct Program {
 
 impl Program {
     /// Starts the program `config` describes: makes its state directory
-    /// (0700) if missing, takes its lock, reads the credential and the
+    /// (0700) if missing and takes its lock ([`open_state`]), reads the credential and the
     /// certificate, opens `irc.sqlite`, connects to the agent and binds
     /// the listeners. A configuration read from a file
     /// ([`Config::load`]) gets `REHASH`; one built in code does not.
@@ -152,13 +176,10 @@ impl Program {
     /// # Errors
     ///
     /// [`ProgramError`]: [`ProgramError::Locked`] before anything else is
-    /// opened when another program holds the directory.
+    /// opened when another program holds the directory, and
+    /// [`ProgramError::WorldAccessible`] for a state others can reach.
     pub async fn start(config: &Config) -> Result<Self, ProgramError> {
-        private_dir(&config.state_dir)?;
-        let lock = StateLock::acquire(&config.state_dir).map_err(|error| match error {
-            AgentError::Locked { path } => ProgramError::Locked { path },
-            other => ProgramError::Lock(other),
-        })?;
+        let lock = open_state(config)?;
         let credential = read_credential(&config.credential_file)?;
         let certificate = config.tls.as_ref().map(Certificate::load).transpose()?;
         let server_config = certificate
@@ -280,10 +301,43 @@ async fn connect(
     }
 }
 
-/// Makes `dir` (0700) if missing, and refuses one group or others can
-/// reach: it holds the push subscriptions, whose endpoints are
-/// capabilities.
-fn private_dir(dir: &Path) -> Result<(), ProgramError> {
+/// Makes the state directory (0700) if missing, takes its lock, and
+/// holds the directory, the lock and an existing `irc.sqlite` to the
+/// rule for the state's modes under `allow_world_access_to_state`
+/// ([`check_mode`]; the lock through [`StateLock::acquire_with_access`],
+/// whose warning is the agent's `agent_state_group_access`).
+fn open_state(config: &Config) -> Result<StateLock, ProgramError> {
+    let world_access = config.world_access();
+    private_dir(&config.state_dir, world_access)?;
+    let lock = StateLock::acquire_with_access(&config.state_dir, world_access).map_err(
+        |error| match error {
+            AgentError::Locked { path } => ProgramError::Locked { path },
+            other => ProgramError::Lock(other),
+        },
+    )?;
+    let database = config.state_dir.join(DATABASE_FILE);
+    match std::fs::metadata(&database) {
+        // The name store makes it, 0600.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(ProgramError::StateDir {
+                path: database,
+                detail: format!("cannot be read: {e}"),
+            });
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(ProgramError::StateDir {
+                path: database,
+                detail: "is not a regular file".to_owned(),
+            });
+        }
+        Ok(meta) => check_mode(&database, meta.mode(), world_access)?,
+    }
+    Ok(lock)
+}
+
+/// Makes `dir` (0700) if missing, and holds it to [`check_mode`].
+fn private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), ProgramError> {
     let fail = |detail: String| ProgramError::StateDir {
         path: dir.to_owned(),
         detail,
@@ -297,11 +351,45 @@ fn private_dir(dir: &Path) -> Result<(), ProgramError> {
     if !meta.is_dir() {
         return Err(fail("is not a directory".to_owned()));
     }
-    let mode = meta.mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(fail(format!(
-            "has mode {mode:#o}; it must not be accessible to group or others"
-        )));
+    check_mode(dir, meta.mode(), world_access)
+}
+
+/// The agent's rule for its state's modes (bead mimid-ed63;
+/// [`mimid_agent_core::file_mode`], whose constants it takes), applied
+/// to mimid-irc's own state (bead mimid-9gii): with others' access
+/// ([`WORLD_ACCESS`]) the state at `path` is refused, unless
+/// `world_access` allows it, which warns (`irc_state_world_access`); with
+/// the group's access ([`GROUP_ACCESS`]) it warns
+/// (`irc_state_group_access`). Its own events and message, not
+/// `file_mode::check`'s, because those speak of the agent's MLS keys and
+/// the agent's configuration file.
+fn check_mode(path: &Path, mode: u32, world_access: WorldAccess) -> Result<(), ProgramError> {
+    let mode = mode & 0o777;
+    if mode & WORLD_ACCESS != 0 {
+        if world_access == WorldAccess::Refuse {
+            return Err(ProgramError::WorldAccessible {
+                path: path.to_owned(),
+                mode,
+            });
+        }
+        tracing::warn!(
+            name: "irc_state_world_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            "every user of this machine can reach this state, which holds Web Push \
+             subscriptions and their VAPID signing key unencrypted; opened because the \
+             configuration allows it"
+        );
+    } else if mode & GROUP_ACCESS != 0 {
+        tracing::warn!(
+            name: "irc_state_group_access",
+            path = %path.display(),
+            mode = format!("{mode:#o}"),
+            fix = format!("chmod g-rwx {}", path.display()),
+            "this state's group can reach it, and it holds Web Push subscriptions and their \
+             VAPID signing key unencrypted; opened anyway; if anyone else is in the group, \
+             remove the group's access"
+        );
     }
     Ok(())
 }
@@ -343,6 +431,8 @@ fn read_credential(path: &Path) -> Result<Vec<u8>, ProgramError> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+
+    use mimid_telemetry::logging::testing::lines;
 
     use super::*;
 
@@ -390,19 +480,144 @@ mod tests {
     }
 
     #[test]
-    fn the_state_directory_is_made_private_and_an_open_one_refused() {
+    fn the_state_directory_is_made_private_and_a_file_refused() {
         let dir = tempfile::tempdir().unwrap();
         let made = dir.path().join("a/b");
-        private_dir(&made).unwrap();
+        let captured = lines(|| private_dir(&made, WorldAccess::Refuse).unwrap());
+        assert!(captured.is_empty(), "{captured:?}");
         assert_eq!(std::fs::metadata(&made).unwrap().mode() & 0o777, 0o700);
-        let open = dir.path().join("open");
-        std::fs::create_dir(&open).unwrap();
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(matches!(
-            private_dir(&open),
-            Err(ProgramError::StateDir { .. })
-        ));
         let file = write(dir.path(), "file", b"", 0o600);
-        assert!(private_dir(&file).is_err());
+        assert!(private_dir(&file, WorldAccess::Refuse).is_err());
+    }
+
+    /// A directory with `mode` in `parent`.
+    fn dir_with_mode(parent: &Path, mode: u32) -> PathBuf {
+        let dir = parent.join(format!("state-{mode:o}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        dir
+    }
+
+    /// Bead mimid-9gii: a state directory its group can reach opens,
+    /// with one warning naming it, its mode and the fix.
+    #[test]
+    fn a_group_accessible_state_directory_opens_with_a_warning() {
+        let parent = tempfile::tempdir().unwrap();
+        for mode in [0o750, 0o770, 0o710] {
+            let dir = dir_with_mode(parent.path(), mode);
+            let captured = lines(|| private_dir(&dir, WorldAccess::Refuse).unwrap());
+            assert_eq!(captured.len(), 1, "{mode:#o}: {captured:?}");
+            let line = &captured[0];
+            assert_eq!(line["level"], "WARN");
+            assert_eq!(line["event"], "irc_state_group_access");
+            assert_eq!(line["fields"]["path"], dir.display().to_string());
+            assert_eq!(line["fields"]["mode"], format!("{mode:#o}"));
+            assert_eq!(
+                line["fields"]["fix"],
+                format!("chmod g-rwx {}", dir.display())
+            );
+        }
+    }
+
+    /// A state directory others can reach is refused, and the message
+    /// names the mode, the fix, what is at stake and the setting.
+    #[test]
+    fn a_world_accessible_state_directory_is_refused_with_the_fix() {
+        let parent = tempfile::tempdir().unwrap();
+        for mode in [0o755, 0o701, 0o777] {
+            let dir = dir_with_mode(parent.path(), mode);
+            let Err(refused) = private_dir(&dir, WorldAccess::Refuse) else {
+                panic!("{mode:#o} was opened");
+            };
+            assert!(
+                matches!(&refused, ProgramError::WorldAccessible { path, mode: m } if *path == dir && *m == mode),
+                "{refused:?}"
+            );
+            let said = refused.to_string();
+            assert!(said.contains(&format!("{mode:#o}")), "{said}");
+            assert!(
+                said.contains(&format!("chmod o-rwx {}", dir.display())),
+                "{said}"
+            );
+            assert!(said.contains("Web Push"), "{said}");
+            assert!(
+                said.contains("allow_world_access_to_state = true"),
+                "{said}"
+            );
+        }
+    }
+
+    /// The setting opens a world-accessible directory, and says so.
+    #[test]
+    fn the_override_opens_a_world_accessible_state_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dir = dir_with_mode(parent.path(), 0o755);
+        let captured = lines(|| private_dir(&dir, WorldAccess::Allow).unwrap());
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0]["level"], "WARN");
+        assert_eq!(captured[0]["event"], "irc_state_world_access");
+        assert_eq!(captured[0]["fields"]["mode"], "0o755");
+    }
+
+    /// A configuration whose state directory is `state`.
+    fn config_at(state: &Path, extra: &str) -> Config {
+        Config::parse(&format!(
+            "state_dir = \"{}\"\nsocket = \"/a/frontend.sock\"\n\
+             credential_file = \"/a/agent-token\"\n{extra}",
+            state.display()
+        ))
+        .unwrap()
+    }
+
+    /// `irc.sqlite` is held to the same rule as the directory, and a
+    /// missing one is left for the name store to make.
+    #[test]
+    fn irc_sqlite_is_held_to_the_rule() {
+        let parent = tempfile::tempdir().unwrap();
+        let state = dir_with_mode(parent.path(), 0o700);
+        let config = config_at(&state, "");
+        let captured = lines(|| drop(open_state(&config).unwrap()));
+        assert!(captured.is_empty(), "{captured:?}");
+
+        let db = write(&state, DATABASE_FILE, b"", 0o660);
+        let captured = lines(|| drop(open_state(&config).unwrap()));
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0]["event"], "irc_state_group_access");
+        assert_eq!(captured[0]["fields"]["path"], db.display().to_string());
+
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            open_state(&config),
+            Err(ProgramError::WorldAccessible { path, mode: 0o644 }) if path == db
+        ));
+        let allowed = config_at(&state, "allow_world_access_to_state = true\n");
+        let captured = lines(|| drop(open_state(&allowed).unwrap()));
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        assert_eq!(captured[0]["event"], "irc_state_world_access");
+
+        std::fs::remove_file(&db).unwrap();
+        std::fs::create_dir(&db).unwrap();
+        assert!(open_state(&config).is_err());
+    }
+
+    /// As [`Program::start`] takes the state: a directory its group can
+    /// reach opens and its lock is held; one others can reach is refused
+    /// unless the configuration allows it.
+    #[test]
+    fn the_state_is_opened_by_the_configuration_s_rule() {
+        let parent = tempfile::tempdir().unwrap();
+        let group = dir_with_mode(parent.path(), 0o770);
+        let lock = open_state(&config_at(&group, "")).unwrap();
+        assert!(matches!(
+            open_state(&config_at(&group, "")),
+            Err(ProgramError::Locked { .. })
+        ));
+        drop(lock);
+        let world = dir_with_mode(parent.path(), 0o755);
+        assert!(matches!(
+            open_state(&config_at(&world, "")),
+            Err(ProgramError::WorldAccessible { .. })
+        ));
+        open_state(&config_at(&world, "allow_world_access_to_state = true\n")).unwrap();
     }
 }
