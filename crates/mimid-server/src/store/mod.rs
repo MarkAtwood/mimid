@@ -15,6 +15,9 @@
 //!   one of them, rather than for a connection to be opened. Each is held
 //!   for one query or one read transaction, so the wait is a query's
 //!   length.
+//! - Blob octets are files in a `blobs` directory beside the database,
+//!   not in it (see `blobs`'s documentation), so a copy of the database
+//!   file alone is not a whole backup.
 //! - Every commit waits for an fsync of the `-wal` file
 //!   (`synchronous = FULL`), so the store's write rate is the disk's
 //!   flush rate (bead mimid-67e0.7).
@@ -55,8 +58,8 @@ pub use accounts::{
     MalformedToken, TOKEN_LEN, TokenInfo, TokenOwner, TokenRevocation,
 };
 pub use blobs::{
-    Blob, BlobError, BlobId, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS, ExpiredBlobs,
-    MAX_ACCOUNT_BLOB_BYTES, MAX_ACCOUNT_BLOBS, MAX_BLOB_LEN, MAX_MEDIA_TYPE_LEN,
+    AssetFile, BLOBS_DIR, Blob, BlobError, BlobId, BlobQuota, DEFAULT_BLOB_LIFETIME_SECS,
+    ExpiredBlobs, MAX_ACCOUNT_BLOB_BYTES, MAX_ACCOUNT_BLOBS, MAX_BLOB_LEN, MAX_MEDIA_TYPE_LEN,
     MIN_BLOB_LIFETIME_SECS, MalformedBlobId,
 };
 pub use clients::{ClientBinding, ClientChanges, ClientRow};
@@ -142,6 +145,9 @@ pub struct Store {
     /// shares it. Not persisted: after a restart no connection holds an
     /// old token, and each new one is checked against the database.
     revoked: Arc<tokio::sync::watch::Sender<BTreeSet<String>>>,
+    /// The directory of blob files, `blobs` beside the database
+    /// ([`blobs::BLOBS_DIR`]).
+    blob_dir: Arc<std::path::Path>,
 }
 
 impl Store {
@@ -209,6 +215,7 @@ impl Store {
         world_access: WorldAccess,
     ) -> Result<Self, StoreError> {
         create_private(path, world_access)?;
+        let blob_dir = blobs::open_dir(path, world_access)?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .busy_timeout(BUSY_TIMEOUT)
@@ -258,6 +265,7 @@ impl Store {
             pool,
             reader,
             revoked: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
+            blob_dir: blob_dir.into(),
         })
     }
 
@@ -375,6 +383,26 @@ pub enum StoreError {
         /// The file's permission bits.
         mode: u32,
     },
+    /// The blobs directory is accessible to others, and
+    /// [`WorldAccess::Allow`] was not given.
+    #[error(
+        "blobs directory {path} has mode {mode:#o}, so every user of this host can reach the \
+         attachments uploaded to this server; run `chmod o-rwx {path}`, or set \
+         allow_world_access_to_state = true if that is meant",
+        path = path.display()
+    )]
+    InsecureBlobDirectory {
+        /// The directory's path.
+        path: std::path::PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// Something other than a directory is at the blobs directory's path.
+    #[error("blobs path {} is not a directory", path.display())]
+    NotADirectory {
+        /// The path.
+        path: std::path::PathBuf,
+    },
     /// Something other than a regular file, a directory for one, is at
     /// the database path.
     #[error("database path {} is not a regular file", path.display())]
@@ -430,7 +458,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28
+                24, 25, 26, 27, 28, 29
             ]
         );
 
@@ -830,10 +858,11 @@ mod tests {
     }
 
     /// Migration 0026 renames `jmap_account` and `jmap_token` on a
-    /// database holding rows from before it: the rows, the token's link to
-    /// its account and a blob's link to its uploader survive, the foreign
-    /// keys name the new tables, the indexes move, and a token issued
-    /// before still authenticates. Oracle: the rows as inserted.
+    /// database holding rows from before it: the rows and the token's link
+    /// to its account survive, the foreign keys name the new tables, the
+    /// indexes move, and a token issued before still authenticates. The
+    /// blob inserted here is discarded by migration 0029, whose new table
+    /// must reference the renamed one too. Oracle: the rows as inserted.
     #[tokio::test]
     async fn migration_26_renames_accounts_and_tokens_keeping_rows() {
         let dir = tempfile::tempdir().unwrap();
@@ -921,8 +950,7 @@ mod tests {
                 ("token_by_id".to_owned(),)
             ]
         );
-        // The token from before authenticates its account, and the
-        // account's blob is still its own.
+        // The token from before authenticates its account.
         let owner = store.account_for_token(&token).await.unwrap().unwrap();
         assert_eq!(
             (
@@ -936,11 +964,13 @@ mod tests {
                 "0123456789abcdef0123456789abcdef"
             )
         );
+        // Migration 0029 discards the blobs stored before it, octets and
+        // rows (bead mimid-1wgh.14.8).
         let blobs: Vec<(String,)> = sqlx::query_as("SELECT account_id FROM blob")
             .fetch_all(&store.reader)
             .await
             .unwrap();
-        assert_eq!(blobs, [("01ARYZ6S41TSV4RRFFQ69G5FAV".to_owned(),)]);
+        assert!(blobs.is_empty(), "{blobs:?}");
         store.close().await;
     }
 

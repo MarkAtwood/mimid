@@ -22,9 +22,14 @@
 //!   proxyDownload to it ([`crate::peer::PeerClient::proxy_download`]).
 //!   At most [`crate::hub::assets::MAX_ASSET_LEN`] octets.
 //!
-//! [`BlobSweeper`] deletes every blob a lifetime after its upload
-//! (decision mimid-1wgh.67), every [`BLOB_SWEEP_INTERVAL`]; then the asset
-//! server and `FetchAsset` answer as for an id never issued.
+//! The asset server streams the blob's file (`crate::store::Store::open_asset`);
+//! `FetchAsset` reads it whole, since its answer is one stream message.
+//! A blob whose row or file is gone is `404`, never `500`.
+//!
+//! [`BlobSweeper`] deletes every blob a lifetime after its upload, by its
+//! file's mtime (decision mimid-1wgh.67; bead mimid-1wgh.14.8), every
+//! [`BLOB_SWEEP_INTERVAL`]; then the asset server and `FetchAsset` answer
+//! as for an id never issued.
 //!
 //! A refusal's code (decision mimid-1wgh.79):
 //!
@@ -56,9 +61,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use tokio_util::io::ReaderStream;
 
 use super::StreamState;
 use super::auth::Account;
@@ -73,6 +80,10 @@ pub use crate::store::MAX_BLOB_LEN;
 /// How often [`BlobSweeper::spawn`] deletes expired blobs. INVENTED,
 /// NOT FROM SPEC (decision mimid-1wgh.67).
 pub const BLOB_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// How much of a blob's file the asset server reads at a time, in
+/// octets. INVENTED, NOT FROM SPEC.
+const ASSET_CHUNK: usize = 64 * 1024;
 
 /// The type the asset server serves everything as.
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -190,13 +201,17 @@ pub(super) async fn asset(
     let Ok(blob_id) = BlobId::parse(&blob_id) else {
         return blank_problem(StatusCode::NOT_FOUND);
     };
-    match state.0.store.asset(&blob_id).await {
-        Ok(Some(bytes)) => (
+    match state.0.store.open_asset(&blob_id).await {
+        // Streamed from the file, in ASSET_CHUNK pieces; the length is
+        // the file's, so the response carries Content-Length as when the
+        // body was read whole.
+        Ok(Some(file)) => (
             [
                 (header::CONTENT_TYPE, HeaderValue::from_static(OCTET_STREAM)),
+                (header::CONTENT_LENGTH, HeaderValue::from(file.len())),
                 NOSNIFF,
             ],
-            bytes,
+            Body::from_stream(ReaderStream::with_capacity(file.into_file(), ASSET_CHUNK)),
         )
             .into_response(),
         Ok(None) => blank_problem(StatusCode::NOT_FOUND),
@@ -387,13 +402,14 @@ impl BlobSweeper {
         }
     }
 
-    /// Deletes every blob uploaded `lifetime` or longer ago, and logs how
-    /// many: one event per sweep, never one per blob.
+    /// Deletes every blob whose file's mtime, its upload time, is
+    /// `lifetime` or longer ago, and logs how many: one event per sweep,
+    /// never one per blob.
     ///
     /// # Errors
     ///
-    /// Returns the store's error, already logged; nothing is deleted then,
-    /// and the next sweep tries again.
+    /// Returns the store's error, already logged; what was deleted before
+    /// it stays deleted, and the next sweep tries again.
     pub async fn sweep(&self) -> Result<crate::store::ExpiredBlobs, crate::store::StoreError> {
         let lifetime_ms = u64::try_from(self.lifetime.as_millis()).unwrap_or(u64::MAX);
         // Uploaded at or before now - lifetime: expired. A lifetime longer
@@ -403,7 +419,7 @@ impl BlobSweeper {
             .now_ms()
             .checked_sub(lifetime_ms)
             .map_or(0, |oldest_kept| oldest_kept.saturating_add(1));
-        match self.store.delete_blobs_created_before(cutoff_ms).await {
+        match self.store.expire_blobs(cutoff_ms).await {
             Ok(expired) if expired.count > 0 => {
                 tracing::info!(
                     name: "blob_sweep",

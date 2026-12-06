@@ -81,7 +81,7 @@ Value forms used below:
 | `listen` | socket address | required | Where the listener binds: the MIMI protocol routes and the live stream users' agents connect to. It speaks plain HTTP, or HTTPS with `[tls]`. |
 | `base_url` | base URL | required | The public URL other providers and agents use to reach this server. The directory document at `/.well-known/mimi-protocol-directory` and the URLs of uploaded attachments are built from it. Peers sign requests to this URL, so it must be the URL they actually use. |
 | `database` | path | required | The SQLite database file. It is created if missing. See [Files](#files). |
-| `allow_world_access_to_state` | boolean | `false` | Start with a database file that every user of the host can reach. Without it such a file is refused. See [Files](#files). |
+| `allow_world_access_to_state` | boolean | `false` | Start with a database file or blobs directory that every user of the host can reach. Without it such a file or directory is refused. See [Files](#files). |
 | `max_key_packages` | integer, 0 or more | `97` | The most KeyPackages the server stores per account, stated to agents in the live stream's `ProviderHello` as `maxKeyPackages`. |
 | `reuse_last_resort_key_packages` | boolean | `false` | `false` hands out a client's last-resort KeyPackage once, as protocol-07 §5.2 requires; the client is then reported as out of key material until it publishes more. `true` hands it out, and keeps it, in every keyMaterial answer in which the client has no other usable KeyPackage, as mls-extensions-11 §6.4 allows and draft-atwood-jmap-chat-mimi-00 permits. |
 | `local_listen` | socket address | none | The address of the local control listener, which `mimid admin` talks to. It must be a loopback address, or `mimid` refuses to start. Without it there is no local control listener and `mimid admin` does not work. |
@@ -482,10 +482,13 @@ The local control listener also has `POST /local/v1/rooms`, a room creation rout
   - the hub's signing and franking keys;
   - this server's request-signing key;
   - accounts (bearer tokens are not stored in clear);
-  - uploaded attachments (at most 16 MiB each; at most 512 MiB and 4096 attachments per account), deleted `blob_lifetime_secs` after upload;
+  - a row for each uploaded attachment: its uploader, media type, size and upload time (the octets are in `blobs/`, below);
   - the rooms hosted here, the delivery queue to peers, received consent entries, and a record of accepted requests, kept 30 days, so a client that lost an answer can repeat a request and get the same answer.
 
   Back it up as a secret, and keep its directory private.
+- **The blobs directory**, `blobs` in the database's directory. `mimid` creates it with mode 0700 and each file in it with mode 0600, and holds it to the database's rule: a directory others can reach is refused unless `allow_world_access_to_state` is set, and one its group can reach is opened with a warning, `store_blobs_group_access`. Each uploaded attachment is one file named by its blob ID, at most 16 MiB (at most 512 MiB and 4096 attachments per account). The octets are what the client uploaded, which for `mimid-agent` is ciphertext. A file is deleted once its modification time is `blob_lifetime_secs` old; `mimid` sets that time to the upload time, so a copy or restore that does not keep modification times gives the attachments a new lifetime, and one that sets them later than they were keeps them longer. A file named `.<blobId>.tmp` is an upload in progress or one a crash interrupted, and goes the same way. Files with other names are left alone. One database per directory: two servers whose databases share a directory share `blobs/`, and each deletes the other's expired files.
+
+  Back the directory up with the database. A database restored without it serves `404` for every attachment, and the next sweep drops their rows; files restored without their rows are never served, and are deleted when they expire. Attachments stored in the database by a version before this layout were discarded when it upgraded.
 - **Certificate and key files** named in `[tls]`, `[peer_tls]`, `[peer_tls.identity]` and `pkix_anchors`. They are read once, at startup.
 - **The configuration file**, which may hold `local_token`. Make it readable only by the account that runs `mimid` and `mimid admin`.
 

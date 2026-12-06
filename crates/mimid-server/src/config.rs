@@ -120,9 +120,12 @@ pub struct Config {
     /// The public base URL other providers use to reach this server. The
     /// directory document's endpoint URLs are built from it.
     pub base_url: BaseUrl,
-    /// Path of the SQLite database file, created if missing.
+    /// Path of the SQLite database file, created if missing. Uploaded
+    /// attachments are files in the directory `blobs` beside it
+    /// ([`crate::store::BLOBS_DIR`]), also created if missing.
     pub database: PathBuf,
-    /// Open a database file that others on the host can access. Off by
+    /// Open a database file or blobs directory that others on the host
+    /// can access. Off by
     /// default: such a file is refused, and one its group can access only
     /// warns (bead mimid-ed63; [`crate::store::WorldAccess`]).
     #[serde(default)]
