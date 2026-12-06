@@ -1,0 +1,2 @@
+{"id":"01a24d89-9d8b-7aa7-b6ad-e65d17e60a88","issue_id":"mimid-1wgh.360","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-12-06T22:46:34.123698756Z"}
+{"id":"01a24d89-bd41-76f3-9739-cfb6afcb5b74","issue_id":"mimid-1wgh.360","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Chosen (b): shed for the capped destination, kept in room_fanout for catch-up; implemented under mimid-1wgh.6.89.","created_at":"2026-12-06T22:46:42.24145699Z"}
