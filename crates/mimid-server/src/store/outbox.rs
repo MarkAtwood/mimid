@@ -110,18 +110,45 @@ impl Store {
         )
         .fetch_all(&self.reader)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(OutboxRow {
-                    id: from_sql_int(row.id)?,
-                    room_id: row.room_id,
-                    domain: Domain::try_from(row.domain)
-                        .map_err(|_| StoreError::Corrupt("outbox domain"))?,
-                    body: row.body,
-                    fanout_seq: from_sql_int(row.fanout_seq)?,
-                    attempts: from_sql_int(row.attempts)?,
-                    next_attempt_at: from_sql_int(row.next_attempt_at)?,
-                })
+        rows.into_iter().map(OutboxRow::try_from).collect()
+    }
+
+    /// Returns the head of every (room, `domain`) queue, ordered by ID:
+    /// [`Store::outbox_heads`] for one destination, which is what that
+    /// destination's fanout worker attempts (decision mimid-1wgh.359).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::outbox_heads`].
+    pub async fn outbox_heads_to(&self, domain: &Domain) -> Result<Vec<OutboxRow>, StoreError> {
+        let rows: Vec<OutboxSqlRow> = sqlx::query_as(
+            "SELECT id, room_id, domain, body, attempts, next_attempt_at, fanout_seq \
+             FROM outbox \
+             WHERE id IN (SELECT MIN(id) FROM outbox WHERE domain = ? GROUP BY room_id) \
+             ORDER BY id",
+        )
+        .bind(domain.as_str())
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter().map(OutboxRow::try_from).collect()
+    }
+
+    /// Returns every destination domain with a row in the outbox, in
+    /// order: the destinations a fanout worker is needed for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] if the query fails, and
+    /// [`StoreError::Corrupt`] if a stored domain is not a valid domain.
+    pub async fn outbox_domains(&self) -> Result<Vec<Domain>, StoreError> {
+        let domains: Vec<String> =
+            sqlx::query_scalar("SELECT DISTINCT domain FROM outbox ORDER BY domain")
+                .fetch_all(&self.reader)
+                .await?;
+        domains
+            .into_iter()
+            .map(|domain| {
+                Domain::try_from(domain).map_err(|_| StoreError::Corrupt("outbox domain"))
             })
             .collect()
     }
@@ -183,4 +210,21 @@ struct OutboxSqlRow {
     attempts: i64,
     next_attempt_at: i64,
     fanout_seq: i64,
+}
+
+impl TryFrom<OutboxSqlRow> for OutboxRow {
+    type Error = StoreError;
+
+    fn try_from(row: OutboxSqlRow) -> Result<Self, StoreError> {
+        Ok(Self {
+            id: from_sql_int(row.id)?,
+            room_id: row.room_id,
+            domain: Domain::try_from(row.domain)
+                .map_err(|_| StoreError::Corrupt("outbox domain"))?,
+            body: row.body,
+            fanout_seq: from_sql_int(row.fanout_seq)?,
+            attempts: from_sql_int(row.attempts)?,
+            next_attempt_at: from_sql_int(row.next_attempt_at)?,
+        })
+    }
 }

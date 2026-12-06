@@ -4,8 +4,9 @@
 //! hosts and follower for rooms hosted elsewhere (decision mimid-1wgh.15).
 //! It serves the directory document of draft-ietf-mimi-protocol-07 §5.1 at
 //! `/.well-known/mimi-protocol-directory`, routes the hub and follower
-//! endpoints, and runs the fanout worker, which delivers to the configured
-//! peers and, for this provider's own domain, to the follower in-process.
+//! endpoints, and runs fanout, a worker per destination, delivering to the
+//! configured peers and, for this provider's own domain, to the follower
+//! in-process.
 //!
 //! Usage: `mimid <config.toml>`. See `mimid_server::config` for the file
 //! format. `mimid admin <config.toml> <command>` is a client of the running
@@ -60,7 +61,7 @@
 //!   loaded, takes the default action and ends it. The dump leaves out
 //!   the number of open live-stream connections and the depth of the
 //!   fanout queue, which have no accessor.
-//! - On shutdown the fanout worker is abandoned mid-request; the row is
+//! - On shutdown the fanout workers are abandoned mid-request; the row is
 //!   sent again on the next start.
 //! - The hub's signing and franking keys are stored unencrypted in the
 //!   database file. It is created mode 0600; the store refuses to open one

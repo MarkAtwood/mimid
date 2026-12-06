@@ -14,6 +14,24 @@
 //! A row whose domain is neither the hub's own nor a configured peer is
 //! parked: left in the outbox untried, and logged once per process.
 //!
+//! # Workers
+//!
+//! [`Fanout::spawn`] runs one worker per destination domain, the hub's own
+//! included, so a slow or dead peer delays only its own queues (decision
+//! mimid-1wgh.359; INVENTED, NOT FROM SPEC: the draft fixes only the order
+//! within a queue). A dispatcher task looks at which domains have rows
+//! each time it is woken ([`FanoutHandle::wake`]): it starts a worker for
+//! a domain that has none, wakes the one it has, and parks the rows of a
+//! domain that is not a peer. Each worker attempts only its own domain's
+//! queue heads, one request at a time, so each (room, domain) queue keeps
+//! its order; its backoff and `Retry-After` delays are those of its own
+//! rows, and hold nothing else up. A worker that has run out of rows
+//! stays, waiting to be woken, rather than exit: one idle task per
+//! destination, where exiting would race a row enqueued as it left. Only
+//! the hub's own domain and the configured peers get a worker, so there
+//! are at most one more than there are peers. All workers write through
+//! the one [`Store`], whose single writer orders their writes.
+//!
 //! The outbox lives in SQLite, so delivery resumes after a restart.
 //!
 //! # Limitations
@@ -21,17 +39,20 @@
 //! - Delivery is at least once. A crash or store failure between a
 //!   follower's `201` and the row's removal sends the row again, so
 //!   followers must deduplicate, as §5.5 requires of them.
-//! - ponytail: one request per FanoutMessage body and one request at a
-//!   time across all queues; the ceiling is throughput, and a slow peer
-//!   delays the others by up to [`crate::peer::REQUEST_TIMEOUT`] per
-//!   attempt. Upgrade path: concatenate queued FanoutMessages of a room
-//!   into one request (§5.5 allows it) and deliver queues concurrently.
+//! - ponytail: one request per FanoutMessage body, and one at a time to
+//!   each destination; the ceiling is throughput to a busy peer, where
+//!   each request waits for the one before it. Upgrade path: concatenate
+//!   a room's queued FanoutMessages into one request, which §5.5 allows
+//!   (bead mimid-1wgh.6.84).
+//! - A destination's rooms share its worker, so one room's head waiting
+//!   on a slow answer delays that destination's other rooms, though not
+//!   other destinations.
 //! - ponytail: rows are kept until delivered, with no expiry (decision
 //!   mimid-1wgh.6.19); the ceiling is unbounded growth while a peer is
 //!   down or parked. Upgrade path: a retention limit with admin
 //!   visibility.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::future::Future;
 use std::sync::Arc;
@@ -39,7 +60,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use mimid_telemetry::refusals::Refusal;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use super::Clock;
 use crate::config::Domain;
@@ -82,28 +103,33 @@ pub trait LocalDelivery: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
-/// The fanout delivery worker's state.
+/// The fanout delivery state: the outbox and where its rows go.
 pub struct Fanout<L> {
+    shared: Arc<Shared<L>>,
+    /// Parked (room, domain) queues already logged.
+    parked: BTreeSet<(String, Domain)>,
+}
+
+/// What every destination's worker shares.
+struct Shared<L> {
     store: Store,
     own_domain: Domain,
     peers: PeerClient,
     local: L,
     clock: Arc<dyn Clock>,
-    /// Parked (room, domain) queues already logged.
-    parked: BTreeSet<(String, Domain)>,
 }
 
 impl<L> std::fmt::Debug for Fanout<L> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Fanout")
-            .field("own_domain", &self.own_domain)
-            .field("peers", &self.peers)
+            .field("own_domain", &self.shared.own_domain)
+            .field("peers", &self.shared.peers)
             .finish_non_exhaustive()
     }
 }
 
 impl<L: LocalDelivery> Fanout<L> {
-    /// A worker delivering `store`'s outbox: rows for `own_domain` to
+    /// Fanout delivering `store`'s outbox: rows for `own_domain` to
     /// `local`, and the rest through `peers`.
     pub fn new(
         store: Store,
@@ -113,19 +139,25 @@ impl<L: LocalDelivery> Fanout<L> {
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            store,
-            own_domain,
-            peers,
-            local,
-            clock,
+            shared: Arc::new(Shared {
+                store,
+                own_domain,
+                peers,
+                local,
+                clock,
+            }),
             parked: BTreeSet::new(),
         }
     }
 
-    /// Attempts every queue head that is due, repeating until no head is
-    /// due, and returns the earliest time a waiting head becomes due, or
-    /// `None` if no deliverable row is left. Parked rows are not attempted
-    /// and do not count.
+    /// Attempts every queue head that is due, of every destination in
+    /// turn, in this task, repeating until no head is due, and returns the
+    /// earliest time a waiting head becomes due, or `None` if no
+    /// deliverable row is left. Parked rows are not attempted and do not
+    /// count.
+    ///
+    /// For a caller stepping delivery by hand; [`Fanout::spawn`] instead
+    /// serves each destination from a worker of its own.
     ///
     /// # Errors
     ///
@@ -133,11 +165,11 @@ impl<L: LocalDelivery> Fanout<L> {
     /// they were, apart from attempts already recorded.
     pub async fn deliver_due(&mut self) -> Result<Option<u64>, FanoutError> {
         loop {
-            let now = self.clock.now_ms();
+            let now = self.shared.clock.now_ms();
             let mut attempted = false;
             let mut next_due: Option<u64> = None;
-            for row in self.store.outbox_heads().await? {
-                if row.domain != self.own_domain && !self.peers.knows(&row.domain) {
+            for row in self.shared.store.outbox_heads().await? {
+                if !self.shared.serves(&row.domain) {
                     self.park(&row);
                 } else if row.next_attempt_at > now {
                     next_due = Some(
@@ -145,7 +177,7 @@ impl<L: LocalDelivery> Fanout<L> {
                     );
                 } else {
                     attempted = true;
-                    self.attempt(row).await?;
+                    self.shared.attempt(row).await?;
                 }
             }
             if !attempted {
@@ -154,17 +186,31 @@ impl<L: LocalDelivery> Fanout<L> {
         }
     }
 
-    /// Runs the worker as a tokio task until the handle stops it.
-    pub fn spawn(mut self) -> FanoutHandle {
+    /// Runs delivery as tokio tasks, one per destination domain, until the
+    /// handle stops them (see the module's Workers section).
+    pub fn spawn(self) -> FanoutHandle {
         let wake = Arc::new(Notify::new());
-        let notified = Arc::clone(&wake);
         let passed = Arc::new(Notify::new());
-        let each_pass = Arc::clone(&passed);
-        let task = tokio::spawn(async move {
+        let stop = Arc::new(Notify::new());
+        let task =
+            tokio::spawn(self.dispatch(Arc::clone(&wake), Arc::clone(&passed), Arc::clone(&stop)));
+        FanoutHandle {
+            wake,
+            task,
+            passed,
+            stop,
+        }
+    }
+
+    /// The dispatcher: on each wake, starts or wakes the worker of every
+    /// destination with rows, until `stop`, when it stops them all.
+    async fn dispatch(mut self, wake: Arc<Notify>, passed: Arc<Notify>, stop: Arc<Notify>) {
+        let mut workers: BTreeMap<Domain, Worker> = BTreeMap::new();
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        let run = async {
             loop {
-                let wait_ms = match self.deliver_due().await {
-                    Ok(Some(next)) => Some(next.saturating_sub(self.clock.now_ms())),
-                    Ok(None) => None,
+                let wait_ms = match self.start_workers(&mut workers, &mut tasks, &passed).await {
+                    Ok(()) => None,
                     Err(error) => {
                         tracing::error!(
                             name: "fanout_pass_failed",
@@ -175,24 +221,79 @@ impl<L: LocalDelivery> Fanout<L> {
                         Some(STORE_RETRY_MS)
                     }
                 };
-                // The pass is over, whatever it did: a caller following
-                // delivery can look at the outbox now.
-                each_pass.notify_waiters();
-                match wait_ms {
-                    // Never sleep longer than MAX_BACKOFF_MS, so a clock
-                    // change is noticed.
-                    Some(ms) => {
-                        let sleep = Duration::from_millis(ms.min(MAX_BACKOFF_MS));
-                        tokio::select! {
-                            () = notified.notified() => {}
-                            () = tokio::time::sleep(sleep) => {}
-                        }
+                // The dispatcher's look is a pass too: a row it parked, or
+                // a store failure, is worth looking at now.
+                passed.notify_waiters();
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = tokio::time::sleep(Duration::from_millis(wait_ms.unwrap_or(0))),
+                        if wait_ms.is_some() => {}
+                    Some(ended) = tasks.join_next_with_id() => {
+                        // A worker loops until it is stopped, so one that
+                        // ended here panicked. It is started again on the
+                        // next look, after a pause so a worker that panics
+                        // every time does not spin.
+                        let id = match &ended {
+                            Ok((id, ())) => *id,
+                            Err(error) => error.id(),
+                        };
+                        workers.retain(|domain, worker| {
+                            let ended_here = worker.task == id;
+                            if ended_here {
+                                tracing::error!(
+                                    name: "fanout_worker_panicked",
+                                    %domain,
+                                    error = ended.as_ref().err().map(|error| error as &dyn Error),
+                                    retry_in_ms = STORE_RETRY_MS,
+                                    "fanout worker panicked"
+                                );
+                            }
+                            !ended_here
+                        });
+                        tokio::time::sleep(Duration::from_millis(STORE_RETRY_MS)).await;
                     }
-                    None => notified.notified().await,
                 }
             }
-        });
-        FanoutHandle { wake, task, passed }
+        };
+        tokio::select! {
+            () = stop.notified() => {}
+            () = run => {}
+        }
+        // Each worker is abandoned where it is; a request in flight is
+        // sent again when a worker next runs.
+        tasks.shutdown().await;
+    }
+
+    /// Starts a worker for each destination with rows that has none, and
+    /// wakes each that has; logs the rows of a domain no worker serves as
+    /// parked.
+    async fn start_workers(
+        &mut self,
+        workers: &mut BTreeMap<Domain, Worker>,
+        tasks: &mut JoinSet<()>,
+        passed: &Arc<Notify>,
+    ) -> Result<(), FanoutError> {
+        for domain in self.shared.store.outbox_domains().await? {
+            if !self.shared.serves(&domain) {
+                for row in self.shared.store.outbox_heads_to(&domain).await? {
+                    self.park(&row);
+                }
+            } else if let Some(worker) = workers.get(&domain) {
+                worker.wake.notify_one();
+            } else {
+                let wake = Arc::new(Notify::new());
+                let task = tasks
+                    .spawn(Arc::clone(&self.shared).serve(
+                        domain.clone(),
+                        Arc::clone(&wake),
+                        Arc::clone(passed),
+                    ))
+                    .id();
+                tracing::debug!(%domain, "fanout worker started");
+                workers.insert(domain, Worker { wake, task });
+            }
+        }
+        Ok(())
     }
 
     fn park(&mut self, row: &OutboxRow) {
@@ -206,6 +307,80 @@ impl<L: LocalDelivery> Fanout<L> {
                 domain = %row.domain,
                 "fanout destination is not a configured peer; its queue is parked"
             );
+        }
+    }
+}
+
+/// One destination's running worker, as the dispatcher keeps it.
+struct Worker {
+    wake: Arc<Notify>,
+    task: tokio::task::Id,
+}
+
+impl<L: LocalDelivery> Shared<L> {
+    /// Whether rows for `domain` are delivered: it is the hub's own domain
+    /// or a configured peer. Rows for any other are parked.
+    fn serves(&self, domain: &Domain) -> bool {
+        *domain == self.own_domain || self.peers.knows(domain)
+    }
+
+    /// `domain`'s worker: delivers what is due of `domain`'s queues, then
+    /// waits for `wake` or the next head to come due, forever, notifying
+    /// `passed` after each pass.
+    async fn serve(self: Arc<Self>, domain: Domain, wake: Arc<Notify>, passed: Arc<Notify>) {
+        loop {
+            let wait_ms = match self.deliver_due_to(&domain).await {
+                Ok(Some(next)) => Some(next.saturating_sub(self.clock.now_ms())),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(
+                        name: "fanout_pass_failed",
+                        %domain,
+                        error = &error as &dyn Error,
+                        retry_in_ms = STORE_RETRY_MS,
+                        "fanout pass failed"
+                    );
+                    Some(STORE_RETRY_MS)
+                }
+            };
+            // The pass is over, whatever it did: a caller following
+            // delivery can look at the outbox now.
+            passed.notify_waiters();
+            match wait_ms {
+                // Never sleep longer than MAX_BACKOFF_MS, so a clock
+                // change is noticed.
+                Some(ms) => {
+                    let sleep = Duration::from_millis(ms.min(MAX_BACKOFF_MS));
+                    tokio::select! {
+                        () = wake.notified() => {}
+                        () = tokio::time::sleep(sleep) => {}
+                    }
+                }
+                None => wake.notified().await,
+            }
+        }
+    }
+
+    /// [`Fanout::deliver_due`] for `domain`'s queues only, which this
+    /// destination's worker alone attempts.
+    async fn deliver_due_to(&self, domain: &Domain) -> Result<Option<u64>, FanoutError> {
+        loop {
+            let now = self.clock.now_ms();
+            let mut attempted = false;
+            let mut next_due: Option<u64> = None;
+            for row in self.store.outbox_heads_to(domain).await? {
+                if row.next_attempt_at > now {
+                    next_due = Some(
+                        next_due.map_or(row.next_attempt_at, |next| next.min(row.next_attempt_at)),
+                    );
+                } else {
+                    attempted = true;
+                    self.attempt(row).await?;
+                }
+            }
+            if !attempted {
+                return Ok(next_due);
+            }
         }
     }
 
@@ -229,7 +404,7 @@ impl<L: LocalDelivery> Fanout<L> {
             attempts = row.attempts
         )
     )]
-    async fn attempt(&mut self, row: OutboxRow) -> Result<(), FanoutError> {
+    async fn attempt(&self, row: OutboxRow) -> Result<(), FanoutError> {
         let OutboxRow {
             id,
             room_id,
@@ -333,22 +508,28 @@ impl<L: LocalDelivery> Fanout<L> {
     }
 }
 
-/// A running fanout worker. Dropping the handle leaves the worker running.
+/// Running fanout: the dispatcher and its per-destination workers.
+/// Dropping the handle leaves them running.
 #[derive(Debug)]
 pub struct FanoutHandle {
     wake: Arc<Notify>,
     task: JoinHandle<()>,
     passed: Arc<Notify>,
+    stop: Arc<Notify>,
 }
 
 impl FanoutHandle {
-    /// Makes the worker look at the outbox now, e.g. after rows were
-    /// enqueued. A wake while the worker is busy is kept, not lost.
+    /// Makes fanout look at the outbox now, e.g. after rows were
+    /// enqueued: a destination with no worker gets one, and each that has
+    /// one wakes it. A wake while the dispatcher or a worker is busy is
+    /// kept, not lost.
     pub fn wake(&self) {
         self.wake.notify_one();
     }
 
-    /// Notified after each pass over the outbox, whatever that pass did.
+    /// Notified after each pass over the outbox by any destination's
+    /// worker, and after each look the dispatcher takes, whatever that
+    /// pass did.
     ///
     /// For a caller following delivery rather than asking about it: the
     /// outbox is worth looking at once a pass has ended, and not before.
@@ -360,10 +541,10 @@ impl FanoutHandle {
         &self.passed
     }
 
-    /// Stops the worker. A request in flight is abandoned, and its row is
-    /// sent again when a worker next runs.
+    /// Stops the dispatcher and every worker. A request in flight is
+    /// abandoned, and its row is sent again when a worker next runs.
     pub async fn stop(self) {
-        self.task.abort();
+        self.stop.notify_one();
         if let Err(error) = self.task.await
             && error.is_panic()
         {
