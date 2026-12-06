@@ -260,9 +260,9 @@ fn config_file_param(server: &str, client: &str, path: &str, with_tags: bool) ->
     path.to_owned()
 }
 
-/// The CTCP messages the service answers, which is also what it reports
-/// for `CLIENTINFO` (`CLIENTINFO <token>{ <token>}`,
-/// ircdocs-ctcp.html).
+/// The standard CTCP messages the service answers, which with the
+/// service verbs is what it reports for `CLIENTINFO` (`CLIENTINFO
+/// <token>{ <token>}`, ircdocs-ctcp.html; [`clientinfo`]).
 ///
 /// One list, so the report cannot name a message
 /// [`Session::service_ctcp`] does not handle. Only what it answers: ACTION
@@ -339,19 +339,60 @@ fn errmsg(query: &str, why: &str) -> String {
 ///
 /// `CLIENTINFO` is "a list of the CTCP messages that this client
 /// supports and implements" (ircdocs-ctcp.yaml), and with an argument
-/// ircII described the one named. `verb` is already upper case.
-fn ctcp_help(verb: &str) -> Option<&'static str> {
-    Some(match verb {
-        "CLIENTINFO" => "CLIENTINFO: with no argument, what this service answers; with one, this",
-        "ERRMSG" => "ERRMSG: what a query this service does not answer comes back as",
-        "FINGER" => "FINGER: that this nick is a service and not a person, so it has no idle time",
-        "PING" => "PING: the parameters back unchanged, timing the round trip to this agent",
-        "SOURCE" => "SOURCE: where this agent's source is",
-        "TIME" => "TIME: this agent's clock, in UTC",
-        "USERINFO" => "USERINFO: what this service is for",
-        "VERSION" => "VERSION: this agent's name and version",
-        _ => return None,
-    })
+/// ircII described the one named. `verb` is already upper case. A
+/// service verb is described from the one list, as it is answered
+/// (decision mimid-1wgh.357).
+fn ctcp_help(verb: &str) -> Option<String> {
+    Some(
+        match verb {
+            "CLIENTINFO" => {
+                "CLIENTINFO: with no argument, what this service answers; with one, this"
+            }
+            "ERRMSG" => "ERRMSG: what a query this service does not answer comes back as",
+            "FINGER" => {
+                "FINGER: that this nick is a service and not a person, so it has no idle time"
+            }
+            "PING" => "PING: the parameters back unchanged, timing the round trip to this agent",
+            "SOURCE" => "SOURCE: where this agent's source is",
+            "TIME" => "TIME: this agent's clock, in UTC",
+            "USERINFO" => "USERINFO: what this service is for",
+            "VERSION" => "VERSION: this agent's name and version",
+            _ => {
+                let word = service_verb(verb)?;
+                return Some(format!(
+                    "{verb}: the service command {word}, as /msg {SERVICE_NICK} help shows it; \
+                     each line comes back as {verb} <i>/<n>[+] <text>, + where the line goes \
+                     on in the next"
+                ));
+            }
+        }
+        .to_owned(),
+    )
+}
+
+/// The service command `verb` names, in any case, from the one list of
+/// them ([`mimid_agent_store::service::VERBS`]).
+fn service_verb(verb: &str) -> Option<&'static str> {
+    mimid_agent_store::service::VERBS
+        .iter()
+        .copied()
+        .find(|word| word.eq_ignore_ascii_case(verb))
+}
+
+/// What `CLIENTINFO` lists: the standard messages the service answers,
+/// then every service verb in upper case that is not one of them
+/// (`VERSION` is both, and its standard reply answers it), from the two
+/// lists, so the report cannot name a message that is not answered
+/// (decision mimid-1wgh.357).
+fn clientinfo() -> Vec<String> {
+    let mut tokens: Vec<String> = SERVICE_CTCP.iter().map(|t| (*t).to_owned()).collect();
+    for word in mimid_agent_store::service::VERBS {
+        let upper = word.to_ascii_uppercase();
+        if !tokens.contains(&upper) {
+            tokens.push(upper);
+        }
+    }
+    tokens
 }
 
 /// Whether CTCP `ctcp` (without its `\x01`s) is an ACTION.
@@ -1395,16 +1436,7 @@ impl Session {
                     return;
                 }
                 match ctcp {
-                    Some(ctcp) => {
-                        let answer = self.service_ctcp(ctcp);
-                        let me = self.me();
-                        let out = Out::new(
-                            &self.service_mask(),
-                            "NOTICE",
-                            vec![me.nick, format!("\x01{answer}\x01")],
-                        );
-                        self.send(&out);
-                    }
+                    Some(ctcp) => self.ctcp_to_service(ctcp).await,
                     None => self.service(text).await,
                 }
                 return;
@@ -2312,6 +2344,55 @@ impl Session {
         }
     }
 
+    /// A CTCP query `ctcp` (without its delimiters) to the service: a
+    /// standard one answered by [`Session::service_ctcp`] in one reply,
+    /// a service verb run as `/msg *mimid` would run it and answered in
+    /// framed replies ([`Session::service_by_ctcp`]), and anything else
+    /// an ERRMSG (decision mimid-1wgh.357).
+    ///
+    /// Refused before anything runs: a body holding `\x01` other than
+    /// its framing, since draft-oakley-irc-ctcp-02 §2's `params` excludes
+    /// the delimiter and a second CTCP packed after the first is not
+    /// read; and a `DCC SEND`, which offers the service a file it does
+    /// not take, rather than run as the `dcc` command with `SEND` for a
+    /// channel.
+    async fn ctcp_to_service(&mut self, ctcp: &str) {
+        let (verb, params) = ctcp.split_once(' ').unwrap_or((ctcp, ""));
+        let upper = verb.to_ascii_uppercase();
+        let answer = if ctcp.contains('\x01') {
+            errmsg(verb, "a query holds no \\x01 between its delimiters")
+        } else if verb.eq_ignore_ascii_case("DCC")
+            && params
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("SEND"))
+        {
+            errmsg(
+                verb,
+                "the service takes no file: DCC SEND to a channel or a nick sends one",
+            )
+        } else if !SERVICE_CTCP.contains(&upper.as_str())
+            && let Some(word) = service_verb(verb)
+        {
+            let text = if params.is_empty() {
+                word.to_owned()
+            } else {
+                format!("{word} {params}")
+            };
+            self.service_by_ctcp(&upper, &text).await;
+            return;
+        } else {
+            self.service_ctcp(ctcp)
+        };
+        let me = self.me();
+        let out = Out::new(
+            &self.service_mask(),
+            "NOTICE",
+            vec![me.nick, format!("\x01{answer}\x01")],
+        );
+        self.send(&out);
+    }
+
     /// The service's answer to the CTCP query `ctcp`, without its
     /// delimiters. There is always one: a query this service does not
     /// answer comes back as an ERRMSG.
@@ -2369,7 +2450,7 @@ impl Session {
             // from the one list, so the report cannot name a message the
             // match above does not handle.
             "CLIENTINFO" => match params.split_whitespace().next() {
-                None => format!("CLIENTINFO {}", SERVICE_CTCP.join(" ")),
+                None => format!("CLIENTINFO {}", clientinfo().join(" ")),
                 Some(asked) => match ctcp_help(&asked.to_ascii_uppercase()) {
                     Some(help) => format!("CLIENTINFO {help}"),
                     None => errmsg(asked, "not a message this service answers"),

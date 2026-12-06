@@ -2,9 +2,10 @@
 //! docs/design/agent-frontends.md §4, §7.5): what the user asks of the
 //! agent itself rather than says in a room. Two front ends take them:
 //!
-//! - IRC, from text sent to the `*mimid` service nick or with the `MIMID`
-//!   verb, answered in NOTICEs from `*mimid!mimid@<server>`
-//!   (mimid-agent-irc's `service` module);
+//! - IRC, from text sent to the `*mimid` service nick, with the `MIMID`
+//!   verb, or as a CTCP query to the nick, answered in NOTICEs from
+//!   `*mimid!mimid@<server>`, framed as CTCP replies for a CTCP query
+//!   (mimid-agent-irc's `service` module; decision mimid-1wgh.357);
 //! - JMAP Chat, from a Message the owner creates in the system Chat
 //!   ([`crate::record::SystemChat`]), answered by one notice in that Chat
 //!   (bead mimid-7n7n.31). draft-atwood-jmap-chat-00 §The System Chat
@@ -13,8 +14,8 @@
 //!   answer reaches the agent: both are local records
 //!   ([`Store::record_system_request`], [`Store::answer_in_system_chat`]).
 //!
-//! What they share is here: the parser ([`parse`]), the help text
-//! ([`HELP`]), and the handlers of every command that means the same in
+//! What they share is here: the parser ([`parse`]), its command words
+//! ([`VERBS`]), the help text ([`HELP`]), and the handlers of every command that means the same in
 //! both ([`run`]). A handler answers in lines through a [`Caller`], which
 //! is the front end: it says how a user is named there, what it calls a
 //! user in a line to type back, and where a line goes. A command [`run`]
@@ -166,6 +167,66 @@ pub const MAX_COMMAND_BYTES: usize = 1024;
 /// (decision mimid-1wgh.220; bead mimid-1wgh.138.14, which gave every
 /// other command the system Chat too). Lowercase command words.
 pub const IRC_ONLY: &[&str] = &["tailnet", "dcc", "xdcc"];
+
+/// Every command word [`parse`] takes, lowercase and in alphabetical
+/// order: the one list of the service's verbs. IRC's CTCP surface reads
+/// it, so a CTCP query of any of them reaches [`parse`] and `CLIENTINFO`
+/// names each one (decision mimid-1wgh.357). A test holds it to
+/// [`parse`] and to the entries of [`HELP`].
+pub const VERBS: &[&str] = &[
+    "accept",
+    "access",
+    "allow",
+    "ban",
+    "burn",
+    "call",
+    "catalogue",
+    "consent",
+    "consents",
+    "contact",
+    "contacts",
+    "create",
+    "dcc",
+    "decline",
+    "delete-local",
+    "deny",
+    "devices",
+    "did-webvh",
+    "edit",
+    "epoch",
+    "expire",
+    "forget-device",
+    "forget-read",
+    "forget-room",
+    "help",
+    "identity",
+    "invites",
+    "join",
+    "key-packages",
+    "kick",
+    "leave",
+    "link",
+    "lookup",
+    "msgid",
+    "password",
+    "passwords",
+    "plug",
+    "remove",
+    "report",
+    "resync",
+    "role",
+    "rooms",
+    "status",
+    "sync",
+    "tailnet",
+    "unban",
+    "unplug",
+    "unverify",
+    "verify",
+    "version",
+    "whoami",
+    "xdcc",
+];
 
 /// The help text, one line each. IRC sends it as NOTICEs and as the
 /// `HELP` verb's 705s; the system Chat shows the entries of the commands

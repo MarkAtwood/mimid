@@ -13,6 +13,14 @@
 //! shows a secret once, and a raw-verb reply can land in a status window
 //! a client renders oddly or discards.
 //!
+//! Every command is a CTCP query to the nick as well (`/ctcp *mimid
+//! status`; Mark, 2026-12-06), any word of
+//! [`mimid_agent_store::service::VERBS`] as the query's verb, run by the
+//! same handler and answered in CTCP replies a script can read: one per
+//! line, counted, a long line cut with a mark (`ctcp_replies`; decision
+//! mimid-1wgh.357). The service's standard CTCP answers, `VERSION`
+//! among them, come first (`crate::command`).
+//!
 //! The commands, their parser, the help text and the handlers of those
 //! that mean the same on every front end are mimid-agent-store's
 //! ([`mimid_agent_store::service`], whose table lists them), since the
@@ -147,11 +155,41 @@ impl Session {
         }
     }
 
-    /// A NOTICE from the service to the user.
+    /// A NOTICE from the service to the user; while a CTCP query of a
+    /// service verb runs, a line held for its replies instead
+    /// ([`Session::service_by_ctcp`]).
     pub(crate) fn service_says(&mut self, text: &str) {
+        if let Some(lines) = &mut self.ctcp_answer {
+            lines.push(text.to_owned());
+            return;
+        }
         let me = self.me();
         let source = self.service_mask();
         self.send(&Out::new(&source, "NOTICE", vec![me.nick, one_line(text)]));
+    }
+
+    /// A CTCP query of service verb `verb` (upper case), `text` being
+    /// the command as `/msg *mimid` would take it: run by
+    /// [`Session::service`], in process or at the agent as any command
+    /// is, and every line it says sent back as a CTCP reply framed by
+    /// [`ctcp_replies`] (decision mimid-1wgh.357).
+    ///
+    /// The lines are held until the command ends, since each reply
+    /// carries how many there are.
+    pub(crate) async fn service_by_ctcp(&mut self, verb: &str, text: &str) {
+        self.ctcp_answer = Some(Vec::new());
+        self.service(text).await;
+        let lines = self.ctcp_answer.take().unwrap_or_default();
+        let me = self.me();
+        let source = self.service_mask();
+        let room = self.room_for(&Out::new(
+            &source,
+            "NOTICE",
+            vec![me.nick.clone(), String::new()],
+        ));
+        for reply in ctcp_replies(verb, &lines, room) {
+            self.send(&Out::new(&source, "NOTICE", vec![me.nick.clone(), reply]));
+        }
     }
 
     /// Text the user sent the service: run by
@@ -1120,9 +1158,139 @@ pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, R
         .collect()
 }
 
+/// The CTCP replies that carry `lines`, the answer to a query of service
+/// verb `verb` (upper case), each a NOTICE body of at most `room` octets
+/// (decision mimid-1wgh.357; INVENTED, NOT FROM SPEC):
+///
+/// ```text
+/// reply = %x01 verb SP index "/" total [ "+" ] [ SP text ] %x01
+/// ```
+///
+/// `index` counts from 1 to `total`, the number of replies; `+` says the
+/// text goes on in the next reply with nothing between, where a line was
+/// cut to fit; `text` is the line as the service says it, `\x01` shown
+/// as U+2401, NUL as U+2400 and CR and LF as a space, so that nothing in
+/// it ends the reply or the IRC line. No lines is the one reply
+/// `verb 0/0`, so an answer always has an end a script can see.
+///
+/// draft-oakley-irc-ctcp-02 §2 defines one reply's body and nothing
+/// about an answer of several, which is what this adds.
+fn ctcp_replies(verb: &str, lines: &[String], room: usize) -> Vec<String> {
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| one_line(&crate::render::no_ctcp(line)))
+        .collect();
+    if lines.is_empty() {
+        return vec![format!("\x01{verb} 0/0\x01")];
+    }
+    // The framing's length depends on the digits of `total`, which
+    // depends on how the lines are cut, so the cut is redone with one
+    // more digit until the two agree; it settles at once in practice.
+    let mut digits = 1;
+    loop {
+        // Two delimiters, the verb, two spaces, index and total at the
+        // width of total, the `/` and the `+`.
+        let framing = 2 + verb.len() + 2 + 2 * digits + 2;
+        let max = room.saturating_sub(framing).max(1);
+        let mut pieces: Vec<(&str, bool)> = Vec::new();
+        for line in &lines {
+            let cut = crate::line::split_text(line, max);
+            if cut.is_empty() {
+                pieces.push(("", false));
+            }
+            let last = cut.len().saturating_sub(1);
+            pieces.extend(cut.into_iter().enumerate().map(|(i, p)| (p, i != last)));
+        }
+        let total = pieces.len();
+        let width = total.to_string().len();
+        if width > digits {
+            digits = width;
+            continue;
+        }
+        return pieces
+            .into_iter()
+            .enumerate()
+            .map(|(i, (text, more))| {
+                let more = if more { "+" } else { "" };
+                let text = if text.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {text}")
+                };
+                format!("\x01{verb} {}/{total}{more}{text}\x01", i + 1)
+            })
+            .collect();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::with_channel;
+    use super::{ctcp_replies, with_channel};
+
+    /// The framing of decision mimid-1wgh.357: counted, cut to the room
+    /// with `+` on every piece but a line's last, the pieces giving the
+    /// line back, and nothing in a reply that ends it. Oracle: the
+    /// grammar written on [`ctcp_replies`], checked by hand.
+    #[test]
+    fn ctcp_replies_are_counted_cut_and_clean() {
+        assert_eq!(ctcp_replies("BURN", &[], 400), ["\x01BURN 0/0\x01"]);
+        let lines = vec!["one".to_owned(), String::new(), "three".to_owned()];
+        assert_eq!(
+            ctcp_replies("STATUS", &lines, 400),
+            [
+                "\x01STATUS 1/3 one\x01",
+                "\x01STATUS 2/3\x01",
+                "\x01STATUS 3/3 three\x01"
+            ]
+        );
+
+        // Hostile text: delimiters, NUL, CR and LF inside a line.
+        let lines = vec!["a\x01b\0c\r\nd".to_owned()];
+        assert_eq!(
+            ctcp_replies("MSGID", &lines, 400),
+            ["\x01MSGID 1/1 a\u{2401}b\u{2400}c  d\x01"]
+        );
+
+        // A long line, multibyte, is cut on character boundaries to the
+        // room; every piece fits, and the pieces join to the line.
+        let long = "é".repeat(300) + "end";
+        let room = 100;
+        let replies = ctcp_replies("HELP", &[long.clone(), "after".to_owned()], room);
+        let total = replies.len();
+        assert!(total > 2, "{replies:#?}");
+        let mut joined = String::new();
+        for (i, reply) in replies.iter().enumerate() {
+            assert!(reply.len() <= room, "{} > {room}: {reply:?}", reply.len());
+            let body = reply
+                .strip_prefix('\x01')
+                .and_then(|r| r.strip_suffix('\x01'))
+                .unwrap();
+            assert!(!body.contains(['\x01', '\0', '\r', '\n']), "{body:?}");
+            let (head, text) = body
+                .strip_prefix("HELP ")
+                .and_then(|r| r.split_once(' '))
+                .unwrap();
+            let more = head.ends_with('+');
+            assert_eq!(head.trim_end_matches('+'), format!("{}/{total}", i + 1));
+            if i + 1 < total - 1 {
+                assert!(more, "every piece of the long line but its last: {reply:?}");
+                joined.push_str(text);
+            } else if i + 1 == total - 1 {
+                assert!(!more, "the long line's last piece: {reply:?}");
+                joined.push_str(text);
+            } else {
+                assert_eq!((more, text), (false, "after"));
+            }
+        }
+        assert_eq!(joined, long);
+
+        // Ten pieces or more widen the count, and the width is charged.
+        let lines: Vec<String> = (0..12).map(|i| format!("line {i}")).collect();
+        let replies = ctcp_replies("ROOMS", &lines, 30);
+        assert!(replies.len() >= 12);
+        assert!(replies.iter().all(|r| r.len() <= 30), "{replies:#?}");
+        assert!(replies[0].starts_with(&format!("\x01ROOMS 1/{} ", replies.len())));
+    }
 
     /// The first URI standing as a word becomes the channel; a longer URI
     /// it begins, and a second mention, are left as they are (bead

@@ -1533,10 +1533,15 @@ From docs/irc-lessons.md "Must do":
   (bead mimid-1wgh.138.19); a new device of the user joins once the
   room is accepted again. Each answer says what the other members see,
   a Commit in all three cases. The system Chat takes all three.
-  Every command reaches the service three ways, all one handler: `/msg
+  Every command reaches the service four ways, all one handler: `/msg
   *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
   ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
-  in the same NOTICEs from the service nick, and none before registration.
+  in the same NOTICEs from the service nick, and a CTCP query to the nick
+  (`/ctcp *mimid <command>`; bead mimid-1wgh.138.15), answered in CTCP
+  replies a script can read, `\x01VERB i/n[+] text\x01`, one per line,
+  counted, a line too long for IRC cut and marked `+` (decision
+  mimid-1wgh.357; docs/design/irc-coverage.md §CTCP); none before
+  registration.
   `msgid <id>` (bead mimid-1wgh.138.3) turns the msgid a client shows, or
   the hex message ID a trace carries, back into the message: both ids,
   its room, its sender and when the hub accepted it, from the records
