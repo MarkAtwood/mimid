@@ -74,7 +74,7 @@ async fn key_material(client: &PeerClient, hub: &Domain, step: &str, target: &st
     .expect("sign")
     .tls_serialize_detached()
     .expect("encode");
-    match client.key_material(hub, target, request).await {
+    match client.key_material(hub, target, request, &[]).await {
         Ok(body) => match KeyMaterialResponse::tls_deserialize_exact(&body[..]) {
             Ok(r) => {
                 println!(

@@ -126,7 +126,7 @@ async fn probe(
     .tls_serialize_detached()?;
 
     let body = client
-        .key_material(target, target_user, request)
+        .key_material(target, target_user, request, &[])
         .await
         .context("keyMaterial request")?;
     let response = KeyMaterialResponse::tls_deserialize_exact(&body[..])

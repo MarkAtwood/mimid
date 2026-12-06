@@ -1508,28 +1508,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "icu_casemap"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a6f143e9349267b80ae071a6ec25d4797c45756d8b2671a8b24b7b25b81ab94"
-dependencies = [
- "icu_casemap_data",
- "icu_collections",
- "icu_locale_core",
- "icu_properties",
- "icu_provider",
- "potential_utf",
- "writeable",
- "zerovec",
-]
-
-[[package]]
-name = "icu_casemap_data"
-version = "2.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71a5c321208537711696af55bc2ab5dad939e4f6e0aef92dd6a2555deceedf3a"
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1537,7 +1515,6 @@ checksum = "fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd"
 dependencies = [
  "displaydoc",
  "potential_utf",
- "serde",
  "utf8_iter",
  "yoke",
  "zerofrom",
@@ -1746,68 +1723,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jmap-blob-server"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "base64 0.22.1",
- "jmap-blob-types",
- "jmap-server",
- "jmap-types",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-blob-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "base64 0.22.1",
- "jmap-types",
- "serde",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "jmap-chat-mimi-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "jmap-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-chat-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "jmap-cid-types",
- "jmap-did-types",
- "jmap-metadata-types",
- "jmap-object-history-types",
- "jmap-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-cid-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "jmap-did-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
+version = "0.6.2"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -1821,56 +1739,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "jmap-metadata-server"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "icu_casemap",
- "icu_normalizer",
- "jmap-metadata-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-metadata-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-object-history-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "jmap-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "jmap-server"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
-dependencies = [
- "http",
- "jmap-metadata-types",
- "jmap-object-history-types",
- "jmap-types",
- "serde",
- "serde_json",
- "subtle",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "jmap-types"
-version = "0.5.0"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e4d206ea400b7a65001bd62e393d9efbca744db8#e4d206ea400b7a65001bd62e393d9efbca744db8"
+version = "0.6.2"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
 dependencies = [
  "icu_segmenter",
  "iri-string",
@@ -2334,16 +2205,22 @@ dependencies = [
 name = "mimi-mls"
 version = "0.1.0"
 dependencies = [
+ "der 0.7.10",
+ "mimid-telemetry",
  "mls-didwebvh",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
  "openmls_sqlite_storage",
  "openmls_traits",
+ "pkix-path",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "thiserror",
  "tls_codec 0.5.0",
+ "tracing",
+ "x509-cert",
  "zeroize",
 ]
 
@@ -2392,23 +2269,13 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
- "jmap-blob-server",
- "jmap-blob-types",
- "jmap-chat-mimi-types",
- "jmap-chat-types",
- "jmap-metadata-server",
- "jmap-metadata-types",
- "jmap-server",
- "jmap-types",
  "mimi-content",
  "mimi-mls",
  "mimi-protocol",
  "mimi-room-policy",
  "mimid-live",
+ "mimid-telemetry",
  "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
  "pkix-identity",
  "pkix-path",
  "reqwest",
@@ -2421,16 +2288,31 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
+ "tokio-util",
  "toml",
  "tower",
  "tower-http",
  "tracing",
- "tracing-opentelemetry",
  "tracing-subscriber",
  "ulid",
  "x509-cert",
  "zeroize",
+]
+
+[[package]]
+name = "mimid-telemetry"
+version = "0.1.0"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2630,7 +2512,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openmls"
 version = "0.9.2"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "log",
  "openmls_serialization_helpers",
@@ -2646,7 +2528,7 @@ dependencies = [
 [[package]]
 name = "openmls_basic_credential"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "ml-dsa",
@@ -2662,7 +2544,7 @@ dependencies = [
 [[package]]
 name = "openmls_memory_storage"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "log",
  "openmls_traits",
@@ -2674,7 +2556,7 @@ dependencies = [
 [[package]]
 name = "openmls_rust_crypto"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -2700,7 +2582,7 @@ dependencies = [
 [[package]]
 name = "openmls_serialization_helpers"
 version = "0.1.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2711,7 +2593,7 @@ dependencies = [
 [[package]]
 name = "openmls_sqlite_storage"
 version = "0.3.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "openmls_traits",
  "refinery",
@@ -2722,7 +2604,7 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=f1680d98fa8879ba257dd4a80a6bacabab24a4d0#f1680d98fa8879ba257dd4a80a6bacabab24a4d0"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "serde",
  "tls_codec 0.5.0",

@@ -99,7 +99,7 @@ impl Hub {
             return live.key_material(&body).await;
         }
         self.peer
-            .key_material(&self.domain, target, body)
+            .key_material(&self.domain, target, body, &[])
             .await
             .map_err(chain)
     }

@@ -387,7 +387,7 @@ async fn key_material(
     .expect("sign")
     .tls_serialize_detached()
     .expect("encode");
-    match client.key_material(haven, target, request).await {
+    match client.key_material(haven, target, request, &[]).await {
         Ok(body) => match KeyMaterialResponse::tls_deserialize_exact(&body[..]) {
             Ok(response) => {
                 println!(
