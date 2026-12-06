@@ -1,0 +1,33 @@
+{
+  "id": "mimid-1wgh.46.25",
+  "title": "haven: lane submitMessage into a room on a franking hub answers 502: mimihubd cannot decode a franked SubmitMessageResponse",
+  "description": "Seen in the latency run (mimid-1wgh.46.23), Haven c1a0e33. erin's lane submitMessage into a room hosted on mimid's hub is relayed by mimihubd (client_http.rs relay_submit), and mimid's hub accepts it and fans it out (alice gets it). mimid's room requires frank_aad, so its SubmitMessageResponse carries a Frank (protocol-07 §5.4). mimi_core::protocol_wire::SubmitMessageResponse::decode refuses a present frank ('server_frank framing is not yet decodable'), and relay_submit maps the decode error to 502 upstream-failed. So the client is told its message failed although it was delivered; a client that retries would send it twice. A consequence of Haven's declared DIV-9 (no franking), not a new divergence, but the relay's answer is wrong either way: the hub's acceptance is in the octets before the frank. Fix is Haven's (decode the Frank, or at least read accepted and skip it). Report upstream only with Mark's OK.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:23:15.218133341Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:23:15.218133341Z",
+  "labels": [
+    "haven"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.25",
+      "depends_on_id": "mimid-1wgh.46",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:23:15.286228411Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    },
+    {
+      "issue_id": "mimid-1wgh.46.25",
+      "depends_on_id": "mimid-1wgh.46.23",
+      "type": "discovered-from",
+      "created_at": "2026-12-06T21:23:15.33817677Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

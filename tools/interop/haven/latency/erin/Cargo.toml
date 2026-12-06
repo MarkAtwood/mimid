@@ -1,0 +1,36 @@
+[package]
+name = "haven-latency-erin"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: not part of any workspace. The Haven-side client of the
+# latency run (tools/interop/haven/README, "Latency run"): Haven's
+# own crates at the pinned commit, upstream OpenMLS at the revision Haven
+# pins, and no mimid crate, so nothing here is mimid's code.
+[workspace]
+
+[dependencies]
+# Haven at the commit the run measured; bump `rev` (and openmls below, to
+# the revision Haven's Cargo.toml pins there) to measure a newer Haven.
+mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8" }
+mimihubd-api = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8" }
+# extensions-draft, as mimihubd builds it: AppDataUpdate and the app data
+# dictionary, which mimid's rooms use.
+openmls = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83", features = ["extensions-draft"] }
+openmls_rust_crypto = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83", features = ["extensions-draft"] }
+openmls_traits = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83" }
+tls_codec = "0.5"
+ciborium = "0.2.2"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# A blocking client: erin handles one event at a time.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
+rustls-pemfile = "2.2.0"
+
+[profile.release]
+debug = false
