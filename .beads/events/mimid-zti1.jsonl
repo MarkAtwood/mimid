@@ -1,1 +1,2 @@
 {"id":"01a21a55-eda0-78a1-bad6-a752d9bbd911","issue_id":"mimid-zti1","event_type":"created","actor":"Mark Atwood","old_value":"","new_value":"","created_at":"2026-11-27T00:09:28.736566443Z"}
+{"id":"01a24a2b-7ba9-7a33-b9ef-ce6968482e18","issue_id":"mimid-zti1","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Fixed in ietf-mimi-provider-auth 2c084dc (local, not pushed): 'the source provider's TLS server certificate'. Swept the neighbouring Open Issues and Security bullets: no other source/target inversion.","created_at":"2026-12-06T07:04:53.417669712Z"}
