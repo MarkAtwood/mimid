@@ -35,6 +35,7 @@ use common::{
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_mls::wire::{RatchetTreeOption, RatchetTreeRepresentation};
 use mimi_protocol::{FanoutEvent, FanoutMessage};
+use mimid_agent_core::lookup::{RoomLookup, RoomRefusal};
 use mimid_agent_core::{Agent, AgentConfig, DidWebvhConfig, Event, HostOptions};
 use mimid_server::store::FanoutKind;
 use mimid_server::stream::StreamOptions;
@@ -221,4 +222,25 @@ async fn oversized_welcome_is_joined_with_the_fetched_tree() {
         &mut [&mut alice, &mut *b1, &mut *b2],
     )
     .await;
+}
+
+/// Bead mimid-7n7n.41.16: a room whose GroupInfo and tree are longer than
+/// the hub sends (decision mimid-1wgh.81) is a look-up's `TooLarge`,
+/// which the agent knows by the live stream's `tooLarge` alone.
+#[tokio::test]
+async fn a_room_too_large_to_send_is_looked_up_as_too_large() {
+    let dir = tempfile::tempdir().unwrap();
+    // A room with alice alone is created whatever the limit (the hub
+    // measures the groupInfo response only for a Commit with a Welcome),
+    // and its groupInfo response is longer than 64 octets.
+    let server = server_limited(dir.path(), &[ALICE], StreamOptions::default(), Some(64)).await;
+    let mut alice = device_on(&server, ALICE, dir.path(), "alice").await;
+    let room = alice
+        .host_room(&HostOptions::named("crowded"))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.room_details(&room).await.unwrap(),
+        RoomLookup::Refused(RoomRefusal::TooLarge)
+    );
 }

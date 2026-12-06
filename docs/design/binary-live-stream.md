@@ -619,7 +619,7 @@ The stream's own codes (INVENTED, NOT FROM SPEC):
 | `unsupportedVersion` | The ends share no version |
 | `unauthorized` | The token does not authenticate an account, or no longer does |
 | `cannotResume` | The provider cannot resume from the position given (Section 6.5) |
-| `tooLarge` | A frame over a limit of Section 3.5, without `id`; or, with `id`, a KeyPackage over `maxMlsObjectSize` (Section 9.1) or a blob over the provider's limit (Section 12.1) |
+| `tooLarge` | A frame over a limit of Section 3.5, without `id`; or, with `id`, a KeyPackage over `maxMlsObjectSize` (Section 9.1), a blob over the provider's limit (Section 12.1), or a room's GroupInfo and ratchet tree too large for the hub to send (Section 8.9) |
 | `rateLimited` | Too many outstanding requests, or an account limit (Section 5.6) |
 | `serverFail` | The provider failed. The request may have had an effect. |
 
@@ -1431,7 +1431,11 @@ The provider MUST refuse the request with `invalidArguments` if
 room ID, or if the hub hosts no such room. Otherwise it answers as hub,
 or forwards the request to the hub, and passes the answer through
 unchanged: the GroupInfo and tree in it are encrypted to the client's
-`groupInfoPublicKey`.
+`groupInfoPublicKey`. When the provider is the room's hub and its
+response would be longer than it sends (decision mimid-1wgh.81), it
+refuses the request with `tooLarge`; a remote hub's refusal of the same
+reaches the client as that hub's other client errors do, as
+`invalidArguments`.
 
 `Ack` fields:
 
@@ -1456,7 +1460,8 @@ A local user added to the participant list without being added to the
 MLS group has no Chat for the room. This document does not define how
 such a user learns of the room.
 
-Errors: `invalidArguments`; `serverUnavailable`; `serverFail`.
+Errors: `invalidArguments`; `tooLarge`; `serverUnavailable`;
+`serverFail`.
 
 ## 9. KeyPackages and Key Material
 

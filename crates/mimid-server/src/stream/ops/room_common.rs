@@ -103,7 +103,8 @@ pub(super) async fn has_bound_chat(
 /// A relay failure as an operation error: a hub that does not answer, answers
 /// 5xx or has a broken directory is `serverUnavailable`; a 4xx, or a
 /// request the relay refuses as malformed, is `invalidArguments`
-/// (decision JM-6).
+/// (decision JM-6); this server's hub's GroupInfo too large to send is
+/// `tooLarge` (decision mimid-1wgh.81).
 pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError {
     match error {
         FollowerError::Relay(
@@ -128,14 +129,15 @@ pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError
         FollowerError::Relay(RelayError::Hub(crate::hub::HubError::NoSuchRoom)) => {
             invalid(method, "no such room")
         }
-        // Decision mimid-1wgh.81. A remote hub's 422 for the same is the
-        // generic refusal above.
+        // Decision mimid-1wgh.81; bead mimid-7n7n.41.16. A remote hub's
+        // 422 for the same is the generic refusal above.
         FollowerError::Relay(RelayError::Hub(crate::hub::HubError::GroupInfoTooLarge {
             ..
-        })) => invalid(
-            method,
-            "the room's GroupInfo and ratchet tree are too large to send",
-        ),
+        })) => {
+            let why = "the room's GroupInfo and ratchet tree are too large to send";
+            tracing::debug!(method, reason = why, "room operation refused");
+            OpError::too_large(why)
+        }
         FollowerError::Relay(
             RelayError::WrongIdentity { .. }
             | RelayError::InvalidRoomId
@@ -165,4 +167,30 @@ pub(crate) fn unavailable(error: &PeerError) -> OpError {
         }
         _ => "the provider asked could not be reached".to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Decision mimid-1wgh.81 and bead mimid-7n7n.41.16: a GroupInfo too
+    /// large to send is the stream's `tooLarge`, not `invalidArguments`,
+    /// so a client tells it apart from a room the hub does not host by
+    /// its code.
+    #[test]
+    fn a_group_info_too_large_to_send_is_too_large() {
+        let error = relay_error(
+            "GroupInfo/fetch",
+            FollowerError::Relay(RelayError::Hub(crate::hub::HubError::GroupInfoTooLarge {
+                len: crate::http::MAX_BODY_LEN + 1,
+            })),
+        );
+        assert_eq!(error.code, mimid_live::code::TOO_LARGE);
+        assert!(error.description.is_some());
+        let no_room = relay_error(
+            "GroupInfo/fetch",
+            FollowerError::Relay(RelayError::Hub(crate::hub::HubError::NoSuchRoom)),
+        );
+        assert_eq!(no_room.code, mimid_live::code::INVALID_ARGUMENTS);
+    }
 }

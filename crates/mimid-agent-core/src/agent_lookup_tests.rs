@@ -426,12 +426,17 @@ fn refusals_are_told_apart_from_failures() {
         method("invalidArguments", "no such room"),
         Some(RoomRefusal::NoSuchRoom)
     );
+    // Bead mimid-7n7n.41.16: the code decides, not the description.
     assert_eq!(
         method(
-            "invalidArguments",
+            "tooLarge",
             "the room's GroupInfo and ratchet tree are too large to send"
         ),
         Some(RoomRefusal::TooLarge)
+    );
+    assert_eq!(
+        method("invalidArguments", "the request is too large"),
+        Some(RoomRefusal::NoSuchRoom)
     );
     assert_eq!(method("serverUnavailable", ""), None);
     assert_eq!(method("forbidden", ""), None);

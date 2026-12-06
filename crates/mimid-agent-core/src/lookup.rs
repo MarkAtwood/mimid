@@ -281,20 +281,12 @@ pub(crate) fn refusal(failure: &FetchFailure) -> Option<RoomRefusal> {
         {
             Some(RoomRefusal::TooLarge)
         }
-        FetchFailure::Provider(AgentError::Method {
-            kind, description, ..
-        }) if kind == mimid_live::code::INVALID_ARGUMENTS => {
-            // WORKAROUND: mimid's provider says invalidArguments for a
-            // room its hub does not host, a remote hub's 4xx, and a
-            // GroupInfo too large to send, and only its description tells
-            // the last apart (decision mimid-1wgh.337). Remove the match on
-            // the text once the provider answers tooLarge (bead
-            // mimid-7n7n.41.16).
-            Some(if description.contains("too large") {
-                RoomRefusal::TooLarge
-            } else {
-                RoomRefusal::NoSuchRoom
-            })
+        // mimid's provider says invalidArguments for a room its hub does
+        // not host and for a remote hub's 4xx (decision mimid-1wgh.337).
+        FetchFailure::Provider(AgentError::Method { kind, .. })
+            if kind == mimid_live::code::INVALID_ARGUMENTS =>
+        {
+            Some(RoomRefusal::NoSuchRoom)
         }
         _ => None,
     }
