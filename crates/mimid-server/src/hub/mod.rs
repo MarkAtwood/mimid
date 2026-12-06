@@ -970,7 +970,8 @@ impl Hub {
     /// From a peer with a [`mimi_protocol::WireProfile`] other than
     /// protocol-07 ([`Hub::with_wire_profiles`]), the request and the
     /// response are in that profile's encoding; extensions the peer sends
-    /// are logged and otherwise ignored, and the response carries none.
+    /// are logged and otherwise ignored, and the response carries none
+    /// (decision mimid-1wgh.353).
     pub async fn update(
         &self,
         room_id: &str,
@@ -987,8 +988,18 @@ impl Hub {
         let (decoded, extensions) =
             UpdateRequest::decode(profile, request).map_err(HubError::InvalidRequest)?;
         if !extensions.is_empty() {
-            let components: Vec<u16> = extensions.entries().map(|(id, _)| id).collect();
-            tracing::debug!(room_id, ?components, "update carries extensions; ignored");
+            let components: Vec<u16> = extensions
+                .dictionary()
+                .entries()
+                .map(|(id, _)| id)
+                .collect();
+            let dropped = extensions.dropped();
+            tracing::debug!(
+                room_id,
+                ?components,
+                ?dropped,
+                "update carries extensions; ignored"
+            );
         }
         let plain = decoded.tls_serialize_detached().map_err(HubError::Encode)?;
         let answer = update::update(self, room_id, from, &plain).await?;

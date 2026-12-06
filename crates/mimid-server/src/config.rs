@@ -53,8 +53,9 @@
 //! addresses = ["127.0.0.1", "::1"]
 //! header = "x-client-cert"   # base64 DER of the leaf certificate
 //!
-//! # Optional: peers that speak the mimi-protocol #190 extension points
-//! # (draft PR #220) for update requests and responses.
+//! # Optional: peers that opted in to the mimi-protocol #190 extension
+//! # points (draft PR #220) for keyMaterial and update; every other peer
+//! # gets protocol-07 bytes (decision mimid-1wgh.353).
 //! [wire_profiles]
 //! "b.example" = "extensions190"   # default: "draft07"
 //!
@@ -199,7 +200,9 @@ pub struct Config {
     pub peer_tls: crate::tls::PeerTlsConfig,
     /// Peers that speak an encoding other than protocol-07 for the
     /// messages mimi-protocol #190 extends (bead mimid-1wgh.55.5). Each
-    /// must be in `peers`.
+    /// must be in `peers`. Off for any peer not named: opting in is per
+    /// peer, because the two encodings cannot be told apart from the bytes
+    /// (decision mimid-1wgh.353).
     #[serde(default)]
     pub wire_profiles: BTreeMap<Domain, WireProfileSetting>,
     /// OpenTelemetry export (bead mimid-ndov); off when absent.

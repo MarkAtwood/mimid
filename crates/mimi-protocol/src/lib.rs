@@ -235,7 +235,9 @@ pub use update::{
 };
 pub use uri_template::{MAX_URL_LEN, UriTemplate};
 pub use utf8_string::Utf8String;
-pub use wire_profile::WireProfile;
+pub use wire_profile::{
+    DroppedExtensions, MAX_EXTENSION_ENTRIES, MAX_EXTENSIONS_LEN, ReceivedExtensions, WireProfile,
+};
 
 use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize};
 

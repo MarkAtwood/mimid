@@ -130,6 +130,42 @@ async fn the_hub_speaks_a_peers_profile_on_update() {
     close_hub(store, hub).await;
 }
 
+#[tokio::test]
+async fn the_hub_drops_an_oversized_dictionary_and_keeps_the_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = BTreeMap::from([(a_example(), WireProfile::Extensions190)]);
+    let (store, hub) = hub(&dir.path().join("mimid.sqlite"), profiles).await;
+    let room = vectors()["setup"]["room"].as_str().unwrap().to_owned();
+
+    // One entry more than MAX_EXTENSION_ENTRIES, encoded by hand (the
+    // encoder refuses it): each is a component_id and an empty data<V>.
+    let entries = mimi_protocol::MAX_EXTENSION_ENTRIES + 1;
+    let mut content = Vec::new();
+    for i in 0..entries {
+        content.extend((0x8000 + u16::try_from(i).unwrap()).to_be_bytes());
+        content.push(0x00);
+    }
+    // 99 bytes: a two-byte varint (RFC 9420 §2.1.2, prefix 0b01).
+    let length = u16::try_from(content.len()).unwrap();
+    assert!((64..0x4000).contains(&length));
+    let body = [
+        jt_mls_02(),
+        (length | 0x4000).to_be_bytes().to_vec(),
+        content,
+    ]
+    .concat();
+
+    // Dropped, not refused (decision mimid-1wgh.353): the update is the
+    // hub's to judge as if it had no extensions.
+    let answer = hub.update(&room, &a_example(), &body).await.unwrap();
+    let (response, _) = UpdateRoomResponse::decode(WireProfile::Extensions190, &answer).unwrap();
+    assert!(
+        matches!(response.result, UpdateResult::Success { .. }),
+        "{response:?}"
+    );
+    close_hub(store, hub).await;
+}
+
 /// What the fake peer saw, and answers.
 #[derive(Clone)]
 struct Peer {

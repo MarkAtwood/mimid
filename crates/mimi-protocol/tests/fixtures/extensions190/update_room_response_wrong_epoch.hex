@@ -1,0 +1,15 @@
+; UpdateRoomResponse (protocol-07 §5.3) under the #190 profile (PR #220,
+; update_response_extensions after errorDescription), wrongEpoch with two
+; components: 0x8001 "r1" and 0xfffe 00 01 02. Neither is known to mimid;
+; both are kept as sent.
+01                                  ; responseCode = wrongEpoch(1)
+00                                  ; errorDescription: UTF8String, <V> length 0
+0b                                  ; update_response_extensions:
+                                    ;   component_data<V>, length 11
+80 01                               ; component_id = 0x8001
+02                                  ; data<V>, length 2
+72 31                               ; "r1"
+ff fe                               ; component_id = 0xfffe
+03                                  ; data<V>, length 3
+00 01 02                            ; opaque bytes, a NUL first
+00 00 00 00 00 00 00 07             ; uint64 currentEpoch = 7

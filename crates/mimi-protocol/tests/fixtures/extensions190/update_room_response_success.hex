@@ -1,0 +1,7 @@
+; UpdateRoomResponse (protocol-07 §5.3) under the #190 profile (PR #220),
+; success with no extensions: the field is still present, as the empty
+; dictionary.
+00                                  ; responseCode = success(0)
+00                                  ; errorDescription: UTF8String, <V> length 0
+00                                  ; update_response_extensions: length 0
+00 00 01 8b cf e5 68 00             ; uint64 accepted_timestamp = 1700000000000

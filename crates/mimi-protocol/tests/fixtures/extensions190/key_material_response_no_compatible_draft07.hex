@@ -1,0 +1,23 @@
+; The same KeyMaterialResponse as key_material_response_no_compatible.hex
+; in protocol-07 as published (§5.2): no extension fields. What a peer
+; that has not opted in gets.
+01                                  ; protocol = mls10(1)
+03                                  ; userStatus = noCompatibleMaterial(3)
+16                                  ; userUri: IdentifierUri uri<V>, length 22
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62                   ; "/u/bob"
+35                                  ; clients<V>, length 53 (26 + 27)
+; client 1 (26 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+18                                  ; clientUri: uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62 2f 31             ; "/u/bob/1"
+; client 2 (27 bytes)
+02                                  ; clientStatus = nothingCompatible(2)
+18                                  ; clientUri: uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62 2f 32             ; "/u/bob/2"
+00                                  ; optional<Capabilities>: absent

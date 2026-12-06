@@ -321,11 +321,22 @@ fn read(path: &Path) -> Result<Vec<u8>, PeerError> {
 }
 
 /// Logs the component IDs of extensions a peer sent (bead
-/// mimid-1wgh.55.5); mimid acts on none of them yet.
-fn log_extensions(endpoint: &'static str, extensions: &AppDataDictionary) {
+/// mimid-1wgh.55.5; decision mimid-1wgh.353), and why a dictionary was
+/// dropped; mimid acts on none of them yet.
+fn log_extensions(endpoint: &'static str, extensions: &mimi_protocol::ReceivedExtensions) {
     if !extensions.is_empty() {
-        let components: Vec<u16> = extensions.entries().map(|(id, _)| id).collect();
-        tracing::debug!(endpoint, ?components, "peer sent extensions; ignored");
+        let components: Vec<u16> = extensions
+            .dictionary()
+            .entries()
+            .map(|(id, _)| id)
+            .collect();
+        let dropped = extensions.dropped();
+        tracing::debug!(
+            endpoint,
+            ?components,
+            ?dropped,
+            "peer sent extensions; ignored"
+        );
     }
 }
 

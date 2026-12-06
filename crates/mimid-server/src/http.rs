@@ -638,11 +638,17 @@ fn bad_from() -> Response {
 
 /// A protocol result: `200` with an `application/mimi-protocol` body.
 /// Logs the component IDs of extensions a peer sent with a request
-/// (bead mimid-1wgh.55.5); mimid acts on none of them yet.
-fn log_extensions(extensions: &mimi_mls::wire::AppDataDictionary) {
+/// (bead mimid-1wgh.55.5; decision mimid-1wgh.353), and why a dictionary
+/// was dropped; mimid acts on none of them yet.
+fn log_extensions(extensions: &mimi_protocol::ReceivedExtensions) {
     if !extensions.is_empty() {
-        let components: Vec<u16> = extensions.entries().map(|(id, _)| id).collect();
-        tracing::debug!(?components, "request carries extensions; ignored");
+        let components: Vec<u16> = extensions
+            .dictionary()
+            .entries()
+            .map(|(id, _)| id)
+            .collect();
+        let dropped = extensions.dropped();
+        tracing::debug!(?components, ?dropped, "request carries extensions; ignored");
     }
 }
 

@@ -22,7 +22,7 @@ use tls_codec::{
 };
 
 use crate::group_info::{Recorder, key_bytes};
-use crate::wire_profile::{WireProfile, exact};
+use crate::wire_profile::{ReceivedExtensions, WireProfile, exact};
 use crate::{Error, IdentifierUri, Protocol};
 
 /// SignWithLabel label for [`KeyMaterialRequestTbs`] (protocol-07 §5.2).
@@ -184,7 +184,8 @@ impl KeyMaterialRequest {
     /// # Errors
     ///
     /// A tls_codec error if `extensions` is not empty under
-    /// [`WireProfile::Draft07`].
+    /// [`WireProfile::Draft07`] or over the caps (decision
+    /// mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -198,13 +199,16 @@ impl KeyMaterialRequest {
     /// Decodes all of `bytes` under `profile`: the request and its
     /// extensions (empty under [`WireProfile::Draft07`]).
     ///
+    /// An extensions dictionary over the caps or malformed inside is
+    /// dropped, not refused (decision mimid-1wgh.353).
+    ///
     /// # Errors
     ///
     /// A tls_codec error for anything malformed, or trailing bytes.
     pub fn decode(
         profile: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Self, AppDataDictionary), tls_codec::Error> {
+    ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         exact(bytes, |reader| {
             let request = Self::tls_deserialize(reader)?;
             Ok((request, profile.read_extensions(reader)?))
@@ -418,7 +422,7 @@ impl ClientKeyMaterial {
     fn read<R: Read>(
         bytes: &mut R,
         profile: WireProfile,
-    ) -> Result<(Self, AppDataDictionary), tls_codec::Error> {
+    ) -> Result<(Self, ReceivedExtensions), tls_codec::Error> {
         let client_status = KeyMaterialClientCode::tls_deserialize(bytes)?;
         let client_uri = IdentifierUri::tls_deserialize(bytes)?;
         let extensions = profile.read_extensions(bytes)?;
@@ -525,7 +529,7 @@ impl KeyMaterialResponse {
     /// A tls_codec error if `clients` does not fit `user_status`, if
     /// `client_extensions` is neither empty nor one per client, if a
     /// field cannot be encoded, or if any extensions are not empty under
-    /// [`WireProfile::Draft07`].
+    /// [`WireProfile::Draft07`] or over the caps (decision mimid-1wgh.353).
     pub fn encode(
         &self,
         profile: WireProfile,
@@ -548,7 +552,7 @@ impl KeyMaterialResponse {
         from: WireProfile,
         to: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Vec<u8>, Vec<AppDataDictionary>), tls_codec::Error> {
+    ) -> Result<(Vec<u8>, Vec<ReceivedExtensions>), tls_codec::Error> {
         let (response, extensions) = Self::read_unchecked(bytes, from)?;
         Ok((response.encode_unchecked(to, &[])?, extensions))
     }
@@ -584,6 +588,9 @@ impl KeyMaterialResponse {
     /// each client's extensions, in order (all empty under
     /// [`WireProfile::Draft07`]).
     ///
+    /// An extensions dictionary over the caps or malformed inside is
+    /// dropped, not refused (decision mimid-1wgh.353).
+    ///
     /// # Errors
     ///
     /// A tls_codec error for anything malformed, `clients` that do not fit
@@ -591,7 +598,7 @@ impl KeyMaterialResponse {
     pub fn decode(
         profile: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Self, Vec<AppDataDictionary>), tls_codec::Error> {
+    ) -> Result<(Self, Vec<ReceivedExtensions>), tls_codec::Error> {
         let (response, extensions) = Self::read_unchecked(bytes, profile)?;
         check_clients(response.user_status, &response.clients)
             .map_err(tls_codec::Error::DecodingError)?;
@@ -607,7 +614,7 @@ impl KeyMaterialResponse {
     pub fn decode_for_requester_with(
         profile: WireProfile,
         bytes: &[u8],
-    ) -> Result<(Self, Option<KeyMaterialDivergence>, Vec<AppDataDictionary>), tls_codec::Error>
+    ) -> Result<(Self, Option<KeyMaterialDivergence>, Vec<ReceivedExtensions>), tls_codec::Error>
     {
         let (response, extensions) = Self::read_unchecked(bytes, profile)?;
         let (response, divergence) = Self::lenient(response)?;
@@ -619,7 +626,7 @@ impl KeyMaterialResponse {
     fn read_unchecked(
         bytes: &[u8],
         profile: WireProfile,
-    ) -> Result<(Self, Vec<AppDataDictionary>), tls_codec::Error> {
+    ) -> Result<(Self, Vec<ReceivedExtensions>), tls_codec::Error> {
         exact(bytes, |reader| {
             let protocol = Protocol::tls_deserialize(reader)?;
             let user_status = KeyMaterialUserCode::tls_deserialize(reader)?;

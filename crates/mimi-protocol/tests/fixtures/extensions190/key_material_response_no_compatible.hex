@@ -1,0 +1,33 @@
+; KeyMaterialResponse (protocol-07 §5.2) under the #190 profile (PR #220,
+; client_key_material_extensions after clientUri in each
+; ClientKeyMaterial), noCompatibleMaterial with two clients: the first
+; keyMaterialExhausted with one component (0x8002, four bytes), the second
+; nothingCompatible with none.
+01                                  ; protocol = mls10(1)
+03                                  ; userStatus = noCompatibleMaterial(3)
+16                                  ; userUri: IdentifierUri uri<V>, length 22
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62                   ; "/u/bob"
+3e                                  ; clients<V>, length 62 (34 + 28)
+; client 1 (34 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+18                                  ; clientUri: uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62 2f 31             ; "/u/bob/1"
+07                                  ; client_key_material_extensions:
+                                    ;   component_data<V>, length 7
+80 02                               ; component_id = 0x8002
+04                                  ; data<V>, length 4
+00 00 0e 10                         ; opaque bytes
+                                    ; keyMaterialExhausted: no arm
+; client 2 (28 bytes)
+02                                  ; clientStatus = nothingCompatible(2)
+18                                  ; clientUri: uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+62 2e 65 78 61 6d 70 6c 65          ; "b.example"
+2f 75 2f 62 6f 62 2f 32             ; "/u/bob/2"
+00                                  ; client_key_material_extensions: length 0
+00                                  ; optional<Capabilities> clientCapabilities:
+                                    ;   absent

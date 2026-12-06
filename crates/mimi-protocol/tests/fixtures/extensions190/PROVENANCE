@@ -1,0 +1,38 @@
+# PROVENANCE: #190 extension-point fixtures (bead mimid-1wgh.55.5,
+# decision mimid-1wgh.353)
+#
+# Encoded by hand, byte by byte, from the TLS presentation-language text
+# of draft PR ietf-wg-mimi/mimi-protocol#220 ("Extension points in
+# KeyMaterialRequest, ClientKeyMaterial, UpdateRequest and
+# UpdateRoomResponse", head 18570b597d340d409b9756dad7748f6880200e33, not
+# adopted), applied to draft-ietf-mimi-protocol-07 §5.2 and §5.3, with
+# AppDataDictionary from draft-ietf-mls-extensions-11 §4.6 and vector
+# lengths from RFC 9420 §2.1.2. No code wrote them; each byte carries a
+# comment saying which field it is. Read by tests/extensions190.rs, which
+# strips the ';' comments and whitespace (offline).
+#
+# update_request_extensions.hex and key_material_request_extensions.hex
+# are only the field that follows a protocol-07 message; the test appends
+# each to Haven's protocol-07 fixture (../haven, see its PROVENANCE):
+#   handshake_bundle_proposal.bin  1ec3309fec4ffb3dc8de8648d514ba606d72c9aa2531ebd48b729296dd31077d
+#   key_material_request.bin       51a8f5e6640ac56a93e4081fee1cc28b43cc1665d15e8602df7bafb2ed4921ee
+#
+# Sources:
+#   draft-ietf-mimi-protocol-07   ~/PROJECT/IETF/specs/draft-ietf-mimi-protocol-07.txt
+#                                 sha256 6bd8714747b60d26fb3ad503d39eb340f8ac95f961619f5dd8214bb1e6fcdea8
+#   draft-ietf-mls-extensions-11  ~/PROJECT/IETF/specs/draft-ietf-mls-extensions-11.txt
+#                                 sha256 27b7ab16237ac63ca706ab9cc8815e3f0bfb37959c9cc01cf96453610a1fef99
+#   RFC 9420                      ~/PROJECT/IETF/specs/rfc9420.txt
+#                                 sha256 251ab11076c43fd4b8dc080a068a8caaf55e2fc5e6aa61d4274961627f32624b
+#   PR #220 diff                  gh pr diff 220 -R ietf-wg-mimi/mimi-protocol
+#                                 at 18570b597d340d409b9756dad7748f6880200e33
+#
+# Written: 2026-12-06.
+#
+# Files:
+570f0298e3ed8a5c3f5a60672adf564b16ec3f128bd5be785044b1d6aa716926  key_material_request_extensions.hex
+100bb26c4e56ad78c94c7cee8eb3241d73d564ab4e96ce78cdffd3ca29a93dd3  key_material_response_no_compatible_draft07.hex
+03cab1eab7a5f415e0195d4deab86c8540697c6340aff8e664cdca13fec93a24  key_material_response_no_compatible.hex
+16505e1b8e0adf5e0183a2658730442913db0dae050a2ee4def27a9dfabd9412  update_request_extensions.hex
+1fe75fadf27d4145e04dfc7766bf92c9031e11a951c7892744117c59aba513fb  update_room_response_success.hex
+0c1b858ecf5c379c08052635bb3d062017e83bcaa1d14ed20fb3505dca45c874  update_room_response_wrong_epoch.hex
