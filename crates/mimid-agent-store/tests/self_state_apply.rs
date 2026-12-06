@@ -201,7 +201,7 @@ fn made_against_nothing(mut op: Op) -> Op {
 }
 
 fn queued_op(store: &Store, i: usize) -> SelfState {
-    let body = store.state().self_state_queue[i].body.clone();
+    let body = store.state().self_state_queue[i].body().to_owned();
     let octets: Vec<u8> = (0..body.len())
         .step_by(2)
         .map(|at| u8::from_str_radix(&body[at..at + 2], 16).unwrap())

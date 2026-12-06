@@ -605,7 +605,6 @@ impl State {
     /// applied to the records (`crate::self_state::apply`).
     #[must_use]
     pub fn pending_keys(&self) -> BTreeSet<crate::self_state::merge::Key> {
-        use crate::self_state::codec::SelfState;
         use crate::self_state::merge::Key;
         let mut keys: BTreeSet<Key> = self
             .unechoed_ops
@@ -613,22 +612,26 @@ impl State {
             .filter_map(|name| Key::from_name(name))
             .collect();
         for message in &self.self_state_queue {
-            let Some(body) = crate::blobs::unhex(&message.body) else {
-                continue;
-            };
-            let Ok(SelfState::Ops(ops)) = SelfState::decode(&body) else {
-                continue;
-            };
-            keys.extend(ops.iter().map(Key::of));
+            keys.extend(message.keys().iter().cloned());
         }
         keys
     }
 
     /// Whether this device has an op for `key` queued, or sent and not
-    /// yet back from the self room ([`State::pending_keys`]).
+    /// yet back from the self room ([`State::pending_keys`]). A user
+    /// action asks this for each op it queues, so it decodes nothing: it
+    /// reads the keys each queued message noted when it was made
+    /// ([`QueuedSelfState::keys`]; bead mimid-67e0.11).
+    ///
+    /// [`QueuedSelfState::keys`]: crate::self_state::queue::QueuedSelfState::keys
     #[must_use]
     pub fn op_pending(&self, key: &crate::self_state::merge::Key) -> bool {
-        self.pending_keys().contains(key)
+        key.name()
+            .is_some_and(|name| self.unechoed_ops.contains_key(&name))
+            || self
+                .self_state_queue
+                .iter()
+                .any(|message| message.keys().contains(key))
     }
 
     /// The ops of `body`, a self-state message the agent's outbox took
@@ -1283,10 +1286,9 @@ mod tests {
         let named = Key::Contact(DAVE.to_owned());
         let mut state = State::new("mimi://a.example/u/alice");
         assert!(!state.op_pending(&blocked));
-        state.self_state_queue.push(QueuedSelfState {
-            body: crate::blobs::hex(&block(false)),
-            migration: false,
-        });
+        state
+            .self_state_queue
+            .push(QueuedSelfState::new(&block(false), false));
         assert!(state.op_pending(&blocked), "an unblock is pending too");
         assert!(!state.op_pending(&named), "per key");
         assert!(
