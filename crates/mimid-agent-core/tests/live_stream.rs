@@ -43,6 +43,7 @@ async fn device_with_token(
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
 }

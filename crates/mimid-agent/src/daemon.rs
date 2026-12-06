@@ -210,6 +210,7 @@ impl Daemon {
             .x509
             .to_trust_store()
             .map_err(|e| AgentError::Invalid(format!("[x509]: {e}")))?;
+        let server_roots = config.server_tls.read_roots()?;
         let mut agent = Agent::open(AgentConfig {
             server_url: config.server_url.clone(),
             token: server_token,
@@ -221,6 +222,7 @@ impl Daemon {
                 .to_agent()
                 .map_err(|e| AgentError::Invalid(format!("[did_webvh]: {e}")))?,
             world_access: config.world_access(),
+            server_roots,
         })
         .await?;
         // Before any KeyPackage is published, so that every one lists x509

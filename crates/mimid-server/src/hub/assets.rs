@@ -17,7 +17,10 @@
 //!
 //! The fetch sends no client headers, follows no redirects, and is bounded
 //! in time ([`ASSET_TIMEOUT`]) and size ([`MAX_ASSET_LEN`]). The body is
-//! returned as received, with the asset provider's `Content-Type`.
+//! returned as received, with the asset provider's `Content-Type`. The
+//! asset hosts are peers', so the binary gives the hub a client
+//! ([`client_builder`]) that trusts `[peer_tls] roots` as the peer client
+//! does (bead mimid-9ebz).
 //!
 //! # Limitations
 //!
@@ -133,18 +136,30 @@ pub fn local_asset_id(base_url: &BaseUrl, url: &str) -> Option<BlobId> {
 /// before the blob id.
 pub const ASSET_PATH: &str = "/assets/";
 
-/// The HTTP client for asset fetches: no redirects, https only, bounded.
+/// An HTTP client for asset fetches, for [`super::Hub::with_asset_client`]:
+/// no redirects, https only, bounded in time, trusting `roots` in
+/// addition to the system's (`[peer_tls] roots`, read by
+/// [`crate::peer::read_roots`]).
+pub fn client_builder(roots: &[reqwest::Certificate]) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(true)
+        .timeout(ASSET_TIMEOUT);
+    if roots.is_empty() {
+        builder
+    } else {
+        builder.tls_certs_merge(roots.to_vec())
+    }
+}
+
+/// The HTTP client for asset fetches of a hub given none: the system's
+/// roots alone ([`client_builder`]).
 fn client() -> Result<&'static reqwest::Client, HubError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(client) = CLIENT.get() {
         return Ok(client);
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(true)
-        .timeout(ASSET_TIMEOUT)
-        .build()
-        .map_err(HubError::AssetFetch)?;
+    let client = client_builder(&[]).build().map_err(HubError::AssetFetch)?;
     Ok(CLIENT.get_or_init(|| client))
 }
 

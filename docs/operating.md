@@ -215,7 +215,7 @@ TLS toward peers, when `mimid` connects to their `https` base URLs.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `roots` | list of paths | `[]` | PEM files of CA certificates trusted for peers' server certificates, in addition to the system's. |
+| `roots` | list of paths | `[]` | PEM files of CA certificates trusted for peers' server certificates, in addition to the system's: for requests to peers, and for the asset fetches the hub makes from peers' asset hosts (proxyDownload and a local user's `FetchAsset`). |
 
 `[peer_tls.identity]` (optional): this provider's client certificate. Naming it here presents it to nobody.
 
@@ -513,4 +513,4 @@ One provider sends another at most 4 MiB in a request or response body. See "Lim
 
 ## The user's side: `mimid-agent` and `mimid-irc`
 
-The server serves no user's plaintext. Each user runs `mimid-agent` on their own device, which serves JMAP Chat and, with `[irc]`, IRC (see [agent.md](agent.md)). The agent's IRC server can also run as a program of its own, `mimid-irc <mimid-irc.toml>`, beside the agent and with the same user's account: the agent turns on `[frontend]`, and `mimid-irc` connects to `<agent state_dir>/frontend.sock` with the agent token or an app password, keeps its names and Web Push subscriptions in its own `state_dir`, and serves IRC from its own listeners and certificate files. Nothing changes on the server for either. The configuration, running more than one, and what `REHASH` reads are in [agent.md](agent.md#irc-out-of-the-agents-process-mimid-irc).
+The server serves no user's plaintext. Each user runs `mimid-agent` on their own device, which serves JMAP Chat and, with `[irc]`, IRC (see [agent.md](agent.md)). The agent's IRC server can also run as a program of its own, `mimid-irc <mimid-irc.toml>`, beside the agent and with the same user's account: the agent turns on `[frontend]`, and `mimid-irc` connects to `<agent state_dir>/frontend.sock` with the agent token or an app password, keeps its names and Web Push subscriptions in its own `state_dir`, and serves IRC from its own listeners and certificate files. Nothing changes on the server for either. The configuration, running more than one, and what `REHASH` reads are in [agent.md](agent.md#irc-out-of-the-agents-process-mimid-irc). An agent reaching a server whose certificate a private CA issued names that CA in its own `[server_tls] roots` ([agent.md](agent.md#server_tls)).

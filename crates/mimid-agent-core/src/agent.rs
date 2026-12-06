@@ -152,6 +152,11 @@ pub struct AgentConfig {
     /// Whether a state directory or file that anyone on the machine can
     /// reach is opened ([`crate::file_mode`]); refused by default.
     pub world_access: crate::WorldAccess,
+    /// DER X.509 CA certificates trusted for the server's certificate,
+    /// in addition to the Web PKI roots ([`crate::ServerTls`]; bead
+    /// mimid-9ebz): for a server whose certificate a private CA issued.
+    /// Empty, the default, trusts the Web PKI roots alone.
+    pub server_roots: Vec<Vec<u8>>,
 }
 
 /// How [`Agent::host_room`] makes a room.
@@ -1244,8 +1249,9 @@ impl Agent {
                 config.user_uri
             )));
         }
+        let tls = crate::ServerTls::new(&config.server_roots)?;
         let dir = StateDir::open_with_access(&config.state_dir, config.world_access)?;
-        let provider = match Provider::open(&config.server_url, &config.token).await {
+        let provider = match Provider::open(&config.server_url, &config.token, &tls).await {
             Ok(provider) => provider,
             // Bead mimid-7n7n.18 (Mark, 2026-12-02; decision
             // mimid-1wgh.211): out of reach, the agent opens from the
@@ -1273,7 +1279,7 @@ impl Agent {
                     "the provider cannot be reached; starting from the saved ProviderHello, \
                      read-only until it is reached"
                 );
-                Provider::offline(&config.server_url, &config.token, &saved)?
+                Provider::offline(&config.server_url, &config.token, &saved, &tls)?
             }
             Err(error) => return Err(error),
         };

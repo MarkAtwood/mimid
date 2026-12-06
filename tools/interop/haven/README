@@ -208,8 +208,6 @@ Latency run (bead mimid-1wgh.46.23)
     erin's lane submitMessage answers 502 although mimid's hub accepted
     the reply and delivers it (bead mimid-1wgh.46.25). The table counts
     the statuses; the run does not depend on them.
-  - mimid-agent trusts the Web PKI roots only, so it reaches its server
-    through socat on loopback (plain to socat, TLS onward).
 
 The driver covers every PeerClient call Haven's directory offers: directory,
 keyMaterial, submitMessage, update (one change; Add beside the change; two

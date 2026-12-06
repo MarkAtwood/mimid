@@ -120,6 +120,7 @@ async fn alice(base: String, dir: &std::path::Path) -> Agent {
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
         world_access: Default::default(),
+        server_roots: Vec::new(),
     })
     .await
     .unwrap()
