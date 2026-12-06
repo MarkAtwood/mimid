@@ -618,3 +618,82 @@ async fn the_room_commands_work_in_the_system_chat() {
     bob.stop().await;
     alice.stop().await;
 }
+
+/// Bead mimid-1wgh.138.12: `edit` in the system Chat, a room by URI and
+/// a message by msgid or by its message ID.
+///
+/// Oracles: mimi-content-10 §5.5 and §9.3, read at bob's agent, which
+/// keeps each new version on the first version's record, and at alice's,
+/// whose record of bob's message a refused edit leaves as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_works_in_the_system_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&config(&server, ALICE, dir.path(), "from-allowed")).await;
+    let bob = Running::start(&config(&server, BOB, dir.path(), "any")).await;
+    alice.store.tell_reachability(false).await;
+    let client = alice.client().await;
+    let chat = alice.store.system_chat().unwrap().key;
+
+    let help = ask(&client, &chat, "help").await;
+    assert!(help.contains("  edit <room> <msgid> <text>"), "{help}");
+
+    let notes = alice
+        .store
+        .create_room(alice.store.new_key(), "notes", &[BOB.to_owned()])
+        .await
+        .unwrap();
+    let uri = notes.uri.clone();
+    until_store("bob in notes", &bob.store, |s| active(s, &uri).is_some()).await;
+    let mine = alice
+        .store
+        .send(alice.store.new_key(), &notes.key, "a draft", &[])
+        .await
+        .unwrap();
+    let bob_notes = active(&bob.store, &uri).unwrap();
+    let his = bob
+        .store
+        .send(bob.store.new_key(), &bob_notes, "bob's", &[])
+        .await
+        .unwrap();
+    until_store("bob's line at alice's", &alice.store, |s| {
+        s.state().messages.values().any(|m| m.body == "bob's")
+    })
+    .await;
+    let at = |store: &mimid_agent_store::Store, msgid: &str| {
+        store
+            .state()
+            .messages
+            .values()
+            .find(|m| m.sender_msg_id == msgid)
+            .cloned()
+    };
+
+    let msgid = mine.sender_msg_id.clone();
+    let id = mimid_agent_store::blobs::hex(&mine.mimi_id.unwrap().0);
+    for (named, text) in [(&msgid, "hello"), (&id, "hello again")] {
+        let said = ask(&client, &chat, &format!("edit {uri} {named} {text}")).await;
+        assert!(
+            said.starts_with(&format!("{uri} \"notes\": edited your message {msgid}")),
+            "{said}"
+        );
+        until_store("the new version at bob's", &bob.store, |s| {
+            at(s, &msgid).is_some_and(|m| m.body == text && m.edited_at.is_some())
+        })
+        .await;
+    }
+
+    let said = ask(
+        &client,
+        &chat,
+        &format!("edit {uri} {} rewritten", his.sender_msg_id),
+    )
+    .await;
+    assert!(said.contains("is not yours"), "{said}");
+    let kept = at(&alice.store, &his.sender_msg_id).unwrap();
+    assert_eq!(kept.body, "bob's");
+    assert!(kept.edited_at.is_none() && kept.aliases.is_empty());
+
+    bob.stop().await;
+    alice.stop().await;
+}

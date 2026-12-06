@@ -37,8 +37,8 @@
 //!   connection.
 //! - `invites` and `rooms`: shared ([`rooms`]), naming rooms by URI and
 //!   name; IRC answers both itself, by the channel names only it holds.
-//! - `expire`, `burn`, `call`, `report`, `remove`, `kick` and `link`:
-//!   shared ([`rooms`]), a room named by URI, catalogue number or the
+//! - `expire`, `burn`, `call`, `report`, `remove`, `kick`, `link` and
+//!   `edit`: shared ([`rooms`]), a room named by URI, catalogue number or the
 //!   front end's own name for it, a message by msgid or message ID.
 //!
 //! | Command | Does | System Chat |
@@ -100,6 +100,7 @@
 //! | `epoch <room>` | the room's MLS epoch at this device and its epoch authenticator (RFC 9420 §8.7), to compare with another member out of band (`Store::epoch`) | yes |
 //! | `resync <room>` | rejoins by external Commit a room whose group this device holds out of sync or that is behind a gap (`Store::resync`; decision mimid-1wgh.4.60) | yes |
 //! | `link <room> <msgid> [<n>]` | a link to an attachment of a message, served by the agent's HTTP listener, which expires ([`rooms::LINK_LIFETIME`]) | yes |
+//! | `edit <room> <msgid> <text>` | sends a new version of the user's own message, whose `replaces` names the first (`Store::edit`, mimi-content-10 §5.5); a message another user sent is refused here (§9.3) ([`rooms`]; bead mimid-1wgh.138.12) | yes |
 //! | `dcc`, `xdcc` | offer an attachment to an IRC client over DCC | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -236,6 +237,9 @@ pub const HELP: &[&str] = &[
     "                a transfer rather than a link; local to this host",
     "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
     "                message, to open in a browser; it expires",
+    "  edit #channel <msgid> <text>  replace a message of yours with <text>:",
+    "                the others get a new version that replaces it, shown as",
+    "                edited; only your own messages can be edited",
     "  leave <room>  stop being a participant: you and every device of yours",
     "                leave, and the others see a Commit that removes you; only a",
     "                new invite brings you back; refused in a one-to-one room",
@@ -458,6 +462,14 @@ pub const SYSTEM_CHAT_ROOM_HELP: &[(&str, &[&str])] = &[
             "                message, to open in a browser; it expires",
         ],
     ),
+    (
+        "edit",
+        &[
+            "  edit <room> <msgid> <text>  replace a message of yours with <text>:",
+            "                the others get a new version that replaces it, shown as",
+            "                edited; only your own messages can be edited",
+        ],
+    ),
 ];
 
 /// The system Chat's help entry for `create`, whose name is free text
@@ -597,6 +609,17 @@ pub enum Command<'a> {
         msgid: &'a str,
         /// The attachment's number, if one parsed.
         index: Option<usize>,
+    },
+    /// `edit <room> <msgid> <text>` (bead mimid-1wgh.138.12): the text is
+    /// the rest of the line, inner spaces kept, trailing ones cut; never
+    /// empty.
+    Edit {
+        /// The room as typed.
+        room: &'a str,
+        /// The message id as typed.
+        msgid: &'a str,
+        /// The new text.
+        text: &'a str,
     },
     /// `dcc #channel <msgid> [<n>]`.
     Dcc {
@@ -840,6 +863,15 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             }
         }
         ("link" | "dcc", None) => Command::Usage(attachment_usage(&command, dialect)),
+        ("edit", Some(room)) => match (words.next(), after_words(text, 3).trim_end()) {
+            (Some(msgid), new) if !new.is_empty() => Command::Edit {
+                room,
+                msgid,
+                text: new,
+            },
+            _ => Command::Usage(edit_usage(dialect)),
+        },
+        ("edit", None) => Command::Usage(edit_usage(dialect)),
         ("xdcc", sub) => {
             let what = sub.unwrap_or("").to_ascii_lowercase();
             let arg = words.next();
@@ -1020,6 +1052,11 @@ fn room_word(dialect: &Dialect) -> &'static str {
         RoomName::Channel => "#channel",
         RoomName::Text => "<room>",
     }
+}
+
+/// The usage of `edit` on a front end that speaks `dialect`.
+fn edit_usage(dialect: &Dialect) -> String {
+    format!("usage: edit {} <msgid> <text>", room_word(dialect))
 }
 
 /// The usage of `call` on a front end that speaks `dialect`.
@@ -1474,6 +1511,7 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Remove { room, nicks } => rooms::take_out(caller, false, room, nicks).await,
         Command::Kick { room, nicks } => rooms::take_out(caller, true, room, nicks).await,
         Command::Link { room, msgid, index } => rooms::link(caller, room, msgid, index),
+        Command::Edit { room, msgid, text } => rooms::edit(caller, room, msgid, text).await,
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),
         Command::TooLong => caller.say(&format!(

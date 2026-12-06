@@ -238,7 +238,11 @@ One front end serves both phones.
 | 7 | `soju.im/FILEHOST` upload, mapped to MIMI attachments, and download URLs (§1.3) | 500 to 800 |
 
 Do not advertise `soju.im/bouncer-networks`: MIMI has one "network".
-Edits have no IRCv3 form that I found; keep the `(edited)` line.
+Edits have no published IRCv3 form: ircv3-specifications pull request
+#425 ("Message editing and deletion", `message-edit`) has been a draft
+marked "WIP: do not implement" since 2026-03-19, and the extensions
+index lists no edit (checked 2026-12-06, bead mimid-1wgh.138.12). Keep
+the `(edited)` line; the user edits with the service's `edit`.
 
 **Mapping.** As in agent-frontends.md §4. Push maps directly: the agent
 already knows when no IRC connection is attached.

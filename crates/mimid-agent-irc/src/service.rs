@@ -373,11 +373,13 @@ impl Session {
         // other user's nick, sent as the user's URI; `remove` and `kick`
         // then name users, each sent as the user's URI; the rest of the
         // line goes as typed. `call` stays here: decision mimid-1wgh.301.
+        // `edit` (bead mimid-1wgh.138.12) is one of them.
         let room_command = match &command {
             Command::Expire { room, .. }
             | Command::Burn { room, .. }
             | Command::Report { room, .. }
-            | Command::Link { room, .. } => Some((*room, None)),
+            | Command::Link { room, .. }
+            | Command::Edit { room, .. } => Some((*room, None)),
             Command::Remove { room, nicks } | Command::Kick { room, nicks } => {
                 Some((*room, Some(*nicks)))
             }
@@ -932,7 +934,8 @@ impl Session {
             | Command::Report { room, .. }
             | Command::Remove { room, .. }
             | Command::Kick { room, .. }
-            | Command::Link { room, .. } => *room,
+            | Command::Link { room, .. }
+            | Command::Edit { room, .. } => *room,
             _ => return None,
         };
         (room.starts_with(['#', '&']) && self.shown_room(room).is_none()).then_some(room)

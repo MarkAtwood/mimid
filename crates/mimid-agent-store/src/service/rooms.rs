@@ -1,7 +1,7 @@
 //! The commands that act in one room or on what it holds (INVENTED, NOT
 //! FROM SPEC; bead mimid-1wgh.138.14): `expire`, `burn`, `call`,
-//! `report`, `remove`, `kick` and `link`, and the listings `rooms` and
-//! `invites`. They were IRC's alone while they named a room by its IRC
+//! `report`, `remove`, `kick`, `link` and `edit` (bead
+//! mimid-1wgh.138.12), and the listings `rooms` and `invites`. They were IRC's alone while they named a room by its IRC
 //! channel and a message by its IRC `msgid` tag (decision
 //! mimid-1wgh.220); each means the same on any front end (Mark
 //! 2026-12-06: the service surface is allowed to be powerful), so they
@@ -23,7 +23,11 @@
 //!
 //! Nothing here checks the user's own capabilities: the hub checks every
 //! Commit and report against the room's policy, and its refusal is the
-//! answer.
+//! answer. `edit` alone checks something first, that the user sent the
+//! message: an edit is an application message, which no hub reads, and
+//! receivers drop one from anyone but the original sender
+//! (mimi-content-10 §9.3), so sending it would change nothing anywhere
+//! but here.
 //!
 //! # Limitations
 //!
@@ -41,7 +45,8 @@ use super::catalogue::label;
 use super::leave::active_room;
 use super::{Caller, parse_duration, show_duration};
 use crate::action::{MemberChanges, Outcome};
-use crate::record::{Call, Key, MessageExpiry, Octets, RoomStatus};
+use crate::content::BodyType;
+use crate::record::{Call, Key, MessageExpiry, Octets, RoomStatus, Sender};
 
 /// How long a link from `link` is good for: long enough to switch to a
 /// browser and open it, short enough that a line left in a log is not a
@@ -356,6 +361,57 @@ pub(super) async fn take_out<C: Caller + Send>(
         )),
         Err(error) => {
             caller.say(&format!("{command} {users} from {room} failed: {error}"));
+            return;
+        }
+    }
+    save(caller).await;
+}
+
+/// `edit <room> <msgid> <text>` (bead mimid-1wgh.138.12): sends `text`
+/// as a new version of the user's message `msgid` in the room
+/// (`Store::edit`): MIMI content whose `replaces` names the message's
+/// first version, which each receiver shows in its place, marked as
+/// edited (mimi-content-10 §5.5, §9.3). The text is plain, as a line
+/// typed is. A message the user did not send is refused before anything
+/// is sent, since receivers drop an edit from anyone but the original
+/// sender (§9.3); so is one deleted here or retracted.
+pub(super) async fn edit<C: Caller + Send>(caller: &mut C, name: &str, id: &str, text: &str) {
+    let Some((room_key, uri)) = active_room(caller, name, true) else {
+        return;
+    };
+    let room = shown(caller, &uri);
+    let store = caller.store();
+    let found = message_in_room(&store, &room_key, id)
+        .and_then(|key| store.state().messages.get(&key).cloned());
+    let Some(message) = found else {
+        caller.say(&format!("{id} is no message of {room}"));
+        return;
+    };
+    let msgid = message.sender_msg_id.clone();
+    if !matches!(&message.sender, Sender::User(user) if user == store.user()) {
+        caller.say(&format!(
+            "{msgid} in {room} is not yours: only the sender of a message may edit it \
+             (mimi-content-10 §9.3), and the others' clients would drop the edit"
+        ));
+        return;
+    }
+    if message.deleted.is_some() {
+        caller.say(&format!(
+            "{msgid} in {room} is deleted here: there is nothing to edit"
+        ));
+        return;
+    }
+    match store.edit(&message.key, text, BodyType::Plain).await {
+        Ok((_, Outcome::Queued)) => caller.say(&format!(
+            "{room}: not sent yet: your edit of {msgid} is queued and will be sent when your \
+             provider can be reached; it shows here already"
+        )),
+        Ok(_) => caller.say(&format!(
+            "{room}: edited your message {msgid}: the others get a new version that replaces \
+             it, shown as edited (mimi-content-10 §5.5)"
+        )),
+        Err(error) => {
+            caller.say(&format!("{room}: {msgid} not edited: {error}"));
             return;
         }
     }

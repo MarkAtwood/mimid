@@ -721,3 +721,135 @@ async fn the_room_commands_answer_the_same_in_and_out_of_process() {
         "the room commands answered differently in process and out of it"
     );
 }
+
+/// `edit` (bead mimid-1wgh.138.12): alice's line in `#memo`, edited by
+/// its msgid, then a word that names no message, a channel not shown
+/// here, and no text. The edit waits for the `(edited)` line the change
+/// shows, so the transcript's order is the front end's. Returns every
+/// line the client received and the msgid edited.
+async fn edit_commands(
+    addr: SocketAddr,
+    token: &str,
+    store: &mimid_agent_store::Store,
+) -> (Vec<Msg>, String) {
+    let (mut irc, _) = Irc::register(addr, token, "alice", &NO_ECHO_CAPS).await;
+    irc.send("JOIN #memo").await;
+    irc.until("the NAMES end of #memo", |m| {
+        m.command == "366" && m.params[1] == "#memo"
+    })
+    .await;
+    irc.send("PRIVMSG #memo :a draft line").await;
+    common::until_store("the line at the hub", store, |s| {
+        s.state()
+            .messages
+            .values()
+            .any(|m| m.body == "a draft line" && m.mimi_id.is_some())
+    })
+    .await;
+    irc.sync().await;
+    let msgid = store
+        .state()
+        .messages
+        .values()
+        .find(|m| m.body == "a draft line")
+        .unwrap()
+        .sender_msg_id
+        .clone();
+    irc.send(&format!("PRIVMSG *mimid :edit #memo {msgid} first line"))
+        .await;
+    irc.until("the (edited) line", |m| {
+        m.command == "PRIVMSG" && m.text() == "(edited) first line"
+    })
+    .await;
+    irc.sync().await;
+    for command in [
+        "edit #memo not-a-message x".to_owned(),
+        "edit #nowhere x y".to_owned(),
+        format!("edit #memo {msgid}"),
+    ] {
+        irc.send(&format!("PRIVMSG *mimid :{command}")).await;
+        irc.sync().await;
+    }
+    (irc.seen.clone(), msgid)
+}
+
+/// `edit` answers the same in process, through the front-end socket and
+/// through the `mimid-irc` program (bead mimid-1wgh.138.12): the room is
+/// named by its channel on each path, and the edit reaches the agent's
+/// store. The msgid differs by run, so each transcript shows it as
+/// `<msgid>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
+    let edited =
+        |store: &mimid_agent_store::Store, msgid: &str| {
+            store.state().messages.values().any(|m| {
+                m.sender_msg_id == msgid && m.body == "first line" && m.edited_at.is_some()
+            })
+        };
+    let shown_without = |(lines, msgid): (Vec<Msg>, String)| -> Vec<String> {
+        shown(&lines)
+            .into_iter()
+            .map(|l| l.replace(&msgid, "<msgid>"))
+            .collect()
+    };
+    let inside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let alice = Running::start(&in_process(&server, dir.path())).await;
+        let run = edit_commands(alice.irc.unwrap(), &alice.token(), &alice.store).await;
+        assert!(edited(&alice.store, &run.1), "edited in process");
+        alice.stop().await;
+        run
+    };
+    let outside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+        let run = edit_commands(remote.addr, &alice.token(), &alice.store).await;
+        assert!(edited(&alice.store, &run.1), "edited through the socket");
+        remote.stop().await;
+        alice.stop().await;
+        run
+    };
+    let program = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let started = mimid_irc::Program::start(&program_config(&config, dir.path()))
+            .await
+            .unwrap();
+        let addr = started.irc_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(started.serve(stopped));
+        let run = edit_commands(addr, &alice.token(), &alice.store).await;
+        assert!(edited(&alice.store, &run.1), "edited through mimid-irc");
+        stop.send_replace(true);
+        task.await.unwrap();
+        alice.stop().await;
+        run
+    };
+    let (inside, outside, program) = (
+        shown_without(inside),
+        shown_without(outside),
+        shown_without(program),
+    );
+    let said = |text: &str| inside.iter().any(|l| l.contains(text));
+    assert!(
+        said("#memo: edited your message <msgid>")
+            && said("not-a-message is no message of #memo")
+            && said("#nowhere: no such channel here")
+            && said("usage: edit #channel <msgid> <text>"),
+        "the scenario ran in process, naming the room by channel: {inside:#?}"
+    );
+    assert_eq!(
+        inside, outside,
+        "edit answered differently in process and out of it"
+    );
+    assert_eq!(
+        inside, program,
+        "edit answered differently in process and through mimid-irc"
+    );
+}

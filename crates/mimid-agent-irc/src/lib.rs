@@ -168,8 +168,9 @@
 //! - A login's mark of the system notices it was shown is saved with the
 //!   store's next save, so a crash before it shows them again at the
 //!   next connect; a revoked credential's mark stays in the store.
-//! - No attachments, history playback without chathistory, or sending
-//!   edits from IRC (§4 "Sending", §7).
+//! - No attachments or history playback without chathistory (§4
+//!   "Sending", §7). An edit is sent only through the service's `edit`:
+//!   IRCv3 has no published edit for a client to send instead.
 //! - Five IRCv3 capabilities are not offered, each because no line
 //!   exists for it (§7.40): `away-notify`, there being no away state at
 //!   all; `account-notify`, a nick's account being its user URI and

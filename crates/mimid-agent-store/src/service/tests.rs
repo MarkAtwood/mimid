@@ -1046,3 +1046,60 @@ fn a_sent_line_is_read_back_to_its_room_and_msgid() {
         assert_eq!(sent_line(line), None, "{line:?}");
     }
 }
+
+/// Bead mimid-1wgh.138.12: `edit <room> <msgid> <text>`, the text the
+/// rest of the line with its inner spaces kept and its trailing ones cut
+/// (as the line reaches the agent out of process); without a text it is
+/// a usage line in each front end's words; the system Chat takes it.
+#[test]
+fn edit_parses() {
+    const CHAT: Dialect = Dialect {
+        user: "user URI or name@domain",
+        short: "user",
+        room: "a room URI",
+        room_name: RoomName::Text,
+    };
+    assert_eq!(
+        parse(
+            " EDIT  #c\t01ARZ3NDEKTSV4RRFFQ69G5FAV  hello  there \t",
+            &IRC
+        ),
+        Command::Edit {
+            room: "#c",
+            msgid: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            text: "hello  there",
+        }
+    );
+    assert_eq!(
+        parse("edit mimi://a.example/r/x 00ff fixed", &CHAT),
+        Command::Edit {
+            room: "mimi://a.example/r/x",
+            msgid: "00ff",
+            text: "fixed",
+        }
+    );
+    for text in ["edit", "edit #c", "edit #c 01ARZ3NDEKTSV4RRFFQ69G5FAV  "] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage("usage: edit #channel <msgid> <text>".to_owned()),
+            "{text}"
+        );
+        assert_eq!(
+            parse(text, &CHAT),
+            Command::Usage("usage: edit <room> <msgid> <text>".to_owned()),
+            "{text}"
+        );
+    }
+    assert_eq!(irc_only("edit #c x y"), None);
+    assert!(
+        HELP.iter()
+            .any(|l| l.starts_with("  edit #channel <msgid> <text>")),
+        "IRC's help"
+    );
+    assert!(
+        help_for_system_chat()
+            .iter()
+            .any(|l| l.starts_with("  edit <room> <msgid> <text>")),
+        "the system Chat's help"
+    );
+}

@@ -1393,7 +1393,11 @@ answering one would loop.
 message. A `+draft/reply` tag on a PRIVMSG naming a message of the room
 sends it as a reply (§7.26; before that it was dropped, since
 `Agent::send_message` took no `inReplyTo`). IRC has no upload, so v1 sends no
-attachments. Edits and retractions are not sent from IRC in v1.
+attachments. Retractions are not sent from IRC in v1. An edit is sent
+with the service's `edit <room> <msgid> <text>` (bead
+mimid-1wgh.138.12), of the user's own messages only: IRCv3 has no
+published form for an edit to take instead (its pull request #425 is a
+draft marked "do not implement").
 
 **Echo.** With echo-message the sender's connection gets the same PRIVMSG
 as the others, with the same `msgid` and `time`, both from the stored

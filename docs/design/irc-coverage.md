@@ -265,8 +265,9 @@ after `/me` for an ACTION, because a stock client shows no tag.
   sender and receivers agree on it.
 - **A reply** is `inReplyTo` naming the current version of the message
   replied to. **A reaction** is a reaction message. **An edit** arrives
-  as a replacement and is shown as `(edited)` text, and is not sent from
-  IRC. **A retraction** is `REDACT` to a client that negotiated it and a
+  as a replacement and is shown as `(edited)` text; the user sends one
+  with the service's `edit <room> <msgid> <text>`, of their own messages
+  only, since IRCv3 has no published edit. **A retraction** is `REDACT` to a client that negotiated it and a
   NOTICE to one that did not.
 - **Membership** is room policy: the admin role is `@`, the banned role
   is `+b`, and the hub decides every change.
@@ -290,7 +291,9 @@ MIMI carries no presence, so `AWAY` stores nothing, `away-notify` is not
 offered, and `MONITOR` answers reachability instead. There is no
 operator, no server link, no channel mode beyond `o` and `b`, no
 outbound CTCP but `ACTION` and `DCC SEND`, no upload verb (attachments
-go out through DCC or a link), and no edit sent from IRC. A change to
+go out through DCC or a link), and no edit verb or tag (an edit goes
+through the service's `edit`: IRCv3's pull request #425 for edits is a
+draft marked "do not implement"). A change to
 the user's own `identity` is not notified to a subscriber, since
 `State::own_did` moves at a sync and no change names it; every other
 key's is.
