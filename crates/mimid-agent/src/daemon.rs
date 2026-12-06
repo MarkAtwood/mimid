@@ -630,6 +630,13 @@ impl Daemon {
         self.http.as_ref().map(|http| http.local_addr)
     }
 
+    /// What the HTTP endpoint's routes share, for a test that calls a
+    /// handler directly; `None` without `listen`.
+    #[cfg(test)]
+    pub(crate) fn endpoint(&self) -> Option<&Arc<Endpoint>> {
+        self.http.as_ref().map(|http| &http.endpoint)
+    }
+
     /// The address the HTTPS endpoint listens on; `None` without
     /// `[jmap] listen_tls`.
     pub fn https_addr(&self) -> Option<SocketAddr> {
