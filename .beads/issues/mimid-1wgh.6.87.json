@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.87",
+  "title": "Scaling (deferred by Mark 2026-12-06): Retention",
+  "description": "Deferred 2026-12-06 ('defer the others until later') from the scaling review in the session: Retention: the fanout outbox keeps rows for a dead peer forever, and follower events grow per user; bound both with admin visibility. Estimates, not measured.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:39:32.071240431Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:39:32.071240431Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.87",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-06T21:39:32.133226384Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
