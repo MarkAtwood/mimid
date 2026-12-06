@@ -21,6 +21,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -487,6 +490,7 @@ async fn every_group_context_extensions_proposal_is_refused() {
         logs.contents().contains("GroupContextExtensions"),
         "refused as a GroupContextExtensions proposal"
     );
+    refusal::assert_reason(&store, ROOM_ID, &a(), &request, "group-context-extensions").await;
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, epoch);
     close_hub(store, hub).await;
 }

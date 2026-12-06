@@ -12,6 +12,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -25,6 +28,7 @@ use mimi_protocol::UpdateResult;
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADATA};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimid_server::hub::Hub;
+use mimid_server::store::Store;
 use openmls::extensions::{AppDataDictionary, AppDataDictionaryExtension};
 use openmls::messages::proposals::AppDataUpdateProposal;
 use openmls::prelude::{
@@ -195,14 +199,22 @@ fn update(component_id: u16, data: &[u8]) -> AppDataUpdateProposal {
     AppDataUpdateProposal::update(component_id, data.to_vec())
 }
 
-/// Sends `request` from a.example; asserts it is refused with `reason` and
-/// that nothing was written.
-async fn assert_refused(hub: &Hub, path: &Path, request: &[u8], reason: &str) {
+/// Sends `request` from a.example; asserts it is refused with `reason`,
+/// that the refusal names `code` to a #190 peer (decision
+/// mimid-1wgh.354), and that nothing was written.
+async fn assert_refused(
+    hub: &Hub,
+    store: &Store,
+    path: &Path,
+    request: &[u8],
+    (reason, code): (&str, &str),
+) {
     let logs = capture_logs();
     let db = connect(path).await;
     let before = counts(&db).await;
     let refused = hub.update(ROOM_ID, &a(), request).await.unwrap();
     assert_not_allowed(logs, &refused, reason);
+    refusal::assert_reason(store, ROOM_ID, &a(), request, code).await;
     assert_eq!(counts(&db).await, before, "nothing stored");
     db.close().await;
 }
@@ -212,9 +224,20 @@ async fn assert_accepted(hub: &Hub, request: &[u8], accepted_timestamp: u64) {
     assert_eq!(response(&accepted).0, success(accepted_timestamp));
 }
 
-const UNKNOWN: &str = "an AppDataUpdate names a component the hub does not know";
-const ABSENT: &str = "an AppDataUpdate removes data the room does not have";
-const CONFLICT: &str = "an AppDataUpdate conflicts with a pending proposal";
+/// Each refusal's errorDescription and its reason (decision
+/// mimid-1wgh.354).
+const UNKNOWN: (&str, &str) = (
+    "an AppDataUpdate names a component the hub does not know",
+    "app-data-update-unknown-component",
+);
+const ABSENT: (&str, &str) = (
+    "an AppDataUpdate removes data the room does not have",
+    "app-data-update-remove-absent",
+);
+const CONFLICT: (&str, &str) = (
+    "an AppDataUpdate conflicts with a pending proposal",
+    "app-data-update-conflict",
+);
 
 #[tokio::test]
 async fn update_of_an_unknown_component_is_refused() {
@@ -223,7 +246,14 @@ async fn update_of_an_unknown_component_is_refused() {
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-unknown", false).await;
     let proposal = room.dave.propose(&update(UNKNOWN_COMPONENT, b"x"));
-    assert_refused(&hub, &path, &proposal_request(&proposal, &[]), UNKNOWN).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&proposal, &[]),
+        UNKNOWN,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -237,7 +267,14 @@ async fn remove_of_absent_data_is_refused() {
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-absent", false).await;
     let proposal = room.dave.propose(&remove(CONTENT_MEDIA_TYPES));
-    assert_refused(&hub, &path, &proposal_request(&proposal, &[]), ABSENT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&proposal, &[]),
+        ABSENT,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -260,6 +297,7 @@ async fn remove_of_room_metadata_is_refused_by_room_policy() {
         let before = counts(&db).await;
         let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
         assert_not_allowed(logs, &refused, "a proposal is refused by room policy");
+        refusal::assert_reason(&store, ROOM_ID, &a(), &request, "room-uri-not-room-id").await;
         let (_, description) = response(&refused);
         assert!(
             description.contains("room_uri is not the room's ID"),
@@ -280,7 +318,14 @@ async fn update_after_a_cached_remove_of_the_same_component_is_refused() {
     let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
-    assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&second, &[]),
+        CONFLICT,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -305,7 +350,14 @@ async fn second_remove_of_the_same_component_is_refused() {
             },
         )
         .unwrap();
-    assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&second, &[]),
+        CONFLICT,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -317,7 +369,14 @@ async fn remove_and_update_in_one_batch_are_refused() {
     let mut room = room(&hub, b"group-batch", true).await;
     let first = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
     let second = room.dave.propose(&remove(SAFE_AAD));
-    assert_refused(&hub, &path, &proposal_request(&first, &[&second]), CONFLICT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&first, &[&second]),
+        CONFLICT,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -344,7 +403,14 @@ async fn second_room_metadata_update_in_an_epoch_is_refused() {
             },
         )
         .unwrap();
-    assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&second, &[]),
+        CONFLICT,
+    )
+    .await;
     close_hub(store, hub).await;
 }
 
@@ -398,6 +464,13 @@ async fn cached_remove_survives_a_restart() {
 
     let (store, hub) = open_hub(&path).await;
     let second = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
-    assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
+    assert_refused(
+        &hub,
+        &store,
+        &path,
+        &proposal_request(&second, &[]),
+        CONFLICT,
+    )
+    .await;
     close_hub(store, hub).await;
 }

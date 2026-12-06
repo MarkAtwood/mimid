@@ -24,6 +24,9 @@ mod common;
 #[path = "common/group_info.rs"]
 mod group_info;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -137,7 +140,8 @@ struct Run {
     store: Store,
     hub: Hub,
     carol: Vec<Identity>,
-    /// The hub's answer to the Commit.
+    /// alice's Commit adding carol, and the hub's answer to it.
+    request: Vec<u8>,
     result: UpdateResult,
     /// The Welcome as alice made it.
     welcome: Vec<u8>,
@@ -224,6 +228,7 @@ async fn run(limit: Option<usize>) -> Run {
         store,
         hub,
         carol,
+        request,
         result,
         welcome,
         tree,
@@ -453,6 +458,20 @@ async fn tree_that_fits_no_response_refuses_the_commit() {
 
     let run = run(Some(group_info_len - 1)).await;
     assert_eq!(run.result, UpdateResult::NotAllowed);
+    let open = async |store| {
+        refusal::reopen(store)
+            .await
+            .with_body_limit(group_info_len - 1)
+    };
+    refusal::assert_reason_with(
+        &run.store,
+        open,
+        ROOM_ID,
+        &from("a.example"),
+        &run.request,
+        "ratchet-tree-unreachable",
+    )
+    .await;
     let db = connect(&run.path).await;
     assert!(outbox(&db).await.is_empty(), "nothing enqueued");
     db.close().await;
