@@ -150,6 +150,7 @@ pub mod hub;
 pub mod limits;
 pub mod local;
 pub mod metrics;
+pub mod net;
 pub mod peer;
 pub mod peer_clock;
 pub mod provider_auth;

@@ -369,7 +369,7 @@ async fn main() -> anyhow::Result<()> {
             let mut stopped = local_stopped;
             Some(tokio::spawn(
                 axum::serve(
-                    listener,
+                    mimid_server::net::plain(listener),
                     mimid_server::local::router_with_signer(
                         Arc::clone(&hub),
                         store.clone(),
@@ -478,7 +478,7 @@ async fn main() -> anyhow::Result<()> {
             Some(server) => mimid_server::tls::serve(listener, server, app, shutdown).await,
             // Connection info lets a trusted proxy's address be recognised.
             None => axum::serve(
-                listener,
+                mimid_server::net::plain(listener),
                 app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(shutdown)

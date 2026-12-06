@@ -306,6 +306,28 @@ pub(crate) fn method_error(method: &str, error: &ErrorMessage) -> AgentError {
     }
 }
 
+/// Opens the WebSocket at `url`, its messages and frames bounded by
+/// [`MAX_MESSAGE_BYTES`], with Nagle's algorithm off (`TCP_NODELAY`):
+/// requests are small frames, often written back to back, and with it on
+/// the second waits for the server's delayed ACK of the first, about
+/// 40 ms on Linux (bead mimid-6z9i).
+async fn connect(
+    url: &str,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let mut config = WebSocketConfig::default();
+    config.max_message_size = Some(MAX_MESSAGE_BYTES);
+    config.max_frame_size = Some(MAX_MESSAGE_BYTES);
+    tokio_tungstenite::connect_async_with_config(url, Some(config), true).await
+}
+
 impl Connection {
     /// Connects and says hello. The reader notifies `wake` for what the
     /// agent receives; the reader and the writer each notify `lost` when
@@ -335,27 +357,21 @@ impl Connection {
         seed: u64,
     ) -> Result<(Self, ProviderHello), AgentError> {
         const WHAT: &str = "live stream hello";
-        let mut config = WebSocketConfig::default();
-        config.max_message_size = Some(MAX_MESSAGE_BYTES);
-        config.max_frame_size = Some(MAX_MESSAGE_BYTES);
-        let (socket, _) = tokio::time::timeout(
-            TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(url, Some(config), false),
-        )
-        .await
-        .map_err(|_| stream_error(WHAT, "timed out"))?
-        .map_err(|e| match e {
-            // A server without the stream has no such route.
-            tokio_tungstenite::tungstenite::Error::Http(response)
-                if response.status()
-                    == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
-            {
-                AgentError::StreamOff {
-                    url: url.to_owned(),
+        let (socket, _) = tokio::time::timeout(TIMEOUT, connect(url))
+            .await
+            .map_err(|_| stream_error(WHAT, "timed out"))?
+            .map_err(|e| match e {
+                // A server without the stream has no such route.
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status()
+                        == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
+                {
+                    AgentError::StreamOff {
+                        url: url.to_owned(),
+                    }
                 }
-            }
-            e => stream_error(WHAT, e.to_string()),
-        })?;
+                e => stream_error(WHAT, e.to_string()),
+            })?;
         let (mut sink, mut source) = socket.split();
         let hello = ClientMessage::Hello(ClientHello {
             versions: vec![VERSION],
@@ -1702,6 +1718,30 @@ pub(crate) mod tests {
     }
 
     /// A `ProviderHello` for a fake provider, stating `keepalive`.
+    /// The live stream's socket has Nagle's algorithm off: with it on,
+    /// a frame the agent writes while one before it is unacknowledged
+    /// waits for the peer's delayed ACK, about 40 ms on Linux (bead
+    /// mimid-6z9i).
+    #[tokio::test]
+    async fn the_stream_socket_has_nagle_off() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}{}",
+            listener.local_addr().unwrap(),
+            mimid_live::PATH
+        );
+        let provider = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        });
+        let (socket, _) = connect(&url).await.unwrap();
+        let tokio_tungstenite::MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+            panic!("a ws: URL is plain TCP")
+        };
+        assert!(tcp.nodelay().unwrap(), "TCP_NODELAY is not set");
+        drop(provider.await.unwrap());
+    }
+
     fn provider_hello(keepalive: Option<Keepalive>) -> ProviderHello {
         ProviderHello {
             version: VERSION,

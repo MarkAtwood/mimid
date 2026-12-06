@@ -176,7 +176,7 @@ async fn accept_plain(
     listener: Option<&(TcpListener, SocketAddr)>,
 ) -> std::io::Result<(TcpStream, SocketAddr)> {
     match listener {
-        Some((listener, _)) => listener.accept().await,
+        Some((listener, _)) => crate::tcp::accept(listener).await,
         None => std::future::pending().await,
     }
 }

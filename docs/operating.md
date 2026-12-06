@@ -503,6 +503,8 @@ On `listen`:
 - `/mimid/live`: the live stream, a WebSocket and the only way this provider's users' agents reach it (decision mimid-1wgh.177), with bearer tokens from `mimid admin token`. It needs no client certificate. A quiet connection is sent a WebSocket Ping every 32 to 48 seconds, and one that has sent nothing at all for two minutes is closed at the next Ping due, between 120 and 168 seconds after it was last heard, so a carrier a middlebox has reaped is noticed without waiting for the next request (decision mimid-1wgh.133). That is the keepalive pair the server states, `minIntervalSeconds` 30 and `maxIdleSeconds` 120; an agent may state its own pair in its hello, and is then probed on that one. The rules are in [binary-live-stream.md §13](design/binary-live-stream.md#13-keepalive). There is no setting for the server's pair;
 - `/assets/<blobId>`: attachments.
 
+Every connection accepted on `listen` and `local_listen`, with `[tls]` or without, has Nagle's algorithm off (`TCP_NODELAY`): the live stream writes small frames back to back, and with it on the second waits for the agent's delayed ACK of the first, about 40 ms on Linux (bead mimid-6z9i). Requests to peers already had it off, as reqwest's default.
+
 There is no JMAP endpoint on the server any more: `/.well-known/jmap` and `/jmap/...` answer `404`. The agent serves JMAP Chat to its own clients locally (see [agent.md](agent.md)). A configuration file that still has `live_stream` is refused at start as having an unknown key; remove the line.
 
 On `local_listen`, loopback only: `/local/v1/...`, the routes `mimid admin` uses.

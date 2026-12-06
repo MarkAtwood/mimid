@@ -299,6 +299,7 @@ pub mod local_ca;
 mod reload;
 pub use reload::log_reloaded;
 pub mod tailnet;
+mod tcp;
 pub mod tls;
 pub mod token;
 pub mod validity;

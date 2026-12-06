@@ -903,7 +903,7 @@ impl Daemon {
             Some(http) => {
                 let mut stopping = stop.subscribe();
                 axum::serve(
-                    http.listener,
+                    crate::tcp::plain(http.listener),
                     http::router(http.endpoint).into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(async move { stopped(&mut stopping).await })
