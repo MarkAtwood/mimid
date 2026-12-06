@@ -690,6 +690,33 @@ impl ProviderHandle {
     pub fn fail_next_request(&self, kind: mimid_live::OpKind) {
         self.stream().fail_next_request(kind);
     }
+
+    /// Test only (feature `fail-points`): each `Update` the agent's stream
+    /// was asked to send, oldest first, by its room, with its
+    /// UpdateRequest's bytes.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn update_requests(&self) -> Vec<(String, Vec<u8>)> {
+        self.stream().update_requests()
+    }
+
+    /// Test only (feature `fail-points`): answers the next `times`
+    /// requests of `kind`, the agent's or a handle's, those for `room`
+    /// only if given, with an `Error` of `code` in place of the provider,
+    /// without sending them; `times` 0 ends the answers set for that
+    /// `kind` and `room`.
+    #[cfg(feature = "fail-points")]
+    #[doc(hidden)]
+    pub fn answer_requests(
+        &self,
+        kind: mimid_live::OpKind,
+        room: Option<&str>,
+        code: &str,
+        times: u32,
+    ) {
+        self.stream().answer_requests(kind, room, code, times);
+    }
 }
 
 /// A malformed answer of `what`.

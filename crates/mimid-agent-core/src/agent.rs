@@ -1,7 +1,7 @@
 //! [`Agent`]: one user's MIMI client, reached through the user's mimid
 //! server's live stream.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -43,6 +43,7 @@ use crate::AgentError;
 use crate::binding::{LeafCache, RoomLeaves, SenderBinding, leaf_binding};
 use crate::call_signal::CallSignal;
 use crate::didwebvh::{DidWebvhConfig, Pin, RoomClient, check_pin, required_capabilities};
+use crate::error::RequestOutcome;
 use crate::frank::{self, VerifiedFrank};
 use crate::hello::SavedHello;
 use crate::journal::{self, Journaled, Receipt};
@@ -3483,9 +3484,11 @@ impl Agent {
     /// names no non-zero target role; [`AgentError::Invalid`] for pending
     /// proposals in the room, or a pending invite of this device to its
     /// group. After the Commit is sent: [`AgentError::Refused`] if the
-    /// hub refuses it, and its group is then deleted and the outbox entry
-    /// dropped; [`AgentError::UpdateQueued`] if its answer was lost, and
-    /// the next [`Agent::receive`] sends it again.
+    /// hub refuses it, or the provider's [`AgentError::Method`] if it
+    /// refuses it ([`RequestOutcome::Refused`]), and its group is then
+    /// deleted and the outbox entry dropped; [`AgentError::UpdateQueued`]
+    /// if its answer was lost or the provider asked for it later, and the
+    /// next [`Agent::receive`] sends it again (decision mimid-1wgh.349).
     #[tracing::instrument(
         level = "debug",
         name = "agent_join_open",
@@ -4489,14 +4492,17 @@ impl Agent {
         drop(timed);
         let accepted = match sent {
             Ok(accepted) => accepted,
-            Err(refused @ AgentError::Refused { .. }) => {
+            // The hub's refusal, or the provider's: not applied, and final
+            // (decision mimid-1wgh.349).
+            Err(refused) if refused.request_outcome() == RequestOutcome::Refused => {
                 self.in_transaction(|agent| agent.drop_outbox(entry))?;
                 return Err(refused);
             }
-            // The outcome is unknown: the entry stays, and the next sync
-            // sends the same bytes again (module outbox). Queued, not
-            // failed, so a caller does not have the user send it twice
-            // (bead mimid-7n7n.19).
+            // The outcome is unknown, or the provider asks for the message
+            // later: the entry stays, and the next sync sends the same
+            // bytes again (module outbox; decision mimid-1wgh.349).
+            // Queued, not failed, so a caller does not have the user send
+            // it twice (bead mimid-7n7n.19).
             Err(e) => {
                 return Err(AgentError::Queued {
                     message_id,
@@ -5438,7 +5444,11 @@ impl Agent {
     /// after the Messages are handled (decision mimid-1wgh.81).
     ///
     /// First it sends again what an earlier attempt left in the outbox
-    /// (module `outbox`). Messages this device sent are skipped, by the
+    /// (module `outbox`). An entry that cannot be sent now holds back its
+    /// own room only (decision mimid-1wgh.349): that room's later entries
+    /// and the Messages of its Chat wait for a later call, which reads
+    /// them again from the position before them, and every other room
+    /// goes on. Messages this device sent are skipped, by the
     /// ids the provider named for them (findings log F18) or by digest,
     /// and so are Messages of a Chat up to the last one handled there.
     /// When the provider cannot give the changes since the last poll, it
@@ -5480,7 +5490,7 @@ impl Agent {
             .instrument(tracing::debug_span!("finish_outbox"))
             .await;
         drop(timed);
-        finished?;
+        let held = finished?;
         let recheck = self.recheck_certificates();
         if !recheck.is_empty() {
             self.deliver(recheck);
@@ -5516,6 +5526,7 @@ impl Agent {
         {
             self.read_chat_rooms(&messages).await?;
         }
+        let mut deferred = false;
         for Fetched { id, chat, body } in &messages {
             // Scoped to the transaction below and not held across the
             // awaits after it: a span entered across an await attaches
@@ -5532,6 +5543,20 @@ impl Agent {
                     .get(chat)
                     .is_some_and(|last| id <= last)
             {
+                continue;
+            }
+            // The room of an outbox entry that could not be sent: its
+            // Messages may need the epoch that entry's Commit makes, so
+            // they wait for it, and this call's position is not kept, so
+            // that a later call reads them again (decision
+            // mimid-1wgh.349).
+            if self
+                .chat_rooms
+                .get(chat)
+                .and_then(Option::as_deref)
+                .is_some_and(|room| held.contains(room))
+            {
+                deferred = true;
                 continue;
             }
             let mut from = match &self.state.in_progress {
@@ -5568,8 +5593,13 @@ impl Agent {
         self.send_unbinds().await?;
         self.fetch_trees().await?;
         self.recover_gaps().await?;
-        self.state.message_state = Some(state);
-        self.state.handled.clear();
+        // With Messages left for a held room, the position stays before
+        // them; those handled meanwhile are skipped when they come again
+        // (`State::handled`, `State::last_handled`).
+        if !deferred {
+            self.state.message_state = Some(state);
+            self.state.handled.clear();
+        }
         self.remember_sent()?;
         journal::read(self.connection())
             .map_err(|e| self.dir.database_error("reading the journal", e))
@@ -6086,10 +6116,12 @@ impl Agent {
     /// Sends outbox entry `entry`, a Room/update (a Commit, proposals or
     /// an external Commit of this device), and ends it as the hub answers,
     /// in one transaction: [`Agent::update_accepted`], or
-    /// [`Agent::update_refused`]. Without an answer (an error reaching the
-    /// server) the entry stays, with what it left in the group, and the
-    /// next sync sends the same bytes again ([`Agent::finish_outbox`]);
-    /// the error is then [`AgentError::UpdateQueued`], unless `again`.
+    /// [`Agent::update_refused`] on a refusal, the hub's or the provider's
+    /// ([`RequestOutcome::Refused`]). Without an answer, or with one that
+    /// asks for the request later (`serverUnavailable`, `rateLimited`),
+    /// the entry stays, with what it left in the group, and the next sync
+    /// sends the same bytes again ([`Agent::finish_outbox`]); the error is
+    /// then [`AgentError::UpdateQueued`] (decision mimid-1wgh.349).
     /// `again` is for an entry an earlier attempt left: a refusal is then
     /// an [`Event::Problem`], not an error, and a finished Commit's new
     /// membership is journaled, since no caller is left to report it.
@@ -6114,17 +6146,34 @@ impl Agent {
         drop(timed);
         let (response, ids) = match updated {
             Ok(answer) => answer,
-            // The outcome is unknown: the entry stays, and the next sync
-            // sends the same bytes again. Queued, not failed, so a caller
-            // does not have the user make the change twice (bead
-            // mimid-7n7n.26).
-            Err(e) if !again => {
+            // The provider's own refusal: the request was not applied, and
+            // sending it again would be refused again. The entry ends as a
+            // hub's refusal does (decision mimid-1wgh.349).
+            Err(e) if e.request_outcome() == RequestOutcome::Refused => {
+                self.in_transaction(|agent| {
+                    agent.update_refused(entry)?;
+                    if again {
+                        agent.give_up(
+                            entry.id,
+                            &entry.room,
+                            &format!("the provider refused it: {e}"),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                return if again { Ok(()) } else { Err(e) };
+            }
+            // No answer, or one that asks for the request later: the entry
+            // stays, and a later sync sends the same bytes again. Queued,
+            // not failed, so a caller does not have the user make the
+            // change twice (bead mimid-7n7n.26; decision mimid-1wgh.349).
+            Err(e) => {
                 return Err(AgentError::UpdateQueued {
                     what: format!("{what} in {}", entry.room),
                     cause: Box::new(e),
                 });
             }
-            Err(e) => return Err(e),
         };
         #[cfg(feature = "fail-points")]
         if !again {
@@ -6169,16 +6218,29 @@ impl Agent {
     /// as its answer says (module outbox). The provider answers a request
     /// its hub already accepted with the earlier answer (findings log F11).
     ///
+    /// An entry that cannot finish now (no answer, or `serverUnavailable`
+    /// or `rateLimited`: [`RequestOutcome::Unknown`] and
+    /// [`RequestOutcome::RetryLater`]) stays for the next sync, and holds
+    /// back only its own room's later entries: order matters within a
+    /// room, whose epochs they follow, and not across rooms (decision
+    /// mimid-1wgh.349). Returns the rooms held back so.
+    ///
     /// # Errors
     ///
-    /// The errors of reaching the server, with the entry kept for the next
-    /// sync, and [`AgentError::Database`].
-    async fn finish_outbox(&mut self) -> Result<(), AgentError> {
+    /// [`AgentError::Database`], and the agent's own errors in ending an
+    /// entry.
+    async fn finish_outbox(&mut self) -> Result<BTreeSet<String>, AgentError> {
         let pending = outbox::all(self.connection())
             .map_err(|e| self.dir.database_error("reading the outbox", e))?;
+        let mut held = BTreeSet::new();
         for entry in pending {
+            // An earlier entry of this room is still waiting (decision
+            // mimid-1wgh.349).
+            if held.contains(&entry.room) {
+                continue;
+            }
             let id = entry.id;
-            match entry.kind {
+            let kept = match entry.kind {
                 outbox::Kind::Message => {
                     let Ok(message) = MLSMessage::tls_deserialize_exact(&entry.wire[..]) else {
                         self.in_transaction(|agent| {
@@ -6197,8 +6259,17 @@ impl Agent {
                             self.in_transaction(|agent| {
                                 agent.message_accepted(id, &entry.room, &content, &accepted)
                             })?;
+                            None
                         }
-                        Err(AgentError::Refused { reason, .. }) => {
+                        // The hub's refusal, or the provider's: not
+                        // applied, and final (decision mimid-1wgh.349).
+                        Err(e) if e.request_outcome() == RequestOutcome::Refused => {
+                            let why = match e {
+                                AgentError::Refused { reason, .. } => {
+                                    format!("the hub refused it: {reason}")
+                                }
+                                e => format!("the provider refused it: {e}"),
+                            };
                             let content = entry.content.clone().unwrap_or_default();
                             self.in_transaction(|agent| {
                                 // A caller that recorded it as queued
@@ -6210,19 +6281,31 @@ impl Agent {
                                         message_id: message.message_id,
                                     }]);
                                 }
-                                agent.give_up(
-                                    id,
-                                    &entry.room,
-                                    &format!("the hub refused it: {reason}"),
-                                )
+                                agent.give_up(id, &entry.room, &why)
                             })?;
+                            None
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => Some(e),
                     }
                 }
                 outbox::Kind::Commit | outbox::Kind::Proposals | outbox::Kind::ExternalCommit => {
-                    self.send_update(&entry, "a Room/update", true).await?;
+                    match self.send_update(&entry, "a Room/update", true).await {
+                        Ok(()) => None,
+                        Err(AgentError::UpdateQueued { cause, .. }) => Some(*cause),
+                        Err(e) => return Err(e),
+                    }
                 }
+            };
+            if let Some(error) = kept {
+                tracing::warn!(
+                    name: "agent_outbox_held",
+                    room_id = entry.room,
+                    error = &error as &dyn std::error::Error,
+                    "a message, Commit or proposals left by an earlier attempt could not be \
+                     sent again; it and the room's later ones wait for the next sync"
+                );
+                held.insert(entry.room);
+                continue;
             }
             tracing::info!(
                 name: "agent_outbox_finished",
@@ -6230,7 +6313,7 @@ impl Agent {
                 "a message, Commit or proposals left by an earlier attempt was sent again"
             );
         }
-        Ok(())
+        Ok(held)
     }
 
     /// Inside a transaction: the hub accepted outbox entry `entry`, the

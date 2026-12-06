@@ -1,0 +1,454 @@
+//! What the outbox does with each kind of answer to an entry it sends
+//! again (decision mimid-1wgh.349; bead mimid-xnj3), through bob's store
+//! over his agent and a real in-process hub:
+//!
+//! - a method error the provider gives for good (`invalidArguments`, as
+//!   for an external Commit into a room whose Chat was unbound): the entry
+//!   is dropped, the group the external Commit made is deleted, the user
+//!   is told (an `Event::Problem`, in the sync's report), and the next
+//!   sync succeeds without sending it again;
+//! - `serverUnavailable`: the entry stays, and the next sync sends the
+//!   same bytes again;
+//! - no answer (the connection lost): the same;
+//! - an entry that cannot be sent holds back its own room only: another
+//!   room's entry and an invite go on in the same sync, and the held
+//!   room's Messages wait until its entry is through, so a Message in the
+//!   epoch its Commit made is read in that epoch.
+//!
+//! The answers are the agent's fail points (feature `fail-points`):
+//! `ProviderHandle::answer_requests` answers an `Update` for one room with
+//! an `Error` in place of the provider, without sending it, as a provider
+//! that refused it would; `ProviderHandle::fail_next_request` fails one as
+//! a lost connection does; `ProviderHandle::update_requests` lists the
+//! bytes each `Update` carried.
+//!
+//! Oracles: RFC 8620 §3.6.2 (a method-level error leaves the server's
+//! state unchanged) and docs/design/binary-live-stream.md §5.4 and §5.7
+//! (`serverUnavailable` is another provider or the hub out of reach; a
+//! request with no answer may be sent again), as decision mimid-1wgh.349
+//! reads them; the hub's acceptance of the external Commit (bob in the
+//! group, at the epoch alice's agent is at) and MLS's (a Message in an
+//! epoch is read in that epoch).
+
+#![forbid(unsafe_code)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use mimid_agent_core::{Agent, AgentConfig, AgentError, Event, FailPoint, HostOptions};
+use mimid_agent_store::{InvitePolicy, Store, SyncReport};
+use mimid_live::{OpKind, code};
+use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::directory::directory;
+use mimid_server::follower::Follower;
+use mimid_server::follower::key_packages::KeyPackages;
+use mimid_server::follower::relay::Relay;
+use mimid_server::http::router;
+use mimid_server::hub::fanout::Fanout;
+use mimid_server::hub::{Clock, Hub, SystemClock};
+use mimid_server::peer::PeerClient;
+use mimid_server::stream::{self, StreamOptions};
+
+const ALICE: &str = "mimi://a.example/u/alice";
+const BOB: &str = "mimi://a.example/u/bob";
+const CAROL: &str = "mimi://a.example/u/carol";
+
+/// A running server: its base URL, a token per user, and what a wait is
+/// woken by.
+struct Server {
+    base: String,
+    tokens: BTreeMap<&'static str, String>,
+    changes: common::Changes,
+}
+
+/// a.example's stack as in tests/send_crash.rs.
+async fn server(dir: &Path, users: &[&'static str]) -> Server {
+    let domain = Domain::try_from("a.example".to_owned()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_text = format!("http://{}", listener.local_addr().unwrap());
+    let base = BaseUrl::try_from(base_text.clone()).unwrap();
+    let store = mimid_server::store::Store::open_without_fsync(&dir.join("mimid.sqlite"), &domain)
+        .await
+        .unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let peers = || PeerClient::new(&domain, BTreeMap::new()).unwrap();
+    let key_packages = Arc::new(KeyPackages::new(
+        store.clone(),
+        domain.clone(),
+        Arc::clone(&clock),
+    ));
+    let follower = Arc::new(
+        Follower::new(domain.clone(), store.clone(), Arc::clone(&clock))
+            .with_peers(peers())
+            .with_key_packages(Arc::clone(&key_packages)),
+    );
+    let fanout = Fanout::new(
+        store.clone(),
+        domain.clone(),
+        peers(),
+        Arc::clone(&follower),
+        Arc::clone(&clock),
+    )
+    .spawn();
+    let hub = Arc::new(
+        Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))
+            .await
+            .unwrap()
+            .with_fanout(fanout)
+            .with_peers(peers())
+            .with_local_key_material(Arc::clone(&key_packages) as _),
+    );
+    follower
+        .set_relay(Relay::new(Arc::clone(&hub), peers()))
+        .unwrap();
+    let mut tokens = BTreeMap::new();
+    for user in users {
+        let account = store.create_account(&domain, user, 1).await.unwrap();
+        let token = store.issue_token(&account, 2).await.unwrap();
+        tokens.insert(*user, token.expose_secret());
+    }
+    let stream_routes = stream::router(
+        &base,
+        store,
+        Arc::clone(&hub),
+        Arc::clone(&follower),
+        StreamOptions::default(),
+    )
+    .unwrap();
+    let changes = common::Changes::of(&follower);
+    let app = router(directory(&base), hub, follower).merge(stream_routes);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        base: base_text,
+        tokens,
+        changes,
+    }
+}
+
+async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
+    Agent::open(AgentConfig {
+        server_url: server.base.clone(),
+        token: server.tokens[user].clone(),
+        user_uri: user.to_owned(),
+        state_dir: dir.join(user.rsplit('/').next().unwrap()),
+        full_tree_hubs: Vec::new(),
+        did_webvh: Default::default(),
+    })
+    .await
+    .unwrap()
+}
+
+/// bob: his store over his agent, the records in the agent's database.
+async fn open_bob(server: &Server, dir: &Path) -> Store {
+    let store = Store::new(agent(server, BOB, dir).await, InvitePolicy::Any);
+    store.open_database().unwrap();
+    store
+}
+
+/// alice's room that anyone may join by external Commit.
+async fn open_room(alice: &mut Agent, name: &str) -> String {
+    alice
+        .host_room(&HostOptions {
+            open_join: true,
+            ..HostOptions::named(name)
+        })
+        .await
+        .unwrap()
+}
+
+/// bob joins `room` by external Commit, with its Room/update lost on the
+/// way: the join is queued, and the Commit waits in the outbox.
+async fn join_queued(bob: &Store, room: &str) {
+    bob.provider().fail_next_request(OpKind::Update);
+    let queued = bob.agent().lock().await.join_open(room).await;
+    assert!(
+        matches!(&queued, Err(AgentError::UpdateQueued { .. })),
+        "{queued:?}"
+    );
+    assert!(!joined(bob, room).await, "not joined yet");
+}
+
+/// Whether bob's agent is in `room`'s group.
+async fn joined(bob: &Store, room: &str) -> bool {
+    bob.agent().lock().await.epoch(room).is_ok()
+}
+
+/// The bytes of each `Update` bob's agent was asked to send for `room`.
+fn updates(bob: &Store, room: &str) -> Vec<Vec<u8>> {
+    bob.provider()
+        .update_requests()
+        .into_iter()
+        .filter(|(r, _)| r == room)
+        .map(|(_, bytes)| bytes)
+        .collect()
+}
+
+/// Whether bob's store holds a message with `text`.
+fn stored(bob: &Store, text: &str) -> bool {
+    bob.state().messages.values().any(|m| m.body == text)
+}
+
+/// A sync of bob's that must succeed and report no problem.
+async fn quiet_sync(bob: &Store) -> SyncReport {
+    let report = bob.sync().await.unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    report
+}
+
+/// Polls `agent` until it has an invite, then joins it.
+async fn join_invite(agent: &mut Agent, server: &Server) -> String {
+    let mut watch = server.changes.watch_agent(agent);
+    loop {
+        let events = agent.poll().await.unwrap();
+        if let Some(invite) = agent.invites().first() {
+            return agent.join(invite.number).unwrap();
+        }
+        if events.is_empty() {
+            watch.next("an invite").await;
+        }
+    }
+}
+
+/// Polls `agent` until it is at `epoch` in `room`.
+async fn until_epoch(agent: &mut Agent, server: &Server, room: &str, epoch: u64) {
+    let mut watch = server.changes.watch_agent(agent);
+    loop {
+        let events = agent.poll().await.unwrap();
+        for event in &events {
+            if let Event::Problem { description, .. } = event {
+                panic!("{description}");
+            }
+        }
+        if agent.epoch(room).ok() == Some(epoch) {
+            return;
+        }
+        if events.is_empty() {
+            watch.next(&format!("epoch {epoch} of {room}")).await;
+        }
+    }
+}
+
+/// Regression test for bead mimid-xnj3: the provider refuses the
+/// external Commit that bob's outbox sends again with `invalidArguments`.
+/// The entry is given up with a problem the sync reports, not sent again,
+/// and later syncs succeed; the group it made is gone, so joining again
+/// works.
+#[tokio::test]
+async fn a_refusal_drops_the_entry_and_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room = open_room(&mut alice, "Refused").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room).await;
+
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room), code::INVALID_ARGUMENTS, 1);
+    let report = bob.sync().await.expect("the sync goes on past the refusal");
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains(&room) && p.contains(code::INVALID_ARGUMENTS)),
+        "the user is told: {:?}",
+        report.problems
+    );
+    assert_eq!(updates(&bob, &room).len(), 2, "sent once again");
+    assert!(!joined(&bob, &room).await);
+
+    quiet_sync(&bob).await;
+    assert_eq!(updates(&bob, &room).len(), 2, "given up, not sent again");
+
+    // The external Commit's group was deleted with the entry: a new join
+    // makes its own, and the hub takes it.
+    bob.agent().lock().await.join_open(&room).await.unwrap();
+    assert_eq!(
+        bob.agent().lock().await.epoch(&room).unwrap(),
+        alice.epoch(&room).unwrap() + 1
+    );
+}
+
+/// `serverUnavailable` for the entry sent again: it stays, the sync
+/// succeeds, and the next sync sends the same bytes, which the hub takes.
+#[tokio::test]
+async fn server_unavailable_keeps_the_entry_for_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room = open_room(&mut alice, "Unavailable").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room).await;
+
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room), code::SERVER_UNAVAILABLE, 1);
+    quiet_sync(&bob).await;
+    assert_eq!(updates(&bob, &room).len(), 2);
+    assert!(!joined(&bob, &room).await, "kept, not applied");
+
+    quiet_sync(&bob).await;
+    let sent = updates(&bob, &room);
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+    assert!(joined(&bob, &room).await, "the hub took it");
+}
+
+/// No answer for the entry sent again (the connection lost): it stays,
+/// the sync succeeds, and the next sync sends the same bytes.
+#[tokio::test]
+async fn no_answer_keeps_the_entry_for_the_next_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    let room = open_room(&mut alice, "Lost").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room).await;
+
+    bob.provider().fail_next_request(OpKind::Update);
+    quiet_sync(&bob).await;
+    assert_eq!(updates(&bob, &room).len(), 2);
+    assert!(!joined(&bob, &room).await);
+
+    quiet_sync(&bob).await;
+    let sent = updates(&bob, &room);
+    assert_eq!(sent.len(), 3);
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+    assert!(joined(&bob, &room).await);
+}
+
+/// An entry that cannot be sent holds back its own room only: bob's
+/// external Commit into room A is answered `serverUnavailable` at every
+/// sync, and in the same syncs his external Commit into room B, queued
+/// after it, goes through, and so does alice's invite to room C. Once the
+/// provider takes A's, the next sync joins A.
+#[tokio::test]
+async fn a_held_room_does_not_hold_up_other_rooms_or_invites() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = open_bob(&server, dir.path()).await;
+    bob.agent()
+        .lock()
+        .await
+        .publish_key_packages(1)
+        .await
+        .unwrap();
+    let room_a = open_room(&mut alice, "A").await;
+    let room_b = open_room(&mut alice, "B").await;
+    let room_c = alice.host_room(&HostOptions::named("C")).await.unwrap();
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room_a).await;
+    join_queued(&bob, &room_b).await;
+
+    bob.provider().answer_requests(
+        OpKind::Update,
+        Some(&room_a),
+        code::SERVER_UNAVAILABLE,
+        u32::MAX,
+    );
+    alice.invite(&room_c, BOB).await.unwrap();
+    let mut watch = server.changes.watch(&bob);
+    loop {
+        quiet_sync(&bob).await;
+        if joined(&bob, &room_b).await && joined(&bob, &room_c).await {
+            break;
+        }
+        watch.again("bob in rooms B and C").await;
+    }
+    assert!(!joined(&bob, &room_a).await, "A is still held");
+    assert!(updates(&bob, &room_a).len() >= 2, "A was sent again");
+
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room_a), code::SERVER_UNAVAILABLE, 0);
+    quiet_sync(&bob).await;
+    assert!(joined(&bob, &room_a).await, "A is through");
+    let sent = updates(&bob, &room_a);
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+}
+
+/// The Messages of a held room wait for its entry: bob's Commit in room D
+/// (an invite of carol) is accepted by the hub but its answer lost, and
+/// the provider answers each sending again with `serverFail`, which
+/// leaves the outcome unknown. alice reads the Commit and writes in D's
+/// new epoch, then in room E. bob's syncs store E's message and not D's;
+/// once the provider takes the Commit again (the hub answers the repeat
+/// from its record), bob merges it and reads D's message in its epoch,
+/// with no problem on the way.
+#[tokio::test]
+async fn a_held_rooms_messages_wait_for_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB, CAROL]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    alice.publish_key_packages(2).await.unwrap();
+    {
+        let mut carol = agent(&server, CAROL, dir.path()).await;
+        carol.publish_key_packages(1).await.unwrap();
+    }
+    let bob = open_bob(&server, dir.path()).await;
+    let (room_d, room_e) = {
+        let mut agent = bob.agent().lock().await;
+        let room_d = agent.host_room(&HostOptions::named("D")).await.unwrap();
+        let room_e = agent.host_room(&HostOptions::named("E")).await.unwrap();
+        agent.invite(&room_d, ALICE).await.unwrap();
+        agent.invite(&room_e, ALICE).await.unwrap();
+        (room_d, room_e)
+    };
+    let mut alice_in = vec![
+        join_invite(&mut alice, &server).await,
+        join_invite(&mut alice, &server).await,
+    ];
+    alice_in.sort();
+    let mut expected = vec![room_d.clone(), room_e.clone()];
+    expected.sort();
+    assert_eq!(alice_in, expected);
+    quiet_sync(&bob).await;
+
+    let before = bob.agent().lock().await.epoch(&room_d).unwrap();
+    // alice's invite was an Update of D's too.
+    let earlier = updates(&bob, &room_d).len();
+    {
+        let mut agent = bob.agent().lock().await;
+        agent.fail_next(FailPoint::AfterAccepted);
+        assert!(agent.invite(&room_d, CAROL).await.is_err());
+    }
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room_d), code::SERVER_FAIL, u32::MAX);
+    until_epoch(&mut alice, &server, &room_d, before + 1).await;
+    alice.send_text(&room_d, "in the new epoch").await.unwrap();
+    alice.send_text(&room_e, "elsewhere").await.unwrap();
+
+    let mut watch = server.changes.watch(&bob);
+    loop {
+        quiet_sync(&bob).await;
+        assert!(!stored(&bob, "in the new epoch"), "D's Messages wait");
+        if stored(&bob, "elsewhere") {
+            break;
+        }
+        watch.again("alice's message in E").await;
+    }
+    assert_eq!(bob.agent().lock().await.epoch(&room_d).unwrap(), before);
+
+    bob.provider()
+        .answer_requests(OpKind::Update, Some(&room_d), code::SERVER_FAIL, 0);
+    // D's message reached bob before E's (the hub's fanout delivers one
+    // row at a time, in order), so the sync that sends the Commit again
+    // reads it from the position kept before it.
+    quiet_sync(&bob).await;
+    assert!(
+        stored(&bob, "in the new epoch"),
+        "D's message, read in its epoch"
+    );
+    assert_eq!(
+        bob.agent().lock().await.epoch(&room_d).unwrap(),
+        before + 1,
+        "the Commit merged once"
+    );
+    let sent = &updates(&bob, &room_d)[earlier..];
+    assert!(sent.len() >= 3, "{}", sent.len());
+    assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
+}

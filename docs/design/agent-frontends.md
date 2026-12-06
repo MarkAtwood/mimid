@@ -1000,9 +1000,17 @@ step runs the full check list in AGENTS.md before its commit.
       `messageIds` the provider named (findings log F18) are kept so the
       stored copies are skipped, and the entry is removed. Accepted
       Commit: merged, its events journaled, entry removed. Refused: the
-      entry is removed (a Commit cleared) and the refusal returned. No
-      answer (an error reaching the server): the entry stays, and with it
-      a Commit's pending state. A message is then `AgentError::Queued`,
+      entry is removed (a Commit cleared, an external Commit's group
+      deleted) and the refusal returned. A refusal is the hub's, or any
+      method error of the provider's but `serverFail`,
+      `serverUnavailable` and `rateLimited`: by RFC 8620 §3.6.2 it left
+      the server unchanged, and the same request would be refused again
+      (decision mimid-1wgh.349; `AgentError::request_outcome`). No
+      answer (an error reaching the server), `serverFail` (which "may
+      have had an effect", binary-live-stream.md §5.4), or
+      `serverUnavailable` or `rateLimited` (not applied, may pass later):
+      the entry stays, and with it a Commit's pending state. A message
+      is then `AgentError::Queued`,
       not a failure (bead mimid-7n7n.19): `Store::send_message` and
       `send_call` record it as `Delivery::Pending` under the caller's key,
       JMAP creates its Message `pending` and IRC says in a NOTICE that it
@@ -1039,8 +1047,20 @@ step runs the full check list in AGENTS.md before its commit.
       INVENTED, NOT FROM SPEC), so the hub sees it once. The entry then
       ends as above; a Commit finished this way also journals a
       `MembersChanged`, since no caller is left to report it. A refusal
-      now (the room moved on meanwhile) drops the entry with an
-      `Event::Problem`.
+      now (the room moved on meanwhile, or the provider refuses it, as
+      `invalidArguments` for a room whose Chat was unbound, bead
+      mimid-xnj3) drops the entry with an `Event::Problem`. An entry that
+      cannot be sent now holds back only its own room (decision
+      mimid-1wgh.349): that room's later entries, and its Chat's
+      Messages, which may need the epoch its Commit makes, wait for a
+      later sync, which reads them again from the position before them;
+      the other rooms' entries, their Messages and the rest of the sync
+      (invites, joins) go on. The held entry is logged
+      (`agent_outbox_held`) and sent again at each sync. Before, any
+      error sending an entry again failed the whole sync, every sync, and
+      a definite refusal of the provider's was taken for a lost answer
+      (bead mimid-7n7n.26 made every error "outcome unknown"). Tests:
+      mimid-agent-store `tests/outbox_answers.rs`.
     - The store. `Store::sync` stores an `Event::Sent` like a received
       message, and a message it already has (by MIMI message ID or
       alias) is not stored again. `Store::send`, `edit` and `retract`
