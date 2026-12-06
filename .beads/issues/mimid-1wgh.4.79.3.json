@@ -3,13 +3,14 @@
   "title": "Members send handshakes as SemiPrivateMessage when the room requires it; protocol accepts it",
   "description": "When mls_semiprivate_message is in required_wire_formats (§3 L173-179): Member commits and proposals go out as SemiPrivateMessage; mimi-protocol accepts it in UpdateRequest and FanoutMessage (protocol-07 §5.3, §5.5). Needs OpenMLS fork work for the sending side.",
   "design": "## State, 2026-11-26 (second pass)\n\nDone:\n- openmls carries wire format 0x0011 behind semiprivate-message-draft\n  (commit 67623907f, upstream PR openmls/openmls#2352). mimid pins it\n  and enables the feature.\n- mimi-mls wire::WireFormat gains MlsSemiPrivateMessage, and MLSMessage\n  decodes one, which decision mimid-1wgh.4.12 said it could not.\n- wire::SemiPrivateMessage delegates its codec to openmls's rather\n  than keeping a second one, and still applies mimid's two stricter\n  checks: Application refused at decode, and MAX_EXTERNAL_RECEIVERS.\n  wire_semiprivate_cross_codec proves the projection is faithful, and\n  all 27 pre-existing semiprivate tests pass against openmls's codec\n  unchanged.\n- mimi_protocol handshake_content_type accepts a SemiPrivateMessage for\n  proposalOrCommit (protocol-07 L1518-1519) and inside moreProposals\n  (L1528-1529), with a hand-encoded MLSMessage fixture.\n\nBlocked, on upstream rather than on mimid:\n- The last step, routing an accepted semiprivate handshake to\n  Hub::read_semiprivate from stage_commit, does not work and must not be\n  written yet. openmls cannot process a SemiPrivateMessage, so the hub\n  cannot advance its Observer, and re-framing as a PublicMessage cannot\n  verify because the signature binds the wire format. Bead\n  mimid-1wgh.4.79.13 holds the analysis and the upstream fix to propose.\n\nAlso unchanged by this pass:\n- Members still cannot SEND one. That needs the sender's handshake\n  ratchet, which is pub(crate) beside PrivateMessage.\n- Leaves still do not advertise mls_semiprivate_message in\n  supported_wire_formats, which stays true until sending works\n  (decision mimid-1wgh.4.79.10).",
+  "notes": "2026-12-06 (bead mimid-1wgh.4.79.13): the blocked last step is written. stage_commit hands a Commit framed as SemiPrivateMessage to Observer::process_as with the hub's external receiver key, which calls the new openmls PublicGroup::process_semiprivate_message (fork branch mimid-semiprivate-receive). FanoutMessage now accepts a SemiPrivateMessage proposal or commit (protocol-07 L2043-2054). Still open here: members cannot SEND or READ one (needs the handshake ratchet in MlsGroup); hub stage_proposals still takes PublicMessage proposals only (Observer::process_proposal); leaves do not advertise the format (decision mimid-1wgh.4.79.10).",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-11-16T02:31:20.354677932Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-11-27T03:52:20.242239781Z",
+  "updated_at": "2026-12-06T10:17:40.496824152Z",
   "labels": [
     "feature"
   ],

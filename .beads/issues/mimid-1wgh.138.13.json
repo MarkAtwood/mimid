@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.13",
+  "title": "Real-time calls from IRC: start, rekey and media secret as verbs",
+  "description": "From the 2026-12-06 service-surface audit, after Mark: 'the mimid is allowed to be powerful. we have no reason to hide what the mimi protocol and the mimid demon can do' (bd recall mimid-service-surface-powerful). Verbs go through the one service parser (mimid-agent-store service.rs, decision mimid-1wgh.220), so they work as /msg *mimid, MIMID and SQUERY. Limits come from the protocol and the hub's room policy, not from the front end. Store::start_call(_with), send_call_signal, rekey and media_secret exist (JMAP VTC backend and front-end socket only); IRC can only send a call URL. Lower priority.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:11:32.263901302Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:11:32.263901302Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.13",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:11:32.392091651Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

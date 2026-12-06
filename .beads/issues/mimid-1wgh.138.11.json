@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.11",
+  "title": "Service verbs for diagnostics and repair: key-package stock and refresh, did:webvh refresh, epoch and authenticator, recover an out-of-sync group",
+  "description": "From the 2026-12-06 service-surface audit, after Mark: 'the mimid is allowed to be powerful. we have no reason to hide what the mimi protocol and the mimid demon can do' (bd recall mimid-service-surface-powerful). Verbs go through the one service parser (mimid-agent-store service.rs, decision mimid-1wgh.220), so they work as /msg *mimid, MIMID and SQUERY. Limits come from the protocol and the hub's room policy, not from the front end. Agent::key_packages_outstanding, refresh_key_packages, publish_key_packages, use_did_webvh_credential, epoch, epoch_authenticator exist with no verb. Out-of-sync groups have no Agent accessor and no recovery verb (mimid-1wgh.138.6 covers listing them; this covers acting). Recovery means rejoining by external Commit per the existing out-of-sync rule (never delete group state on decrypt failure).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:11:31.482344818Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:11:31.482344818Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.11",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:11:31.627305996Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.12",
+  "title": "Edit a message from IRC",
+  "description": "From the 2026-12-06 service-surface audit, after Mark: 'the mimid is allowed to be powerful. we have no reason to hide what the mimi protocol and the mimid demon can do' (bd recall mimid-service-surface-powerful). Verbs go through the one service parser (mimid-agent-store service.rs, decision mimid-1wgh.220), so they work as /msg *mimid, MIMID and SQUERY. Limits come from the protocol and the hub's room policy, not from the front end. Store::edit exists (JMAP and front-end socket only). Add an edit verb taking a msgid and new text, and check whether an IRCv3 draft for edits exists that mimid should also accept.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T10:11:31.890647757Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T10:11:31.890647757Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.12",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T10:11:32.025392169Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
