@@ -408,6 +408,18 @@ impl StoreApi for Client {
         RecordCounts::of(&lock(&self.shared.state), last)
     }
 
+    /// The outbox and the groups are the agent's, not records the mirror
+    /// holds, so this is the `status` service command run at the agent
+    /// (bead mimid-1wgh.138.6).
+    fn status(&self) -> ApiFuture<'_, Vec<String>> {
+        Box::pin(async move {
+            match self.service("status").await {
+                Ok(lines) => lines,
+                Err(error) => vec![format!("the agent did not answer status: {error}")],
+            }
+        })
+    }
+
     fn history(
         &self,
         room: &str,

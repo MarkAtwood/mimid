@@ -1711,6 +1711,15 @@ async fn stats_reports_uptime_and_always_ends() {
                 .any(|l| l.starts_with("mimid.agent.round_trip.")),
         "both halves: {joined:#?}"
     );
+    // And the `status` service command's lines, the outbox and the
+    // groups out of sync (bead mimid-1wgh.138.6): nothing here waits.
+    for empty in [
+        "outbox: empty, nothing waits to be sent",
+        "out of sync: none",
+        "behind a gap: none",
+    ] {
+        assert!(joined.contains(&empty), "{empty}: {joined:#?}");
+    }
     let end = replies
         .iter()
         .find(|m| m.command == "219")

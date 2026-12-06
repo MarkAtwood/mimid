@@ -217,6 +217,7 @@
 
 mod agent;
 pub mod asset;
+pub mod backlog;
 pub mod backoff;
 pub mod binding;
 pub mod call_signal;

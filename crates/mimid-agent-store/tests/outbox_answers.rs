@@ -549,3 +549,159 @@ async fn a_held_rooms_messages_wait_for_its_entry() {
     assert!(sent.len() >= 3, "{}", sent.len());
     assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
 }
+
+/// `status` over the socket, as `mimid-irc` and the system Chat reach it.
+async fn status(bob: &Arc<Store>) -> Vec<String> {
+    mimid_agent_store::service::run_for_socket(Arc::clone(bob), None, "test", "test 1", "status")
+        .await
+}
+
+/// Bead mimid-1wgh.138.6: with nothing in the outbox and no group out of
+/// sync, `status` says so, part by part.
+#[tokio::test]
+async fn status_says_when_nothing_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let bob = Arc::new(open_bob(&server, dir.path()).await);
+    quiet_sync(&bob).await;
+    assert!(bob.backlog().unwrap().is_empty());
+    assert_eq!(
+        status(&bob).await,
+        [
+            "outbox: empty, nothing waits to be sent",
+            "out of sync: none",
+            "behind a gap: none",
+        ]
+    );
+}
+
+/// Bead mimid-1wgh.138.6: bob's external Commit into a room, answered
+/// `rateLimited` with a `retryAfter` the stream does not wait out, stays
+/// in the outbox; `Store::backlog` names the room with one external
+/// Commit, sent again once and held for the `retryAfter`, and reads it
+/// while the agent's lock is held, as a sync holds it. `status` says the
+/// same with the room's URI. Once the entry is through, the outbox is
+/// empty again.
+///
+/// Oracles: the outbox as the test filled it (one external Commit, sent
+/// once by the join and once again by the sync), and the `retryAfter`
+/// the test's answer carried.
+#[tokio::test]
+async fn status_names_a_room_the_outbox_holds() {
+    const RETRY_AFTER: u64 = 120;
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = agent(&server, ALICE, dir.path()).await;
+    let bob = Arc::new(open_bob(&server, dir.path()).await);
+    let room = open_room(&mut alice, "Waiting").await;
+    quiet_sync(&bob).await;
+    join_queued(&bob, &room).await;
+    bob.provider().answer_requests_after(
+        OpKind::Update,
+        Some(&room),
+        code::RATE_LIMITED,
+        Some(RETRY_AFTER),
+        1,
+    );
+    quiet_sync(&bob).await;
+
+    let backlog = {
+        let held = bob.agent().lock().await;
+        let read = bob.backlog().expect("read without the agent's lock");
+        let under = held.backlog().unwrap();
+        assert_eq!(under.outbox.len(), 1);
+        assert_eq!(under.outbox[0].room, read.outbox[0].room);
+        read
+    };
+    assert_eq!(backlog.outbox.len(), 1, "{backlog:?}");
+    let waiting = &backlog.outbox[0];
+    assert_eq!(waiting.room, room);
+    assert_eq!(
+        (
+            waiting.messages,
+            waiting.commits,
+            waiting.proposals,
+            waiting.external_commits
+        ),
+        (0, 0, 0, 1)
+    );
+    assert_eq!(waiting.sent_again, 1);
+    let left = waiting.not_before.expect("held for the retryAfter");
+    assert!(
+        left <= std::time::Duration::from_secs(2 * RETRY_AFTER) && !left.is_zero(),
+        "{left:?}"
+    );
+    assert!(backlog.out_of_sync.is_empty() && backlog.gaps.is_empty());
+
+    let lines = status(&bob).await;
+    assert_eq!(lines[0], "outbox: 1 entry waiting in 1 room", "{lines:?}");
+    assert!(
+        lines[1].starts_with(&format!(
+            "  {room}: 1 external Commit; the oldest sent again 1 time"
+        )),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains("the provider asked for nothing before"),
+        "{lines:?}"
+    );
+    assert_eq!(lines[2..], ["out of sync: none", "behind a gap: none"]);
+
+    bob.agent()
+        .lock()
+        .await
+        .advance_clock(std::time::Duration::from_secs(2 * RETRY_AFTER));
+    quiet_sync(&bob).await;
+    assert!(joined(&bob, &room).await);
+    assert!(bob.backlog().unwrap().is_empty(), "the entry is through");
+}
+
+/// Bead mimid-1wgh.138.6: a group marked out of sync (AGENTS.md: mark it
+/// and wait), here with the operator's `danger out-of-sync`, shows in
+/// `Store::backlog` and in `status` with its room, epoch and reason once
+/// the agent has started again.
+///
+/// Oracle: the mark as the test wrote it.
+#[tokio::test]
+async fn status_names_a_group_out_of_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[BOB]).await;
+    let room = {
+        let mut bob = agent(&server, BOB, dir.path()).await;
+        let room = open_room(&mut bob, "Broken").await;
+        bob.close().await;
+        room
+    };
+    let state = dir.path().join("bob");
+    let words: Vec<String> = ["out-of-sync", room.as_str(), "1", "a Commit failed"]
+        .iter()
+        .map(|w| (*w).to_owned())
+        .collect();
+    mimid_agent_store::edit::edit(
+        &state,
+        &state.join("blobs"),
+        Default::default(),
+        &words,
+        &mut Vec::new(),
+    )
+    .unwrap();
+
+    let bob = Arc::new(open_bob(&server, dir.path()).await);
+    let backlog = bob.backlog().unwrap();
+    assert!(backlog.outbox.is_empty(), "{backlog:?}");
+    assert_eq!(backlog.out_of_sync.len(), 1, "{backlog:?}");
+    let held = &backlog.out_of_sync[0];
+    assert_eq!(
+        (held.room.as_str(), held.epoch, held.reason.as_str()),
+        (room.as_str(), 1, "a Commit failed")
+    );
+    assert_eq!(
+        status(&bob).await,
+        [
+            "outbox: empty, nothing waits to be sent".to_owned(),
+            "out of sync: 1 group, waiting as they are".to_owned(),
+            format!("  {room}: at epoch 1: \"a Commit failed\""),
+            "behind a gap: none".to_owned(),
+        ]
+    );
+}

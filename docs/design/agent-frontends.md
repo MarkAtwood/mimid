@@ -1531,6 +1531,16 @@ From docs/irc-lessons.md "Must do":
   only; for a message expired or deleted here it says what the msgid
   itself holds (the acceptance time and octets 1 to 10 of the ID) and no
   more.
+  `status` (bead mimid-1wgh.138.6) says what the records do not hold:
+  the agent's outbox room by room (each kind of entry, how often this
+  run sent the oldest again, how long a `retryAfter` holds the room;
+  decision mimid-1wgh.349), each group marked out of sync with its epoch
+  and reason, and each room behind a gap. It reads
+  `mimid_agent_core::backlog` without the agent's lock, on a connection
+  of its own, with what the agent keeps in memory alone published to it,
+  so it answers while a sync runs. `STATS a` ends with the same lines,
+  through `StoreApi::status`, which outside the agent's process is this
+  command run at the agent. The system Chat takes it.
 
 #### Which class each Modern verb is in
 

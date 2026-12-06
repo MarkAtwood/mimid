@@ -538,6 +538,30 @@ async fn what_the_socket_does_not_carry_is_answered() {
         );
     }
 
+    // `status` runs at the agent, which holds the outbox and the groups
+    // (bead mimid-1wgh.138.6), and `STATS a` ends with its lines.
+    let empty = [
+        "outbox: empty, nothing waits to be sent",
+        "out of sync: none",
+        "behind a gap: none",
+    ];
+    irc.send("MIMID status").await;
+    let lines = irc.sync().await;
+    let said: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+        .map(Msg::text)
+        .collect();
+    assert_eq!(said, empty, "{lines:#?}");
+    irc.send("STATS a").await;
+    let lines = irc.sync().await;
+    let stats: Vec<&str> = lines
+        .iter()
+        .filter(|m| m.command == "249")
+        .map(Msg::text)
+        .collect();
+    assert!(stats.ends_with(&empty), "{stats:#?}");
+
     drop(irc);
     remote.stop().await;
     alice.stop().await;

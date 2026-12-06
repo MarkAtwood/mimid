@@ -232,6 +232,24 @@ pub(crate) fn all(connection: &Connection) -> rusqlite::Result<Vec<Pending>> {
     rows.map(|row| row.and_then(|entry| entry)).collect()
 }
 
+/// Every entry's number, room and kind, oldest first, without its bytes
+/// ([`crate::backlog`]).
+pub(crate) fn summary(connection: &Connection) -> rusqlite::Result<Vec<(i64, String, Kind)>> {
+    let mut select = connection.prepare("SELECT id, room, kind FROM outbox ORDER BY id")?;
+    let rows = select.query_map([], |row| {
+        let kind: String = row.get(2)?;
+        let kind = Kind::from_sql(&kind).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                "outbox kind".into(),
+            )
+        })?;
+        Ok((row.get(0)?, row.get(1)?, kind))
+    })?;
+    rows.collect()
+}
+
 type Row = rusqlite::Result<Pending>;
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {

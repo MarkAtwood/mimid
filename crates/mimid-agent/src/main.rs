@@ -25,7 +25,8 @@
 //!   `main`; one that arrives before that, while the process is still
 //!   being loaded, takes the default action and ends it.
 //! - The SIGUSR1 dump leaves out the outbox's depth and which groups are
-//!   out of sync, which have no accessor (bead mimid-1wgh.138.6), and
+//!   out of sync, which the service command `status` reports
+//!   (`Store::backlog`; bead mimid-1wgh.138.6), and
 //!   what is an IRC connection's own (the channels it was shown, the
 //!   nicks kept).
 
