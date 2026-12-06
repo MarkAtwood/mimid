@@ -547,9 +547,10 @@ fn raw_metadata(room_uri: &[u8]) -> Vec<u8> {
 
 /// Decision mimid-1wgh.351: the room_metadata a room is created with must
 /// name the room's ID ([`ROOM_ID`], `mimi://a.example/r/one`) as its
-/// room_uri, compared after RFC 3986 §6.2.2 normalization, which changes
-/// scheme and host case and decodes a percent-encoded unreserved octet
-/// but leaves the path's case alone.
+/// room_uri byte for byte: a spelling equal to it only after RFC 3986
+/// §6.2.2 normalization (scheme and host case, a percent-encoded
+/// unreserved octet) is refused, as agents would take it for another room
+/// (decision mimid-1wgh.351 as amended; bead mimid-1wgh.46.20.14).
 #[tokio::test]
 async fn create_room_requires_room_uri_to_be_the_room_id() {
     let with = |metadata: Vec<u8>| {
@@ -567,6 +568,9 @@ async fn create_room_requires_room_uri_to_be_the_room_id() {
         "mimi://a.example/r/one%00",
         "mimi://a.example/r/one%E2%80%8B",
         "mimi://a.example/u/one",
+        "MIMI://A.Example/r/one",
+        "mimi://A.EXAMPLE/r/one",
+        "mimi://a.example/r/%6Fn%65",
     ] {
         let err = rejected(with(raw_metadata(uri.as_bytes())), ALICE).await;
         assert!(
@@ -591,13 +595,7 @@ async fn create_room_requires_room_uri_to_be_the_room_id() {
             "{malformed:02x?}: {err:?}"
         );
     }
-    for uri in [
-        ROOM_ID,
-        "MIMI://A.Example/r/one",
-        "mimi://a.example/r/%6Fn%65",
-    ] {
-        hosted(with(raw_metadata(uri.as_bytes()))).await;
-    }
+    hosted(with(raw_metadata(ROOM_ID.as_bytes()))).await;
 }
 
 #[tokio::test]

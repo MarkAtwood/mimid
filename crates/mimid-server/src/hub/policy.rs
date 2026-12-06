@@ -72,8 +72,9 @@
 //!   `canChangeRoomAvatar`, `room_subject` `canChangeRoomSubject`,
 //!   `room_mood` `canChangeRoomMood`. An unchanged field needs nothing.
 //!   `room_uri`, which has no capability, must be the room's ID in every
-//!   update, compared after RFC 3986 §6.2.2 normalization; anything else,
-//!   empty included, is refused in every room (decision mimid-1wgh.351).
+//!   update, byte for byte, without the normalization the hub looks rooms
+//!   up by; anything else, empty or an equivalent spelling included, is
+//!   refused in every room (decision mimid-1wgh.351 as amended).
 //!   A `remove` is judged as an update to the all-empty data (decision
 //!   mimid-1wgh.64), so it is always refused.
 //! - In a fixed-membership room (room-policy-04 §5; decision
@@ -327,8 +328,8 @@ pub enum Denied {
     #[error("proposal type {0:#06x} is not supported")]
     UnsupportedProposal(u16),
     /// A `room_metadata` update or remove leaves a `room_uri`, empty
-    /// included, that is not the room's ID after RFC 3986 §6.2.2
-    /// normalization (decision mimid-1wgh.351).
+    /// included, that is not the room's ID byte for byte (decision
+    /// mimid-1wgh.351 as amended).
     #[error("room_uri is not the room's ID")]
     RoomUriNotRoomId,
     /// An AppDataUpdate `remove` of a hub-tracked component.
@@ -730,11 +731,14 @@ fn metadata_capabilities(
 }
 
 /// Whether `room_uri`, a `room_metadata` `room_uri`, is the room's ID
-/// `room_id`: equal after the RFC 3986 §6.2.2 normalization the hub looks
-/// URIs up by ([`super::normalized_uri`]; decisions mimid-1wgh.52,
-/// mimid-1wgh.351). An empty `room_uri` is never the room's ID.
+/// `room_id`: equal byte for byte. The RFC 3986 §6.2.2 normalization the
+/// hub looks rooms up by ([`super::normalized_uri`]; decision
+/// mimid-1wgh.52) does not apply: agents compare `room_uri` byte for
+/// byte, so an equivalent spelling would name another room to them
+/// (decision mimid-1wgh.351 as amended; bead mimid-1wgh.46.20.14). An
+/// empty `room_uri` is never the room's ID.
 pub(crate) fn is_room_id(room_id: &str, room_uri: &str) -> bool {
-    !room_uri.is_empty() && super::normalized_uri(room_uri) == super::normalized_uri(room_id)
+    !room_uri.is_empty() && room_uri.as_bytes() == room_id.as_bytes()
 }
 
 impl RoomState {
