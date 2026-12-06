@@ -1,0 +1,23 @@
+{
+  "id": "mimid-1wgh.138.24",
+  "title": "Tell the other members when a participant has no device left in a room (unplug, decline in a fixed-membership room)",
+  "description": "Mark 2026-12-06 (decision walk, item 4) kept decision mimid-1wgh.358's unplug for a decline in a fixed-membership room (room-policy-04 §5) and asked for this follow-up. When a Commit leaves a participant listed with no client in the group (unplug, Store::remove_own_clients, or a decline in a fixed-membership room), the other members' front ends say so: on IRC a channel NOTICE from the server, e.g. 'bob has no device in this room: what you send here reaches none of theirs'; in JMAP whatever the Chat/member records can carry (check jmap-chat-spec for a member-state field before inventing one; record any invention in a decision bead). When a device of that user rejoins (plug), say so too. Tests: in process and out of process (irc_two_paths).",
+  "notes": "Correction (Mark 2026-12-06: 'irc DMs are not rooms on the IRC side'). A one-to-one room is a private query on IRC (mimid-agent-irc lib.rs 'One-to-one rooms are private queries'; render.rs), not a channel: no JOIN, no PART, no channel to put a NOTICE in. So for a one-to-one room the notice goes as a NOTICE from the *mimid service nick naming the other user (never with the other user's nick as source: that would put words in their mouth), and the channel NOTICE applies only to a fixed-membership room shown as a channel (a group room, or a second one-to-one room with the same user, bead mimid-7n7n.22). Decide in the bead whether the query form is a NOTICE from *mimid or a server NOTICE, by what common clients show in the query window.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T17:50:04.229713279Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T17:50:44.607730927Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.24",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T17:50:04.296089594Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
