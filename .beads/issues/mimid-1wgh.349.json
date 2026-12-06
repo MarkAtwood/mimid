@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.349",
+  "title": "Decision: the outbox retries only an unanswered request or one the server asked to retry; a stuck entry blocks only its room",
+  "description": "Context: mimid-xnj3. send_update/finish_outbox (mimid-agent-core agent.rs) treated every Err from Provider::update as outcome unknown (mimid-7n7n.26), so a definite refusal (invalidArguments 'no Chat of this account is bound to roomId') was resent at every sync and failed every sync.\n\nReadings: (a) every error is unknown; (b) a hand-made table of definite codes; (c) RFC 8620 §3.6.2: a method-level error means the call made no changes to the server's state (serverPartialFail excepted, which Room/update does not return).\n\nChosen (Mark, 2026-12-05): (c). No answer (transport loss, timeout) = unknown: keep the entry, resend the same bytes (the hub's record of accepted requests answers a repeat). serverUnavailable or rateLimit = not applied, retry later: keep, resend with backoff. Any other method error = not applied, final: drop the entry, delete the pending group, Event::Problem. Second rule: ordering matters within a room (epochs), not across rooms, so an outbox entry that cannot finish blocks only its own room's later entries; the rest of the sync (other rooms, invites) runs.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T01:52:19.439621765Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T01:52:23.593321579Z",
+  "closed_at": "2026-12-06T01:52:23.593321579Z",
+  "close_reason": "Decided by Mark 2026-12-05; implemented under mimid-xnj3.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.349",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T01:52:19.492331881Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
