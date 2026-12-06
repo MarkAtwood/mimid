@@ -293,6 +293,16 @@ pub(crate) struct State {
     /// the group looking the same.
     #[serde(default)]
     pub unplugged: Vec<String>,
+    /// Rooms this device joined from a Welcome only to leave them, because
+    /// the user declined the invite ([`crate::Agent::decline_invite`];
+    /// decision mimid-1wgh.358), oldest first. Their events are not
+    /// delivered and [`crate::Agent::rooms`] does not list them, so no
+    /// front end shows a room the user said no to. A room stays here
+    /// after it is left, so the events of the Commit that removes this
+    /// device are dropped too, until a later join of the room or the
+    /// list's bound drops it. INVENTED, NOT FROM SPEC.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declining: Vec<String>,
     /// Rooms whose Chat the next [`crate::Agent::receive`] unbinds: a
     /// Commit this device processed removed the last of the account's
     /// clients from the group, or the user left the room as its last
@@ -633,6 +643,7 @@ impl StateDir {
             presented_scids: Vec::new(),
             withdrawn: Vec::new(),
             unplugged: Vec::new(),
+            declining: Vec::new(),
             unbind: Vec::new(),
             last_seen: BTreeMap::new(),
             gaps: BTreeMap::new(),
@@ -1043,6 +1054,7 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
         "presented_scids": state.presented_scids,
         "withdrawn": state.withdrawn,
         "unplugged": state.unplugged,
+        "declining": state.declining,
         "unbind": state.unbind,
         "next_invite": state.next_invite,
     }))

@@ -388,6 +388,28 @@ pub async fn sends(
 
 /// The default roles without `canAddOwnClient`.
 pub fn roles_without_add_own_client() -> RoleData {
+    roles_with(&[
+        Capability::CAN_ADD_PARTICIPANT,
+        Capability::CAN_REMOVE_SELF,
+        Capability::CAN_SEND_MESSAGE,
+        Capability::CAN_RECEIVE_MESSAGE,
+    ])
+}
+
+/// The default roles without `canRemoveSelf` and `canRemoveOwnClient`:
+/// no participant may leave.
+pub fn roles_without_leaving() -> RoleData {
+    roles_with(&[
+        Capability::CAN_ADD_PARTICIPANT,
+        Capability::CAN_ADD_OWN_CLIENT,
+        Capability::CAN_SEND_MESSAGE,
+        Capability::CAN_RECEIVE_MESSAGE,
+    ])
+}
+
+/// "banned", "member" and "admin" as in the default roles, the last two
+/// with `capabilities`.
+fn roles_with(capabilities: &[Capability]) -> RoleData {
     let role = |role_index: u32, name: &str, changes: Vec<SingleSourceRoleChangeTargets>| Role {
         role_index,
         role_name: name.to_owned(),
@@ -395,12 +417,7 @@ pub fn roles_without_add_own_client() -> RoleData {
         role_capabilities: if role_index == BANNED_ROLE_INDEX {
             vec![]
         } else {
-            vec![
-                Capability::CAN_ADD_PARTICIPANT,
-                Capability::CAN_REMOVE_SELF,
-                Capability::CAN_SEND_MESSAGE,
-                Capability::CAN_RECEIVE_MESSAGE,
-            ]
+            capabilities.to_vec()
         },
         minimum_participants_constraint: 0,
         maximum_participants_constraint: None,

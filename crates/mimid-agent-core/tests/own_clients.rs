@@ -29,7 +29,7 @@
 mod common;
 
 use common::{ALICE, BOB, Server, catch_up, device, leaves, poll_until, sends, server};
-use mimid_agent_core::{Agent, AgentError, Event, HostOptions, RoomStatus};
+use mimid_agent_core::{Agent, AgentError, Declined, Event, HostOptions, NotSent, RoomStatus};
 
 /// `agent` joins `room` from the invite it got.
 async fn accept(agent: &mut Agent, server: &Server, room: &str) {
@@ -291,4 +291,121 @@ async fn removing_ones_clients_with_nobody_to_commit_it_is_refused() {
         alice.remove_own_clients("mimi://a.example/r/nowhere").await,
         Err(AgentError::NoSuchRoom(_))
     ));
+}
+
+/// Declining an invite to a one-to-one room (decision mimid-1wgh.358,
+/// bug mimid-1wgh.138.20): bob cannot leave it (§5), so his devices
+/// leave the group as with `remove_own_clients`, and he stays in the
+/// participant list. The room is not shown at bob's, and it is no room
+/// he unplugged: `rejoin_unplugged` does not bring it back.
+#[tokio::test]
+async fn declining_a_one_to_one_invite_removes_the_users_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(&HostOptions::direct()).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    assert_eq!(
+        leaves(&alice, &room),
+        [(ALICE.to_owned(), None), (BOB.to_owned(), None)]
+    );
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        bob.decline_invite(number).await.unwrap(),
+        Declined::Unplugging {
+            room: room.clone(),
+            queued: false
+        }
+    );
+    assert!(bob.invites().is_empty());
+    assert!(bob.rooms().is_empty(), "{:?}", bob.rooms());
+    // alice, the one client of another user, commits it.
+    poll_until(&mut alice, &server, |e| match e {
+        Event::MembersChanged {
+            room: r,
+            committer: Some(c),
+            ..
+        } if *r == room && c == ALICE => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+    assert_eq!(alice.participants(&room).unwrap(), [ALICE, BOB]);
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    // bob reads that Commit; nothing of the room comes out of it.
+    loop {
+        let events = bob.poll().await.unwrap();
+        if events.is_empty() {
+            break;
+        }
+        assert!(
+            events.iter().all(|e| !format!("{e:?}").contains(&room)),
+            "{events:?}"
+        );
+    }
+    assert!(bob.rooms().is_empty(), "{:?}", bob.rooms());
+    let refused = bob.rejoin_unplugged(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
+        "{refused:?}"
+    );
+}
+
+/// Declining an invite to a room whose policy lets no participant leave
+/// (no `canRemoveSelf`, room-policy-04 §8.1.2): the hub refuses the
+/// leave, so only the invite here goes (decision mimid-1wgh.358). bob's
+/// device stays in the group and he in the participant list, and this
+/// device follows the room no further: nothing of it comes out, even
+/// after alice writes in it.
+#[tokio::test]
+async fn a_declined_invite_whose_leave_is_refused_is_dropped_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let mut alice = device(&server, ALICE, dir.path(), "alice").await;
+    let mut bob = device(&server, BOB, dir.path(), "bob").await;
+    bob.publish_key_packages(1).await.unwrap();
+    let options = HostOptions {
+        roles: Some(common::roles_without_leaving()),
+        ..HostOptions::named("no exit")
+    };
+    let room = alice.host_room(&options).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    let declined = bob.decline_invite(number).await.unwrap();
+    assert!(
+        matches!(
+            &declined,
+            Declined::Kept { room: Some(r), why: NotSent::Refused(_) } if *r == room
+        ),
+        "{declined:?}"
+    );
+    assert!(bob.invites().is_empty());
+    assert!(bob.rooms().is_empty(), "{:?}", bob.rooms());
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    assert_eq!(
+        leaves(&alice, &room),
+        [(ALICE.to_owned(), None), (BOB.to_owned(), None)]
+    );
+    alice.send_text(&room, "still there?").await.unwrap();
+    loop {
+        let events = bob.poll().await.unwrap();
+        if events.is_empty() {
+            break;
+        }
+        assert!(
+            events.iter().all(|e| !format!("{e:?}").contains(&room)),
+            "{events:?}"
+        );
+    }
+    assert!(bob.rooms().is_empty(), "{:?}", bob.rooms());
 }

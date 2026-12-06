@@ -12,7 +12,8 @@ mod common;
 
 use common::{ALICE, BOB, Server, poll_until, server_with};
 use mimid_agent_core::{
-    Agent, AgentConfig, AgentError, DATABASE_FILE, DidWebvhConfig, Event, HostOptions, LOCK_FILE,
+    Agent, AgentConfig, AgentError, DATABASE_FILE, Declined, DidWebvhConfig, Event, HostOptions,
+    LOCK_FILE,
 };
 use mimid_server::stream::StreamOptions;
 
@@ -151,7 +152,10 @@ async fn a_closed_stream_stays_closed() {
 }
 
 /// §8.11: a declined invite is gone, is not joined, and does not come back
-/// after a restart; declining it again is `NoSuchInvite`.
+/// after a restart; declining it again is `NoSuchInvite`. Declining is a
+/// leave (decision mimid-1wgh.358, bug mimid-1wgh.138.20): alice's
+/// Commit takes bob off the participant list and his device out of the
+/// group, and bob's agent delivers no event of the room.
 #[tokio::test]
 async fn a_declined_invite_is_gone_for_good() {
     let dir = tempfile::tempdir().unwrap();
@@ -179,13 +183,50 @@ async fn a_declined_invite_is_gone_for_good() {
         _ => None,
     })
     .await;
-    bob.decline_invite(number).unwrap();
+    let clients = |agent: &Agent| -> Vec<String> {
+        let mut users: Vec<String> = agent
+            .clients(&room)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.user)
+            .collect();
+        users.sort();
+        users
+    };
+    assert_eq!(clients(&alice), [ALICE, BOB]);
+    assert_eq!(
+        bob.decline_invite(number).await.unwrap(),
+        Declined::Leaving {
+            room: room.clone(),
+            queued: false
+        }
+    );
     assert!(bob.invites().is_empty());
+    assert!(bob.rooms().iter().all(|r| r.uri != room), "not shown");
     assert!(matches!(
-        bob.decline_invite(number),
+        bob.decline_invite(number).await,
         Err(AgentError::NoSuchInvite(n)) if n == number
     ));
     assert!(matches!(bob.join(number), Err(AgentError::NoSuchInvite(_))));
+    // alice commits bob's leave: he is off the list, his device gone.
+    let left = poll_until(&mut alice, &server, |e| match e {
+        Event::MembersChanged { participants, .. } => Some(participants.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(left, [ALICE]);
+    assert_eq!(clients(&alice), [ALICE]);
+    // bob reads that Commit, and nothing of the room comes out of it.
+    loop {
+        let events = bob.poll().await.unwrap();
+        if events.is_empty() {
+            break;
+        }
+        assert!(
+            events.iter().all(|e| !format!("{e:?}").contains(&room)),
+            "{events:?}"
+        );
+    }
     drop(bob);
     let mut bob = open(BOB).await.unwrap();
     // Drain: poll until one reads nothing, so "not back after a

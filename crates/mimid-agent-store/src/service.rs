@@ -84,7 +84,7 @@
 //! | `ban <room> <user> [<expiry>] [<reason>]` | bans the user: the room's "banned" role and every device removed, in one Commit (`Store::ban`, room-policy-04 §8.1.3 `canBan`); the reason and the expiry are kept here only, the expiry a duration as `expire` takes it, with its unit; a user banned already gets the terms given, with nothing sent (`Store::set_ban_terms`) ([`moderation`]; bead mimid-1wgh.138.9) | yes |
 //! | `unban <room> <user>` | the room's "member" role again, no device added (`Store::unban`, §8.1.3 `canUnban`) | yes |
 //! | `role <room> [<user> [<role>]]` | lists the room's roles with who holds each, says a user's, or gives a user any role the room defines but 0 and 1, by number or name (`Store::change_role`, §8.1.3 `canChangeUserRole`) | yes |
-//! | `decline <invite>` | declines a pending invite, named by its number, `&invite-<number>`, the channel its INVITE named or its room URI: the Welcome is dropped, nothing is sent (`Store::decline_invite`) ([`housekeeping`]; bead mimid-1wgh.138.8) | yes |
+//! | `decline <invite>` | declines a pending invite, named by its number, `&invite-<number>`, the channel its INVITE named or its room URI: you leave the room the invite added you to, or in a fixed-membership room unplug it, which the other members see (`Store::decline_invite`; decision mimid-1wgh.358) ([`housekeeping`]; bead mimid-1wgh.138.8) | yes |
 //! | `delete-local <room>` | deletes the room's record here with its messages, bans and read positions; nothing is sent, the user does not leave, and a room the user is still in gets a new record at the next sync (`Store::forget_room`); not `forget-room`, the catalogue's ([`housekeeping`]) | yes |
 //! | `forget-read <room>` | deletes the room's read positions here; nothing is sent, messages read stay read (`Store::forget_read_position`) ([`housekeeping`]) | yes |
 //! | `consents`, `consent list` | the account's Consent records as the provider holds them, listed again now (`Store::consents_now`) ([`contacts`]; bead mimid-1wgh.138.10) | yes |
@@ -330,8 +330,9 @@ pub const HELP: &[&str] = &[
     "                show someone's, or give someone a role by number or name, in",
     "                a Commit the others see; the room's policy decides who may",
     "  decline <invite>  turn down a pending invite, named by the number",
-    "                invites printed, its channel or its room URI; local only:",
-    "                nothing is sent and the inviter is not told",
+    "                invites printed, its channel or its room URI: you leave the",
+    "                room the invite added you to (from a one-to-one room your",
+    "                devices leave), and the others see it as a leave",
     "  delete-local <room>  delete the room's messages and record from this",
     "                agent; local only: nothing is sent, you do not leave (a room",
     "                you are in comes back empty at the next sync), and it is not",

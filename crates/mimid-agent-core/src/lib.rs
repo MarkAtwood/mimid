@@ -248,10 +248,10 @@ pub mod x509;
 #[doc(hidden)]
 pub use agent::FailPoint;
 pub use agent::{
-    Agent, AgentConfig, ContentOptions, Device, DidWebvhApplied, Event, ForgottenDevice,
+    Agent, AgentConfig, ContentOptions, Declined, Device, DidWebvhApplied, Event, ForgottenDevice,
     HostOptions, IdentityAccepted, InviteDetails, LEAVE_COMMIT_STAGGER, MAX_NOTE_LEN,
-    MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, OutgoingAttachment, OwnRoomsJoined,
-    PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,
+    MAX_REACTION_LEN, MAX_REPORTED_MESSAGES, MAX_TEXT_LEN, NotSent, OutgoingAttachment,
+    OwnRoomsJoined, PendingInvite, ReceivedMessage, ReportOutcome, ReportedMessage, RoomInfo, Sent,
     UploadedAttachment,
 };
 pub use binding::SenderBinding;

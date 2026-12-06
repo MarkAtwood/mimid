@@ -6,9 +6,12 @@
 //! outside the agent's process.
 //!
 //! Oracles: the Store's documentation of each operation, by hand.
-//! `Store::decline_invite`: the Welcome is dropped, nothing is sent, and
-//! this device's leaf stays in the group, so alice's agent holds what it
-//! held before. `Store::forget_room`: the record goes with its messages
+//! `Store::decline_invite` (decision mimid-1wgh.358, after bug
+//! mimid-1wgh.138.20): the invitee leaves the room its invite added it
+//! to, as `leave` does (draft-ietf-mimi-arch-03 §2: an invited user "can
+//! accept (join) or reject (leave)"), so alice's agent loses bob's device
+//! and participant, her client sees him PART as for any leave, and bob
+//! keeps no record of the room. `Store::forget_room`: the record goes with its messages
 //! and read positions, nothing is sent, and "a room the agent is still
 //! in is not kept out: the next sync makes a new record for it", while a
 //! room the agent is out of stays gone. `Store::forget_read_position`:
@@ -240,11 +243,25 @@ fn positions(bob: &Running, uri: &str) -> usize {
         .count()
 }
 
+/// Waits until alice's agent holds room `uri` without bob: not in her
+/// record's participants, and no leaf of his in the group.
+async fn bob_gone(alice: &Running, uri: &str) {
+    common::until_store("bob out of alice's record", &alice.store, |s| {
+        record(s, uri).is_some_and(|(_, users)| !users.contains(&BOB.to_owned()))
+    })
+    .await;
+    let (record, leaves) = alice_view(alice, uri).await;
+    assert_eq!(record, Some((RoomStatus::Active, vec![ALICE.to_owned()])));
+    assert_eq!(leaves, [ALICE]);
+}
+
 /// bob declines alice's invites, by the channel he is shown, by
-/// `&invite-<n>` and by number: nothing is stored of the room at bob's,
-/// even after a sync that follows a message of alice's in it, and
-/// alice's agent holds what it held before; her client sees nothing of
-/// bob.
+/// `&invite-<n>` and by number. Each decline is a leave of the room the
+/// invite put him in (decision mimid-1wgh.358): alice's agent loses his
+/// device and his place in the participant list, her client sees him
+/// PART the channel her invite showed him JOIN, and nothing of the room
+/// is stored at bob's, even after a sync that follows a message of
+/// alice's in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decline_through_the_service() {
     let dir = tempfile::tempdir().unwrap();
@@ -256,6 +273,7 @@ async fn decline_through_the_service() {
 
     let (plans, number) = invited(&mut a, &mut b, &alice, &bob, "#plans").await;
     let before = alice_view(&alice, &plans).await;
+    assert!(before.1.contains(&BOB.to_owned()), "{before:?}");
     b.send("MIMID decline #plans").await;
     let declined = notice(&mut b).await;
     assert!(
@@ -263,13 +281,28 @@ async fn decline_through_the_service() {
             .text()
             .starts_with(&format!("declined invite {number} to #plans"))
             && declined.text().contains(ALICE_NICK)
-            && declined.text().contains("you do not join"),
+            && declined.text().contains("you leave the room"),
         "{}",
         declined.raw
+    );
+    let seen = notice(&mut b).await;
+    assert!(
+        seen.text().contains("the other members see it")
+            && seen.text().contains("participant list"),
+        "{}",
+        seen.raw
     );
     let said = answer(&mut b, "MIMID invites").await;
     assert_eq!(said, ["no pending invites"]);
     assert!(bob.store.state().invites.is_empty());
+
+    // alice's client sees bob PART, as for any leave, and her agent holds
+    // neither his device nor his participant.
+    a.until("bob's PART #plans at alice's", |m| {
+        m.command == "PART" && m.source == BOB_MASK && m.params[0] == "#plans"
+    })
+    .await;
+    bob_gone(&alice, &plans).await;
 
     // alice writes in it, and bob syncs: nothing of the room is stored.
     a.send("PRIVMSG #plans :anyone?").await;
@@ -279,11 +312,6 @@ async fn decline_through_the_service() {
     .await;
     bob.store.sync().await.unwrap();
     assert_eq!(record(&bob.store, &plans), None);
-    // Nothing was sent: alice's agent holds the room as before, bob's
-    // device still in its tree, and her client hears nothing more of
-    // bob: no JOIN past the one her invite showed, and no PART.
-    assert_eq!(alice_view(&alice, &plans).await, before);
-    assert!(before.1.contains(&BOB.to_owned()), "{before:?}");
     let later = a.sync().await;
     assert!(!later.iter().any(|m| m.source == BOB_MASK), "{later:#?}");
 
@@ -299,8 +327,11 @@ async fn decline_through_the_service() {
         "{}",
         declined.raw
     );
-    let local = notice(&mut b).await;
-    assert!(local.text().contains("nothing is sent"), "{}", local.raw);
+    a.until("bob's PART #more at alice's", |m| {
+        m.command == "PART" && m.source == BOB_MASK && m.params[0] == "#more"
+    })
+    .await;
+    bob_gone(&alice, &more).await;
     bob.store.sync().await.unwrap();
     assert_eq!(record(&bob.store, &more), None);
 
@@ -469,9 +500,14 @@ async fn local_housekeeping_outside_the_agents_process() {
         declined.raw
     );
     assert!(bob.store.state().invites.is_empty());
+    assert!(before.1.contains(&BOB.to_owned()), "{before:?}");
+    a.until("bob's PART #plans at alice's", |m| {
+        m.command == "PART" && m.source == BOB_MASK && m.params[0] == "#plans"
+    })
+    .await;
+    bob_gone(&alice, &plans).await;
     bob.store.sync().await.unwrap();
     assert_eq!(record(&bob.store, &plans), None);
-    assert_eq!(alice_view(&alice, &plans).await, before);
 
     // `&invite-<n>`, sent as typed.
     let (more, number) = invited(&mut a, &mut b, &alice, &bob, "#more").await;

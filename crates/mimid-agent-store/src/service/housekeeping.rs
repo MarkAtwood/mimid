@@ -3,11 +3,13 @@
 //! housekeeping, which JMAP Chat does with a destroy and IRC had no verb
 //! for.
 //!
-//! - `decline` drops a pending invite's Welcome without joining
-//!   ([`Store::decline_invite`]). It is named by the number `invites`
-//!   printed, by `&invite-<number>`, by the room's URI, or by the front
-//!   end's name for the room the invite is shown under (on IRC the
-//!   channel of its INVITE line).
+//! - `decline` answers a pending invite no ([`Store::decline_invite`]):
+//!   the user leaves the room the inviter's Commit added them to, or in a
+//!   fixed-membership room takes their devices out of it (decision
+//!   mimid-1wgh.358). It is named by the number `invites` printed, by
+//!   `&invite-<number>`, by the room's URI, or by the front end's name
+//!   for the room the invite is shown under (on IRC the channel of its
+//!   INVITE line).
 //! - `delete-local` deletes a room's record here with its messages, bans
 //!   and read positions ([`Store::forget_room`]). Its name says both what
 //!   it does and where, so it reads as neither `forget-room`, which
@@ -16,10 +18,12 @@
 //! - `forget-read` deletes the room's read positions here
 //!   ([`Store::forget_read_position`]).
 //!
-//! All three are local: nothing is sent, and no other member, nor the
-//! user's other devices, sees any of them. Each answer says so, and says
-//! what the command does not do, because a user who reads "delete" as
-//! "leave" is wrong about who can still reach them.
+//! `delete-local` and `forget-read` are local: nothing is sent, and no
+//! other member, nor the user's other devices, sees either. `decline` is
+//! seen, except where its answer says nothing was sent. Each answer says
+//! what the other members see, and what the command does not do,
+//! because a user who reads "delete" as "leave" is wrong about who can
+//! still reach them.
 //!
 //! Each saves the store before it answers ([`Store::save`]): a front end
 //! shows a deleted record gone only once a save publishes the change.
@@ -46,6 +50,7 @@ use super::leave::room_named;
 use super::{Caller, Dialect, RoomName};
 use crate::catalogue::scan;
 use crate::record::{Invite, Key, RoomStatus};
+use crate::{Declined, NotSent};
 
 /// The usage of `decline` on a front end that speaks `dialect`.
 #[must_use]
@@ -113,7 +118,8 @@ async fn save<C: Caller + Send>(caller: &mut C) {
     }
 }
 
-/// `decline <invite>`: the Welcome dropped, nothing sent.
+/// `decline <invite>`: a leave of the invite's room, or an unplug of a
+/// fixed-membership one (decision mimid-1wgh.358).
 pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
     let Some((invite, named)) = invite_named(caller, name) else {
         return;
@@ -137,20 +143,83 @@ pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
         }
         None => "an unknown inviter".to_owned(),
     };
-    if let Err(error) = caller.store().decline_invite(number).await {
-        caller.say(&format!("invite {number} was not declined: {error}"));
-        return;
-    }
+    let declined = match caller.store().decline_invite(number).await {
+        Ok(declined) => declined,
+        Err(error) => {
+            caller.say(&format!("invite {number} was not declined: {error}"));
+            return;
+        }
+    };
     save(caller).await;
-    caller.say(&format!(
-        "declined invite {number} to {room} from {inviter}: its Welcome is dropped and you do \
-         not join"
-    ));
-    caller.say(
-        "  local only: nothing is sent, so the inviter and the room's other members see \
-         nothing. The device of yours their Commit added stays in the group until a member \
-         removes it, and the participant list still names you",
-    );
+    let head = format!("declined invite {number} to {room} from {inviter}");
+    let stays = "your device their Commit added stays in the group until a member removes it, \
+                 and the participant list still names you";
+    let (what, seen) = match declined {
+        Declined::Leaving { queued, .. } => (
+            "you leave the room their Commit added you to (draft-ietf-mimi-arch-03 §2: an \
+             invite is accepted by joining and rejected by leaving)"
+                .to_owned(),
+            format!(
+                "{}the other members see it: a Commit takes you off the participant list and \
+                 your devices out of the group, as for leave. Nothing of the room is kept here",
+                if queued {
+                    "not sent yet: your leave is queued and is sent when your provider can be \
+                     reached; then "
+                } else {
+                    ""
+                }
+            ),
+        ),
+        Declined::Unplugging { queued, .. } => (
+            "your devices leave the room: it is a fixed-membership room, which room-policy-04 \
+             §5 does not let you leave"
+                .to_owned(),
+            format!(
+                "{}the other members see it: a Commit removes your devices, and the participant \
+                 list still names you, as for unplug. Nothing of the room is kept here",
+                if queued {
+                    "not sent yet: the removal of your devices is queued and is sent when your \
+                     provider can be reached; then "
+                } else {
+                    ""
+                }
+            ),
+        ),
+        Declined::Out { .. } => (
+            "you were already out of the room".to_owned(),
+            "nothing is sent: a Commit had removed your device before you declined, and the \
+             other members saw that"
+                .to_owned(),
+        ),
+        Declined::Kept { why, .. } => {
+            let what = match why {
+                NotSent::AcceptedElsewhere => format!(
+                    "dropped here only: another device of yours accepted the room, so you do not \
+                     leave it; leave {name} on that device leaves it"
+                ),
+                NotSent::Unusable(error) => format!(
+                    "dropped here only: its Welcome cannot be joined ({error}), so this device \
+                     cannot send the leave"
+                ),
+                NotSent::Refused(error) => {
+                    format!("dropped here only: the room refused your leave ({error})")
+                }
+                _ => "dropped here only".to_owned(),
+            };
+            (
+                what,
+                format!(
+                    "nothing is sent, so the inviter and the room's other members see nothing: \
+                     {stays}"
+                ),
+            )
+        }
+        _ => ("declined".to_owned(), String::new()),
+    };
+    caller.say(&format!("{head}: {what}"));
+    if !seen.is_empty() {
+        caller.say(&format!("  {seen}"));
+    }
     caller.say(
         "  the room is kept in the catalogue as declined; a new invite asks again, and deny \
          <user> refuses a user's invites for good",

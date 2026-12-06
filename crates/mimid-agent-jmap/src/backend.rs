@@ -865,13 +865,22 @@ impl AgentChat {
             return Ok(());
         }
         // An invited Chat: destroying it declines (draft-atwood-jmap-chat-00
-        // §Invitations; decision mimid-1wgh.333). Nothing is sent; the
-        // Welcome is dropped, as IRC's decline drops it.
+        // §Invitations; decision mimid-1wgh.333), as IRC's decline does:
+        // the user leaves the room the invite added them to, which the
+        // other members see (decision mimid-1wgh.358). A destroy has no
+        // words to say that with; the log says what was done.
         if let Some(number) = self.invite_of_chat(id) {
-            self.store
+            let declined = self
+                .store
                 .decline_invite(number)
                 .await
                 .map_err(action_failure)?;
+            tracing::info!(
+                name: "jmap_invite_declined",
+                number,
+                outcome = ?declined,
+                "an invited Chat was destroyed, declining its invite"
+            );
             self.inner
                 .destroy_object::<O>(caller, account_id, id)
                 .await?;

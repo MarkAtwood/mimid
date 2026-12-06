@@ -1584,9 +1584,24 @@ From docs/irc-lessons.md "Must do":
   agent's process the IRC front end sends the channel and the nick as
   URIs. The system Chat takes all three.
   `decline <invite>`, `delete-local <room>` and `forget-read <room>`
-  (bead mimid-1wgh.138.8) are the store's local housekeeping, which
-  only a JMAP destroy reached before. `decline` drops a pending
-  invite's Welcome without joining (`Store::decline_invite`); the
+  (bead mimid-1wgh.138.8) reach what only a JMAP destroy reached
+  before. `decline` answers a pending invite no
+  (`Store::decline_invite`; decision mimid-1wgh.358, after bug
+  mimid-1wgh.138.20): the invite's Commit already put the user in the
+  participant list and the device in the group, so the user leaves the
+  room as `leave` does (draft-ietf-mimi-arch-03 §2: invited users "can
+  accept (join) or reject (leave)"), and in a fixed-membership room,
+  which §5 of room-policy-04 does not let them leave, their devices
+  leave it as `unplug` does. The agent joins the group from the Welcome
+  without showing it (no record, no event, no acceptance recorded) only
+  to send those proposals, and the inviter's IRC client sees the user
+  PART the channel its invite showed them JOIN. The answer says what
+  the other members see, and says the proposals are queued when the
+  provider cannot be reached mid-send. Nothing is sent, and the answer
+  says the device stays in the group, when another device of the user
+  accepted the room, when the Welcome cannot be joined, or when the
+  room refuses the leave; with the provider not reached since an
+  offline start the invite stays pending. The
   invite is named by the number `invites` printed, by
   `&invite-<number>`, by the channel its INVITE line named, or by its
   room's URI. `delete-local` deletes the room's record here with its
@@ -1597,9 +1612,9 @@ From docs/irc-lessons.md "Must do":
   the answer says so and names `leave` and `unplug`; a room it is out
   of stays gone. `forget-read` deletes the room's read positions
   (`Store::forget_read_position`); messages already read stay read.
-  None sends anything, so no other member and none of the user's other
-  devices sees any of them; each answer says so, and says what it does
-  not do. A `<room>` is named as for `leave`, a one-to-one room by its
+  Neither of those two sends anything, so no other member and none of
+  the user's other devices sees them; each answer says so, and says
+  what it does not do. A `<room>` is named as for `leave`, a one-to-one room by its
   other user too; outside the agent's process the IRC front end sends a
   channel, an invite's channel among them, as its room's URI, and
   `&invite-<number>` as typed. The system Chat takes all three.

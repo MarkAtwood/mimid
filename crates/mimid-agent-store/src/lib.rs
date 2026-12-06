@@ -138,10 +138,10 @@ pub use db::FileError;
 pub use expiry::ExpiryError;
 pub use feed::{Boot, Stale, TooOld};
 pub use history::{Direction, Page, Point};
-pub use mimid_agent_core::AbuseType;
 /// The agent's latency instruments, which `STATS a` reports (bead
 /// mimid-604m.11).
 pub use mimid_agent_core::latency;
+pub use mimid_agent_core::{AbuseType, Declined, NotSent};
 pub use state::{RemovedRoom, State, accepted_at_of, reference_of};
 pub use store::{Frontend, RecordCounts, Store};
 pub use sync::{InvitePolicy, SyncError, SyncReport};

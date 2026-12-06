@@ -81,8 +81,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mimid_agent_core::frank::{decode_abusive_message, decode_unverified_message};
 use mimid_agent_core::{
-    AbuseType, AgentError, HostOptions, MediaSecret, Notice, OutgoingAttachment, ReportOutcome,
-    ReportedMessage, RoomStatus,
+    AbuseType, AgentError, Declined, HostOptions, MediaSecret, Notice, OutgoingAttachment,
+    ReportOutcome, ReportedMessage, RoomStatus,
 };
 use sha2::{Digest, Sha256};
 
@@ -2884,11 +2884,16 @@ impl Store {
         joined
     }
 
-    /// Declines pending invite `number` (`Agent::decline_invite`): its
-    /// Welcome is dropped without joining, whatever the invite policy
-    /// says, and it is no longer pending ([`Change::InviteGone`]). Nothing
-    /// is sent; the inviter is not told, and this device's leaf stays in
-    /// the group until a member removes it. Declining a user's invites
+    /// Declines pending invite `number` (`Agent::decline_invite`; decision
+    /// mimid-1wgh.358), whatever the invite policy says: it is no longer
+    /// pending ([`Change::InviteGone`]), and the user leaves the room the
+    /// inviter's Commit added them to, as draft-ietf-mimi-arch-03 §2 has
+    /// it ("reject (leave)"). The other members see a leave
+    /// ([`Declined::Leaving`]), or in a fixed-membership room the user
+    /// cannot leave the removal of every device of theirs
+    /// ([`Declined::Unplugging`]); no record of the room is made here.
+    /// [`Declined::Kept`] says when nothing was sent, and why: this
+    /// device's leaf then stays in the group. Declining a user's invites
     /// for good is [`Store::deny`].
     ///
     /// Before its record goes, the invite's room is recorded in the
@@ -2898,16 +2903,19 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`ActionError::Agent`] if there is no such invite or the agent's
-    /// state cannot be saved.
-    pub async fn decline_invite(&self, number: u64) -> Result<(), ActionError> {
-        self.agent.lock().await.decline_invite(number)?;
+    /// [`ActionError::Agent`] if there is no such invite, the provider has
+    /// not been reached since an offline start (the invite stays
+    /// pending), or the agent's state cannot be saved. Proposals the
+    /// agent queued are [`Declined::Leaving`] or [`Declined::Unplugging`]
+    /// with `queued`, not an error.
+    pub async fn decline_invite(&self, number: u64) -> Result<Declined, ActionError> {
+        let declined = self.agent.lock().await.decline_invite(number).await?;
         self.sight_invite(number, crate::record::SightingKind::Declined);
         self.state().invites.retain(|i| i.number != number);
         self.record([Change::InviteGone(number)]);
         // The next save, the sync's, publishes the change.
         self.want_sync();
-        Ok(())
+        Ok(declined)
     }
 }
 

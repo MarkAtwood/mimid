@@ -232,7 +232,9 @@
 //!   the owner's ChatMember has `membership` `invited`
 //!   (draft-atwood-jmap-chat-00 §Invitations; decision mimid-1wgh.333):
 //!   `acceptInvitation` joins it, and the Chat becomes the room's under
-//!   the same id; destroying it declines.
+//!   the same id; destroying it declines, which leaves the room the
+//!   invite added the user to (decision mimid-1wgh.358); the destroy
+//!   says nothing of what the other members see.
 //! - **Abuse reports** ([`report`]; decisions mimid-1wgh.59,
 //!   mimid-1wgh.60): each received Message keeps its content as received
 //!   and its frank, if any, and `Message/reportAbuse`

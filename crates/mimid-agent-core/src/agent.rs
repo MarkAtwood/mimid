@@ -87,6 +87,9 @@ pub(crate) const GROUP_INFO_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x04];
 const WELCOME_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 /// Joined Welcomes remembered, so a second copy is dropped.
 const MAX_CONSUMED_WELCOMES: usize = 16;
+/// Rooms kept in the state's `declining` list (decision mimid-1wgh.358).
+/// INVENTED, NOT FROM SPEC: the value.
+const MAX_DECLINING: usize = 64;
 /// Messages kept for rooms not joined yet.
 const MAX_HELD: usize = 256;
 /// "member" in [`default_roles`] (room-policy-04 §8.1.3 reserves 1 for
@@ -989,6 +992,83 @@ pub struct ForgottenDevice {
     pub failed: Vec<(String, String)>,
 }
 
+/// What [`Agent::decline_invite`] did (decision mimid-1wgh.358).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Declined {
+    /// The user leaves the room, as with [`Agent::leave`]: proposals that
+    /// take the user off the participant list and every device of theirs
+    /// out of the group (protocol-07 §3.5), which a client of another
+    /// user commits.
+    Leaving {
+        /// The room URI.
+        room: String,
+        /// The proposals wait in the outbox for the provider, and leave
+        /// at the next sync that reaches it.
+        queued: bool,
+    },
+    /// The room is a fixed-membership room the user cannot leave
+    /// (room-policy-04 §5): every device of theirs leaves the group, as
+    /// with [`Agent::remove_own_clients`], and the participant list still
+    /// names the user.
+    Unplugging {
+        /// The room URI.
+        room: String,
+        /// As for [`Declined::Leaving`].
+        queued: bool,
+    },
+    /// A Commit held for the room had removed this device already, so
+    /// nothing was sent.
+    Out {
+        /// The room URI.
+        room: String,
+    },
+    /// Only the invite here was dropped; nothing was sent. This device's
+    /// leaf stays in the group, and the participant list still names the
+    /// user.
+    Kept {
+        /// The room URI, when known.
+        room: Option<String>,
+        /// Why nothing was sent.
+        why: NotSent,
+    },
+}
+
+/// Why [`Agent::decline_invite`] sent nothing ([`Declined::Kept`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NotSent {
+    /// A device of the user accepted the room (decision mimid-1wgh.63):
+    /// leaving would undo that. [`Agent::leave`] on that device leaves.
+    AcceptedElsewhere,
+    /// The Welcome could not be joined, so this device cannot send in the
+    /// group; the error.
+    Unusable(String),
+    /// The provider or the hub refused the proposals (the room policy);
+    /// the refusal.
+    Refused(String),
+}
+
+/// The room an event is of, if any; [`Event::Problem`] counts as of none,
+/// so that it is always delivered.
+fn event_room(event: &Event) -> Option<&str> {
+    match event {
+        Event::Message(message) | Event::Sent(message) => Some(&message.room),
+        Event::Unsent { room, .. }
+        | Event::MembersChanged { room, .. }
+        | Event::RoomMetadataChanged { room, .. }
+        | Event::RoomAccessChanged { room, .. }
+        | Event::Proposal { room, .. }
+        | Event::Left { room }
+        | Event::JoinOpenAccepted { room }
+        | Event::IdentityChanged { room, .. }
+        | Event::CertificateUnverified { room, .. }
+        | Event::RemovedWithoutAppDataUpdate { room, .. }
+        | Event::MessagesLost { room, .. } => Some(room),
+        Event::InviteArrived { .. } | Event::Problem { .. } => None,
+    }
+}
+
 /// One user's MIMI client: its MLS groups and the live stream to its
 /// server. See the crate documentation.
 pub struct Agent {
@@ -1390,17 +1470,118 @@ impl Agent {
         Ok(())
     }
 
-    /// Declines pending invite `number`: its Welcome is dropped without
-    /// joining and is not taken again if the server delivers it again.
-    /// Nothing is sent: the inviter is not told, and this device's leaf,
-    /// which the inviter's Commit added, stays in the group until a
-    /// member removes it; the user stays in the participant list. A later
-    /// invite to the room is a new Welcome.
+    /// Declines pending invite `number` (decision mimid-1wgh.358): the
+    /// user leaves the room the inviter's Commit added them to, as
+    /// draft-ietf-mimi-arch-03 §2 has it ("can accept (join) or reject
+    /// (leave)"). The invite is no longer pending, and its Welcome is not
+    /// taken again if the server delivers it again; a later invite to the
+    /// room is a new Welcome.
+    ///
+    /// This device joins the group from the Welcome without showing it:
+    /// the messages held for the room are read only to reach its current
+    /// epoch, no event of the room is delivered, [`Agent::rooms`] does
+    /// not list it, and the user's acceptance is not recorded. It then
+    /// sends the proposals [`Agent::leave`] sends, or, in a
+    /// fixed-membership room the user cannot leave (room-policy-04 §5),
+    /// those of [`Agent::remove_own_clients`]; a client of another user
+    /// commits them (decision mimid-1wgh.214), and the other members see
+    /// it as a leave or an unplug.
+    ///
+    /// Nothing is sent, and only the invite here is dropped
+    /// ([`Declined::Kept`]), when a device of the user accepted the room
+    /// already (the account's Chats as last listed; decision
+    /// mimid-1wgh.63), when the Welcome cannot be joined, and when the
+    /// provider or the hub refuses the proposals; then this device's leaf
+    /// stays in the group and the participant list still names the user.
     ///
     /// # Errors
     ///
-    /// [`AgentError::NoSuchInvite`], or the error of saving the state.
-    pub fn decline_invite(&mut self, number: u64) -> Result<(), AgentError> {
+    /// [`AgentError::NoSuchInvite`], [`AgentError::NotReached`] while the
+    /// provider has not been reached since an offline start (the invite
+    /// stays pending), and the errors of saving the state.
+    pub async fn decline_invite(&mut self, number: u64) -> Result<Declined, AgentError> {
+        let chat_room = self
+            .state
+            .invites
+            .iter()
+            .find(|i| i.number == number)
+            .ok_or(AgentError::NoSuchInvite(number))?
+            .room
+            .clone();
+        // Leaving would take the user out of a room another device of
+        // theirs accepted (INVENTED, NOT FROM SPEC; decision mimid-1wgh.358).
+        let accepted = chat_room.as_deref().is_some_and(|room| {
+            self.chats
+                .as_ref()
+                .is_some_and(|chats| chats.all().iter().any(|c| c.room == room && c.accepted))
+        });
+        if accepted {
+            self.in_transaction(|agent| agent.drop_invite(number))?;
+            return Ok(Declined::Kept {
+                room: chat_room,
+                why: NotSent::AcceptedElsewhere,
+            });
+        }
+        self.require_provider("declining an invite")?;
+        // A failed join is rolled back whole; the invite is dropped after.
+        let room = match self.in_transaction(|agent| agent.join_now(number, true)) {
+            Ok(room) => room,
+            Err(
+                error @ (AgentError::Mls { .. }
+                | AgentError::Encoding { .. }
+                | AgentError::Invalid(_)),
+            ) => {
+                self.in_transaction(|agent| agent.drop_invite(number))?;
+                return Ok(Declined::Kept {
+                    room: chat_room,
+                    why: NotSent::Unusable(error.to_string()),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        tracing::info!(
+            name: "invite_declining",
+            number,
+            room_id = room.as_str(),
+            "joined a declined invite's group to leave it"
+        );
+        // A Commit held for the room may have removed this device already.
+        if self.state.rooms.get(&room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Ok(Declined::Out { room });
+        }
+        let alone = participants(self.member(&room)?)?.len() <= 1;
+        let unplug = !alone && self.is_fixed_membership(&room)?;
+        let sent = if unplug {
+            self.remove_own_clients(&room).await
+        } else {
+            self.leave(&room).await
+        };
+        let queued = match sent {
+            Ok(()) => false,
+            Err(AgentError::UpdateQueued { .. }) => true,
+            // Sent, and waiting for an answer in the outbox: queued too.
+            Err(_) if self.waiting_departure(&room)?.is_some() => true,
+            Err(error) => {
+                self.in_transaction(|agent| {
+                    agent.finish_leaving(&room);
+                    agent.save()
+                })?;
+                return Ok(Declined::Kept {
+                    room: Some(room),
+                    why: NotSent::Refused(error.to_string()),
+                });
+            }
+        };
+        Ok(if unplug {
+            Declined::Unplugging { room, queued }
+        } else {
+            Declined::Leaving { room, queued }
+        })
+    }
+
+    /// Inside a transaction: pending invite `number` is no longer
+    /// pending, and its Welcome is not taken again; nothing is sent.
+    fn drop_invite(&mut self, number: u64) -> Result<(), AgentError> {
         let index = self
             .state
             .invites
@@ -1408,16 +1589,32 @@ impl Agent {
             .position(|i| i.number == number)
             .ok_or(AgentError::NoSuchInvite(number))?;
         let declined = self.state.invites.remove(index);
-        self.state.consumed_welcomes.push(declined.welcome);
+        self.consume_welcome(declined.welcome);
+        self.save()?;
+        tracing::info!(
+            name: "invite_dropped",
+            number,
+            "a declined invite was dropped here only"
+        );
+        Ok(())
+    }
+
+    /// Notes `welcome` (hex) as used, so that it is not taken again, the
+    /// list kept at [`MAX_CONSUMED_WELCOMES`].
+    fn consume_welcome(&mut self, welcome: String) {
+        self.state.consumed_welcomes.push(welcome);
         let excess = self
             .state
             .consumed_welcomes
             .len()
             .saturating_sub(MAX_CONSUMED_WELCOMES);
         self.state.consumed_welcomes.drain(..excess);
-        self.save()?;
-        tracing::info!(name: "invite_declined", number, "a pending invite was declined");
-        Ok(())
+    }
+
+    /// Whether `room` is one this device joined only to leave it, because
+    /// the user declined its invite ([`Agent::decline_invite`]).
+    fn is_declining(&self, room: &str) -> bool {
+        self.state.declining.iter().any(|r| r == room)
     }
 
     /// The agent's database, `mimid.sqlite` in the state directory
@@ -2001,6 +2198,7 @@ impl Agent {
         self.state
             .rooms
             .iter()
+            .filter(|(uri, _)| !self.is_declining(uri))
             .map(|(uri, room)| RoomInfo {
                 uri: uri.clone(),
                 status: room.status,
@@ -2999,10 +3197,15 @@ impl Agent {
         self.require_provider("joining a room")?;
         // One transaction: the held messages the join decrypts leave the
         // state as their events enter the journal.
-        self.in_transaction(|agent| agent.join_now(number))
+        self.in_transaction(|agent| agent.join_now(number, false))
     }
 
-    fn join_now(&mut self, number: u64) -> Result<String, AgentError> {
+    /// Inside a transaction: joins the group of pending invite `number`
+    /// from its Welcome, and returns the room URI. With `declining`, for
+    /// [`Agent::decline_invite`]: the room is noted in the state's
+    /// `declining` list first, so no event of it is delivered, and the
+    /// contacts of its members are not checked.
+    fn join_now(&mut self, number: u64, declining: bool) -> Result<String, AgentError> {
         let index = self
             .state
             .invites
@@ -3028,13 +3231,7 @@ impl Agent {
         drop(timed);
         let used = self.state.invites.remove(index);
         let chat_room = used.room;
-        self.state.consumed_welcomes.push(used.welcome);
-        let excess = self
-            .state
-            .consumed_welcomes
-            .len()
-            .saturating_sub(MAX_CONSUMED_WELCOMES);
-        self.state.consumed_welcomes.drain(..excess);
+        self.consume_welcome(used.welcome);
         // The room is the room metadata's room_uri when the group has one,
         // else the roomId of the Chat the Welcome came in (a Room/create
         // room, whose group ID is random; bead mimid-6vsz), else the group
@@ -3067,12 +3264,39 @@ impl Agent {
             .into_iter()
             .partition(|held| held.room == room || held.room == held_key);
         self.state.held = keep;
+        self.state.declining.retain(|r| *r != room);
+        let mut events = Vec::new();
+        if declining {
+            self.note_declining(&room);
+        } else {
+            events = self.check_contacts(&room);
+        }
         self.save()?;
-        let mut events = self.check_contacts(&room);
         self.replay(&room, replay, &mut events);
         self.deliver(events);
         self.save()?;
         Ok(room)
+    }
+
+    /// Adds `room` to the state's `declining` list, which keeps at most
+    /// [`MAX_DECLINING`] rooms: past that, the oldest this device is out
+    /// of goes.
+    fn note_declining(&mut self, room: &str) {
+        self.state.declining.push(room.to_owned());
+        while self.state.declining.len() > MAX_DECLINING {
+            let out = self.state.declining.iter().position(|r| {
+                self.state
+                    .rooms
+                    .get(r)
+                    .is_none_or(|room| room.status == RoomStatus::Left)
+            });
+            match out {
+                Some(index) => {
+                    self.state.declining.remove(index);
+                }
+                None => break,
+            }
+        }
     }
 
     /// Processes `held`, messages stored for `room` before this device
@@ -3331,11 +3555,14 @@ impl Agent {
         let withdrawn = std::mem::take(&mut self.state.withdrawn);
         let mut keep = Vec::new();
         for chat in chats {
+            // A room joined only to be left was not accepted (decision
+            // mimid-1wgh.358).
             let active = self
                 .state
                 .rooms
                 .get(&chat.room)
-                .is_some_and(|r| r.status == RoomStatus::Active);
+                .is_some_and(|r| r.status == RoomStatus::Active)
+                && !self.is_declining(&chat.room);
             let accepted = if active && !chat.accepted {
                 true
             } else if !active && chat.accepted && withdrawn.contains(&chat.room) {
@@ -4068,6 +4295,7 @@ impl Agent {
         // (record_acceptance), not removed.
         self.state.unplugged.retain(|r| r != room);
         self.state.withdrawn.retain(|r| r != room);
+        self.state.declining.retain(|r| r != room);
         self.state.rooms.insert(
             room.to_owned(),
             Room {
@@ -6398,9 +6626,22 @@ impl Agent {
     }
 
     /// Keeps `events` for the journal; the next save appends them.
+    ///
+    /// Events of a room in the state's `declining` list are dropped, save
+    /// [`Event::Problem`]: the user declined it, so no front end shows it
+    /// (decision mimid-1wgh.358).
     fn deliver(&mut self, events: Vec<Event>) {
-        self.undelivered
-            .extend(events.into_iter().map(Journaled::of));
+        let declining = &self.state.declining;
+        self.undelivered.extend(
+            events
+                .into_iter()
+                .filter(|event| {
+                    declining.is_empty()
+                        || !event_room(event)
+                            .is_some_and(|room| declining.iter().any(|r| r == room))
+                })
+                .map(Journaled::of),
+        );
     }
 
     /// Saves the sent-message digests with the state.
@@ -6970,7 +7211,9 @@ impl Agent {
                     self.withdraw(room);
                     // Bead mimid-1wgh.138.17: what Agent::rejoin_unplugged
                     // asks for.
+                    // A declined room is not one to plug back in.
                     if *finish == outbox::Finish::RemoveOwnClients
+                        && !self.is_declining(room)
                         && !self.state.unplugged.iter().any(|r| r == room)
                     {
                         self.state.unplugged.push(room.to_owned());
@@ -7052,6 +7295,15 @@ impl Agent {
                 {
                     forget_group(&self.identity, member);
                 }
+            }
+            // A declined invite's room whose leave was refused: this
+            // device stops following it, its leaf left in the group
+            // (decision mimid-1wgh.358).
+            (
+                outbox::Kind::Proposals,
+                Some(outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients),
+            ) if self.is_declining(&entry.room) => {
+                self.finish_leaving(&entry.room);
             }
             _ => {}
         }
