@@ -27,8 +27,9 @@
 //! `run` reads, from the environment: LANE (the lane's origin, as the hub
 //! sees it addressed, `https://localhost:8445`), LANE_SEED (the seed file),
 //! LANE_CA (PEM roots for the lane's certificate), ERIN and ALICE (user
-//! URIs), TREE_CMD (see `HAVEN-ONLY` below) and KEY_PACKAGES (how many to
-//! publish, default 4). It writes one JSON object per line on standard
+//! URIs), TREE_CMD (see `HAVEN-ONLY` below), KEY_PACKAGES (how many to
+//! publish, default 4) and HOST (`1`: erin makes the room herself, on
+//! mimihubd, and invites alice; otherwise she waits to be invited). It writes one JSON object per line on standard
 //! output, each stamped with the wall clock in microseconds since the
 //! Unix epoch (`CLOCK_REALTIME`, the clock the other processes of the run
 //! stamp with), and errors on standard error.
@@ -39,8 +40,11 @@
 //!
 //! # Limitations
 //!
-//! - One room, the first it is welcomed to; one peer; one device. It
-//!   creates no room, adds no one and makes no Commit of its own.
+//! - One room, the first it is welcomed to or the one it makes; one peer;
+//!   one device. Its only Commit is the one that adds alice to a room it
+//!   makes (`host`). mimihubd hands her that Commit back (it fans a
+//!   Commit out to the committer's own queue too); she has merged it
+//!   already, so it is reported as `undecrypted` (WrongEpoch) and dropped.
 //! - A Commit it receives is merged as OpenMLS stages it; one carrying
 //!   AppDataUpdate proposals (which OpenMLS hands back unresolved) is
 //!   reported and not applied, so the room's later epochs are lost to it.
@@ -59,10 +63,19 @@ use hmac::{Hmac, Mac};
 use mimi_core::content::{
     from_content08_cbor, to_content08_cbor, Disposition, MimiContent, NestedPart, PartBody,
 };
+use mimi_core::participant_list::{
+    encode_participant_list_data, encode_participant_list_update, ParticipantListData,
+    ParticipantListUpdate, UserRolePair,
+};
+use mimi_core::protocol_wire::{
+    GroupInfoOption, GroupInfoRepresentation, HandshakeBundle, IdentifierUri,
+    KeyMaterialClientCode, KeyMaterialRequest, KeyMaterialResponse,
+};
 use mimihubd_api::sign::{fresh_nonce, Acting, SigningKey};
 use mimihubd_api::wire::{
-    AckRequest, DecideConsentRequest, EventBatch, EventKind, FetchRequest, PublishRequest,
-    SubmitMessageRequest, WaitAnswer, WaitRequest,
+    AckRequest, CreatedRoom, DecideConsentRequest, EventBatch, EventKind, FetchRequest,
+    KeyMaterialLaneAnswer, KeyMaterialLaneRequest, PublishRequest, SubmitMessageRequest,
+    UpdateRequest, WaitAnswer, WaitRequest,
 };
 use mimihubd_api::LANE_PATH_PREFIX;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
@@ -87,6 +100,11 @@ const SAFE_AAD: u16 = 0x0002;
 const LEAF_COMPONENTS: [u16; 6] = [0x0020, 0x0021, 0x0022, 0x0023, 0x0025, 0x0027];
 /// protocol-07 §5.4.1 `frank_aad`, a Safe AAD item (mls-extensions-11 §4.9).
 const FRANK_AAD: u16 = 0x0020;
+/// protocol-07 §7.5 `participant_list`, the room's participants and roles.
+const PARTICIPANT_LIST: u16 = 0x0022;
+/// The role alice gets in a room erin makes: mimihubd's neutral lane
+/// profile's `member` (client_lane_rooms.rs ROLE_MEMBER).
+const MEMBER_ROLE: u32 = 3;
 /// The lane's long-poll bound (mimihubd MAX_WAIT_MS).
 const WAIT_MS: u64 = 25_000;
 
@@ -253,27 +271,24 @@ impl Erin {
 
     /// A KeyPackage whose leaf lists the room components, its private
     /// keys kept in this provider for the Welcome.
-    fn key_package(&self) -> Vec<u8> {
-        let mut list = vec![u8::try_from(2 * LEAF_COMPONENTS.len()).expect("short")];
-        for id in LEAF_COMPONENTS {
-            list.extend_from_slice(&id.to_be_bytes());
-        }
+    /// The leaf's extensions: an app data dictionary whose
+    /// `app_components` lists `components` and whose `safe_aad` lists
+    /// frank_aad, which a mimid room's GroupContext `safe_aad` requires of
+    /// every member (mls-extensions-11 §5).
+    fn leaf_extensions(components: &[u16]) -> Extensions<LeafNode> {
         let mut dictionary = AppDataDictionary::new();
-        let _ = dictionary.insert(APP_COMPONENTS, list);
-        // The Safe AAD components the leaf supports: frank_aad, which a
-        // mimid room's GroupContext `safe_aad` requires of every member
-        // (mls-extensions-11 §5).
-        let mut safe_aad = vec![2];
-        safe_aad.extend_from_slice(&FRANK_AAD.to_be_bytes());
-        let _ = dictionary.insert(SAFE_AAD, safe_aad);
+        let _ = dictionary.insert(APP_COMPONENTS, components_list(components));
+        let _ = dictionary.insert(SAFE_AAD, components_list(&[FRANK_AAD]));
+        Extensions::single(Extension::AppDataDictionary(
+            AppDataDictionaryExtension::new(dictionary),
+        ))
+        .expect("extensions")
+    }
+
+    fn key_package(&self) -> Vec<u8> {
         KeyPackage::builder()
             .leaf_node_capabilities(Self::capabilities())
-            .leaf_node_extensions(
-                Extensions::single(Extension::AppDataDictionary(
-                    AppDataDictionaryExtension::new(dictionary),
-                ))
-                .expect("extensions"),
-            )
+            .leaf_node_extensions(Self::leaf_extensions(&LEAF_COMPONENTS))
             .build(SUITE, &self.provider, &self.signer, self.credential.clone())
             .expect("KeyPackage")
             .key_package()
@@ -334,6 +349,233 @@ impl Erin {
         emit(json!({"ev": "joined", "room": room, "epoch": group.epoch().as_u64(), "t": now_us()}));
         self.group = Some((room.to_owned(), group));
     }
+}
+
+/// A ComponentsList (mls-extensions-11 §5): `ComponentID component_ids<V>`.
+fn components_list(ids: &[u16]) -> Vec<u8> {
+    let mut list = vec![u8::try_from(2 * ids.len()).expect("short")];
+    for id in ids {
+        list.extend_from_slice(&id.to_be_bytes());
+    }
+    list
+}
+
+fn participant_list(pairs: &[(&str, u32)]) -> Vec<u8> {
+    encode_participant_list_data(&ParticipantListData {
+        participants: pairs
+            .iter()
+            .map(|(user, role)| UserRolePair {
+                user_uri: (*user).to_owned(),
+                role_index: *role,
+            })
+            .collect(),
+    })
+    .expect("participant list")
+}
+
+/// The room on mimihubd, made by erin, with alice in it (`HOST=1`), the
+/// way Haven's own lab client makes one (mimihubd/examples/mls_lab.rs
+/// `create`, `km_request`, `add`) but over the lane:
+///
+/// 1. `createRoom`: mimihubd makes the room, erin its admin, and answers
+///    the components its group starts with (roles_list, base room policy,
+///    operational policy).
+/// 2. erin makes the group: those components and a participant list
+///    naming her in the creator role, in an AppDataDictionary
+///    GroupContext extension; the group id is the room URI's bytes; the
+///    ratchet tree goes in the Welcome.
+/// 3. `keyMaterial`: erin's KeyMaterialRequest for alice (protocol-07
+///    §5.2), signed with her MLS key and naming the room. mimihubd checks
+///    that erin may add participants and forwards it to mimid's hub,
+///    which serves one of alice's KeyPackages (mimid asks no consent
+///    unless alice refused it; mimihubd asks none of a room's admin).
+/// 4. `update`: one Commit adding alice's client and, by an
+///    AppDataUpdate, alice to the participant list as a member
+///    (room-policy-04; protocol-07 §3), in a HandshakeBundle with the
+///    Welcome, a Full GroupInfo and the full ratchet tree: the room's
+///    first Commit seeds mimihubd's tracking of its tree, which its
+///    default `untracked_rooms = refuse` requires before it takes any.
+///
+/// mimihubd sends the Welcome to mimid's hub (it recorded which provider
+/// the KeyPackage came from), whose follower hands it to alice's agent.
+fn host(lane: &Lane, erin: &mut Erin) -> String {
+    let (status, answer) = lane.user_post("createRoom", json!({}));
+    assert_eq!(
+        status,
+        201,
+        "createRoom: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let created: CreatedRoom = serde_json::from_slice(&answer).expect("createRoom answer");
+    let room = created.room.clone();
+    let mut dictionary = AppDataDictionary::new();
+    for component in &created.components {
+        let _ = dictionary.insert(component.id, B64.decode(&component.data).expect("base64"));
+    }
+    let _ = dictionary.insert(
+        PARTICIPANT_LIST,
+        participant_list(&[(&erin.uri, created.creator_role)]),
+    );
+    // HAVEN-ONLY: the GroupContext's `app_components`. mls-extensions-11
+    // §5: "A GroupContext is invalid if its app_data_dictionary extension
+    // contains an entry for a component other than app_components and
+    // safe_aad that is not listed in app_components", and mimid's agent
+    // refuses to join such a group. mimihubd c1a0e33's createRoom answers
+    // roles_list, base room policy and operational policy without it, and
+    // its own lab client (mls_lab `create`) adds none, so a room made as
+    // Haven makes one cannot be joined by a mimid client (bead
+    // mimid-1wgh.46.27). erin lists every component the
+    // GroupContext holds, and her leaf lists them too, as §5 requires of
+    // every member's.
+    let mut held: Vec<u16> = dictionary.entries().map(|c| c.id()).collect();
+    held.sort_unstable();
+    let _ = dictionary.insert(APP_COMPONENTS, components_list(&held));
+    let mut leaf: Vec<u16> = LEAF_COMPONENTS.iter().chain(&held).copied().collect();
+    leaf.sort_unstable();
+    leaf.dedup();
+    let config = MlsGroupCreateConfig::builder()
+        .ciphersuite(SUITE)
+        .wire_format_policy(MIXED_PLAINTEXT_WIRE_FORMAT_POLICY)
+        .use_ratchet_tree_extension(true)
+        .capabilities(Erin::capabilities())
+        .with_leaf_node_extensions(Erin::leaf_extensions(&leaf))
+        .expect("leaf extensions")
+        .with_group_context_extensions(
+            Extensions::single(Extension::AppDataDictionary(
+                AppDataDictionaryExtension::new(dictionary),
+            ))
+            .expect("extensions"),
+        )
+        .build();
+    let mut group = MlsGroup::new_with_group_id(
+        &erin.provider,
+        &erin.signer,
+        &config,
+        GroupId::from_slice(room.as_bytes()),
+        erin.credential.clone(),
+    )
+    .expect("the group");
+
+    let mut request = KeyMaterialRequest::minimal(&erin.uri, &erin.peer).expect("request");
+    request.room_id = IdentifierUri(room.clone());
+    request.requester_signature_key = erin.credential.signature_key.clone();
+    request.requester_credential = erin.credential.credential.clone();
+    request.sign(&erin.signer).expect("sign");
+    let (status, answer) = lane.user_post(
+        "keyMaterial",
+        serde_json::to_value(KeyMaterialLaneRequest {
+            request: B64.encode(request.encode().expect("encode")),
+        })
+        .expect("JSON"),
+    );
+    assert_eq!(
+        status,
+        200,
+        "keyMaterial: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    let answer: KeyMaterialLaneAnswer = serde_json::from_slice(&answer).expect("keyMaterial");
+    let response = KeyMaterialResponse::decode(
+        &B64.decode(&answer.response).expect("base64"),
+        &[SUITE.into()],
+    )
+    .expect("KeyMaterialResponse");
+    let key_package = match response {
+        KeyMaterialResponse::Success { key_package, .. } => key_package,
+        KeyMaterialResponse::Clients { clients, .. } => clients
+            .into_iter()
+            .find(|c| c.status == KeyMaterialClientCode::Success)
+            .and_then(|c| c.key_package)
+            .expect("a client with a KeyPackage"),
+        other => panic!("no KeyPackage for alice: {other:?}"),
+    };
+    let key_package = KeyPackageIn::tls_deserialize_exact(&key_package[..])
+        .expect("KeyPackage")
+        .validate(erin.provider.crypto(), ProtocolVersion::Mls10)
+        .expect("alice's KeyPackage verifies");
+
+    let update = encode_participant_list_update(&ParticipantListUpdate {
+        added_participants: vec![UserRolePair {
+            user_uri: erin.peer.clone(),
+            role_index: MEMBER_ROLE,
+        }],
+        ..ParticipantListUpdate::default()
+    })
+    .expect("ParticipantListUpdate");
+    let list_after =
+        participant_list(&[(&erin.uri, created.creator_role), (&erin.peer, MEMBER_ROLE)]);
+    let mut stage = group
+        .commit_builder()
+        .propose_adds([key_package])
+        .add_proposals([Proposal::AppDataUpdate(Box::new(
+            AppDataUpdateProposal::update(PARTICIPANT_LIST, update),
+        ))])
+        .load_psks(erin.provider.storage())
+        .expect("PSKs");
+    let mut updater = stage.app_data_dictionary_updater();
+    updater.set(openmls::component::ComponentData::from_parts(
+        PARTICIPANT_LIST,
+        list_after.into(),
+    ));
+    stage.with_app_data_dictionary_updates(updater.changes());
+    let (commit, welcome, _) = stage
+        .build(
+            erin.provider.rand(),
+            erin.provider.crypto(),
+            &erin.signer,
+            |_| true,
+        )
+        .expect("the Commit")
+        .stage_commit(&erin.provider)
+        .expect("staged")
+        .into_contents();
+    let welcome = welcome.expect("an Add has a Welcome");
+    // The GroupInfo and tree after the Commit: the room's first Commit
+    // carries them whole, to seed the hub's tree.
+    group
+        .merge_pending_commit(&erin.provider)
+        .expect("merge the Commit");
+    let info: MlsMessageIn = group
+        .export_group_info(erin.provider.crypto(), &erin.signer, false)
+        .expect("GroupInfo")
+        .into();
+    let MlsMessageBodyIn::GroupInfo(info) = info.extract() else {
+        panic!("not a GroupInfo");
+    };
+    let tree = group
+        .export_ratchet_tree()
+        .tls_serialize_detached()
+        .expect("tree");
+    let bundle = HandshakeBundle::Commit {
+        proposal_or_commit: commit.tls_serialize_detached().expect("Commit"),
+        welcome: Some(welcome.tls_serialize_detached().expect("Welcome")),
+        group_info_option: GroupInfoOption {
+            representation: GroupInfoRepresentation::Full,
+            payload: info.tls_serialize_detached().expect("GroupInfo"),
+        },
+        // RatchetTreeOption `full` (protocol-07 §5.3).
+        ratchet_tree_option: [&[1u8][..], &tree].concat(),
+    }
+    .encode()
+    .expect("bundle");
+    let (status, answer) = lane.user_post(
+        "update",
+        serde_json::to_value(UpdateRequest {
+            room: room.clone(),
+            update: B64.encode(bundle),
+        })
+        .expect("JSON"),
+    );
+    let answer = String::from_utf8_lossy(&answer).into_owned();
+    assert!(
+        status == 200 && answer.contains("\"success\""),
+        "update: {status} {answer}"
+    );
+    emit(
+        json!({"ev": "hosted", "room": room, "epoch": group.epoch().as_u64(), "answer": answer, "t": now_us()}),
+    );
+    erin.group = Some((room.clone(), group));
+    room
 }
 
 type HmacSha256 = Hmac<Sha256>;
@@ -418,6 +660,9 @@ fn run() {
     emit(
         json!({"ev": "ready", "published": count, "consent": String::from_utf8_lossy(&answer), "t": now_us()}),
     );
+    if std::env::var("HOST").as_deref() == Ok("1") {
+        host(&lane, &mut erin);
+    }
 
     let mut after: i64 = 0;
     loop {
@@ -518,12 +763,14 @@ fn handle(
                 return;
             };
             let (answer, bytes) = reply(&content, &erin.peer, &erin.uri, &format!("pong {n}"));
-            if !franked {
-                emit(json!({"ev": "unfranked-ping", "t": now_us()}));
+            // Franked as the ping was: a mimid room requires frank_aad
+            // (its GroupContext names it); a room on mimihubd does not
+            // frank (Haven's DIV-9), and names no Safe AAD component.
+            if franked {
+                group
+                    .set_safe_aad(vec![frank_aad(&answer.salt, &bytes)])
+                    .expect("one Safe AAD item");
             }
-            group
-                .set_safe_aad(vec![frank_aad(&answer.salt, &bytes)])
-                .expect("one Safe AAD item");
             let out = group
                 .create_message(&erin.provider, &erin.signer, &bytes)
                 .expect("encrypt")
@@ -542,7 +789,7 @@ fn handle(
             emit(json!({
                 "ev": "ping", "n": n, "received_at": received_at,
                 "t_wait": t_wait, "t_fetched": t_fetched, "t_decrypted": t_decrypted,
-                "t_send": t_send, "t_sent": t_sent, "status": status,
+                "t_send": t_send, "t_sent": t_sent, "status": status, "franked": franked,
                 "answer": String::from_utf8_lossy(&body),
             }));
         }

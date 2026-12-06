@@ -183,31 +183,101 @@ Probe of Haven's public hub (IETF 127 table)
   ssh -i ~/.ssh/mimid-hackathon.pem -o BatchMode=yes $MIMID_HOST \
      SSL_CERT_FILE=/home/admin/interop/trust.pem /home/admin/interop/haven-probe
 
-Latency run (bead mimid-1wgh.46.23)
+Latency run (beads mimid-1wgh.46.23, mimid-1wgh.46.26)
   latency/run.sh, with HAVEN a checkout at the commit erin/Cargo.toml pins.
   Inside one namespace: mimihubd as haven.localhost ([::]:8443, its client
   lane on 127.0.0.1:8445 delivering by the provider event stream), mimid's
   server as mimid.localhost ([::]:8444, TLS), alice's mimid-agent with only
-  its front-end socket, and erin. The two providers trust one throwaway CA
-  and authenticate each other by client certificate. alice makes a room on
-  mimid's hub and invites erin; then N exchanges (default 200, after
-  WARMUP, default 20, left out), one at a time: alice sends `ping <i>`,
-  erin answers `pong <i>`. The table (OUT/latency.md, default
-  latency/out/) gives min, median, p95, max and mean per hop; latency.csv
-  has every exchange; the processes' logs are copied beside them.
+  its front-end socket (it trusts the throwaway CA by [server_tls] roots),
+  and erin, a Haven-side client on the lane. The two providers trust one
+  throwaway CA and authenticate each other by client certificate. HOST
+  says whose hub the room is on:
+  - HOST=mimid (the default): alice makes the room on mimid's hub and
+    invites erin.
+  - HOST=haven: erin makes the room on mimihubd (lane createRoom), fetches
+    alice's KeyPackage through both hubs (a signed KeyMaterialRequest on
+    the lane's keyMaterial; mimihubd forwards it to mimid's hub, which asks
+    no consent unless alice refused it), and commits the Add with the
+    participant-list AppDataUpdate, a Full GroupInfo and the full tree, so
+    mimihubd seeds its tree tracking from it. alice's agent joins from the
+    Welcome mimid's follower hands it.
+  Then N exchanges (default 200, after WARMUP, default 20, left out), one
+  at a time: alice sends `ping <i>`, erin answers `pong <i>`. The table
+  (OUT/latency.md, default latency/out/) gives min, median, p95, max and
+  mean per hop; latency.csv has every exchange; the processes' logs are
+  copied beside them.
     HAVEN=... ./latency/run.sh
+    HAVEN=... HOST=haven ./latency/run.sh
     HAVEN=... WORK_ROOT=/dev/shm ./latency/run.sh   # state on tmpfs: no fsync cost
   KEEP_WORK=1 keeps the run's state; MIMID_LOG and AGENT_LOG set RUST_LOG.
-  Requirements: as above, and python3 (erin's TREE_CMD).
+  run.sh tears the run down however it ends: the orchestrator is init of
+  its own PID namespace, and a SIGINT or SIGTERM to run.sh kills it; a
+  SIGKILL to run.sh still kills every process but leaves WORK behind.
+  mimihubd lets a lane user make 600 requests a minute and erin makes one
+  per exchange, so a run that fast gets 429s past about 590 exchanges.
+  Requirements: cargo, openssl, unshare with unprivileged user namespaces,
+  setpriv (util-linux), python3 (erin's TREE_CMD).
+
+  2026-12-06, mimid 54d646cd (TCP_NODELAY everywhere, one fanout worker
+  per domain, no socat), Haven c1a0e33, N=200, release, on a loaded
+  18-core box (load 5 to 13: the ext4 rows are noisy). Median (p95), ms;
+  the full tables are in bead mimid-1wgh.46.26:
+
+  Room on mimid's hub              ext4            tmpfs
+  F1   send -> hub accepted         7.9 (12.4)      2.3 (4.0)
+  F2   hub -> mimihubd notify 201  31.8 (59.6)      1.1 (1.6)
+  F3+F4+F5 erin wakes, fetches,     1.7             1.1
+       decrypts
+  FWD  send -> erin has it         41.4 (73.5)      4.6 (6.9)
+  R2   erin's lane submit -> hub    7.7 (10.7)      3.4 (4.2)
+  R3   hub -> local fanout done     9.4 (16.9)      0.9 (1.9)
+  R4   -> pong in alice's mirror    2.5 (5.0)       4.6 (7.3)
+  BACK erin sends -> pong          19.6 (29.3)      9.0 (12.4)
+  RTT                              61.3 (102.2)    14.1 (18.9)
+
+  Room on mimihubd                 ext4            tmpfs
+  F1   send -> mimihubd answered   26.3 (32.3)      2.5 (4.9)
+       mimid's relay
+  F1'' that relay call (mimid)     23 (29)          1 (1)
+  F3+F4+F5 erin wakes, fetches,     1.7             1.2
+       decrypts
+  FWD  send -> erin has it         28.2 (34.3)      3.7 (6.6)
+  R2'  erin's lane submit          19.1 (24.6)      1.1 (1.8)
+  R3   erin's submit -> mimid's    28.8 (42.0)      3.9 (5.2)
+       follower has the reply
+  R4   -> pong in alice's mirror    7.3 (21.1)      4.1 (13.4)
+  BACK erin sends -> pong          35.6 (57.1)      7.8 (19.0)
+  RTT                              64.8 (87.0)     11.7 (26.2)
+
+  On disk both directions are bound by fsync in the hub that holds the
+  room and in mimihubd's notify (F2, F1'', R2', R3). On tmpfs the round
+  trip is 12 to 14 ms, spread across the agent (sending and taking a
+  message, 2 to 5 ms each way), the hop between the hubs (1 to 4 ms) and
+  erin (1 to 2 ms). mimid-1wgh.46.23 measured 90 ms on ext4 and 53 ms on
+  tmpfs in the first direction, before Nagle was turned off (it held the
+  second of two back-to-back frames to the agent about 40 ms; bead
+  mimid-6z9i) and before the hub had a fanout worker per domain (alice's
+  own delivery waited behind the notify to Haven).
+
   Accommodations, none of which changes mimid:
-  - HAVEN-ONLY (erin/src/main.rs): mimihubd queues a Welcome for its user
-    without the FanoutMessage's RatchetTreeOption, and mimid's Welcome has
-    no ratchet_tree extension, so erin reads the tree that FanoutMessage
-    carried from mimid's hub store (bead mimid-1wgh.46.24).
+  - HAVEN-ONLY (erin/src/main.rs join): mimihubd queues a Welcome for its
+    user without the FanoutMessage's RatchetTreeOption, and mimid's
+    Welcome has no ratchet_tree extension, so erin reads the tree that
+    FanoutMessage carried from mimid's hub store (bead mimid-1wgh.46.24).
   - mimihubd cannot read a franked SubmitMessageResponse (its DIV-9), so
-    erin's lane submitMessage answers 502 although mimid's hub accepted
-    the reply and delivers it (bead mimid-1wgh.46.25). The table counts
-    the statuses; the run does not depend on them.
+    in a room on mimid's hub erin's lane submitMessage answers 502
+    although mimid's hub accepted the reply and delivers it (bead
+    mimid-1wgh.46.25). The table counts the statuses; the run does not
+    depend on them. A room on mimihubd does not frank, and answers 200.
+  - HAVEN-ONLY (erin/src/main.rs host): mimihubd's createRoom answers the
+    room's components without app_components, and a GroupContext that
+    holds state for a component its app_components does not list is
+    invalid (mls-extensions-11 §5), so mimid's agent refuses the Welcome.
+    erin adds app_components listing them all, in the GroupContext and in
+    her leaf (bead mimid-1wgh.46.27).
+  - Not an open-join room: Haven refuses a roles_list whose role 0 holds
+    canOpenJoin (bead mimid-1wgh.46.21, havenmessenger/interop#24), so
+    erin invites alice by KeyPackage.
 
 The driver covers every PeerClient call Haven's directory offers: directory,
 keyMaterial, submitMessage, update (one change; Add beside the change; two

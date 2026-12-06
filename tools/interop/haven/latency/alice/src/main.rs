@@ -3,9 +3,12 @@
 //! (haven.localhost), mimid's server (mimid.localhost), alice's
 //! mimid-agent and erin (../erin, a Haven-side client on mimihubd's client
 //! lane), and reads every line each of them writes as it is written. It
-//! drives alice through the agent's front-end socket: a room hosted on
-//! mimid's hub with erin in it, then `ping <i>` messages, each answered by
-//! erin with `pong <i>`, one exchange at a time.
+//! drives alice through the agent's front-end socket: a room with both in
+//! it, then `ping <i>` messages, each answered by erin with `pong <i>`,
+//! one exchange at a time. HOST says whose hub the room is on: `mimid`
+//! (the default: alice makes it on mimid's hub and invites erin) or
+//! `haven` (erin makes it on mimihubd and invites alice, whose agent
+//! joins it through mimid's follower).
 //!
 //! One clock: every timestamp is the wall clock (`CLOCK_REALTIME`) in
 //! microseconds since the Unix epoch, on this one machine. mimid's JSON
@@ -16,7 +19,8 @@
 //!
 //! Environment: WORK (certificates in WORK/certs, written by run.sh; the
 //! run's state goes under WORK), HUBD, MIMID, AGENT, ERIN (the four
-//! binaries), N (measured exchanges, default 200), WARMUP (discarded
+//! binaries), HOST (`mimid` or `haven`, as above), N (measured exchanges,
+//! default 200), WARMUP (discarded
 //! exchanges first, default 20), OUT (where the per-exchange table and the
 //! logs are copied, default WORK/out), MIMID_LOG and AGENT_LOG (RUST_LOG
 //! for the server and the agent; the server's default turns on the two
@@ -24,8 +28,10 @@
 //! completed`).
 //!
 //! Exchanges are run one at a time, and each waits until everything it
-//! set off is done (erin has the echo of her own reply, and the hub has
-//! logged its four deliveries) before the next starts, so every line
+//! set off is done before the next starts (on mimid's hub: erin has the
+//! echo of her own reply, and the hub has logged its four deliveries; on
+//! mimihubd: erin has answered, and mimid's follower has taken both of
+//! mimihubd's notifies, alice's own message and the reply), so every line
 //! between two starts belongs to one exchange. What is measured is a
 //! message's latency on an idle path, not throughput.
 //!
@@ -37,7 +43,10 @@
 //!   the expected shape is counted, reported and left out of the table.
 //! - mimihubd's lines are stamped on arrival here, so a hop ending at one
 //!   includes the pipe (tens of microseconds).
-//! - `F2'` is mimid's own `elapsed_ms`, whole milliseconds.
+//! - `F2'` and `F1''` are mimid's own `elapsed_ms`, whole milliseconds.
+//! - On mimihubd the hop into it ends at its activity line, written once
+//!   it has answered; it queues erin's event before it answers, so `F3`
+//!   there can be negative.
 
 #![forbid(unsafe_code)]
 
@@ -48,7 +57,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mimid_agent_store::api::StoreApi;
-use mimid_agent_store::record::MessageExpiry;
+use mimid_agent_store::record::{MessageExpiry, RoomStatus};
 use mimid_frontend_client::{Client, Config};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -289,6 +298,15 @@ struct Exchange {
     reply_received_at_ms: u128,
     /// The HTTP status of erin's lane submitMessage.
     lane_status: u64,
+    /// HOST=haven: mimihubd's activity line for mimid's relay of alice's
+    /// message (`/mimi/pl/submitMessage`, 200), stamped on arrival here.
+    haven_accepted: u128,
+    /// HOST=haven: mimid's `elapsed_ms` for that relay call.
+    relay_ms: u128,
+    /// HOST=haven: mimid's follower logs `fanout_accepted` for mimihubd's
+    /// notify of alice's own message, and of erin's reply.
+    echo_accepted: u128,
+    reply_accepted: u128,
     /// Lines of the exchange not of the expected shape.
     anomalies: Vec<String>,
 }
@@ -309,6 +327,11 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(20);
+    let haven_hosts = match std::env::var("HOST").as_deref() {
+        Ok("haven") => true,
+        Ok("mimid") | Err(_) => false,
+        Ok(other) => panic!("HOST={other}: mimid or haven"),
+    };
     let c = |f: &str| certs.join(f).display().to_string();
     let (tx, rx) = mpsc::unbounded_channel();
     let mut lines = Lines {
@@ -515,7 +538,17 @@ enabled = true
         ("ALICE", ALICE.to_owned()),
         ("TREE_CMD", tree_cmd),
         ("KEY_PACKAGES", "4".to_owned()),
+        ("HOST", if haven_hosts { "1" } else { "0" }.to_owned()),
     ];
+    if haven_hosts {
+        // erin fetches alice's KeyPackage as soon as she starts: the
+        // agent has to have uploaded one.
+        lines
+            .until(0, "alice's KeyPackage on mimid's hub", |l| {
+                json(l).is_some_and(|j| j.event() == "key_package_uploaded")
+            })
+            .await;
+    }
     let _erin = spawn("erin", &erin_bin, &["run"], &erin_env, &logs, &tx);
     lines
         .until(0, "erin ready", |l| {
@@ -523,7 +556,6 @@ enabled = true
         })
         .await;
 
-    // --- the room: alice's, on mimid's hub, with erin invited.
     let token = std::fs::read(state.join("agent-token")).expect("agent token");
     let client = Client::connect(
         Config::new(
@@ -536,20 +568,60 @@ enabled = true
     )
     .await
     .expect("front-end socket");
-    let room = client
-        .create_room(client.new_key(), "latency", &[ERIN.to_owned()])
-        .await
-        .expect("create_room");
-    eprintln!("room {} created", room.uri);
-    let joined = lines
-        .until(0, "erin's join", |l| {
-            erin_json(l).is_some_and(|v| v["ev"] == "joined")
-        })
-        .await;
-    eprintln!("erin joined: {}", lines.seen[joined].text);
+    let mut ticks = client.subscribe();
+    let room_key = if haven_hosts {
+        // --- the room: erin's, on mimihubd, with alice invited; the
+        // agent joins it from the Welcome mimid's follower hands it.
+        let hosted = lines
+            .until(0, "erin's room", |l| {
+                erin_json(l).is_some_and(|v| v["ev"] == "hosted")
+            })
+            .await;
+        eprintln!("erin hosted: {}", lines.seen[hosted].text);
+        let uri = erin_json(&lines.seen[hosted]).expect("JSON")["room"]
+            .as_str()
+            .expect("room")
+            .to_owned();
+        loop {
+            let found = client
+                .state()
+                .rooms
+                .values()
+                .find(|r| r.uri == uri && r.status == RoomStatus::Active)
+                .map(|r| r.key.clone());
+            if let Some(key) = found {
+                eprintln!("alice joined {uri}");
+                break key;
+            }
+            match tokio::time::timeout(STUCK, ticks.recv()).await {
+                Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(e)) => panic!("the mirror's feed closed: {e}"),
+                Err(_) => {
+                    lines.drain();
+                    for line in lines.seen.iter().rev().take(60).rev() {
+                        eprintln!("{} {} {}", line.at, line.src, line.text);
+                    }
+                    panic!("alice's agent did not join {uri} in {STUCK:?}");
+                }
+            }
+        }
+    } else {
+        // --- the room: alice's, on mimid's hub, with erin invited.
+        let room = client
+            .create_room(client.new_key(), "latency", &[ERIN.to_owned()])
+            .await
+            .expect("create_room");
+        eprintln!("room {} created", room.uri);
+        let joined = lines
+            .until(0, "erin's join", |l| {
+                erin_json(l).is_some_and(|v| v["ev"] == "joined")
+            })
+            .await;
+        eprintln!("erin joined: {}", lines.seen[joined].text);
+        room.key
+    };
 
     // --- the exchanges.
-    let mut ticks = client.subscribe();
     let mut exchanges = Vec::new();
     for i in 0..warmup + n {
         lines.drain();
@@ -560,7 +632,7 @@ enabled = true
         client
             .send_with(
                 client.new_key(),
-                &room.key,
+                &room_key,
                 &text,
                 &[],
                 MessageExpiry::default(),
@@ -590,31 +662,55 @@ enabled = true
                 }
             }
         };
-        // Quiet before the next: erin has the echo of her own reply
-        // (mimid's hub fans every message out to every member's
-        // provider, the sender's too), so the hub's queue to Haven is
-        // empty and nothing of this exchange overlaps the next.
-        lines
-            .until(start, "erin's echo", |l| {
-                erin_json(l).is_some_and(|v| v["ev"] == "own" || v["ev"] == "undecrypted")
-            })
-            .await;
-        // ...and mimid's hub has logged all four deliveries of the
-        // exchange done: each message to Haven and to its own provider
-        // (alice's agent gets her own message back too).
-        let (mut to_haven, mut local) = (0, 0);
-        lines
-            .until(start, "the exchange's four fanout deliveries", |l| {
-                if let Some(j) = json(l).filter(|j| j.message() == "fanout delivered") {
-                    match j.field("domain").and_then(Value::as_str) {
-                        Some(HAVEN) => to_haven += 1,
-                        Some(MIMID) => local += 1,
-                        _ => {}
+        if haven_hosts {
+            // Quiet before the next: erin has logged her answer (her
+            // lane call returned), and mimid's follower has taken both
+            // of mimihubd's notifies of the exchange, alice's own message
+            // and the reply, so mimihubd's queue to mimid is empty.
+            // mimihubd sends erin no echo of her own message (fanout.rs
+            // skips the sender's local queue).
+            lines
+                .until(start, "erin's answer", |l| {
+                    erin_json(l)
+                        .is_some_and(|v| v["ev"] == "ping" && v["n"] == i.to_string().as_str())
+                })
+                .await;
+            let mut notifies = 0;
+            lines
+                .until(start, "mimihubd's two notifies", |l| {
+                    if json(l).is_some_and(|j| j.event() == "fanout_accepted") {
+                        notifies += 1;
                     }
-                }
-                to_haven >= 2 && local >= 2
-            })
-            .await;
+                    notifies >= 2
+                })
+                .await;
+        } else {
+            // Quiet before the next: erin has the echo of her own reply
+            // (mimid's hub fans every message out to every member's
+            // provider, the sender's too), so the hub's queue to Haven is
+            // empty and nothing of this exchange overlaps the next.
+            lines
+                .until(start, "erin's echo", |l| {
+                    erin_json(l).is_some_and(|v| v["ev"] == "own" || v["ev"] == "undecrypted")
+                })
+                .await;
+            // ...and mimid's hub has logged all four deliveries of the
+            // exchange done: each message to Haven and to its own provider
+            // (alice's agent gets her own message back too).
+            let (mut to_haven, mut local) = (0, 0);
+            lines
+                .until(start, "the exchange's four fanout deliveries", |l| {
+                    if let Some(j) = json(l).filter(|j| j.message() == "fanout delivered") {
+                        match j.field("domain").and_then(Value::as_str) {
+                            Some(HAVEN) => to_haven += 1,
+                            Some(MIMID) => local += 1,
+                            _ => {}
+                        }
+                    }
+                    to_haven >= 2 && local >= 2
+                })
+                .await;
+        }
         lines.drain();
         let mut exchange = Exchange {
             t0,
@@ -623,13 +719,22 @@ enabled = true
             reply_received_at_ms: u128::from(received_at),
             ..Exchange::default()
         };
-        read_exchange(&lines.seen[start..], i, &mut exchange);
+        if haven_hosts {
+            read_haven_exchange(&lines.seen[start..], i, &mut exchange);
+        } else {
+            read_exchange(&lines.seen[start..], i, &mut exchange);
+        }
         exchanges.push(exchange);
         if (i + 1) % 50 == 0 {
             eprintln!("{} exchanges", i + 1);
         }
     }
-    report(&exchanges[warmup..], &out);
+    let (hops, title) = if haven_hosts {
+        (HAVEN_HOPS, "Room on mimihubd (erin's), alice on mimid")
+    } else {
+        (HOPS, "Room on mimid's hub (alice's), erin on mimihubd")
+    };
+    report(&exchanges[warmup..], hops, title, &out);
     for name in ["haven", "mimid", "agent", "erin"] {
         let _ = std::fs::copy(
             logs.join(format!("{name}.log")),
@@ -703,6 +808,71 @@ fn read_exchange(lines: &[Line], i: usize, x: &mut Exchange) {
     }
 }
 
+/// Fills `x` from the lines of exchange `i` in a room on mimihubd.
+fn read_haven_exchange(lines: &[Line], i: usize, x: &mut Exchange) {
+    let mut haven_accepted = Vec::new();
+    let mut notifies = Vec::new();
+    for line in lines {
+        if let Some(j) = json(line) {
+            if line.src != "mimid" {
+                continue;
+            }
+            if j.event() == "fanout_accepted" {
+                notifies.push(j.at);
+            } else if j.message() == "peer call completed"
+                && j.span_field("peer_call", "endpoint")
+                    .and_then(Value::as_str)
+                    == Some("submitMessage")
+                && x.relay_ms == 0
+                && let Some(ms) = j.field("elapsed_ms").and_then(Value::as_u64)
+            {
+                x.relay_ms = u128::from(ms);
+            }
+        } else if line.src == "haven"
+            && line
+                .text
+                .starts_with("[mimi-activity] method=POST route=/mimi/pl/submitMessage/")
+        {
+            if line.text.ends_with("status=200") {
+                haven_accepted.push(line.at);
+            } else {
+                x.anomalies.push(format!("mimihubd: {}", line.text));
+            }
+        } else if let Some(v) = erin_json(line)
+            && v["ev"] == "ping"
+            && v["n"].as_str() == Some(&i.to_string())
+        {
+            let t = |k: &str| v[k].as_u64().map_or(0, u128::from);
+            x.erin_woken = t("t_wait");
+            x.erin_fetched = t("t_fetched");
+            x.erin_decrypted = t("t_decrypted");
+            x.erin_send = t("t_send");
+            x.erin_sent = t("t_sent");
+            x.lane_status = v["status"].as_u64().unwrap_or(0);
+        }
+    }
+    if haven_accepted.len() != 1 {
+        x.anomalies.push(format!(
+            "mimihubd submitMessage: {} lines, 1 expected",
+            haven_accepted.len()
+        ));
+    }
+    // mimihubd's queue to mimid for the room is FIFO, one head at a time
+    // (outbox.rs): alice's own message comes back first, then the reply.
+    if notifies.len() != 2 {
+        x.anomalies.push(format!(
+            "fanout_accepted: {} lines, 2 expected",
+            notifies.len()
+        ));
+    }
+    x.haven_accepted = haven_accepted.first().copied().unwrap_or(0);
+    x.echo_accepted = notifies.first().copied().unwrap_or(0);
+    x.reply_accepted = notifies.get(1).copied().unwrap_or(0);
+    if x.erin_decrypted == 0 {
+        x.anomalies.push("no line from erin for it".to_owned());
+    }
+}
+
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
@@ -715,8 +885,85 @@ fn span(from: u128, to: u128) -> Option<f64> {
     (from != 0 && to != 0 && to >= from).then(|| (to - from) as f64)
 }
 
+/// Microseconds `to - from`, negative when `to` came first; `None` if
+/// either is missing.
+fn signed_span(from: u128, to: u128) -> Option<f64> {
+    (from != 0 && to != 0).then_some(to as f64 - from as f64)
+}
+
 /// The rows of the report: a name, what it measures, and how.
 type Hop = (&'static str, &'static str, fn(&Exchange) -> Option<f64>);
+
+/// The hops of a room on mimihubd, named as in [`HOPS`] where they
+/// measure the same stretch.
+const HAVEN_HOPS: &[Hop] = &[
+    (
+        "F1",
+        "alice's agent sends -> mimihubd answered mimid's relay of it (front-end call, encrypt, live stream, mimid's follower relays over HTTPS+mTLS, mimihubd checks, writes, queues) [log, stamped on read]",
+        |x| span(x.t0, x.haven_accepted),
+    ),
+    (
+        "F1'",
+        "alice's agent sends -> send returns to the front end (mimihubd's answer back at the agent)",
+        |x| span(x.t0, x.send_returned),
+    ),
+    (
+        "F1''",
+        "mimid's relay of it to mimihubd, request to response (peer call elapsed_ms, ms resolution)",
+        |x| (x.relay_ms > 0).then(|| (x.relay_ms * 1000) as f64),
+    ),
+    (
+        "F3",
+        "mimihubd answered the relay -> erin's events/wait answered (signed: mimihubd queues the event before it answers)",
+        |x| signed_span(x.haven_accepted, x.erin_woken),
+    ),
+    ("F4", "erin's events/fetch round trip", |x| {
+        span(x.erin_woken, x.erin_fetched)
+    }),
+    (
+        "F5",
+        "erin decrypts (OpenMLS process_message, content decode)",
+        |x| span(x.erin_fetched, x.erin_decrypted),
+    ),
+    (
+        "FWD",
+        "forward total: alice's agent sends -> erin has it decrypted",
+        |x| span(x.t0, x.erin_decrypted),
+    ),
+    (
+        "E",
+        "mimihubd answered the relay -> mimid's follower took mimihubd's notify of alice's own message (off the path) [log]",
+        |x| span(x.haven_accepted, x.echo_accepted),
+    ),
+    ("R1", "erin builds and encrypts the reply", |x| {
+        span(x.erin_decrypted, x.erin_send)
+    }),
+    (
+        "R2'",
+        "erin's lane submitMessage round trip (mimihubd checks, writes, queues; no relay)",
+        |x| span(x.erin_send, x.erin_sent),
+    ),
+    (
+        "R3",
+        "erin's lane submitMessage -> mimid's follower took mimihubd's notify of the reply (mimihubd's outbox, HTTPS+mTLS, mimid's follower stores) [log]",
+        |x| span(x.erin_send, x.reply_accepted),
+    ),
+    (
+        "R4",
+        "mimid's follower took the reply -> pong in alice's front-end mirror (live stream, agent decrypts, stores, feed)",
+        |x| span(x.reply_accepted, x.t_end),
+    ),
+    (
+        "BACK",
+        "reply total: erin sends -> pong in alice's front end",
+        |x| span(x.erin_send, x.t_end),
+    ),
+    (
+        "RTT",
+        "round trip: alice sends -> pong in alice's front end",
+        |x| span(x.t0, x.t_end),
+    ),
+];
 
 const HOPS: &[Hop] = &[
     (
@@ -803,25 +1050,25 @@ fn quantile(sorted: &[f64], q: f64) -> f64 {
     sorted[rank - 1]
 }
 
-fn report(exchanges: &[Exchange], out: &Path) {
+fn report(exchanges: &[Exchange], hops: &[Hop], title: &str, out: &Path) {
     let clean: Vec<&Exchange> = exchanges
         .iter()
         .filter(|x| x.anomalies.is_empty())
         .collect();
     let mut table = format!(
-        "{} exchanges measured, {} of the expected shape; times in ms\n\n| hop | min | median | p95 | max | mean | what |\n|---|---|---|---|---|---|---|\n",
+        "{title}: {} exchanges measured, {} of the expected shape; times in ms\n\n| hop | min | median | p95 | max | mean | what |\n|---|---|---|---|---|---|---|\n",
         exchanges.len(),
         clean.len()
     );
     let mut csv = String::from("i");
-    for (name, _, _) in HOPS {
+    for (name, _, _) in hops {
         csv.push_str(&format!(",{name}_us"));
     }
     csv.push_str(",t0_us,reply_received_at_ms,lane_status\n");
     let mut statuses: BTreeMap<u64, usize> = BTreeMap::new();
     for (k, x) in exchanges.iter().enumerate() {
         csv.push_str(&k.to_string());
-        for (_, _, f) in HOPS {
+        for (_, _, f) in hops {
             csv.push_str(&format!(
                 ",{}",
                 f(x).map_or(String::new(), |v| format!("{v:.0}"))
@@ -835,7 +1082,7 @@ fn report(exchanges: &[Exchange], out: &Path) {
     }
     let statuses =
         format!("\nerin's lane submitMessage answered (HTTP status: exchanges): {statuses:?}\n");
-    for (name, what, f) in HOPS {
+    for (name, what, f) in hops {
         let mut values: Vec<f64> = clean.iter().filter_map(|x| f(x)).collect();
         if values.is_empty() {
             table.push_str(&format!("| {name} | - | - | - | - | - | {what} |\n"));
