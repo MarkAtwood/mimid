@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.352",
+  "title": "SafeAAD: zero-length authenticated_data in a safe_aad group is read as a SafeAAD with no items, and logged (supersedes mimid-1wgh.71)",
+  "description": "Bead mimid-orjg. Mark 2026-12-06: 'be lenient but log it'. Supersedes decision mimid-1wgh.71 (strict, chosen unattended 2026-11-19).\n\nmls-extensions-11 §4.9 and §5 say that when the GroupContext lists safe_aad the whole authenticated_data is a SafeAAD struct, and that no items is the zero-length vector, encoded 0x00. They do not say what a receiver does with a zero-length authenticated_data. Stacks without mls-extensions (mls-rs by default) send exactly that.\n\nCompeting readings: (A) strict: zero bytes is not a SafeAAD, refuse (one encoding per value; .71). (B) lenient: read zero bytes as a SafeAAD with no items.\n\nChosen: B. Receiving, mimid accepts a zero-length authenticated_data in a safe_aad group as a SafeAAD with no items, and logs it as a rate-limited WARN naming the sender and room (a mimid_telemetry refusal-style event, so it is counted), so the non-canonical sender is visible. Sending, mimid still always sends 0x00. Any other malformed SafeAAD is still refused. Why: an MLS stack without SafeAAD can then commit in a MIMI room, costing nothing in security (authenticated_data is signed either way); the log keeps the deviation visible, and the WG question in mimid-orjg's notes now reports that we implement Option 2's reading. INVENTED, NOT FROM SPEC only in the sense that the spec is silent; the code cites this decision.",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T09:58:33.897207635Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T09:58:34.160395073Z",
+  "closed_at": "2026-12-06T09:58:34.160395073Z",
+  "close_reason": "Decided by Mark 2026-12-06",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.352",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T09:58:33.958012508Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
