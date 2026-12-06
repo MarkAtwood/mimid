@@ -56,6 +56,8 @@
 //! | `remove <#channel> <nick> [<reason>]` | as `KICK`: takes the user off the room's participant list and all their devices out, in one Commit (room-policy-04 §8.1.2 `canRemoveParticipant`; decision mimid-1wgh.182) | no |
 //! | `kick <#channel> <nick> [<reason>]` | the MIMI kick: the user's devices leave and they stay a participant (`Store::kick`, room-policy-04 §8.1.2 `canKick`) | no |
 //! | `report <#channel> <msgid>... [<reason>]` | reports messages to the room's hub as abusive | no |
+//! | `leave <room>` | leaves the room: off its participant list, with every device (`Store::leave`); refused in a fixed-membership room, citing room-policy-04 §5 and naming `unplug` ([`leave`]; bead mimid-1wgh.138.2) | yes |
+//! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
 //! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
@@ -84,6 +86,7 @@
 
 pub mod catalogue;
 pub mod identity;
+pub mod leave;
 pub mod msgid;
 
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
@@ -186,6 +189,13 @@ pub const HELP: &[&str] = &[
     "                a transfer rather than a link; local to this host",
     "  link #channel <msgid> [<n>]  a link to attachment <n> (default 1) of a",
     "                message, to open in a browser; it expires",
+    "  leave <room>  stop being a participant: you and every device of yours",
+    "                leave, and the others see a Commit that removes you; only a",
+    "                new invite brings you back; refused in a one-to-one room",
+    "  unplug <room>  take every device of yours out of the room and stay a",
+    "                participant; the others see a Commit that removes your",
+    "                devices; the one way out of a one-to-one room, named by",
+    "                the other user; nothing brings your devices back yet",
     "  msgid <id>    the message a msgid your client shows, or a message ID",
     "                (64 hex digits) from a trace, names: both ids, its room,",
     "                sender and when the hub accepted it; a message expired or",
@@ -229,6 +239,8 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "join",
         "forget-room",
         "access",
+        "leave",
+        "unplug",
         "msgid",
     ];
     let mut lines = Vec::new();
@@ -458,6 +470,12 @@ pub enum Command<'a> {
         /// `open` true, `invite` false.
         open_join: Option<bool>,
     },
+    /// `leave <room>`: off the participant list ([`leave`]; bead
+    /// mimid-1wgh.138.2). The room as typed.
+    Leave(&'a str),
+    /// `unplug <room>`: every device out, still a participant ([`leave`];
+    /// room-policy-04 §5). The room as typed.
+    Unplug(&'a str),
     /// `msgid <id>`: the message a msgid or a message ID names ([`msgid`];
     /// bead mimid-1wgh.138.3). The id as typed.
     Msgid(&'a str),
@@ -652,6 +670,12 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             None => Command::Usage(ACCESS_USAGE.to_owned()),
         },
         ("access", None) => Command::Usage(ACCESS_USAGE.to_owned()),
+        // Bead mimid-1wgh.138.2.
+        ("leave", Some(room)) if words.next().is_none() => Command::Leave(room),
+        ("unplug", Some(room)) if words.next().is_none() => Command::Unplug(room),
+        ("leave" | "unplug", _) => {
+            Command::Usage(leave::usage(&command, dialect.room, dialect.user))
+        }
         ("msgid", Some(id)) => Command::Msgid(id),
         ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
         _ => Command::Unknown(command),
@@ -987,6 +1011,8 @@ pub async fn run<'a, C: Caller + Send>(
             discoverable,
             open_join,
         } => catalogue::access(caller, room, discoverable, open_join).await,
+        Command::Leave(room) => leave::leave(caller, room).await,
+        Command::Unplug(room) => leave::unplug(caller, room).await,
         Command::Msgid(id) => msgid::msgid(caller, id),
         Command::Usage(line) => caller.say(&line),
         Command::Unknown(command) => caller.say(&format!("unknown command {command:?}; try help")),

@@ -1498,7 +1498,8 @@ From docs/irc-lessons.md "Must do":
   help`. The parser and the handlers of the commands both front ends
   take live there; IRC keeps the rest. The
   `join <number>`, `create <name>` and `leave #c` that this bullet listed
-  before §7 were not built as listed, since §7 gave each to an IRC verb:
+  before §7 were not built as listed then, since §7 gave each to an IRC
+  verb (`leave` came later, beside `unplug`, below):
   JOIN of an unknown name hosts the room and PART leaves it (§7.1), and
   JOIN of `#<channel>` or `&invite-<number>` accepts an invite (§7.5,
   §7.13). The room catalogue added `join <room>`, of a room the user is
@@ -1510,6 +1511,16 @@ From docs/irc-lessons.md "Must do":
   is the MIMI kick, which takes their clients out and leaves them a
   participant: KICK became a removal, so the kick needed a route of its
   own (decision mimid-1wgh.182). `MODE #c +b` bans (The mapping, above).
+  `leave <room>` and `unplug <room>` (bead mimid-1wgh.138.2) are
+  room-policy-04 §5's two ways out, which PART cannot tell apart:
+  `leave` takes the user off the participant list with every device, as
+  PART of a channel does, and is refused in a fixed-membership room,
+  naming §5 and `unplug`; `unplug` takes every device of the user out of
+  the group and leaves the user a participant (§8.1.2
+  `canRemoveOwnClient`, `Store::remove_own_clients`), the one way out
+  of a one-to-one room, which is named by its other user's nick since it
+  has no channel. Each answer says what the other members see, a Commit
+  in both cases. The system Chat takes both.
   Every command reaches the service three ways, all one handler: `/msg
   *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
   ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
@@ -2462,6 +2473,18 @@ Added on 2026-11-20:
       channel answers with a NOTICE naming it, and JMAP's `Chat/set`
       destroy of a fixed Chat that is not direct, or an update taking
       the owner out of its members, is `forbidden`.
+      `Agent::remove_own_clients` and `Store::remove_own_clients` are
+      §5's way out (bead mimid-1wgh.138.2): a Remove of each of the
+      user's clients, as a leave sends them without the participant-list
+      update, committed by another user's client; refused when no such
+      client is in the group. From the hub's acceptance the room's
+      record of the user's acceptance is withdrawn (decision
+      mimid-1wgh.63 item 6), so no sync brings it back; nor does
+      `Agent::join_open`, which refuses a participant with no client in
+      the group as after a kick, and whether anything should is bead
+      mimid-1wgh.138.17. The service's
+      `unplug` and `leave` (§4, Commands in v1) are the front ends'
+      words for the two.
       `Room::direct` is set from the policy when a room is first seen
       (`Agent::is_direct`), no longer from a name and a count;
       `Store::set_direct` is gone. `Store::direct_room` finds the active

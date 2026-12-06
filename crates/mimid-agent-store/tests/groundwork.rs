@@ -1770,6 +1770,92 @@ async fn a_one_to_one_room_cannot_be_left() {
     );
 }
 
+/// Oracle: room-policy-04 §5, "a user can remove all its clients from
+/// the associated MLS group", and §8.1.2 `canRemoveOwnClient`, "without
+/// changing the Participant list" (bead mimid-1wgh.138.2), in an ordinary
+/// room and in a one-to-one room, which §5 lets no one leave: the hub
+/// accepts both, alice's agent commits them, bob is still in the
+/// participant list alice reads from her group, his record is left, and
+/// the syncs after it do not bring the room back.
+#[tokio::test]
+async fn removing_all_ones_clients_keeps_one_a_participant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut alice, bob, room, key, changes) = alice_and_bob(dir.path()).await;
+    let (direct, _) = bob.open_direct(bob.new_key(), ALICE).await.unwrap();
+    let mut watch = changes.watch_agent(&alice);
+    loop {
+        let progressed = !alice.poll().await.unwrap().is_empty();
+        if let Some(number) = alice.invites().first().map(|i| i.number) {
+            alice.join(number).unwrap();
+            break;
+        }
+        if !progressed {
+            watch.next("bob's invite to reach alice").await;
+        }
+    }
+    bob.sync().await.unwrap();
+
+    for (uri, key) in [(room, key), (direct.uri, direct.key)] {
+        let seq = bob.last_seq();
+        assert_eq!(
+            bob.remove_own_clients(&key).await.unwrap(),
+            mimid_agent_store::action::Outcome::Accepted
+        );
+        assert_eq!(
+            bob.state().rooms[&key].status,
+            mimid_agent_store::record::RoomStatus::Leaving
+        );
+        bob.save().await.unwrap();
+        assert!(
+            bob.changes_since(seq)
+                .unwrap()
+                .iter()
+                .any(|(_, c)| matches!(c, mimid_agent_store::Change::RoomLeft(k) if *k == key)),
+            "RoomLeft"
+        );
+        // alice's agent, the one client of another user, commits it.
+        let mut watch = changes.watch_agent(&alice);
+        loop {
+            let events = alice.poll().await.unwrap();
+            if events.iter().any(|e| {
+                matches!(e, Event::MembersChanged { room: r, committer: Some(c), .. }
+                    if *r == uri && c == ALICE)
+            }) {
+                break;
+            }
+            if events.is_empty() {
+                watch.next("alice to commit bob's removal").await;
+            }
+        }
+        until_store(&bob, &changes, |s| {
+            s.state().rooms[&key].status == mimid_agent_store::record::RoomStatus::Left
+        })
+        .await;
+        let mut participants = alice.participants(&uri).unwrap();
+        participants.sort();
+        assert_eq!(participants, [ALICE, BOB]);
+        assert!(
+            alice.clients(&uri).unwrap().iter().all(|c| c.user == ALICE),
+            "no client of bob's"
+        );
+        // The next sync does not bring it back.
+        bob.sync().await.unwrap();
+        assert_eq!(
+            bob.state().rooms[&key].status,
+            mimid_agent_store::record::RoomStatus::Left
+        );
+        assert!(
+            !bob.agent()
+                .lock()
+                .await
+                .rooms()
+                .iter()
+                .any(|r| r.uri == uri && r.status == mimid_agent_core::RoomStatus::Active),
+            "no device of bob's is in it"
+        );
+    }
+}
+
 /// How many of `user`'s clients `store` counted in a shared group, as the
 /// person record has it.
 fn clients_of(store: &Store, user: &str) -> Option<u32> {
