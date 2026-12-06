@@ -12,6 +12,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -211,6 +214,7 @@ async fn removing_the_base_room_policy_is_refused() {
     let refused = hub.update(ROOM_ID, &domain(), &request).await.unwrap();
     assert_not_allowed(logs, &refused, "the commit is refused by room policy");
     assert_removal_logged(logs, "commit refused by room policy");
+    refusal::assert_reason(&store, ROOM_ID, &domain(), &request, "component-removal").await;
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap(), before);
     member.clear_pending_commit(&alice).unwrap();
 

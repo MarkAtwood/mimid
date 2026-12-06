@@ -677,10 +677,14 @@ async fn replay(path: &str) -> usize {
         }
         close_hub(store, hub).await;
         if let Some(reason) = v.get("reason_extensions190") {
+            let (extended, sent) = reason_to_extensions190_peer(setup, v).await;
+            assert_eq!(sent, reason.as_str().unwrap(), "{id}");
+            // The protocol-07 answer above is the same response, byte for
+            // byte, with nothing added (decision mimid-1wgh.354).
             assert_eq!(
-                reason_to_extensions190_peer(setup, v).await,
-                reason.as_str().unwrap(),
-                "{id}"
+                answer,
+                extended.tls_serialize_detached().unwrap(),
+                "{id}: protocol-07 bytes"
             );
         }
         checked += 1;
@@ -689,9 +693,10 @@ async fn replay(path: &str) -> usize {
 }
 
 /// Replays vector `v` on a hub that speaks the #190 profile to the
-/// vector's sender (decision mimid-1wgh.353), and returns the refusal
-/// reason in its answer (decision mimid-1wgh.354).
-async fn reason_to_extensions190_peer(setup: &Value, v: &Value) -> String {
+/// vector's sender (decision mimid-1wgh.353), and returns its answer's
+/// response and the refusal reason, the only entry of its
+/// `update_response_extensions` (decision mimid-1wgh.354).
+async fn reason_to_extensions190_peer(setup: &Value, v: &Value) -> (UpdateRoomResponse, String) {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = setup_hub(setup, &dir.path().join("mimid.sqlite")).await;
     let hub = hub.with_wire_profiles(std::collections::BTreeMap::from([(
@@ -732,11 +737,13 @@ async fn reason_to_extensions190_peer(setup: &Value, v: &Value) -> String {
     let (decoded, extensions) =
         UpdateRoomResponse::decode(WireProfile::Extensions190, &answer).unwrap();
     assert_eq!(answer_kind(&decoded.result), v["answer"]);
+    assert_eq!(extensions.dropped(), None);
+    assert_eq!(extensions.dictionary().entries().count(), 1);
     let reason = RefusalReason::from_dictionary(extensions.dictionary())
         .expect("a reason")
         .unwrap();
     close_hub(store, hub).await;
-    reason.as_str().to_owned()
+    (decoded, reason.as_str().to_owned())
 }
 
 /// The provider an `earlier` request comes from: a proposal bundle is a
