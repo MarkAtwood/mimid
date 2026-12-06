@@ -42,6 +42,7 @@
 //! |---|---|---|
 //! | [`REFUSAL_REASON`] (0xF024) | `update_response_extensions` | [`RefusalReason`] (decision mimid-1wgh.354) |
 //! | [`REQUIRED_COMPONENTS`] (0xF025) | `key_material_request_extensions` | [`RequiredComponents`] (decision mimid-1wgh.355) |
+//! | [`RETRY_HINT`] (0xF026) | `client_key_material_extensions` | [`RetryHint`] (decision mimid-1wgh.356) |
 
 use std::io::Read;
 
@@ -265,6 +266,89 @@ impl RequiredComponents {
                 ));
             }
             Ok(Self { components })
+        }))
+    }
+}
+
+/// `retry_hint`, the `client_key_material_extensions` entry that says
+/// how long a requester waits before asking again for a client with no
+/// key material left, carrying a [`RetryHint`].
+///
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.356; mimi-protocol issue
+/// 184, beside draft PR #201, which gives the code but no time): a value
+/// in the private-use range 0x8000 to 0xFFFF of mls-extensions-11 §7.5,
+/// next after [`REQUIRED_COMPONENTS`].
+pub const RETRY_HINT: u16 = 0xf026;
+
+/// The longest wait, in seconds, a [`RetryHint`] may ask for: one day
+/// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.356). A received hint
+/// over it is ignored, not clamped; one over it cannot be built.
+pub const MAX_RETRY_AFTER: u32 = 86_400;
+
+/// The data of a [`RETRY_HINT`] entry on a `keyMaterialExhausted`
+/// client: the seconds after the response is sent before the requester
+/// asks again for that client (decision mimid-1wgh.356).
+///
+/// ```text
+/// struct { uint32 retry_after; } RetryHint;
+/// ```
+///
+/// Exactly four bytes, 1 to [`MAX_RETRY_AFTER`]. No entry, not zero,
+/// means "ask whenever you like", so that meaning has one encoding. A
+/// requester that finds the entry malformed ignores it and treats the
+/// client as protocol-07 would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RetryHint {
+    retry_after: u32,
+}
+
+impl RetryHint {
+    /// A hint to wait `retry_after` seconds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRetryHint`] if `retry_after` is zero or over
+    /// [`MAX_RETRY_AFTER`].
+    pub fn new(retry_after: u32) -> Result<Self, Error> {
+        if retry_after == 0 || retry_after > MAX_RETRY_AFTER {
+            return Err(Error::InvalidRetryHint);
+        }
+        Ok(Self { retry_after })
+    }
+
+    /// The seconds to wait, counted from when the response was sent.
+    pub fn retry_after(&self) -> u32 {
+        self.retry_after
+    }
+
+    /// The `client_key_material_extensions` dictionary carrying this hint
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the entry cannot be encoded.
+    pub fn to_dictionary(&self) -> Result<AppDataDictionary, tls_codec::Error> {
+        AppDataDictionary::new(&[(RETRY_HINT, &self.retry_after.to_be_bytes())])
+    }
+
+    /// The hint in `dictionary`'s [`RETRY_HINT`] entry: `None` if there is
+    /// none, and an error if its data is not a [`RetryHint`]. A caller
+    /// ignores a malformed entry rather than the response that carries it
+    /// (decision mimid-1wgh.356).
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the data is not exactly one big-endian
+    /// `uint32`, or the value is zero or over [`MAX_RETRY_AFTER`].
+    pub fn from_dictionary(
+        dictionary: &AppDataDictionary,
+    ) -> Option<Result<Self, tls_codec::Error>> {
+        let data = dictionary.get(RETRY_HINT)?;
+        Some(exact(data, |reader| {
+            let mut bytes = [0u8; 4];
+            read_exact(reader, &mut bytes)?;
+            Self::new(u32::from_be_bytes(bytes))
+                .map_err(|error| tls_codec::Error::DecodingError(error.to_string()))
         }))
     }
 }

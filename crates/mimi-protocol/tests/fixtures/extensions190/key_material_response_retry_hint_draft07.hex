@@ -1,0 +1,25 @@
+; The protocol-07 twin of key_material_response_retry_hint.hex: the same
+; KeyMaterialResponse (draft-ietf-mimi-protocol-07 §5.2) with no
+; client_key_material_extensions, which is what a peer not configured for
+; the #190 profile gets.
+01                                  ; protocol = mls10(1)
+03                                  ; userStatus = noCompatibleMaterial(3)
+18                                  ; userUri: IdentifierUri uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79             ; "/u/cathy"
+38                                  ; clients<V>, length 56 (28 + 28)
+; client 1 (28 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+1a                                  ; clientUri: uri<V>, length 26
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79 2f 31       ; "/u/cathy/1"
+                                    ; keyMaterialExhausted: no arm
+; client 2 (28 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+1a                                  ; clientUri: uri<V>, length 26
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79 2f 32       ; "/u/cathy/2"
+                                    ; keyMaterialExhausted: no arm

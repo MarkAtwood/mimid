@@ -46,11 +46,24 @@
 # the test to ../haven/key_material_request.bin. Read by
 # tests/required_components.rs.
 #
+# key_material_response_retry_hint.hex (bead mimid-1wgh.55.7) adds one
+# entry the PR does not define: retry_hint, component 0xf026, whose data
+# is struct { uint32 retry_after; } (seconds), on each
+# keyMaterialExhausted client of a noCompatibleMaterial response (the
+# code draft PR ietf-wg-mimi/mimi-protocol#201 allows for it), as
+# decision mimid-1wgh.356 lays it out. INVENTED, NOT FROM SPEC; encoded
+# by hand from that decision's text.
+# key_material_response_retry_hint_draft07.hex is its protocol-07 twin,
+# encoded by hand from protocol-07 §5.2 alone. Read by
+# tests/retry_hint.rs.
+#
 # Files:
 570f0298e3ed8a5c3f5a60672adf564b16ec3f128bd5be785044b1d6aa716926  key_material_request_extensions.hex
 b154812e4b18adb2c5c49fe2f145aeb67f6650baa2e1b73064f91a44a744cd0f  key_material_request_required_components.hex
 100bb26c4e56ad78c94c7cee8eb3241d73d564ab4e96ce78cdffd3ca29a93dd3  key_material_response_no_compatible_draft07.hex
 03cab1eab7a5f415e0195d4deab86c8540697c6340aff8e664cdca13fec93a24  key_material_response_no_compatible.hex
+fc73bc2cc97a2e3a0230248016555382099d26235cbe85320e2398b6021a9bb6  key_material_response_retry_hint.hex
+2510462f5e14439b694b85853cdab44770d1eb4e91c1939382b43f113801ec54  key_material_response_retry_hint_draft07.hex
 16505e1b8e0adf5e0183a2658730442913db0dae050a2ee4def27a9dfabd9412  update_request_extensions.hex
 1fe75fadf27d4145e04dfc7766bf92c9031e11a951c7892744117c59aba513fb  update_room_response_success.hex
 56e79314d0259018038d9e82c3633df8606835ef42ee525810aca3e3d0b9835c  update_room_response_refusal_reason.hex

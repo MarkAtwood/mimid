@@ -1381,3 +1381,125 @@ async fn local_uris_that_are_not_user_uris_get_no_consent_on_either_route() {
     }
     assert!(claims_in(&path).await.is_empty());
 }
+
+/// Posts `body` to `/v1/keyMaterial/{TARGET}` of `p`'s provider
+/// (b.example) as the room's hub, a.example, speaking `profile` to it,
+/// and returns the answer's bytes.
+async fn post_from_hub_speaking(p: &Provider, profile: WireProfile, body: Vec<u8>) -> Vec<u8> {
+    let clock = Arc::new(FixedClock(now_ms()));
+    let hub = Hub::open(p.store.clone(), domain("b.example"), clock.clone())
+        .await
+        .unwrap()
+        .with_wire_profiles(BTreeMap::from([(hub_domain(), profile)]));
+    let follower = Follower::new(domain("b.example"), p.store.clone(), clock)
+        .with_key_packages(Arc::clone(&p.key_packages));
+    let base = BaseUrl::try_from("https://mimi.b.example".to_owned()).unwrap();
+    let response = router(directory(&base), Arc::new(hub), Arc::new(follower))
+        .oneshot(
+            Request::post("/v1/keyMaterial/mimi%3A%2F%2Fb.example%2Fu%2Fbob")
+                .header(header::FROM, "mimi@a.example")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
+/// A #190 hub is told when to ask again for an exhausted client: a
+/// retry hint of 60 s on each (decision mimid-1wgh.356), hand-encoded
+/// here; a draft07 hub gets the protocol-07 bytes, and a client that is
+/// served carries none.
+#[tokio::test]
+async fn an_exhausted_client_carries_a_retry_hint_to_a_190_hub_only() {
+    let p = Provider::open().await;
+    let phone = client(TARGET, 30 * DAY, &[]);
+    let laptop = client(TARGET, 30 * DAY, &[]);
+    p.upload(TARGET, &key_package(&phone, false)).await;
+    p.upload(TARGET, &key_package(&laptop, false)).await;
+    p.upload(TARGET, &key_package(&laptop, false)).await;
+    let ext = |body: Vec<u8>| {
+        KeyMaterialRequest::tls_deserialize_exact(body.as_slice())
+            .unwrap()
+            .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+            .unwrap()
+    };
+    // The 7 bytes of the dictionary: component_data<V> length 7,
+    // component_id 0xf026, data<V> length 4, retry_after = 60.
+    let hint = [0x07, 0xf0, 0x26, 0x04, 0x00, 0x00, 0x00, 0x3c];
+
+    // Both served: success, no hints, each client's dictionary empty.
+    let first = post_from_hub_speaking(&p, WireProfile::Extensions190, ext(request(&ask()))).await;
+    let (response, extensions) =
+        KeyMaterialResponse::decode(WireProfile::Extensions190, &first).unwrap();
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert!(extensions.iter().all(|client| client.is_empty()));
+
+    // The phone exhausted: partialSuccess, the hint on the phone only.
+    let second = post_from_hub_speaking(&p, WireProfile::Extensions190, ext(request(&ask()))).await;
+    let (response, extensions) =
+        KeyMaterialResponse::decode(WireProfile::Extensions190, &second).unwrap();
+    assert_eq!(response.user_status, KeyMaterialUserCode::PartialSuccess);
+    for (client, received) in response.clients.iter().zip(&extensions) {
+        let exhausted = matches!(client, ClientKeyMaterial::KeyMaterialExhausted { .. });
+        let ids: Vec<u16> = received.dictionary().entries().map(|(id, _)| id).collect();
+        assert_eq!(ids, if exhausted { vec![0xf026] } else { vec![] });
+    }
+
+    // Both exhausted: each client is its protocol-07 bytes with the hint
+    // after clientUri.
+    let third = post_from_hub_speaking(&p, WireProfile::Extensions190, ext(request(&ask()))).await;
+    let (response, _) = KeyMaterialResponse::decode(WireProfile::Extensions190, &third).unwrap();
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+    let clients: Vec<u8> = response
+        .clients
+        .iter()
+        .flat_map(|client| {
+            assert!(matches!(
+                client,
+                ClientKeyMaterial::KeyMaterialExhausted { .. }
+            ));
+            [
+                vec![0x01], // clientStatus keyMaterialExhausted
+                vector(client.client_uri().as_str().as_bytes()),
+                hint.to_vec(),
+            ]
+            .concat()
+        })
+        .collect();
+    let expected = [
+        &[0x01, 0x03][..], // protocol mls10, userStatus noCompatibleMaterial
+        &opaque(TARGET.as_bytes()),
+        &vector(&clients),
+    ]
+    .concat();
+    assert_eq!(third, expected);
+
+    // A draft07 hub: protocol-07, byte for byte, no hint.
+    let plain = post_from_hub_speaking(&p, WireProfile::Draft07, request(&ask())).await;
+    assert_eq!(
+        plain,
+        response.encode(WireProfile::Draft07, &[]).unwrap(),
+        "protocol-07 bytes"
+    );
+    assert_eq!(decode(&plain), response);
+}
+
+/// `opaque<V>` holding `bytes` (RFC 9420 §2.1.2), for fewer than 2^14
+/// bytes: a one- or two-byte length.
+fn vector(bytes: &[u8]) -> Vec<u8> {
+    let len = u16::try_from(bytes.len()).unwrap();
+    let prefix = if len < 0x40 {
+        vec![u8::try_from(len).unwrap()]
+    } else {
+        (len | 0x4000).to_be_bytes().to_vec()
+    };
+    [prefix, bytes.to_vec()].concat()
+}

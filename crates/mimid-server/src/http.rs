@@ -401,15 +401,21 @@ async fn key_material(
             }
         }
     };
+    let local_target = identity_domain(target_user.as_bytes()).as_ref() == Some(follower.domain());
     let translate = |answer: Vec<u8>| -> Result<Vec<u8>, HubError> {
         if profile == WireProfile::Draft07 {
             return Ok(answer);
+        }
+        // An answer about this provider's own user says when to ask again
+        // for an exhausted client (decision mimid-1wgh.356).
+        if local_target {
+            return crate::retry_hint::hinted(&answer, profile).map_err(HubError::Encode);
         }
         KeyMaterialResponse::transcode(WireProfile::Draft07, profile, &answer)
             .map(|(bytes, _)| bytes)
             .map_err(HubError::Encode)
     };
-    if identity_domain(target_user.as_bytes()).as_ref() != Some(follower.domain()) {
+    if !local_target {
         return respond(
             hub.key_material_requiring(&target_user, &from, &body, &required)
                 .await

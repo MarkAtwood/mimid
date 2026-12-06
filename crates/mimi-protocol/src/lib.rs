@@ -241,8 +241,8 @@ pub use uri_template::{MAX_URL_LEN, UriTemplate};
 pub use utf8_string::Utf8String;
 pub use wire_profile::{
     DroppedExtensions, MAX_EXTENSION_ENTRIES, MAX_EXTENSIONS_LEN, MAX_REFUSAL_REASON_LEN,
-    MAX_REQUIRED_COMPONENTS, REFUSAL_REASON, REQUIRED_COMPONENTS, ReceivedExtensions,
-    RefusalReason, RequiredComponents, WireProfile,
+    MAX_REQUIRED_COMPONENTS, MAX_RETRY_AFTER, REFUSAL_REASON, REQUIRED_COMPONENTS, RETRY_HINT,
+    ReceivedExtensions, RefusalReason, RequiredComponents, RetryHint, WireProfile,
 };
 
 use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize};
@@ -357,6 +357,10 @@ pub enum Error {
     /// decision mimid-1wgh.355).
     #[error("not a required components list: 1 to {MAX_REQUIRED_COMPONENTS} component IDs")]
     InvalidRequiredComponents,
+    /// A [`RetryHint`] was zero or over [`MAX_RETRY_AFTER`] seconds
+    /// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.356).
+    #[error("not a retry hint: 1 to {MAX_RETRY_AFTER} seconds")]
+    InvalidRetryHint,
     /// A [`UriTemplate`] was not an RFC 6570 level 1 template.
     #[error("not an RFC 6570 level 1 URI template (byte {index})")]
     InvalidUriTemplate {

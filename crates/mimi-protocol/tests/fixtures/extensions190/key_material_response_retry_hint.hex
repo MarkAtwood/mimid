@@ -1,0 +1,39 @@
+; KeyMaterialResponse (protocol-07 §5.2) under the #190 profile (PR #220,
+; client_key_material_extensions after clientUri in each
+; ClientKeyMaterial), noCompatibleMaterial with two keyMaterialExhausted
+; clients (PR #201), each carrying one entry: retry_hint 0xf026
+; (INVENTED, decision mimid-1wgh.356), whose data is
+; struct { uint32 retry_after; } RetryHint, seconds. The first says 60,
+; the second 3600.
+01                                  ; protocol = mls10(1)
+03                                  ; userStatus = noCompatibleMaterial(3)
+18                                  ; userUri: IdentifierUri uri<V>, length 24
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79             ; "/u/cathy"
+40 48                               ; clients<V>, length 72 (36 + 36):
+                                    ;   two-byte varint, 0b01 prefix
+; client 1 (36 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+1a                                  ; clientUri: uri<V>, length 26
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79 2f 31       ; "/u/cathy/1"
+07                                  ; client_key_material_extensions:
+                                    ;   component_data<V>, length 7
+f0 26                               ; component_id = 0xf026 retry_hint
+04                                  ; data<V>, length 4
+00 00 00 3c                         ; RetryHint.retry_after = 60 (uint32)
+                                    ; keyMaterialExhausted: no arm
+; client 2 (36 bytes)
+01                                  ; clientStatus = keyMaterialExhausted(1)
+1a                                  ; clientUri: uri<V>, length 26
+6d 69 6d 69 3a 2f 2f                ; "mimi://"
+63 2e 65 78 61 6d 70 6c 65          ; "c.example"
+2f 75 2f 63 61 74 68 79 2f 32       ; "/u/cathy/2"
+07                                  ; client_key_material_extensions:
+                                    ;   component_data<V>, length 7
+f0 26                               ; component_id = 0xf026 retry_hint
+04                                  ; data<V>, length 4
+00 00 0e 10                         ; RetryHint.retry_after = 3600 (uint32)
+                                    ; keyMaterialExhausted: no arm

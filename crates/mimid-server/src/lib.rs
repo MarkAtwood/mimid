@@ -152,6 +152,7 @@ pub mod peer;
 pub mod peer_clock;
 pub mod provider_auth;
 pub mod retention;
+pub mod retry_hint;
 pub mod store;
 pub mod stream;
 pub mod tls;

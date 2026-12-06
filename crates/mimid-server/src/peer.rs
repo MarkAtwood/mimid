@@ -59,8 +59,10 @@ use reqwest::{StatusCode, redirect};
 use crate::config::{BaseUrl, Domain};
 use crate::directory::DIRECTORY_PATH;
 use crate::http::{MAX_BODY_LEN, PROTOCOL_CONTENT_TYPE};
+use crate::hub::Clock;
 use crate::hub::assets::{ASSET_TIMEOUT, MAX_ASSET_LEN};
 use crate::peer_clock::PeerClocks;
+use crate::retry_hint::RetryHolds;
 
 /// The directory member naming a hub's catchUp endpoint.
 ///
@@ -310,6 +312,9 @@ pub struct PeerClient {
     /// Peers that speak an encoding other than protocol-07 for the
     /// messages #190 extends (bead mimid-1wgh.55.5).
     profiles: BTreeMap<Domain, WireProfile>,
+    /// keyMaterial answers held until a #190 peer's retry hint runs out
+    /// (decision mimid-1wgh.356).
+    retry_holds: RetryHolds,
 }
 
 /// The contents of a `[peer_tls]` file.
@@ -467,6 +472,7 @@ impl PeerClient {
             clocks: None,
             signer: None,
             profiles: BTreeMap::new(),
+            retry_holds: RetryHolds::default(),
         })
     }
 
@@ -504,6 +510,14 @@ impl PeerClient {
     #[must_use]
     pub fn with_wire_profiles(mut self, profiles: BTreeMap<Domain, WireProfile>) -> Self {
         self.profiles = profiles;
+        self
+    }
+
+    /// Times the keyMaterial retry hints of #190 peers by `clock`
+    /// (decision mimid-1wgh.356); the system clock otherwise.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.retry_holds = RetryHolds::new(clock);
         self
     }
 
@@ -795,6 +809,13 @@ impl PeerClient {
     /// NOT FROM SPEC; decision mimid-1wgh.355); a protocol-07 peer gets
     /// `body` unchanged.
     ///
+    /// When a #190 peer's answer lists only `keyMaterialExhausted`
+    /// clients, each with a retry hint, the same request (same peer,
+    /// `targetUser`, `requestingUser` and `roomId`) gets that answer again
+    /// without the peer being asked until the earliest hint runs out
+    /// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.356;
+    /// [`crate::retry_hint`]).
+    ///
     /// # Errors
     ///
     /// As for [`PeerClient::update`], with `target_user` in place of the
@@ -836,8 +857,18 @@ impl PeerClient {
                 .to_dictionary()
                 .map_err(PeerError::Wire)?
         };
-        let body = KeyMaterialRequest::tls_deserialize_exact(&body[..])
-            .and_then(|request| request.encode(profile, &extensions))
+        let request =
+            KeyMaterialRequest::tls_deserialize_exact(&body[..]).map_err(PeerError::Wire)?;
+        // The peer said when to ask again (decision mimid-1wgh.356).
+        if let Some(held) = self.retry_holds.held(domain, &request) {
+            tracing::debug!(
+                name: "peer_key_material_held",
+                "keyMaterial answered from the peer's last answer until its retry hint runs out"
+            );
+            return Ok(held);
+        }
+        let body = request
+            .encode(profile, &extensions)
             .map_err(PeerError::Wire)?;
         let answer = self
             .post_read(domain, Endpoint::KeyMaterial, target_user, body)
@@ -846,7 +877,19 @@ impl PeerClient {
             KeyMaterialResponse::transcode(profile, WireProfile::Draft07, &answer)
                 .map_err(PeerError::Wire)?;
         for client in &extensions {
-            log_extensions("keyMaterial", client);
+            if mimi_protocol::RetryHint::from_dictionary(client.dictionary()).is_none() {
+                log_extensions("keyMaterial", client);
+            }
+        }
+        if let Some(seconds) = self
+            .retry_holds
+            .record(domain, &request, &answer, &extensions)
+        {
+            tracing::debug!(
+                name: "peer_key_material_retry_hint",
+                retry_after_s = seconds,
+                "peer's clients are all exhausted; not asking again until its retry hint runs out"
+            );
         }
         Ok(answer)
     }
