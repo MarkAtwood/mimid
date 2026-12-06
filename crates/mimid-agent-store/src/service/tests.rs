@@ -736,3 +736,112 @@ fn local_housekeeping_parses() {
     assert!(help.contains("delete-local <room>"), "{help}");
     assert!(help.contains("local only"), "{help}");
 }
+
+/// Bead mimid-1wgh.138.10: `consent` and `contact` take a subcommand, in
+/// any ASCII case; `consents` and `contacts` list, as `consent list` and
+/// `contact list` do. A contact's name is the rest of the line, trimmed;
+/// the verbs without a name take one user and nothing more. Neither is
+/// IRC's alone, and the system Chat's help lists both.
+#[test]
+fn consent_and_contact_parse() {
+    use contacts::{ConsentVerb, ContactVerb, consent_usage, contact_usage};
+    assert_eq!(parse("consents", &IRC), Command::Consents);
+    assert_eq!(parse("Consent LIST", &IRC), Command::Consents);
+    assert_eq!(
+        parse("consent request bob@a.example", &IRC),
+        Command::Consent {
+            verb: ConsentVerb::Request,
+            user: "bob@a.example"
+        }
+    );
+    assert_eq!(
+        parse(" CONSENT\tCancel  bob ", &IRC),
+        Command::Consent {
+            verb: ConsentVerb::Cancel,
+            user: "bob"
+        }
+    );
+    for text in [
+        "consent",
+        "consent request",
+        "consent request bob carol",
+        "consent grant bob",
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(consent_usage("nick")),
+            "{text}"
+        );
+    }
+    assert_eq!(parse("contacts", &IRC), Command::Contacts);
+    assert_eq!(parse("contact list", &IRC), Command::Contacts);
+    assert_eq!(
+        parse("contact add bob  Bob  the Builder ", &IRC),
+        Command::Contact {
+            verb: ContactVerb::Add,
+            user: "bob",
+            name: "Bob  the Builder"
+        }
+    );
+    assert_eq!(
+        parse("contact add mimi://a.example/u/bob", &IRC),
+        Command::Contact {
+            verb: ContactVerb::Add,
+            user: "mimi://a.example/u/bob",
+            name: ""
+        }
+    );
+    assert_eq!(
+        parse("Contact Rename bob", &IRC),
+        Command::Contact {
+            verb: ContactVerb::Rename,
+            user: "bob",
+            name: ""
+        }
+    );
+    for (word, verb) in [
+        ("block", ContactVerb::Block),
+        ("unblock", ContactVerb::Unblock),
+        ("forget", ContactVerb::Forget),
+    ] {
+        assert_eq!(
+            parse(&format!("contact {word} bob"), &IRC),
+            Command::Contact {
+                verb,
+                user: "bob",
+                name: ""
+            }
+        );
+        assert_eq!(
+            parse(&format!("contact {word} bob now"), &IRC),
+            Command::Usage(contact_usage("nick"))
+        );
+    }
+    for text in ["contact", "contact add", "contact mute bob"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(contact_usage("nick")),
+            "{text}"
+        );
+    }
+    // The words around them keep their meanings.
+    assert_eq!(parse("deny bob", &IRC), Command::Deny("bob"));
+    assert_eq!(parse("forget-device 7", &IRC), Command::ForgetDevice("7"));
+    for word in ["consents", "consent", "contacts", "contact"] {
+        assert_eq!(irc_only(&format!("{word} x")), None);
+    }
+    let chat = help_for_system_chat();
+    for entry in [
+        "  consents ",
+        "  consent request ",
+        "  consent cancel ",
+        "  contacts ",
+        "  contact add ",
+        "  contact block ",
+        "  contact forget ",
+    ] {
+        assert!(chat.iter().any(|l| l.starts_with(entry)), "{entry}");
+    }
+    let help = HELP.join("\n");
+    assert!(help.contains("a local mute, not deny"), "{help}");
+}

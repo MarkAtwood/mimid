@@ -451,6 +451,26 @@ impl Session {
             }
             return None;
         }
+        // `consent` and `contact` (bead mimid-1wgh.138.10) name a user
+        // after their subcommand, sent as the user's URI; a contact's
+        // name, the rest of the line, goes as typed.
+        if let Command::Consent { user, .. } | Command::Contact { user, .. } = &command {
+            let uri = self.service_user(user)?;
+            let mut words = text.split_whitespace();
+            let verb = words.next().unwrap_or_default();
+            let sub = words.next().unwrap_or_default();
+            let rest = service::after_words(text, 3);
+            let sent = format!("{verb} {sub} {uri} {rest}").trim_end().to_owned();
+            match client.service(&sent).await {
+                Ok(lines) => {
+                    for line in lines {
+                        self.service_says(&line);
+                    }
+                }
+                Err(error) => self.service_says(&agent_did_not_answer(&error)),
+            }
+            return None;
+        }
         let name = match &command {
             Command::Allow(name)
             | Command::Deny(name)
@@ -471,7 +491,11 @@ impl Session {
             | Command::Msgid(_)
             // Bead mimid-1wgh.138.6: the outbox and the groups are the
             // agent's.
-            | Command::Status => None,
+            | Command::Status
+            // Bead mimid-1wgh.138.10: the agent asks the provider, and
+            // holds the contacts; users come back as URIs.
+            | Command::Consents
+            | Command::Contacts => None,
             _ => return Some(command),
         };
         let sent = match name {

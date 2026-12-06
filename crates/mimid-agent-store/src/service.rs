@@ -67,6 +67,14 @@
 //! | `decline <invite>` | declines a pending invite, named by its number, `&invite-<number>`, the channel its INVITE named or its room URI: the Welcome is dropped, nothing is sent (`Store::decline_invite`) ([`housekeeping`]; bead mimid-1wgh.138.8) | yes |
 //! | `delete-local <room>` | deletes the room's record here with its messages, bans and read positions; nothing is sent, the user does not leave, and a room the user is still in gets a new record at the next sync (`Store::forget_room`); not `forget-room`, the catalogue's ([`housekeeping`]) | yes |
 //! | `forget-read <room>` | deletes the room's read positions here; nothing is sent, messages read stay read (`Store::forget_read_position`) ([`housekeeping`]) | yes |
+//! | `consents`, `consent list` | the account's Consent records as the provider holds them, listed again now (`Store::consents_now`) ([`contacts`]; bead mimid-1wgh.138.10) | yes |
+//! | `consent request <user>` | asks the user for consent to fetch their KeyPackages, which inviting them needs; the provider sends protocol-07 §5.7 requestConsent to theirs (`Store::request_consent`) | yes |
+//! | `consent cancel <user>` | withdraws that request, §5.7 `cancel` (`Store::cancel_consent`) | yes |
+//! | `contacts`, `contact list` | the contacts kept here, with their names and blocks | yes |
+//! | `contact add <user> [<name>]` | adds a contact here (`Store::add_person`); nothing is sent, consent unchanged | yes |
+//! | `contact rename <user> [<name>]` | sets or clears the user's name for a contact (`Store::rename_person`); local | yes |
+//! | `contact block <user>`, `contact unblock <user>` | the local mute: what the user sends is dropped here (`Store::block_person`); nothing reaches the provider, unlike `deny` | yes |
+//! | `contact forget <user>` | forgets the contact, their name, verifications and devices' records (`Store::forget_person`); a block stays (decision mimid-1wgh.251) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -93,6 +101,7 @@
 //!   methods of its own for each.
 
 pub mod catalogue;
+pub mod contacts;
 pub mod housekeeping;
 pub mod identity;
 pub mod leave;
@@ -100,6 +109,7 @@ pub mod moderation;
 pub mod msgid;
 pub mod status;
 
+pub use contacts::{ConsentVerb, ContactVerb};
 pub use moderation::{BAN_USAGE, ROLE_USAGE, UNBAN_USAGE};
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
 pub use status::{MAX_STATUS_ROOMS, status_lines};
@@ -239,6 +249,19 @@ pub const HELP: &[&str] = &[
     "                forget-room, which is the catalogue's",
     "  forget-read <room>  forget where you read up to in the room; local only:",
     "                nothing is sent, and messages read stay read",
+    "  consents      the consent records your provider holds: who asked you,",
+    "                whom you asked, and what each decided",
+    "  consent request <user>  ask someone for consent to invite them; sent",
+    "                through your provider to theirs, and they allow or deny",
+    "  consent cancel <user>  withdraw that request; sent as well",
+    "  contacts      the contacts kept here, with your names for them",
+    "  contact add <user> [<name>]  add a contact here; local, nothing is sent",
+    "  contact rename <user> [<name>]  your name for a contact; local; no name",
+    "                clears it",
+    "  contact block <user>  drop here what they send: a local mute, not deny;",
+    "                they can still invite you, and nobody is told",
+    "  contact unblock <user>  take the block back",
+    "  contact forget <user>  forget a contact here; a block stays",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -289,6 +312,10 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "decline",
         "delete-local",
         "forget-read",
+        "consents",
+        "consent",
+        "contacts",
+        "contact",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -569,6 +596,28 @@ pub enum Command<'a> {
     /// `forget-read <room>`: the room's read positions deleted here
     /// ([`housekeeping`]). The room as typed.
     ForgetRead(&'a str),
+    /// `consents` or `consent list`: the account's Consent records
+    /// ([`contacts`]; bead mimid-1wgh.138.10).
+    Consents,
+    /// `consent request <user>` or `consent cancel <user>`.
+    Consent {
+        /// Which.
+        verb: ConsentVerb,
+        /// The user as typed.
+        user: &'a str,
+    },
+    /// `contacts` or `contact list`: the contacts kept here.
+    Contacts,
+    /// `contact <verb> <user> [<name>]`.
+    Contact {
+        /// Which.
+        verb: ContactVerb,
+        /// The user as typed.
+        user: &'a str,
+        /// For `add` and `rename`, the rest of the line, trimmed; empty
+        /// for none, and for the other verbs.
+        name: &'a str,
+    },
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -776,6 +825,15 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
         ("delete-local" | "forget-read", _) => {
             Command::Usage(leave::usage(&command, dialect.room, dialect.user))
         }
+        // Bead mimid-1wgh.138.10.
+        ("consents", _) => Command::Consents,
+        ("consent", Some(sub)) => contacts::parse_consent(sub, words, short),
+        ("consent", None) => Command::Usage(contacts::consent_usage(short)),
+        ("contacts", _) => Command::Contacts,
+        ("contact", Some(sub)) => {
+            contacts::parse_contact(sub, words, after_words(text, 3).trim(), short)
+        }
+        ("contact", None) => Command::Usage(contacts::contact_usage(short)),
         ("msgid", Some(id)) => Command::Msgid(id),
         ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
         ("status", _) => Command::Status,
@@ -1196,6 +1254,12 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Decline(invite) => housekeeping::decline(caller, invite).await,
         Command::DeleteLocal(room) => housekeeping::delete_local(caller, room).await,
         Command::ForgetRead(room) => housekeeping::forget_read(caller, room).await,
+        Command::Consents => contacts::consents(caller).await,
+        Command::Consent { verb, user } => contacts::consent(caller, verb, user).await,
+        Command::Contacts => contacts::contacts(caller),
+        Command::Contact { verb, user, name } => {
+            contacts::contact(caller, verb, user, name).await;
+        }
         Command::Ban {
             room,
             user,

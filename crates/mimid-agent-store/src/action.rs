@@ -2652,6 +2652,45 @@ impl Store {
         Ok(self.list_consents().await?)
     }
 
+    /// [`Store::consents`] listed again now, whatever the provider has
+    /// said since the last list: for a user who asks to see them (the
+    /// service's `consents`; bead mimid-1wgh.138.10), who should not be
+    /// shown a list the provider's `Changed` has not yet made stale.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::consents`].
+    pub async fn consents_now(&self) -> Result<Vec<mimid_agent_core::ConsentRecord>, ActionError> {
+        self.provider().mark_changed(Notice::Consent);
+        Ok(self.list_consents().await?)
+    }
+
+    /// Asks `user` for consent to fetch their KeyPackages for any room,
+    /// which inviting them needs (`Agent::request_consent`: a Consent/set
+    /// create or `requested` set again; the provider sends protocol-07
+    /// §5.7 requestConsent to the user's provider).
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::Agent`] if the server refuses or cannot be reached.
+    pub async fn request_consent(&self, user: &str) -> Result<(), ActionError> {
+        self.agent.lock().await.request_consent(user).await?;
+        Ok(())
+    }
+
+    /// Withdraws the request [`Store::request_consent`] made to `user`
+    /// (`Agent::cancel_consent`; protocol-07 §5.7 `cancel`). A decision
+    /// the user already made stays.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::Agent`]: `AgentError::Invalid` if this user never
+    /// asked `user`, and the server's refusal.
+    pub async fn cancel_consent(&self, user: &str) -> Result<(), ActionError> {
+        self.agent.lock().await.cancel_consent(user).await?;
+        Ok(())
+    }
+
     /// The user's devices as the server lists them (`Agent::devices`;
     /// docs/design/binary-live-stream.md §10.1), asked through the
     /// provider handle without holding the agent across the request.

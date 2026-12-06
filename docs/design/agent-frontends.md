@@ -1594,6 +1594,37 @@ From docs/irc-lessons.md "Must do":
   other user too; outside the agent's process the IRC front end sends a
   channel, an invite's channel among them, as its room's URI, and
   `&invite-<number>` as typed. The system Chat takes all three.
+  `consent` and `contact` (bead mimid-1wgh.138.10) take a subcommand,
+  as `password` does, because the bare verbs would mislead: `forget`
+  beside `forget-device` and `forget-room`, `block` beside `deny`, and
+  `request` or `cancel` naming nothing. `consents` (or `consent list`)
+  lists the account's Consent records, asked of the provider again at
+  each command (`Store::consents_now`), so the list is never one its
+  `Changed` has not reached yet; each says who asked whom, and what was
+  decided. `consent request <user>` asks the user for consent to fetch
+  their KeyPackages for any room (`Store::request_consent`, the
+  `Agent::request_consent` nothing called before): the provider records
+  it and sends protocol-07 §5.7 requestConsent to the user's provider,
+  which shows it to them, and they answer with `allow` or `deny`.
+  `consent cancel <user>` withdraws it (§5.7 `cancel`); the target's
+  record that held only the request goes, and a decision already made
+  stays. `contacts` (or `contact list`) lists the Person records, with
+  the user's names and blocks, and counts the blocks kept after a
+  forget. `contact add <user> [<name>]`, `contact rename <user>
+  [<name>]` (no name clears it), `contact block <user>`, `contact
+  unblock <user>` and `contact forget <user>` are `Store::add_person`,
+  `rename_person`, `block_person` and `forget_person`; `add` of a user
+  met in a room already, who has a record, names them. All five are
+  local: nothing reaches the provider, the contact or a room, and with
+  a self room the user's other devices get the change (self-room.md
+  §5.3). Each answer says what is local and what reaches the provider,
+  so a block is not read as a deny: a block drops here what the person
+  sends, and they can still fetch the user's KeyPackages and invite
+  them, which only `deny` refuses, at the provider. A forget keeps a
+  block (decision mimid-1wgh.251), and the answer says so. Outside the
+  agent's process the IRC front end sends the user named after the
+  subcommand as the user's URI and a name as typed. The system Chat
+  takes both.
 
 #### Which class each Modern verb is in
 
