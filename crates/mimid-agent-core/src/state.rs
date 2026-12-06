@@ -893,6 +893,17 @@ fn private_dir(dir: &Path) -> Result<(), AgentError> {
 
 /// Refuses a file its group or others can access.
 fn private_file(path: &Path) -> Result<(), AgentError> {
+    // `O_CREAT|O_EXCL` fails with EEXIST on a directory too, so its
+    // caller's AlreadyExists arm does not show that a file is there, and
+    // the mode check would report a directory's mode (bead mimid-8se8).
+    let metadata = std::fs::metadata(path).map_err(|e| state_io(path, "inspect", e))?;
+    if !metadata.is_file() {
+        return Err(AgentError::State {
+            path: path.to_path_buf(),
+            detail: "is not a regular file".to_owned(),
+            source: None,
+        });
+    }
     check_mode(path)
 }
 
@@ -1030,6 +1041,27 @@ pub fn describe_state(record: &str) -> Result<serde_json::Value, serde_json::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory where the database belongs is named as one (bead
+    /// mimid-8se8). Opening it with `O_CREAT|O_EXCL` fails with EEXIST,
+    /// as a file there would, so without the check it was reported as a
+    /// file with the directory's mode.
+    #[test]
+    fn a_directory_at_the_database_path_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::open(&dir.path().join("s")).unwrap();
+        let path = dir.path().join("s").join(DATABASE_FILE);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, AgentError::State { path: p, detail, .. }
+                if *p == path && detail == "is not a regular file"),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn invite_numbers_stay_put_when_an_earlier_invite_is_joined() {

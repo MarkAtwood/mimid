@@ -131,8 +131,10 @@ impl Store {
     /// # Errors
     ///
     /// Returns [`StoreError::Io`] if the file cannot be created or
-    /// inspected, [`StoreError::InsecurePermissions`] if its group or others
-    /// have any access to it, [`StoreError::Sqlx`] if the database cannot be
+    /// inspected, [`StoreError::NotAFile`] if something other than a
+    /// regular file is at `path`, [`StoreError::InsecurePermissions`] if
+    /// its group or others have any access to it, [`StoreError::Sqlx`] if
+    /// the database cannot be
     /// opened or queried, [`StoreError::Migrate`] if a migration fails, and
     /// [`StoreError::DomainMismatch`] if the database was created for a
     /// different domain.
@@ -259,7 +261,15 @@ fn create_private(path: &Path) -> Result<(), StoreError> {
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         Err(error) => return Err(io(error)),
     }
-    let mode = std::fs::metadata(path).map_err(io)?.permissions().mode();
+    // `O_CREAT|O_EXCL` fails with EEXIST on a directory too, so the arm
+    // above does not show that a file is there (bead mimid-8se8).
+    let metadata = std::fs::metadata(path).map_err(io)?;
+    if !metadata.is_file() {
+        return Err(StoreError::NotAFile {
+            path: path.to_owned(),
+        });
+    }
+    let mode = metadata.permissions().mode();
     if mode & FORBIDDEN_MODE_BITS != 0 {
         return Err(StoreError::InsecurePermissions {
             path: path.to_owned(),
@@ -299,6 +309,13 @@ pub enum StoreError {
         path: std::path::PathBuf,
         /// The file's permission bits.
         mode: u32,
+    },
+    /// Something other than a regular file, a directory for one, is at
+    /// the database path.
+    #[error("database path {} is not a regular file", path.display())]
+    NotAFile {
+        /// The database path.
+        path: std::path::PathBuf,
     },
     /// A database operation failed.
     #[error("database error")]
@@ -670,6 +687,27 @@ mod tests {
                 "{mode:#o}: {err:?}"
             );
         }
+    }
+
+    /// A directory at the database path is named as one (bead
+    /// mimid-8se8). Opening it with `O_CREAT|O_EXCL` fails with EEXIST,
+    /// as a file there would, so without the check it was reported as a
+    /// database file with the directory's mode.
+    #[tokio::test]
+    async fn open_refuses_a_directory_as_not_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = Store::open(&path, &domain("a.example")).await.unwrap_err();
+        assert!(
+            matches!(&err, StoreError::NotAFile { path: p } if *p == path),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("database path {} is not a regular file", path.display())
+        );
     }
 
     /// Migration 0026 renames `jmap_account` and `jmap_token` on a
