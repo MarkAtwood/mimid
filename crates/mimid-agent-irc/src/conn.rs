@@ -475,6 +475,11 @@ pub(crate) struct Session {
     /// Whether this connection was told what a look-up reveals
     /// (docs/design/room-catalogue.md §5.1 rule 5): once per connection.
     pub(crate) lookup_warned: bool,
+    /// While a CTCP query of a service verb runs, the lines the service
+    /// says, held to be sent as its framed CTCP replies once it is done
+    /// (`Session::service_by_ctcp`; decision mimid-1wgh.357); `None`
+    /// otherwise, when the service says each line as it comes.
+    pub(crate) ctcp_answer: Option<Vec<String>>,
     /// When the connection registered, in milliseconds.
     pub(crate) connected_at: u64,
     /// Received messages with a read rule whose lines are queued: once
@@ -536,6 +541,7 @@ impl Session {
             packs: Vec::new(),
             catalogue_numbers: Vec::new(),
             lookup_warned: false,
+            ctcp_answer: None,
             connected_at: 0,
             delivered: Vec::new(),
             batches: 0,

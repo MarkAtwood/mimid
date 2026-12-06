@@ -524,3 +524,48 @@ fn how_a_room_was_met_is_said_as_decided() {
     assert_eq!(catalogue::day(1_000_000_000), "2001-09-09");
     assert_eq!(catalogue::day(0), "1970-01-01");
 }
+
+/// [`VERBS`] is the parser's list (decision mimid-1wgh.357): every word
+/// in it is a command [`parse`] takes, in any case, and every command a
+/// [`HELP`] entry names is in it. Oracles: [`parse`]'s `Unknown`, and
+/// the help text's own layout (two spaces begin an entry).
+#[test]
+fn verbs_is_every_command_word_parse_takes() {
+    assert!(
+        VERBS.windows(2).all(|w| w[0] < w[1]),
+        "VERBS is sorted, with no word twice"
+    );
+    for verb in VERBS {
+        assert!(
+            !matches!(parse(verb, &IRC), Command::Unknown(_)),
+            "{verb} is in VERBS and parse does not take it"
+        );
+        assert!(
+            !matches!(parse(&verb.to_ascii_uppercase(), &IRC), Command::Unknown(_)),
+            "{verb} in upper case"
+        );
+    }
+    for word in IRC_ONLY {
+        assert!(VERBS.contains(word), "{word} is IRC_ONLY and not in VERBS");
+    }
+    let mut named = 0;
+    for line in HELP {
+        let Some(entry) = line.strip_prefix("  ") else {
+            continue;
+        };
+        if entry.starts_with(' ') {
+            continue;
+        }
+        let word = entry.split_whitespace().next().unwrap_or_default();
+        // The prose that sits at an entry's indent ("A DCC SEND ...")
+        // begins with a capital; a command never does.
+        if word.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            assert!(VERBS.contains(&word), "help names {word}, not in VERBS");
+            named += 1;
+        }
+    }
+    assert!(named > 30, "the help entries were read: {named}");
+    // A word in neither is the parser's Unknown, which is how a CTCP
+    // query of it is told apart.
+    assert_eq!(parse("stats", &IRC), Command::Unknown("stats".to_owned()));
+}

@@ -134,7 +134,7 @@ fn without_room_uris(text: &str) -> String {
         out.push_str(&rest[..at]);
         let uri = &rest[at..];
         let end = uri
-            .find(|c: char| c.is_whitespace() || c == '"' || c == ',')
+            .find(|c: char| c.is_whitespace() || c == '"' || c == ',' || c == '\x01')
             .unwrap_or(uri.len());
         if uri[..end].contains("/r/") {
             out.push_str("<room>");
@@ -279,6 +279,184 @@ async fn the_client_sees_the_same_lines_in_and_out_of_process_and_through_mimid_
     assert_eq!(
         inside, program,
         "the client saw different lines in process and through mimid-irc"
+    );
+}
+
+/// The CTCP queries [`ctcp_scenario`] sends to the service, each in its
+/// PRIVMSG body: service verbs that run at the agent outside its process
+/// (`status`, `catalogue`, `msgid`) and one the front end answers
+/// (`rooms`), a verb in lower case, the standard queries, and hostile
+/// bodies: an overlong argument, an empty verb, an unknown verb, a
+/// second CTCP packed after the first, a DCC SEND offer.
+fn ctcp_queries() -> Vec<String> {
+    vec![
+        "\x01CLIENTINFO\x01".to_owned(),
+        "\x01CLIENTINFO STATUS\x01".to_owned(),
+        "\x01STATUS\x01".to_owned(),
+        "\x01status\x01".to_owned(),
+        // No closing delimiter: §2's MUST accept.
+        "\x01Catalogue".to_owned(),
+        "\x01ROOMS\x01".to_owned(),
+        "\x01MSGID 01ARZ3NDEKTSV4RRFFQ69G5FAV\x01".to_owned(),
+        format!("\x01MSGID {}\x01", "Z".repeat(470)),
+        "\x01VERSION\x01".to_owned(),
+        "\x01NOSUCHVERB with params\x01".to_owned(),
+        "\x01\x01".to_owned(),
+        "\x01STATUS\x01\x01PING 1\x01".to_owned(),
+        "\x01DCC SEND a.txt 127.0.0.1 9\x01".to_owned(),
+    ]
+}
+
+/// Registers, JOINs #lobby, and sends each of [`ctcp_queries`] to the
+/// service, waiting for its answer before the next; returns, for each,
+/// the service's NOTICE bodies.
+async fn ctcp_scenario(addr: SocketAddr, token: &str) -> Vec<Vec<String>> {
+    let (mut irc, _) = Irc::register(addr, token, "alice", &ALL_CAPS).await;
+    irc.send("JOIN #lobby").await;
+    irc.until("the NAMES end of #lobby", |m| {
+        m.command == "366" && m.params[1] == "#lobby"
+    })
+    .await;
+    irc.sync().await;
+    let mut answers = Vec::new();
+    for query in ctcp_queries() {
+        irc.send(&format!("PRIVMSG *mimid :{query}")).await;
+        let lines = irc.sync().await;
+        answers.push(
+            lines
+                .iter()
+                .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
+                .map(|m| without_room_uris(m.text()))
+                .collect(),
+        );
+    }
+    answers
+}
+
+/// A service verb as a CTCP query (bead mimid-1wgh.138.15; decision
+/// mimid-1wgh.357) is answered the same in the agent's process and
+/// outside it over the front-end socket, as framed CTCP replies; and the
+/// framing holds on the answers themselves.
+///
+/// Oracles: the in-process transcript for the remote one; the `status`
+/// lines of an empty outbox, which the `/msg` form answers in
+/// [`what_the_socket_does_not_carry_is_answered`]; the grammar of the
+/// decision for the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ctcp_to_the_service_reads_the_same_in_and_out_of_process() {
+    let inside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let alice = Running::start(&in_process(&server, dir.path())).await;
+        let answers = ctcp_scenario(alice.irc.unwrap(), &alice.token()).await;
+        alice.stop().await;
+        answers
+    };
+    let outside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+        let answers = ctcp_scenario(remote.addr, &alice.token()).await;
+        remote.stop().await;
+        alice.stop().await;
+        answers
+    };
+    assert_eq!(
+        inside, outside,
+        "the client saw different CTCP replies in process and out of it"
+    );
+
+    let queries = ctcp_queries();
+    let answer = |query: &str| -> &Vec<String> {
+        let at = queries.iter().position(|q| q == query).unwrap();
+        &inside[at]
+    };
+    let one = |query: &str| -> &str {
+        let lines = answer(query);
+        assert_eq!(lines.len(), 1, "{query:?}: {lines:#?}");
+        &lines[0]
+    };
+
+    // CLIENTINFO names every service verb, from the one list.
+    let info = one("\x01CLIENTINFO\x01");
+    for verb in mimid_agent_store::service::VERBS {
+        let upper = verb.to_ascii_uppercase();
+        assert!(
+            info.split([' ', '\x01']).any(|t| t == upper),
+            "{upper} is not in {info:?}"
+        );
+    }
+    assert!(
+        one("\x01CLIENTINFO STATUS\x01").starts_with("\x01CLIENTINFO STATUS: "),
+        "{inside:#?}"
+    );
+
+    // A verb in either case, counted replies of the /msg lines.
+    let status = [
+        "\x01STATUS 1/3 outbox: empty, nothing waits to be sent\x01",
+        "\x01STATUS 2/3 out of sync: none\x01",
+        "\x01STATUS 3/3 behind a gap: none\x01",
+    ];
+    assert_eq!(answer("\x01STATUS\x01"), &status);
+    assert_eq!(answer("\x01status\x01"), &status);
+
+    assert!(
+        one("\x01Catalogue").starts_with("\x01CATALOGUE 1/1 the catalogue is empty"),
+        "{inside:#?}"
+    );
+    assert_eq!(
+        answer("\x01ROOMS\x01"),
+        &["\x01ROOMS 1/1 #lobby  in  <room>\x01"]
+    );
+    let msgid = answer("\x01MSGID 01ARZ3NDEKTSV4RRFFQ69G5FAV\x01");
+    assert_eq!(msgid.len(), 2, "{msgid:#?}");
+    assert!(
+        msgid[0].starts_with("\x01MSGID 1/2 no message here has msgid 01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    );
+
+    // An overlong argument: the answer quoting it is cut, marked `+`,
+    // and the pieces give the line back (every line fitting 512 octets
+    // is the harness's own check on each one it reads).
+    let long = answer(&format!("\x01MSGID {}\x01", "Z".repeat(470)));
+    assert!(long.len() >= 2, "{long:#?}");
+    let total = long.len();
+    let mut joined = String::new();
+    for (i, reply) in long.iter().enumerate() {
+        let body = reply
+            .strip_prefix("\x01MSGID ")
+            .and_then(|r| r.strip_suffix('\x01'))
+            .unwrap_or_else(|| panic!("{reply:?}"));
+        let (head, text) = body.split_once(' ').unwrap();
+        let more = if i + 1 < total { "+" } else { "" };
+        assert_eq!(head, format!("{}/{total}{more}", i + 1));
+        joined.push_str(text);
+    }
+    assert!(
+        joined.starts_with(&format!("\"{}\" is neither a msgid", "Z".repeat(470))),
+        "{joined}"
+    );
+
+    // The standard VERSION answers, not the service's, in one reply.
+    assert!(one("\x01VERSION\x01").starts_with("\x01VERSION mimid"));
+
+    // What is no command is an ERRMSG, and runs nothing.
+    assert_eq!(
+        one("\x01NOSUCHVERB with params\x01"),
+        "\x01ERRMSG NOSUCHVERB :not a message this service answers\x01"
+    );
+    assert!(one("\x01\x01").starts_with("\x01ERRMSG "), "{inside:#?}");
+    let packed = one("\x01STATUS\x01\x01PING 1\x01");
+    assert!(
+        packed.starts_with("\x01ERRMSG STATUS\u{2401}\u{2401}PING")
+            && packed.matches('\x01').count() == 2,
+        "{packed:?}"
+    );
+    assert!(
+        one("\x01DCC SEND a.txt 127.0.0.1 9\x01")
+            .starts_with("\x01ERRMSG DCC :the service takes no file"),
+        "{inside:#?}"
     );
 }
 

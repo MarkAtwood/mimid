@@ -175,12 +175,39 @@ Questions about users and the server.
 Framing is `draft-oakley-irc-ctcp-02` §2: a body beginning with `\x01`,
 whose closing delimiter is optional on an incoming message.
 
-**To the service nick**, answered: `CLIENTINFO`, `ACTION`, `DCC`,
-`ERRMSG`, `FINGER`, `PING`, `SOURCE`, `TIME`, `USERINFO`, `VERSION`. An
-unknown query is `ERRMSG <query> :<why>`, which is a deviation from §4's
-"SHOULD ignore them and produce no response" recorded in decision
-`mimid-cr4a`: the flood §4 guards against needs a third party, and this
-nick answers only the one authenticated local connection.
+**To the service nick**, answered: `CLIENTINFO`, `ERRMSG`, `FINGER`,
+`PING`, `SOURCE`, `TIME`, `USERINFO`, `VERSION`, and every service
+command (below) as a query of its own (`/ctcp *mimid status`, `/ctcp
+*mimid msgid <id>`; bead `mimid-1wgh.138.15`). An unknown query is
+`ERRMSG <query> :<why>`, which is a deviation from §4's "SHOULD ignore
+them and produce no response" recorded in decision `mimid-cr4a`: the
+flood §4 guards against needs a third party, and this nick answers only
+the one authenticated local connection.
+
+A service command as a CTCP query is decision `mimid-1wgh.357`, all of
+it INVENTED, NOT FROM SPEC, since §2 defines one reply's body and
+nothing about an answer of several lines:
+
+- **Query.** `\x01VERB params\x01`, `VERB` in any case and any word of
+  `mimid_agent_store::service::VERBS`; it runs as `/msg *mimid verb
+  params` would, through the same parser and handlers, in the agent's
+  process and in `mimid-irc` alike. The standard answers above come
+  first, so `VERSION` is the one-line CTCP reply.
+- **Reply.** One NOTICE per piece, `\x01VERB i/n[+] [text]\x01`: `VERB`
+  the query's in upper case, `i` from 1 to `n`, the number of replies;
+  `+` when the text goes on in the next reply with nothing between,
+  where a line was cut to fit 512 octets; `text` the line `/msg` would
+  show, `\x01` written U+2401, NUL U+2400, CR and LF a space. A command
+  that says nothing answers `\x01VERB 0/0\x01`. A script joins the `+`
+  pieces and stops at `i = n`. The answer is held until the command
+  ends, since each reply carries `n`.
+- **Errors.** What is no command is an `ERRMSG`, and nothing runs: an
+  unknown or empty verb, a body holding `\x01` between its delimiters
+  (a second CTCP packed after the first), and `DCC SEND`, a file offered
+  to a service that takes none. A command that ran and failed answers
+  in its own `VERB` replies, in the words `/msg` gives.
+- **`CLIENTINFO`** lists the standard verbs, then every service verb,
+  from the two lists; `CLIENTINFO <verb>` describes each.
 
 **From a peer**, everything passes to the client with its delimiters
 (decision `mimid-bg3e`) except `DCC`, whose delimiters are shown as
@@ -230,7 +257,8 @@ What IRC has no verb for reaches `/msg *mimid` (epic `mimid-1wgh.138`):
 `forget-device`, `help`, `identity`, `invites`, `link`, `password`,
 `passwords`, `report`, `rooms`, `sync`, `tailnet`, `unverify`, `verify`,
 `version`, `whoami`, `xdcc`. The same commands are reachable
-as the raw verb `MIMID`.
+as the raw verb `MIMID`, as `SQUERY *mimid`, and as a CTCP query to
+the nick, answered in framed CTCP replies (§CTCP above).
 
 The identity commands (`identity`, `devices`, `verify`, `unverify`,
 `accept`) are docs/design/identity-trust.md §6.1, built in the
