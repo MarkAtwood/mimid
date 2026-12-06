@@ -1,0 +1,22 @@
+{
+  "id": "mimid-bhdj",
+  "title": "[telemetry] roots: a private CA for an https OTLP collector (mimid and mimid-agent)",
+  "description": "Found by mimid-9ebz's survey of outbound TLS. Both binaries export OpenTelemetry to the operator-chosen [telemetry] endpoint with opentelemetry-otlp's blocking reqwest client (crates/mimid-telemetry/src/export.rs). Over https it trusts the system's roots only (reqwest 0.13 rustls, platform verifier), so a collector whose certificate a private CA issued needs that CA in the system store; there is no setting as [peer_tls] roots or the agent's new [server_tls] roots have. Not done in mimid-9ebz: the exporters would take a reqwest::blocking::Client built with tls_certs_merge through WithHttpConfig::with_http_client, built off the async runtime (a blocking client built or dropped on a runtime thread panics), with a test against an https collector stub, in the crate both binaries share. Decide whether it is wanted: the system store already works, unlike the agent's case.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T21:58:49.229643184Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T21:58:49.229643184Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-bhdj",
+      "depends_on_id": "mimid-9ebz",
+      "type": "discovered-from",
+      "created_at": "2026-12-06T21:58:49.671453193Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
