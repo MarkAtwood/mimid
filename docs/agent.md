@@ -176,6 +176,8 @@ The client logs in with a credential (the token in `<state_dir>/agent-token`, or
 
 Failed logins are never locked out, but after 5 failures from one address in 10 minutes (20 from loopback; IPv6 counted per /64) each further failure is answered after a delay, 1 second doubling to 30, until a login from that address succeeds. At most 32 connections that have not logged in are open at once, 8 per address, and each must log in within 30 seconds.
 
+**The service.** What IRC has no command for is a command to the service nick `*mimid`: `/msg *mimid <command>`, or, from a client that will not open a query with that nick or from a script, the raw verb `/quote MIMID <command>` (some clients spell it `/raw`). Both reach the same commands and get the same answers, as NOTICEs from `*mimid`; a client may show those in its status window rather than in the query. `/msg *mimid help` lists the commands. Use the `/msg` form for `password add`, whose answer is a secret shown once.
+
 **Verifying contacts on IRC.** Your provider says which device belongs to whom; verifying checks that yourself, with the contact, in person or on a call you trust (docs/design/identity-trust.md). All of it is through the service nick:
 
 - `/msg *mimid identity <nick>` shows what can be compared. If you both have did:webvh, a 60-digit comparison code in three rows; if only they do, their 30 digits, labelled *"Verifies bob only. bob can't verify you until you set up did:webvh."*; if they have none, that there is nothing per-user to verify. Then each of their devices: its 30-digit fingerprint, credential and trust. `identity` on yourself shows your own half, which is what a contact compares.
