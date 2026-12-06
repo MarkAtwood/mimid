@@ -340,6 +340,36 @@ fn log_extensions(endpoint: &'static str, extensions: &mimi_protocol::ReceivedEx
     }
 }
 
+/// Logs the reason a peer's hub gave for refusing an update, as received
+/// (decision mimid-1wgh.354): any URI, mimid's or another
+/// implementation's, never interpreted. A malformed entry is logged as
+/// such and ignored, and the response stands.
+fn log_refusal_reason(
+    peer: &Domain,
+    room_id: &str,
+    response: &UpdateRoomResponse,
+    extensions: &mimi_protocol::ReceivedExtensions,
+) {
+    match mimi_protocol::RefusalReason::from_dictionary(extensions.dictionary()) {
+        None => {}
+        Some(Ok(reason)) => tracing::debug!(
+            name: "peer_update_refusal_reason",
+            peer = %peer,
+            room_id,
+            response_code = ?response.result.response_code(),
+            reason = reason.as_str(),
+            "peer hub gave a refusal reason"
+        ),
+        Some(Err(error)) => tracing::debug!(
+            name: "peer_update_refusal_reason_malformed",
+            peer = %peer,
+            room_id,
+            error = &error as &dyn std::error::Error,
+            "peer hub sent a malformed refusal reason; ignored"
+        ),
+    }
+}
+
 impl PeerClient {
     /// A client that identifies itself as `own_domain` and reaches the
     /// peers in `peers`, the configuration's peer map.
@@ -851,6 +881,7 @@ impl PeerClient {
         let (response, extensions) =
             UpdateRoomResponse::decode(profile, &answer).map_err(PeerError::Wire)?;
         log_extensions("update", &extensions);
+        log_refusal_reason(domain, room_id, &response, &extensions);
         response.tls_serialize_detached().map_err(PeerError::Wire)
     }
 

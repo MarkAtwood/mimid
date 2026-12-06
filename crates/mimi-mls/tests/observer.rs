@@ -606,6 +606,50 @@ fn safe_aad_with_trailing_bytes_is_rejected_and_state_is_unchanged() {
     );
 }
 
+/// mls-extensions-11 §4.9: in a group using Safe AAD, an
+/// `authenticated_data` that does not decode as a SafeAAD struct is
+/// refused as [`ObserverError::InvalidSafeAad`], told apart from other MLS
+/// failures so a hub can name it (bead mimid-1wgh.55.6).
+#[test]
+fn malformed_safe_aad_is_its_own_error_and_state_is_unchanged() {
+    let alice = identity(b"alice");
+    let mut member = Member::create(
+        &alice,
+        b"room-observer-bad-aad",
+        &[],
+        &[(SAFE_AAD, vec![0x00])],
+    )
+    .expect("create");
+    let (_, mut bob) = add_mls_rs_member(&alice, &mut member, b"bob");
+    let group_info = bob
+        .group_info_message(true)
+        .expect("mls-rs GroupInfo")
+        .to_bytes()
+        .expect("encode");
+    let store = Store::open_in_memory().expect("store");
+    let ObserverStart { mut observer, .. } =
+        Observer::from_group_info(&store, &group_info, None).expect("from_group_info");
+    let before = snapshot(&observer);
+
+    let malformed = bob
+        .propose_update(vec![
+            0x01, // SafeAADItem aad_items<V>: length 1
+            0xff, // half a component_id: no SafeAADItem fits
+        ])
+        .expect("mls-rs proposes")
+        .to_bytes()
+        .expect("encode");
+    let invalid = |e: &ObserverError| matches!(e, ObserverError::InvalidSafeAad(_));
+    let result = observer.process(&store, &malformed, no_components);
+    assert_rejected_unchanged(result, invalid, &observer, &before);
+    let result = observer.process_proposal(&store, &malformed);
+    assert!(
+        matches!(result, Err(ObserverError::InvalidSafeAad(_))),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&observer), before, "state changed");
+}
+
 /// Documents the `membership_tag` limitation: an Observer has no
 /// membership_key, so a corrupted tag goes unnoticed, while mls-rs, a
 /// member, rejects it.

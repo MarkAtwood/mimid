@@ -243,3 +243,192 @@ async fn the_peer_client_speaks_a_peers_profile_on_update() {
         );
     }
 }
+
+// --- Refusal reasons (bead mimid-1wgh.55.6; decision mimid-1wgh.354) ---
+
+/// The prefix of mimid's reason URIs, as decision mimid-1wgh.55.2 names
+/// it; written out here rather than taken from the code under test.
+const REASON: &str = "tag:reviewcommit.com,2026:mimid:reason:";
+
+fn b_example() -> Domain {
+    Domain::try_from("b.example".to_owned()).unwrap()
+}
+
+/// The offsets in an UpdateRequest of its Commit's group_id content and
+/// authenticated_data content, read from the RFC 9420 §6 framing:
+/// `version` (2), `wire_format` (2), `group_id<V>`, `epoch` (8),
+/// `sender` (1, then a 4-byte leaf index for a member), then
+/// `authenticated_data<V>`. Every length here is a one-byte varint.
+fn commit_offsets(request: &[u8]) -> (usize, usize) {
+    let decoded = UpdateRequest::tls_deserialize_exact(request).unwrap();
+    let mimi_protocol::HandshakeBundle::Commit {
+        proposal_or_commit, ..
+    } = decoded.bundle
+    else {
+        panic!("jt-mls-02 is a Commit");
+    };
+    let commit = proposal_or_commit.as_bytes();
+    let start = request
+        .windows(commit.len())
+        .position(|window| window == commit)
+        .unwrap();
+    assert_eq!(commit[2..4], [0x00, 0x01], "mls_public_message");
+    let group_id_len = usize::from(commit[4]);
+    assert!(group_id_len < 0x40, "one-byte varint");
+    let group_id = start + 5;
+    let sender = group_id + group_id_len + 8;
+    assert_eq!(request[sender], 0x01, "sender_type member");
+    let aad_len = sender + 1 + 4;
+    assert_eq!(request[aad_len], 0x01, "authenticated_data<V>, length 1");
+    assert_eq!(request[aad_len + 1], 0x00, "an empty SafeAAD");
+    (group_id, aad_len + 1)
+}
+
+/// The response in an Extensions190 answer, and its reason URI if any.
+fn reason_of(answer: &[u8]) -> (UpdateRoomResponse, Option<String>) {
+    let (response, extensions) =
+        UpdateRoomResponse::decode(WireProfile::Extensions190, answer).unwrap();
+    assert_eq!(extensions.dropped(), None);
+    let reason = mimi_protocol::RefusalReason::from_dictionary(extensions.dictionary())
+        .map(|reason| reason.unwrap().as_str().to_owned());
+    (response, reason)
+}
+
+/// One refusal path per request: a peer on the #190 profile gets the
+/// reason, a protocol-07 peer gets the same response with nothing added,
+/// byte for byte.
+#[tokio::test]
+async fn a_refusal_carries_its_reason_to_an_extensions190_peer_only() {
+    let room = vectors()["setup"]["room"].as_str().unwrap().to_owned();
+    let plain = jt_mls_02();
+    let (group_id, aad) = commit_offsets(&plain);
+
+    let mut wrong_group = plain.clone();
+    wrong_group[group_id] ^= 0x01;
+    // mls-extensions-11 §4.9: aad_items<V> of length 1 holding no whole
+    // SafeAADItem, so authenticated_data is not a SafeAAD.
+    let mut not_safe_aad = plain.clone();
+    not_safe_aad[aad] = 0x01;
+    // The low byte of the sender's leaf index (just before
+    // authenticated_data<V>): leaf 0 becomes leaf 1, whose key does not
+    // verify alice's signature.
+    let mut wrong_signer = plain.clone();
+    wrong_signer[aad - 2] ^= 0x01;
+
+    let cases: [(&str, Vec<u8>, Domain, &str); 4] = [
+        ("wrong group", wrong_group, a_example(), "wrong-group"),
+        (
+            "not a SafeAAD",
+            not_safe_aad,
+            a_example(),
+            "safe-aad-malformed",
+        ),
+        ("wrong signer", wrong_signer, a_example(), "invalid-mls"),
+        (
+            "From b.example",
+            plain.clone(),
+            b_example(),
+            "from-domain-mismatch",
+        ),
+    ];
+    for (name, request, from, code) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let both = BTreeMap::from([
+            (a_example(), WireProfile::Extensions190),
+            (b_example(), WireProfile::Extensions190),
+        ]);
+        let (store, extended) = hub(&dir.path().join("ext.sqlite"), both).await;
+        let (store07, draft07) = hub(&dir.path().join("d07.sqlite"), BTreeMap::new()).await;
+
+        let body = UpdateRequest::tls_deserialize_exact(&request[..])
+            .unwrap()
+            .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+            .unwrap();
+        let answer = extended.update(&room, &from, &body).await.unwrap();
+        let (response, reason) = reason_of(&answer);
+        assert_eq!(response.result, UpdateResult::NotAllowed, "{name}");
+        assert_eq!(reason, Some(format!("{REASON}{code}")), "{name}");
+
+        // Byte-exact protocol-07: the same response with no field added.
+        let answer07 = draft07.update(&room, &from, &request).await.unwrap();
+        assert_eq!(
+            answer07,
+            response.tls_serialize_detached().unwrap(),
+            "{name}"
+        );
+        close_hub(store, extended).await;
+        close_hub(store07, draft07).await;
+    }
+}
+
+/// Success, and a retry answered from the log, carry no reason.
+#[tokio::test]
+async fn only_a_refusal_carries_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = BTreeMap::from([(a_example(), WireProfile::Extensions190)]);
+    let (store, hub) = hub(&dir.path().join("mimid.sqlite"), profiles).await;
+    let room = vectors()["setup"]["room"].as_str().unwrap().to_owned();
+    let body = UpdateRequest::tls_deserialize_exact(&jt_mls_02()[..])
+        .unwrap()
+        .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+        .unwrap();
+    let (accepted, reason) = reason_of(&hub.update(&room, &a_example(), &body).await.unwrap());
+    assert!(matches!(accepted.result, UpdateResult::Success { .. }));
+    assert_eq!(reason, None);
+    let (retried, reason) = reason_of(&hub.update(&room, &a_example(), &body).await.unwrap());
+    assert_eq!(retried, accepted);
+    assert_eq!(reason, None);
+    close_hub(store, hub).await;
+}
+
+/// PeerClient decodes a peer hub's reason and logs it as received, any
+/// URI; a malformed entry is logged as such, and the response stands.
+#[tokio::test]
+async fn the_peer_client_logs_a_peers_refusal_reason() {
+    let logs = capture_logs();
+    let b = b_example();
+    let response = UpdateRoomResponse {
+        error_description: Utf8String::new("no").unwrap(),
+        result: UpdateResult::NotAllowed,
+    };
+    // Another implementation's own URI: logged as is.
+    let theirs = "https://haven.example/reasons/roles-with-participants";
+    let good = mimi_protocol::RefusalReason::new(theirs)
+        .unwrap()
+        .to_dictionary()
+        .unwrap();
+    // An entry whose data is not an IdentifierUri: its length runs past
+    // the end.
+    let bad = AppDataDictionary::new(&[(mimi_protocol::REFUSAL_REASON, &[0x09, b'x'])]).unwrap();
+    for (dictionary, room) in [
+        (good, "mimi://b.example/r/good"),
+        (bad, "mimi://b.example/r/bad"),
+    ] {
+        let answer = response
+            .encode(WireProfile::Extensions190, &dictionary)
+            .unwrap();
+        let (base, _) = start(answer).await;
+        let client = PeerClient::new(
+            &a_example(),
+            BTreeMap::from([(b.clone(), BaseUrl::try_from(base).unwrap())]),
+        )
+        .unwrap()
+        .with_wire_profiles(BTreeMap::from([(b.clone(), WireProfile::Extensions190)]));
+        let got = client.update(&b, room, jt_mls_02()).await.unwrap();
+        assert_eq!(got, response.tls_serialize_detached().unwrap());
+    }
+    let text = logs.contents();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("peer hub gave a refusal reason")
+                && line.contains(theirs)
+                && line.contains("mimi://b.example/r/good")),
+        "no reason logged:\n{text}"
+    );
+    assert!(
+        text.lines()
+            .any(|line| line.contains("malformed refusal reason")
+                && line.contains("mimi://b.example/r/bad")),
+        "no malformed reason logged:\n{text}"
+    );
+}

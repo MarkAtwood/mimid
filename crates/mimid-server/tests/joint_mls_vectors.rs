@@ -45,6 +45,12 @@
 //! - jt-leave-03: then alice's Commit adding carol that leaves them out:
 //!   refused; mimid answers notAllowed, Haven invalidProposal, and the
 //!   drafts do not say which.
+//!
+//! A refused vector may carry `reason_extensions190`: the refusal reason a
+//! mimid hub sends a peer on the #190 profile (bead mimid-1wgh.55.6;
+//! decision mimid-1wgh.354, INVENTED, NOT FROM SPEC). The replay posts
+//! such a vector again, in that profile's encoding, and checks it; the
+//! protocol-07 answer above is unchanged.
 
 #![forbid(unsafe_code)]
 
@@ -56,13 +62,13 @@ mod update;
 
 use mimi_mls::member::{AppDataUpdate, ExternalSender, Member};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
-use mimi_mls::wire::{GroupInfo, MLSMessage, RatchetTreeOption, Welcome};
+use mimi_mls::wire::{AppDataDictionary, GroupInfo, MLSMessage, RatchetTreeOption, Welcome};
 use mimi_mls::{Identity, KeyPackageKind};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST};
 use mimi_protocol::components::apply_commit_op;
 use mimi_protocol::{
-    GroupInfoOption, HandshakeBundle, ParticipantListData, ParticipantListUpdate, UpdateRequest,
-    UpdateResult, UserRolePair,
+    GroupInfoOption, HandshakeBundle, ParticipantListData, ParticipantListUpdate, RefusalReason,
+    UpdateRequest, UpdateResult, UpdateRoomResponse, UserRolePair, WireProfile,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{BaseRoomPolicy, Capability, Role, RoleData, SingleSourceRoleChangeTargets};
@@ -273,6 +279,14 @@ fn commit_with(
     .unwrap()
 }
 
+/// `vector` with the refusal reason `name` a peer on the #190 profile
+/// gets (decision mimid-1wgh.354).
+fn with_reason(mut vector: Value, name: &str) -> Value {
+    vector["reason_extensions190"] =
+        json!(format!("tag:reviewcommit.com,2026:mimid:reason:{name}"));
+    vector
+}
+
 #[allow(clippy::too_many_arguments, reason = "one argument per vector field")]
 fn update_vector(
     id: &str,
@@ -379,7 +393,7 @@ async fn generate() -> Value {
             "ratchet_tree": hex(&tree),
         },
         "vectors": [
-            update_vector(
+            with_reason(update_vector(
                 "jt-mls-01",
                 "alice adds carol and changes roles_list in the same Commit",
                 &[],
@@ -392,7 +406,7 @@ async fn generate() -> Value {
                     "mimid": "notAllowed: room policy refuses the Commit (protocol-07 §5.3: \"some type of policy or authorization prevented\" it)",
                     "haven": "notAllowed citing room-policy-04 §3 (Haven 78d0165, 2026-11-16; invalidProposal with an empty invalidProposals list before that)",
                 }),
-            ),
+            ), "policy-with-participant-change"),
             update_vector(
                 "jt-mls-02",
                 "alice adds carol and changes base_room_policy (discoverable) in the same Commit",
@@ -548,7 +562,7 @@ async fn generate_leave() -> Value {
                     "haven": "success; bob is no longer a participant (run on Haven 8a1e656, 2026-11-15)",
                 }),
             ),
-            update_vector(
+            with_reason(update_vector(
                 "jt-leave-03",
                 "after jt-leave-01, alice's Commit adding carol that leaves bob's two proposals out",
                 &[&proposals],
@@ -561,7 +575,7 @@ async fn generate_leave() -> Value {
                     "mimid": "notAllowed: the Commit does not include every pending proposal",
                     "haven": "invalidProposal naming both held proposals by ProposalRef (run on Haven 8a1e656, 2026-11-15)",
                 }),
-            ),
+            ), "pending-proposals-omitted"),
         ],
     })
 }
@@ -662,9 +676,67 @@ async fn replay(path: &str) -> usize {
             assert_eq!(current_epoch, 2, "{id}");
         }
         close_hub(store, hub).await;
+        if let Some(reason) = v.get("reason_extensions190") {
+            assert_eq!(
+                reason_to_extensions190_peer(setup, v).await,
+                reason.as_str().unwrap(),
+                "{id}"
+            );
+        }
         checked += 1;
     }
     checked
+}
+
+/// Replays vector `v` on a hub that speaks the #190 profile to the
+/// vector's sender (decision mimid-1wgh.353), and returns the refusal
+/// reason in its answer (decision mimid-1wgh.354).
+async fn reason_to_extensions190_peer(setup: &Value, v: &Value) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, hub) = setup_hub(setup, &dir.path().join("mimid.sqlite")).await;
+    let hub = hub.with_wire_profiles(std::collections::BTreeMap::from([(
+        from(v),
+        WireProfile::Extensions190,
+    )]));
+    let room = v["room"].as_str().unwrap();
+    let encode = |from: &Domain, bytes: Vec<u8>| {
+        if *from == self::from(v) {
+            UpdateRequest::tls_deserialize_exact(&bytes[..])
+                .unwrap()
+                .encode(WireProfile::Extensions190, &AppDataDictionary::default())
+                .unwrap()
+        } else {
+            bytes
+        }
+    };
+    for earlier in v["earlier"].as_array().unwrap() {
+        let sender = earlier_from(v, earlier);
+        let answer = hub
+            .update(room, &sender, &encode(&sender, unhex(earlier)))
+            .await
+            .unwrap();
+        let result = if sender == from(v) {
+            UpdateRoomResponse::decode(WireProfile::Extensions190, &answer)
+                .unwrap()
+                .0
+                .result
+        } else {
+            response(&answer).0
+        };
+        assert_eq!(answer_kind(&result), "success");
+    }
+    let answer = hub
+        .update(room, &from(v), &encode(&from(v), unhex(&v["hex"])))
+        .await
+        .unwrap();
+    let (decoded, extensions) =
+        UpdateRoomResponse::decode(WireProfile::Extensions190, &answer).unwrap();
+    assert_eq!(answer_kind(&decoded.result), v["answer"]);
+    let reason = RefusalReason::from_dictionary(extensions.dictionary())
+        .expect("a reason")
+        .unwrap();
+    close_hub(store, hub).await;
+    reason.as_str().to_owned()
 }
 
 /// The provider an `earlier` request comes from: a proposal bundle is a
