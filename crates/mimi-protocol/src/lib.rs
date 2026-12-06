@@ -76,6 +76,10 @@
 //!   FROM SPEC (decision mimid-1wgh.229). Only mimid's agents set or read
 //!   them; a hub carries them unread, and no AppDataUpdate may change them
 //!   (decision mimid-1wgh.243).
+//! - [`RequiredComponents`], under [`REQUIRED_COMPONENTS`] (0xF025) in a
+//!   KeyMaterialRequest's #190 extensions, is INVENTED, NOT FROM SPEC
+//!   (decision mimid-1wgh.355; mimi-protocol issue 194): unsigned, and
+//!   carried only to a peer that opted in to the #190 profile.
 //! - MLS structures come from [`mimi_mls::wire`], which cannot decode a
 //!   SemiPrivateMessage. A [`HandshakeBundle`] or [`FanoutMessage`] whose
 //!   handshake is a SemiPrivateMessage, which §5.3 and §5.5 allow, is
@@ -237,7 +241,8 @@ pub use uri_template::{MAX_URL_LEN, UriTemplate};
 pub use utf8_string::Utf8String;
 pub use wire_profile::{
     DroppedExtensions, MAX_EXTENSION_ENTRIES, MAX_EXTENSIONS_LEN, MAX_REFUSAL_REASON_LEN,
-    REFUSAL_REASON, ReceivedExtensions, RefusalReason, WireProfile,
+    MAX_REQUIRED_COMPONENTS, REFUSAL_REASON, REQUIRED_COMPONENTS, ReceivedExtensions,
+    RefusalReason, RequiredComponents, WireProfile,
 };
 
 use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize};
@@ -347,6 +352,11 @@ pub enum Error {
     /// mimid-1wgh.354).
     #[error("not a refusal reason: a non-empty URI of at most {MAX_REFUSAL_REASON_LEN} bytes")]
     InvalidRefusalReason,
+    /// A [`RequiredComponents`] was empty or listed more than
+    /// [`MAX_REQUIRED_COMPONENTS`] distinct IDs (INVENTED, NOT FROM SPEC;
+    /// decision mimid-1wgh.355).
+    #[error("not a required components list: 1 to {MAX_REQUIRED_COMPONENTS} component IDs")]
+    InvalidRequiredComponents,
     /// A [`UriTemplate`] was not an RFC 6570 level 1 template.
     #[error("not an RFC 6570 level 1 URI template (byte {index})")]
     InvalidUriTemplate {

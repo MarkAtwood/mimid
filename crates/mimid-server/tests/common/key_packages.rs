@@ -105,6 +105,40 @@ pub fn key_package_message(client: &Client<impl MlsConfig>, last_resort: bool) -
         .unwrap()
 }
 
+/// The components the test rooms' GroupContext requires of every leaf
+/// (the ids in `common::ROOM_APP_COMPONENTS`, mls-extensions-11 §5), so
+/// that a hub asks for KeyPackages listing them (decision
+/// mimid-1wgh.355).
+pub const ROOM_REQUIRES: [u16; 9] = [
+    0x0021, 0x0022, 0x0023, 0x0024, 0x0025, 0x0026, 0x0027, 0x0028, 0x0029,
+];
+
+/// A bare one-time mls-rs KeyPackage from `client` whose LeafNode lists
+/// `components` (fewer than 30) in its `app_components`: an
+/// app_data_dictionary LeafNode extension (mls-extensions-11 §4.6) with
+/// one entry, component 0x0001 holding a §5 `ComponentsList`, encoded by
+/// hand here so that mls-rs only carries it.
+pub fn key_package_listing(client: &Client<impl MlsConfig>, components: &[u16]) -> Vec<u8> {
+    let list: Vec<u8> = components.iter().flat_map(|id| id.to_be_bytes()).collect();
+    let list = opaque(&list); // ComponentsList.component_ids<V>
+    let entry = [&[0x00, 0x01][..], &opaque(&list)].concat(); // app_components, data<V>
+    let mut leaf = ExtensionList::new();
+    leaf.set(Extension::new(
+        ExtensionType::new(APP_DATA_DICTIONARY),
+        opaque(&entry), // component_data<V>
+    ));
+    let message = client
+        .generate_key_package_message(
+            ExtensionList::new(),
+            leaf,
+            Some(MlsTime::from_duration_since_epoch(Duration::from_secs(
+                now_seconds() - 60,
+            ))),
+        )
+        .unwrap();
+    bare(&message)
+}
+
 /// The bare KeyPackage (RFC 9420 §10) inside an mls-rs KeyPackage message.
 pub fn bare(message: &MlsMessage) -> Vec<u8> {
     let bytes = message.to_bytes().unwrap();

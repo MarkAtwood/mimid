@@ -561,6 +561,24 @@ impl VerifiedKeyPackageInfo {
                 .iter()
                 .all(|credential_type| capabilities.credentials().contains(credential_type))
     }
+
+    /// Returns whether the LeafNode's `app_components` lists every
+    /// component in `required`, judged as a group judges a joining leaf
+    /// against its GroupContext's required list (mls-extensions-11 §5):
+    /// GREASE IDs (§5.2) and app_components and safe_aad, whose support is
+    /// implied, are not looked for.
+    ///
+    /// For a keyMaterial request's required components (INVENTED, NOT
+    /// FROM SPEC; decision mimid-1wgh.355), which RequiredCapabilities
+    /// cannot name; a target provider applies it next to
+    /// [`VerifiedKeyPackageInfo::satisfies`].
+    pub fn lists_components(&self, required: &[u16]) -> bool {
+        required.iter().all(|id| {
+            crate::identity::COMPONENT_GREASE.contains(id)
+                || [crate::identity::APP_COMPONENTS, crate::identity::SAFE_AAD].contains(id)
+                || self.app_components.contains(id)
+        })
+    }
 }
 
 /// RFC 9420 §12.4.3.1: `Welcome`.

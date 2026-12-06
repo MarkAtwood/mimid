@@ -3172,6 +3172,17 @@ impl RequiredLists {
             .filter(|id| !COMPONENT_GREASE.contains(id) && ![APP_COMPONENTS, SAFE_AAD].contains(id))
             .collect()
     }
+
+    /// The required app_components ids, filtered as
+    /// [`RequiredLists::required_safe_aad`] is, so that it names exactly
+    /// what [`first_unsupported`] checks.
+    pub(crate) fn required_app_components(&self) -> Vec<ComponentId> {
+        self.app_components
+            .iter()
+            .copied()
+            .filter(|id| !COMPONENT_GREASE.contains(id) && ![APP_COMPONENTS, SAFE_AAD].contains(id))
+            .collect()
+    }
 }
 
 /// Decodes the [`RequiredLists`] of the GroupContext `extensions`; a

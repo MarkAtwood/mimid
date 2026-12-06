@@ -13,7 +13,7 @@ mod common;
 #[path = "common/key_packages.rs"]
 mod key_packages;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,10 +27,11 @@ use key_packages::*;
 use mimi_mls::KeyPackageKind;
 use mimi_mls::member::{ExternalSender, Member};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
-use mimi_mls::wire::{KeyPackageError, MAX_KEY_PACKAGE_LIFETIME_SECONDS};
+use mimi_mls::wire::{AppDataDictionary, KeyPackageError, MAX_KEY_PACKAGE_LIFETIME_SECONDS};
 use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST};
 use mimi_protocol::{
-    ClientKeyMaterial, KeyMaterialResponse, KeyMaterialUserCode, ParticipantListData, UserRolePair,
+    ClientKeyMaterial, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode,
+    MAX_REQUIRED_COMPONENTS, ParticipantListData, REQUIRED_COMPONENTS, UserRolePair, WireProfile,
 };
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimi_room_policy::{Capability, Role, RoleData};
@@ -698,6 +699,56 @@ async fn unsuitable_key_packages_are_nothing_compatible_and_kept() {
     assert_eq!(p.listed().await, BTreeSet::from([reference(&plain)]));
 }
 
+/// A request's required components (decision mimid-1wgh.355) are checked
+/// against each KeyPackage's LeafNode `app_components`, as a group checks
+/// a joining leaf (mls-extensions-11 §5): GREASE ids and the implied
+/// app_components and safe_aad are not looked for.
+#[tokio::test]
+async fn key_packages_lacking_a_required_component_are_nothing_compatible_and_kept() {
+    let p = Provider::open().await;
+    let plain = key_package(&client(TARGET, 30 * DAY, &[]), false);
+    p.upload(TARGET, &plain).await;
+    let serve = |required: &'static [u16]| {
+        let key_packages = Arc::clone(&p.key_packages);
+        async move {
+            decode(
+                &key_packages
+                    .serve_key_material_requiring(&hub_domain(), TARGET, &request(&ask()), required)
+                    .await
+                    .unwrap(),
+            )
+        }
+    };
+
+    let response = serve(&[0xf021]).await;
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+    assert!(matches!(
+        response.clients[..],
+        [ClientKeyMaterial::NothingCompatible {
+            client_capabilities: None,
+            ..
+        }]
+    ));
+    assert_eq!(p.listed().await, BTreeSet::from([reference(&plain)]));
+    assert!(p.claims().await.is_empty());
+
+    let listing = key_package_listing(&client(TARGET, 30 * DAY, &[]), &[0x0003, 0xf021]);
+    p.upload(TARGET, &listing).await;
+    let response = serve(&[0x0003, 0xf021]).await;
+    assert_eq!(response.user_status, KeyMaterialUserCode::PartialSuccess);
+    assert_eq!(served(&response), [listing]);
+    assert_eq!(p.listed().await, BTreeSet::from([reference(&plain)]));
+
+    // Only GREASE (mls-extensions-11 §5.2) and the implied ids: nothing
+    // to look for, so the plain KeyPackage qualifies.
+    let response = serve(&[0x0001, 0x0002, 0x0a0a, 0x7a7a]).await;
+    assert_eq!(response.user_status, KeyMaterialUserCode::PartialSuccess);
+    assert_eq!(served(&response), [plain]);
+}
+
 #[tokio::test]
 async fn uploads_that_fail_a_check_are_refused() {
     let p = Provider::open().await;
@@ -876,6 +927,144 @@ async fn create_room(hub: &Hub) {
     .unwrap();
 }
 
+/// The hub asks its own provider for KeyPackages listing the components
+/// its room requires (decision mimid-1wgh.355): a client without them is
+/// `nothingCompatible` and keeps its KeyPackage; one with them is served.
+#[tokio::test]
+async fn hub_asks_its_own_provider_for_the_components_the_room_requires() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = common::open_hub(&path).await;
+    let own = Arc::new(KeyPackages::new(
+        store.clone(),
+        common::domain(),
+        Arc::new(FixedClock(now_ms())),
+    ));
+    let hub = hub.with_local_key_material(Arc::clone(&own) as _);
+    create_room(&hub).await;
+    let zoe = LocalUser::authenticated(&common::domain(), ZOE).unwrap();
+    // All but the last component the room requires.
+    let lacking = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES[..8]);
+    own.upload_key_package(&zoe, &lacking).await.unwrap();
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    let body = || {
+        request(&Ask {
+            requesting_user: adder,
+            credential_identity: adder,
+            target_user: ZOE,
+            room_id: ROOM_ID,
+            required_capabilities: NO_REQUIREMENTS,
+        })
+    };
+
+    let response = decode(
+        &hub.key_material(ZOE, &domain("b.example"), &body())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+    assert!(matches!(
+        response.clients[..],
+        [ClientKeyMaterial::NothingCompatible { .. }]
+    ));
+    assert_eq!(own.list_key_packages(&zoe).await.unwrap().len(), 1);
+    assert!(claims_in(&path).await.is_empty());
+
+    // A second client whose KeyPackage lists them all, and a component
+    // the request itself names, which a GREASE id and the implied
+    // app_components do not change.
+    let listing = key_package_listing(
+        &client(ZOE, 30 * DAY, &[]),
+        &[ROOM_REQUIRES.as_slice(), &[0xf021]].concat(),
+    );
+    own.upload_key_package(&zoe, &listing).await.unwrap();
+    let response = decode(
+        &hub.key_material_requiring(
+            ZOE,
+            &domain("b.example"),
+            &body(),
+            &[0x0001, 0x0a0a, 0xf021],
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(response.user_status, KeyMaterialUserCode::PartialSuccess);
+    assert_eq!(served(&response), std::slice::from_ref(&listing));
+    assert_eq!(
+        claims_in(&path).await,
+        [(reference(&listing), adder.to_owned(), ROOM_ID.to_owned())]
+    );
+
+    // A component neither KeyPackage lists: nothing left that qualifies.
+    let response = decode(
+        &hub.key_material_requiring(ZOE, &domain("b.example"), &body(), &[0xf022])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+}
+
+/// When the room's components and the request's come to more than
+/// [`MAX_REQUIRED_COMPONENTS`], the hub asks for none (decision
+/// mimid-1wgh.355): a KeyPackage listing none of them is served. At the
+/// cap the union is asked for.
+#[tokio::test]
+async fn hub_asks_for_no_components_past_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = common::open_hub(&path).await;
+    let own = Arc::new(KeyPackages::new(
+        store.clone(),
+        common::domain(),
+        Arc::new(FixedClock(now_ms())),
+    ));
+    let hub = hub.with_local_key_material(Arc::clone(&own) as _);
+    create_room(&hub).await;
+    let zoe = LocalUser::authenticated(&common::domain(), ZOE).unwrap();
+    let plain = key_package(&client(ZOE, 30 * DAY, &[]), false);
+    own.upload_key_package(&zoe, &plain).await.unwrap();
+    let adder = std::str::from_utf8(ADDER).unwrap();
+    let body = || {
+        request(&Ask {
+            requesting_user: adder,
+            credential_identity: adder,
+            target_user: ZOE,
+            room_id: ROOM_ID,
+            required_capabilities: NO_REQUIREMENTS,
+        })
+    };
+    let room = ROOM_REQUIRES.len();
+    let ids = |count: usize| (0x8000..).take(count).collect::<Vec<u16>>();
+
+    // The room's nine and 55 more: 64, the cap, all asked for.
+    let at_cap = ids(MAX_REQUIRED_COMPONENTS - room);
+    let response = decode(
+        &hub.key_material_requiring(ZOE, &domain("b.example"), &body(), &at_cap)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+
+    // One more: none asked for, so the plain KeyPackage is served.
+    let past_cap = ids(MAX_REQUIRED_COMPONENTS - room + 1);
+    let response = decode(
+        &hub.key_material_requiring(ZOE, &domain("b.example"), &body(), &past_cap)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [plain]);
+}
+
 #[tokio::test]
 async fn hub_serves_its_own_users_in_process_after_its_policy_check() {
     let dir = tempfile::tempdir().unwrap();
@@ -889,7 +1078,7 @@ async fn hub_serves_its_own_users_in_process_after_its_policy_check() {
     let hub = hub.with_local_key_material(Arc::clone(&own) as _);
     create_room(&hub).await;
     let zoe = LocalUser::authenticated(&common::domain(), ZOE).unwrap();
-    let kp = key_package(&client(ZOE, 30 * DAY, &[]), false);
+    let kp = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES);
     own.upload_key_package(&zoe, &kp).await.unwrap();
     let adder = std::str::from_utf8(ADDER).unwrap();
     let asking = |requester: &'static str| Ask {
@@ -939,7 +1128,7 @@ async fn remote_requester_gets_our_users_key_package_for_a_room_we_host_over_htt
     ));
     let hub = hub.with_local_key_material(Arc::clone(&own) as _);
     create_room(&hub).await;
-    let kp = key_package(&client(ZOE, 30 * DAY, &[]), false);
+    let kp = key_package_listing(&client(ZOE, 30 * DAY, &[]), &ROOM_REQUIRES);
     own.upload_key_package(
         &LocalUser::authenticated(&common::domain(), ZOE).unwrap(),
         &kp,
@@ -978,6 +1167,107 @@ async fn remote_requester_gets_our_users_key_package_for_a_room_we_host_over_htt
         claims_in(&path).await,
         [(reference(&kp), adder.to_owned(), ROOM_ID.to_owned())]
     );
+}
+
+/// The request [`ask`] under the #190 profile, its extensions holding
+/// one required components entry whose data is `data` as given (decision
+/// mimid-1wgh.355): the length of `components<V>`, then the IDs.
+fn requiring(data: &[u8]) -> Vec<u8> {
+    let entry = AppDataDictionary::new(&[(REQUIRED_COMPONENTS, data)]).unwrap();
+    KeyMaterialRequest::tls_deserialize_exact(request(&ask()).as_slice())
+        .unwrap()
+        .encode(WireProfile::Extensions190, &entry)
+        .unwrap()
+}
+
+/// `components<V>` of `ids`, encoded by hand (RFC 9420 §2.1.2 length).
+fn components(ids: &[u16]) -> Vec<u8> {
+    let list: Vec<u8> = ids.iter().flat_map(|id| id.to_be_bytes()).collect();
+    let len = u16::try_from(list.len()).unwrap();
+    let prefix = if len < 64 {
+        vec![u8::try_from(len).unwrap()]
+    } else {
+        (len | 0x4000).to_be_bytes().to_vec()
+    };
+    [prefix, list].concat()
+}
+
+/// Posts `body` to `/v1/keyMaterial/{TARGET}` of `p`'s provider
+/// (b.example) as the room's hub, a.example, which speaks the #190
+/// profile to it, and decodes the answer in that profile.
+async fn post_from_extensions190_hub(p: &Provider, body: Vec<u8>) -> KeyMaterialResponse {
+    let clock = Arc::new(FixedClock(now_ms()));
+    let hub = Hub::open(p.store.clone(), domain("b.example"), clock.clone())
+        .await
+        .unwrap()
+        .with_wire_profiles(BTreeMap::from([(hub_domain(), WireProfile::Extensions190)]));
+    let follower = Follower::new(domain("b.example"), p.store.clone(), clock)
+        .with_key_packages(Arc::clone(&p.key_packages));
+    let base = BaseUrl::try_from("https://mimi.b.example".to_owned()).unwrap();
+    let response = router(directory(&base), Arc::new(hub), Arc::new(follower))
+        .oneshot(
+            Request::post("/v1/keyMaterial/mimi%3A%2F%2Fb.example%2Fu%2Fbob")
+                .header(header::FROM, "mimi@a.example")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let (response, extensions) =
+        KeyMaterialResponse::decode(WireProfile::Extensions190, &bytes).unwrap();
+    assert!(extensions.iter().all(|client| client.is_empty()));
+    response
+}
+
+/// The target provider reads the required components entry from a #190
+/// hub's request and checks each KeyPackage against it (decision
+/// mimid-1wgh.355); a malformed entry is ignored, and the request served
+/// as protocol-07 would.
+#[tokio::test]
+async fn a_target_provider_honours_a_hubs_required_components_over_http() {
+    let p = Provider::open().await;
+    let plain = key_package(&client(TARGET, 30 * DAY, &[]), false);
+    p.upload(TARGET, &plain).await;
+
+    let response = post_from_extensions190_hub(&p, requiring(&components(&[0xf021]))).await;
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+    assert!(matches!(
+        response.clients[..],
+        [ClientKeyMaterial::NothingCompatible { .. }]
+    ));
+    assert!(p.claims().await.is_empty());
+
+    // Out of order: malformed, so ignored.
+    let response = post_from_extensions190_hub(&p, requiring(&components(&[0xf021, 0x0003]))).await;
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [plain]);
+}
+
+/// At [`MAX_REQUIRED_COMPONENTS`] the entry is honoured; one past it, it
+/// is ignored (decision mimid-1wgh.355).
+#[tokio::test]
+async fn required_components_at_and_past_the_cap() {
+    let p = Provider::open().await;
+    let plain = key_package(&client(TARGET, 30 * DAY, &[]), false);
+    p.upload(TARGET, &plain).await;
+    let ids = |count: u16| (0x8000..0x8000 + count).collect::<Vec<u16>>();
+    let cap = u16::try_from(MAX_REQUIRED_COMPONENTS).unwrap();
+
+    let response = post_from_extensions190_hub(&p, requiring(&components(&ids(cap)))).await;
+    assert_eq!(
+        response.user_status,
+        KeyMaterialUserCode::NoCompatibleMaterial
+    );
+    assert!(p.claims().await.is_empty());
+
+    let response = post_from_extensions190_hub(&p, requiring(&components(&ids(cap + 1)))).await;
+    assert_eq!(response.user_status, KeyMaterialUserCode::Success);
+    assert_eq!(served(&response), [plain]);
 }
 
 /// Stores `key_package` for `user` without the upload checks, as a row

@@ -17,16 +17,24 @@
 //!    mimid-1wgh.6.63).
 //! 6. Room policy must let `requestingUser` add participants
 //!    ([`policy::authorize_key_material`]).
-//! 7. A target user at this provider is served in-process by the
+//! 7. The required components are the ones the room's current
+//!    GroupContext requires in its `app_components` list
+//!    (mls-extensions-11 §5), with any the request already named
+//!    ([`Hub::key_material_requiring`]): INVENTED, NOT FROM SPEC, decision
+//!    mimid-1wgh.355. Over [`MAX_REQUIRED_COMPONENTS`] none are asked for.
+//! 8. A target user at this provider is served in-process by the
 //!    [`LocalKeyMaterial`] the hub was given ([`Hub::with_local_key_material`]),
-//!    with the hub's domain as `From`, and its response is returned as is
-//!    (decision mimid-1wgh.7.11). A hub given none answers
-//!    [`HubError::NotImplemented`] (decision mimid-1wgh.6.64).
-//! 8. The request bytes, as received, go to the target user's provider
-//!    ([`PeerClient::key_material`](crate::peer::PeerClient::key_material)); its `200` body must decode as a
+//!    with the hub's domain as `From` and the required components, and its
+//!    response is returned as is (decision mimid-1wgh.7.11). A hub given
+//!    none answers [`HubError::NotImplemented`] (decision mimid-1wgh.6.64).
+//! 9. The request bytes, as received, go to the target user's provider
+//!    ([`PeerClient::key_material`](crate::peer::PeerClient::key_material)),
+//!    with the required components in its #190 extensions if that peer
+//!    speaks that profile; its `200` body must decode as a
 //!    [`KeyMaterialResponse`] and is returned as received.
 //!
-//! A request refused at steps 2 to 4 or 6 gets a `noConsent` response
+//! A request refused at steps 2 to 4, 6 or 7 (a room whose required
+//! components cannot be read) gets a `noConsent` response
 //! with no clients: §5.2 defines no code for a refusal by the hub, and
 //! `noConsent` is its catch-all (decision mimid-1wgh.6.62). Nothing is
 //! written. A failure of the target provider is [`HubError::Peer`] or
@@ -43,14 +51,19 @@
 //! - Key material for users of this provider is served only if the hub
 //!   was given a [`LocalKeyMaterial`].
 //! - The relayed response is checked to decode, not to answer for the
-//!   target user, and its KeyPackages are not verified.
+//!   target user, and its KeyPackages are not verified, nor checked
+//!   against the required components.
+//! - A protocol-07 peer is not told the required components, and the
+//!   room's `safe_aad` requirement is told to nobody (decision
+//!   mimid-1wgh.355).
 
 use std::future::Future;
 use std::pin::Pin;
 
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_protocol::{
-    IdentifierUri, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode, Protocol,
+    IdentifierUri, KeyMaterialRequest, KeyMaterialResponse, KeyMaterialUserCode,
+    MAX_REQUIRED_COMPONENTS, Protocol, RequiredComponents,
 };
 
 use super::policy;
@@ -71,12 +84,15 @@ pub type LocalKeyMaterialFuture<'a> =
 pub trait LocalKeyMaterial: Send + Sync {
     /// Answers the TLS-encoded `KeyMaterialRequest` `request` for
     /// `target_user`, a user of this provider, as if it had arrived from
-    /// `from`. Returns the TLS-encoded `KeyMaterialResponse`.
+    /// `from`, serving only KeyPackages whose LeafNode lists every
+    /// component in `required_components` (decision mimid-1wgh.355).
+    /// Returns the TLS-encoded `KeyMaterialResponse`.
     fn key_material<'a>(
         &'a self,
         target_user: &'a str,
         from: &'a Domain,
         request: &'a [u8],
+        required_components: &'a [u16],
     ) -> LocalKeyMaterialFuture<'a>;
 }
 
@@ -86,6 +102,7 @@ pub(super) async fn key_material(
     target_user: &str,
     from: &Domain,
     request: &[u8],
+    requested: &[u16],
 ) -> Result<Vec<u8>, HubError> {
     let decoded =
         KeyMaterialRequest::tls_deserialize_exact(request).map_err(HubError::InvalidRequest)?;
@@ -109,7 +126,7 @@ pub(super) async fn key_material(
     }
     crate::hub::note_non_user_uri("requestingUser", identity);
 
-    {
+    let required = {
         // A `&Room` must not live across an await, and the lock must not be
         // held across the request to the peer.
         let rooms = hub.rooms.lock().await;
@@ -137,7 +154,21 @@ pub(super) async fn key_material(
             );
             return no_consent(target_user);
         }
-    }
+        // Decision mimid-1wgh.355.
+        let room_requires = match room.observer.required_app_components() {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!(
+                    name: "key_material_components_unusable",
+                    room_id = tbs.room_id.as_str(),
+                    error = &error as &dyn std::error::Error,
+                    "room's required components unreadable; keyMaterial refused"
+                );
+                return refuse(target_user, "room's required components unreadable");
+            }
+        };
+        required_components(tbs.room_id.as_str(), requested, &room_requires)
+    };
 
     // Routed by the RFC 3986 §6.2.2 normal form, so an uppercase host still
     // reaches its provider (decision mimid-1wgh.52); the path keeps the
@@ -155,7 +186,7 @@ pub(super) async fn key_material(
             .as_ref()
             .ok_or(HubError::NotImplemented("keyMaterial for local users"))?;
         let response = local
-            .key_material(target_user, &hub.domain, request)
+            .key_material(target_user, &hub.domain, request, &required)
             .await
             .map_err(HubError::LocalKeyMaterial)?;
         tracing::info!(
@@ -170,7 +201,7 @@ pub(super) async fn key_material(
         .as_ref()
         .ok_or_else(|| HubError::Peer(PeerError::UnknownPeer(target_domain.clone())))?;
     let response = peers
-        .key_material(&target_domain, target_user, request.to_vec())
+        .key_material(&target_domain, target_user, request.to_vec(), &required)
         .await
         .map_err(HubError::Peer)?;
     // Read as the requester does (bead mimid-1wgh.46.1.7.1): a known
@@ -195,6 +226,30 @@ pub(super) async fn key_material(
         "keyMaterial relayed"
     );
     Ok(response)
+}
+
+/// The components to ask the target for: those the room requires and
+/// those the request named, sorted, or none if they are more than
+/// [`MAX_REQUIRED_COMPONENTS`] (decision mimid-1wgh.355). Asking for none
+/// leaves the room's own validation of the Add to refuse an unfit
+/// KeyPackage, as under protocol-07.
+fn required_components(room_id: &str, requested: &[u16], room_requires: &[u16]) -> Vec<u16> {
+    let ids = requested.iter().chain(room_requires).copied();
+    match RequiredComponents::new(ids) {
+        Ok(required) => required.components().to_vec(),
+        Err(_) if requested.is_empty() && room_requires.is_empty() => Vec::new(),
+        Err(_) => {
+            tracing::warn!(
+                name: "key_material_components_over_cap",
+                room_id,
+                requested = requested.len(),
+                room_requires = room_requires.len(),
+                cap = MAX_REQUIRED_COMPONENTS,
+                "too many required components to ask for; asking for none"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Logs why a request is refused and answers `noConsent` (decision

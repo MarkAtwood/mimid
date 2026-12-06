@@ -39,7 +39,9 @@ use mimid_server::peer::PeerClient;
 use mimid_server::store::{BearerToken, Store};
 use mimid_server::stream::{self, StreamOptions};
 
-use key_packages::{Ask, DAY, NO_REQUIREMENTS, client, key_package, request};
+use key_packages::{
+    Ask, DAY, NO_REQUIREMENTS, ROOM_REQUIRES, client, key_package_listing, request,
+};
 use live::{Listener, Live, Op};
 
 const ALICE: &str = "mimi://a.example/u/alice";
@@ -109,7 +111,7 @@ async fn fixture_with(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
         key_packages
             .upload_key_package(
                 &LocalUser::authenticated(&domain(), BOB).unwrap(),
-                &key_package(&bob_client, false),
+                &key_package_listing(&bob_client, &ROOM_REQUIRES),
             )
             .await
             .unwrap();

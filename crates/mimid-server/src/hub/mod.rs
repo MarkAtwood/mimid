@@ -1186,7 +1186,26 @@ impl Hub {
         from: &Domain,
         request: &[u8],
     ) -> Result<Vec<u8>, HubError> {
-        key_material::key_material(self, target_user, from, request).await
+        key_material::key_material(self, target_user, from, request, &[]).await
+    }
+
+    /// As [`Hub::key_material`], for a request that already names
+    /// `requested`, the component IDs of its required components entry
+    /// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.355). The hub asks
+    /// the target for KeyPackages listing those and the ones the room's
+    /// GroupContext requires.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Hub::key_material`].
+    pub async fn key_material_requiring(
+        &self,
+        target_user: &str,
+        from: &Domain,
+        request: &[u8],
+        requested: &[u16],
+    ) -> Result<Vec<u8>, HubError> {
+        key_material::key_material(self, target_user, from, request, requested).await
     }
 }
 

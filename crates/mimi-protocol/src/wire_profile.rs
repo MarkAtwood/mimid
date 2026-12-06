@@ -41,6 +41,7 @@
 //! | Constant | Field | Data |
 //! |---|---|---|
 //! | [`REFUSAL_REASON`] (0xF024) | `update_response_extensions` | [`RefusalReason`] (decision mimid-1wgh.354) |
+//! | [`REQUIRED_COMPONENTS`] (0xF025) | `key_material_request_extensions` | [`RequiredComponents`] (decision mimid-1wgh.355) |
 
 use std::io::Read;
 
@@ -139,6 +140,131 @@ impl RefusalReason {
             let reason = IdentifierUri::tls_deserialize(reader)?;
             Self::new(reason.as_str())
                 .map_err(|error| tls_codec::Error::DecodingError(error.to_string()))
+        }))
+    }
+}
+
+/// `required_components`, the `key_material_request_extensions` entry
+/// that names the components a KeyPackage's LeafNode must list in its
+/// `app_components` (mls-extensions-11 §5) to be served, carrying a
+/// [`RequiredComponents`].
+///
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.355; mimi-protocol issue
+/// 194): a value in the private-use range 0x8000 to 0xFFFF of
+/// mls-extensions-11 §7.5, next after [`REFUSAL_REASON`].
+pub const REQUIRED_COMPONENTS: u16 = 0xf025;
+
+/// The most component IDs a [`RequiredComponents`] may list (INVENTED,
+/// NOT FROM SPEC; decision mimid-1wgh.355). A received entry over it is
+/// ignored; a list over it cannot be built.
+pub const MAX_REQUIRED_COMPONENTS: usize = 64;
+
+/// The data of a [`REQUIRED_COMPONENTS`] entry: the components every
+/// KeyPackage served must support, because the room requires them in its
+/// GroupContext `app_components` list (mls-extensions-11 §5; decision
+/// mimid-1wgh.355).
+///
+/// ```text
+/// struct { ComponentID components<V>; } RequiredComponents;
+/// ```
+///
+/// The layout of mls-extensions-11 §5 `ComponentsList`. The list is not
+/// empty (no requirement is no entry), has at most
+/// [`MAX_REQUIRED_COMPONENTS`] IDs, and is strictly ascending, so each
+/// set has one encoding. A target provider that finds the entry
+/// malformed ignores it and serves the request as protocol-07 would.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RequiredComponents {
+    components: Vec<u16>,
+}
+
+impl RequiredComponents {
+    /// The set of `components`, sorted and without repeats.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRequiredComponents`] if `components` is empty or
+    /// holds more than [`MAX_REQUIRED_COMPONENTS`] distinct IDs.
+    pub fn new(components: impl IntoIterator<Item = u16>) -> Result<Self, Error> {
+        let set: std::collections::BTreeSet<u16> = components.into_iter().collect();
+        if set.is_empty() || set.len() > MAX_REQUIRED_COMPONENTS {
+            return Err(Error::InvalidRequiredComponents);
+        }
+        Ok(Self {
+            components: set.into_iter().collect(),
+        })
+    }
+
+    /// The component IDs, in ascending order.
+    pub fn components(&self) -> &[u16] {
+        &self.components
+    }
+
+    /// The `key_material_request_extensions` dictionary carrying this
+    /// list alone.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the entry cannot be encoded.
+    pub fn to_dictionary(&self) -> Result<AppDataDictionary, tls_codec::Error> {
+        AppDataDictionary::new(&[(REQUIRED_COMPONENTS, &self.to_data())])
+    }
+
+    /// The entry's data: the vector's length in bytes as an RFC 9420
+    /// §2.1.2 varint, then each ID as a big-endian `uint16`.
+    fn to_data(&self) -> Vec<u8> {
+        let len = 2 * self.components.len();
+        // At most 2 * MAX_REQUIRED_COMPONENTS = 128 bytes, so one or two
+        // varint bytes, each value below 256.
+        let [high, low] = u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes();
+        let mut data = if len <= 0x3f {
+            vec![low]
+        } else {
+            vec![0x40 | high, low]
+        };
+        for id in &self.components {
+            data.extend(id.to_be_bytes());
+        }
+        data
+    }
+
+    /// The list in `dictionary`'s [`REQUIRED_COMPONENTS`] entry: `None` if
+    /// there is none, and an error if its data is not a
+    /// [`RequiredComponents`]. A caller ignores a malformed entry rather
+    /// than the request that carries it (decision mimid-1wgh.355).
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the data is not exactly one vector of
+    /// `uint16` with a minimum-size length, or the list is empty, over
+    /// [`MAX_REQUIRED_COMPONENTS`] or not strictly ascending.
+    pub fn from_dictionary(
+        dictionary: &AppDataDictionary,
+    ) -> Option<Result<Self, tls_codec::Error>> {
+        let data = dictionary.get(REQUIRED_COMPONENTS)?;
+        Some(exact(data, |reader| {
+            let (len, _) = read_varint(reader)?;
+            if len == 0 || len % 2 != 0 || len / 2 > MAX_REQUIRED_COMPONENTS {
+                return Err(tls_codec::Error::DecodingError(format!(
+                    "components<V> of {len} bytes is not 1 to \
+                     {MAX_REQUIRED_COMPONENTS} uint16"
+                )));
+            }
+            // Within the cap: at most 128 bytes allocated.
+            let mut bytes = vec![0u8; len];
+            read_exact(reader, &mut bytes)?;
+            let components: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            if components.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(tls_codec::Error::DecodingError(
+                    "components are not strictly ascending".to_owned(),
+                ));
+            }
+            Ok(Self { components })
         }))
     }
 }
