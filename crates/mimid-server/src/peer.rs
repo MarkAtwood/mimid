@@ -83,6 +83,10 @@ pub const CATCH_UP_ENDPOINT: &str = "catchUp";
 /// [`crate::provider_auth::RequestSigner`] covers it when the request
 /// carries it, so a proxy that strips or rewrites the sequence fails the
 /// signature rather than silently renumbering a room.
+///
+/// Its value is an RFC 9651 Integer: [`PeerClient::notify`] writes it bare,
+/// and [`crate::fanout_sequence`] reads it with any parameters skipped
+/// (decision mimid-1wgh.37.104.16).
 pub const FANOUT_SEQUENCE_HEADER: &str = "mimi-fanout-sequence";
 
 /// The longest directory document accepted, in bytes. INVENTED, NOT FROM

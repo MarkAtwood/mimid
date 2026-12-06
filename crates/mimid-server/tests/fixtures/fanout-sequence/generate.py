@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Writes cases.txt: mimi-fanout-sequence field values and what RFC 9651
+says a receiver gets from each (bead mimid-1wgh.37.104.18).
+
+Each case is a field value written out as text below, with the outcome
+read off RFC 9651 sections 3.3.1 and 4.2 by hand and the source named
+beside it. This script only hex-encodes the text and spells out each
+byte; it imports nothing from mimid. Run with python3 -I from this
+directory; it writes cases.txt next to itself.
+"""
+
+import os
+
+# (value bytes, expected, source and reason)
+# expected: a decimal sequence, "canonical" appended when the value is the
+# bare form the writer emits (re-encoding applies), or "ignore:<kind>" with
+# kind one of syntax, not-integer, out-of-range.
+CASES = [
+    (b"42", "42 canonical", "RFC 9651 s3.3.1 example: Example-Integer: 42"),
+    (b"5", "5 canonical", "RFC 9651 s3.3 example: Example-Integer: 5"),
+    (b"5; foo=bar", "5", "RFC 9651 s3.3 example, token parameter ignored"),
+    (b"1; a; b=?0", "1", "RFC 9651 s3.1.2 example, Boolean parameters ignored"),
+    (b'2; foourl="https://foo.example.com/"', "2",
+     "RFC 9651 s2.1 example, String parameter ignored"),
+    (b"999999999999999", "999999999999999 canonical",
+     "s3.3.1 upper bound, fifteen digits"),
+    (b"1000000000000000", "ignore:syntax", "s4.2.4 step 7.5: sixteen digits"),
+    (b"0", "ignore:out-of-range", "draft: a sequence begins at 1"),
+    (b"-1", "ignore:out-of-range", "negative Integer"),
+    (b"-0", "ignore:out-of-range", "s3.3.1 signed zero is zero"),
+    (b"007", "7", "s4.2.4 accepts leading zeros; not canonical"),
+    (b" 42  ", "42", "s4.2 steps 2 and 6 discard leading and trailing SP"),
+    (b"\t42", "ignore:syntax", "s4.2 discards SP only, not HTAB"),
+    (b"42\t", "ignore:syntax", "trailing HTAB is left over"),
+    (b"4.2", "ignore:not-integer", "s4.2.4 Decimal"),
+    (b"1.0", "ignore:not-integer", "s4.2.4 Decimal with zero fraction"),
+    (b"1.", "ignore:syntax", "s4.2.4 step 9.1: decimal ends in '.'"),
+    (b"(42)", "ignore:syntax", "Inner List is not an Item (s4.2.3.1 step 8)"),
+    (b"42, 43", "ignore:syntax", "a List, or two field lines combined"),
+    (b'"42"', "ignore:not-integer", "s3.3.3 String"),
+    (b"abc", "ignore:not-integer", "s3.3.4 Token"),
+    (b"?1", "ignore:not-integer", "s3.3.6 Boolean"),
+    (b"@42", "ignore:not-integer", "s3.3.7 Date"),
+    (b"+42", "ignore:syntax", "s4.2.3.1: '+' starts no bare item"),
+    (b"42abc", "ignore:syntax", "characters after the Item"),
+    (b"42 ;a", "ignore:syntax", "s4.2.3.2: SP before ';' ends parameters"),
+    (b"42;", "ignore:syntax", "s4.2.3.3: empty key"),
+    (b"42;A=1", "ignore:syntax", "s4.2.3.3: key must start lcalpha or '*'"),
+    (b"42;a=", "ignore:syntax", "s4.2.3.1: empty bare item"),
+    (b'42;a="open', "ignore:syntax", "s4.2.5 step 5: unterminated String"),
+    (b'42;a="x\\y"', "ignore:syntax", "s4.2.5 step 4.2.3: bad escape"),
+    (b'42;a="x\\"y"', "42", "s4.2.5: escaped DQUOTE"),
+    (b"42;chain=:AAECAw==:", "42", "s4.2.7 Byte Sequence, padded"),
+    (b"42;chain=:AAECAw:", "42", "s4.2.7: padding absent, SHOULD NOT fail"),
+    (b"42;chain=:AAECAx==:", "42", "s4.2.7: non-zero pad bits, SHOULD NOT fail"),
+    (b"42;chain=:AA*A:", "ignore:syntax", "s4.2.7 step 6: outside base64"),
+    (b"42;chain=:AAECAw==", "ignore:syntax", "s4.2.7 step 3: no closing ':'"),
+    (b"42;b=?2", "ignore:syntax", "s4.2.8 step 5"),
+    (b"42;d=@1.5", "ignore:syntax", "s4.2.9 step 4: Date is a Decimal"),
+    (b'42;d=%"caf%c3%a9"', "42", "s4.2.10 Display String, UTF-8 e-acute"),
+    (b'42;d=%"%ff"', "ignore:syntax", "s4.2.10 step 4.4.1: not UTF-8"),
+    (b'42;d=%"%C3%A9"', "ignore:syntax", "s4.2.10 step 4.3.2: uppercase hex"),
+    (b"42;a=1.2345", "ignore:syntax", "s4.2.4 step 9.2: four fraction digits"),
+    (b"42;a=(1)", "ignore:syntax", "a parameter value is a bare item"),
+    (b"42;a=1;a=2", "42", "s4.2.3.2 step 7: a repeated key overwrites"),
+    (b"42;*k-_.9=tok/en:x", "42", "s4.2.3.3 key and s4.2.6 token characters"),
+    (b"42\x00", "ignore:syntax", "NUL after the Item"),
+    (b"\x00", "ignore:syntax", "NUL alone"),
+    (b"", "ignore:syntax", "empty value: s4.2.3.1 step 8"),
+    (b"42 \xc3\xa9", "ignore:syntax", "s4.2 step 1: not ASCII"),
+    (b"\xe2\x80\xae42", "ignore:syntax", "U+202E RIGHT-TO-LEFT OVERRIDE, not ASCII"),
+    (b"4\xe2\x80\x8b2", "ignore:syntax", "U+200B ZERO WIDTH SPACE, not ASCII"),
+    (b"42;a=\"\x1f\"", "ignore:syntax", "s4.2.5 step 4.4: control character"),
+]
+
+
+def spell(value: bytes) -> str:
+    out = []
+    for b in value:
+        if 0x21 <= b <= 0x7E:
+            out.append(f"{b:02x} '{chr(b)}'")
+        elif b == 0x20:
+            out.append("20 SP")
+        elif b == 0x09:
+            out.append("09 HTAB")
+        else:
+            out.append(f"{b:02x}")
+    return "  ".join(out) if out else "(no bytes)"
+
+
+def main() -> None:
+    lines = [
+        "# Generated by generate.py; see PROVENANCE. One case per line:",
+        "#   <hex of the field value, or - for empty> <expected> [canonical]",
+        "# preceded by a comment naming its source and spelling each byte.",
+    ]
+    for value, expected, why in CASES:
+        lines.append("")
+        lines.append(f"# {why}")
+        lines.append(f"# {spell(value)}")
+        lines.append(f"{value.hex() or '-'} {expected}")
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "cases.txt"), "w", encoding="ascii") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+if __name__ == "__main__":
+    main()

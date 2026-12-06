@@ -120,7 +120,9 @@ message. The same `MLSMessage` fanned out to five followers is one
 message at one sequence, and if it were ever re-sent the sequence would
 be the thing that said so.
 
-**An HTTP header, `mimi-fanout-sequence`** (bead mimid-1wgh.37.104.1).
+**An HTTP header, `mimi-fanout-sequence`** (bead mimid-1wgh.37.104.1),
+whose value is an RFC 9651 Integer with any parameters ignored (§7.1;
+decision mimid-1wgh.37.104.16).
 Franking does not reach it either way: the frank is inside
 `FanoutMessage`, and reading (2) puts the sequence outside it, so
 neither a header nor a wrapper is franked. What can cover it is the RFC
@@ -230,11 +232,20 @@ or quietly omit.
 The natural answer is for the hub to sign a running hash over the fanout
 stream — a chain entry over (previous, sequence, message digest) — so
 any holder can prove a message's position and no holder can hide a gap.
-That is an addition to *this* design, not only to §7's, and it is much
-cheaper to assign alongside the sequence in §4 than to retrofit once
-other implementations parse the envelope. Bead mimid-1wgh.37.104.16
-carries the question, which is also question 2 of bead
-mimid-1wgh.37.105.
+That is an addition to *this* design, not only to §7's, and assigning
+it later looked costly: a retrofit once other implementations parse the
+envelope.
+
+**Settled 2026-12-05 by decision mimid-1wgh.37.104.16** (Mark): the
+chain entry is left to peer-to-peer backlog, as question 2 of bead
+mimid-1wgh.37.105, and the retrofit cost is removed now instead.
+`mimi-fanout-sequence` is an RFC 9651 Structured Field Item of type
+Integer, from 1 to 999,999,999,999,999, and a receiver ignores every
+parameter it does not understand. A bare sequence is the same bytes as
+before, and a later chain entry rides as a parameter (say
+`;chain=:...:`) that a parser knowing only the sequence skips.
+draft-atwood-mimi-catchup says so; mimid reads it in
+`mimid_server::fanout_sequence` and still writes a bare Integer.
 
 ### 7.2 What still has no answer
 
@@ -401,10 +412,13 @@ All answered 2026-11-22. Each is a closed decision bead.
    to keep in view.~~ **Decided 2026-11-22: promoted to a design item of
    its own**, bead mimid-1wgh.37.105, on the strength of the hub-outage
    resilience argument. §7 states the result, and it surfaced one thing
-   this note should settle now rather than later: whether the hub
-   signs a hash-chain entry alongside the sequence (§7.1, bead
-   mimid-1wgh.37.104.16), without which a peer-served fanout's position
-   cannot be verified.
+   this note had to settle then rather than later: whether the hub
+   signs a hash-chain entry alongside the sequence, without which a
+   peer-served fanout's position cannot be verified. **Settled
+   2026-12-05 by decision mimid-1wgh.37.104.16**: not now; the chain
+   stays with bead mimid-1wgh.37.105, and the header became an RFC 9651
+   Integer whose parameters are ignored, so the entry can be added as a
+   parameter without breaking a receiver (§7.1).
 
 The header-versus-wrapper choice is settled in §4: an HTTP header,
 `mimi-fanout-sequence`, covered by the RFC 9421 signature.
