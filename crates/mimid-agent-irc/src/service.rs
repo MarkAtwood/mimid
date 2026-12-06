@@ -46,11 +46,15 @@
 //! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
 //!   neither MIMI operation carries one.
 //! - Outside the agent's process the room commands but `call` run at the
-//!   agent, a channel sent as its room URI and a nick as its user's URI,
-//!   and answer with URIs; a line `burn` sent is shown as one from the
-//!   user's other device would be, also without `echo-message`. `call`
-//!   is refused there (decision mimid-1wgh.301), though the agent's
-//!   `Service` now takes it by room URI: bead mimid-1wgh.138.21.
+//!   agent, a channel sent as its room URI and a nick as its user's URI.
+//!   The answer is said as in process (bead mimid-1wgh.138.22): the room
+//!   it names first by URI is named by its channel, and a line `burn`
+//!   sent is known by the msgid the answer names
+//!   ([`mimid_agent_store::service::sent_line`]) and shown back only with
+//!   `echo-message`. Users in the answer stay URIs (decision
+//!   mimid-1wgh.301). `call` is refused there (decision
+//!   mimid-1wgh.301), though the agent's `Service` now takes it by room
+//!   URI: bead mimid-1wgh.138.21.
 
 use std::sync::Arc;
 
@@ -62,7 +66,7 @@ use mimid_agent_store::Store;
 use mimid_agent_store::api::{BlobAccessError, RemoteError};
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::record::{Invite, RoomStatus};
-use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName};
+use mimid_agent_store::service::{self, Caller, Command, Dialect, IRC_ROOM, RoomName, SentLine};
 
 /// The help text, one NOTICE a line, and the lines the `HELP` verb
 /// returns as 705s (`crate::command`): one source, so the two paths
@@ -411,10 +415,12 @@ impl Session {
                     format!("{verb} {room} {rest}").trim_end().to_owned()
                 }
             };
+            let burn = matches!(command, Command::Burn { .. });
+            let shown = self.room_channel(&room);
             match client.service(&sent).await {
                 Ok(lines) => {
                     for line in lines {
-                        self.service_says(&line);
+                        self.room_command_says(&line, burn, shown.as_ref());
                     }
                 }
                 Err(error) => self.service_says(&agent_did_not_answer(&error)),
@@ -865,6 +871,56 @@ impl Session {
         self.service_says(&format!("{channel}: not sent: {NO_CALL_OUT_OF_PROCESS}"));
     }
 
+    /// Room `uri`'s URI as the agent writes it, its record's, and the
+    /// channel it is shown as here, if it has one: what a room command
+    /// answered at the agent names by URI and in process by the channel
+    /// (bead mimid-1wgh.138.22).
+    fn room_channel(&self, uri: &str) -> Option<(String, String)> {
+        let normal = mimid_agent_store::catalogue::scan::room_uri(uri);
+        let record = self
+            .shared
+            .store
+            .state()
+            .rooms
+            .values()
+            .find(|room| room.uri == uri || normal.as_deref() == Some(room.uri.as_str()))
+            .map(|room| room.uri.clone())?;
+        let channel = channel_of_uri(&*self.shared, &record)?;
+        Some((record, channel))
+    }
+
+    /// Says `line`, of the agent's answer to a room command (bead
+    /// mimid-1wgh.138.14), as the command run in process would: the room
+    /// it names first by URI, if `shown` gives it a channel here, named
+    /// by the channel; for `burn`, the line telling of the message sent
+    /// becomes its msgid, kept so that the feed shows the message as this
+    /// connection's own send (only with echo-message), and if it is
+    /// queued the server's NOTICE that says so (bead mimid-1wgh.138.22).
+    fn room_command_says(&mut self, line: &str, burn: bool, shown: Option<&(String, String)>) {
+        if burn && let Some(sent) = service::sent_line(line) {
+            match sent {
+                SentLine::Sent { msgid, .. } => {
+                    self.own_msgids.insert(msgid.to_owned());
+                }
+                SentLine::Queued { room, msgid } => {
+                    self.own_msgids.insert(msgid.to_owned());
+                    let target = match shown {
+                        Some((uri, channel)) if uri == room => channel.clone(),
+                        _ => room.to_owned(),
+                    };
+                    self.tell_queued(&target);
+                }
+                // A kind this version does not know is said as it came.
+                _ => self.service_says(line),
+            }
+            return;
+        }
+        match shown {
+            Some((uri, channel)) => self.service_says(&with_channel(line, uri, channel)),
+            None => self.service_says(line),
+        }
+    }
+
     /// The room a room command names as a channel this connection does
     /// not show, for the service to refuse with IRC's words before the
     /// shared module runs it (bead mimid-1wgh.138.14).
@@ -888,6 +944,25 @@ impl Session {
 pub(crate) const NO_CALL_OUT_OF_PROCESS: &str = "a call cannot be sent from IRC while it runs \
      outside the agent: the front-end protocol has no request for one; send it from a client \
      of the agent's own JMAP endpoint, or run IRC inside the agent";
+
+/// `line` with the first `uri` that stands as a word of its own (followed
+/// by the line's end, a space or punctuation, not by more of a longer
+/// URI) as `channel`. The first only: a room command's answer names its
+/// room before any error, and an error names a room by URI in process
+/// too.
+fn with_channel(line: &str, uri: &str, channel: &str) -> String {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(uri) {
+        let start = from + at;
+        let end = start + uri.len();
+        let next = line[end..].chars().next();
+        if next.is_none_or(|c| c.is_whitespace() || matches!(c, ':' | ',' | ';' | ')' | '"')) {
+            return format!("{}{channel}{}", &line[..start], &line[end..]);
+        }
+        from = end;
+    }
+    line.to_owned()
+}
 
 /// What the service says when the agent did not answer a command sent to
 /// it: [`RemoteError`]'s own text, which for an agent that is not
@@ -1040,4 +1115,47 @@ pub(crate) fn rooms_listed(locks: &impl Locks) -> Vec<(String, Option<String>, R
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_channel;
+
+    /// The first URI standing as a word becomes the channel; a longer URI
+    /// it begins, and a second mention, are left as they are (bead
+    /// mimid-1wgh.138.22). Oracle: the lines in process, written out.
+    #[test]
+    fn only_the_first_whole_uri_becomes_the_channel() {
+        let uri = "mimi://a.example/r/x1";
+        assert_eq!(
+            with_channel("mimi://a.example/r/x1: messages are kept", uri, "#deck"),
+            "#deck: messages are kept"
+        );
+        assert_eq!(
+            with_channel(
+                "kick u from mimi://a.example/r/x1 failed: u is not a participant of \
+                 mimi://a.example/r/x1",
+                uri,
+                "#deck"
+            ),
+            "kick u from #deck failed: u is not a participant of mimi://a.example/r/x1"
+        );
+        assert_eq!(
+            with_channel(
+                "mimi://a.example/r/x12: kept; mimi://a.example/r/x1",
+                uri,
+                "#deck"
+            ),
+            "mimi://a.example/r/x12: kept; #deck"
+        );
+        assert_eq!(
+            with_channel(
+                "01ARZ3 is no message of mimi://a.example/r/x1",
+                uri,
+                "#deck"
+            ),
+            "01ARZ3 is no message of #deck"
+        );
+        assert_eq!(with_channel("no room here", uri, "#deck"), "no room here");
+    }
 }

@@ -459,6 +459,11 @@ pub(crate) struct Session {
     /// Messages and reactions this connection sent, not yet seen on the
     /// feed.
     pub(crate) own_sends: HashSet<Key>,
+    /// By msgid, messages a `*mimid` command run at the agent sent from
+    /// this connection (`burn`), not yet seen on the feed: outside the
+    /// agent's process the agent picks the key, and its answer names the
+    /// msgid (bead mimid-1wgh.138.22).
+    pub(crate) own_msgids: HashSet<String>,
     /// Messages this connection said were too large to show
     /// ([`Session::show_too_large`]), so each is said once.
     pub(crate) too_large_shown: HashSet<Key>,
@@ -532,6 +537,7 @@ impl Session {
             monitor: BTreeMap::new(),
             accepted_names: HashMap::new(),
             own_sends: HashSet::new(),
+            own_msgids: HashSet::new(),
             too_large_shown: HashSet::new(),
             packs: Vec::new(),
             catalogue_numbers: Vec::new(),
@@ -666,11 +672,17 @@ impl Session {
         sent: &mimid_agent_store::record::Message,
     ) {
         if sent.delivery == mimid_agent_store::record::Delivery::Pending {
-            self.server_notice(&format!(
-                "Not sent yet: your message to {target} is queued and will be sent \
-                 when your provider can be reached."
-            ));
+            self.tell_queued(target);
         }
+    }
+
+    /// Tells the client that a message it sent to `target` is queued, as
+    /// `Session::tell_if_queued` does.
+    pub(crate) fn tell_queued(&mut self, target: &str) {
+        self.server_notice(&format!(
+            "Not sent yet: your message to {target} is queued and will be sent when your \
+             provider can be reached."
+        ));
     }
 
     /// Queues a NOTICE from the server to the client.

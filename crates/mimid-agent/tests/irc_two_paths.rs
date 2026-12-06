@@ -576,3 +576,148 @@ async fn what_the_socket_does_not_carry_is_answered() {
     remote.stop().await;
     alice.stop().await;
 }
+
+/// A client without echo-message: the room commands' scenario checks that
+/// a line `burn` sent is not shown back to it.
+const NO_ECHO_CAPS: [&str; 2] = ["message-tags", "server-time"];
+
+/// The room commands moved to the shared service (bead
+/// mimid-1wgh.138.14), each asked by channel and one by the room's URI:
+/// `expire`, `burn`, `report`, `link`, `remove` and `kick`, and a
+/// channel not shown here. After `burn` a TOPIC is set and waited for,
+/// so the burn's own line, if it were shown, would come before it. Users
+/// are named by URI, as the agent's answers name them out of process
+/// (decision mimid-1wgh.301). Returns every line the client received.
+async fn room_commands(
+    addr: SocketAddr,
+    token: &str,
+    store: &mimid_agent_store::Store,
+) -> Vec<Msg> {
+    let (mut irc, _) = Irc::register(addr, token, "alice", &NO_ECHO_CAPS).await;
+    irc.send("JOIN #deck").await;
+    irc.until("the NAMES end of #deck", |m| {
+        m.command == "366" && m.params[1] == "#deck"
+    })
+    .await;
+    let uri = store
+        .state()
+        .rooms
+        .values()
+        .find(|r| r.name.as_deref() == Some("deck"))
+        .map(|r| r.uri.clone())
+        .expect("JOIN hosted the room");
+    let nobody = "mimi://a.example/u/nobody";
+    for command in [
+        "expire #deck".to_owned(),
+        "expire #deck 2h".to_owned(),
+        format!("expire {uri}"),
+        "expire #deck off".to_owned(),
+    ] {
+        irc.send(&format!("PRIVMSG *mimid :{command}")).await;
+        irc.sync().await;
+    }
+    irc.send("PRIVMSG *mimid :burn #deck gone once read").await;
+    irc.sync().await;
+    irc.send("TOPIC #deck :after the burn").await;
+    irc.until("the TOPIC after the burn", |m| {
+        m.command == "TOPIC" && m.text().starts_with("after the burn | ")
+    })
+    .await;
+    for command in [
+        "report #deck not-a-message".to_owned(),
+        "link #deck 01ARZ3NDEKTSV4RRFFQ69G5FAV".to_owned(),
+        format!("remove #deck {nobody}"),
+        format!("kick #deck {nobody}"),
+        "burn #nowhere not sent".to_owned(),
+    ] {
+        irc.send(&format!("PRIVMSG *mimid :{command}")).await;
+        irc.sync().await;
+    }
+    irc.seen.clone()
+}
+
+/// Waits until a newly registered client has been shown `#deck`.
+async fn irc_sync_join(irc: &mut Irc) {
+    irc.until("the NAMES end of #deck", |m| {
+        m.command == "366" && m.params[1] == "#deck"
+    })
+    .await;
+}
+
+/// The room commands of bead mimid-1wgh.138.14 answer the same in
+/// process and through the front-end socket (bead mimid-1wgh.138.22): a
+/// room is named by the channel it is shown as, not by its URI, and a
+/// line sent with `burn` is the connection's own send, shown back only
+/// with echo-message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_room_commands_answer_the_same_in_and_out_of_process() {
+    let inside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let alice = Running::start(&in_process(&server, dir.path())).await;
+        let lines = room_commands(alice.irc.unwrap(), &alice.token(), &alice.store).await;
+        alice.stop().await;
+        lines
+    };
+    let outside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+        let lines = room_commands(remote.addr, &alice.token(), &alice.store).await;
+        // The burn reached the agent's store, burnOnRead.
+        assert!(
+            alice
+                .store
+                .state()
+                .messages
+                .values()
+                .any(|m| m.body == "gone once read" && m.expiry.burn_on_read),
+            "the burn was sent"
+        );
+        // With echo-message the burn's line comes back to the client that
+        // sent it, as any line it sent does, and the answer says no more.
+        let (mut echo, _) = Irc::register(remote.addr, &alice.token(), "alice", &ALL_CAPS).await;
+        irc_sync_join(&mut echo).await;
+        let before = echo.seen.len();
+        echo.send("PRIVMSG *mimid :burn #deck echoed back").await;
+        let line = echo
+            .until("the burn's echo", |m| {
+                m.command == "PRIVMSG" && m.text() == "echoed back"
+            })
+            .await;
+        assert_eq!(
+            (line.source.as_str(), line.params[0].as_str()),
+            (ALICE_MASK, "#deck")
+        );
+        echo.sync().await;
+        let after = &echo.seen[before..];
+        assert!(
+            !after.iter().any(|m| m.source.starts_with("*mimid!")),
+            "the burn was answered by its line alone: {after:#?}"
+        );
+        drop(echo);
+        remote.stop().await;
+        alice.stop().await;
+        lines
+    };
+    let (inside, outside) = (shown(&inside), shown(&outside));
+    let said = |lines: &[String], text: &str| lines.iter().any(|l| l.contains(text));
+    assert!(
+        said(&inside, "#deck: messages are kept")
+            && said(&inside, "#deck: messages are deleted here 2h after")
+            && said(&inside, "give at least one message id of #deck")
+            && said(&inside, "is no message of #deck")
+            && said(&inside, "#nowhere: no such channel here"),
+        "the scenario ran in process, naming the room by channel: {inside:#?}"
+    );
+    assert!(
+        !said(&inside, "gone once read"),
+        "in process the burn's line is the connection's own: {inside:#?}"
+    );
+    assert_eq!(
+        inside, outside,
+        "the room commands answered differently in process and out of it"
+    );
+}

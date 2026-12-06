@@ -929,7 +929,19 @@ impl Session {
         if queued {
             return;
         }
-        let own_send = self.own_sends.remove(key);
+        let mut own_send = self.own_sends.remove(key);
+        if !self.own_msgids.is_empty() {
+            let msgid = self
+                .shared
+                .store
+                .state()
+                .messages
+                .get(key)
+                .map(|m| m.sender_msg_id.clone());
+            if let Some(msgid) = msgid {
+                own_send |= self.own_msgids.remove(&msgid);
+            }
+        }
         if self.shown.contains_key(key) {
             return;
         }

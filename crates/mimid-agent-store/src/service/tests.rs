@@ -1009,3 +1009,40 @@ fn the_room_commands_are_shared_and_read_rooms_by_any_name() {
         Command::Usage("usage: expire #channel [<duration> or off]".to_owned())
     );
 }
+
+/// The lines `burn` answers over the socket, written out by hand, read
+/// back to the room and msgid; any other line, and one whose room or
+/// msgid is not one word, is not one of them (bead mimid-1wgh.138.22).
+#[test]
+fn a_sent_line_is_read_back_to_its_room_and_msgid() {
+    assert_eq!(
+        sent_line("sent to mimi://a.example/r/x1: msgid 01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        Some(SentLine::Sent {
+            room: "mimi://a.example/r/x1",
+            msgid: "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        })
+    );
+    assert_eq!(
+        sent_line(
+            "not sent yet: your message to mimi://a.example/r/x1 is queued and is sent when \
+             your provider can be reached; msgid 01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        ),
+        Some(SentLine::Queued {
+            room: "mimi://a.example/r/x1",
+            msgid: "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        })
+    );
+    for line in [
+        "",
+        "sent to ",
+        "sent to : msgid 01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "sent to mimi://a.example/r/x1: msgid ",
+        "sent to mimi://a.example/r/x1 \"deck\": msgid 01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "sent to mimi://a.example/r/x1: msgid 01ARZ3 trailing",
+        "mimi://a.example/r/x1: not sent: no such room",
+        "not sent yet: your message to mimi://a.example/r/x1 is queued and is sent when your \
+         provider can be reached",
+    ] {
+        assert_eq!(sent_line(line), None, "{line:?}");
+    }
+}

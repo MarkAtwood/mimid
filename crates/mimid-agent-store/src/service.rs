@@ -1616,6 +1616,74 @@ impl Caller for SocketCaller {
     fn credential_label(&self) -> String {
         self.label.clone()
     }
+
+    /// The default's lines, the msgid named in both: a front end that
+    /// shows the user's own line, as IRC does, reads it back with
+    /// [`sent_line`] to know the line as its own send (bead
+    /// mimid-1wgh.138.22).
+    fn command_sent(&mut self, room: &str, message: &Message) {
+        let id = &message.sender_msg_id;
+        if message.delivery.is_delivered() {
+            self.say(&format!("{SENT_TO}{room}{SENT_MSGID}{id}"));
+        } else {
+            self.say(&format!("{QUEUED_TO}{room}{QUEUED_MSGID}{id}"));
+        }
+    }
+}
+
+/// How the line a command run over the agent's socket answers for a
+/// message it sent (`burn`, `call`) begins, if it was sent, and what
+/// comes between the room and the msgid. INVENTED, NOT FROM SPEC.
+const SENT_TO: &str = "sent to ";
+/// See `SENT_TO`.
+const SENT_MSGID: &str = ": msgid ";
+/// How that line begins if the message is queued. INVENTED, NOT FROM
+/// SPEC.
+const QUEUED_TO: &str = "not sent yet: your message to ";
+/// See `QUEUED_TO`.
+const QUEUED_MSGID: &str = " is queued and is sent when your provider can be reached; msgid ";
+
+/// A line of [`run_for_socket`]'s answer that tells of a message the
+/// command sent from the user (`burn`, `call`), read by [`sent_line`].
+/// INVENTED, NOT FROM SPEC (bead mimid-1wgh.138.22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SentLine<'a> {
+    /// The message reached the hub.
+    Sent {
+        /// The room as the answer names it: its URI.
+        room: &'a str,
+        /// The message's msgid (its `senderMsgId`).
+        msgid: &'a str,
+    },
+    /// The message is queued, sent when the provider can be reached.
+    Queued {
+        /// The room as the answer names it: its URI.
+        room: &'a str,
+        /// The message's msgid (its `senderMsgId`).
+        msgid: &'a str,
+    },
+}
+
+/// What `line`, of [`run_for_socket`]'s answer, says of a message the
+/// command sent, if it is that line: which room it names and the msgid,
+/// so that a front end can know the message as its user's own send when
+/// the change feed brings it.
+#[must_use]
+pub fn sent_line(line: &str) -> Option<SentLine<'_>> {
+    if let Some(rest) = line.strip_prefix(SENT_TO) {
+        let (room, msgid) = rest.rsplit_once(SENT_MSGID)?;
+        return word(room, msgid).map(|(room, msgid)| SentLine::Sent { room, msgid });
+    }
+    let rest = line.strip_prefix(QUEUED_TO)?;
+    let (room, msgid) = rest.rsplit_once(QUEUED_MSGID)?;
+    word(room, msgid).map(|(room, msgid)| SentLine::Queued { room, msgid })
+}
+
+/// `room` and `msgid` if each is one word, as a room URI and a msgid are.
+fn word<'a>(room: &'a str, msgid: &'a str) -> Option<(&'a str, &'a str)> {
+    let one = |s: &str| !s.is_empty() && !s.contains(char::is_whitespace);
+    (one(room) && one(msgid)).then_some((room, msgid))
 }
 
 /// Runs `text`, a `*mimid` command a front end sent over the agent's
