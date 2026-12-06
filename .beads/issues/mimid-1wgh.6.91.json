@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.91",
+  "title": "Retry budget and slow start on recovery, for fanout and the agent (don't snap a recovering peer to death)",
+  "description": "Mark 2026-12-06: 'dont snap yourself to death when you think you have come back'. (1) Retry budget: retries may add at most about 10% to normal traffic per destination (fanout) and per provider (agent); past the budget a failure waits for the circuit to reopen instead of retrying (Google SRE client-side throttling / AWS SDK adaptive retry). (2) Circuit breaker with a single probe: after repeated failures, stop attempting a destination; after the backoff, let one request through; only on success reopen. (3) Slow start: when a destination recovers, ramp its in-flight work up (AIMD) instead of draining the backlog at full speed; matters once fanout batching (mimid-1wgh.6.84) or per-destination concurrency above 1 exists. (4) The agent after a server restart: reconnects are already equal-jittered (backoff.rs); check that the first sync after reconnect does not pull everything at once from a provider that just came back. Decision bead for the values (INVENTED). Do after mimid-1wgh.6.85.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T23:47:06.631086863Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T23:47:06.631086863Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.91",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-06T23:47:06.756948507Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
