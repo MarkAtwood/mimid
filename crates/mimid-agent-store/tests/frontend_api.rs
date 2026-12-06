@@ -332,6 +332,113 @@ async fn the_socket_service_takes_uris_and_refuses_nicks() {
     assert_eq!(lines, ["this front end was given no credential table"]);
 }
 
+/// Bead mimid-1wgh.138.3: `msgid` turns either id of a message back
+/// into the message: the ULID a client shows (IRC's `msgid` tag, JMAP's
+/// `senderMsgId`) and the hex message ID a trace carries. Over the
+/// socket, as `mimid-irc` reaches it, so the room is named by URI.
+///
+/// Oracles: the record itself (its `senderMsgId`, message ID, room URI
+/// and acceptance time, as the store kept them); for an id nothing
+/// holds, the ULID's own time and random octets, decoded here by the
+/// `ulid` crate rather than by the code under test.
+#[tokio::test]
+async fn the_socket_service_turns_a_msgid_back_into_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let store = Arc::new(open(&server, dir.path(), "alice").await);
+    let room_key = store.new_key();
+    store.create_room(room_key.clone(), "r", &[]).await.unwrap();
+    let sent = store
+        .send(store.new_key(), &room_key, "hello", &[])
+        .await
+        .unwrap();
+    let (edited, _) = store
+        .edit(&sent.key, "hello again", sent.body_type)
+        .await
+        .unwrap();
+    let id = hex::encode(sent.mimi_id.expect("a sent message has its ID").0);
+    let version = hex::encode(edited.aliases.last().expect("the edit's version").0);
+    let uri = store.state().rooms[&room_key].uri.clone();
+    let accepted = mimid_agent_store::service::shown_time(sent.accepted_at);
+    let run = |text: String| {
+        let store = Arc::clone(&store);
+        async move {
+            mimid_agent_store::service::run_for_socket(store, None, "test", "test 1", &text).await
+        }
+    };
+
+    // The ULID a client shows, in either case, and the hex ID.
+    let expected = vec![
+        format!("msgid {} is message {id}", sent.sender_msg_id),
+        format!("  room: {uri}"),
+        format!("  from: {ALICE}"),
+        format!("  accepted by the hub: {accepted}"),
+    ];
+    for asked in [
+        sent.sender_msg_id.clone(),
+        sent.sender_msg_id.to_ascii_lowercase(),
+        id.clone(),
+        id.to_ascii_uppercase(),
+    ] {
+        assert_eq!(run(format!("msgid {asked}")).await, expected, "{asked}");
+    }
+
+    // The msgid an IRC client was shown for the edit: the version's
+    // reference octets under the edit's time. It finds the message, and
+    // says which version it was; so does the version's hex ID.
+    let mut random = [0u8; 16];
+    random[6..].copy_from_slice(&edited.aliases.last().unwrap().0[1..11]);
+    let edit_msgid =
+        ulid::Ulid::from_parts(edited.edited_at.unwrap(), u128::from_be_bytes(random)).to_string();
+    for asked in [edit_msgid, version.clone()] {
+        let lines = run(format!("msgid {asked}")).await;
+        assert_eq!(lines[0], expected[0], "{asked}: {lines:?}");
+        assert_eq!(
+            lines[1],
+            format!("  an edit: version {version} of it"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[2..], expected[1..], "{asked}: {lines:?}");
+    }
+
+    // A ULID nothing here holds: what the ULID itself says, and no more.
+    let unknown = ulid::Ulid::from_parts(1_700_000_000_001, 0x0102_0304_0506_0708_090a_u128);
+    let lines = run(format!("msgid {unknown}")).await;
+    let text = lines.join("\n");
+    assert!(
+        lines[0].starts_with(&format!("no message here has msgid {unknown}")),
+        "{text}"
+    );
+    assert!(text.contains("expired"), "{text}");
+    assert!(text.contains("2023-11-14T22:13:20.001Z"), "{text}");
+    assert!(text.contains("0102030405060708090a"), "{text}");
+    assert!(text.contains("not the whole ID"), "{text}");
+
+    // A hex ID nothing here holds.
+    let lines = run(format!("msgid {}", "ab".repeat(32))).await;
+    assert!(
+        lines[0].starts_with(&format!("no message here has ID {}", "ab".repeat(32))),
+        "{lines:?}"
+    );
+
+    // Neither form, hostile text included, is named back as data.
+    for bad in [
+        "01ARZ3NDEKTSV4RRFFQ69G5FA",
+        "zz",
+        "\u{202e}abc",
+        &"0".repeat(65),
+    ] {
+        let lines = run(format!("msgid {bad}")).await;
+        assert_eq!(lines.len(), 1, "{bad}: {lines:?}");
+        assert!(lines[0].contains("neither a msgid"), "{lines:?}");
+        assert!(lines[0].contains(&format!("{bad:?}")), "{lines:?}");
+    }
+    assert_eq!(
+        run("msgid".to_owned()).await,
+        [mimid_agent_store::service::MSGID_USAGE]
+    );
+}
+
 /// D5: `password add` over the socket answers the password, and the
 /// credential is recorded as made by the label given.
 #[tokio::test]
