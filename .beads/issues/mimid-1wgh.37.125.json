@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.125",
+  "title": "wg: room-policy-04 §3/§8: say which capabilities are valid on role 0, and whether one that does nothing there is an error",
+  "description": "Found 2026-12-06 in the Haven room-policy cross-check (bead mimid-1wgh.46.21). §3 says only that role_index 0 'is reserved to refer to a participant that does not (yet) or no longer appears ... in the participant list'. §8.1.1 puts canOpenJoin on role 0 ('MUST NOT appear in any non-zero role'), and the appendix examples (lines ~2571 and ~2866 of the -04 text) give no_role canUseJoinCode. Nothing lists which capabilities role 0 may hold, or says whether one that cannot apply to a non-participant (e.g. canSendMessage) is invalid or merely inert. Implementations differ: mimid accepts role 0 with canSendMessage (inert; refusing would reject policies the text allows); Haven refuses it (and, at c1a0e33, refuses every capability on role 0, which contradicts §8.1.1: that part is Haven's bug, 46.21). Ask: list the capabilities meaningful on role 0 (canOpenJoin, canUseJoinCode, and whether canJoinIfPreauthorized's 'non-zero role' wording excludes it), and say whether any other capability there MUST be refused or MAY be ignored. Short note; draft here first; Mark's OK before sending; no JMAP.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T20:24:29.894319447Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T20:24:29.894319447Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.125",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-06T20:24:29.958474178Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

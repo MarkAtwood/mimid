@@ -2,14 +2,14 @@
   "id": "mimid-1wgh.46.20.15",
   "title": "mimi.reviewcommit.com's published DNS key (mimid1) is not the key dokr's mimid signs with, so Haven's public hub refuses every request (403 not-authenticated)",
   "description": "Found 2026-12-06 running tools/interop/haven/probe against mimi.havenmessenger.com (Mark authorized the public-hub run, and option B: the seed copied to the dev box for the run, then deleted). mimid admin provider-key on dokr (/etc/mimid/mimid.toml) reports selector mimid1, public key Vrh6Hr8B44cgCdSybHd3fE422+4J519Ddtdb5tVEG7E=. DNS TXT mimid1._mimi.mimi.reviewcommit.com (deSEC; same from 1.1.1.1 and 8.8.8.8) publishes p=f/qTeBULmiyoJjRdNjFnRVUAO2Oal3fYbDk7CAjvlgw=. Every probe step signed with the dokr key got 403 not-authenticated ('The request carries no proof of its provider that this hub accepts, or names a provider its proof does not authenticate'). Effect: for the 2026-12-09 interop day, Haven cannot authenticate mimi.reviewcommit.com by DNS key. Likely cause to check: dokr's mimid has no [provider_auth] key_file and generated a new key in its database at some deploy after the record was published (bead mimid-75nk.13 added key_file and the extractor for exactly this). Fix (each step needs Mark's OK, outward-facing): either republish the TXT record with dokr's current key, or set key_file on dokr to the seed the record was made from (if anyone still has it), then rerun the probe; consider pinning key_file in dokr's config so a redeploy cannot rotate it again.",
-  "notes": "Checked 2026-12-06: dokr's /etc/mimid/mimid.toml [provider_auth] has no key_file (only dns_servers), so the signing key lives in mimid's database and was generated there; the config and the service were last changed/started 2026-11-30 13:18 PST. So the TXT record predates the key now in use (or was made from another instance's key).",
+  "notes": "2026-12-06 (Mark's OK each step): TXT mimid1._mimi.mimi.reviewcommit.com republished in deSEC with dokr's key Vrh6Hr8B44cgCdSybHd3fE422+4J519Ddtdb5tVEG7E= (20:25Z; served by both deSEC NS and 1.1.1.1/8.8.8.8/9.9.9.9 by 20:29Z, DNSSEC ad). dokr: [provider_auth] key_file = /etc/mimid/identity/provider-signing-seed.hex (mimid 0600, the seed already in use), config backup /etc/mimid/mimid.toml.pre-keyfile-\u003cts\u003e, mimid restarted 20:33Z, public key read back through key_file unchanged, 0 WARN/ERROR since. Probe against mimi.havenmessenger.com at 20:29Z still 403 not-authenticated; first probe 20:19Z likely made Haven cache the old record (TTL 3600); retry after 21:21Z. If it still fails, ask Jason whether his hub accepts mimi.reviewcommit.com at all (past success was mimid.reviewcommit.com, 2026-11-15).",
   "status": "open",
   "priority": 1,
   "issue_type": "bug",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T20:20:06.069879533Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T20:20:16.113306277Z",
+  "updated_at": "2026-12-06T20:33:57.741524608Z",
   "labels": [
     "interop"
   ],

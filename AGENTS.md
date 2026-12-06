@@ -212,6 +212,15 @@ cargo clippy --workspace --all-features --all-targets -- -D warnings
 cargo hack check --workspace --feature-powerset --depth 2 --no-dev-deps
 RUSTDOCFLAGS="--cfg docsrs -D warnings" cargo +nightly doc --workspace --no-deps --all-features
 cargo test --workspace --all-features
+for d in tools/interop/{chat,seed,haven/probe,haven/live/driver,haven/room-policy,haven/unicode}; do
+  cargo check --manifest-path "$d/Cargo.toml" --all-targets || break
+done
 ```
+
+The last loop builds the interop tools that use mimid's crates by path.
+Each is a workspace of its own, so the workspace checks do not reach
+them, and four of them stopped compiling unnoticed when `PeerClient`
+changed (commit 709e2874). A new tool with a path dependency on a
+mimid crate joins the list.
 
 CI (`.github/workflows/ci.yml`) runs the same checks. There is no minimum supported Rust version: mimid supports only the latest stable.
