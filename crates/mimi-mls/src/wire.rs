@@ -166,8 +166,9 @@ pub(crate) fn check_safe_aad(message: &[u8]) -> Result<(), tls_codec::Error> {
 }
 
 /// Reads the clear `authenticated_data` of a PublicMessage (RFC 9420 §6.2,
-/// from its FramedContent) or PrivateMessage (§6.3) `MLSMessage`, or
-/// returns `None` for the other wire formats.
+/// from its FramedContent), PrivateMessage (§6.3) or SemiPrivateMessage
+/// (semiprivatemessage-08 §3.1) `MLSMessage`, or returns `None` for the
+/// other wire formats.
 fn framed_authenticated_data(mut message: &[u8]) -> Result<Option<VLBytes>, tls_codec::Error> {
     let reader = &mut message;
     u16::tls_deserialize(reader)?; // ProtocolVersion version
@@ -187,8 +188,10 @@ fn framed_authenticated_data(mut message: &[u8]) -> Result<Option<VLBytes>, tls_
                 other => return Err(tls_codec::Error::UnknownValue(other.into())),
             }
         }
-        // mls_private_message: group_id, epoch, content_type.
-        2 => {
+        // mls_private_message, and mls_semiprivate_message, whose frame
+        // starts the same way (semiprivatemessage-08 §3.1): group_id,
+        // epoch, content_type.
+        2 | SEMIPRIVATE_WIRE_FORMAT => {
             VLBytes::tls_deserialize(reader)?; // opaque group_id<V>
             u64::tls_deserialize(reader)?; // uint64 epoch
             u8::tls_deserialize(reader)?; // ContentType content_type
@@ -265,3 +268,44 @@ macro_rules! opaque_wire_type {
 
 use impl_encoding_from_bytes;
 use opaque_wire_type;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A SemiPrivateMessage carries `authenticated_data` in the clear
+    /// after the same three fields as a PrivateMessage
+    /// (semiprivatemessage-08 §3.1), so the SafeAAD check reaches it
+    /// there too: the hub reads a semiprivate handshake's content (bead
+    /// mimid-1wgh.4.79.13), and OpenMLS parses its SafeAAD only after
+    /// that (bug mimid-1wgh.33).
+    #[test]
+    fn a_semiprivate_message_s_authenticated_data_is_checked() {
+        #[rustfmt::skip]
+        let frame: &[u8] = &[
+            0x00, 0x01, 0x00, 0x11,         // version mls10, mls_semiprivate_message
+            0x03, b'g', b'i', b'd',         // group_id<V>
+            0, 0, 0, 0, 0, 0, 0, 7,         // epoch = 7
+            0x03,                           // content_type: commit
+            0x02, 0xaa, 0xbb,               // authenticated_data<V>
+            0x00,                           // the rest is not read
+        ];
+        assert_eq!(
+            framed_authenticated_data(frame)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            [0xaa, 0xbb]
+        );
+
+        #[rustfmt::skip]
+        let truncated: &[u8] = &[
+            0x00, 0x01, 0x00, 0x11,
+            0x03, b'g', b'i', b'd',
+            0, 0, 0, 0, 0, 0, 0, 7,
+            0x03,
+            0x02, 0x05, 0x00,               // a SafeAAD whose aad_items<V> claims 5 octets
+        ];
+        assert!(check_safe_aad(truncated).is_err());
+    }
+}

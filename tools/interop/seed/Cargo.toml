@@ -30,10 +30,10 @@ tokio = { version = "1.53.3", features = ["macros", "rt-multi-thread"] }
 # Copied from the mimid workspace root so the openmls fork resolves the same.
 # Keep in step with the root Cargo.toml [patch] section when its pins move.
 [patch.crates-io]
-openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
-openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "983ba32c7aa3f63dbf7a47222a56167e5b56e3ec" }
+openmls = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_traits = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_rust_crypto = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_basic_credential = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_sqlite_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_memory_storage = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }
+openmls_serialization_helpers = { git = "https://github.com/MarkAtwood/openmls", rev = "1b4b64aaf32bedf3706d5e1f20bd54636b410e34" }

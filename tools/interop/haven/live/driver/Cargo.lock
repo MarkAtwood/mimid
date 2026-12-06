@@ -810,7 +810,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1713,7 +1713,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 [[package]]
 name = "jmap-did-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e6324db8#e6324db8da74fd7b6f5664a21b198c2d63303a71"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek 3.0.0",
@@ -1729,7 +1729,7 @@ dependencies = [
 [[package]]
 name = "jmap-types"
 version = "0.6.2"
-source = "git+https://github.com/MarkAtwood/crate-jmap?rev=e6324db8#e6324db8da74fd7b6f5664a21b198c2d63303a71"
+source = "git+https://github.com/MarkAtwood/crate-jmap?rev=cce4362f#cce4362f5a8195768ee3f4847adc7e62f19392e3"
 dependencies = [
  "icu_segmenter",
  "iri-string",
@@ -2510,7 +2510,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "openmls"
 version = "0.9.2"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "log",
  "openmls_serialization_helpers",
@@ -2526,7 +2526,7 @@ dependencies = [
 [[package]]
 name = "openmls_basic_credential"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "ed25519-dalek 2.2.0",
  "ml-dsa",
@@ -2542,7 +2542,7 @@ dependencies = [
 [[package]]
 name = "openmls_memory_storage"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "log",
  "openmls_traits",
@@ -2554,7 +2554,7 @@ dependencies = [
 [[package]]
 name = "openmls_rust_crypto"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "aes-gcm",
  "chacha20poly1305",
@@ -2580,7 +2580,7 @@ dependencies = [
 [[package]]
 name = "openmls_serialization_helpers"
 version = "0.1.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2591,7 +2591,7 @@ dependencies = [
 [[package]]
 name = "openmls_sqlite_storage"
 version = "0.3.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "openmls_traits",
  "refinery",
@@ -2602,7 +2602,7 @@ dependencies = [
 [[package]]
 name = "openmls_traits"
 version = "0.6.0"
-source = "git+https://github.com/MarkAtwood/openmls?rev=983ba32c7aa3f63dbf7a47222a56167e5b56e3ec#983ba32c7aa3f63dbf7a47222a56167e5b56e3ec"
+source = "git+https://github.com/MarkAtwood/openmls?rev=1b4b64aaf32bedf3706d5e1f20bd54636b410e34#1b4b64aaf32bedf3706d5e1f20bd54636b410e34"
 dependencies = [
  "serde",
  "tls_codec 0.5.0",
@@ -3031,7 +3031,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3441,7 +3441,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4748,7 +4748,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

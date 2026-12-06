@@ -80,12 +80,12 @@
 //!   KeyMaterialRequest's #190 extensions, is INVENTED, NOT FROM SPEC
 //!   (decision mimid-1wgh.355; mimi-protocol issue 194): unsigned, and
 //!   carried only to a peer that opted in to the #190 profile.
-//! - MLS structures come from [`mimi_mls::wire`], which cannot decode a
-//!   SemiPrivateMessage. A [`HandshakeBundle`] or [`FanoutMessage`] whose
-//!   handshake is a SemiPrivateMessage, which §5.3 and §5.5 allow, is
-//!   rejected; only PublicMessage handshakes are accepted (decision
-//!   mimid-1wgh.4.12). `moreProposals` and `externalProposals` entries
-//!   must be PublicMessage proposals (decision mimid-1wgh.5.51).
+//! - A [`HandshakeBundle`] or [`FanoutMessage`] may carry its handshake,
+//!   and its `moreProposals` and `externalProposals` entries, as a
+//!   PublicMessage or a SemiPrivateMessage (§5.3, §5.5; decision
+//!   mimid-1wgh.5.51). Only the framing and the content type in the clear
+//!   are checked here; a SemiPrivateMessage's content is read by the hub
+//!   (bead mimid-1wgh.4.79.13).
 //! - groupInfo signing, verification and encryption support ciphersuite 1
 //!   only, the one [`mimi_mls::label`] implements; other suites decode but
 //!   [`GroupInfoRequest::verify`], [`GroupInfoSuccess::verify`] and the
