@@ -1,0 +1,32 @@
+; [1, [1, [
+;   [1764806500000, h'0166...66',
+;    [0, "mimi://a.example/u/bob", true, [1764806405000, h'0155...55']]]
+; ]]]
+; docs/design/self-room.md §5.2, §6.2, decision mimid-1wgh.350: a
+; snapshot entry of a block register that is blocked, its version
+; 1764806500000 / 01 66...66 (an unblock that did not see the block),
+; and in base the version of the block that decides it, 1764806405000 /
+; 01 55...55. No watermark.
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    01                                          ;     kind: unsigned(1), Snapshot
+    81                                          ;     entries: array(1)
+      83                                        ;       VersionedEntry: array(3)
+        1b 0000019ae6aa1ea0                     ;         accepted_at: 1764806500000
+        58 20                                   ;         message_id: bytes(32)
+          01                                    ;           hash algorithm 1
+          66666666666666666666666666666666      ;           16 octets 66
+          666666666666666666666666666666        ;           15 octets 66
+        84                                      ;         entry: Block, array(4)
+          00                                    ;           kind: unsigned(0)
+          76                                    ;           user: text(22)
+            6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;             "mimi://a.example/u/bob"
+          f5                                    ;           blocked: true
+          82                                    ;           base: Version, array(2)
+            1b 0000019ae6a8ab88                 ;             accepted_at: 1764806405000
+            58 20                               ;             message_id: bytes(32)
+              01                                ;               hash algorithm 1
+              55555555555555555555555555555555  ;               16 octets 55
+              555555555555555555555555555555    ;               15 octets 55

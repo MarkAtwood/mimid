@@ -9,7 +9,7 @@ use std::path::Path;
 
 use mimi_content::MessageId;
 use mimid_agent_store::self_state::codec::{
-    Block, Contact, DecodeError, EncodeError, MAX_DISPLAY_NAME_BYTES, MAX_OPS_PER_MESSAGE,
+    Base, Block, Contact, DecodeError, EncodeError, MAX_DISPLAY_NAME_BYTES, MAX_OPS_PER_MESSAGE,
     MAX_SELF_STATE_MESSAGE_BYTES, MAX_SELF_STATE_URI_BYTES, MAX_UNKNOWN_OP_DEPTH, Op, Read,
     SelfState, Snapshot, UnknownOp, Version, VersionedEntry,
 };
@@ -52,6 +52,7 @@ fn block(user: &str, blocked: bool) -> Op {
     Op::Block(Block {
         user: user.to_owned(),
         blocked,
+        base: None,
     })
 }
 
@@ -60,6 +61,7 @@ fn contact(user: &str, present: bool, name: Option<&str>) -> Op {
         user: user.to_owned(),
         present,
         name: name.map(str::to_owned),
+        base: None,
     })
 }
 
@@ -743,16 +745,28 @@ fn invalid_enum_and_type_values_are_refused() {
             "{kind:x?}"
         );
     }
-    // Known kinds with the wrong arity.
+    // Known kinds with the wrong arity: a Block of five elements, one
+    // past its optional base (decision mimid-1wgh.350).
     let long_block = ops_message(&[[
+        vec![0x85, 0x00],
+        text_item(BOB.as_bytes()),
+        vec![0xf5, 0xf6, 0xf6],
+    ]
+    .concat()]);
+    assert!(matches!(
+        decode(&long_block),
+        Err(DecodeError::WrongLength { field: "Block", .. })
+    ));
+    // A base that is neither a Version nor null.
+    let true_base = ops_message(&[[
         vec![0x84, 0x00],
         text_item(BOB.as_bytes()),
         vec![0xf5, 0xf5],
     ]
     .concat()]);
     assert!(matches!(
-        decode(&long_block),
-        Err(DecodeError::WrongLength { field: "Block", .. })
+        decode(&true_base),
+        Err(DecodeError::UnexpectedType { field: "base", .. })
     ));
     assert!(matches!(
         decode(&ops_message(&[vec![0x80]])),
@@ -990,4 +1004,179 @@ fn errors_do_not_carry_content() {
     let err = decode(&ops_message(&[contact_item(long.as_bytes())])).expect_err("refused");
     let shown = format!("{err} {err:?}");
     assert!(!shown.contains("Secret"), "{shown}");
+}
+
+// -------------------------------------- base (decision mimid-1wgh.350)
+
+fn held(accepted_at: u64, id: u8) -> Option<Base> {
+    Some(Base::Held(Version {
+        accepted_at,
+        message_id: message_id(id),
+    }))
+}
+
+#[test]
+fn ops_base_fixture() {
+    check_fixture(
+        "ops-base",
+        &SelfState::Ops(vec![
+            Op::Block(Block {
+                user: BOB.to_owned(),
+                blocked: false,
+                base: held(1_764_806_405_000, 0x55),
+            }),
+            Op::Contact(Contact {
+                user: EVE.to_owned(),
+                present: true,
+                name: Some("Eve".to_owned()),
+                base: Some(Base::NoEntry),
+            }),
+        ]),
+    );
+}
+
+#[test]
+fn snapshot_base_fixture() {
+    check_fixture(
+        "snapshot-base",
+        &SelfState::Snapshot(Snapshot {
+            entries: vec![entry(
+                1_764_806_500_000,
+                0x66,
+                Op::Block(Block {
+                    user: BOB.to_owned(),
+                    blocked: true,
+                    base: held(1_764_806_405_000, 0x55),
+                }),
+            )],
+            watermark: None,
+        }),
+    );
+}
+
+/// A Block for Bob, unblocked, with the raw `base` item after `blocked`.
+fn block_with_base(base: &[u8]) -> Vec<u8> {
+    [
+        vec![0x84, 0x00],
+        text_item(BOB.as_bytes()),
+        vec![0xf4],
+        base.to_vec(),
+    ]
+    .concat()
+}
+
+/// A `Version` item from raw `accepted_at` and `message_id` items.
+fn version_item(accepted_at: &[u8], id: &[u8]) -> Vec<u8> {
+    [vec![0x82], accepted_at.to_vec(), id.to_vec()].concat()
+}
+
+fn id_item(len: usize) -> Vec<u8> {
+    [head(2, len as u64), vec![1; len]].concat()
+}
+
+/// A base is a two-element Version of an unsigned integer and 32 octets,
+/// or null; anything else is refused, and so is a Block or Contact one
+/// element past it. A base at the integer limit round-trips.
+#[test]
+fn a_malformed_base_is_refused() {
+    let at = |bytes: &[u8]| decode(&ops_message(&[block_with_base(bytes)]));
+    assert!(matches!(
+        at(&version_item(&[0x05], &id_item(32))),
+        Ok(SelfState::Ops(_))
+    ));
+    // Three elements.
+    assert!(matches!(
+        at(&[vec![0x83, 0x05], id_item(32), vec![0x05]].concat()),
+        Err(DecodeError::WrongLength { field: "base", .. })
+    ));
+    // One element, or none.
+    assert!(matches!(
+        at(&[vec![0x81, 0x05]].concat()),
+        Err(DecodeError::WrongLength { field: "base", .. })
+    ));
+    assert!(matches!(
+        at(&[0x80]),
+        Err(DecodeError::WrongLength { field: "base", .. })
+    ));
+    // A MessageId of 31 or 33 octets.
+    for len in [31, 33] {
+        assert!(
+            matches!(
+                at(&version_item(&[0x05], &id_item(len))),
+                Err(DecodeError::WrongLength {
+                    field: "message_id",
+                    expected: 32,
+                    ..
+                })
+            ),
+            "{len}"
+        );
+    }
+    // accepted_at not in shortest form, negative, or text.
+    for accepted_at in [&[0x18, 0x05][..], &[0x20], &[0x61, 0x30]] {
+        assert!(
+            matches!(
+                at(&version_item(accepted_at, &id_item(32))),
+                Err(DecodeError::NotShortestForm { .. } | DecodeError::UnexpectedType { .. })
+            ),
+            "{accepted_at:x?}"
+        );
+    }
+    // Indefinite length, undefined, a text, a map.
+    assert!(matches!(
+        at(&[vec![0x9f, 0x05], id_item(32), vec![0xff]].concat()),
+        Err(DecodeError::IndefiniteLength { .. })
+    ));
+    for other in [&[0xf7][..], &[0x61, 0x30], &[0xa0]] {
+        assert!(
+            matches!(
+                at(other),
+                Err(DecodeError::UnexpectedType { field: "base", .. })
+            ),
+            "{other:x?}"
+        );
+    }
+    // Cut short inside the base.
+    let whole = ops_message(&[block_with_base(&version_item(&[0x05], &id_item(32)))]);
+    for cut in 1..=34 {
+        assert_eq!(
+            decode(&whole[..whole.len() - cut]),
+            Err(DecodeError::Truncated),
+            "{cut}"
+        );
+    }
+    // A Contact one element past its base.
+    let long_contact = ops_message(&[[
+        vec![0x86, 0x01],
+        text_item(BOB.as_bytes()),
+        vec![0xf5, 0xf6, 0xf6, 0xf6],
+    ]
+    .concat()]);
+    assert!(matches!(
+        decode(&long_contact),
+        Err(DecodeError::WrongLength {
+            field: "Contact",
+            ..
+        })
+    ));
+    // The largest accepted_at, and both kinds of base, round-trip.
+    let state = ops_of(vec![
+        Op::Block(Block {
+            user: BOB.to_owned(),
+            blocked: true,
+            base: Some(Base::Held(Version {
+                accepted_at: u64::MAX,
+                message_id: message_id(0xff),
+            })),
+        }),
+        Op::Contact(Contact {
+            user: BOB.to_owned(),
+            present: false,
+            name: None,
+            base: Some(Base::NoEntry),
+        }),
+    ]);
+    let bytes = state.encode().unwrap();
+    assert_eq!(decode(&bytes).unwrap(), state);
+    assert_eq!(decode(&bytes).unwrap().encode().unwrap(), bytes);
 }

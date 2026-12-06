@@ -45,7 +45,12 @@
 //! A contact entry from another device that replaces a name this device
 //! migrated raises the account-level notice of
 //! [`crate::notice::name_replaced_notice`], once
-//! ([`super::migrate`]; decision mimid-1wgh.256).
+//! ([`super::migrate`]; decision mimid-1wgh.256). So does a rename made
+//! without seeing the name it replaces
+//! ([`super::merge::ReplacedConcurrently`]; decision mimid-1wgh.350), if
+//! this device shows the replaced name when it is applied: the device
+//! where the name the user saw changes under them. The notice is kept
+//! once per contact and pair of names.
 //!
 //! A merge that refused a new key because the table is full raises the
 //! account-level notice of [`crate::notice::self_state_full_notice`]
@@ -70,7 +75,8 @@
 use mimid_agent_core::uri::normalized_uri;
 
 use super::codec::{Op, Read, Version, VersionedEntry};
-use super::merge::{Key as SelfStateKey, Merged};
+use super::merge::{Key as SelfStateKey, Merged, ReplacedConcurrently};
+use super::migrate::NameLost;
 use crate::change::Change;
 use crate::record::Key;
 use crate::state::State;
@@ -114,7 +120,17 @@ impl Store {
                 self.hold(entry);
                 continue;
             }
+            // Read before the record changes (decision mimid-1wgh.350).
+            let lost = merged
+                .replaced_concurrently
+                .iter()
+                .rev()
+                .find(|r| r.by == *entry)
+                .and_then(|r| self.concurrent_rename(r));
             self.apply_entry(entry);
+            if let Some(lost) = lost {
+                self.name_lost_notice(lost);
+            }
         }
         for key in settled {
             if pending.contains(&key) {
@@ -154,6 +170,34 @@ impl Store {
             Op::Read(_) => {}
             Op::Unknown(_) => {}
         }
+    }
+
+    /// The name `replaced` names a contact by, replaced by an op made
+    /// without seeing it, if both are names, they differ, and this device
+    /// shows the replaced one (module documentation; decision
+    /// mimid-1wgh.350). A forget is not a name: it raises nothing.
+    fn concurrent_rename(&self, replaced: &ReplacedConcurrently) -> Option<NameLost> {
+        let (Op::Contact(old), Op::Contact(new)) = (&replaced.replaced.entry, &replaced.by.entry)
+        else {
+            return None;
+        };
+        let (Some(was), Some(by)) = (&old.name, &new.name) else {
+            return None;
+        };
+        if !old.present || !new.present || was == by {
+            return None;
+        }
+        let state = self.state();
+        let shown = person_of(&state, &new.user)
+            .and_then(|key| state.people.get(&key))
+            .and_then(|p| p.display_name.as_deref());
+        (shown == Some(was.as_str())).then(|| {
+            NameLost::new(
+                normalized_uri(&new.user).into_owned(),
+                was.clone(),
+                by.clone(),
+            )
+        })
     }
 
     /// Keeps `entry`, merged for a key this device has an op pending for,

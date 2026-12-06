@@ -509,7 +509,11 @@ off cannot make its old change win. The cost is that an operation made
 offline and sent from the outbox later is dated when the hub accepted
 it, not when the user made it. A rename made on a plane overrides one
 made on the ground in the meantime. Signal and WhatsApp have the same
-behaviour.
+behaviour. What the clock alone cannot tell, whether the op on the
+plane was made having seen the one on the ground, each op now says by
+carrying the version it was made against (§5.2; decision
+mimid-1wgh.350): a block made on the ground is not lifted by an unblock
+from the plane, and the rename that overrides another is noticed.
 
 The provider orders the operations and could choose which of two
 concurrent changes wins. It cannot forge or alter one, and it can
@@ -530,12 +534,64 @@ survives a restart and retention (§11 item 2).
 
 | Key | Value | Rule |
 |---|---|---|
-| `block/<user URI>` | bool | Last writer wins. Unblocking writes `false`; the entry is not deleted |
-| `contact/<user URI>` | absent, or present with optional display name | Last writer wins. Forgetting writes "absent"; the entry is not deleted |
+| `block/<user URI>` | bool | A block wins over every unblock concurrent with it; otherwise last writer wins (below). Unblocking writes `false`; the entry is not deleted |
+| `contact/<user URI>` | absent, or present with optional display name | Last writer wins, and a rename concurrent with the name it replaces is noticed (below). Forgetting writes "absent"; the entry is not deleted |
 | `read/<room URI>` | (message `accepted_at`, MessageId, read time) | Maximum by (`accepted_at`, MessageId) of the read message. The read time travels with it and is not compared |
 
 User URIs are compared normalized, as `State::is_blocked` already does
 (state.rs).
+
+**Concurrency** (decision mimid-1wgh.350, Mark 2026-12-06; INVENTED, NOT
+FROM SPEC). Each Block and Contact op carries `base`: the version this
+device's register held for the key when the user made the op, or
+`null` if it held none (§6.2). An op has seen every op for its key at
+or below its base, and none above it: those are concurrent with it.
+The hub orders every op of the room, so this is a comparison of
+versions, and it says for one register what a version vector would. The
+outcome is defined over the set of ops a device has, not over the order
+they arrived in:
+
+- `block/`: blocked if and only if the newest block is newer than every
+  unblock's base. An unblock lifts every block at or below its base and
+  no other; a block is a block whatever its base. So a block wins over
+  every unblock that did not see it, whichever the hub stamped first,
+  and once an unblock that saw a block lifts it, no other unblock's
+  ignorance of it brings it back. Without concurrency (every op made
+  against the version before it) this is last writer wins.
+- `contact/`: last writer wins, unchanged. An op that wins and was made
+  against an older version than the entry it replaces, a rename that
+  did not see the name it replaces, raises the account-level notice of
+  §9 (`NoticeKind::NameReplaced`, naming which name replaced which) on a
+  device that shows the replaced name when it applies the winner: the
+  device where the name the user saw changes under them. It is kept
+  once per contact and pair of names. A forget is not a name and raises
+  none.
+- `read/`: unchanged. A maximum cannot conflict, and a Read op carries
+  no base.
+
+An op without `base`, from a device built before it, is read as made
+against everything before it: an unblock without one lifts every block
+older than it, as last writer wins did, so mixed devices keep today's
+behaviour. A Block or Contact op made while this device's own earlier
+op for the key is sent and not yet back goes without a base too: the
+register does not hold that op's version yet, and a base from it would
+make the new op concurrent with this device's own (an unblock right
+after a block would not lift it).
+
+A block register keeps, beside its version (the newest version among
+its ops, which is the base this device's next op is made against), the
+one version that decides it: the newest block's when blocked, the
+newest base among its unblocks when not. The other cannot decide again
+(a block to come is newer than every base held; a block held is at or
+below the base that lifted it), so dropping it commutes with merging,
+and a table that keeps one ends the same as one that kept both. A
+snapshot carries that version in the entry's `base` (§6.2), so a device
+that takes the snapshot decides as the sender does. A contact entry
+keeps no base: only the merge of its own op reads it. The rule and its
+order independence are mimid-agent-store's `self_state::merge`
+(`BlockRegister`), tested over every order of the decision's cases with
+snapshots among them, and against the rule above written over the set
+for random histories (merge_tests.rs).
 
 `false` and "absent" are the tombstones. They exist so that a snapshot
 holding an older `true` cannot bring a block back. The read register
@@ -550,8 +606,9 @@ store does today, and a burn-on-read message cannot be unread anyway.
   once, as now, and queues an operation in the outbox (agent-frontends.md
   §3 step 10). When the operation comes back from the hub, its version
   is recorded against the key.
-- A received operation or snapshot entry is applied only if its version
-  is newer than the one recorded for its key. Applying calls the same
+- A received operation or snapshot entry is applied only if it changes
+  the register (§5.2): for a contact or a read, if it is newer than the
+  entry recorded for its key. Applying calls the same
   state changes as a user action but queues nothing, so nothing echoes
   back. The change feed gets the usual `PersonAdded`, `PersonChanged`,
   `PersonForgotten`, `ReadPositionMoved`, `MessageExpired`, so front
@@ -657,9 +714,11 @@ keeps every message, no gap forces a rejoin, and nothing is discarded
 The merge and its table are crates/mimid-agent-store/src/self_state/merge.rs.
 Each register keeps the maximum of a total order, so that one version
 carrying two values, which only a faulty device sends, still converges:
-for block and contact, the version, then the value; for a read
-register, the read message's position, then the earliest read time,
-then the version. Of several ops for one key in one Ops message, the
+for a contact, the version, then the value; for a read register, the
+read message's position, then the earliest read time, then the
+version. A block register is a join of its versions (§5.2), which
+converges too: a block and an unblock carried by one version, without
+bases, end unblocked. Of several ops for one key in one Ops message, the
 last is the one merged (decision mimid-1wgh.242).
 
 Built (bead mimid-7n7n.23.4, `5e6cc48c`). The eviction watermark's
@@ -751,12 +810,28 @@ VersionedEntry = [
 
 Op = Block / Contact / Read / UnknownOp
 
-Block   = [0, user: tstr, blocked: bool]
-Contact = [1, user: tstr, present: bool, name: tstr / null]
+Block   = [0, user: tstr, blocked: bool, ? base: Base]
+Contact = [1, user: tstr, present: bool, name: tstr / null,
+           ? base: Base]
 Read    = [2, room: tstr, accepted_at: uint,
            message_id: bstr .size 32, read_at: uint]
 UnknownOp = [uint .gt 2, * any]       ; kept and sent back (§5.5)
+
+Base = Version / null                 ; decision mimid-1wgh.350
 ```
+
+`base` (decision mimid-1wgh.350, INVENTED, NOT FROM SPEC; §5.2). In an
+`Ops` op it is the version the sending device's register held for the
+key when the user made the op, `null` if it held none, and absent from
+a device built before it (or, §5.2, while this device's earlier op for
+the key is on its way). It cannot be absent for "no entry", since
+absent already meant an older device. In a snapshot entry it is the
+block register's deciding version: the newest block's when blocked,
+the newest base among its unblocks when not (`null` if none has one),
+and absent when that version is the entry's own. A contact entry in a
+snapshot carries none. A device built before `base` refuses a Block or Contact with one,
+and with it the whole message, so it reads no op of a newer device's;
+the other direction works.
 
 Because a snapshot is a set of independent entries, a snapshot larger
 than the live stream's `maxMlsObjectSize` (binary-live-stream.md §3.5)
@@ -1052,7 +1127,9 @@ below, mimid-1wgh.256 the notice; neither is reviewed by Mark.
   display name, with it; with `share_reads`, each room's furthest read.
   A person record without a name is not sent: records are made for
   every sender seen, and a nameless `Contact` from the last device would
-  erase the name another device gave.
+  erase the name another device gave. Each op carries the base its key
+  held in this device's table (§5.2), `null` unless the device held
+  entries before it migrated.
 - When: at the first sync round with `[self_room] enabled` and a self
   room, made, joined, or switched on in, right after the own-rooms pass
   and before that round applies anything received. The ops are queued
@@ -1177,6 +1254,7 @@ Paths below are under crates/.
 | Merge: a newer `false` beats an older `true` | merge_tests.rs `a_newer_tombstone_beats_an_older_true_from_a_snapshot` |
 | Merge: a read register never moves back | merge_tests.rs `a_read_register_never_moves_backwards` |
 | Merge: two rooms in either order | merge_tests.rs `two_rooms_ops_merged_in_either_order_agree` |
+| Concurrency (decision mimid-1wgh.350): every order of the decision's cases, snapshots among them | merge_tests.rs from `an_offline_unblock_arriving_last_loses_to_a_later_block` to `a_block_register_survives_a_snapshot_round_trip`; through the server, mimid-agent-store/tests/self_state_concurrent.rs; the codec's `base`, self_state_codec.rs `ops_base_fixture`, `snapshot_base_fixture`, `a_malformed_base_is_refused` |
 | Block, then unblock, across devices | mimid-agent/tests/self_room_sync.rs `blocks_and_contacts_made_on_one_device_apply_on_the_other` |
 | Rename on JMAP `ChatContact` and IRC | the same test |
 | Reads shared: burned on both | mimid-agent-store/tests/self_state_reads.rs `a_message_burned_on_one_device_is_burned_on_the_other` |
@@ -1264,8 +1342,10 @@ Not tested as the plan words it:
     commit (§9).
 11. **Readings made while building.** Each step recorded the readings
     this note left open in a decision bead. Mark has settled
-    mimid-1wgh.229 to .241, .243, .244, .249, .251, .253 and .254 (read
-    sharing, accepted 2026-12-04 with the cap on the read wait, §7.2).
+    mimid-1wgh.229 to .241, .243, .244, .249, .251, .253, .254 (read
+    sharing, accepted 2026-12-04 with the cap on the read wait, §7.2)
+    and .350 (ops carry the version they were made against, §5.2; built
+    in bead mimid-esdx).
     These are recorded and built but not yet reviewed by him:
     mimid-1wgh.242 (merge ties, unknown keys, a full table), .245
     (`enabled` false), .246 (lifecycle), .247 (the full-table notice),

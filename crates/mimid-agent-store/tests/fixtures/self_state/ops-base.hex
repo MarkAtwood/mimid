@@ -1,0 +1,33 @@
+; [1, [0, [
+;   [0, "mimi://a.example/u/bob", false, [1764806405000, h'0155...55']],
+;   [1, "mimi://a.example/u/eve", true, "Eve", null]
+; ]]]
+; docs/design/self-room.md §6.2, decision mimid-1wgh.350: an Ops message
+; whose ops carry their base. The unblock was made against the version
+; 1764806405000 / 01 55...55; the contact by a device that held no entry
+; for eve (base null).
+82                                              ; SelfState: array(2)
+  01                                            ;   version: unsigned(1)
+  82                                            ;   body: array(2)
+    00                                          ;     kind: unsigned(0), Ops
+    82                                          ;     ops: array(2)
+      84                                        ;       Block: array(4)
+        00                                      ;         kind: unsigned(0)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f626f62
+                                                ;           "mimi://a.example/u/bob"
+        f4                                      ;         blocked: false
+        82                                      ;         base: Version, array(2)
+          1b 0000019ae6a8ab88                   ;           accepted_at: 1764806405000
+          58 20                                 ;           message_id: bytes(32)
+            01                                  ;             hash algorithm 1
+            55555555555555555555555555555555    ;             16 octets 55
+            555555555555555555555555555555      ;             15 octets 55
+      85                                        ;       Contact: array(5)
+        01                                      ;         kind: unsigned(1)
+        76                                      ;         user: text(22)
+          6d696d693a2f2f612e6578616d706c652f752f657665
+                                                ;           "mimi://a.example/u/eve"
+        f5                                      ;         present: true
+        63 457665                               ;         name: text(3) "Eve"
+        f6                                      ;         base: null

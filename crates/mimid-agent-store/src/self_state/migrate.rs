@@ -55,7 +55,7 @@ use mimid_agent_core::uri::normalized_uri;
 use serde::{Deserialize, Serialize};
 
 use super::codec::{Block, Contact, Op, Read, Version};
-use super::queue::{QueuedSelfState, ops_messages, read_op};
+use super::queue::{QueuedSelfState, ops_messages, read_op, with_base};
 use super::snapshot::snapshot_budget;
 use crate::change::Change;
 use crate::record::NoticeKind;
@@ -92,12 +92,20 @@ pub struct MigratedName {
     pub echoed: bool,
 }
 
-/// A migrated name that lost: `user`'s name `replaced` gave way to `by`.
+/// A migrated name that lost, or one an op made without seeing it
+/// replaced: `user`'s name `replaced` gave way to `by`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NameLost {
     user: String,
     replaced: String,
     by: String,
+}
+
+impl NameLost {
+    /// `user`'s name `replaced` gave way to `by`; `user` normalized.
+    pub(crate) fn new(user: String, replaced: String, by: String) -> Self {
+        Self { user, replaced, by }
+    }
 }
 
 /// The positive entries of `state` (module documentation): blocks, named
@@ -125,6 +133,7 @@ pub fn migration_ops(state: &State, reads: bool, now: u64) -> Vec<Op> {
                 user,
                 present: true,
                 name: Some(name.clone()),
+                base: None,
             }));
         }
     }
@@ -133,6 +142,7 @@ pub fn migration_ops(state: &State, reads: bool, now: u64) -> Vec<Op> {
         Op::Block(Block {
             user,
             blocked: true,
+            base: None,
         })
     });
     let mut ops: Vec<Op> = blocks.chain(ops).collect();
@@ -170,7 +180,16 @@ impl Store {
         let budget = snapshot_budget(agent.max_mls_object_size());
         let reads = self.share_reads();
         let mut state = self.state();
-        let ops = migration_ops(&state, reads, now_ms());
+        // Each against what the table holds for its key, if anything
+        // (decision mimid-1wgh.350): nothing of this device's is in
+        // flight before it migrates.
+        let ops: Vec<Op> = {
+            let table = self.self_state();
+            migration_ops(&state, reads, now_ms())
+                .into_iter()
+                .map(|op| with_base(op, &table, false))
+                .collect()
+        };
         let count = ops.len();
         let (messages, skipped) = ops_messages(ops, budget);
         let left: BTreeSet<String> = skipped
@@ -351,6 +370,7 @@ mod tests {
             Op::Block(Block {
                 user: u.into(),
                 blocked: true,
+                base: None,
             })
         };
         let contact = |u: &str, n: &str| {
@@ -358,6 +378,7 @@ mod tests {
                 user: u.into(),
                 present: true,
                 name: Some(n.into()),
+                base: None,
             })
         };
         assert_eq!(
@@ -412,12 +433,14 @@ mod tests {
                 Op::Block(Block {
                     user: format!("mimi://a.example/u/{n:05}"),
                     blocked: true,
+                    base: None,
                 })
             })
             .chain([Op::Contact(Contact {
                 user: "mimi://a.example/u/long".into(),
                 present: true,
                 name: Some("x".repeat(super::super::codec::MAX_DISPLAY_NAME_BYTES + 1)),
+                base: None,
             })])
             .collect();
         let (messages, skipped) = ops_messages(ops, usize::MAX);
@@ -435,6 +458,7 @@ mod tests {
                     Op::Block(Block {
                         user: format!("mimi://a.example/u/{n:05}"),
                         blocked: true,
+                        base: None,
                     })
                 })
                 .collect(),

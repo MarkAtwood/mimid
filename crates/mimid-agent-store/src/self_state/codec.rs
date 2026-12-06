@@ -24,12 +24,23 @@
 //!
 //! Op = Block / Contact / Read / UnknownOp
 //!
-//! Block   = [0, user: tstr, blocked: bool]
-//! Contact = [1, user: tstr, present: bool, name: tstr / null]
+//! Block   = [0, user: tstr, blocked: bool, ? base: Base]
+//! Contact = [1, user: tstr, present: bool, name: tstr / null,
+//!            ? base: Base]
 //! Read    = [2, room: tstr, accepted_at: uint,
 //!            message_id: bstr .size 32, read_at: uint]
 //! UnknownOp = [uint .gt 2, * any]       ; kept and sent back (§5.5)
+//!
+//! Base = Version / null                 ; decision mimid-1wgh.350
 //! ```
+//!
+//! `base` is INVENTED, NOT FROM SPEC (decision mimid-1wgh.350). In an
+//! `Ops` op it is the version the sending device's register held for the
+//! op's key when the user made the op, or `null` if it held none; an op
+//! without it comes from a device built before the field, and is read as
+//! made against the version current when it arrived (§5.2). In a snapshot
+//! entry it is part of the register's state, which [`super::merge`]
+//! defines. [`Base`] is the type.
 //!
 //! [`SelfState::decode`] accepts only the RFC 8949 §4.2.1 deterministic
 //! encoding that mimi-content-10 §6.1 requires: shortest heads, definite
@@ -55,7 +66,11 @@
 //!   encoding and depth ([`MAX_UNKNOWN_OP_DEPTH`]); what they mean is for
 //!   the version that knows the kind.
 //! - Times (`accepted_at`, `read_at`) are carried as integers; the codec
-//!   does not judge them.
+//!   does not judge them, nor whether a `base` is older than the op.
+//! - A device built before `base` refuses a `Block` or `Contact` that
+//!   carries one, and with it the whole message: ops from such a device
+//!   are read here, but it reads none of this version's that carry a base
+//!   (decision mimid-1wgh.350).
 
 use core::cmp::Ordering;
 use core::convert::Infallible;
@@ -111,7 +126,9 @@ const SNAPSHOT_WITH_WATERMARK_LEN: u64 = 3;
 const VERSION_LEN: u64 = 2;
 const VERSIONED_ENTRY_LEN: u64 = 3;
 const BLOCK_LEN: u64 = 3;
+const BLOCK_WITH_BASE_LEN: u64 = 4;
 const CONTACT_LEN: u64 = 4;
+const CONTACT_WITH_BASE_LEN: u64 = 5;
 const READ_LEN: u64 = 5;
 
 /// CBOR major types (RFC 8949 §3.1).
@@ -204,17 +221,20 @@ pub enum Op {
     Unknown(UnknownOp),
 }
 
-/// `Block = [0, user: tstr, blocked: bool]` (§5.2, §6.2).
+/// `Block = [0, user: tstr, blocked: bool, ? base: Base]` (§5.2, §6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// The user URI, as received.
     pub user: String,
     /// `false` is the unblock tombstone.
     pub blocked: bool,
+    /// `base`; `None` when the element is absent (decision
+    /// mimid-1wgh.350; module documentation).
+    pub base: Option<Base>,
 }
 
-/// `Contact = [1, user: tstr, present: bool, name: tstr / null]` (§5.2,
-/// §6.2).
+/// `Contact = [1, user: tstr, present: bool, name: tstr / null, ? base:
+/// Base]` (§5.2, §6.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Contact {
     /// The user URI, as received.
@@ -224,6 +244,19 @@ pub struct Contact {
     /// The display name; `None` unless `present` (decision
     /// mimid-1wgh.240).
     pub name: Option<String>,
+    /// `base`; `None` when the element is absent (decision
+    /// mimid-1wgh.350; module documentation).
+    pub base: Option<Base>,
+}
+
+/// `Base = Version / null`: what an op was made against (§5.2).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.350).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Base {
+    /// `null`: the sending device's register held no entry for the key.
+    NoEntry,
+    /// The version the sending device's register held.
+    Held(Version),
 }
 
 /// `Read = [2, room, accepted_at, message_id, read_at]` (§5.2, §6.2).
@@ -836,14 +869,19 @@ fn read_op(r: &mut Reader<'_>) -> DecodeResult<Op> {
     }
     match r.uint("Op kind")? {
         OP_BLOCK => {
-            check_len("Block", BLOCK_LEN, len)?;
+            if len != BLOCK_WITH_BASE_LEN {
+                check_len("Block", BLOCK_LEN, len)?;
+            }
             Ok(Op::Block(Block {
                 user: r.uri("user")?,
                 blocked: r.bool("blocked")?,
+                base: read_base(r, len == BLOCK_WITH_BASE_LEN)?,
             }))
         }
         OP_CONTACT => {
-            check_len("Contact", CONTACT_LEN, len)?;
+            if len != CONTACT_WITH_BASE_LEN {
+                check_len("Contact", CONTACT_LEN, len)?;
+            }
             let user = r.uri("user")?;
             let present = r.bool("present")?;
             let name = if r.peek()? == SIMPLE_NULL {
@@ -862,6 +900,7 @@ fn read_op(r: &mut Reader<'_>) -> DecodeResult<Op> {
                 user,
                 present,
                 name,
+                base: read_base(r, len == CONTACT_WITH_BASE_LEN)?,
             }))
         }
         OP_READ => {
@@ -887,6 +926,23 @@ fn read_op(r: &mut Reader<'_>) -> DecodeResult<Op> {
             }))
         }
     }
+}
+
+/// Reads an op's `base` if `present` (decision mimid-1wgh.350): `null`
+/// or a `Version`.
+fn read_base(r: &mut Reader<'_>, present: bool) -> DecodeResult<Option<Base>> {
+    if !present {
+        return Ok(None);
+    }
+    if r.peek()? == SIMPLE_NULL {
+        r.pos += 1;
+        return Ok(Some(Base::NoEntry));
+    }
+    r.array_of_len(VERSION_LEN, "base")?;
+    Ok(Some(Base::Held(Version {
+        accepted_at: r.uint("accepted_at")?,
+        message_id: r.message_id("message_id")?,
+    })))
 }
 
 /// Reads past one item inside an [`UnknownOp`], checking the
@@ -1060,17 +1116,26 @@ fn write_op(e: &mut Enc, op: &Op) -> EncodeResult {
     match op {
         Op::Block(block) => {
             check_uri("user", &block.user)?;
-            e.array(BLOCK_LEN)?;
+            e.array(if block.base.is_some() {
+                BLOCK_WITH_BASE_LEN
+            } else {
+                BLOCK_LEN
+            })?;
             e.u64(OP_BLOCK)?;
             e.str(&block.user)?;
             e.bool(block.blocked)?;
+            write_base(e, block.base.as_ref())?;
         }
         Op::Contact(contact) => {
             check_uri("user", &contact.user)?;
             if !contact.present && contact.name.is_some() {
                 return Err(EncodeError::ContactAbsentWithName);
             }
-            e.array(CONTACT_LEN)?;
+            e.array(if contact.base.is_some() {
+                CONTACT_WITH_BASE_LEN
+            } else {
+                CONTACT_LEN
+            })?;
             e.u64(OP_CONTACT)?;
             e.str(&contact.user)?;
             e.bool(contact.present)?;
@@ -1081,6 +1146,7 @@ fn write_op(e: &mut Enc, op: &Op) -> EncodeResult {
                 Some(name) => e.str(name)?,
                 None => e.null()?,
             };
+            write_base(e, contact.base.as_ref())?;
         }
         Op::Read(read) => {
             check_uri("room", &read.room)?;
@@ -1094,6 +1160,22 @@ fn write_op(e: &mut Enc, op: &Op) -> EncodeResult {
         Op::Unknown(unknown) => {
             debug_assert!(unknown.kind > MAX_KNOWN_OP);
             e.writer_mut().extend_from_slice(&unknown.raw);
+        }
+    }
+    Ok(())
+}
+
+/// Writes an op's `base`, if it has one (decision mimid-1wgh.350).
+fn write_base(e: &mut Enc, base: Option<&Base>) -> EncodeResult {
+    match base {
+        None => {}
+        Some(Base::NoEntry) => {
+            e.null()?;
+        }
+        Some(Base::Held(version)) => {
+            e.array(VERSION_LEN)?;
+            e.u64(version.accepted_at)?;
+            e.bytes(&version.message_id.0)?;
         }
     }
     Ok(())

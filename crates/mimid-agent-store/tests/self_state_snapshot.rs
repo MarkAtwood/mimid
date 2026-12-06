@@ -304,6 +304,7 @@ fn contact(user: &str, name: Option<&str>) -> Op {
         user: user.to_owned(),
         present: true,
         name: name.map(str::to_owned),
+        base: None,
     })
 }
 
@@ -311,6 +312,7 @@ fn block(user: &str) -> Op {
     Op::Block(Block {
         user: user.to_owned(),
         blocked: true,
+        base: None,
     })
 }
 

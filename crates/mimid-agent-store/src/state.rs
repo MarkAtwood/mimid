@@ -1264,6 +1264,7 @@ mod tests {
             SelfState::Ops(vec![Op::Block(Block {
                 user: DAVE.to_owned(),
                 blocked,
+                base: None,
             })])
             .encode()
             .unwrap()
@@ -1273,6 +1274,7 @@ mod tests {
                 user: DAVE.to_owned(),
                 present: true,
                 name: Some(name.to_owned()),
+                base: None,
             })])
             .encode()
             .unwrap()

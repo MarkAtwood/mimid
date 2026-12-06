@@ -411,6 +411,7 @@ async fn blocks_and_contacts_made_on_one_device_apply_on_the_other() {
             user: CAROL.to_owned(),
             present: true,
             name: Some("Carol".to_owned()),
+            base: None,
         })],
     );
     assert_eq!(older.stale, 1, "{older:?}");
