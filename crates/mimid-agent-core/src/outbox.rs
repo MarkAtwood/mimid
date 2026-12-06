@@ -20,11 +20,12 @@
 //! the room as being left, an external Commit's room is joined, or a
 //! refused one is dropped (a refused Commit cleared, the group of a
 //! refused external Commit deleted). A refusal is the hub's, or any
-//! method error of the provider's but `serverFail`, `serverUnavailable`
-//! and `rateLimited` (decision mimid-1wgh.349;
-//! [`crate::AgentError::request_outcome`]). An entry still here at the
-//! next sync, after a crash, a lost answer, `serverFail`, or
-//! `serverUnavailable` or `rateLimited`, is sent again with the same
+//! method error of the provider's but `serverFail`, `serverUnavailable`,
+//! `rateLimited` and `unauthorized` (decision mimid-1wgh.349; bead
+//! mimid-xqh1; [`crate::AgentError::request_outcome`]). An entry still
+//! here at the next sync, after a crash, a lost answer, `serverFail`,
+//! `serverUnavailable`, `rateLimited` or `unauthorized` (which a sync
+//! with a working credential gets past), is sent again with the same
 //! bytes, never encrypted or built again (which would use a ratchet
 //! generation twice or skip one, or put a second leaf of this device in
 //! the group): the provider answers a request its hub already accepted
@@ -33,7 +34,10 @@
 //! (findings log F18). One that cannot be sent then holds back only its
 //! own room: that room's later entries, and the Messages of its Chat,
 //! which may need the epoch its Commit makes, wait for a later sync,
-//! while every other room goes on (decision mimid-1wgh.349).
+//! while every other room goes on (decision mimid-1wgh.349). A room whose
+//! entry was answered `rateLimited` with a `retryAfter` the stream did not
+//! wait out itself is held so until that has passed: its entries are not
+//! sent before (docs/design/binary-live-stream.md §5.6; bead mimid-xqh1).
 //!
 //! # Limitations
 //!
@@ -45,8 +49,11 @@
 //!   agent skips as its own. mimid-server keeps its record for 30 days
 //!   (`ACCEPTED_RETENTION_MS`).
 //! - A held entry is sent again at every sync, paced only by the sync
-//!   loop and by the stream's own wait on `rateLimited`; it waits no
-//!   longer for having been held before. While a room is held, the
+//!   loop, by the stream's own wait on `rateLimited`, and by a
+//!   `retryAfter` it gave up on; it waits no longer for having been held
+//!   before. That `retryAfter`'s not-before is kept in memory only: after
+//!   a restart the entry goes at the first sync, and a provider still
+//!   limiting answers `rateLimited` again. While a room is held, the
 //!   position read up to stays before its Messages, so each sync opens a
 //!   new connection and reads again what followed, skipping what it
 //!   handled already.

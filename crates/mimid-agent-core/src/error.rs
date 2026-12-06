@@ -262,8 +262,15 @@ pub enum RequestOutcome {
     /// provider answers a request its hub already accepted from its
     /// record (findings log F11).
     Unknown,
-    /// The provider answered `serverUnavailable` or `rateLimited`: the
-    /// request was not applied, and may pass if made again later.
+    /// The provider answered `serverUnavailable`, `rateLimited` or
+    /// `unauthorized`: the request was not applied, and may pass if made
+    /// again later. `unauthorized` is the token not (or no longer)
+    /// authenticating the account (docs/design/binary-live-stream.md
+    /// §4.4), which a new token mends; the request itself was not judged,
+    /// so it is held until a sync gets through with a working credential
+    /// (Mark 2026-12-06 on bead mimid-xqh1). A `rateLimited` with a
+    /// `retryAfter` the stream did not wait out itself is not sent again
+    /// before then (§5.6; `retry_after` of [`AgentError::Method`]).
     RetryLater,
     /// The provider or the hub answered with any other error: the request
     /// was not applied (RFC 8620 §3.6.2: a method-level error leaves the
@@ -275,16 +282,22 @@ impl AgentError {
     /// What this error, as the result of a request to the provider, says
     /// about whether the server applied it (decision mimid-1wgh.349).
     /// Only the server's answers are definite: an [`AgentError::Method`]
-    /// other than `serverFail`, `serverUnavailable` and `rateLimited`, and
-    /// an [`AgentError::Refused`], are [`RequestOutcome::Refused`]. Every
-    /// other error, including one this agent made itself, is
-    /// [`RequestOutcome::Unknown`].
+    /// other than `serverFail`, `serverUnavailable`, `rateLimited` and
+    /// `unauthorized`, and an [`AgentError::Refused`], are
+    /// [`RequestOutcome::Refused`]; `serverUnavailable`, `rateLimited`
+    /// and `unauthorized` are [`RequestOutcome::RetryLater`] (bead
+    /// mimid-xqh1). Every other error, including one this agent made
+    /// itself, is [`RequestOutcome::Unknown`].
     #[must_use]
     pub fn request_outcome(&self) -> RequestOutcome {
         use mimid_live::code;
         match self {
             Self::Method { kind, .. } => match kind.as_str() {
-                code::SERVER_UNAVAILABLE | code::RATE_LIMITED => RequestOutcome::RetryLater,
+                // unauthorized: the credential failed, not the request;
+                // a new token mends it (bead mimid-xqh1).
+                code::SERVER_UNAVAILABLE | code::RATE_LIMITED | code::UNAUTHORIZED => {
+                    RequestOutcome::RetryLater
+                }
                 // "The request may have had an effect" (§5.4), unlike
                 // the RFC 8620 errors the decision's rule rests on.
                 code::SERVER_FAIL => RequestOutcome::Unknown,
@@ -351,13 +364,17 @@ mod tests {
         }
     }
 
-    /// Decision mimid-1wgh.349, for the codes of
+    /// Decision mimid-1wgh.349 and bead mimid-xqh1, for the codes of
     /// docs/design/binary-live-stream.md §5.4 a request can be answered
     /// with, and for a code not defined yet.
     #[test]
     fn each_answer_is_classed_as_the_decision_says() {
         use mimid_live::code;
-        for kind in [code::SERVER_UNAVAILABLE, code::RATE_LIMITED] {
+        for kind in [
+            code::SERVER_UNAVAILABLE,
+            code::RATE_LIMITED,
+            code::UNAUTHORIZED,
+        ] {
             assert_eq!(method(kind).request_outcome(), RequestOutcome::RetryLater);
         }
         assert_eq!(
@@ -368,7 +385,6 @@ mod tests {
             code::INVALID_ARGUMENTS,
             code::FORBIDDEN,
             code::NOT_FOUND,
-            code::UNAUTHORIZED,
             code::TOO_LARGE,
             "overQuota",
             "aCodeNotYetDefined",

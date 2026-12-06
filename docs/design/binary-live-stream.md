@@ -673,7 +673,10 @@ the request again: at least `retryAfter` seconds when present. mimid's
 agent waits a delay drawn from `[c / 2, c]`, where `c` is 1 second
 doubled with each `rateLimited` in a row, or `retryAfter` if that is
 longer; it gives up at once if `retryAfter` is over 30, and gives up
-after three waits.
+after three waits. A request from its outbox that it gave up on so is
+not sent again before `retryAfter` has passed: the agent holds back that
+room's outbox entries until then, while other rooms go on (bead
+mimid-xqh1; agent-frontends.md §3 step 10).
 
 mimid limits `FetchKeyMaterial` per account, as Section 15 asks, and the
 number of uploads one account runs at once (Appendix B). Both limits
@@ -2633,6 +2636,7 @@ Every value here is INVENTED, NOT FROM SPEC unless it says otherwise.
 | Reopening the agent's connection for attachments after a failed open | after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s with each failed open in a row; transfers meanwhile fail without opening (mimid's agent) | bead mimid-1wgh.177.1.40.8 |
 | Reopening the agent's connection after it was lost | a sync woken after a delay drawn from `[c / 2, c]`, `c` doubling from 1 s to 60 s (`RETRY_MIN`, `RETRY_MAX`) while no connection is open, back to 1 s after losing a connection the provider spoke on after its hello; a request in between opens one at once (mimid's agent) | bead mimid-1wgh.177.1.13 |
 | Waiting after `rateLimited` (Section 5.6) | a delay drawn from `[c / 2, c]`, `c` doubling from 1 s, or `retryAfter` if longer; at most 3 waits; a `retryAfter` over 30 s is the caller's error at once (mimid's agent) | beads mimid-e64f.21, mimid-1wgh.177.1.40.8 |
+| Holding an outbox entry after a `rateLimited` the stream gave up on (Section 5.6) | its room's entries are not sent again until `retryAfter` (at least the first wait above) has passed, by a not-before kept in memory; other rooms go on (mimid's agent) | bead mimid-xqh1 |
 | Retrying a received attachment whose `FetchAsset` failed for a reason that may pass | at a later sync, after a delay drawn from `[c / 2, c]`, `c` doubling from 30 s to 1 hour, or `retryAfter` if longer; given up after 12 attempts; at most 256 kept and 8 tried per sync (mimid's agent) | beads mimid-1wgh.14.5, mimid-1wgh.177.1.40.8 |
 | When the agent lists each kind (Section 7) | `ListChats`, `ListKeyPackages` and `ListConsent` only after a `Changed` naming the kind or a `Subscribe` `Ack`, which marks every kind changed, and again after a list of the kind that failed; `ListConsent` also when none has answered yet; `ListKeyPackages` also after a top-up that ended short of its target; `ListClients` whenever a front end asks for the user's devices. No timer lists again. The lists go through the agent's connection without its MLS state locked (mimid's agent) | bead mimid-1wgh.177.1.40 (Mark, 2026-12-02: no relist timer) |
 | `cipherSuites` | `[1]` | |

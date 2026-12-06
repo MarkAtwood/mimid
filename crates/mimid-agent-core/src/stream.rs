@@ -886,6 +886,8 @@ struct Answered {
     kind: OpKind,
     room: Option<String>,
     code: String,
+    /// The `Error`'s `retryAfter`, in seconds.
+    retry_after: Option<u64>,
     times: u32,
 }
 
@@ -936,6 +938,7 @@ impl FailPoints {
         answer.times = answer.times.saturating_sub(1);
         let error = ErrorMessage {
             detail: Some("fail point: answered in place of the provider".to_owned()),
+            retry_after: answer.retry_after,
             ..ErrorMessage::new(None, &answer.code)
         };
         answers.retain(|answer| answer.times > 0);
@@ -1504,6 +1507,20 @@ impl Stream {
     /// same.
     #[cfg(feature = "fail-points")]
     pub fn answer_requests(&self, kind: OpKind, room: Option<&str>, code: &str, times: u32) {
+        self.answer_requests_after(kind, room, code, None, times);
+    }
+
+    /// Test only: [`Stream::answer_requests`], the `Error` carrying
+    /// `retry_after` as its `retryAfter`, in seconds.
+    #[cfg(feature = "fail-points")]
+    pub fn answer_requests_after(
+        &self,
+        kind: OpKind,
+        room: Option<&str>,
+        code: &str,
+        retry_after: Option<u64>,
+        times: u32,
+    ) {
         let mut answers = lock(&self.link.points.answers);
         answers.retain(|answer| answer.kind != kind || answer.room.as_deref() != room);
         if times > 0 {
@@ -1511,6 +1528,7 @@ impl Stream {
                 kind,
                 room: room.map(str::to_owned),
                 code: code.to_owned(),
+                retry_after,
                 times,
             });
         }
