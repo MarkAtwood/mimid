@@ -25,7 +25,7 @@ use mimi_mls::wire::MLSMessage;
 use mimi_protocol::{IdentifierUri, NotifyRequest};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::hub::Hub;
-use mimid_server::hub::fanout::Fanout;
+use mimid_server::hub::fanout::{Fanout, FanoutHandle};
 use mimid_server::peer::{MAX_DIRECTORY_LEN, PeerClient};
 use mimid_server::store::{OutboxRow, Store};
 
@@ -534,4 +534,298 @@ async fn each_notify_carries_its_fanout_sequence_beside_the_message() {
             "the room's fanouts are numbered from 1, by one"
         );
     }
+}
+
+/// Waits until the outbox heads satisfy `done`, looking again after each
+/// pass of any fanout worker. The waiter is registered before the look,
+/// so a pass that ends in between is waiting rather than missed. No
+/// deadline: a state that never comes hangs the test.
+async fn until(
+    store: &Store,
+    handle: &FanoutHandle,
+    what: &str,
+    done: impl Fn(&[OutboxRow]) -> bool,
+) {
+    eprintln!("waiting until {what}");
+    let passed = handle.passed().clone();
+    loop {
+        let next_pass = passed.notified();
+        if done(&heads(store).await) {
+            return;
+        }
+        next_pass.await;
+    }
+}
+
+/// Enqueues `rounds` Commit bodies for each of `to` in turn (the first
+/// destination's first row, the second's first row, ...), stamped by
+/// round, all due at `T`, and returns each destination's bodies in
+/// enqueue order.
+async fn enqueue_interleaved(
+    store: &Store,
+    to: &[&str],
+    rounds: u64,
+    commit: &MLSMessage,
+) -> Vec<Vec<(NotifyRequest, Vec<u8>)>> {
+    let mut sent = vec![Vec::new(); to.len()];
+    for timestamp in 1..=rounds {
+        for (index, name) in to.iter().enumerate() {
+            let (request, body) = notify_body(ROOM_ID, timestamp, commit);
+            store
+                .enqueue_fanout(ROOM_ID, &dom(name), &body, T)
+                .await
+                .unwrap();
+            sent[index].push((request, body));
+        }
+    }
+    sent
+}
+
+/// The bodies `local` was given, in order, for the room [`ROOM_ID`].
+fn local_bodies(local: &RecordingLocal) -> Vec<Vec<u8>> {
+    local
+        .attempts()
+        .into_iter()
+        .map(|(room_id, body)| {
+            assert_eq!(room_id, ROOM_ID);
+            body
+        })
+        .collect()
+}
+
+/// A peer that does not answer delays only its own queue (decision
+/// mimid-1wgh.359): in the same room, the hub's own delivery and a
+/// delivery to a second peer, both enqueued behind the silent peer's row,
+/// complete while that peer still holds its request.
+///
+/// Oracle: the silent peer's head row. While its request is held it has
+/// no failed attempt recorded; a single worker serving every queue in
+/// turn reaches the other two only after the request times out
+/// ([`mimid_server::peer::REQUEST_TIMEOUT`]) and records that failure
+/// first, so `attempts` would read 1.
+#[tokio::test]
+async fn a_peer_that_does_not_answer_delays_only_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_room(&dir.path().join("db")).await;
+    let silent = Follower::start_held(&[]).await;
+    let other = Follower::start(&[]).await;
+    let sent = enqueue_interleaved(
+        &store,
+        &["b.example", DOMAIN, "c.example"],
+        1,
+        &commit_message(),
+    )
+    .await;
+    let clock = ManualClock::new(T);
+    let local = RecordingLocal::default();
+    let handle = fanout(
+        &store,
+        &[("b.example", &silent.base), ("c.example", &other.base)],
+        &local,
+        &clock,
+    )
+    .spawn();
+    handle.wake();
+
+    silent.wait_for(1).await;
+    until(&store, &handle, "only b.example's row is left", |heads| {
+        heads.len() == 1 && heads[0].domain.as_str() == "b.example"
+    })
+    .await;
+    let head = &heads(&store).await[0];
+    assert_eq!(head.attempts, 0, "b.example's request is still in flight");
+    assert_eq!(local_bodies(&local), [sent[1][0].1.clone()]);
+    let received = other.received();
+    assert_eq!(received.len(), 1);
+    assert_request(&received[0], "c.example", &sent[2][0]);
+
+    silent.release(1);
+    until(
+        &store,
+        &handle,
+        "the outbox is empty",
+        <[OutboxRow]>::is_empty,
+    )
+    .await;
+    let received = silent.received();
+    assert_eq!(received.len(), 1, "answered once, never sent again");
+    assert_request(&received[0], "b.example", &sent[0][0]);
+    handle.stop().await;
+}
+
+/// With a worker per destination, each (room, domain) queue still goes
+/// out in enqueue order, head first, and one destination's backoff holds
+/// only that destination: b.example's first answer is `503`, and while
+/// its head waits out the backoff, the hub's own rows and c.example's
+/// rows, enqueued interleaved with b.example's, are all delivered.
+/// Oracle: each destination's record of what it was sent, against the
+/// enqueue order; the expected retry time is the documented 1 s backoff.
+#[tokio::test]
+async fn each_destination_keeps_its_order_and_its_own_backoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_room(&dir.path().join("db")).await;
+    let backing_off = Follower::start(&[Reply::status(503)]).await;
+    let other = Follower::start(&[]).await;
+    let sent = enqueue_interleaved(
+        &store,
+        &["b.example", DOMAIN, "c.example"],
+        3,
+        &commit_message(),
+    )
+    .await;
+    let clock = ManualClock::new(T);
+    let local = RecordingLocal::default();
+    let handle = fanout(
+        &store,
+        &[("b.example", &backing_off.base), ("c.example", &other.base)],
+        &local,
+        &clock,
+    )
+    .spawn();
+    handle.wake();
+
+    until(
+        &store,
+        &handle,
+        "only b.example's failed head is left",
+        |heads| {
+            heads.len() == 1 && heads[0].domain.as_str() == "b.example" && heads[0].attempts == 1
+        },
+    )
+    .await;
+    let head = &heads(&store).await[0];
+    assert_eq!(
+        head.next_attempt_at,
+        T + 1_000,
+        "1 s backoff, b.example's own"
+    );
+    let received = backing_off.received();
+    assert_eq!(
+        received.len(),
+        1,
+        "head of line: b.example's rows 2 and 3 wait"
+    );
+    assert_request(&received[0], "b.example", &sent[0][0]);
+    let own: Vec<Vec<u8>> = sent[1].iter().map(|(_, body)| body.clone()).collect();
+    assert_eq!(local_bodies(&local), own, "own rows in enqueue order");
+    let received = other.received();
+    assert_eq!(received.len(), 3);
+    for (got, want) in received.iter().zip(&sent[2]) {
+        assert_request(got, "c.example", want);
+    }
+
+    clock.set(T + 1_000);
+    handle.wake();
+    until(
+        &store,
+        &handle,
+        "the outbox is empty",
+        <[OutboxRow]>::is_empty,
+    )
+    .await;
+    let received = backing_off.received();
+    assert_eq!(received.len(), 4);
+    for (got, want) in received
+        .iter()
+        .zip([&sent[0][0], &sent[0][0], &sent[0][1], &sent[0][2]])
+    {
+        assert_request(got, "b.example", want);
+    }
+    assert_eq!(local.attempts().len(), 3, "own rows delivered once each");
+    assert_eq!(
+        other.received().len(),
+        3,
+        "c.example's rows delivered once each"
+    );
+    handle.stop().await;
+}
+
+/// A definite `4xx` drops a row for that destination only: b.example
+/// refuses its first row, and its later rows, the hub's own and
+/// c.example's all go out, each queue in order (decision mimid-1wgh.6.19,
+/// amended 2026-11-15; decision mimid-1wgh.359).
+#[tokio::test]
+async fn a_4xx_drop_on_one_destination_leaves_the_others_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_room(&dir.path().join("db")).await;
+    let refusing = Follower::start(&[Reply::status(403)]).await;
+    let other = Follower::start(&[]).await;
+    let sent = enqueue_interleaved(
+        &store,
+        &["b.example", DOMAIN, "c.example"],
+        3,
+        &commit_message(),
+    )
+    .await;
+    let clock = ManualClock::new(T);
+    let local = RecordingLocal::default();
+    let handle = fanout(
+        &store,
+        &[("b.example", &refusing.base), ("c.example", &other.base)],
+        &local,
+        &clock,
+    )
+    .spawn();
+    handle.wake();
+
+    until(
+        &store,
+        &handle,
+        "the outbox is empty",
+        <[OutboxRow]>::is_empty,
+    )
+    .await;
+    let received = refusing.received();
+    assert_eq!(received.len(), 3, "refused once, then the next two");
+    for (got, want) in received.iter().zip(&sent[0]) {
+        assert_request(got, "b.example", want);
+    }
+    let own: Vec<Vec<u8>> = sent[1].iter().map(|(_, body)| body.clone()).collect();
+    assert_eq!(local_bodies(&local), own);
+    let received = other.received();
+    assert_eq!(received.len(), 3);
+    for (got, want) in received.iter().zip(&sent[2]) {
+        assert_request(got, "c.example", want);
+    }
+    handle.stop().await;
+}
+
+/// The dispatcher starts no worker for a domain that is not a peer: its
+/// rows stay untried, logged as parked once however often fanout is
+/// woken, while a peer's rows go out.
+#[tokio::test]
+async fn spawned_fanout_parks_an_unknown_domain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _hub) = hub_with_room(&dir.path().join("db")).await;
+    let follower = Follower::start(&[]).await;
+    let commit = commit_message();
+    let parked = enqueue(&store, "elsewhere.example", 2, &commit).await;
+    let to_b = enqueue(&store, "b.example", 1, &commit).await;
+    let clock = ManualClock::new(T);
+    let local = RecordingLocal::default();
+    let handle = fanout(&store, &[("b.example", &follower.base)], &local, &clock).spawn();
+    handle.wake();
+    until(&store, &handle, "only the parked row is left", |heads| {
+        heads.len() == 1 && heads[0].domain.as_str() == "elsewhere.example"
+    })
+    .await;
+    // A second look: b.example's queue is empty, so the pass that ends it
+    // is the dispatcher's, which finds the parked row again.
+    let next_pass = handle.passed().notified();
+    handle.wake();
+    next_pass.await;
+    handle.stop().await;
+
+    let received = follower.received();
+    assert_eq!(received.len(), 1);
+    assert_request(&received[0], "b.example", &to_b[0]);
+    let left = heads(&store).await;
+    assert_eq!(left[0].body, parked[0].1, "never skipped");
+    assert_eq!((left[0].attempts, left[0].next_attempt_at), (0, T));
+    let logs = capture_logs().contents();
+    let lines: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("elsewhere.example") && line.contains("parked"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
 }

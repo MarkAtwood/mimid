@@ -120,6 +120,9 @@ struct FollowerState {
     received: Arc<Mutex<Vec<Received>>>,
     directory_gets: Arc<AtomicUsize>,
     arrived: Arc<Notify>,
+    /// Holds every `/notify` answer until [`Follower::release`] gives it
+    /// a permit; `None` answers at once.
+    gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 /// A follower provider on a local port. It serves a directory and records
@@ -155,6 +158,27 @@ impl Follower {
         script: &[Reply],
         directory: impl FnOnce(&str) -> String,
     ) -> Self {
+        Self::start_gated(script, directory, None).await
+    }
+
+    /// Starts a follower that records each `/notify` request as it
+    /// arrives and then holds it, unanswered, until
+    /// [`Follower::release`]: a peer that does not answer, for as long as
+    /// the test says.
+    pub async fn start_held(script: &[Reply]) -> Self {
+        Self::start_gated(
+            script,
+            |base| DIRECTORY.replace("BASE", base),
+            Some(Arc::new(tokio::sync::Semaphore::new(0))),
+        )
+        .await
+    }
+
+    async fn start_gated(
+        script: &[Reply],
+        directory: impl FnOnce(&str) -> String,
+        gate: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = FollowerState {
@@ -163,6 +187,7 @@ impl Follower {
             received: Arc::default(),
             directory_gets: Arc::default(),
             arrived: Arc::default(),
+            gate,
         };
         let app = Router::new()
             .route("/.well-known/mimi-protocol-directory", get(serve_directory))
@@ -172,6 +197,14 @@ impl Follower {
         Self {
             base: BaseUrl::try_from(base).unwrap(),
             state,
+        }
+    }
+
+    /// Lets `count` held `/notify` requests answer. Does nothing for a
+    /// follower not started by [`Follower::start_held`].
+    pub fn release(&self, count: usize) {
+        if let Some(gate) = &self.state.gate {
+            gate.add_permits(count);
         }
     }
 
@@ -247,6 +280,9 @@ async fn notify(
         body: body.to_vec(),
     });
     state.arrived.notify_waiters();
+    if let Some(gate) = &state.gate {
+        gate.acquire().await.unwrap().forget();
+    }
     let reply = state
         .script
         .lock()
