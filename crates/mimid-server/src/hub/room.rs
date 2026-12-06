@@ -3,7 +3,9 @@
 use mimi_mls::observer::Observer;
 use mimi_mls::tls_codec::{Deserialize, Serialize, VLBytes};
 use mimi_mls::wire::GroupInfo;
-use mimi_protocol::{FrankingAgentData, IdentifierUri, ParticipantListData, component_id};
+use mimi_protocol::{
+    FrankingAgentData, IdentifierUri, ParticipantListData, RoomMetaData, component_id,
+};
 use mimi_room_policy::BaseRoomPolicy;
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 
@@ -280,6 +282,23 @@ pub(super) fn check_group(
         .find(|(_, identity)| !listed(identity))
     {
         return Err(HubError::MemberNotListed { leaf_index });
+    }
+    Ok(())
+}
+
+/// Checks the first `RoomMetaData` of a group this hub is about to host
+/// as `room_id`: where the group has `room_metadata` (it is optional), it
+/// decodes and its `room_uri` is the room's ID, compared as every
+/// `room_metadata` update's is (protocol-07 §2.1, §7.6; decision
+/// mimid-1wgh.351).
+pub(super) fn check_room_metadata(observer: &Observer, room_id: &str) -> Result<(), HubError> {
+    let Some(data) = observer.component(component_id::ROOM_METADATA) else {
+        return Ok(());
+    };
+    let metadata = decode::<RoomMetaData>(component_id::ROOM_METADATA, data)
+        .map_err(HubError::InvalidRoomMetadata)?;
+    if !super::policy::is_room_id(room_id, metadata.room_uri.as_str()) {
+        return Err(HubError::RoomUriNotRoomId);
     }
     Ok(())
 }

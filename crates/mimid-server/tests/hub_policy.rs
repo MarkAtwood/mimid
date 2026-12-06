@@ -2180,7 +2180,7 @@ fn metadata_rows() -> Vec<MetadataRow> {
             OK,
         ),
         (
-            "item 2: a room_uri change is refused, even for super_admin",
+            "decision .351: a room_uri change is refused, even for super_admin",
             with_metadata(a1_metadata(), Some(&current)),
             L_SAM,
             set_metadata(&metadata(
@@ -2188,17 +2188,17 @@ fn metadata_rows() -> Vec<MetadataRow> {
                 "Lunch",
                 "Where we eat",
             )),
-            Err(Denied::RoomUriChange),
+            Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "item 2: setting room_uri where it is empty needs no capability",
+            "decision .351: replacing an empty room_uri with the room's ID needs no capability",
             with_metadata(a1(), Some(&metadata("", "Lunch", "Where we eat"))),
             L_BOB,
             set_metadata(&lunch()),
             OK,
         ),
         (
-            "bead mimid-bjt5: setting an empty room_uri to another room's URI is refused",
+            "decision .351: replacing an empty room_uri with another room's URI is refused",
             with_metadata(a1_metadata(), Some(&metadata("", "Lunch", "Where we eat"))),
             L_SAM,
             set_metadata(&metadata(
@@ -2209,46 +2209,82 @@ fn metadata_rows() -> Vec<MetadataRow> {
             Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "bead mimid-bjt5: setting room_uri on absent data to another room's URI is refused",
+            "decision .351: an update leaving room_uri empty is refused, even unchanged",
+            with_metadata(a1_metadata(), Some(&metadata("", "Lunch", "Where we eat"))),
+            L_SAM,
+            set_metadata(&metadata("", "Dinner", "Where we eat")),
+            Err(Denied::RoomUriNotRoomId),
+        ),
+        (
+            "decision .351: the first room_metadata naming another room is refused",
             with_metadata(a1_metadata(), None),
             L_SAM,
             set_metadata(&metadata("mimi://b.example/r/lunch", "", "")),
             Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "bead mimid-bjt5: setting room_uri on absent data to the room's ID needs no capability",
+            "decision .351: the first room_metadata naming the room's ID needs no capability",
             with_metadata(a1(), None),
             L_BOB,
             set_metadata(&metadata(ROOM, "", "")),
             OK,
         ),
         (
-            "bead mimid-bjt5: the room's ID differing only in case is another URI",
+            "decision .351: the room's ID differing in path case is another URI",
+            with_metadata(a1_metadata(), Some(&current)),
+            L_SAM,
+            set_metadata(&metadata(
+                "mimi://a.example/r/LUNCH",
+                "Lunch",
+                "Where we eat",
+            )),
+            Err(Denied::RoomUriNotRoomId),
+        ),
+        (
+            "decision .351: the first room_metadata differing in path case is refused",
             with_metadata(a1_metadata(), None),
             L_SAM,
             set_metadata(&metadata("mimi://a.example/r/LUNCH", "", "")),
             Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "item 2: clearing a set room_uri is a change",
+            "decision .351: scheme and host case and an encoded unreserved octet normalize away",
+            with_metadata(a1(), Some(&current)),
+            L_BOB,
+            set_metadata(&metadata(
+                "MIMI://A.Example/r/%6Cunch",
+                "Lunch",
+                "Where we eat",
+            )),
+            OK,
+        ),
+        (
+            "decision .351: the first room_metadata equal after normalization",
+            with_metadata(a1(), None),
+            L_BOB,
+            set_metadata(&metadata("mimi://A.EXAMPLE/r/lunc%68", "", "")),
+            OK,
+        ),
+        (
+            "decision .351: clearing a set room_uri is refused",
             with_metadata(a1_metadata(), Some(&current)),
             L_SAM,
             set_metadata(&metadata("", "Lunch", "Where we eat")),
-            Err(Denied::RoomUriChange),
+            Err(Denied::RoomUriNotRoomId),
         ),
         (
             "item 3: absent data is all-empty, so setting a name needs canChangeRoomName",
             with_metadata(a1_member_cannot_rename(), None),
             L_BOB,
-            set_metadata(&metadata("", "Lunch", "")),
+            set_metadata(&metadata(ROOM, "Lunch", "")),
             capability(2, C::CAN_CHANGE_ROOM_NAME),
         ),
         (
-            "item 3: an all-empty update of absent data changes nothing",
+            "decision .351: an all-empty update of absent data is refused for its room_uri",
             with_metadata(a1(), None),
             L_BOB,
             set_metadata(&RoomMetaData::default()),
-            OK,
+            Err(Denied::RoomUriNotRoomId),
         ),
         (
             "item 3: malformed current data refuses any update",
@@ -2265,25 +2301,25 @@ fn metadata_rows() -> Vec<MetadataRow> {
             })),
         ),
         (
-            "item 4: a remove clears room_uri",
+            "item 4, decision .351: a remove clears room_uri",
             with_metadata(a1_metadata(), Some(&current)),
             L_SAM,
             remove_metadata(),
-            Err(Denied::RoomUriChange),
+            Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "item 4: a remove clears the name and description",
+            "item 4, decision .351: a remove is refused where room_uri was already empty",
             with_metadata(a1_metadata(), Some(&metadata("", "Lunch", "Where we eat"))),
-            L_BOB,
+            L_SAM,
             remove_metadata(),
-            capability(2, C::CAN_CHANGE_ROOM_DESCRIPTION),
+            Err(Denied::RoomUriNotRoomId),
         ),
         (
-            "item 4: the group_admin's remove of the same data",
-            with_metadata(a1_metadata(), Some(&metadata("", "Lunch", "Where we eat"))),
-            L_ALICE,
+            "item 4, decision .351: a remove of absent data is refused",
+            with_metadata(a1(), None),
+            L_SAM,
             remove_metadata(),
-            OK,
+            Err(Denied::RoomUriNotRoomId),
         ),
     ]
 }
@@ -2326,7 +2362,8 @@ fn metadata_proposal_by_reference_was_authorized_when_it_arrived() {
 #[test]
 fn open_room_grants_metadata_changes_but_not_room_uri() {
     // Decision mimid-1wgh.52: every capability for a listed participant;
-    // decision mimid-1wgh.64 item 7: room_uri stays fixed.
+    // decision mimid-1wgh.64 item 7, decision mimid-1wgh.351: room_uri
+    // stays the room's ID.
     let mut state = open_room();
     state.room_metadata = Some(encode(&lunch()));
     assert_eq!(
@@ -2343,8 +2380,85 @@ fn open_room_grants_metadata_changes_but_not_room_uri() {
             )),
             &member(1)
         ),
-        Err(Denied::RoomUriChange)
+        Err(Denied::RoomUriNotRoomId)
     );
+}
+
+/// A `RoomMetaData` encoded by hand from protocol-07 §7.6: `room_uri` as
+/// `opaque uri<V>` with the RFC 9420 §2.1.2 variable-length prefix (one
+/// octet below 64, two below 16384), then the five other fields empty
+/// (one zero-length octet each: room_name, room_descriptions,
+/// room_avatar, room_subject, room_mood).
+fn raw_metadata(room_uri: &[u8]) -> Vec<u8> {
+    let len = room_uri.len();
+    let mut out = if len < 64 {
+        vec![u8::try_from(len).unwrap()]
+    } else {
+        assert!(len < 16384);
+        u16::try_from(len | 0x4000).unwrap().to_be_bytes().to_vec()
+    };
+    out.extend_from_slice(room_uri);
+    out.extend_from_slice(&[0x00; 5]);
+    out
+}
+
+/// Decision mimid-1wgh.351 against hostile `room_uri` values, in an open
+/// room where every other check passes, as a standalone proposal and
+/// inline in a Commit. A value that is no RFC 3986 URI (null byte, bidi
+/// or zero-width character, invalid UTF-8) does not decode; one that is a
+/// URI but percent-encodes such a character, or is far longer, is not the
+/// room's ID. The room's ID itself, encoded the same way, is accepted, so
+/// the refusals are the room_uri's.
+#[test]
+fn hostile_room_uri_is_refused() {
+    let mut state = open_room();
+    state.room_id = ROOM.to_owned();
+    let long = format!("{ROOM}{}", "a".repeat(16_000));
+    let not_uris: [&[u8]; 6] = [
+        b"mimi://a.example/r/lunch\0",
+        "mimi://a.example/r/lunch\u{202E}".as_bytes(),
+        "mimi://a.example/r/\u{200B}lunch".as_bytes(),
+        "\u{2067}mimi://a.example/r/lunch\u{2069}".as_bytes(),
+        b"mimi://a.example/r/lunch\xff",
+        b"\0",
+    ];
+    let other_uris: [&[u8]; 6] = [
+        b"mimi://a.example/r/lunch%00",
+        b"mimi://a.example/r/lunch%E2%80%8B",
+        b"mimi://a.example/r/%E2%81%A7lunch",
+        b"mimi://a.example/r/lunch/",
+        b"mimi://a.example/r/lunch?",
+        long.as_bytes(),
+    ];
+    let check = |uri: &[u8]| {
+        let kind = app_data(ROOM_METADATA, raw_metadata(uri));
+        let alone = authorize_proposal(&state, &kind, &member(1));
+        let inline_ = authorize_commit(&state, &commit(1, vec![inline(kind)])).map(drop);
+        assert_eq!(alone, inline_, "{:?}", String::from_utf8_lossy(uri));
+        alone
+    };
+    for uri in not_uris {
+        assert!(
+            matches!(
+                check(uri),
+                Err(Denied::Component(ComponentError::Decode {
+                    component_id: ROOM_METADATA,
+                    ..
+                }))
+            ),
+            "{:?}",
+            String::from_utf8_lossy(uri)
+        );
+    }
+    for uri in other_uris {
+        assert_eq!(
+            check(uri),
+            Err(Denied::RoomUriNotRoomId),
+            "{:?}",
+            String::from_utf8_lossy(uri)
+        );
+    }
+    assert_eq!(check(ROOM.as_bytes()), OK);
 }
 
 /// room-policy-04 §5 on a parent-dependent room's participants, as

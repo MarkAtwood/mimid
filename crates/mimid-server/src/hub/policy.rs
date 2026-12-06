@@ -70,11 +70,12 @@
 //!   start of the epoch: `room_name` `canChangeRoomName`,
 //!   `room_descriptions` `canChangeRoomDescription`, `room_avatar`
 //!   `canChangeRoomAvatar`, `room_subject` `canChangeRoomSubject`,
-//!   `room_mood` `canChangeRoomMood`. An unchanged field needs nothing. A
-//!   change of a non-empty `room_uri`, which has no capability, is refused
-//!   in every room; setting an empty one needs nothing, but only to the
-//!   room's ID (bead mimid-bjt5). A `remove` is judged as an update to the
-//!   all-empty data (decision mimid-1wgh.64).
+//!   `room_mood` `canChangeRoomMood`. An unchanged field needs nothing.
+//!   `room_uri`, which has no capability, must be the room's ID in every
+//!   update, compared after RFC 3986 §6.2.2 normalization; anything else,
+//!   empty included, is refused in every room (decision mimid-1wgh.351).
+//!   A `remove` is judged as an update to the all-empty data (decision
+//!   mimid-1wgh.64), so it is always refused.
 //! - In a fixed-membership room (room-policy-04 §5; decision
 //!   mimid-1wgh.89), no user joins or is added, except by the creator's
 //!   Commits while it is the only participant, which specify the others
@@ -108,8 +109,8 @@ use mimi_protocol::components::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomState {
     /// The room's ID (protocol-07 §2.1), the room URI it was created with.
-    /// A `room_metadata` `room_uri` may be set only to it (decision
-    /// mimid-1wgh.64 item 2; bead mimid-bjt5).
+    /// Every `room_metadata` update's `room_uri` must be it (decision
+    /// mimid-1wgh.351).
     pub room_id: String,
     /// The `roles_list` component (room-policy-04 §3).
     pub roles: RoleData,
@@ -325,16 +326,11 @@ pub enum Denied {
     /// A proposal type the hub does not know.
     #[error("proposal type {0:#06x} is not supported")]
     UnsupportedProposal(u16),
-    /// A `room_metadata` update sets an empty or absent `room_uri` to a
-    /// URI that is not the room's ID (decision mimid-1wgh.64 item 2; bead
-    /// mimid-bjt5).
+    /// A `room_metadata` update or remove leaves a `room_uri`, empty
+    /// included, that is not the room's ID after RFC 3986 §6.2.2
+    /// normalization (decision mimid-1wgh.351).
     #[error("room_uri is not the room's ID")]
     RoomUriNotRoomId,
-    /// A `room_metadata` update or remove changes a non-empty `room_uri`,
-    /// the room's identifier, for which room-policy-04 §8.2 defines no
-    /// capability (decision mimid-1wgh.64).
-    #[error("room_uri cannot be changed")]
-    RoomUriChange,
     /// An AppDataUpdate `remove` of a hub-tracked component.
     #[error("component {0:#06x} cannot be removed")]
     ComponentRemoval(ComponentID),
@@ -683,9 +679,8 @@ fn decode_policy(component_id: ComponentID, bytes: &[u8]) -> Result<(), Denied> 
 /// # Errors
 ///
 /// [`Denied::Component`] if `current` or the update does not decode, and
-/// [`Denied::RoomUriChange`] if a non-empty `room_uri` changes, and
-/// [`Denied::RoomUriNotRoomId`] if an empty one is set to anything but
-/// `room_id`.
+/// [`Denied::RoomUriNotRoomId`] if the new `room_uri` is not `room_id`
+/// (decision mimid-1wgh.351).
 fn metadata_capabilities(
     room_id: &str,
     current: Option<&[u8]>,
@@ -702,18 +697,9 @@ fn metadata_capabilities(
         AppDataOp::Update(bytes) => decode_or_empty(Some(bytes))?,
         AppDataOp::Remove => RoomMetaData::default(),
     };
-    // protocol-07 §2.1: the room's identifier; no §8.2 capability covers
-    // it. Setting it where it is empty changes no identifier (decision
-    // mimid-1wgh.64 item 2).
-    if !old.room_uri.as_str().is_empty() && old.room_uri != new.room_uri {
-        return Err(Denied::RoomUriChange);
-    }
-    // The value set must be the room's own ID, byte for byte, as Room/create
-    // checks it (bead mimid-bjt5): agents take it as the room's identity.
-    if old.room_uri.as_str().is_empty()
-        && !new.room_uri.as_str().is_empty()
-        && new.room_uri.as_str() != room_id
-    {
+    // protocol-07 §2.1, §7.6: the room's identifier, which no §8.2
+    // capability covers, in every update; decision mimid-1wgh.351.
+    if !is_room_id(room_id, new.room_uri.as_str()) {
         return Err(Denied::RoomUriNotRoomId);
     }
     Ok([
@@ -741,6 +727,14 @@ fn metadata_capabilities(
     .into_iter()
     .filter_map(|(changed, capability)| changed.then_some(capability))
     .collect())
+}
+
+/// Whether `room_uri`, a `room_metadata` `room_uri`, is the room's ID
+/// `room_id`: equal after the RFC 3986 §6.2.2 normalization the hub looks
+/// URIs up by ([`super::normalized_uri`]; decisions mimid-1wgh.52,
+/// mimid-1wgh.351). An empty `room_uri` is never the room's ID.
+pub(crate) fn is_room_id(room_id: &str, room_uri: &str) -> bool {
+    !room_uri.is_empty() && super::normalized_uri(room_uri) == super::normalized_uri(room_id)
 }
 
 impl RoomState {

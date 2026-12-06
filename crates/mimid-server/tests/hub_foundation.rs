@@ -533,6 +533,73 @@ async fn create_room_rejects_malformed_and_by_setting_missing_base_room_policy()
     }
 }
 
+/// A `RoomMetaData` encoded by hand from protocol-07 §7.6: `room_uri` as
+/// `opaque uri<V>` with a one-octet RFC 9420 §2.1.2 length (every value
+/// here is under 64 octets), then the five other fields empty, one
+/// zero-length octet each.
+fn raw_metadata(room_uri: &[u8]) -> Vec<u8> {
+    let mut out = vec![u8::try_from(room_uri.len()).unwrap()];
+    assert!(out[0] < 64);
+    out.extend_from_slice(room_uri);
+    out.extend_from_slice(&[0x00; 5]);
+    out
+}
+
+/// Decision mimid-1wgh.351: the room_metadata a room is created with must
+/// name the room's ID ([`ROOM_ID`], `mimi://a.example/r/one`) as its
+/// room_uri, compared after RFC 3986 §6.2.2 normalization, which changes
+/// scheme and host case and decodes a percent-encoded unreserved octet
+/// but leaves the path's case alone.
+#[tokio::test]
+async fn create_room_requires_room_uri_to_be_the_room_id() {
+    let with = |metadata: Vec<u8>| {
+        move |hub: &Hub| GroupSpec {
+            room_metadata: Some(metadata),
+            ..GroupSpec::valid_for(hub)
+        }
+    };
+    for uri in [
+        "",
+        "mimi://a.example/r/two",
+        "mimi://b.example/r/one",
+        "mimi://a.example/r/ONE",
+        "mimi://a.example/r/one/",
+        "mimi://a.example/r/one%00",
+        "mimi://a.example/r/one%E2%80%8B",
+        "mimi://a.example/u/one",
+    ] {
+        let err = rejected(with(raw_metadata(uri.as_bytes())), ALICE).await;
+        assert!(
+            matches!(err, HubError::RoomUriNotRoomId),
+            "{uri:?}: {err:?}"
+        );
+    }
+    // Not URIs at all, and trailing bytes: the data does not decode.
+    let mut trailing = raw_metadata(ROOM_ID.as_bytes());
+    trailing.push(0x00);
+    for malformed in [
+        raw_metadata(b"mimi://a.example/r/one\0"),
+        raw_metadata("mimi://a.example/r/one\u{202E}".as_bytes()),
+        raw_metadata("mimi://a.example/r/\u{200B}one".as_bytes()),
+        raw_metadata(b"mimi://a.example/r/one\xff"),
+        trailing,
+        vec![],
+    ] {
+        let err = rejected(with(malformed.clone()), ALICE).await;
+        assert!(
+            matches!(err, HubError::InvalidRoomMetadata(_)),
+            "{malformed:02x?}: {err:?}"
+        );
+    }
+    for uri in [
+        ROOM_ID,
+        "MIMI://A.Example/r/one",
+        "mimi://a.example/r/%6Fn%65",
+    ] {
+        hosted(with(raw_metadata(uri.as_bytes()))).await;
+    }
+}
+
 #[tokio::test]
 async fn create_room_rejects_bad_ids_and_duplicates() {
     let dir = tempfile::tempdir().unwrap();

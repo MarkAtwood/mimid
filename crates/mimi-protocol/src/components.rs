@@ -47,7 +47,7 @@
 //! - Nothing here authorizes an update: the §8.2 capabilities of a
 //!   `room_metadata` change, the `room_uri` rules and the refusal of any
 //!   `franking_agent` change are the hub's room policy (decisions
-//!   mimid-1wgh.64, mimid-1wgh.6.42).
+//!   mimid-1wgh.64, mimid-1wgh.351, mimid-1wgh.6.42).
 //! - AppDataUpdates for components other than these six and the
 //!   [`MLS_BUILT_IN`] ones are invalid, including the room-policy-04 §6
 //!   and §7 components (decision mimid-1wgh.6.53). `mimid_self_room` is

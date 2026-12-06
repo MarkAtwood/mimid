@@ -2036,7 +2036,8 @@ impl Agent {
     }
 
     /// Sets the `room_subject` of `room`'s `room_metadata` (protocol-07
-    /// §7.6) to `subject`, every other field unchanged, in a Commit with
+    /// §7.6) to `subject`, and its `room_uri` to `room` (decision
+    /// mimid-1wgh.351), every other field unchanged, in a Commit with
     /// that one update (a Commit carries at most one `room_metadata`
     /// update, decision mimid-1wgh.64). The hub checks room-policy-04
     /// §8.2 `canChangeRoomSubject`; so does this method first, against
@@ -2090,6 +2091,9 @@ impl Agent {
         }
         metadata.room_subject = Utf8String::new(subject.to_owned())
             .map_err(|e| AgentError::Invalid(format!("the subject: {e:?}")))?;
+        // The hub refuses an update whose room_uri is not the room's ID,
+        // so it is written, not copied (decision mimid-1wgh.351).
+        metadata.room_uri = identifier(room)?;
         let update = AppDataUpdate::Update {
             component_id: ROOM_METADATA,
             update: encode(&metadata)?,
@@ -8404,7 +8408,9 @@ fn base32(bytes: &[u8]) -> String {
     out
 }
 
-/// `RoomMetaData` (protocol-07 §7.6) for `room` named `name`.
+/// `RoomMetaData` (protocol-07 §7.6) for `room` named `name`; its
+/// `room_uri` is `room`, which the hub requires (decision
+/// mimid-1wgh.351).
 fn room_metadata(room: &str, name: &str) -> Result<Vec<u8>, AgentError> {
     let uri = identifier(room)?;
     let text =

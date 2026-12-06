@@ -46,10 +46,9 @@ const DAVE: &[u8] = b"mimi://a.example/u/dave";
 /// A private-use component (mls-extensions-11 §7.5) no hub logic knows.
 const UNKNOWN_COMPONENT: u16 = 0x8001;
 
-/// protocol-07 §7.6 `RoomMetaData` with every field empty, hand-encoded:
-/// room_uri<V>, room_name<V>, room_descriptions<V>, room_avatar<V>,
-/// room_subject<V>, room_mood<V>, each a zero length.
-const EMPTY_ROOM_METADATA: [u8; 6] = [0x00; 6];
+/// mls-extensions-11 §5.1: `content_media_types`, a component mimi-mls
+/// applies and the hub knows, which these rooms do not have.
+const CONTENT_MEDIA_TYPES: u16 = 0x0003;
 
 fn a() -> mimid_server::config::Domain {
     mimid_server::config::Domain::try_from("a.example".to_owned()).unwrap()
@@ -118,7 +117,7 @@ async fn room(hub: &Hub, group_id: &[u8], with_metadata: bool) -> Room {
         (BASE_ROOM_POLICY, base_room_policy()),
     ];
     if with_metadata {
-        components.push((ROOM_METADATA, EMPTY_ROOM_METADATA.to_vec()));
+        components.push((ROOM_METADATA, ROOM_ID_METADATA.to_vec()));
     }
     let mut alice_group = Member::create(&alice, group_id, &senders, &components).unwrap();
 
@@ -230,15 +229,46 @@ async fn update_of_an_unknown_component_is_refused() {
 
 #[tokio::test]
 async fn remove_of_absent_data_is_refused() {
-    // room_metadata is a component the hub knows (protocol-07 §7.6), and
-    // room policy lets any member remove it; this room has none.
+    // content_media_types is a component the hub knows (mls-extensions-11
+    // §5.1), and room policy lets any member remove it; this room has
+    // none.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-absent", false).await;
-    let proposal = room.dave.propose(&remove(ROOM_METADATA));
+    let proposal = room.dave.propose(&remove(CONTENT_MEDIA_TYPES));
     assert_refused(&hub, &path, &proposal_request(&proposal, &[]), ABSENT).await;
     close_hub(store, hub).await;
+}
+
+/// Decision mimid-1wgh.351: a remove of room_metadata leaves no room_uri,
+/// so room policy refuses it, present or absent, before the §4.7 checks.
+/// The tests below that need a component a member may remove use
+/// `safe_aad`, which room policy leaves alone (the hub refuses a Commit
+/// that would stop requiring frank_aad, not the proposal).
+#[tokio::test]
+async fn remove_of_room_metadata_is_refused_by_room_policy() {
+    for with_metadata in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let (store, hub) = open_hub(&path).await;
+        let mut room = room(&hub, b"group-remove-metadata", with_metadata).await;
+        let proposal = room.dave.propose(&remove(ROOM_METADATA));
+        let request = proposal_request(&proposal, &[]);
+        let logs = capture_logs();
+        let db = connect(&path).await;
+        let before = counts(&db).await;
+        let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
+        assert_not_allowed(logs, &refused, "a proposal is refused by room policy");
+        let (_, description) = response(&refused);
+        assert!(
+            description.contains("room_uri is not the room's ID"),
+            "{description:?}"
+        );
+        assert_eq!(counts(&db).await, before, "nothing stored");
+        db.close().await;
+        close_hub(store, hub).await;
+    }
 }
 
 #[tokio::test]
@@ -247,11 +277,9 @@ async fn update_after_a_cached_remove_of_the_same_component_is_refused() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-remove-update", true).await;
-    let first = room.dave.propose(&remove(ROOM_METADATA));
+    let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
-    let second = room
-        .dave
-        .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
+    let second = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
     assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
     close_hub(store, hub).await;
 }
@@ -266,14 +294,14 @@ async fn second_remove_of_the_same_component_is_refused() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-remove-remove", true).await;
-    let first = room.dave.propose(&remove(ROOM_METADATA));
+    let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
         .alice_group
         .propose_app_data_update(
             &room.alice,
             &AppDataUpdate::Remove {
-                component_id: ROOM_METADATA,
+                component_id: SAFE_AAD,
             },
         )
         .unwrap();
@@ -287,10 +315,8 @@ async fn remove_and_update_in_one_batch_are_refused() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-batch", true).await;
-    let first = room
-        .dave
-        .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
-    let second = room.dave.propose(&remove(ROOM_METADATA));
+    let first = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
+    let second = room.dave.propose(&remove(SAFE_AAD));
     assert_refused(&hub, &path, &proposal_request(&first, &[&second]), CONFLICT).await;
     close_hub(store, hub).await;
 }
@@ -306,9 +332,7 @@ async fn second_room_metadata_update_in_an_epoch_is_refused() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-update-update", true).await;
-    let first = room
-        .dave
-        .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
+    let first = room.dave.propose(&update(ROOM_METADATA, &ROOM_ID_METADATA));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     let second = room
         .alice_group
@@ -316,7 +340,7 @@ async fn second_room_metadata_update_in_an_epoch_is_refused() {
             &room.alice,
             &AppDataUpdate::Update {
                 component_id: ROOM_METADATA,
-                update: EMPTY_ROOM_METADATA.to_vec(),
+                update: ROOM_ID_METADATA.to_vec(),
             },
         )
         .unwrap();
@@ -344,9 +368,7 @@ async fn valid_update_is_accepted_and_committable() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-valid", false).await;
-    let proposal = room
-        .dave
-        .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
+    let proposal = room.dave.propose(&update(ROOM_METADATA, &ROOM_ID_METADATA));
     assert_accepted(&hub, &proposal_request(&proposal, &[]), NOW).await;
 
     room.alice_group
@@ -370,14 +392,12 @@ async fn cached_remove_survives_a_restart() {
     let path = dir.path().join("mimid.sqlite");
     let (store, hub) = open_hub(&path).await;
     let mut room = room(&hub, b"group-restart", true).await;
-    let first = room.dave.propose(&remove(ROOM_METADATA));
+    let first = room.dave.propose(&remove(SAFE_AAD));
     assert_accepted(&hub, &proposal_request(&first, &[]), NOW).await;
     close_hub(store, hub).await;
 
     let (store, hub) = open_hub(&path).await;
-    let second = room
-        .dave
-        .propose(&update(ROOM_METADATA, &EMPTY_ROOM_METADATA));
+    let second = room.dave.propose(&update(SAFE_AAD, &FRANK_AAD_ONLY));
     assert_refused(&hub, &path, &proposal_request(&second, &[]), CONFLICT).await;
     close_hub(store, hub).await;
 }

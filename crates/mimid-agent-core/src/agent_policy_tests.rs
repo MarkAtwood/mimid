@@ -398,6 +398,29 @@ fn the_creator_can_rename_the_room_and_a_member_cannot() {
     authorize_commit(&room, &commit_by(L_BOB, vec![rename(&room, "Lunch")])).unwrap();
 }
 
+/// Decision mimid-1wgh.351: the room_metadata `host_room` encodes names
+/// the room's ID as its room_uri, so the hub accepts it as a room's first
+/// RoomMetaData (here added to a room that had none) and refuses the
+/// same bytes for any other room.
+#[test]
+fn the_agents_room_metadata_names_the_room() {
+    let encoded = room_metadata(ROOM, "Lunch").unwrap();
+    let metadata = RoomMetaData::tls_deserialize_exact(&encoded).unwrap();
+    assert_eq!(metadata.room_uri.as_str(), ROOM);
+    let first = ProposalKind::AppDataUpdate {
+        component_id: ROOM_METADATA,
+        op: AppDataOp::Update(encoded),
+    };
+    let mut room = hosted_room();
+    room.room_metadata = None;
+    authorize_commit(&room, &commit_by(L_ALICE, vec![first.clone()])).unwrap();
+    room.room_id = "mimi://a.example/r/dinner".to_owned();
+    assert_eq!(
+        authorize_commit(&room, &commit_by(L_ALICE, vec![first])),
+        Err(Denied::RoomUriNotRoomId)
+    );
+}
+
 // --- The self room (HostOptions::self_room; decision mimid-1wgh.230) ---
 
 /// alice's self room as `host_room` makes it, with two of her devices in

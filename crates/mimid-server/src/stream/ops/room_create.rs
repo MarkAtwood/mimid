@@ -16,7 +16,9 @@
 //! 4. the participant list is exactly the account's user;
 //! 5. `room` is `roomIdPrefix` followed by the unpadded lowercase base32
 //!    of 16 octets, not hosted here yet, and the room metadata, which is
-//!    optional, names it as its `room_uri` when present (bead
+//!    optional, names it as its `room_uri` when present, compared after
+//!    RFC 3986 §6.2.2 normalization (the hub checks, in
+//!    [`Hub::create_room`]; decision mimid-1wgh.351; bead
 //!    mimid-1wgh.12.45: a room with metadata requires every member to
 //!    support room_metadata under mls-extensions-11 §5);
 //! 6. the group ID is 16 octets, not used here yet (the hub checks it is
@@ -36,9 +38,9 @@
 //!   the call is `serverFail`).
 
 use mimi_mls::observer::Observer;
-use mimi_protocol::component_id::{PARTICIPANT_LIST, ROOM_METADATA};
+use mimi_protocol::ParticipantListData;
+use mimi_protocol::component_id::PARTICIPANT_LIST;
 use mimi_protocol::components;
-use mimi_protocol::{ParticipantListData, RoomMetaData};
 
 use crate::follower::key_packages::client_uri;
 use crate::hub::{Hub, HubError};
@@ -161,19 +163,8 @@ pub(crate) async fn create_core(
         {
             return Err(invalid("the participant list is not exactly userUri"));
         }
-        // Rule 5.
-        if let Some(data) = observer.component(ROOM_METADATA) {
-            let metadata =
-                components::decode::<RoomMetaData>(ROOM_METADATA, data).map_err(|e| {
-                    invalid(&format!(
-                        "the room metadata does not decode: {}",
-                        crate::stream::error_chain(&e)
-                    ))
-                })?;
-            if metadata.room_uri.as_str() != requested_room_id {
-                return Err(invalid("the room metadata's room_uri is not roomId"));
-            }
-        }
+        // Rule 5 (the room metadata's room_uri: the hub checks it;
+        // decision mimid-1wgh.351).
         let room_id = requested_room_id;
         let prefix = format!("mimi://{}/r/", hub.domain());
         if !room_id
@@ -209,6 +200,8 @@ pub(crate) async fn create_core(
             | HubError::InvalidParticipantList(_)
             | HubError::CreatorNotListed
             | HubError::MemberNotListed { .. }
+            | HubError::InvalidRoomMetadata(_)
+            | HubError::RoomUriNotRoomId
             | HubError::FieldTooLong(_)
             | HubError::InvalidRoomId
             | HubError::ForeignRoom),
