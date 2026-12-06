@@ -113,8 +113,10 @@
 //!
 //! # Limitations
 //!
-//! - The `From` checks are consistency checks, not security (decision
-//!   mimid-1wgh.6.9).
+//! - The `From` checks hold each sender to the provider that sent the
+//!   request, which the `mimid` binary authenticates
+//!   ([`crate::provider_auth`]); with BasicCredential the user is that
+//!   provider's word (decision mimid-1wgh.6.9, as revised 2026-12-06).
 //! - MLS-invalid messages are answered `notAllowed`, said so only in
 //!   `errorDescription`; `invalidProposal` is never sent, since the hub cannot compute the ProposalRef of a proposal
 //!   that fails validation (decision mimid-1wgh.6.55).

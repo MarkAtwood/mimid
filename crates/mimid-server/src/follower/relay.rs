@@ -38,9 +38,10 @@
 //! # Limitations
 //!
 //! - The identity checks bind requests to the authenticated user only at
-//!   this provider. The hub sees an unauthenticated `From` header and a
-//!   BasicCredential, so its own checks are consistency checks (decision
-//!   mimid-1wgh.6.9).
+//!   this provider. The hub authenticates this provider
+//!   ([`crate::provider_auth`]) but sees a BasicCredential, so it takes the
+//!   user on this provider's word (decision mimid-1wgh.6.9, as revised
+//!   2026-12-06).
 //! - Signatures in keyMaterial and groupInfo requests are not verified
 //!   here; the hub verifies them.
 //! - A keyMaterial request without a `roomId` is refused: mimid sends

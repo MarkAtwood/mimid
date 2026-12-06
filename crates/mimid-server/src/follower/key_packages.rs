@@ -67,9 +67,11 @@
 //!   responses, as mls-extensions-11 §6.4 allows and
 //!   docs/design/binary-live-stream.md §9.4 rule 4 permits, but
 //!   against §5.2 (bead mimid-fl1i; wg item mimid-1dzo).
-//! - The target-side checks are consistency checks, not security: the
+//! - The target side takes the requester on its provider's word: the
 //!   requester's credential is a BasicCredential that nothing binds to its
-//!   key, and `From` is unauthenticated (decision mimid-1wgh.6.9).
+//!   key. `From` is authenticated in the `mimid` binary
+//!   ([`crate::provider_auth`]), so only a user's own provider can claim
+//!   to be that user (decision mimid-1wgh.6.9, as revised 2026-12-06).
 //! - Consent is implicit ([`consent`]).
 //! - `nothingCompatible` never carries the client's capabilities.
 //! - Since KeyPackages must use suite 1 and requests must accept suite 1

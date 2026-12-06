@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.82",
+  "title": "Tighten who can claim a participant's identity at the hub (groupInfo, keyMaterial): require_dnssec default, observe peers, credential binding",
+  "description": "Mark 2026-12-06: 'A now, and bead looking at it later' (gap 2 of the room-metadata discussion). Decision mimid-1wgh.6.9 was revised the same day: since provider authentication (epic mimid-75nk, enforce by default) the From domain is authenticated in the mimid binary, so only a user's own provider can claim that user at the hub. Remaining exposure, to look at after the Haven interop day (2026-12-09): (1) require_dnssec is off by default, so a spoofed DNS key record (provider_auth DnsKey mechanism) lets an on-path attacker claim any user of that domain and fetch a closed room's GroupInfo, ratchet tree and pending proposals (protocol-07 §5.6) when the claimed user's role holds canAddOwnClient; consider defaulting it on when dns_keys is on, at the cost of providers without DNSSEC needing trust-list keys or certificates. (2) peers set to observe pass unauthenticated. (3) the user's own provider is trusted by BasicCredential by design; only a credential the hub can check itself (did:webvh via mls-didwebvh), bound to requestingSignatureKey, removes that, and §5.6's request has no field for the binding: a possible WG note (protocol-07 §5.6 ends with an open ISSUE on GroupInfo protection; no JMAP in anything sent; Mark's OK before sending). (4) a router mounted without the provider_auth::check layer (a library embedder such as the MIMI-IRC gateway) has no From authentication at all; consider making the router carry the layer.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T18:15:10.799292131Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T18:15:10.799292131Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.82",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-06T18:15:10.855341411Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

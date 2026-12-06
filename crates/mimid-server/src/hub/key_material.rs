@@ -42,9 +42,12 @@
 //!
 //! # Limitations
 //!
-//! - The requester's checks are consistency checks, not security: the
-//!   credential is a BasicCredential that nothing binds to the signature
-//!   key, and `From` is unauthenticated (decision mimid-1wgh.6.9).
+//! - The credential is a BasicCredential that nothing binds to the
+//!   signature key, so the requester is whoever its provider says. `From`
+//!   is authenticated in the `mimid` binary ([`crate::provider_auth`]), so
+//!   only a user's own provider can claim to be that user; a peer set to
+//!   `observe`, or a spoofed DNS key with `require_dnssec` off, gets past
+//!   that (decision mimid-1wgh.6.9, as revised 2026-12-06).
 //! - The hub does not record the KeyPackageRefs it relays (§4.3.1);
 //!   Welcomes are routed by the domains of added users instead (decision
 //!   mimid-1wgh.6.10).
@@ -120,7 +123,8 @@ pub(super) async fn key_material(
     if identity != tbs.requesting_user.as_str().as_bytes() {
         return refuse(target_user, "requestingUser is not the credential identity");
     }
-    // Decision mimid-1wgh.6.9: a consistency check, not security.
+    // Decision mimid-1wgh.6.9 as revised: `from` is the authenticated
+    // provider (crate::provider_auth).
     if identity_domain(identity).as_ref() != Some(from) {
         return refuse(target_user, "From domain is not the requester's domain");
     }

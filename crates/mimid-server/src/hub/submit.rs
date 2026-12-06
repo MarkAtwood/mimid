@@ -29,9 +29,11 @@
 //! # Limitations
 //!
 //! - The hub cannot authenticate the sender of a PrivateMessage. The `From`
-//!   check is a consistency check, not security (decision mimid-1wgh.6.9);
-//!   only receivers bind `sendingUri` to the MLS sender, through the frank
-//!   (decision mimid-1wgh.6.3).
+//!   check holds `sendingUri` to the provider that sent it, which the
+//!   `mimid` binary authenticates ([`crate::provider_auth`]; decision
+//!   mimid-1wgh.6.9, as revised 2026-12-06); only receivers bind
+//!   `sendingUri` to the MLS sender, through the frank (decision
+//!   mimid-1wgh.6.3).
 //! - protocol-07 §5.3 says the hub must withhold application messages from
 //!   the clients of a user being removed while the removal is pending. The
 //!   hub cannot tell which client sent a PrivateMessage, so it does not.

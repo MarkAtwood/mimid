@@ -620,9 +620,12 @@ async fn identifier_query(
 
 /// Parses the source provider's domain from the request's single `From`
 /// header, which protocol-07 §4.1 fixes as `mimi@<domain>`, and records it
-/// as the current span's `peer`. It is used only for consistency checks,
-/// never to authorize (decision mimid-1wgh.6.9). Returns `None` if the
-/// header is missing, repeated or malformed.
+/// as the current span's `peer`. Whether the domain is the sender's is
+/// [`crate::provider_auth::check`]'s to establish, as a layer before this
+/// router in the `mimid` binary; here it is only compared with the
+/// identities a request names (decision mimid-1wgh.6.9, as revised
+/// 2026-12-06). Returns `None` if the header is missing, repeated or
+/// malformed.
 fn source_domain(headers: &HeaderMap) -> Option<Domain> {
     let mut values = headers.get_all(header::FROM).iter();
     let (Some(value), None) = (values.next(), values.next()) else {

@@ -51,11 +51,21 @@
 //! # Limitations
 //!
 //! - With BasicCredential the hub cannot bind `requestingSignatureKey` to
-//!   `requestingCredential`, so anyone who claims the identity of a
-//!   participant holding `canAddOwnClient` gets the room's GroupInfo, ratchet
-//!   tree and pending proposals. The `From` check is a consistency check, not
-//!   security (decision mimid-1wgh.6.9). The external Commit that follows
-//!   still goes through `/update` and room policy.
+//!   `requestingCredential`, so it takes the credential's identity on the
+//!   word of the provider that sent the request. In the `mimid` binary that
+//!   provider is authenticated before the request gets here
+//!   ([`crate::provider_auth::check`], `enforce` by default; epic
+//!   mimid-75nk), and step 3 holds the credential's domain to it, so only a
+//!   user's own provider can claim to be that user (decision
+//!   mimid-1wgh.6.9, as revised 2026-12-06). Who can still claim a
+//!   participant holding `canAddOwnClient`, and get the room's GroupInfo,
+//!   ratchet tree and pending proposals: that participant's own provider,
+//!   which the same policy already lets add a client for its user; a peer
+//!   set to `observe`; and, with `require_dnssec` off (the default),
+//!   whoever can spoof that provider's DNS key record. A router mounted
+//!   without the `provider_auth::check` layer has none of this. The
+//!   external Commit that follows still goes through `/update` and room
+//!   policy. Bead mimid-1wgh.6.82 looks at tightening it.
 //! - A request is not correlated with the external Commit that follows it
 //!   (decision mimid-1wgh.6.14).
 //! - Join codes are not supported (decision mimid-1wgh.6.13).
@@ -242,8 +252,9 @@ fn check(
         .requesting_credential
         .identity()
         .ok_or("requesting credential is not a BasicCredential")?;
-    // Decision mimid-1wgh.6.9: a consistency check, made before anything
-    // else reads the room.
+    // Decision mimid-1wgh.6.9 as revised: `from` is the authenticated
+    // provider (crate::provider_auth), so this holds the requester to its
+    // own provider's users. Made before anything else reads the room.
     let requester_domain = std::str::from_utf8(requester).ok().and_then(user_domain);
     if requester_domain != Some(from.as_str()) {
         return Err("From domain is not the requesting credential's domain");
