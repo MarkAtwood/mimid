@@ -552,7 +552,10 @@ async fn what_the_socket_does_not_carry_is_answered() {
         .filter(|m| m.command == "NOTICE" && m.source.starts_with("*mimid!"))
         .map(Msg::text)
         .collect();
-    assert_eq!(said, empty, "{lines:#?}");
+    // Then the KeyPackage stock as last counted (bead mimid-1wgh.138.11).
+    assert_eq!(said[..3], empty, "{lines:#?}");
+    assert_eq!(said.len(), 4, "{lines:#?}");
+    assert!(said[3].starts_with("key packages: "), "{lines:#?}");
     irc.send("STATS a").await;
     let lines = irc.sync().await;
     let stats: Vec<&str> = lines
@@ -560,7 +563,14 @@ async fn what_the_socket_does_not_carry_is_answered() {
         .filter(|m| m.command == "249")
         .map(Msg::text)
         .collect();
-    assert!(stats.ends_with(&empty), "{stats:#?}");
+    // The stock may move between the two: the runner tops it up.
+    let (rest, last) = stats.split_at(stats.len().saturating_sub(1));
+    assert!(rest.ends_with(&empty), "{stats:#?}");
+    assert!(
+        last.first()
+            .is_some_and(|l| l.starts_with("key packages: ")),
+        "{stats:#?}"
+    );
 
     drop(irc);
     remote.stop().await;

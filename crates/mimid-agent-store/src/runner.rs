@@ -62,7 +62,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use mimid_agent_core::{Agent, Notice};
+use mimid_agent_core::{Agent, AgentError, Notice};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -474,8 +474,26 @@ impl Store {
         }
         let have = self.agent.lock().await.key_packages_outstanding();
         let wanted = target.saturating_sub(have);
+        let (published, failure) = self.publish_some(wanted).await;
+        self.key_packages_short
+            .store(published < wanted, Ordering::SeqCst);
+        if let Err(error) = failure {
+            tracing::warn!(
+                name: "agent_key_packages_failed",
+                error = &error as &dyn std::error::Error,
+                "publishing KeyPackages failed"
+            );
+        }
+    }
+
+    /// Publishes `wanted` KeyPackages one at a time, minted and recorded
+    /// under the agent and sent without it, as
+    /// [`Store::top_up_key_packages`] does: how many were published, and
+    /// the failure that stopped it, if any.
+    async fn publish_some(&self, wanted: u32) -> (u32, Result<(), AgentError>) {
+        let provider = self.provider();
         let mut published = 0;
-        let mut failure = None;
+        let mut failure = Ok(());
         for _ in 0..wanted {
             // One at a time, so a publish that fails leaves at most one
             // minted KeyPackage that was never sent.
@@ -484,7 +502,7 @@ impl Store {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) => break,
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Err(error);
                     break;
                 }
             };
@@ -503,13 +521,11 @@ impl Store {
             match recorded {
                 Ok(()) => published += 1,
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Err(error);
                     break;
                 }
             }
         }
-        self.key_packages_short
-            .store(published < wanted, Ordering::SeqCst);
         if published > 0 {
             tracing::info!(
                 name: "agent_key_packages_published",
@@ -517,13 +533,38 @@ impl Store {
                 "KeyPackages published"
             );
         }
-        if let Some(error) = failure {
-            tracing::warn!(
-                name: "agent_key_packages_failed",
-                error = &error as &dyn std::error::Error,
-                "publishing KeyPackages failed"
-            );
-        }
+        (published, failure)
+    }
+
+    /// Lists the account's KeyPackages at the provider now, without the
+    /// agent's lock, and records which of this device's were handed out
+    /// (`Agent::apply_key_package_list`): how many the provider still
+    /// holds (bead mimid-1wgh.138.11). A list that fails sets the
+    /// provider's notice again, so the next top-up lists.
+    ///
+    /// # Errors
+    ///
+    /// The errors of reaching the provider, and of recording the list.
+    pub async fn count_key_packages(&self) -> Result<u32, AgentError> {
+        let provider = self.provider();
+        let list = match provider.key_package_ids().await {
+            Ok(list) => list,
+            Err(error) => {
+                provider.mark_changed(Notice::KeyPackage);
+                return Err(error);
+            }
+        };
+        self.agent.lock().await.apply_key_package_list(list)
+    }
+
+    /// Publishes `n` more KeyPackages now, whatever the stock (bead
+    /// mimid-1wgh.138.11), as [`Store::top_up_key_packages`] publishes
+    /// them: how many were published, and the failure that stopped it,
+    /// those published before it staying published. The agent refuses
+    /// before minting any when the provider does not accept this
+    /// identity's credential type.
+    pub async fn publish_key_packages(&self, n: u32) -> (u32, Result<(), AgentError>) {
+        self.publish_some(n).await
     }
 }
 

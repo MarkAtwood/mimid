@@ -550,6 +550,16 @@ async fn a_held_rooms_messages_wait_for_its_entry() {
     assert!(sent.iter().all(|bytes| *bytes == sent[0]), "the same bytes");
 }
 
+/// `status`'s last line: the KeyPackage stock `Store::backlog` reads
+/// (bead mimid-1wgh.138.11).
+fn stock(bob: &Store) -> String {
+    format!(
+        "key packages: {} of this device's at the provider, as last counted; key-packages \
+         counts again",
+        bob.backlog().unwrap().key_packages
+    )
+}
+
 /// `status` over the socket, as `mimid-irc` and the system Chat reach it.
 async fn status(bob: &Arc<Store>) -> Vec<String> {
     mimid_agent_store::service::run_for_socket(Arc::clone(bob), None, "test", "test 1", "status")
@@ -568,9 +578,10 @@ async fn status_says_when_nothing_waits() {
     assert_eq!(
         status(&bob).await,
         [
-            "outbox: empty, nothing waits to be sent",
-            "out of sync: none",
-            "behind a gap: none",
+            "outbox: empty, nothing waits to be sent".to_owned(),
+            "out of sync: none".to_owned(),
+            "behind a gap: none".to_owned(),
+            stock(&bob),
         ]
     );
 }
@@ -645,7 +656,14 @@ async fn status_names_a_room_the_outbox_holds() {
         lines[1].contains("the provider asked for nothing before"),
         "{lines:?}"
     );
-    assert_eq!(lines[2..], ["out of sync: none", "behind a gap: none"]);
+    assert_eq!(
+        lines[2..],
+        [
+            "out of sync: none".to_owned(),
+            "behind a gap: none".to_owned(),
+            stock(&bob)
+        ]
+    );
 
     bob.agent()
         .lock()
@@ -702,6 +720,7 @@ async fn status_names_a_group_out_of_sync() {
             "out of sync: 1 group, waiting as they are".to_owned(),
             format!("  {room}: at epoch 1: \"a Commit failed\""),
             "behind a gap: none".to_owned(),
+            stock(&bob),
         ]
     );
 }

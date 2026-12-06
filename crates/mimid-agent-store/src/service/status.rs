@@ -1,7 +1,8 @@
 //! `status` (INVENTED, NOT FROM SPEC; bead mimid-1wgh.138.6): what waits
 //! in the agent's outbox, room by room, and which groups this device holds
-//! out of sync or behind a gap. IRC's `STATS a` ends with the same lines
-//! ([`crate::api::StoreApi::status`]).
+//! out of sync or behind a gap, and how many of its KeyPackages the
+//! provider holds, as last counted (bead mimid-1wgh.138.11). IRC's
+//! `STATS a` ends with the same lines ([`crate::api::StoreApi::status`]).
 //!
 //! Both are what a user asks first when a message has not arrived, and
 //! neither is in the records: the outbox and the out-of-sync marks are
@@ -97,6 +98,13 @@ fn lines(read: Result<Backlog, AgentError>, mut name: impl FnMut(&str) -> String
         out.push(format!("  {}", name(room)));
     }
     more(&mut out, backlog.gaps.len());
+    // Bead mimid-1wgh.138.11: the stock as last counted, without asking
+    // the provider; `key-packages` asks.
+    out.push(format!(
+        "key packages: {} of this device's at the provider, as last counted; key-packages \
+         counts again",
+        backlog.key_packages
+    ));
     out
 }
 

@@ -75,6 +75,11 @@
 //! | `contact rename <user> [<name>]` | sets or clears the user's name for a contact (`Store::rename_person`); local | yes |
 //! | `contact block <user>`, `contact unblock <user>` | the local mute: what the user sends is dropped here (`Store::block_person`); nothing reaches the provider, unlike `deny` | yes |
 //! | `contact forget <user>` | forgets the contact, their name, verifications and devices' records (`Store::forget_person`); a block stays (decision mimid-1wgh.251) | yes |
+//! | `key-packages` | lists the account's KeyPackages at the provider now and says how many of this device's are still there (`Store::count_key_packages`) ([`repair`]; bead mimid-1wgh.138.11) | yes |
+//! | `key-packages publish <n>` | publishes `n` more KeyPackages at once, 1 to [`repair::MAX_PUBLISH_KEY_PACKAGES`] (`Store::publish_key_packages`) | yes |
+//! | `did-webvh refresh` | reads the configured did:webvh log file now and takes it, as the watch of the file does (`Store::refresh_did_webvh`) | yes |
+//! | `epoch <room>` | the room's MLS epoch at this device and its epoch authenticator (RFC 9420 §8.7), to compare with another member out of band (`Store::epoch`) | yes |
+//! | `resync <room>` | rejoins by external Commit a room whose group this device holds out of sync or that is behind a gap (`Store::resync`; decision mimid-1wgh.4.60) | yes |
 //! | `link`, `dcc`, `xdcc` | hand an attachment to an IRC client | no |
 //!
 //! `user@domain` stands for the user URI `mimi://domain/u/user` (§7.15),
@@ -107,11 +112,13 @@ pub mod identity;
 pub mod leave;
 pub mod moderation;
 pub mod msgid;
+pub mod repair;
 pub mod status;
 
 pub use contacts::{ConsentVerb, ContactVerb};
 pub use moderation::{BAN_USAGE, ROLE_USAGE, UNBAN_USAGE};
 pub use msgid::{MAX_MSGID_MATCHES, MSGID_USAGE};
+pub use repair::{DID_WEBVH_USAGE, KEY_PACKAGES_USAGE, KeyPackagesVerb, MAX_PUBLISH_KEY_PACKAGES};
 pub use status::{MAX_STATUS_ROOMS, status_lines};
 
 use std::sync::Arc;
@@ -262,6 +269,18 @@ pub const HELP: &[&str] = &[
     "                they can still invite you, and nobody is told",
     "  contact unblock <user>  take the block back",
     "  contact forget <user>  forget a contact here; a block stays",
+    "  key-packages  count your KeyPackages at the provider now: each invite",
+    "                of this device takes one, and status shows the last count",
+    "  key-packages publish <n>  publish n more KeyPackages now (1 to 64)",
+    "  did-webvh refresh  read the configured did:webvh log file now and take",
+    "                it, as a change to the file does: a newer log is committed",
+    "                to every room you are in",
+    "  epoch <room>  the room's MLS epoch here and its epoch authenticator, to",
+    "                read to another member out of band: at the same epoch they",
+    "                match only if your devices hold the same group",
+    "  resync <room>  rejoin a room this device holds out of sync or behind a",
+    "                gap, by an external Commit the others see; what was sent",
+    "                while it was stuck is not read",
     "A <user> is a nick, a user URI (mimi://domain/u/name) or name@domain,",
     "which stands for mimi://domain/u/name.",
     "A <room> is a #channel, a room URI (mimi://domain/r/id) or the number",
@@ -316,6 +335,10 @@ pub fn help_for_system_chat() -> Vec<&'static str> {
         "consent",
         "contacts",
         "contact",
+        "key-packages",
+        "did-webvh",
+        "epoch",
+        "resync",
     ];
     let mut lines = Vec::new();
     let mut keep = false;
@@ -618,6 +641,15 @@ pub enum Command<'a> {
         /// for none, and for the other verbs.
         name: &'a str,
     },
+    /// `key-packages [publish <n>]` ([`repair`]; bead
+    /// mimid-1wgh.138.11).
+    KeyPackages(KeyPackagesVerb),
+    /// `did-webvh refresh` ([`repair`]).
+    DidWebvhRefresh,
+    /// `epoch <room>` ([`repair`]). The room as typed.
+    Epoch(&'a str),
+    /// `resync <room>` ([`repair`]). The room as typed.
+    Resync(&'a str),
     /// A known command without what it needs: the usage line to answer.
     Usage(String),
     /// An unknown command word, in ASCII lowercase.
@@ -834,6 +866,24 @@ pub fn parse<'a>(text: &'a str, dialect: &Dialect) -> Command<'a> {
             contacts::parse_contact(sub, words, after_words(text, 3).trim(), short)
         }
         ("contact", None) => Command::Usage(contacts::contact_usage(short)),
+        // Bead mimid-1wgh.138.11.
+        ("key-packages", _) => {
+            match repair::parse_key_packages(argument.into_iter().chain(words.by_ref())) {
+                Some(verb) => Command::KeyPackages(verb),
+                None => Command::Usage(KEY_PACKAGES_USAGE.to_owned()),
+            }
+        }
+        ("did-webvh", Some(sub))
+            if sub.eq_ignore_ascii_case("refresh") && words.next().is_none() =>
+        {
+            Command::DidWebvhRefresh
+        }
+        ("did-webvh", _) => Command::Usage(DID_WEBVH_USAGE.to_owned()),
+        ("epoch", Some(room)) if words.next().is_none() => Command::Epoch(room),
+        ("resync", Some(room)) if words.next().is_none() => Command::Resync(room),
+        ("epoch" | "resync", _) => {
+            Command::Usage(leave::usage(&command, dialect.room, dialect.user))
+        }
         ("msgid", Some(id)) => Command::Msgid(id),
         ("msgid", None) => Command::Usage(MSGID_USAGE.to_owned()),
         ("status", _) => Command::Status,
@@ -1257,6 +1307,10 @@ pub async fn run<'a, C: Caller + Send>(
         Command::Consents => contacts::consents(caller).await,
         Command::Consent { verb, user } => contacts::consent(caller, verb, user).await,
         Command::Contacts => contacts::contacts(caller),
+        Command::KeyPackages(verb) => repair::key_packages(caller, verb).await,
+        Command::DidWebvhRefresh => repair::did_webvh_refresh(caller).await,
+        Command::Epoch(room) => repair::epoch(caller, room).await,
+        Command::Resync(room) => repair::resync(caller, room).await,
         Command::Contact { verb, user, name } => {
             contacts::contact(caller, verb, user, name).await;
         }

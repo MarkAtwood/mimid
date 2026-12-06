@@ -1625,6 +1625,37 @@ From docs/irc-lessons.md "Must do":
   agent's process the IRC front end sends the user named after the
   subcommand as the user's URI and a name as typed. The system Chat
   takes both.
+  `key-packages [publish <n>]`, `did-webvh refresh`, `epoch <room>` and
+  `resync <room>` (bead mimid-1wgh.138.11) reach the agent's MLS state,
+  which no front end reached before. `key-packages` lists the account's
+  KeyPackages at the provider now, without the agent's lock, and says
+  how many of this device's are left (`Store::count_key_packages`,
+  `Agent::apply_key_package_list`); `key-packages publish <n>`
+  publishes `n` more, 1 to 64, as the runner's top-up does
+  (`Store::publish_key_packages`), whatever the stock. `status` ends
+  with the stock as the agent last counted it (`Backlog::key_packages`),
+  without asking the provider. `did-webvh refresh` is the watch of
+  `[did_webvh] log_file` on demand: it reads the configured files and
+  hands them to `Agent::use_did_webvh_credential`
+  (`Agent::refresh_did_webvh_log`, `Store::refresh_did_webvh`), with
+  the start's rule that a file older than the log held is refused.
+  `epoch <room>` gives the room's epoch at this device and its epoch
+  authenticator (RFC 9420 §8.7), in groups of eight hex digits, for
+  members to compare out of band. `resync <room>` is decision
+  mimid-1wgh.4.60's recovery for a group out of sync, "a fresh Member
+  via join_external", which nothing ran before: an external Commit
+  that replaces this device's leaf (RFC 9420 §12.4.3.2), as the
+  automatic rejoin of a room behind a gap makes (decision
+  mimid-1wgh.83), through the outbox (`Agent::resync`). It takes a group
+  marked out of sync or a room behind a gap, and refuses one in sync or
+  with outbox entries, which go first. The old group is replaced in the
+  transaction that queues the Commit, as for the gap's rejoin; a
+  failure before the Commit is made (no GroupInfo, pending proposals)
+  leaves the group as it was, and unlike the gap's rejoin no failure
+  leaves the room; a Commit the hub refuses leaves the room with no
+  group, as the gap's rejoin does. Outside the agent's process the IRC front end sends
+  a channel or a one-to-one room's nick as the room's URI, and the
+  other three as typed. The system Chat takes all four.
 
 #### Which class each Modern verb is in
 

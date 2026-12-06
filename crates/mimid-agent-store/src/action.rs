@@ -36,6 +36,10 @@
 //! | Read positions | [`Store::set_read_position`], [`Store::forget_read_position`] | none |
 //! | Consent and invites | [`Store::allow`], [`Store::deny`], [`Store::accept_invite`] | `allow`, `deny`, `join` |
 //! | Devices | [`Store::devices`], [`Store::forget_device`] | `devices`, `forget_device` |
+//! | Rejoin a group out of sync or behind a gap | [`Store::resync`] | `resync` |
+//! | A room's epoch and epoch authenticator | [`Store::epoch`] | `epoch`, `epoch_authenticator` |
+//! | Take the configured did:webvh log now | [`Store::refresh_did_webvh`] | `refresh_did_webvh_log` |
+//! | Count and publish KeyPackages | [`Store::count_key_packages`], [`Store::publish_key_packages`] | `apply_key_package_list`, `mint_key_packages`, `record_published` |
 //!
 //! A method that makes a record takes its key: [`Store::new_key`], or a
 //! front end's own id of the same form (a JMAP write keeps its JMAP id).
@@ -1457,6 +1461,63 @@ impl Store {
         drop(agent);
         self.want_sync();
         Ok(outcome)
+    }
+
+    /// Rejoins room `key` by external Commit now, where this device holds
+    /// its group out of sync or the room is behind a gap
+    /// (`Agent::resync`; bead mimid-1wgh.138.11): the Commit adds this
+    /// device at the room's current epoch and removes its old leaf, and
+    /// the other members see it. The record stays as it is; the next sync
+    /// reads the room from the new epoch on.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the
+    /// agent is not in the room, its group is in sync and not behind a
+    /// gap, the outbox holds entries for it, or the hub refuses the
+    /// Commit. A Commit the agent queued is [`Outcome::Queued`].
+    pub async fn resync(&self, key: &str) -> Result<Outcome, ActionError> {
+        let uri = self.room_uri(key)?;
+        let mut agent = self.agent.lock().await;
+        let outcome = update_outcome(agent.resync(&uri).await)?;
+        drop(agent);
+        self.want_sync();
+        Ok(outcome)
+    }
+
+    /// The MLS epoch of room `key` at this device and its epoch
+    /// authenticator (RFC 9420 §8.7), for members to compare out of band
+    /// (`Agent::epoch`, `Agent::epoch_authenticator`; bead
+    /// mimid-1wgh.138.11).
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the
+    /// agent holds no group of the room.
+    pub async fn epoch(&self, key: &str) -> Result<(u64, Vec<u8>), ActionError> {
+        let uri = self.room_uri(key)?;
+        let agent = self.agent.lock().await;
+        Ok((agent.epoch(&uri)?, agent.epoch_authenticator(&uri)?))
+    }
+
+    /// Reads the configured did:webvh log file now and takes it, as the
+    /// daemon's watch of the file does (`Agent::refresh_did_webvh_log`;
+    /// bead mimid-1wgh.138.11); `None` when no log file is configured. A
+    /// newer log is committed to every active room, and the sync loop is
+    /// woken so front ends see the new epochs.
+    ///
+    /// # Errors
+    ///
+    /// The agent's refusal or a file that cannot be read; nothing changed
+    /// then.
+    pub async fn refresh_did_webvh(
+        &self,
+    ) -> Result<Option<mimid_agent_core::DidWebvhApplied>, AgentError> {
+        let applied = self.agent.lock().await.refresh_did_webvh_log().await?;
+        if applied.as_ref().is_some_and(|applied| !applied.unchanged) {
+            self.want_sync();
+        }
+        Ok(applied)
     }
 
     /// Refuses a leave of `uri` if it is a fixed-membership room, read

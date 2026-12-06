@@ -1,7 +1,10 @@
 //! Taking a newer did:webvh log while running (bead mimid-1wgh.4.81.28):
 //! the `POST /mimid/did-webvh/log` endpoint and the watch of
-//! `[did_webvh].log_file`, both through `apply_log`, the one path that
-//! hands a log to `Agent::use_did_webvh_credential`. That agent method is
+//! `[did_webvh].log_file`, both through `apply_log`, which hands a log to
+//! `Agent::use_did_webvh_credential`. The service command `did-webvh
+//! refresh` reads the same file through `Agent::refresh_did_webvh_log`
+//! (bead mimid-1wgh.138.11), which ends in the same method. That agent
+//! method is
 //! the one check: the log must verify, authorize this device, name this
 //! user in `alsoKnownAs` and extend the log the agent holds; it is then
 //! committed to every active room, or proposed as an Update where the

@@ -845,3 +845,80 @@ fn consent_and_contact_parse() {
     let help = HELP.join("\n");
     assert!(help.contains("a local mute, not deny"), "{help}");
 }
+
+/// Bead mimid-1wgh.138.11: `key-packages` alone counts, `key-packages
+/// publish <n>` takes a number from 1 to the limit in decimal digits only;
+/// `did-webvh` takes `refresh` alone; `epoch` and `resync` one room each.
+/// Anything else is the command's usage. None is IRC's alone, and the
+/// system Chat's help lists all four.
+#[test]
+fn repair_verbs_parse() {
+    assert_eq!(
+        parse("key-packages", &IRC),
+        Command::KeyPackages(KeyPackagesVerb::Count)
+    );
+    assert_eq!(
+        parse(" KEY-PACKAGES  Publish\t2 ", &IRC),
+        Command::KeyPackages(KeyPackagesVerb::Publish(2))
+    );
+    assert_eq!(
+        parse("key-packages publish 64", &IRC),
+        Command::KeyPackages(KeyPackagesVerb::Publish(MAX_PUBLISH_KEY_PACKAGES))
+    );
+    for text in [
+        "key-packages publish",
+        "key-packages publish 0",
+        "key-packages publish 65",
+        "key-packages publish +2",
+        "key-packages publish -1",
+        "key-packages publish 2 3",
+        "key-packages publish 99999999999999999999",
+        "key-packages publish ２",
+        "key-packages count",
+        "key-packages 2",
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(KEY_PACKAGES_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+    assert_eq!(parse("did-webvh refresh", &IRC), Command::DidWebvhRefresh);
+    assert_eq!(parse("DID-WEBVH Refresh", &IRC), Command::DidWebvhRefresh);
+    for text in ["did-webvh", "did-webvh refresh now", "did-webvh show"] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(DID_WEBVH_USAGE.to_owned()),
+            "{text}"
+        );
+    }
+    assert_eq!(parse("epoch #plans", &IRC), Command::Epoch("#plans"));
+    assert_eq!(
+        parse("Resync mimi://a.example/r/x", &IRC),
+        Command::Resync("mimi://a.example/r/x")
+    );
+    for (text, command) in [
+        ("epoch", "epoch"),
+        ("epoch #a #b", "epoch"),
+        ("resync", "resync"),
+        ("resync #a now", "resync"),
+    ] {
+        assert_eq!(
+            parse(text, &IRC),
+            Command::Usage(leave::usage(command, IRC_ROOM, IRC.user)),
+            "{text}"
+        );
+    }
+    for word in ["key-packages", "did-webvh", "epoch", "resync"] {
+        assert_eq!(irc_only(&format!("{word} x")), None);
+        assert!(
+            help_for_system_chat()
+                .iter()
+                .any(|l| l.starts_with(&format!("  {word} "))),
+            "{word}"
+        );
+    }
+    let help = HELP.join("\n");
+    assert!(help.contains("resync <room>"), "{help}");
+    assert!(help.contains("epoch authenticator"), "{help}");
+}

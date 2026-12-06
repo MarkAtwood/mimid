@@ -360,6 +360,8 @@ impl Session {
         // mimid-1wgh.138.8) too, a pending invite by the channel its
         // INVITE named; `&invite-<number>` is no channel and goes as
         // typed, for the agent to read.
+        // `epoch` and `resync` (bead mimid-1wgh.138.11) too, a one-to-one
+        // room by its other user's nick.
         // `Some(room)` for a catalogue command, the room it names if any.
         let catalogue: Option<Option<&str>> = match &command {
             Command::Lookup { room, .. }
@@ -371,7 +373,9 @@ impl Session {
             | Command::Plug(room)
             | Command::Decline(room)
             | Command::DeleteLocal(room)
-            | Command::ForgetRead(room) => Some(Some(*room)),
+            | Command::ForgetRead(room)
+            | Command::Epoch(room)
+            | Command::Resync(room) => Some(Some(*room)),
             Command::Catalogue(_) | Command::Create { .. } => Some(None),
             _ => None,
         };
@@ -394,6 +398,8 @@ impl Session {
                             | Command::Plug(_)
                             | Command::DeleteLocal(_)
                             | Command::ForgetRead(_)
+                            | Command::Epoch(_)
+                            | Command::Resync(_)
                     ) && mimid_agent_store::catalogue::scan::room_uri(name).is_none()
                         && !name.bytes().all(|b| b.is_ascii_digit()) =>
                 {
@@ -495,7 +501,11 @@ impl Session {
             // Bead mimid-1wgh.138.10: the agent asks the provider, and
             // holds the contacts; users come back as URIs.
             | Command::Consents
-            | Command::Contacts => None,
+            | Command::Contacts
+            // Bead mimid-1wgh.138.11: the KeyPackages and the did:webvh
+            // log are the agent's.
+            | Command::KeyPackages(_)
+            | Command::DidWebvhRefresh => None,
             _ => return Some(command),
         };
         let sent = match name {

@@ -1,6 +1,7 @@
 //! What is waiting or stuck on this device: the outbox, room by room,
 //! and the groups it holds out of sync or behind a gap (bead
-//! mimid-1wgh.138.6). INVENTED, NOT FROM SPEC: a diagnostic, for the
+//! mimid-1wgh.138.6), and its stock of KeyPackages (bead
+//! mimid-1wgh.138.11). INVENTED, NOT FROM SPEC: a diagnostic, for the
 //! `status` service command and IRC's `STATS a`.
 //!
 //! Two ways to read it. [`crate::Agent::backlog`] reads under the
@@ -58,6 +59,11 @@ pub struct Backlog {
     /// group's arrived, so Commits were missed, and the room waits for a
     /// rejoin (decision mimid-1wgh.83).
     pub gaps: Vec<String>,
+    /// How many of the KeyPackages this device published the provider
+    /// still holds, as last counted ([`crate::Agent::key_packages_outstanding`];
+    /// bead mimid-1wgh.138.11). Not part of [`Backlog::is_empty`]: a
+    /// stock is not something waiting.
+    pub key_packages: u32,
 }
 
 impl Backlog {
@@ -214,5 +220,6 @@ pub(crate) fn build(
             })
             .collect(),
         gaps: state.gaps.keys().cloned().collect(),
+        key_packages: u32::try_from(state.key_packages.len()).unwrap_or(u32::MAX),
     }
 }

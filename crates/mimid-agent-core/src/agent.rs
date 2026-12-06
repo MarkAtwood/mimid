@@ -3706,6 +3706,121 @@ impl Agent {
         joined
     }
 
+    /// Rejoins `room` by external Commit now, on the user's request
+    /// (bead mimid-1wgh.138.11; INVENTED, NOT FROM SPEC as a request): a
+    /// room whose group this device holds out of sync (decision
+    /// mimid-1wgh.4.61) or that is behind a gap (decision mimid-1wgh.83).
+    ///
+    /// The recovery is the one decision mimid-1wgh.4.60 names for a member
+    /// out of sync, "a fresh Member via join_external or join_welcome",
+    /// and the one [`Agent::recover_gaps`] makes for a gap: an external
+    /// Commit that adds this device at the room's current epoch and
+    /// removes its old leaf (a resync, RFC 9420 §12.4.3.2), which every
+    /// member sees. It goes through the outbox as every external Commit
+    /// does, and the room is joined when the hub accepts it
+    /// ([`Agent::joined_externally`] clears the out-of-sync mark and the
+    /// gap, and reports the messages a gap lost). The old group is
+    /// replaced by the new one in the transaction that queues the Commit,
+    /// as for the gap's rejoin, and kept if the Commit cannot be made.
+    ///
+    /// Unlike [`Agent::recover_gaps`], a failure does not leave the room:
+    /// it is the answer to the user. One before the Commit is made (no
+    /// GroupInfo, pending proposals) leaves the group as it was, and a gap
+    /// is tried again by the next sync, as before; a Commit the hub
+    /// refuses is handled by the outbox as for the gap's rejoin.
+    ///
+    /// # Errors
+    ///
+    /// Before anything is sent: [`AgentError::NotReached`] without the
+    /// provider; [`AgentError::NoSuchRoom`] for a room this device is not
+    /// in; [`AgentError::Invalid`] for a group in sync and not behind a
+    /// gap, or a room with entries in the outbox, which go first. After
+    /// the GroupInfo request, as [`Agent::join_open`].
+    #[tracing::instrument(level = "debug", name = "agent_resync", skip_all, fields(room = room))]
+    pub async fn resync(&mut self, room: &str) -> Result<(), AgentError> {
+        self.require_provider("resyncing a room")?;
+        if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
+            return Err(AgentError::NoSuchRoom(room.to_owned()));
+        }
+        let member = self.member(room)?;
+        let out_of_sync = member.out_of_sync().is_some()
+            || self
+                .state
+                .rooms
+                .get(room)
+                .is_some_and(|r| r.out_of_sync.is_some());
+        if !out_of_sync && !self.state.gaps.contains_key(room) {
+            return Err(AgentError::Invalid(format!(
+                "the group of {room} is in sync at epoch {} and not behind a gap",
+                member.epoch()
+            )));
+        }
+        let waiting = outbox::all(self.connection())
+            .map_err(|e| self.dir.database_error("reading the outbox", e))?
+            .into_iter()
+            .any(|entry| entry.room == room);
+        if waiting {
+            return Err(AgentError::Invalid(format!(
+                "entries for {room} wait in the outbox and are sent first"
+            )));
+        }
+        let invited = self.invited_groups();
+        let mut kept = self.self_room();
+        let joined = self
+            .join_external(room, &invited, true, &mut kept)
+            .await
+            .map_err(|(error, _)| error);
+        match &joined {
+            Ok(()) => tracing::info!(
+                name: "room_resynced",
+                room_id = room,
+                "rejoined a room by external Commit on the user's request"
+            ),
+            Err(error) => tracing::info!(
+                name: "room_not_resynced",
+                room_id = room,
+                error = error as &dyn std::error::Error,
+                "a room was not rejoined on the user's request"
+            ),
+        }
+        joined
+    }
+
+    /// Reads the `did_webvh` log and witness files of
+    /// [`crate::DidWebvhConfig::log_file`] now and takes them as
+    /// [`Agent::open`] and the daemon's watch of the files do
+    /// ([`Agent::use_did_webvh_credential`]; bead mimid-1wgh.138.11).
+    /// `None` when no log file is configured. A file older than the log
+    /// the agent holds is refused, and the agent keeps that log, as at
+    /// [`Agent::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::State`] if a file cannot be read or is not a
+    /// did:webvh log, [`AgentError::Invalid`] for a log older than the
+    /// one held, and the errors of [`Agent::use_did_webvh_credential`].
+    /// Nothing is changed then.
+    pub async fn refresh_did_webvh_log(&mut self) -> Result<Option<DidWebvhApplied>, AgentError> {
+        let Some(path) = self.did_webvh.log_file.clone() else {
+            return Ok(None);
+        };
+        let credential = read_did_webvh_files(&path, self.did_webvh.witness_file.as_deref())?;
+        if let (Some(current), Ok(file)) = (
+            self.identity.did_webvh_log(),
+            mimi_mls::mls_didwebvh::verify_credential(&credential),
+        ) && file.is_prefix_of(current)
+            && file.head_version_number() < current.head_version_number()
+        {
+            return Err(AgentError::Invalid(format!(
+                "the log file holds version {}, older than version {} the agent holds; keeping \
+                 that",
+                file.head_version_number(),
+                current.head_version_number()
+            )));
+        }
+        self.use_did_webvh_credential(credential).await.map(Some)
+    }
+
     /// The MLS group IDs of this device's pending invites, and of the
     /// Welcomes waiting for their tree.
     fn invited_groups(&self) -> std::collections::BTreeSet<Vec<u8>> {
