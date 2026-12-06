@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.104.18",
+  "title": "mimi-fanout-sequence as an RFC 9651 Integer with parameters ignored (draft and mimid)",
+  "description": "Decision mimid-1wgh.37.104.16 (Mark 2026-12-05). (1) ~/PROJECT/ietf-mimi-catchup/draft-atwood-mimi-catchup.md 'Where it travels' and the IANA/registration text: define mimi-fanout-sequence as an RFC 9651 Structured Field Item of type Integer (range per the draft's sequence bounds), say a receiver MUST ignore parameters it does not understand, note that a later hash-chain entry (mimid-1wgh.37.105 question 2) is expected to ride as a parameter; add RFC9651 to references; rebuild the .txt/.xml as the repo's README says. No JMAP in it. (2) mimid: the parser of the header accepts a Structured Field Integer with parameters, ignores unknown ones, rejects anything else strictly (non-integer, out of range, list/dict, leading zeros per RFC 9651 grammar), emitter unchanged (bare integer). Fixture tests per AGENTS.md (decode, compare, re-encode; hostile cases). docs/design/mimi-catchup.md §7.1/§12.4 updated to say the chain question is settled.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T02:02:17.033722916Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T02:02:17.033722916Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.104.18",
+      "depends_on_id": "mimid-1wgh.37.104",
+      "type": "parent-child",
+      "created_at": "2026-12-06T02:02:17.092205486Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
