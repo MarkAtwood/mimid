@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.22",
+  "title": "Test the out-of-process answers of the room commands moved by 138.14",
+  "description": "From mimid-1wgh.138.14 (commit 09677602). Through mimid-irc, expire, burn, report, remove, kick and link now go to the agent's Service. Two behaviours changed there with no test: answers name rooms by URI instead of channel, and a line sent with burn comes back as if from another of the user's devices even without echo-message. Add tests in irc_two_paths.rs (or a sibling) pinning both, and decide whether the burn echo is wanted (match the in-process path if not).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T14:23:46.922576202Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T14:23:46.922576202Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.22",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-06T14:23:46.980576481Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
