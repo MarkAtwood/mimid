@@ -3,3 +3,4 @@
 {"id":"01a249a8-59bb-787f-88e7-d93439dcca96","issue_id":"mimid-1wgh.351","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: security","created_at":"2026-12-06T04:41:39.515557878Z"}
 {"id":"01a249a8-59be-735e-ade9-8f4a858fcec8","issue_id":"mimid-1wgh.351","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: server","created_at":"2026-12-06T04:41:39.518221882Z"}
 {"id":"01a249a8-59c0-79a1-a9bc-4055d66a7be0","issue_id":"mimid-1wgh.351","event_type":"label_added","actor":"Mark Atwood","comment":"Added label: interop","created_at":"2026-12-06T04:41:39.52063225Z"}
+{"id":"01a249d0-28b7-71bc-8f4c-e9b1b20b35df","issue_id":"mimid-1wgh.351","event_type":"closed","actor":"Mark Atwood","old_value":"","new_value":"Chosen by agent 2026-12-05 for mimid-1wgh.46.20.12 (reading (c), as promised on mimi-protocol#225); implemented in d015ea3c on branch worktree-agent-a5eded0ea5e01ef09","created_at":"2026-12-06T05:25:08.407114685Z"}
