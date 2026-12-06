@@ -1,0 +1,31 @@
+{
+  "id": "mimid-1wgh.356",
+  "title": "Retry hint (#184): seconds in client_key_material_extensions under 0xF026 for an exhausted client",
+  "description": "INVENTED, NOT FROM SPEC. Bead mimid-1wgh.55.7 (spec sibling mimid-1wgh.55.3, mimi-protocol issue 184); built now as a proof for the WG (Mark 2026-12-06, memory wg-items-built-as-proofs). Rides decision mimid-1wgh.353 (the #190 client_key_material_extensions dictionary, per-peer opt-in, caps).\n\nSections: draft-ietf-mimi-protocol-07 §5.2 (ClientKeyMaterial, keyMaterialExhausted, noCompatibleMaterial); draft PR ietf-wg-mimi/mimi-protocol#220 (client_key_material_extensions; it names no entries); draft PR #201 (noCompatibleMaterial with the clients listed when every client is exhausted: a code only, no retry time, so it does not define this shape); mls-extensions-11 §4.6 and §7.5 (private-use component IDs 0x8000-0xFFFF).\n\nEncoding. One entry in a ClientKeyMaterial's client_key_material_extensions, component_id 0xF026 (retry_hint, next in mimid's private-use series after decision .354's 0xF024 and .355's 0xF025), whose data is\n\n  struct { uint32 retry_after; } RetryHint;\n\nexactly four bytes, big-endian: the number of seconds after the response is sent before the requester asks again for that client, 1 to MAX_RETRY_AFTER = 86400 (one day). A sender puts it only on a keyMaterialExhausted client, and only to a peer configured for the extensions190 profile; a draft07 peer gets the protocol-07 bytes unchanged.\n\nCompeting readings: (A) relative seconds, uint32; (B) an absolute time, uint64 seconds since the epoch, like RFC 9420 Lifetime; (C) a varint; (D) an HTTP Retry-After header on the response. Chosen A: providers need not agree on the time (B would lean on crate::peer_clock's skew check to mean anything), a fixed-size field has one encoding and decodes strictly, and it is per client, which D cannot be. Units are seconds, as Retry-After (RFC 9110 §10.2.3) and RFC 9420 lifetimes; nothing here needs finer.\n\nReceiver rules (untrusted extension, AGENTS.md): data not exactly four bytes, zero, or over MAX_RETRY_AFTER is malformed: ignored and logged at DEBUG, never failing the response, which is then treated as having no hint (protocol-07 behaviour: the next request asks again). Over the cap is ignored, not clamped, per the rule \"drop a malformed or oversized one\". Zero is refused rather than read as \"ask at once\" because no entry already means that, so one meaning keeps one encoding. An entry on a client that is not keyMaterialExhausted is ignored.\n\nValue sent (mimid-server KEY_MATERIAL_RETRY_AFTER_S = 60 seconds). What the target provider knows: a client of its own that is online hears the provider's KeyPackage change notice on its live stream and tops its KeyPackages up at the end of its next sync round (mimid-agent-store runner), and with no push at all it runs a round at least every sync_interval_ms (mimid-agent DEFAULT_SYNC_INTERVAL_MS, 30 s). So an online client has new KeyPackages within about one fallback interval; 60 s is two of them, leaving room for the publish itself. An offline client gives the server nothing to predict by; there the hint is a floor on how often a requester asks, and one ask a minute per (requester, target, room) is cheap. A per-client estimate (whether the client's agent is connected now) was considered and not built: the follower that serves keyMaterial does not see stream sessions, and a constant is enough to prove the field.\n\nRequester (mimid-server PeerClient, which both the hub asking a target provider and the follower asking a peer hub use): after an answer from a #190 peer that lists at least one client, none success, and every one keyMaterialExhausted with a valid hint, it holds that answer (its protocol-07 bytes) for the key (peer domain, targetUser, requestingUser, roomId) until the earliest hint runs out, by the server's Clock. A request with that key before then gets the held answer and the peer is not asked; at or after it, the peer is asked again. Any other answer for the key clears the hold. A request is per user, not per client, so \"wait before asking again for that client\" means: while every client of the user is hinted, the earliest hint decides. The key includes requester and room because consent is per requester and per room (noConsent, noConsentForThisRoom): a held answer must not tell another requester about the user's clients. Required components are not in the key: exhaustion means no usable KeyPackage at all, which no requirement changes. At most MAX_HELD_RETRY_HINTS = 1024 holds; when full, expired ones are dropped first, and if it is still full the answer is not held (protocol-07 behaviour), which is logged.\n\nNot covered: a mimid hub relaying a third provider's answer to a #190 requester does not pass that provider's hints on, nor a hold's remaining time; the hub, which asked, honours them itself.\n",
+  "notes": "Also MAX_HELD_ANSWER_LEN = 16384 bytes (INVENTED): an answer longer than that is not held. An answer whose clients are all exhausted carries no KeyPackage, so an honest one is far shorter; the cap bounds what 1024 holds cost in memory. Implemented in mimid-server crate::retry_hint (hinted, RetryHolds) and PeerClient::key_material; mimi-protocol RETRY_HINT, MAX_RETRY_AFTER, RetryHint.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-06T11:22:56.922302312Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-06T11:36:06.245035981Z",
+  "closed_at": "2026-12-06T11:36:06.245035981Z",
+  "close_reason": "Decided 2026-12-06 under Mark's direction wg-items-built-as-proofs; implemented in 72b316af",
+  "labels": [
+    "INVENTED",
+    "interop",
+    "protocol",
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.356",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-06T11:22:56.998303426Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
