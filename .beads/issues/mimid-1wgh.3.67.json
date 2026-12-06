@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.3.67",
   "title": "room-policy-04 §8.1.1: refuse at validate a role 0 holding canOpenJoin with no authorized_role_changes entry from role 0",
   "description": "Found by the Haven room-policy cross-check 2026-12-06: mimid's RoleData::validate accepts role 0 holding canOpenJoin with no authorized_role_changes entry whose from_role_index is 0. §8.1.1: 'The authorized_role_changes list MUST have an entry with from_role_index equal to zero.' mimid enforces the effect at authorization (authorize.rs role_zero_join refuses every open join, RoleChangeNotAuthorized), not the structure at validate. Decide (decision bead) whether validate refuses it (strict decoding of a MUST, fail closed) or keeps accepting a policy that grants nothing; the harness row 'role 0 with canOpenJoin' would change its expectation. Also check the same for canJoinIfPreauthorized and canUseJoinCode if §8.1.1 says the same of them.",
-  "status": "open",
+  "status": "closed",
   "priority": 3,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T19:46:49.470642668Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T19:46:49.470642668Z",
+  "updated_at": "2026-12-06T23:21:30.837878859Z",
+  "closed_at": "2026-12-06T23:21:30.837878859Z",
+  "close_reason": "Decided 2026-12-06: keep accepting at validate a role 0 holding canOpenJoin with no entry from role 0, and refuse at the join (authorize.rs role_zero_join, RoleChangeNotAuthorized), where the missing entry leaves no role to take. Haven reached the same reading independently in 4f5a5cc (havenmessenger/interop#26, their DIV-26: 'The draft's requirement for that entry is applied when a user joins'). Two implementations agreeing on it; no change.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.3.67",
