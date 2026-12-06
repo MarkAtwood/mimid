@@ -159,7 +159,14 @@ fn normalized(snapshot: &Snapshot, account: &str) -> Value {
         names.insert(id.clone(), format!("chat {}", chat["name"]));
     }
     let mut messages: Vec<&Value> = snapshot["Message"].values().collect();
-    messages.sort_by_key(|m| m["sentAt"].as_str().unwrap().to_owned());
+    // Two messages can share a sentAt; the map iterates in id order,
+    // and ids differ between runs, so the body breaks the tie.
+    messages.sort_by_key(|m| {
+        (
+            m["sentAt"].as_str().unwrap().to_owned(),
+            m["body"].as_str().unwrap_or_default().to_owned(),
+        )
+    });
     for (i, m) in messages.iter().enumerate() {
         names.insert(m["id"].as_str().unwrap().to_owned(), format!("message {i}"));
         names.insert(
