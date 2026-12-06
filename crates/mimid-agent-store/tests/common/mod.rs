@@ -199,7 +199,7 @@ impl Watch {
         }
         let due = async {
             match deadline {
-                Some(deadline) => tokio::time::sleep(deadline).await,
+                Some(deadline) => tokio::time::sleep(deadline).await, // clock is the event: the store's own snapshot or read deadline
                 None => std::future::pending().await,
             }
         };

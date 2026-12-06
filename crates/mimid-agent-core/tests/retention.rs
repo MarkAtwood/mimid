@@ -144,7 +144,7 @@ async fn away_past_retention(loss: Loss) {
             // The clock is the event: the sweeper deletes what is older
             // than the retention, so the test has to be past it before
             // sweeping. One sleep, not a loop.
-            tokio::time::sleep(RETENTION).await;
+            tokio::time::sleep(RETENTION).await; // clock is the event: the messages pass the retention
             let swept =
                 MessageSweeper::new(server.store.clone(), Arc::new(SystemClock), RETENTION / 2)
                     .sweep()

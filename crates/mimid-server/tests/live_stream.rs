@@ -1130,7 +1130,7 @@ async fn a_connection_that_answers_no_ping_is_closed() {
     let pair = probe_pair();
     let server = server_pinged(pair).await;
     let mut socket = server.open().await;
-    tokio::time::sleep(pair.max_idle() * 2).await;
+    tokio::time::sleep(pair.max_idle() * 2).await; // clock is the event: the client's silence, an input
     loop {
         match socket.next().await {
             Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => {}
@@ -1246,7 +1246,8 @@ async fn a_client_that_only_receives_is_closed_when_it_falls_silent() {
         }
     });
 
-    tokio::time::sleep(pair.max_idle() + pair.period() * 6 / 5 + SLACK).await;
+    let silence = pair.max_idle() + pair.period() * 6 / 5 + SLACK;
+    tokio::time::sleep(silence).await; // clock is the event: the client's silence, an input
     let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut delivered = 0;
         loop {

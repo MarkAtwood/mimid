@@ -201,8 +201,8 @@ async fn basic_credentials_log_in_and_only_basic_is_challenged_back() {
     // than a request every hundred milliseconds until a deadline: the
     // assertion is on the answer after the recheck is due.
     alice.store_credentials().revoke("pidgin", "cli").unwrap();
-    tokio::time::sleep(mimid_agent::CREDENTIAL_RECHECK + std::time::Duration::from_millis(100))
-        .await;
+    let due = mimid_agent::CREDENTIAL_RECHECK + std::time::Duration::from_millis(100);
+    tokio::time::sleep(due).await; // clock is the event: the cached credential's recheck falls due
     let refused = get(basic("alice", &shown)).await.status().as_u16();
     assert_eq!(refused, 401, "the revoked password is refused under Basic");
     alice.stop().await;

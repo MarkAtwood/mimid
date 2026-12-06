@@ -490,7 +490,8 @@ async fn a_message_past_its_time_is_not_stored_or_restored() {
     let took = now_ms().saturating_sub(started);
     let due = (now_ms() + (4 * took).max(2_000)).div_ceil(1000) * 1000;
     send(&pair, "late", at(due)).await;
-    tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 1)).await;
+    let wait = Duration::from_millis(due.saturating_sub(now_ms()) + 1);
+    tokio::time::sleep(wait).await; // clock is the event: "late" falls due at `due`
     sync_until_skipped(&pair.bob, &pair.changes, "expiry had passed").await;
     assert_eq!(key_of(&pair.bob, "late"), None);
 
@@ -800,7 +801,8 @@ async fn a_wait_for_a_message_past_its_time_fails() {
     // `a_message_past_its_time_is_not_stored_or_restored`.
     let due = now_ms() + 1_200;
     send(&pair, "late", at(due)).await;
-    tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 1)).await;
+    let wait = Duration::from_millis(due.saturating_sub(now_ms()) + 1);
+    tokio::time::sleep(wait).await; // clock is the event: "late" falls due at `due`
     let waited = tokio::time::timeout(
         Duration::from_secs(60),
         sync_until_stored(&pair.bob, &pair.changes, "late"),
@@ -896,7 +898,8 @@ async fn deletions_survive_a_restart_and_a_failed_save() {
     // Stopped past "soon". Here the clock is the event: bob's store is
     // dropped, so nothing will be published until it opens again. One
     // sleep to the deadline, not a loop around it.
-    tokio::time::sleep(Duration::from_millis(soon.saturating_sub(now_ms()) + 1)).await;
+    let wait = Duration::from_millis(soon.saturating_sub(now_ms()) + 1);
+    tokio::time::sleep(wait).await; // clock is the event: "soon" expires at `soon`
     let (bob, saves) = open(&server, BOB, dir.path()).await;
     assert!(key_of(&bob, "soon").is_some(), "nothing ran while stopped");
     assert!(bob.next_expiry().is_some_and(|at| at <= now_ms()));

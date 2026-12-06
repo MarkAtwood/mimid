@@ -2988,6 +2988,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimid-test-rules"
+version = "0.1.0"
+
+[[package]]
 name = "minicbor"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

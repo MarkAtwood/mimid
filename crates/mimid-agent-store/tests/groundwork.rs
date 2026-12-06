@@ -1072,7 +1072,7 @@ async fn history_pages_in_hub_order() {
     // The clock is the event: the expiry is one second, and nothing
     // publishes when a message merely becomes due. One sleep past it.
     bob.set_message_expiry(&room_key, Some(1));
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    tokio::time::sleep(Duration::from_millis(1_100)).await; // clock is the event: a 1 s expiry
     assert!(
         page(Point::Edge, Direction::Before, 100)
             .messages
