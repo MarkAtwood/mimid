@@ -121,6 +121,16 @@ pub fn components_with_base(
     participants: &ParticipantListData,
     base: Vec<u8>,
 ) -> Vec<(u16, Vec<u8>)> {
+    components_with(hub, participants, roles_list(), base)
+}
+
+/// [`components_with_base`], with `roles` as the room's `roles_list`.
+pub fn components_with(
+    hub: &Hub,
+    participants: &ParticipantListData,
+    roles: Vec<u8>,
+    base: Vec<u8>,
+) -> Vec<(u16, Vec<u8>)> {
     let key = *hub.signature_public_key();
     vec![
         // mls-extensions-11 §5; first, since app_data_dictionary keeps entries in
@@ -132,7 +142,7 @@ pub fn components_with_base(
             PARTICIPANT_LIST,
             participants.tls_serialize_detached().unwrap(),
         ),
-        (ROLES_LIST, roles_list()),
+        (ROLES_LIST, roles),
         (BASE_ROOM_POLICY, base),
     ]
 }
@@ -388,6 +398,17 @@ pub fn member_group(
     participants: &ParticipantListData,
     base: Vec<u8>,
 ) -> (MemberRoom, Vec<u8>, Vec<u8>) {
+    member_group_with(hub, group_id, participants, roles_list(), base)
+}
+
+/// [`member_group`], with `roles` as the room's `roles_list`.
+pub fn member_group_with(
+    hub: &Hub,
+    group_id: &[u8],
+    participants: &ParticipantListData,
+    roles: Vec<u8>,
+    base: Vec<u8>,
+) -> (MemberRoom, Vec<u8>, Vec<u8>) {
     let key = *hub.signature_public_key();
     let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
     let bob = Identity::generate(BOB, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
@@ -395,7 +416,7 @@ pub fn member_group(
         signature_key: key.to_vec(),
         identity: HUB_IDENTITY.to_vec(),
     }];
-    let components = components_with_base(hub, participants, base);
+    let components = components_with(hub, participants, roles, base);
     let mut alice_group = Member::create(&alice, group_id, &senders, &components).unwrap();
     let key_package = bob.key_package(KeyPackageKind::OneTime).unwrap();
     let bundle = alice_group

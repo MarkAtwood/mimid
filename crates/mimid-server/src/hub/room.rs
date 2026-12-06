@@ -303,15 +303,22 @@ pub(super) fn check_room_metadata(observer: &Observer, room_id: &str) -> Result<
     Ok(())
 }
 
-/// Checks room-policy-04 §5's rules for a parent-dependent room, on a
-/// group this hub is about to host.
+/// Checks room-policy-04 §5's rules for a parent-dependent room on
+/// `observer`, the group of `room_id`: one this hub is about to host, or
+/// a hosted room with a Commit merged that changes its `base_room_policy`
+/// or its participant list (`update.rs` step 10; bead mimid-cx3l).
 ///
 /// A parent-dependent room "is always hosted on the same Hub as the
-/// parent room", so its `parent_room` must be a room this hub holds, and
-/// its participant list must be a subset of the parent's (decision
-/// mimid-1wgh.110). Both are checked here rather than left to the room's
-/// first membership Commit, which would otherwise be refused in a room
-/// the hub had already agreed to host.
+/// parent room", so its `parent_room` must be a room this hub holds
+/// other than `room_id` itself, and its participant list must be a
+/// subset of the parent's: not the STRICT subset -04 says, a deliberate
+/// departure (decision mimid-1wgh.110; ietf-wg-mimi/mimi-room-policy#43).
+/// These hold of the
+/// room whenever it is parent-dependent, not only at its creation: a
+/// room created so is checked here rather than left to its first
+/// membership Commit, which would otherwise be refused in a room the hub
+/// had already agreed to host, and a room may become parent-dependent by
+/// a Commit.
 ///
 /// A group with no `base_room_policy` is an open room (decision
 /// mimid-1wgh.52) and cannot be parent-dependent. A `base_room_policy`
@@ -320,13 +327,15 @@ pub(super) fn check_room_metadata(observer: &Observer, room_id: &str) -> Result<
 ///
 /// # Errors
 ///
-/// [`HubError::ParentNotHosted`] if the parent is not a room of this hub
-/// or its own state cannot be read, [`HubError::NotInParent`] if the
-/// participants are not a subset of the parent's, and
+/// [`HubError::ParentNotHosted`] if the parent is not a room of this hub,
+/// is `room_id` itself, or its own state cannot be read,
+/// [`HubError::NotInParent`] if the participants are not a subset of the
+/// parent's, and
 /// [`HubError::InvalidParticipantList`] if this group's list does not
 /// decode.
 pub(super) fn check_parent(
     rooms: &std::collections::BTreeMap<String, super::Room>,
+    room_id: &str,
     observer: &Observer,
 ) -> Result<(), HubError> {
     let Some(base) = observer
@@ -345,8 +354,11 @@ pub(super) fn check_parent(
         .first()
         .map(|parent| parent.as_str().to_owned())
         .unwrap_or_default();
+    // A room is not its own parent: the subset rule would hold of it
+    // trivially.
     let parent = rooms
         .get(&parent_id)
+        .filter(|_| parent_id != room_id)
         .and_then(|room| super::state::room_state(&room.observer, &parent_id).ok())
         .ok_or_else(|| HubError::ParentNotHosted {
             parent_id: parent_id.clone(),

@@ -37,7 +37,15 @@
 //!    mimid-1wgh.6.11).
 //! 10. The Commit is merged. A full GroupInfo is verified as received; a
 //!     PartialGroupInfo is rebuilt into one (decisions mimid-1wgh.4.46,
-//!     mimid-1wgh.4.47).
+//!     mimid-1wgh.4.47). If the Commit changes the `base_room_policy` or
+//!     the participant list, and the room it leaves is parent-dependent,
+//!     room-policy-04 §5's rules for such a room are checked on the
+//!     merged room by `room::check_parent`, as [`Hub::create_room`] checks
+//!     them: its parent must be another room this hub hosts, and its
+//!     participants a subset of the parent's (decision mimid-1wgh.110).
+//!     They are rules of the room, not of its creation, so a room that
+//!     becomes parent-dependent by a Commit is held to them too (bead
+//!     mimid-cx3l).
 //! 11. In one transaction the Commit is logged, the room's snapshot is
 //!     replaced, the old epoch's pending proposals are dropped, and the
 //!     fanout is enqueued: the Commit for the member domains before and
@@ -197,7 +205,6 @@ pub(super) async fn update(
     }
 
     let fixed_elsewhere = fixed_rooms_elsewhere(&rooms, room_id);
-    let parent = parent_participants(&rooms, room_id);
     // room-policy-04 §5's cascade: only a Commit can change who is in
     // this room, and the set is only needed if a room hosted here depends
     // on it as its parent (decision mimid-1wgh.111).
@@ -226,13 +233,13 @@ pub(super) async fn update(
             welcome.as_ref(),
             group_info_option,
             &fixed_elsewhere,
-            parent.as_ref(),
         ),
         HandshakeBundle::Proposal {
             proposal_or_commit,
             more_proposals,
         } => stage_proposals(hub, room, room_id, from, proposal_or_commit, more_proposals),
     };
+    let staged = staged.and_then(|staged| check_parent_rules(&rooms, room_id, staged));
     let accepted = match staged {
         Ok(Outcome::Accept(accepted)) => *accepted,
         Ok(Outcome::Respond {
@@ -268,6 +275,7 @@ pub(super) async fn update(
             group_info,
             ratchet_tree,
             new_epoch,
+            ..
         } => {
             let snapshot = EpochSnapshot {
                 epoch: *new_epoch,
@@ -438,38 +446,54 @@ async fn propose_cascade(hub: &Hub, parent_id: &str, cascade: Vec<(String, Vec<V
     }
 }
 
-/// A parent-dependent room's parent, as this hub holds it.
-struct ParentRoom {
-    /// The parent's participants, for the subset rule of room-policy-04
-    /// §5.
-    participants: BTreeSet<Vec<u8>>,
-}
-
-/// The parent of `room_id`, when `room_id` names a parent-dependent room
-/// whose `parent_room` this hub hosts.
+/// Room-policy-04 §5's rules for a parent-dependent room, on the room
+/// `staged`, a Commit merged into `room_id`, leaves (step 10): `staged`
+/// as it is if it is not such a Commit or the rules hold, otherwise its
+/// refusal, which rebuilds the room.
 ///
-/// `None` when the room is not parent-dependent, when it names no
-/// parent, or when the parent is not a room of this hub: §5 requires a
-/// parent-dependent room to be "always hosted on the same Hub as the
-/// parent room", so a parent elsewhere is not a parent this hub can
-/// check against.
-fn parent_participants(
+/// Only a Commit that changes the `base_room_policy` or the participant
+/// list is checked: no other can break the rules. A user who leaves the
+/// parent is still listed in the child until the hub's proposal to
+/// remove them is committed (decision mimid-1wgh.111), and the child's
+/// other Commits are not held up meanwhile.
+///
+/// # Errors
+///
+/// The error of `room::check_parent` that is not one of its refusals.
+fn check_parent_rules(
     rooms: &std::collections::BTreeMap<String, Room>,
     room_id: &str,
-) -> Option<ParentRoom> {
-    let state = rooms
-        .get(room_id)
-        .and_then(|room| room_state(&room.observer, room_id).ok())?;
-    if !bool::from(state.base.parent_dependant) {
-        return None;
+    staged: Outcome,
+) -> Result<Outcome, HubError> {
+    let Outcome::Accept(accepted) = &staged else {
+        return Ok(staged);
+    };
+    let Write::Commit {
+        policy_or_list_changed: true,
+        ..
+    } = accepted.write
+    else {
+        return Ok(staged);
+    };
+    let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+    match room::check_parent(rooms, room_id, &room.observer) {
+        Ok(()) => Ok(staged),
+        Err(error @ HubError::ParentNotHosted { .. }) => refuse_with(
+            room_id,
+            "a parent-dependent room's parent is not hosted here",
+            Reason::ParentRoomNotHosted,
+            &error,
+            true,
+        ),
+        Err(error @ HubError::NotInParent { .. }) => refuse_with(
+            room_id,
+            "a parent-dependent room's participants are not a subset of its parent's",
+            Reason::NotInParent,
+            &error,
+            true,
+        ),
+        Err(error) => Err(error),
     }
-    let parent_id = state.base.parent_room.first()?.as_str().to_owned();
-    let parent = rooms
-        .get(&parent_id)
-        .and_then(|room| room_state(&room.observer, &parent_id).ok())?;
-    Some(ParentRoom {
-        participants: participant_set(&parent.participants),
-    })
 }
 
 /// The participant sets of the fixed-membership rooms this hub hosts
@@ -567,6 +591,10 @@ enum Write {
         new_epoch: u64,
         group_info: Vec<u8>,
         ratchet_tree: Vec<u8>,
+        /// Whether the Commit changes the `base_room_policy` or the
+        /// participant list, and so must keep room-policy-04 §5's rules
+        /// for a parent-dependent room ([`check_parent_rules`]).
+        policy_or_list_changed: bool,
     },
     /// The proposals to store as pending, as received, with their
     /// ProposalRefs.
@@ -684,7 +712,9 @@ fn check_epoch(
     None
 }
 
-/// Runs the Commit steps 3 to 10 of the module documentation.
+/// Runs the Commit steps 3 to 10 of the module documentation, but for
+/// step 10's rules for a parent-dependent room, which need the hub's
+/// other rooms and are [`check_parent_rules`]'s.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of one Room/update, each used once"
@@ -698,7 +728,6 @@ fn stage_commit(
     welcome: Option<&Welcome>,
     group_info_option: &GroupInfoOption,
     fixed_elsewhere: &[BTreeSet<Vec<u8>>],
-    parent: Option<&ParentRoom>,
 ) -> Result<Outcome, HubError> {
     if let Some(refused) = check_epoch(room, room_id, commit) {
         return refused;
@@ -839,43 +868,14 @@ fn stage_commit(
             Reason::FixedMembershipRoomExists,
         );
     }
-    // room-policy-04 §5: a parent-dependent room's participants are a
-    // subset of its parent's, and a user removed from the parent is
-    // removed from the child. The subset is not a STRICT subset, which
-    // is a deliberate departure from -04 as written: decision
-    // mimid-1wgh.110, and ietf-wg-mimi/mimi-room-policy#43.
-    if bool::from(state.base.parent_dependant)
-        && let Some(list) = outcome
-            .new_data
-            .get(&mimi_protocol::component_id::PARTICIPANT_LIST)
-        && let Ok(list) = components::decode::<mimi_protocol::ParticipantListData>(
-            mimi_protocol::component_id::PARTICIPANT_LIST,
-            list,
-        )
-    {
-        let Some(parent) = parent else {
-            return refused(
-                room,
-                "a parent-dependent room's parent is not hosted here",
-                Reason::ParentRoomNotHosted,
-            );
-        };
-        if let Err(denied) = crate::hub::policy::parent_dependent_participants(
-            &participant_set(&list),
-            &parent.participants,
-        ) {
-            tracing::debug!(
-                room_id,
-                denied = &denied as &dyn std::error::Error,
-                "commit refused: parent-dependent participants"
-            );
-            return refused(
-                room,
-                "a parent-dependent room's participants are not a subset of its parent's",
-                Reason::NotInParent,
-            );
-        }
-    }
+    // room-policy-04 §5's rules for a parent-dependent room are checked
+    // on the merged room, by `check_parent_rules` (step 10).
+    let policy_or_list_changed = [
+        mimi_room_policy::component_id::BASE_ROOM_POLICY,
+        mimi_protocol::component_id::PARTICIPANT_LIST,
+    ]
+    .iter()
+    .any(|component_id| outcome.new_data.contains_key(component_id));
     // Decision mimid-1wgh.4.76.2 (revising mimid-1wgh.6.74): under
     // mls-extensions-11 §5.1 an AppDataUpdate can change safe_aad, so a
     // room that is franked, or must be, stays franked: the epoch the Commit
@@ -1072,6 +1072,7 @@ fn stage_commit(
             new_epoch,
             group_info,
             ratchet_tree,
+            policy_or_list_changed,
         },
     })))
 }

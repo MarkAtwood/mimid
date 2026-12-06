@@ -8,6 +8,9 @@ mod common;
 #[path = "common/fanout.rs"]
 mod common_fanout;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -275,6 +278,7 @@ async fn policy_denied_commit_leaves_epoch_open() {
     let before = counts(&db).await;
     let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
     assert_not_allowed(logs, &refused, "the commit is refused by room policy");
+    refusal::assert_reason(&store, ROOM_ID, &a(), &request, "client-not-authorized").await;
     assert_eq!(counts(&db).await, before, "no outbox row, no log row");
     assert_eq!(hub.public_state(ROOM_ID).await.unwrap().epoch, 1);
 
@@ -581,6 +585,14 @@ async fn external_commit_refused_while_proposals_pending() {
         &refused,
         "external commits are refused while proposals are pending",
     );
+    refusal::assert_reason(
+        &store,
+        ROOM_ID,
+        &c,
+        &external(&room.alice, &room.carol),
+        "external-commit-with-pending-proposals",
+    )
+    .await;
     assert_eq!(counts(&db).await, before);
 
     room.alice
@@ -621,6 +633,14 @@ async fn group_info_with_ratchet_tree_is_refused() {
     let db = connect(&path).await;
     let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
     assert_not_allowed(logs, &refused, "the GroupInfo embeds a ratchet_tree");
+    refusal::assert_reason(
+        &store,
+        ROOM_ID,
+        &a(),
+        &request,
+        "group-info-embeds-ratchet-tree",
+    )
+    .await;
     assert_eq!(counts(&db).await, (0, 0, 0));
 
     let accepted = hub.update(ROOM_ID, &a(), &prepared.request).await.unwrap();
@@ -892,6 +912,7 @@ async fn commit_dropping_frank_aad_from_safe_aad_is_refused() {
         let before_state = hub.public_state(ROOM_ID).await.unwrap();
         let refused = hub.update(ROOM_ID, &a(), &request).await.unwrap();
         assert_not_allowed(logs, &refused, "the commit stops requiring frank_aad");
+        refusal::assert_reason(&store, ROOM_ID, &a(), &request, "frank-aad-dropped").await;
         assert_eq!(counts(&db).await, before, "{case}");
         assert_eq!(
             hub.public_state(ROOM_ID).await.unwrap(),

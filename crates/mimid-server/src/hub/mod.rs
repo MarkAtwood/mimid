@@ -822,7 +822,7 @@ impl Hub {
             &self.limits,
         )?;
         room::check_room_metadata(&observer, room_id)?;
-        room::check_parent(&rooms, &observer)?;
+        room::check_parent(&rooms, room_id, &observer)?;
 
         let snapshot = RoomSnapshot {
             room_id: room_id.to_owned(),

@@ -6,6 +6,9 @@
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
 mod common;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/refusal.rs"]
+mod refusal;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -78,8 +81,10 @@ async fn a_room_listing_an_over_long_uri_is_not_hosted() {
     close_hub(store, hub).await;
 }
 
-/// alice adds carolyn: her client and her participant-list entry.
-async fn add_carolyn(limits: FieldLimits) -> UpdateResult {
+/// alice adds carolyn: her client and her participant-list entry. With
+/// `code`, a refusal's reason to a #190 peer is checked too (decision
+/// mimid-1wgh.354), on hubs with the same `limits`.
+async fn add_carolyn(limits: FieldLimits, code: Option<&str>) -> UpdateResult {
     let dir = tempfile::tempdir().unwrap();
     // The groups have no base_room_policy: the operator allows open
     // rooms (bead mimid-jf20), which this test is not about.
@@ -115,19 +120,22 @@ async fn add_carolyn(limits: FieldLimits) -> UpdateResult {
         )
         .unwrap();
     let tree = group.ratchet_tree().unwrap();
-    let answer = hub
-        .update(
-            ROOM_ID,
-            &a(),
-            &commit_request(
-                &bundle.commit,
-                bundle.welcome.as_deref(),
-                &bundle.group_info,
-                &tree,
-            ),
-        )
-        .await
-        .unwrap();
+    let request = commit_request(
+        &bundle.commit,
+        bundle.welcome.as_deref(),
+        &bundle.group_info,
+        &tree,
+    );
+    let answer = hub.update(ROOM_ID, &a(), &request).await.unwrap();
+    if let Some(code) = code {
+        let open = async |store| {
+            refusal::reopen(store)
+                .await
+                .with_requirements(mimid_server::hub::HubRequirements::new(false, false))
+                .with_limits(limits)
+        };
+        refusal::assert_reason_with(&store, open, ROOM_ID, &a(), &request, code).await;
+    }
     close_hub(store, hub).await;
     response(&answer).0
 }
@@ -135,11 +143,14 @@ async fn add_carolyn(limits: FieldLimits) -> UpdateResult {
 #[tokio::test]
 async fn a_commit_writing_an_over_long_uri_is_refused() {
     assert!(matches!(
-        add_carolyn(FieldLimits::default()).await,
+        add_carolyn(FieldLimits::default(), None).await,
         UpdateResult::Success { .. }
     ));
     let logs = capture_logs();
-    assert!(matches!(add_carolyn(low()).await, UpdateResult::NotAllowed));
+    assert!(matches!(
+        add_carolyn(low(), Some("field-too-long")).await,
+        UpdateResult::NotAllowed
+    ));
     assert!(
         logs.contents()
             .lines()
