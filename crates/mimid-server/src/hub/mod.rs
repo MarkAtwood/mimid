@@ -64,6 +64,7 @@ mod key_material;
 mod keys;
 mod operator;
 pub mod policy;
+mod refusal;
 mod room;
 mod state;
 mod submit;
@@ -970,8 +971,10 @@ impl Hub {
     /// From a peer with a [`mimi_protocol::WireProfile`] other than
     /// protocol-07 ([`Hub::with_wire_profiles`]), the request and the
     /// response are in that profile's encoding; extensions the peer sends
-    /// are logged and otherwise ignored, and the response carries none
-    /// (decision mimid-1wgh.353).
+    /// are logged and otherwise ignored (decision mimid-1wgh.353), and a
+    /// refusal carries its reason as a
+    /// [`mimi_protocol::RefusalReason`] (decision mimid-1wgh.354). To a
+    /// protocol-07 peer the response is protocol-07's, unchanged.
     pub async fn update(
         &self,
         room_id: &str,
@@ -983,7 +986,7 @@ impl Hub {
 
         let profile = self.wire_profile(from);
         if profile == WireProfile::Draft07 {
-            return update::update(self, room_id, from, request).await;
+            return Ok(update::update(self, room_id, from, request).await?.0);
         }
         let (decoded, extensions) =
             UpdateRequest::decode(profile, request).map_err(HubError::InvalidRequest)?;
@@ -1002,11 +1005,18 @@ impl Hub {
             );
         }
         let plain = decoded.tls_serialize_detached().map_err(HubError::Encode)?;
-        let answer = update::update(self, room_id, from, &plain).await?;
+        let (answer, reason) = update::update(self, room_id, from, &plain).await?;
+        let extensions = match reason {
+            Some(reason) => mimi_protocol::RefusalReason::new(&reason.uri())
+                .map_err(|error| {
+                    HubError::Encode(mimi_mls::tls_codec::Error::EncodingError(error.to_string()))
+                })?
+                .to_dictionary()
+                .map_err(HubError::Encode)?,
+            None => mimi_mls::wire::AppDataDictionary::default(),
+        };
         UpdateRoomResponse::tls_deserialize_exact(&answer[..])
-            .and_then(|response| {
-                response.encode(profile, &mimi_mls::wire::AppDataDictionary::default())
-            })
+            .and_then(|response| response.encode(profile, &extensions))
             .map_err(HubError::Encode)
     }
 

@@ -1,0 +1,23 @@
+; UpdateRoomResponse (protocol-07 §5.3) under the #190 profile (PR #220,
+; update_response_extensions after errorDescription), notAllowed with one
+; component: refusal_reason 0xf024 (INVENTED, decision mimid-1wgh.354),
+; whose data is struct { IdentifierUri reason; } RefusalReason naming
+; tag:reviewcommit.com,2026:mimid:reason:wrong-group.
+02                                  ; responseCode = notAllowed(2)
+20                                  ; errorDescription: UTF8String, <V> length 32
+67 72 6f 75 70 5f 69 64 20 69 73 20 ; "group_id is "
+6e 6f 74 20 74 68 65 20 72 6f 6f 6d ; "not the room"
+27 73 20 67 72 6f 75 70             ; "'s group"
+36                                  ; update_response_extensions:
+                                    ;   component_data<V>, length 54
+f0 24                               ; component_id = 0xf024 refusal_reason
+33                                  ; data<V>, length 51
+32                                  ; RefusalReason.reason: IdentifierUri
+                                    ;   uri<V>, length 50
+74 61 67 3a                         ; "tag:"
+72 65 76 69 65 77 63 6f 6d 6d 69 74 ; "reviewcommit"
+2e 63 6f 6d 2c 32 30 32 36 3a       ; ".com,2026:"
+6d 69 6d 69 64 3a                   ; "mimid:"
+72 65 61 73 6f 6e 3a                ; "reason:"
+77 72 6f 6e 67 2d 67 72 6f 75 70    ; "wrong-group"
+                                    ; notAllowed: no arm

@@ -35,11 +35,19 @@
 //! decision. The sender puts it in the dictionary it passes to a
 //! message's `encode`; the receiver reads it with
 //! `received.dictionary().get(id)` and ignores the rest.
+//!
+//! The entries so far:
+//!
+//! | Constant | Field | Data |
+//! |---|---|---|
+//! | [`REFUSAL_REASON`] (0xF024) | `update_response_extensions` | [`RefusalReason`] (decision mimid-1wgh.354) |
 
 use std::io::Read;
 
 use mimi_mls::wire::AppDataDictionary;
 use tls_codec::{Deserialize, Serialize};
+
+use crate::{Error, IdentifierUri};
 
 /// The most bytes of `component_data` one extensions dictionary may carry
 /// (INVENTED, NOT FROM SPEC; decision mimid-1wgh.353). A received
@@ -50,6 +58,90 @@ pub const MAX_EXTENSIONS_LEN: usize = 4096;
 /// FROM SPEC; decision mimid-1wgh.353). A received dictionary over it is
 /// dropped; an outgoing one is refused.
 pub const MAX_EXTENSION_ENTRIES: usize = 32;
+
+/// `refusal_reason`, the `update_response_extensions` entry that names
+/// why a hub refused an update, carrying a [`RefusalReason`].
+///
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.354): a value in the
+/// private-use range 0x8000 to 0xFFFF of mls-extensions-11 §7.5, next
+/// after mimid's 0xF023; PR #220 defines the field but no entries.
+pub const REFUSAL_REASON: u16 = 0xf024;
+
+/// The most bytes a [`RefusalReason`]'s URI may have (INVENTED, NOT FROM
+/// SPEC; decision mimid-1wgh.354). A received one over it is ignored; one
+/// over it cannot be built.
+pub const MAX_REFUSAL_REASON_LEN: usize = 255;
+
+/// The data of a [`REFUSAL_REASON`] entry: a URI naming the condition
+/// that made a hub refuse an update, never text for people (decisions
+/// mimid-1wgh.55.2, mimid-1wgh.354).
+///
+/// ```text
+/// struct { IdentifierUri reason; } RefusalReason;
+/// ```
+///
+/// The URI is not empty, is an RFC 3986 `URI` and is at most
+/// [`MAX_REFUSAL_REASON_LEN`] bytes. A receiver that does not know it
+/// acts on the response code alone.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RefusalReason {
+    reason: IdentifierUri,
+}
+
+impl RefusalReason {
+    /// Wraps `uri` after checking it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidRefusalReason`] if `uri` is empty, not an RFC 3986
+    /// `URI`, or longer than [`MAX_REFUSAL_REASON_LEN`].
+    pub fn new(uri: &str) -> Result<Self, Error> {
+        if uri.is_empty() || uri.len() > MAX_REFUSAL_REASON_LEN {
+            return Err(Error::InvalidRefusalReason);
+        }
+        let reason = IdentifierUri::new(uri).map_err(|_| Error::InvalidRefusalReason)?;
+        Ok(Self { reason })
+    }
+
+    /// The URI, exactly as received or given.
+    pub fn as_str(&self) -> &str {
+        self.reason.as_str()
+    }
+
+    /// The `update_response_extensions` dictionary carrying this reason
+    /// alone.
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the entry cannot be encoded.
+    pub fn to_dictionary(&self) -> Result<AppDataDictionary, tls_codec::Error> {
+        let data = self.reason.tls_serialize_detached()?;
+        AppDataDictionary::new(&[(REFUSAL_REASON, &data)])
+    }
+
+    /// The reason in `dictionary`'s [`REFUSAL_REASON`] entry: `None` if
+    /// there is none, and an error if its data is not a
+    /// [`RefusalReason`]. A caller ignores a malformed entry rather than
+    /// the response that carries it (decision mimid-1wgh.354).
+    ///
+    /// # Errors
+    ///
+    /// A tls_codec error if the data does not decode as exactly one
+    /// `IdentifierUri`, or the URI is empty or over
+    /// [`MAX_REFUSAL_REASON_LEN`].
+    pub fn from_dictionary(
+        dictionary: &AppDataDictionary,
+    ) -> Option<Result<Self, tls_codec::Error>> {
+        let data = dictionary.get(REFUSAL_REASON)?;
+        Some(exact(data, |reader| {
+            // The entry is within MAX_EXTENSIONS_LEN, so the decode
+            // allocates no more than that before the length check.
+            let reason = IdentifierUri::tls_deserialize(reader)?;
+            Self::new(reason.as_str())
+                .map_err(|error| tls_codec::Error::DecodingError(error.to_string()))
+        }))
+    }
+}
 
 /// The encoding a peer speaks for the messages #190 extends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

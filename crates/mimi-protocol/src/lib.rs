@@ -236,7 +236,8 @@ pub use update::{
 pub use uri_template::{MAX_URL_LEN, UriTemplate};
 pub use utf8_string::Utf8String;
 pub use wire_profile::{
-    DroppedExtensions, MAX_EXTENSION_ENTRIES, MAX_EXTENSIONS_LEN, ReceivedExtensions, WireProfile,
+    DroppedExtensions, MAX_EXTENSION_ENTRIES, MAX_EXTENSIONS_LEN, MAX_REFUSAL_REASON_LEN,
+    REFUSAL_REASON, ReceivedExtensions, RefusalReason, WireProfile,
 };
 
 use tls_codec::{TlsDeserialize, TlsSerialize, TlsSize};
@@ -341,6 +342,11 @@ pub enum Error {
     /// (decision mimid-1wgh.36).
     #[error("IdentifierUri is not an RFC 3986 URI")]
     InvalidUri,
+    /// A [`RefusalReason`] was empty, not an RFC 3986 `URI`, or longer
+    /// than [`MAX_REFUSAL_REASON_LEN`] (INVENTED, NOT FROM SPEC; decision
+    /// mimid-1wgh.354).
+    #[error("not a refusal reason: a non-empty URI of at most {MAX_REFUSAL_REASON_LEN} bytes")]
+    InvalidRefusalReason,
     /// A [`UriTemplate`] was not an RFC 6570 level 1 template.
     #[error("not an RFC 6570 level 1 URI template (byte {index})")]
     InvalidUriTemplate {

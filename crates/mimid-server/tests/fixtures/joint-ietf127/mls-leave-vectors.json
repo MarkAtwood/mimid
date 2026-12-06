@@ -98,6 +98,7 @@
         "mimi://a.example/u/alice",
         "mimi://b.example/u/bob"
       ],
+      "reason_extensions190": "tag:reviewcommit.com,2026:mimid:reason:pending-proposals-omitted",
       "room": "mimi://a.example/r/one",
       "variant": "Commit"
     }

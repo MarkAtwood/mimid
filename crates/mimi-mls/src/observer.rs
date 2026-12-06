@@ -290,6 +290,13 @@ pub enum ObserverError {
     /// is unchanged.
     #[error("bytes follow the SafeAAD struct")]
     TrailingAad,
+    /// The GroupContext lists `safe_aad` and the message's
+    /// `authenticated_data` is not a canonical SafeAAD struct
+    /// (mls-extensions-11 §4.9; bug mimid-1wgh.33). Told apart from
+    /// [`ObserverError::Process`] so that a hub can say which (bead
+    /// mimid-1wgh.55.6). The group state is unchanged.
+    #[error("authenticated_data is not a SafeAAD")]
+    InvalidSafeAad(#[source] ErrorSource),
     /// The AppDataUpdate proposals for a component are invalid under
     /// mls-extensions-11 §4.7.
     #[error("invalid AppDataUpdate proposals for component {0:#06x}")]
@@ -568,8 +575,9 @@ impl Observer {
     /// [`ObserverError::Decode`] for malformed input,
     /// [`ObserverError::UnexpectedMessage`] for anything but a PublicMessage
     /// proposal or Commit (a PrivateMessage included),
-    /// [`ObserverError::Process`] if MLS validation fails or a required
-    /// SafeAAD is malformed,
+    /// [`ObserverError::Process`] if MLS validation fails,
+    /// [`ObserverError::InvalidSafeAad`] if a required SafeAAD is
+    /// malformed,
     /// [`ObserverError::TrailingAad`] if bytes follow the SafeAAD struct,
     /// [`ObserverError::InvalidAppDataUpdate`] or
     /// [`ObserverError::AppDataRejected`] for invalid AppDataUpdate
@@ -662,8 +670,9 @@ impl Observer {
     /// [`ObserverError::Decode`] for malformed input,
     /// [`ObserverError::UnexpectedMessage`] for anything but a PublicMessage
     /// proposal (a Commit included),
-    /// [`ObserverError::Process`] if MLS validation fails or a required
-    /// SafeAAD is malformed,
+    /// [`ObserverError::Process`] if MLS validation fails,
+    /// [`ObserverError::InvalidSafeAad`] if a required SafeAAD is
+    /// malformed,
     /// [`ObserverError::TrailingAad`] if bytes follow the SafeAAD struct,
     /// [`ObserverError::MissingSafeAadComponent`],
     /// [`ObserverError::MissingAppComponent`] or
@@ -886,7 +895,7 @@ impl Observer {
         // Bug mimid-1wgh.33: checked before OpenMLS parses the SafeAAD, as
         // in Member::process.
         if self.group.group_context().safe_aad_required() {
-            check_safe_aad(bytes).map_err(|e| ObserverError::Process(e.into()))?;
+            check_safe_aad(bytes).map_err(|e| ObserverError::InvalidSafeAad(e.into()))?;
         }
         let processed = self
             .group

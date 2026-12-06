@@ -93,6 +93,14 @@
 //! there: its description starts "the commit is not valid MLS" or "a
 //! proposal is not valid MLS", followed by the validation error.
 //!
+//! Each refusal also names a reason ([`super::refusal::Reason`]), which
+//! the log event carries as `code` and a peer on the #190 profile gets as
+//! a URI in `update_response_extensions`; a protocol-07 peer's response is
+//! unchanged (INVENTED, NOT FROM SPEC; decision mimid-1wgh.354). A room
+//! policy refusal names the rule, and a Commit or proposal whose
+//! `authenticated_data` is not a SafeAAD has its own reason, apart from
+//! other MLS failures.
+//!
 //! # Limitations
 //!
 //! - The `From` checks are consistency checks, not security (decision
@@ -144,6 +152,7 @@ use sha2::{Digest, Sha256};
 use super::policy::{
     self, AppDataOp, Commit, Committer, Origin, Proposal, ProposalKind, ProposalSender, RoomState,
 };
+use super::refusal::Reason;
 use super::room::{self, GROUP_INFO_MESSAGE_HEADER};
 use super::state::{identity_domain, member_domains, room_state};
 use super::{Hub, HubError, PendingAppData, Room, group_info, restore_room};
@@ -159,13 +168,15 @@ const WELCOME_MESSAGE_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x03];
 /// PROVISIONAL: "(suggested)", not IANA-assigned (bead mimid-1wgh.4.76.9).
 const APP_EPHEMERAL_PROPOSAL_TYPE: u16 = 0x0009;
 
-/// Runs [`Hub::update`].
+/// Runs [`Hub::update`]: the protocol-07 response, and the reason for a
+/// refusal (decision mimid-1wgh.354), which [`Hub::update`] sends to a
+/// peer on the #190 profile.
 pub(super) async fn update(
     hub: &Hub,
     room_id: &str,
     from: &Domain,
     request: &[u8],
-) -> Result<Vec<u8>, HubError> {
+) -> Result<(Vec<u8>, Option<Reason>), HubError> {
     let mut rooms = hub.rooms.lock().await;
     // A `&Room` must not live across an await: the Observer's MLS store is
     // not `Sync`. The room is looked up again after each await.
@@ -182,7 +193,7 @@ pub(super) async fn update(
     // Decision mimid-1wgh.6.50: retries are answered before any other check.
     if let Some(accepted_at) = hub.store.event_accepted_at(room_id, kind, &hash).await? {
         tracing::debug!(room_id, "update retry answered from the log");
-        return success(accepted_at);
+        return Ok((success(accepted_at)?, None));
     }
 
     let fixed_elsewhere = fixed_rooms_elsewhere(&rooms, room_id);
@@ -224,11 +235,15 @@ pub(super) async fn update(
     };
     let accepted = match staged {
         Ok(Outcome::Accept(accepted)) => *accepted,
-        Ok(Outcome::Respond { response, restore }) => {
+        Ok(Outcome::Respond {
+            response,
+            restore,
+            reason,
+        }) => {
             if restore {
                 restore_room(hub, &mut rooms, room_id).await?;
             }
-            return Ok(response);
+            return Ok((response, reason));
         }
         Err(error) => {
             restore_after_error(hub, &mut rooms, room_id).await;
@@ -326,7 +341,7 @@ pub(super) async fn update(
     // Boxed: this re-enters `update` for the child room, where the
     // proposal path takes no cascade of its own.
     Box::pin(propose_cascade(hub, room_id, cascade)).await;
-    success(accepted.accepted_at)
+    Ok((success(accepted.accepted_at)?, None))
 }
 
 /// The users a hosted room's participant list names, empty if the room is
@@ -524,8 +539,13 @@ async fn restore_after_error(
 /// The result of a staging step.
 enum Outcome {
     /// Answer with `response`; first rebuild the room if `restore` is set,
-    /// because the Observer holds changes that must not stay.
-    Respond { response: Vec<u8>, restore: bool },
+    /// because the Observer holds changes that must not stay. `reason` is
+    /// a refusal's (decision mimid-1wgh.354).
+    Respond {
+        response: Vec<u8>,
+        restore: bool,
+        reason: Option<Reason>,
+    },
     /// Write and answer `success`.
     Accept(Box<Accepted>),
 }
@@ -593,9 +613,15 @@ fn success(accepted_timestamp: u64) -> Result<Vec<u8>, HubError> {
 
 /// Logs why a request is refused and answers `notAllowed` (decision
 /// mimid-1wgh.6.55) with `reason` as its errorDescription (clean-room
-/// finding C5).
-fn refuse(room_id: &str, reason: &'static str, restore: bool) -> Result<Outcome, HubError> {
-    refuse_because(room_id, reason, reason.to_owned(), restore)
+/// finding C5) and `code` as the reason a peer on the #190 profile gets
+/// (decision mimid-1wgh.354).
+fn refuse(
+    room_id: &str,
+    reason: &'static str,
+    code: Reason,
+    restore: bool,
+) -> Result<Outcome, HubError> {
+    refuse_because(room_id, reason, code, reason.to_owned(), restore)
 }
 
 /// As [`refuse`], with `detail`, the error that made the check fail,
@@ -604,26 +630,29 @@ fn refuse(room_id: &str, reason: &'static str, restore: bool) -> Result<Outcome,
 fn refuse_with(
     room_id: &str,
     reason: &'static str,
+    code: Reason,
     detail: &(dyn std::error::Error + 'static),
     restore: bool,
 ) -> Result<Outcome, HubError> {
     let description = format!("{reason}: {}", crate::stream::error_chain(detail));
-    refuse_because(room_id, reason, description, restore)
+    refuse_because(room_id, reason, code, description, restore)
 }
 
 fn refuse_because(
     room_id: &str,
     reason: &'static str,
+    code: Reason,
     description: String,
     restore: bool,
 ) -> Result<Outcome, HubError> {
     crate::metrics::instruments()
         .update_refusals
         .add(1, &[opentelemetry::KeyValue::new("reason", reason)]);
-    tracing::debug!(room_id, reason, "update refused");
+    tracing::debug!(room_id, reason, code = code.name(), "update refused");
     Ok(Outcome::Respond {
         response: respond_with(UpdateResult::NotAllowed, description)?,
         restore,
+        reason: Some(code),
     })
 }
 
@@ -634,7 +663,12 @@ fn check_epoch(
     message: &MLSMessage,
 ) -> Option<Result<Outcome, HubError>> {
     if message.group_id() != Some(room.observer.group_id()) {
-        return Some(refuse(room_id, "group_id is not the room's group", false));
+        return Some(refuse(
+            room_id,
+            "group_id is not the room's group",
+            Reason::WrongGroup,
+            false,
+        ));
     }
     let current_epoch = room.observer.epoch();
     if message.epoch() != Some(current_epoch) {
@@ -643,6 +677,7 @@ fn check_epoch(
             respond(UpdateResult::WrongEpoch { current_epoch }).map(|response| Outcome::Respond {
                 response,
                 restore: false,
+                reason: None,
             }),
         );
     }
@@ -681,7 +716,12 @@ fn stage_commit(
                 error = &error as &dyn std::error::Error,
                 "room policy state unusable; commit refused"
             );
-            return refuse(room_id, "the room has no usable policy", false);
+            return refuse(
+                room_id,
+                "the room has no usable policy",
+                Reason::RoomPolicyUnusable,
+                false,
+            );
         }
     };
     let domains_before = member_domains(&room.observer);
@@ -693,7 +733,7 @@ fn stage_commit(
         components::apply_commit_op,
     ) {
         Ok(Observed::Commit(_)) => {}
-        Ok(_) => return refuse(room_id, "not a commit", true),
+        Ok(_) => return refuse(room_id, "not a commit", Reason::NotACommit, true),
         Err(error) => {
             tracing::debug!(
                 room_id,
@@ -702,12 +742,18 @@ fn stage_commit(
             );
             // docs/design/binary-live-stream.md §8.5: not valid MLS,
             // rather than refused by policy (clean-room finding C5).
-            return refuse_with(room_id, "the commit is not valid MLS", &error, false);
+            return refuse_with(
+                room_id,
+                "the commit is not valid MLS",
+                Reason::of_mls(&error),
+                &error,
+                false,
+            );
         }
     }
-    let refused = |room: &mut Room, reason| {
+    let refused = |room: &mut Room, reason, code| {
         room.observer.clear_pending_commit();
-        refuse(room_id, reason, false)
+        refuse(room_id, reason, code, false)
     };
     let detail = match room.observer.pending_commit_detail() {
         Ok(detail) => detail,
@@ -722,15 +768,20 @@ fn stage_commit(
         return refused(
             room,
             "external commits are refused while proposals are pending",
+            Reason::ExternalCommitWithPendingProposals,
         );
     }
     // Decision mimid-1wgh.6.9: checked before any write.
     if identity_domain(&detail.committer_identity).as_ref() != Some(from) {
-        return refused(room, "From domain is not the committer's domain");
+        return refused(
+            room,
+            "From domain is not the committer's domain",
+            Reason::FromDomainMismatch,
+        );
     }
     let summary = match commit_summary(&detail) {
         Ok(summary) => summary,
-        Err(reason) => return refused(room, reason),
+        Err((reason, code)) => return refused(room, reason, code),
     };
     // Bead mimid-1wgh.52.2: size limits on what the Commit writes.
     for proposal in &summary.proposals {
@@ -745,7 +796,11 @@ fn stage_commit(
                 error = &too_long as &dyn std::error::Error,
                 "commit refused: a field is over the size limit"
             );
-            return refused(room, "a field is over this hub's size limit");
+            return refused(
+                room,
+                "a field is over this hub's size limit",
+                Reason::FieldTooLong,
+            );
         }
     }
     let outcome = match policy::authorize_commit(&state, &summary) {
@@ -760,6 +815,7 @@ fn stage_commit(
             return refuse_with(
                 room_id,
                 "the commit is refused by room policy",
+                Reason::of_policy(&denied),
                 &denied,
                 false,
             );
@@ -780,6 +836,7 @@ fn stage_commit(
         return refused(
             room,
             "a fixed-membership room with these participants exists already",
+            Reason::FixedMembershipRoomExists,
         );
     }
     // room-policy-04 §5: a parent-dependent room's participants are a
@@ -797,7 +854,11 @@ fn stage_commit(
         )
     {
         let Some(parent) = parent else {
-            return refused(room, "a parent-dependent room's parent is not hosted here");
+            return refused(
+                room,
+                "a parent-dependent room's parent is not hosted here",
+                Reason::ParentRoomNotHosted,
+            );
         };
         if let Err(denied) = crate::hub::policy::parent_dependent_participants(
             &participant_set(&list),
@@ -811,6 +872,7 @@ fn stage_commit(
             return refused(
                 room,
                 "a parent-dependent room's participants are not a subset of its parent's",
+                Reason::NotInParent,
             );
         }
     }
@@ -836,7 +898,11 @@ fn stage_commit(
             }
         };
         if !franked_after {
-            return refused(room, "the commit stops requiring frank_aad");
+            return refused(
+                room,
+                "the commit stops requiring frank_aad",
+                Reason::FrankAadDropped,
+            );
         }
     }
     // Decision mimid-1wgh.6.5.
@@ -850,7 +916,11 @@ fn stage_commit(
         .iter()
         .all(|pending| included.contains(pending))
     {
-        return refused(room, "the commit does not include every pending proposal");
+        return refused(
+            room,
+            "the commit does not include every pending proposal",
+            Reason::PendingProposalsOmitted,
+        );
     }
     // Decision mimid-1wgh.6.11.
     let embeds_tree = match group_info_option {
@@ -861,7 +931,11 @@ fn stage_commit(
         ),
     };
     if embeds_tree {
-        return refused(room, "the GroupInfo embeds a ratchet_tree");
+        return refused(
+            room,
+            "the GroupInfo embeds a ratchet_tree",
+            Reason::GroupInfoEmbedsRatchetTree,
+        );
     }
     // Decision mimid-1wgh.6.10: Welcomes go to the domains of added users.
     let welcome_domains: BTreeSet<String> = detail
@@ -894,7 +968,13 @@ fn stage_commit(
                 error = &error as &dyn std::error::Error,
                 "GroupInfo does not match the merged commit"
             );
-            return refuse_with(room_id, "the GroupInfo is not valid", &error, true);
+            return refuse_with(
+                room_id,
+                "the GroupInfo is not valid",
+                Reason::GroupInfoInvalid,
+                &error,
+                true,
+            );
         }
     };
     let ratchet_tree = room.observer.ratchet_tree().map_err(HubError::Mls)?;
@@ -963,6 +1043,7 @@ fn stage_commit(
                 return refuse(
                     room_id,
                     "the ratchet tree cannot reach the new members",
+                    Reason::RatchetTreeUnreachable,
                     true,
                 );
             }
@@ -1038,7 +1119,12 @@ fn stage_proposals(
                 error = &error as &dyn std::error::Error,
                 "room policy state unusable; proposal refused"
             );
-            return refuse(room_id, "the room has no usable policy", false);
+            return refuse(
+                room_id,
+                "the room has no usable policy",
+                Reason::RoomPolicyUnusable,
+                false,
+            );
         }
     };
     let mut references = Vec::with_capacity(1 + more_proposals.len());
@@ -1058,17 +1144,30 @@ fn stage_proposals(
                     error = &error as &dyn std::error::Error,
                     "proposal failed MLS validation"
                 );
-                return refuse_with(room_id, "a proposal is not valid MLS", &error, stored);
+                return refuse_with(
+                    room_id,
+                    "a proposal is not valid MLS",
+                    Reason::of_mls(&error),
+                    &error,
+                    stored,
+                );
             }
         };
         let (sender, kind) = match (proposal_sender(&detail), proposal_kind(&detail.proposal)) {
             (Ok(sender), Ok(kind)) => (sender, kind),
-            (Err(reason), _) | (_, Err(reason)) => return refuse(room_id, reason, true),
+            (Err((reason, code)), _) | (_, Err((reason, code))) => {
+                return refuse(room_id, reason, code, true);
+            }
         };
         // Decisions mimid-1wgh.6.9, mimid-1wgh.6.56: the sender of
         // proposalOrCommit only; checked before any write.
         if index == 0 && sender_domain(hub, &state, &sender) != Some(from.clone()) {
-            return refuse(room_id, "From domain is not the proposer's domain", true);
+            return refuse(
+                room_id,
+                "From domain is not the proposer's domain",
+                Reason::FromDomainMismatch,
+                true,
+            );
         }
         if let Err(denied) = policy::authorize_proposal(&state, &kind, &sender) {
             tracing::debug!(
@@ -1080,6 +1179,7 @@ fn stage_proposals(
             return refuse_with(
                 room_id,
                 "a proposal is refused by room policy",
+                Reason::of_policy(&denied),
                 &denied,
                 true,
             );
@@ -1096,6 +1196,7 @@ fn stage_proposals(
                 return refuse(
                     room_id,
                     "an AppDataUpdate names a component the hub does not know",
+                    Reason::AppDataUpdateUnknownComponent,
                     true,
                 );
             }
@@ -1103,6 +1204,7 @@ fn stage_proposals(
                 return refuse(
                     room_id,
                     "an AppDataUpdate removes data the room does not have",
+                    Reason::AppDataUpdateRemoveAbsent,
                     true,
                 );
             }
@@ -1110,13 +1212,19 @@ fn stage_proposals(
                 return refuse(
                     room_id,
                     "an AppDataUpdate conflicts with a pending proposal",
+                    Reason::AppDataUpdateConflict,
                     true,
                 );
             }
             app_data.record(*component_id, remove);
         }
         let Some(reference) = detail.reference else {
-            return refuse(room_id, "a proposal has no ProposalRef", true);
+            return refuse(
+                room_id,
+                "a proposal has no ProposalRef",
+                Reason::ProposalRefMissing,
+                true,
+            );
         };
         references.push(reference);
     }
@@ -1176,14 +1284,23 @@ fn sender_domain(hub: &Hub, state: &RoomState, sender: &ProposalSender) -> Optio
     }
 }
 
+/// A refusal found while summarizing: the errorDescription and the
+/// reason (decision mimid-1wgh.354).
+type Refused = (&'static str, Reason);
+
 /// Summarizes a staged Commit for room policy.
-fn commit_summary(detail: &CommitDetail) -> Result<Commit, &'static str> {
+fn commit_summary(detail: &CommitDetail) -> Result<Commit, Refused> {
     let committer = match detail.committer {
         Sender::Member(leaf_index) => Committer::Member { leaf_index },
         Sender::NewMemberCommit => Committer::External {
             user: detail.committer_identity.clone(),
         },
-        _ => return Err("the commit has an unexpected sender"),
+        _ => {
+            return Err((
+                "the commit has an unexpected sender",
+                Reason::UnexpectedSender,
+            ));
+        }
     };
     let proposals = detail
         .proposals
@@ -1198,7 +1315,7 @@ fn commit_summary(detail: &CommitDetail) -> Result<Commit, &'static str> {
                 origin,
             })
         })
-        .collect::<Result<_, &'static str>>()?;
+        .collect::<Result<_, Refused>>()?;
     Ok(Commit {
         committer,
         path_identity_changed: detail
@@ -1219,7 +1336,7 @@ fn commit_summary(detail: &CommitDetail) -> Result<Commit, &'static str> {
 }
 
 /// The sender of a proposal sent on its own.
-fn proposal_sender(detail: &ProposalDetail) -> Result<ProposalSender, &'static str> {
+fn proposal_sender(detail: &ProposalDetail) -> Result<ProposalSender, Refused> {
     match detail.sender {
         Sender::Member(leaf_index) => Ok(ProposalSender::Member { leaf_index }),
         Sender::External(sender_index) => Ok(ProposalSender::External { sender_index }),
@@ -1228,14 +1345,20 @@ fn proposal_sender(detail: &ProposalDetail) -> Result<ProposalSender, &'static s
             MlsProposal::Add { identity, .. } => Ok(ProposalSender::NewMember {
                 user: identity.clone(),
             }),
-            _ => Err("a new-member proposal is not an Add"),
+            _ => Err((
+                "a new-member proposal is not an Add",
+                Reason::UnexpectedSender,
+            )),
         },
-        _ => Err("a proposal has an unexpected sender"),
+        _ => Err((
+            "a proposal has an unexpected sender",
+            Reason::UnexpectedSender,
+        )),
     }
 }
 
 /// What a proposal does, for room policy.
-fn proposal_kind(proposal: &MlsProposal) -> Result<ProposalKind, &'static str> {
+fn proposal_kind(proposal: &MlsProposal) -> Result<ProposalKind, Refused> {
     Ok(match proposal {
         MlsProposal::Add { identity, .. } => ProposalKind::Add {
             user: identity.clone(),
@@ -1266,6 +1389,11 @@ fn proposal_kind(proposal: &MlsProposal) -> Result<ProposalKind, &'static str> {
         MlsProposal::Custom(proposal_type) => ProposalKind::Other {
             proposal_type: *proposal_type,
         },
-        _ => return Err("a proposal has an unknown type"),
+        _ => {
+            return Err((
+                "a proposal has an unknown type",
+                Reason::UnknownProposalType,
+            ));
+        }
     })
 }
