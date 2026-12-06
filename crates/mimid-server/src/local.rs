@@ -914,6 +914,8 @@ async fn create_room(State(hub): State<Arc<Hub>>, body: Json<CreateRoom>) -> Res
                 | HubError::InvalidParticipantList(_)
                 | HubError::CreatorNotListed
                 | HubError::MemberNotListed { .. }
+                | HubError::InvalidRoomMetadata(_)
+                | HubError::RoomUriNotRoomId
                 | HubError::FieldTooLong(_) => (StatusCode::UNPROCESSABLE_ENTITY, "group-refused"),
                 _ => {
                     tracing::error!(

@@ -24,6 +24,18 @@ pub const ROOM_ID: &str = "mimi://a.example/r/one";
 /// [`ROOM_ID`] percent-encoded by hand (RFC 3986 §2.1; decision
 /// mimid-1wgh.5.18).
 pub const ROOM_ID_ENCODED: &str = "mimi%3A%2F%2Fa.example%2Fr%2Fone";
+/// protocol-07 §7.6 `RoomMetaData` naming [`ROOM_ID`] as its `room_uri`
+/// (decision mimid-1wgh.351) with every other field empty, encoded by
+/// hand: each field is a variable-length vector with a one-octet length
+/// (RFC 9420 §2.1.2).
+pub const ROOM_ID_METADATA: [u8; 28] = [
+    // room_uri<V>: 22 octets, "mimi://a.example/r/one".
+    0x16, b'm', b'i', b'm', b'i', b':', b'/', b'/', b'a', b'.', b'e', b'x', b'a', b'm', b'p', b'l',
+    b'e', b'/', b'r', b'/', b'o', b'n', b'e',
+    // room_name<V>, room_descriptions<V>, room_avatar<V>, room_subject<V>,
+    // room_mood<V>: empty.
+    0x00, 0x00, 0x00, 0x00, 0x00,
+];
 pub const ALICE: &[u8] = b"mimi://a.example/u/alice";
 pub const BOB: &[u8] = b"mimi://b.example/u/bob";
 /// The hub's BasicCredential identity, `mimi://<hub domain>` (decision
@@ -216,6 +228,8 @@ pub struct GroupSpec {
     /// The GroupContext's `required_wire_formats` (mls-extensions-11
     /// §7.1.3). Empty leaves the extension out.
     pub required_wire_formats: Vec<u16>,
+    /// The encoded `room_metadata` component (protocol-07 §7.6), if any.
+    pub room_metadata: Option<Vec<u8>>,
 }
 
 impl GroupSpec {
@@ -233,6 +247,7 @@ impl GroupSpec {
             // handshakes (semiprivatemessage-08 is bead mimid-1wgh.4.79).
             external_receivers: None,
             required_wire_formats: Vec::new(),
+            room_metadata: None,
         }
     }
 }
@@ -303,6 +318,13 @@ pub fn build_group(spec: &GroupSpec, group_id: &[u8]) -> BuiltGroup {
     }
     if let Some(data) = &spec.external_receivers {
         components.push((mimi_mls::wire::EXTERNAL_RECEIVERS_COMPONENT, data.clone()));
+    }
+    if let Some(data) = &spec.room_metadata {
+        let at = components
+            .iter()
+            .position(|(id, _)| *id > component_id::ROOM_METADATA)
+            .unwrap_or(components.len());
+        components.insert(at, (component_id::ROOM_METADATA, data.clone()));
     }
     let mut group = Member::create_requiring(
         &alice,

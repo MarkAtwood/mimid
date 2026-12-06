@@ -37,10 +37,6 @@ use sqlx::SqlitePool;
 const T: u64 = 1_800_000_000_000;
 /// How far the clock steps back: one minute, as an NTP step might.
 const STEP_BACK: u64 = 60_000;
-/// protocol-07 §7.6 RoomMetaData with all six fields empty (room_uri,
-/// room_name, room_descriptions, room_avatar, room_subject, room_mood),
-/// each a zero length of one byte.
-const EMPTY_ROOM_METADATA: [u8; 6] = [0x00; 6];
 /// A second room on the same hub.
 const OTHER_ROOM: &str = "mimi://a.example/r/two";
 
@@ -248,7 +244,7 @@ async fn commits_and_proposals_share_the_room_floor() {
     };
     let first = room
         .alice_group
-        .propose_app_data_update(&room.alice, &rename(&EMPTY_ROOM_METADATA))
+        .propose_app_data_update(&room.alice, &rename(&ROOM_ID_METADATA))
         .unwrap();
     let request = update::proposal_request(&first, &[]);
     let proposals = success(&hub.update(ROOM_ID, &from(DOMAIN), &request).await.unwrap());

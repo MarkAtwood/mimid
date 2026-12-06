@@ -90,12 +90,12 @@
 //!   - Join codes are not supported: `canUseJoinCode` never authorizes
 //!     anything, and a GroupInfo request with a joining code is refused
 //!     (decision mimid-1wgh.6.13).
-//!   - A non-empty `room_uri` in `room_metadata` cannot be changed by
-//!     anyone, in any room: room-policy-04 §8.2 gives it no capability
-//!     (decision mimid-1wgh.64). Where it is empty or the room has no
-//!     `room_metadata`, any participant may set it, but only to the
-//!     room's ID, compared byte for byte without normalization (bead
-//!     mimid-bjt5; wg question mimi-protocol#225). AppDataUpdates to the
+//!   - `room_uri` in `room_metadata` must be the room's ID, compared
+//!     after RFC 3986 §6.2.2 normalization, in the `room_metadata` a room
+//!     is created with and in every update; anything else, empty
+//!     included, is refused, so `room_metadata` cannot be removed. This
+//!     goes beyond protocol-07 §7.6 as written (decision mimid-1wgh.351;
+//!     wg question mimi-protocol#225). AppDataUpdates to the
 //!     room-policy §6 and §7
 //!     components are refused as unknown to the hub (decision
 //!     mimid-1wgh.6.53).
