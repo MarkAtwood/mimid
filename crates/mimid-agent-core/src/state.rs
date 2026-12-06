@@ -20,7 +20,9 @@
 //! (`Agent::receive`, `Agent::join`).
 //!
 //! A new directory gets a new database and identity. An existing directory
-//! or file that group or others can reach is refused, and so is a
+//! or file that others can reach is refused unless the caller allows it,
+//! and one its group can reach is opened with a warning
+//! ([`crate::file_mode`]); so is a
 //! database of another schema version (nothing is converted), and a
 //! directory holding the files of a layout before this one
 //! (`state.json`, `mls.sqlite`, `chat.sqlite`, or the database under its
@@ -38,6 +40,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::AgentError;
+use crate::file_mode::WorldAccess;
 use crate::journal::Journaled;
 use crate::provider::MAX_SENT;
 
@@ -77,9 +80,6 @@ CREATE TABLE IF NOT EXISTS schema_version (part TEXT PRIMARY KEY NOT NULL,
 CREATE TABLE agent_state (user TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
 CREATE TABLE journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT NOT NULL);
 ";
-
-/// Permission bits a state directory or file must not have.
-const FORBIDDEN_MODE_BITS: u32 = 0o077;
 
 /// Where a room stands for this user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -465,23 +465,33 @@ impl State {
 pub(crate) struct StateDir {
     dir: PathBuf,
     path: PathBuf,
+    world_access: WorldAccess,
     lock: std::sync::Arc<crate::StateLock>,
 }
 
 impl StateDir {
+    /// As [`StateDir::open_with_access`], refusing world access.
+    #[cfg(test)]
+    pub fn open(dir: &Path) -> Result<Self, AgentError> {
+        Self::open_with_access(dir, WorldAccess::Refuse)
+    }
+
     /// Opens (creating with mode 0700) `dir` and takes its lock, before
-    /// anything opens the database.
+    /// anything opens the database. The directory, the lock and the
+    /// database are held to [`crate::file_mode::check`] under
+    /// `world_access`.
     ///
     /// # Errors
     ///
     /// [`AgentError::Locked`] if another agent holds the lock, and
     /// [`AgentError::State`] if the directory cannot be used.
-    pub fn open(dir: &Path) -> Result<Self, AgentError> {
-        private_dir(dir)?;
-        let lock = crate::StateLock::acquire(dir)?;
+    pub fn open_with_access(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
+        private_dir(dir, world_access)?;
+        let lock = crate::StateLock::acquire_with_access(dir, world_access)?;
         Ok(Self {
             dir: dir.to_path_buf(),
             path: dir.join(DATABASE_FILE),
+            world_access,
             lock: std::sync::Arc::new(lock),
         })
     }
@@ -648,7 +658,7 @@ impl StateDir {
         if !self.path.exists() {
             return Ok(None);
         }
-        private_file(&self.path)?;
+        private_file(&self.path, self.world_access)?;
         let connection = Connection::open_with_flags(
             &self.path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -705,7 +715,7 @@ impl StateDir {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(state_io(&self.path, "create", error)),
         }
-        private_file(&self.path)?;
+        private_file(&self.path, self.world_access)?;
         let connection =
             Connection::open(&self.path).map_err(|e| self.database_error("opening", e))?;
         // Configured before the store's migrations run, not after. An
@@ -880,19 +890,20 @@ fn state_io(path: &Path, what: &str, source: std::io::Error) -> AgentError {
     }
 }
 
-/// Creates `dir` (and missing parents) with mode 0700, and refuses an
-/// existing one its group or others can access.
-fn private_dir(dir: &Path) -> Result<(), AgentError> {
+/// Creates `dir` (and missing parents) with mode 0700, and holds an
+/// existing one to [`crate::file_mode::check`].
+fn private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .map_err(|e| state_io(dir, "create", e))?;
-    check_mode(dir)
+    check_mode(dir, world_access)
 }
 
-/// Refuses a file its group or others can access.
-fn private_file(path: &Path) -> Result<(), AgentError> {
+/// Refuses anything but a regular file, and holds it to
+/// [`crate::file_mode::check`].
+fn private_file(path: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     // `O_CREAT|O_EXCL` fails with EEXIST on a directory too, so its
     // caller's AlreadyExists arm does not show that a file is there, and
     // the mode check would report a directory's mode (bead mimid-8se8).
@@ -904,26 +915,15 @@ fn private_file(path: &Path) -> Result<(), AgentError> {
             source: None,
         });
     }
-    check_mode(path)
+    check_mode(path, world_access)
 }
 
-fn check_mode(path: &Path) -> Result<(), AgentError> {
+fn check_mode(path: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     let mode = std::fs::metadata(path)
         .map_err(|e| state_io(path, "inspect", e))?
         .permissions()
         .mode();
-    if mode & FORBIDDEN_MODE_BITS == 0 {
-        Ok(())
-    } else {
-        Err(AgentError::State {
-            path: path.to_path_buf(),
-            detail: format!(
-                "has mode {:#o}; it must not be accessible to group or others",
-                mode & 0o777
-            ),
-            source: None,
-        })
-    }
+    crate::file_mode::check(path, mode, world_access).map_err(AgentError::from)
 }
 
 /// The `agent_state` row with `room` marked out of sync at `epoch` for
@@ -1531,9 +1531,90 @@ mod tests {
         let path = dir.path().join("s");
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(
-            StateDir::open(&path),
-            Err(AgentError::State { .. })
-        ));
+        let refused = StateDir::open(&path).err().unwrap();
+        assert!(
+            matches!(&refused, AgentError::State { path: p, detail, .. }
+                if *p == path
+                    && detail.contains("0o755")
+                    && detail.contains(&format!("chmod o-rwx {}", path.display()))
+                    && detail.contains("allow_world_access_to_state = true")),
+            "{refused:?}"
+        );
+    }
+
+    /// Bead mimid-ed63: a state directory and database restored under a
+    /// umask of 002, so their group can reach them, open with a warning
+    /// for each; before, the agent refused to start.
+    #[test]
+    fn a_group_readable_directory_and_database_open_with_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        {
+            let state_dir = StateDir::open(&path).unwrap();
+            state_dir
+                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .unwrap();
+        }
+        let database = path.join(DATABASE_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o770)).unwrap();
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let captured = mimid_telemetry::logging::testing::lines(|| {
+            let state_dir = StateDir::open(&path).unwrap();
+            state_dir
+                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .unwrap();
+        });
+        let warned: Vec<_> = captured
+            .iter()
+            .filter(|line| line["event"] == "agent_state_group_access")
+            .map(|line| {
+                (
+                    line["fields"]["path"].clone(),
+                    line["fields"]["mode"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            warned,
+            [
+                (path.display().to_string().into(), "0o770".into()),
+                (database.display().to_string().into(), "0o660".into()),
+            ],
+            "{captured:?}"
+        );
+    }
+
+    /// Bead mimid-ed63: the user who means it opens a world-readable state
+    /// directory and database.
+    #[test]
+    fn the_override_opens_a_world_readable_directory_and_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        {
+            let state_dir = StateDir::open(&path).unwrap();
+            state_dir
+                .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+                .unwrap();
+        }
+        let database = path.join(DATABASE_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let state_dir = StateDir::open_with_access(&path, WorldAccess::Allow).unwrap();
+        state_dir
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .unwrap();
+        drop(state_dir);
+        // Without it the database is refused too, with its own path.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let refused = StateDir::open(&path)
+            .unwrap()
+            .load_or_create("mimi://a.example/u/bob", &crate::DidWebvhConfig::default())
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&refused, AgentError::State { path: p, detail, .. }
+                if *p == database && detail.contains("0o644")),
+            "{refused:?}"
+        );
     }
 }

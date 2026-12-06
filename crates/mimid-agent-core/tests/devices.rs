@@ -24,6 +24,7 @@ async fn device(server: &Server, user: &'static str, dir: &std::path::Path, name
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()

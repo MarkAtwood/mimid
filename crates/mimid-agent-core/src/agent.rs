@@ -146,6 +146,9 @@ pub struct AgentConfig {
     /// optional log file from the user's controller that switches this
     /// device to a `did_webvh` credential (bead mimid-1wgh.4.81.18).
     pub did_webvh: DidWebvhConfig,
+    /// Whether a state directory or file that anyone on the machine can
+    /// reach is opened ([`crate::file_mode`]); refused by default.
+    pub world_access: crate::WorldAccess,
 }
 
 /// How [`Agent::host_room`] makes a room.
@@ -1153,7 +1156,7 @@ impl Agent {
                 config.user_uri
             )));
         }
-        let dir = StateDir::open(&config.state_dir)?;
+        let dir = StateDir::open_with_access(&config.state_dir, config.world_access)?;
         let provider = match Provider::open(&config.server_url, &config.token).await {
             Ok(provider) => provider,
             // Bead mimid-7n7n.18 (Mark, 2026-12-02; decision

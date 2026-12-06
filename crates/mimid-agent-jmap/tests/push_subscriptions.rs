@@ -110,6 +110,7 @@ impl Client {
             state_dir: state_dir.clone(),
             full_tree_hubs: Vec::new(),
             did_webvh: Default::default(),
+            world_access: Default::default(),
         })
         .await
         .unwrap();

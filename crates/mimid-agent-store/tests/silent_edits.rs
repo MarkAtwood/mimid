@@ -121,6 +121,7 @@ async fn device(server: &Server, user: &'static str, dir: &Path, name: &str) -> 
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()
@@ -186,6 +187,7 @@ async fn edits_go_silent_as_the_store_says() {
         state_dir: dir.path().join("bob"),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();

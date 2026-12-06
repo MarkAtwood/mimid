@@ -23,6 +23,7 @@ pub fn danger(
     mimid_agent_store::edit::edit(
         &config.state_dir,
         &config.state_dir.join(crate::daemon::BLOBS_DIR),
+        config.world_access(),
         args,
         out,
     )

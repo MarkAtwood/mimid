@@ -54,7 +54,8 @@
 //!
 //! # State
 //!
-//! The state directory (mode 0700) holds one SQLite database,
+//! The state directory (created mode 0700; an existing one is held to
+//! [`file_mode::check`], as its files are) holds one SQLite database,
 //! `mimid.sqlite` ([`DATABASE_FILE`], mode 0600): OpenMLS's store with the
 //! identity's private keys and the groups, the agent's state (rooms,
 //! pending invites, held messages, the stream's Message position, the digests of
@@ -212,6 +213,7 @@ pub mod binding;
 pub mod call_signal;
 pub mod didwebvh;
 mod error;
+pub mod file_mode;
 pub mod fingerprint;
 pub mod frank;
 pub mod groups;
@@ -243,6 +245,7 @@ pub use binding::SenderBinding;
 pub use call_signal::{CallSignal, SignalKind};
 pub use didwebvh::{DidWebvhConfig, RoomClient};
 pub use error::{AgentError, RequestOutcome, Source};
+pub use file_mode::WorldAccess;
 pub use journal::Receipt;
 pub use lock::{LOCK_FILE, StateLock};
 pub use media::MediaSecret;

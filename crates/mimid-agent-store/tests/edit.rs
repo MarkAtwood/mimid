@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use mimid_agent_core::StateLock;
+use mimid_agent_core::{StateLock, WorldAccess};
 use mimid_agent_store::State;
 use mimid_agent_store::db::Database;
 use mimid_agent_store::edit::{EditError, edit, invariants};
@@ -31,7 +31,14 @@ fn agent(dir: &Path) -> PathBuf {
 fn ran(state: &Path, words: &[&str]) -> Vec<String> {
     let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
     let mut out = Vec::new();
-    edit(state, &state.join("blobs"), &words, &mut out).unwrap();
+    edit(
+        state,
+        &state.join("blobs"),
+        WorldAccess::Refuse,
+        &words,
+        &mut out,
+    )
+    .unwrap();
     String::from_utf8(out)
         .unwrap()
         .lines()
@@ -43,7 +50,14 @@ fn ran(state: &Path, words: &[&str]) -> Vec<String> {
 fn refused(state: &Path, words: &[&str]) -> EditError {
     let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
     let mut out = Vec::new();
-    let error = edit(state, &state.join("blobs"), &words, &mut out).expect_err("refused");
+    let error = edit(
+        state,
+        &state.join("blobs"),
+        WorldAccess::Refuse,
+        &words,
+        &mut out,
+    )
+    .expect_err("refused");
     assert!(out.is_empty(), "and wrote nothing: {out:?}");
     error
 }

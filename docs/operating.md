@@ -81,6 +81,7 @@ Value forms used below:
 | `listen` | socket address | required | Where the listener binds: the MIMI protocol routes and the live stream users' agents connect to. It speaks plain HTTP, or HTTPS with `[tls]`. |
 | `base_url` | base URL | required | The public URL other providers and agents use to reach this server. The directory document at `/.well-known/mimi-protocol-directory` and the URLs of uploaded attachments are built from it. Peers sign requests to this URL, so it must be the URL they actually use. |
 | `database` | path | required | The SQLite database file. It is created if missing. See [Files](#files). |
+| `allow_world_access_to_state` | boolean | `false` | Start with a database file that every user of the host can reach. Without it such a file is refused. See [Files](#files). |
 | `max_key_packages` | integer, 0 or more | `97` | The most KeyPackages the server stores per account, stated to agents in the live stream's `ProviderHello` as `maxKeyPackages`. |
 | `reuse_last_resort_key_packages` | boolean | `false` | `false` hands out a client's last-resort KeyPackage once, as protocol-07 §5.2 requires; the client is then reported as out of key material until it publishes more. `true` hands it out, and keeps it, in every keyMaterial answer in which the client has no other usable KeyPackage, as mls-extensions-11 §6.4 allows and draft-atwood-jmap-chat-mimi-00 permits. |
 | `local_listen` | socket address | none | The address of the local control listener, which `mimid admin` talks to. It must be a loopback address, or `mimid` refuses to start. Without it there is no local control listener and `mimid admin` does not work. |
@@ -477,7 +478,7 @@ The local control listener also has `POST /local/v1/rooms`, a room creation rout
 
 ## Files
 
-- **The database** (`database`). `mimid` creates it with mode 0600 and refuses to open an existing file that its group or others can read, write or execute. SQLite's `-wal` and `-shm` files next to it get the same mode. It holds, unencrypted:
+- **The database** (`database`). `mimid` creates it with mode 0600. An existing file that others can read, write or execute (any of the mode bits 0o007) is refused, with the path, its mode and the command that fixes it, `chmod o-rwx <path>`; set `allow_world_access_to_state = true` to start anyway. One that only its group can reach (0o070), as a container volume owned by `root:<group>` or a umask of 002 leaves it, is opened with a warning, `store_database_group_access`. SQLite's `-wal` and `-shm` files next to it get the same mode. It holds, unencrypted:
   - the hub's signing and franking keys;
   - this server's request-signing key;
   - accounts (bearer tokens are not stored in clear);

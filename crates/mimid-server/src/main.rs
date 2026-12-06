@@ -63,8 +63,10 @@
 //! - On shutdown the fanout worker is abandoned mid-request; the row is
 //!   sent again on the next start.
 //! - The hub's signing and franking keys are stored unencrypted in the
-//!   database file. It is created mode 0600, and the store refuses to open
-//!   one that grants its group or others any access (mode bits 0o077).
+//!   database file. It is created mode 0600; the store refuses to open one
+//!   that grants others any access (mode bits 0o007) unless
+//!   `allow_world_access_to_state` is set, and warns about one its group
+//!   can access (0o070).
 
 #![forbid(unsafe_code)]
 
@@ -186,7 +188,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let store = Store::open(&config.database, &config.domain)
+    let world_access = if config.allow_world_access_to_state {
+        mimid_server::store::WorldAccess::Allow
+    } else {
+        mimid_server::store::WorldAccess::Refuse
+    };
+    let store = Store::open_with_access(&config.database, &config.domain, world_access)
         .await
         .with_context(|| format!("opening database {}", config.database.display()))?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

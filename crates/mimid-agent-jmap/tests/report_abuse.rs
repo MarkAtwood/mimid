@@ -233,6 +233,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()

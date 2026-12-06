@@ -128,6 +128,7 @@ async fn device(server: &Server, dir: &Path, name: &str) -> Agent {
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();
@@ -350,6 +351,7 @@ async fn did_webvh_a_basic_leaf_in_the_self_room_changes_nothing_and_is_reported
         state_dir: dir.join("a"),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();

@@ -52,6 +52,7 @@ async fn device_on(server: &Server, user: &'static str, dir: &Path, name: &str) 
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: DidWebvhConfig::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()

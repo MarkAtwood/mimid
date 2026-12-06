@@ -217,6 +217,7 @@ async fn agent(server: &Server, user: &'static str, dir: &Path) -> Agent {
         state_dir: dir.join(user.rsplit('/').next().unwrap()),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()
@@ -632,6 +633,7 @@ async fn bad_input_is_refused_before_any_request() {
             state_dir: dir.path().join("x"),
             full_tree_hubs: Vec::new(),
             did_webvh: Default::default(),
+            world_access: Default::default(),
         })
         .await,
         Err(AgentError::Invalid(_))
@@ -645,6 +647,7 @@ async fn bad_input_is_refused_before_any_request() {
             state_dir: dir.path().join("y"),
             full_tree_hubs: Vec::new(),
             did_webvh: Default::default(),
+            world_access: Default::default(),
         })
         .await,
         Err(AgentError::Method { kind, .. }) if kind == "unauthorized"
@@ -710,6 +713,7 @@ async fn full_tree_hubs_get_the_next_epochs_tree_with_each_commit() {
         // Upper case: the domain is compared without regard to case.
         full_tree_hubs: vec!["A.Example".to_owned()],
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();

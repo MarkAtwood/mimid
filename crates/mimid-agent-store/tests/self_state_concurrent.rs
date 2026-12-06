@@ -135,6 +135,7 @@ async fn device(server: &Server, dir: &Path, name: &str) -> Store {
         state_dir: dir.join(name),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap();

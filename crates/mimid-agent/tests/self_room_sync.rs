@@ -69,6 +69,7 @@ async fn bob_agent(server: &Server, dir: &Path) -> Agent {
         state_dir: dir.join("bob"),
         full_tree_hubs: Vec::new(),
         did_webvh: Default::default(),
+        world_access: Default::default(),
     })
     .await
     .unwrap()
