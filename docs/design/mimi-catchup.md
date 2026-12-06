@@ -245,7 +245,12 @@ parameter it does not understand. A bare sequence is the same bytes as
 before, and a later chain entry rides as a parameter (say
 `;chain=:...:`) that a parser knowing only the sequence skips.
 draft-atwood-mimi-catchup says so; mimid reads it in
-`mimid_server::fanout_sequence` and still writes a bare Integer.
+`mimid_server::fanout_sequence` and still writes a bare Integer. A
+field that fails to parse is ignored, the same as an absent one (one of
+RFC 9651 §4.2's two choices, which the draft now names; decision
+mimid-1wgh.37.104.19, Mark 2026-12-06): the delivery is taken with no
+position to compare, not refused, and mimid logs it as a rate-limited
+WARN, `fanout_sequence_ignored`.
 
 ### 7.2 What still has no answer
 

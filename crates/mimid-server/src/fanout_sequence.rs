@@ -16,13 +16,13 @@
 //! The writer is `u64::to_string` in [`crate::peer`]: a bare Integer,
 //! the same bytes the header carried before it was a Structured Field.
 //!
+//! Of RFC 9651 §4.2's two choices for a field that fails to parse, the
+//! draft takes the first: it is ignored, the same as an absent field
+//! (decision mimid-1wgh.37.104.19). The caller in [`crate::http`] does
+//! so, and logs the failure as a rate-limited WARN.
+//!
 //! # Limitations
 //!
-//! - RFC 9651 §4.2 lets a receiver whose field fails to parse either
-//!   ignore the field or treat the message as malformed, and the draft
-//!   does not choose (decision bead mimid-1wgh.37.104.19, Mark's to
-//!   answer). The caller in [`crate::http`] ignores it, which is what an
-//!   unreadable value meant before.
 //! - A field value longer than [`MAX_FIELD_VALUE_LEN`] fails without
 //!   being read, as does any parameter past the minimums RFC 9651 §3
 //!   requires a parser to support ([`MAX_PARAMETERS`], [`MAX_KEY_LEN`],

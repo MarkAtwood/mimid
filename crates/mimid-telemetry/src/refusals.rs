@@ -2,7 +2,7 @@
 //! mimid-sami): a counter for every one, and a line for the first of
 //! each kind in a window.
 //!
-//! Ten events fire once per item on a path whose volume someone else
+//! Eleven events fire once per item on a path whose volume someone else
 //! decides. A peer that refuses every delivery, a sender that submits
 //! ten thousand messages whose expiry has passed, or a client that sends
 //! REHASH in a loop against a configuration file that does not parse,
@@ -98,11 +98,16 @@ pub enum Refusal {
     /// entry, once per verification (`didwebvh::cache`; bead
     /// mimid-1wgh.4.81.40). A peer decides how many.
     DidWebvhLogRewritten,
+    /// mimid-server: a `mimi-fanout-sequence` header that fails to parse,
+    /// ignored as if absent, once per delivery (`http`;
+    /// draft-atwood-mimi-catchup; decision mimid-1wgh.37.104.19). The
+    /// peer hub decides how many.
+    FanoutSequenceIgnored,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::AgentMessageDiscarded,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
@@ -113,6 +118,7 @@ impl Refusal {
         Self::AgentConfigReloadRefused,
         Self::IrcConfigReloadRefused,
         Self::DidWebvhLogRewritten,
+        Self::FanoutSequenceIgnored,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -130,6 +136,7 @@ impl Refusal {
             Self::AgentConfigReloadRefused => "agent_config_reload_refused",
             Self::IrcConfigReloadRefused => "irc_config_reload_refused",
             Self::DidWebvhLogRewritten => "did_webvh_log_rewritten",
+            Self::FanoutSequenceIgnored => "fanout_sequence_ignored",
         }
     }
 
