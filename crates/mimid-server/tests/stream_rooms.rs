@@ -363,30 +363,6 @@ async fn a_room_without_metadata_is_created() {
     assert_eq!(f.room_name(&room_id).await, "");
 }
 
-/// Decision mimid-1wgh.351: the room metadata's room_uri is compared
-/// with roomId after RFC 3986 §6.2.2 normalization, so one differing
-/// only in scheme and host case is the room's ID.
-#[tokio::test]
-async fn room_metadata_naming_the_room_after_normalization_is_created() {
-    let f = fixture().await;
-    let alice = f.alice(true).await;
-    let mut live = f.live().await;
-    let (group_info, tree, room_id) = group(
-        &f.hub,
-        &alice,
-        Spec {
-            room_id: Some("mimi://a.example/r/bbbbbbbbbbbbbbbbbbbbbbbbba"),
-            metadata_room_uri: Some("MIMI://A.Example/r/bbbbbbbbbbbbbbbbbbbbbbbbba"),
-            ..Spec::default()
-        },
-    );
-    let created = f.create(&mut live, &group_info, &tree, &room_id).await;
-    assert!(
-        matches!(created, Ok(AckResult::CreateRoom { .. })),
-        "{created:?}"
-    );
-}
-
 #[tokio::test]
 async fn groups_that_break_a_rule_are_refused() {
     let f = fixture().await;
@@ -439,6 +415,24 @@ async fn groups_that_break_a_rule_are_refused() {
             Spec {
                 room_id: Some("mimi://a.example/r/aaaaaaaaaaaaaaaaaaaaaaaaaa"),
                 metadata_room_uri: Some("mimi://a.example/r/AAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 5: room metadata naming the room in another scheme and host case",
+            &bound,
+            Spec {
+                room_id: Some("mimi://a.example/r/bbbbbbbbbbbbbbbbbbbbbbbbba"),
+                metadata_room_uri: Some("MIMI://A.Example/r/bbbbbbbbbbbbbbbbbbbbbbbbba"),
+                ..Spec::default()
+            },
+        ),
+        (
+            "rule 5: room metadata naming the room with an encoded unreserved octet",
+            &bound,
+            Spec {
+                room_id: Some("mimi://a.example/r/bbbbbbbbbbbbbbbbbbbbbbbbba"),
+                metadata_room_uri: Some("mimi://a.example/r/%62bbbbbbbbbbbbbbbbbbbbbbbba"),
                 ..Spec::default()
             },
         ),
@@ -499,7 +493,9 @@ fn app_components_without_room_metadata() -> Vec<u8> {
 fn expected_reason(why: &str) -> &'static str {
     match why {
         "rule 5: room metadata naming another room"
-        | "rule 5: room metadata naming the room in another path case" => {
+        | "rule 5: room metadata naming the room in another path case"
+        | "rule 5: room metadata naming the room in another scheme and host case"
+        | "rule 5: room metadata naming the room with an encoded unreserved octet" => {
             "room_uri is not the room's ID"
         }
         "rule 2: the leaf's key is not bound to the account" => "not bound to this account",

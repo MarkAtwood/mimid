@@ -747,8 +747,8 @@ impl Hub {
     /// participant list lists `creator` and every member's credential
     /// identity, and the group must carry a valid `base_room_policy`
     /// (decision mimid-1wgh.6.57). A `room_metadata`, which is optional,
-    /// must decode and name `room_id` as its `room_uri` (decision
-    /// mimid-1wgh.351). The GroupInfo must not carry a ratchet_tree
+    /// must decode and name `room_id`, byte for byte, as its `room_uri`
+    /// (decision mimid-1wgh.351 as amended). The GroupInfo must not carry a ratchet_tree
     /// extension (decision mimid-1wgh.6.11).
     ///
     /// The bytes are stored as received.
@@ -1489,7 +1489,7 @@ pub enum HubError {
     #[error("malformed room_metadata component")]
     InvalidRoomMetadata(#[source] components::ComponentError),
     /// The `room_metadata` component's `room_uri` is not the room's ID
-    /// (decision mimid-1wgh.351).
+    /// byte for byte (decision mimid-1wgh.351 as amended).
     #[error("the room_metadata room_uri is not the room's ID")]
     RoomUriNotRoomId,
     /// A parent-dependent room names a `parent_room` this hub does not

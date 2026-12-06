@@ -288,9 +288,9 @@ pub(super) fn check_group(
 
 /// Checks the first `RoomMetaData` of a group this hub is about to host
 /// as `room_id`: where the group has `room_metadata` (it is optional), it
-/// decodes and its `room_uri` is the room's ID, compared as every
-/// `room_metadata` update's is (protocol-07 §2.1, §7.6; decision
-/// mimid-1wgh.351).
+/// decodes and its `room_uri` is the room's ID byte for byte, as every
+/// `room_metadata` update's must be (protocol-07 §2.1, §7.6; decision
+/// mimid-1wgh.351 as amended).
 pub(super) fn check_room_metadata(observer: &Observer, room_id: &str) -> Result<(), HubError> {
     let Some(data) = observer.component(component_id::ROOM_METADATA) else {
         return Ok(());

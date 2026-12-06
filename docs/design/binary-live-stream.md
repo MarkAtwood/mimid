@@ -1151,8 +1151,8 @@ of the following hold:
    encoding (RFC 4648 §6) of 16 octets, and no room this provider hosts
    has that room ID. If the group carries room metadata
    (draft-ietf-mimi-protocol-07 §7.6), its `room_uri` is `room`,
-   compared after RFC 3986 §6.2.2 normalization; so is the `room_uri`
-   of every later `room_metadata` update (decision mimid-1wgh.351).
+   byte for byte without normalization; so is the `room_uri` of every
+   later `room_metadata` update (decision mimid-1wgh.351 as amended).
 6. The group ID is 16 octets and no room this provider hosts uses it.
 7. A `franking_agent` component (draft-ietf-mimi-protocol-07 §5.4.1) in
    the group's `app_data_dictionary` extension

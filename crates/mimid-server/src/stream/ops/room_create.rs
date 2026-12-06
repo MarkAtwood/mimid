@@ -16,8 +16,8 @@
 //! 4. the participant list is exactly the account's user;
 //! 5. `room` is `roomIdPrefix` followed by the unpadded lowercase base32
 //!    of 16 octets, not hosted here yet, and the room metadata, which is
-//!    optional, names it as its `room_uri` when present, compared after
-//!    RFC 3986 §6.2.2 normalization (the hub checks, in
+//!    optional, names it as its `room_uri` when present, byte for byte
+//!    without normalization (the hub checks, in
 //!    [`Hub::create_room`]; decision mimid-1wgh.351; bead
 //!    mimid-1wgh.12.45: a room with metadata requires every member to
 //!    support room_metadata under mls-extensions-11 §5);
