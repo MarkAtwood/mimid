@@ -7,7 +7,9 @@
 //!    size cap is [`crate::http::MAX_BODY_LEN`], enforced before the body
 //!    reaches the hub.
 //! 2. A request whose exact bytes were already accepted for the room gets
-//!    the same response again, and nothing is written.
+//!    the same response again, and nothing is written; one whose first
+//!    copy's write is queued and not yet committed is refused
+//!    [`HubError::Busy`] (see Limitations).
 //! 3. The PrivateMessage's clear header must name the room's group and its
 //!    current epoch: an older epoch gets `epochTooOld` with the current one,
 //!    anything else `notAllowed` (§5.4).
@@ -49,9 +51,12 @@
 //!   is an HMAC and Ed25519 signatures are deterministic (RFC 8032 §5.1.6;
 //!   decision mimid-1wgh.6.50).
 //! - A retry that arrives while the first copy's write is queued but not
-//!   yet committed is not found in the log, and its own write fails on
-//!   the logged hash: it is answered as an internal error, and the next
-//!   retry gets the logged answer.
+//!   yet committed cannot be answered from the log: it is refused
+//!   [`HubError::Busy`] (`429`, or `rateLimited` on the live stream) with
+//!   a `Retry-After` of 1 or 2 seconds
+//!   ([`crate::admission::in_flight_retry_after`]), and the next try gets
+//!   the logged answer (bead mimid-1wgh.6.94). The room keeps the hash of
+//!   each such write in memory until its commit is known.
 //! - Destinations are the domains of current members' credential
 //!   identities, plus the origin. An identity that is not a `mimi://` URI
 //!   with a valid domain gets no delivery.
@@ -71,6 +76,7 @@ use mimi_room_policy::component_id::ComponentID;
 use sha2::{Digest, Sha256};
 
 use super::policy;
+use super::registry::Uncommitted;
 use super::room;
 use super::state::{member_domains, room_state, user_domain};
 use super::{Hub, HubError, Room};
@@ -90,7 +96,16 @@ pub(super) async fn submit_message(
     let mut held = hub.hold_for_write(room_id).await?;
     let decoded =
         SubmitMessageRequest::tls_deserialize_exact(request).map_err(HubError::InvalidRequest)?;
-    let hash = Sha256::digest(request);
+    let hash: [u8; 32] = Sha256::digest(request).into();
+
+    // A copy of this request whose write is queued and not yet committed:
+    // its answer is not in the log yet, and a second write would collide
+    // with it. Busy, with a short Retry-After, so the next try finds the
+    // logged answer (bead mimid-1wgh.6.94). Read before the log: see
+    // `RoomSlot::is_uncommitted`.
+    if held.slot.is_uncommitted(&hash) {
+        return Err(retry_in_flight(room_id));
+    }
 
     // Retries are answered before the From check, with the rebuilt response
     // (decision mimid-1wgh.6.50).
@@ -145,6 +160,7 @@ pub(super) async fn submit_message(
     // floor, which a failed write leaves harmlessly raised, so the room's
     // next message need not wait for this one's fsync and the two can
     // share one (`store::group`; bead mimid-1wgh.6.85).
+    let mark = Uncommitted::mark(&held.slot, hash);
     let queued = hub
         .store
         .queue_event(
@@ -159,7 +175,16 @@ pub(super) async fn submit_message(
         )
         .await?;
     drop(held);
-    let appended = queued.committed().await?;
+    // The mark goes when the commit is known, even if this request is
+    // dropped first: a retry after a lost answer must not miss a write
+    // that is still on its way.
+    let appended = tokio::spawn(async move {
+        let appended = queued.committed().await;
+        drop(mark);
+        appended
+    })
+    .await
+    .map_err(|_| StoreError::NotCommitted)??;
     super::fanout::report_shed(room_id, &appended.shed);
     let seq = appended.seq;
     tracing::info!(
@@ -172,6 +197,24 @@ pub(super) async fn submit_message(
     );
     hub.wake_fanout();
     Ok(accepted.response)
+}
+
+/// The [`HubError::Busy`] of a retry that found its first copy's write
+/// queued and not yet committed (bead mimid-1wgh.6.94), with
+/// [`crate::admission::in_flight_retry_after`]. Counted as an admission
+/// refusal of the queue `retry` and logged at DEBUG: the first copy was
+/// accepted, and the next try will find its answer.
+fn retry_in_flight(room_id: &str) -> HubError {
+    let retry_after_s = crate::admission::in_flight_retry_after();
+    crate::metrics::instruments()
+        .admission_refusals
+        .add(1, &[opentelemetry::KeyValue::new("queue", "retry")]);
+    tracing::debug!(
+        room_id,
+        retry_after_s,
+        "submitMessage retry refused: the first copy's write is not yet committed"
+    );
+    HubError::Busy { retry_after_s }
 }
 
 /// The outcome of [`check`].

@@ -1539,9 +1539,11 @@ fn busy(room_id: &str, refused: crate::admission::Refused) -> HubError {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HubError {
-    /// The room's writes have waited too long, or too many wait: ask
-    /// again after `retry_after_s` seconds (`crate::admission`; decision
-    /// mimid-1wgh.361). Nothing was decoded or written.
+    /// The room's writes have waited too long, or too many wait, or (a
+    /// submitMessage) the same request's first copy is accepted and its
+    /// write not yet committed: ask again after `retry_after_s` seconds
+    /// (`crate::admission`; decision mimid-1wgh.361; bead
+    /// mimid-1wgh.6.94). Nothing was written.
     #[error("the room is busy; retry after {retry_after_s} s")]
     Busy {
         /// The jittered delay to give the requester, in seconds.

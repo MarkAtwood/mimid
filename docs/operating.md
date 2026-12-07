@@ -384,7 +384,9 @@ Every key may be left out. The counts and `retry_after_s` must be at least 1. Th
 
 A peer that comes back before the `Retry-After` it was given is put in the penalty box: each early request is refused at once, with a `Retry-After` whose base doubles for each such violation, up to 600 seconds, until the peer waits as told. Violations are forgotten after ten minutes without one. Requests arriving within a second of a refusal are refused without counting, since they may have been sent before it arrived. Only an authenticated peer is boxed, never a `From` header that did not authenticate, so nobody can get a peer boxed by claiming to be it. A peer boxed after authenticating with a client certificate is refused before its request body is read.
 
-Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, or `room`).
+A submitMessage sent again while the first copy's write is still on its way to disk (accepted, not yet committed) cannot be answered from the request log yet. It is answered `429`, or `rateLimited` on the live stream, with a `Retry-After` of 1 or 2 seconds, and the next try gets the first copy's answer (bead mimid-1wgh.6.94). That base is fixed, not in `[admission]`: it is about the time a commit takes, which is milliseconds.
+
+Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `room`, or `retry` for a submitMessage sent again before its first copy committed).
 
 ## Example: one provider
 

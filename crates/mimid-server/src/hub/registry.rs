@@ -40,7 +40,7 @@
 //! removal) lets go of the first before it starts the second, since a
 //! writer waiting between the two would otherwise wait forever.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimi_mls::observer::Observer;
@@ -59,6 +59,54 @@ pub(super) struct RoomSlot {
     /// The writes waiting for `room`, and how long they wait
     /// ([`super::Hub::hold_for_write`]; `crate::admission`).
     pub(super) queue: crate::admission::Queue,
+    /// The SHA-256 of each submitMessage request whose write is queued
+    /// for the store but not yet committed ([`Uncommitted`]; bead
+    /// mimid-1wgh.6.94).
+    uncommitted: Mutex<HashSet<[u8; 32]>>,
+}
+
+impl RoomSlot {
+    fn uncommitted(&self) -> MutexGuard<'_, HashSet<[u8; 32]>> {
+        self.uncommitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a submitMessage request with SHA-256 `hash` has its write
+    /// queued and not yet committed. Read under the room's lock, before
+    /// the request log: a write is marked before its room's lock is let
+    /// go and unmarked only once its commit is known, so a request that
+    /// finds neither the mark nor the log entry has no copy in flight.
+    pub(super) fn is_uncommitted(&self, hash: &[u8; 32]) -> bool {
+        self.uncommitted().contains(hash)
+    }
+}
+
+/// The mark of one submitMessage write queued and not yet committed,
+/// removed when this is dropped. Its holder drops it once the write's
+/// commit or failure is known, whether or not the request that sent the
+/// write is still there to answer (bead mimid-1wgh.6.94).
+pub(super) struct Uncommitted {
+    slot: Arc<RoomSlot>,
+    hash: [u8; 32],
+}
+
+impl Uncommitted {
+    /// Marks `hash` as uncommitted in `slot`. The caller holds the room's
+    /// lock.
+    pub(super) fn mark(slot: &Arc<RoomSlot>, hash: [u8; 32]) -> Self {
+        slot.uncommitted().insert(hash);
+        Self {
+            slot: Arc::clone(slot),
+            hash,
+        }
+    }
+}
+
+impl Drop for Uncommitted {
+    fn drop(&mut self) {
+        self.slot.uncommitted().remove(&self.hash);
+    }
 }
 
 /// What the cross-room rules need of a room (see the module
@@ -204,7 +252,7 @@ fn entries(rooms: BTreeMap<String, Room>) -> BTreeMap<String, Entry> {
             let facts = RoomFacts::of(&room.observer, &room_id);
             let slot = Arc::new(RoomSlot {
                 room: Arc::new(tokio::sync::Mutex::new(Some(room))),
-                queue: crate::admission::Queue::default(),
+                ..RoomSlot::default()
             });
             (room_id, Entry { slot, facts })
         })

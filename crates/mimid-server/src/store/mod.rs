@@ -223,6 +223,32 @@ impl Store {
         Self::open_with(path, domain, SqliteSynchronous::Off, WorldAccess::Refuse).await
     }
 
+    /// Test only (feature `test-no-fsync`): holds the group committer
+    /// (`group`) until the returned value is dropped. Writes sent
+    /// meanwhile are queued but none commits, so a test can see what a
+    /// request does between queueing its write and hearing it is durable
+    /// (bead mimid-1wgh.6.94).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotCommitted`] if the committer has stopped.
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    #[doc(hidden)]
+    pub async fn hold_writes_for_test(&self) -> Result<impl Send + use<>, StoreError> {
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let queued = self
+            .committer
+            .enqueue(move |_tx| {
+                Box::pin(async move {
+                    // Either a send or the sender's drop ends the hold.
+                    let _ = released.await;
+                    Ok(())
+                })
+            })
+            .await?;
+        Ok((release, queued))
+    }
+
     /// [`Store::open`] with `synchronous` on every connection.
     async fn open_with(
         path: &Path,

@@ -186,6 +186,28 @@ pub fn retry_after(base: u64) -> u64 {
     base.saturating_add(u64::from(u32::from_le_bytes(bytes)) % base)
 }
 
+/// The least `Retry-After`, in seconds, given to a submitMessage retry
+/// that arrives while its first copy's write is queued and not yet
+/// committed (bead mimid-1wgh.6.94): a group commit takes milliseconds,
+/// so one second finds the logged answer. INVENTED, NOT FROM SPEC
+/// (decision mimid-1wgh.361, notes). Not overridable: it is about the
+/// store's commit, not a limit.
+pub const IN_FLIGHT_RETRY_AFTER_S: u64 = 1;
+
+/// The `Retry-After` of a retry refused because its first copy is not
+/// yet committed: drawn uniformly from the whole seconds of
+/// `[IN_FLIGHT_RETRY_AFTER_S, 2 × IN_FLIGHT_RETRY_AFTER_S]`, 1 or 2.
+/// Both ends are included, unlike [`retry_after`]'s draw: with whole
+/// seconds and a base of 1, `[1, 2)` would hold one value and no jitter.
+#[must_use]
+pub fn in_flight_retry_after() -> u64 {
+    let base = IN_FLIGHT_RETRY_AFTER_S.max(1);
+    let Ok(bytes) = mimi_mls::label::random_array::<4>() else {
+        return base;
+    };
+    base.saturating_add(u64::from(u32::from_le_bytes(bytes)) % (base + 1))
+}
+
 /// The `Retry-After` of a peer's `violations`-th violation: the base
 /// `retry_after_s` doubled once per violation, jittered as
 /// [`retry_after`], at most [`MAX_PENALTY_RETRY_AFTER_S`].
@@ -553,6 +575,14 @@ mod tests {
         assert!(draws.iter().all(|draw| (4..8).contains(draw)), "{draws:?}");
         assert!(draws.iter().any(|draw| *draw != draws[0]));
         assert_eq!(retry_after(0), 1);
+    }
+
+    /// Bead mimid-1wgh.6.94: 1 or 2 seconds, both drawn.
+    #[test]
+    fn an_in_flight_retry_is_told_one_or_two_seconds() {
+        let draws: Vec<u64> = (0..200).map(|_| in_flight_retry_after()).collect();
+        assert!(draws.iter().all(|draw| (1..=2).contains(draw)), "{draws:?}");
+        assert!(draws.contains(&1) && draws.contains(&2), "{draws:?}");
     }
 
     #[test]

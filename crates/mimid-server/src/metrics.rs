@@ -48,8 +48,10 @@ pub struct Metrics {
     /// mimid dropped, by `peer` and `status`.
     pub fanout_dropped: Counter<u64>,
     /// `mimid.admission.refusals`: requests refused `429` or
-    /// `rateLimited` before any work, by `queue` (`peer`, `claimed` or
-    /// `room`; `crate::admission`, decision mimid-1wgh.361).
+    /// `rateLimited` before any work, by `queue` (`peer`, `claimed`,
+    /// `room`, or `retry` for a submitMessage sent again before its first
+    /// copy committed; `crate::admission`, decision mimid-1wgh.361, bead
+    /// mimid-1wgh.6.94).
     pub admission_refusals: Counter<u64>,
 }
 

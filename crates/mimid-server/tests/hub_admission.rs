@@ -52,6 +52,7 @@ use mimid_server::http::router_with_admission;
 use mimid_server::hub::Hub;
 use mimid_server::peer::PeerClient;
 use mimid_server::provider_auth::{AuthenticatedProvider, Mechanism};
+use mimid_server::store::Store;
 use tower::ServiceExt;
 
 const ROOM: &str = "mimi://a.example/r/one";
@@ -105,6 +106,7 @@ impl TestClock {
 struct Provider {
     _dir: tempfile::TempDir,
     db: sqlx::SqlitePool,
+    store: Store,
     hub: Arc<Hub>,
     peers: Arc<Peers>,
     clock: TestClock,
@@ -149,6 +151,7 @@ async fn provider(dir: tempfile::TempDir, limits: AdmissionLimits) -> Provider {
     Provider {
         db: submit::inspect(&path).await,
         _dir: dir,
+        store,
         hub,
         peers,
         clock,
@@ -166,6 +169,18 @@ impl Provider {
         authenticated: bool,
         body: Vec<u8>,
     ) -> (StatusCode, Option<u64>) {
+        let (status, retry_after, _) = self.post_full(path, from, authenticated, body).await;
+        (status, retry_after)
+    }
+
+    /// As [`Provider::post`], with the response body.
+    async fn post_full(
+        &self,
+        path: &str,
+        from: &str,
+        authenticated: bool,
+        body: Vec<u8>,
+    ) -> (StatusCode, Option<u64>, Vec<u8>) {
         let mut request = Request::post(path).header(header::FROM, format!("mimi@{from}"));
         if authenticated {
             request = request.header(AUTHENTICATED, "yes");
@@ -181,8 +196,8 @@ impl Provider {
             .headers()
             .get(header::RETRY_AFTER)
             .map(|value| value.to_str().unwrap().parse().unwrap());
-        to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        (status, retry_after)
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, retry_after, body.to_vec())
     }
 
     async fn events(&self) -> i64 {
@@ -440,4 +455,53 @@ async fn a_busy_room_refuses_its_writes_and_another_room_takes_them() {
     drop(hold);
     waiting.await.unwrap();
     assert_eq!(provider.events().await, before + 2);
+}
+
+/// Bead mimid-1wgh.6.94: a retry of a submitMessage that arrives while
+/// the first copy's write is queued but not yet committed is answered
+/// `429` with a short `Retry-After` (1 or 2 seconds), not `500`, and
+/// writes nothing; once the first copy commits, the next retry gets the
+/// first copy's answer, byte for byte.
+///
+/// The events: the room held, the first copy waits for its lock; the
+/// store's committer held, the first copy queues its write and lets go of
+/// the room, and the retry, behind it at the room's lock, gets the room
+/// while the write is still uncommitted.
+#[tokio::test]
+async fn a_retry_while_the_first_copy_awaits_its_commit_is_refused_429() {
+    let provider = provider(tempfile::tempdir().unwrap(), AdmissionLimits::default()).await;
+    let mut room = update::member_room(&provider.hub, ROOM, b"one").await;
+    let message = bob_messages(&mut room, 1).remove(0);
+    let submit = path("submitMessage", ROOM);
+    let peer_domain = domain_of(PEER);
+    let before = provider.events().await;
+
+    let hold = provider.hub.hold_room_for_test(ROOM).await.unwrap();
+    let mut first = Box::pin(provider.hub.submit_message(ROOM, &peer_domain, &message));
+    start(&mut first).await;
+    let writes = provider.store.hold_writes_for_test().await.unwrap();
+    drop(hold);
+
+    let (status, retry_after, _) = tokio::select! {
+        biased;
+        answer = provider.post_full(&submit, PEER, true, message.clone()) => answer,
+        _ = &mut first => panic!("the first copy was answered while no write could commit"),
+    };
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = retry_after.expect("a 429 carries Retry-After");
+    assert!((1..=2).contains(&retry_after), "{retry_after}");
+    assert_eq!(provider.events().await, before, "nothing is committed yet");
+    // The refusal of a retry is not the peer's: it is not told to stay
+    // away.
+    assert_eq!(provider.violations(PEER), (0, 0));
+
+    drop(writes);
+    let answer = first.await.unwrap();
+    assert_eq!(provider.events().await, before + 1);
+    let (status, _, again) = provider
+        .post_full(&submit, PEER, true, message.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, answer, "the retry gets the first copy's answer");
+    assert_eq!(provider.events().await, before + 1, "and writes nothing");
 }
