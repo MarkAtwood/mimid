@@ -1261,14 +1261,15 @@ async fn room_lifecycle_across_restart() {
     eprintln!("waiting for c.example's failed attempt to be recorded and logged");
     loop {
         let next_pass = passed.notified();
-        let recorded = provider
-            .store
-            .outbox_heads()
-            .await
-            .unwrap()
+        let heads = provider.store.outbox_heads().await.unwrap();
+        let recorded = heads
             .iter()
             .any(|head| head.domain.as_str() == "c.example" && head.attempts != 0);
-        if recorded && logs.contents().contains("fanout delivery failed") {
+        // Each destination has its own worker (bead mimid-1wgh.6.83), so
+        // the other destinations' last rows may still be on their way out
+        // when c.example's attempt is recorded: wait for those too.
+        let others_drained = heads.iter().all(|head| head.domain.as_str() == "c.example");
+        if recorded && others_drained && logs.contents().contains("fanout delivery failed") {
             break;
         }
         next_pass.await;
