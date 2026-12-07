@@ -305,3 +305,92 @@ async fn a_room_that_refuses_the_rejoin_is_left_for_a_new_invite() {
         .status;
     assert_eq!(status, RoomStatus::Left);
 }
+
+/// bob is away while alice kicks him (room-policy-04 §8.1.2 `canKick`),
+/// and the Commit that removed his leaf is gone from the server when he
+/// is back. His group is behind, but he must not rejoin by external
+/// Commit: the hub would accept it (he is still a participant whose role
+/// holds `canAddOwnClient`, §8.1.1, and §2.1 lets a kicked user
+/// "re-enter the room at any time"), which would undo the kick without
+/// bob asking. The room's tree, in the GroupInfo the rejoin is made
+/// from, has no leaf of his device: that, not anything the device kept,
+/// says he was removed (bead mimid-xd9l; decision mimid-1wgh.364).
+#[tokio::test]
+async fn a_device_that_missed_its_kick_does_not_rejoin() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server_with(dir.path(), &[ALICE, BOB], StreamOptions::default()).await;
+    let mut alice = device(&server, ALICE, dir.path()).await;
+    let mut bob = device(&server, BOB, dir.path()).await;
+    bob.publish_key_packages(1).await.unwrap();
+    let room = alice
+        .host_room(&HostOptions::named("planning"))
+        .await
+        .unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    let number = poll_until(&mut bob, &server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    bob.join(number).unwrap();
+    bob.poll().await.unwrap();
+    drop(bob);
+    // The kick bob misses.
+    alice.kick(&room, BOB).await.unwrap();
+    by_hand(
+        &dir.path().join("mimid.sqlite"),
+        &["DELETE FROM follower_event WHERE kind = 'commit'"],
+    )
+    .await;
+    alice.send_text(&room, "after the kick").await.unwrap();
+
+    let mut bob = device(&server, BOB, dir.path()).await;
+    let (mut problems, mut lost, mut left) = (Vec::new(), 0, false);
+    let mut changed = server.changed();
+    // Each outcome reports the lost messages: a rejoin when it is
+    // accepted, a refusal with the Left and Problem of the same poll.
+    while lost == 0 {
+        let events = bob.poll().await.unwrap();
+        let progressed = !events.is_empty();
+        for event in events {
+            match event {
+                Event::Problem { description, .. } => problems.push(description),
+                Event::MessagesLost { .. } => lost += 1,
+                Event::Left { room: r } if r == room => left = true,
+                _ => {}
+            }
+        }
+        if lost > 0 {
+            break;
+        }
+        if progressed {
+            continue;
+        }
+        let stream = bob.stream_wake();
+        common::look_again(
+            &format!("bob to find the gap in {room}"),
+            &mut changed,
+            Some(&stream),
+        )
+        .await;
+    }
+    assert_eq!(lost, 1);
+    assert!(left, "bob rejoined the room he was kicked from");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("removed"), "{problems:?}");
+    let status = bob
+        .rooms()
+        .into_iter()
+        .find(|r| r.uri == room)
+        .unwrap()
+        .status;
+    assert_eq!(status, RoomStatus::Left);
+    // The kick stands: alice's group holds no leaf of bob's, and bob is
+    // still a participant.
+    alice.poll().await.unwrap();
+    assert_eq!(common::leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+    assert_eq!(alice.participants(&room).unwrap(), [ALICE, BOB]);
+    // A later pass does not bring him back either.
+    let own = bob.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+}
