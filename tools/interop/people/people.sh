@@ -12,12 +12,15 @@
 #   ./people.sh do alice send room hi  anything `do` takes
 #   ./people.sh admin a users          anything `mimid admin` takes, per provider
 #   ./people.sh down                   stop everything, keep the state
+#   ./people.sh start [who...]         start again what `down` stopped
 #   ./people.sh clean                  stop everything and remove it
 #
 # A name may be prefixed with the provider it belongs to: `a:alice` or
 # `b:bob`, and a bare name means `a`. Naming anyone on `b` starts the
 # second provider as well and lists each in the other's `[peers]`, so a
 # room with people from both is federated traffic over loopback.
+#
+# BUILD=no skips the cargo build, for a BIN that is already built.
 #
 # Everything lives under $DIR (default /var/tmp/mimid-people), so a run
 # is thrown away by removing one directory.
@@ -48,6 +51,7 @@ config_of() { printf '%s/%s/server.toml' "$DIR" "$1"; }
 say() { printf '%s\n' "$*" >&2; }
 
 build() {
+  [ "${BUILD:-yes}" = no ] && return 0
   say "building mimid and mimid-agent"
   (cd "$ROOT" && cargo build -p mimid-server -p mimid-agent)
 }
@@ -131,6 +135,8 @@ wait_for_port() {
 
 start_provider() {
   local side=$1 peer=${2:-}
+  # A later `up` beside a running provider leaves it be.
+  if [ -f "$DIR/$side/pid" ] && kill -0 "$(cat "$DIR/$side/pid")" 2>/dev/null; then return 0; fi
   write_server_config "$side" "$peer"
   say "starting provider $(domain_of "$side") on 127.0.0.1:$(port_of "$side")"
   "$BIN/mimid" "$(config_of "$side")" > "$DIR/$side/log" 2>&1 &
@@ -190,6 +196,38 @@ up() {
   say "  ./people.sh admin [a|b] <command>...  drives a provider"
 }
 
+# Start again, from the configuration and state already under $DIR, the
+# providers and the people `down` stopped: everyone, or those named.
+start() {
+  local side pidfile who cfg
+  for side in a b; do
+    cfg=$(config_of "$side")
+    [ -f "$cfg" ] || continue
+    pidfile=$DIR/$side/pid
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then continue; fi
+    say "starting provider $(domain_of "$side") on 127.0.0.1:$(port_of "$side")"
+    "$BIN/mimid" "$cfg" >> "$DIR/$side/log" 2>&1 &
+    echo $! > "$pidfile"
+    wait_for_port "$(port_of "$side")"
+  done
+  local names=("$@")
+  if [ ${#names[@]} -eq 0 ]; then
+    for cfg in "$DIR"/people/*/agent.toml; do
+      [ -f "$cfg" ] && names+=("$(basename "$(dirname "$cfg")")")
+    done
+  fi
+  for who in "${names[@]}"; do
+    cfg=$DIR/people/$who/agent.toml
+    [ -f "$cfg" ] || { say "no person called $who"; exit 2; }
+    pidfile=$DIR/people/$who/pid
+    if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then continue; fi
+    say "starting $who's agent on 127.0.0.1:$(cat "$DIR/people/$who/port")"
+    "$BIN/mimid-agent" "$cfg" >> "$DIR/people/$who/log" 2>&1 &
+    echo $! > "$pidfile"
+    wait_for_port "$(cat "$DIR/people/$who/port")"
+  done
+}
+
 drive() {
   local who=${1:?usage: ./people.sh do <who> <command>...}
   shift
@@ -236,7 +274,8 @@ case ${1:-} in
   do) shift; drive "$@" ;;
   uri) shift; uri "$@" ;;
   admin) shift; admin "$@" ;;
+  start) shift; start "$@" ;;
   down) down ;;
   clean) down; rm -rf "$DIR"; say "removed $DIR" ;;
-  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac
