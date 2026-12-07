@@ -7,9 +7,11 @@
 //! message a peer will not take does not hold up every later Commit and
 //! Welcome of the room (decision mimid-1wgh.6.19, amended 2026-11-15 after
 //! Haven said it would refuse messages it cannot deliver). Network
-//! failures, `5xx`, `408` and `429` are retried. The delay before the next attempt is
-//! a capped exponential backoff, lengthened to honour a `Retry-After`
-//! header (§5.5 SHOULD). Rows for the hub's own domain go to a
+//! failures, `5xx`, `408` and `429` are retried. The delay before the
+//! next attempt is a capped exponential backoff with equal jitter, drawn
+//! from `[ceiling / 2, ceiling]` so that destinations that failed
+//! together do not retry together (bead mimid-1wgh.6.90), and lengthened
+//! to honour a `Retry-After` header (§5.5 SHOULD). Rows for the hub's own domain go to a
 //! [`LocalDelivery`] hook instead of over HTTP (decision mimid-1wgh.6.17).
 //! A row whose domain is neither the hub's own nor a configured peer is
 //! parked: left in the outbox untried, and logged once per process.
@@ -37,6 +39,19 @@
 //!
 //! The outbox lives in SQLite, so delivery resumes after a restart.
 //!
+//! # Near full
+//!
+//! Each time the dispatcher looks, it also reads each destination's
+//! depth ([`Store::outbox_depths`]) and warns of one that has become
+//! near full, at `[fanout_outbox] warn_percent` of its cap
+//! ([`crate::store::OutboxLimits::near_full`]): WARN
+//! `fanout_outbox_near_full`, once per crossing, so an operator can act
+//! before anything is shed (bead mimid-1wgh.6.93). A destination warned
+//! of is not warned of again until it has fallen
+//! [`crate::store::OUTBOX_WARN_HYSTERESIS_PERCENT`] points below the
+//! threshold, so a queue that hovers there does not flap. INVENTED, NOT
+//! FROM SPEC.
+//!
 //! # Limitations
 //!
 //! - Delivery is at least once. A crash or store failure between a
@@ -47,6 +62,9 @@
 //!   each request waits for the one before it. Upgrade path: concatenate
 //!   a room's queued FanoutMessages into one request, which §5.5 allows
 //!   (bead mimid-1wgh.6.84).
+//! - The backoff's randomness is the MLS provider's, drawn through
+//!   [`crate::admission::retry_after`]; if it fails, the delay is half
+//!   the ceiling, the same for every destination that failed together.
 //! - A destination's rooms share its worker, so one room's head waiting
 //!   on a slow answer delays that destination's other rooms, though not
 //!   other destinations.
@@ -61,6 +79,15 @@
 //!   has no gap to notice. The ceiling is then disk for
 //!   `max_bytes` times the number of destinations, and
 //!   `mimid admin views outbox` shows where each stands.
+//! - Which destinations were warned of as near full is kept in memory: a
+//!   restart warns again of each that is still near full. The
+//!   dispatcher sees depths only when it looks, which is after an
+//!   enqueue, so a queue that falls below the re-arming level and climbs
+//!   back between two looks is one crossing, not two. The warnings share
+//!   one rate-limit window ([`Refusal::FanoutOutboxNearFull`]), so of
+//!   several destinations crossing within a minute only the first is
+//!   logged; every crossing is counted in `mimid.refusals`, and
+//!   `mimid admin views outbox` shows each destination's `nearFull`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -75,14 +102,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::Clock;
 use crate::config::Domain;
 use crate::peer::{PeerClient, PeerError, RejectionFields, RetryAfter};
-use crate::store::{OutboxRow, Store, StoreError};
+use crate::store::{OutboxDepth, OutboxLimits, OutboxRow, Store, StoreError};
 
-/// The delay after a first failed attempt, in milliseconds; each further
-/// failure doubles it. INVENTED, NOT FROM SPEC (decision mimid-1wgh.6.19).
+/// The ceiling of the delay after a first failed attempt, in
+/// milliseconds; each further failure doubles it, and the delay is drawn
+/// from the ceiling's upper half. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.6.19; jitter, bead mimid-1wgh.6.90).
 pub const BASE_BACKOFF_MS: u64 = 1_000;
 
-/// The longest backoff delay, in milliseconds. INVENTED, NOT FROM SPEC
-/// (decision mimid-1wgh.6.19).
+/// The highest backoff ceiling, and so the longest backoff delay, in
+/// milliseconds; only a `Retry-After` waits longer. INVENTED, NOT FROM
+/// SPEC (decision mimid-1wgh.6.19).
 pub const MAX_BACKOFF_MS: u64 = 5 * 60 * 1_000;
 
 /// The longest `Retry-After` delay honoured, in milliseconds; longer
@@ -118,6 +148,8 @@ pub struct Fanout<L> {
     shared: Arc<Shared<L>>,
     /// Parked (room, domain) queues already logged.
     parked: BTreeSet<(String, Domain)>,
+    /// Destinations already warned of as near full.
+    near_full: NearFullWatch,
 }
 
 /// What every destination's worker shares.
@@ -157,6 +189,7 @@ impl<L: LocalDelivery> Fanout<L> {
                 clock,
             }),
             parked: BTreeSet::new(),
+            near_full: NearFullWatch::default(),
         }
     }
 
@@ -283,6 +316,7 @@ impl<L: LocalDelivery> Fanout<L> {
         tasks: &mut JoinSet<()>,
         passed: &Arc<Notify>,
     ) -> Result<(), FanoutError> {
+        self.watch_near_full().await?;
         for domain in self.shared.store.outbox_domains().await? {
             if !self.shared.serves(&domain) {
                 for row in self.shared.store.outbox_heads_to(&domain).await? {
@@ -302,6 +336,18 @@ impl<L: LocalDelivery> Fanout<L> {
                 tracing::debug!(%domain, "fanout worker started");
                 workers.insert(domain, Worker { wake, task });
             }
+        }
+        Ok(())
+    }
+
+    /// Warns of each destination that has become near full since the
+    /// last look (see the module's Near full section).
+    async fn watch_near_full(&mut self) -> Result<(), FanoutError> {
+        let depths = self.shared.store.outbox_depths().await?;
+        let limits = self.shared.store.outbox_limits();
+        let now = self.shared.clock.now_ms();
+        for depth in self.near_full.look(&depths, limits) {
+            report_near_full(depth, limits, now);
         }
         Ok(())
     }
@@ -574,6 +620,68 @@ pub(crate) fn report_shed(room_id: &str, shed: &[crate::store::ShedFanout]) {
     }
 }
 
+/// Logs that `depth`'s destination has become near full under `limits`,
+/// its oldest row's age taken at `now_ms`.
+///
+/// WARN, `fanout_outbox_near_full`, at most one line a minute
+/// ([`Refusal::FanoutOutboxNearFull`]); every crossing is counted in
+/// `mimid.refusals`. No metric by destination, for the reason
+/// [`report_shed`] gives.
+fn report_near_full(depth: &OutboxDepth, limits: OutboxLimits, now_ms: u64) {
+    if let Some(suppressed) = Refusal::FanoutOutboxNearFull.count() {
+        tracing::warn!(
+            name: "fanout_outbox_near_full",
+            domain = %depth.domain,
+            queued_rows = depth.queued_rows,
+            queued_bytes = depth.queued_bytes,
+            oldest_age_ms = depth.oldest_enqueued_at.map(|at| now_ms.saturating_sub(at)),
+            max_rows = limits.max_rows,
+            max_bytes = limits.max_bytes,
+            warn_percent = limits.warn_percent,
+            suppressed,
+            "fanout destination is nearing its outbox cap; fanout for it \
+             will be shed at the cap"
+        );
+    }
+}
+
+/// Which destinations have been warned of as near full, each until it
+/// falls far enough below the threshold to be warned of again (bead
+/// mimid-1wgh.6.93).
+#[derive(Debug, Default)]
+struct NearFullWatch {
+    warned: BTreeSet<String>,
+}
+
+impl NearFullWatch {
+    /// Takes the outbox's `depths` now, under `limits`, and returns those
+    /// that have crossed into near full since the last look. A
+    /// destination warned of stays so while it is near full or above the
+    /// re-arming level ([`OutboxLimits::rearms`]), and is forgotten
+    /// once below it or gone from `depths` (an empty queue).
+    fn look<'a>(
+        &mut self,
+        depths: &'a [OutboxDepth],
+        limits: OutboxLimits,
+    ) -> Vec<&'a OutboxDepth> {
+        let mut crossed = Vec::new();
+        let mut warned = BTreeSet::new();
+        for depth in depths {
+            let was_warned = self.warned.contains(&depth.domain);
+            if depth.near_full {
+                if !was_warned {
+                    crossed.push(depth);
+                }
+                warned.insert(depth.domain.clone());
+            } else if was_warned && !limits.rearms(depth.queued_rows, depth.queued_bytes) {
+                warned.insert(depth.domain.clone());
+            }
+        }
+        self.warned = warned;
+        crossed
+    }
+}
+
 /// Running fanout: the dispatcher and its per-destination workers.
 /// Dropping the handle leaves them running.
 #[derive(Debug)]
@@ -623,8 +731,6 @@ impl FanoutHandle {
     }
 }
 
-/// The delay before the next attempt after `attempts` failures: the capped
-/// exponential backoff, or the `Retry-After` delay if that is longer.
 /// A failed attempt: the error, the peer's `Retry-After`, and whether the
 /// peer refused the row for good.
 type Failure = (Box<dyn Error + Send + Sync>, Option<RetryAfter>, bool);
@@ -635,12 +741,34 @@ fn refused_for_good(status: u16) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
+/// The delay before the next attempt after `attempts` failures: drawn
+/// from `[ceiling / 2, ceiling]` of [`backoff_ceiling_ms`] (equal
+/// jitter), or the `Retry-After` delay, at most [`MAX_RETRY_AFTER_MS`],
+/// if that is longer.
 fn retry_delay_ms(attempts: u64, retry_after_ms: Option<u64>) -> u64 {
+    equal_jitter_ms(backoff_ceiling_ms(attempts))
+        .max(retry_after_ms.unwrap_or(0).min(MAX_RETRY_AFTER_MS))
+}
+
+/// The ceiling of the backoff after `attempts` failures (0 is taken as
+/// 1): [`BASE_BACKOFF_MS`] doubled `attempts - 1` times, at most
+/// [`MAX_BACKOFF_MS`].
+fn backoff_ceiling_ms(attempts: u64) -> u64 {
     let doublings = u32::try_from(attempts.saturating_sub(1)).unwrap_or(u32::MAX);
-    let backoff = BASE_BACKOFF_MS
+    BASE_BACKOFF_MS
         .saturating_mul(2_u64.saturating_pow(doublings))
-        .min(MAX_BACKOFF_MS);
-    backoff.max(retry_after_ms.unwrap_or(0).min(MAX_RETRY_AFTER_MS))
+        .min(MAX_BACKOFF_MS)
+}
+
+/// A delay drawn uniformly from `[ceiling / 2, ceiling]` (equal jitter,
+/// as mimid-agent-core's `backoff` draws the agent's). Without
+/// randomness, half the ceiling, rounded up.
+///
+/// The draw is [`crate::admission::retry_after`]'s, which works in any
+/// unit and draws from `[base, 2 × base)`: with half the ceiling, rounded
+/// up, as the base, that is the ceiling's upper half.
+fn equal_jitter_ms(ceiling: u64) -> u64 {
+    crate::admission::retry_after(ceiling.div_ceil(2)).min(ceiling)
 }
 
 /// A `Retry-After` delay in milliseconds from `now_ms`. A date in the past
@@ -672,23 +800,131 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_doubles_from_one_second_up_to_five_minutes() {
+    fn the_ceiling_doubles_from_one_second_up_to_five_minutes() {
         // 1 s, 2 s, 4 s, ... 256 s, then capped at 300 s.
         let expected = [
             1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000,
         ];
         for (attempts, want) in (1..).zip(expected) {
-            assert_eq!(retry_delay_ms(attempts, None), want, "attempts {attempts}");
+            assert_eq!(backoff_ceiling_ms(attempts), want, "attempts {attempts}");
         }
-        assert_eq!(retry_delay_ms(u64::MAX, None), 300_000);
+        assert_eq!(backoff_ceiling_ms(0), 1_000);
+        assert_eq!(backoff_ceiling_ms(u64::MAX), 300_000);
+    }
+
+    /// Bead mimid-1wgh.6.90: destinations that failed at the same moment
+    /// draw different delays, each in the ceiling's upper half and never
+    /// past [`MAX_BACKOFF_MS`]. Oracle: the bounds, from the ceilings
+    /// above; 200 draws from a range of at least 500 values that were
+    /// all equal would mean there is no jitter.
+    #[test]
+    fn delays_are_jittered_within_the_upper_half_and_vary() {
+        for attempts in [1, 2, 5, 9, 10, 64, u64::MAX] {
+            let ceiling = backoff_ceiling_ms(attempts);
+            let draws: Vec<u64> = (0..200).map(|_| retry_delay_ms(attempts, None)).collect();
+            for draw in &draws {
+                assert!(
+                    (ceiling / 2..=ceiling).contains(draw),
+                    "attempts {attempts}: {draw} outside [{}, {ceiling}]",
+                    ceiling / 2
+                );
+                assert!(*draw <= MAX_BACKOFF_MS);
+            }
+            assert!(
+                draws.iter().any(|draw| *draw != draws[0]),
+                "attempts {attempts}: every draw was {}",
+                draws[0]
+            );
+        }
+    }
+
+    #[test]
+    fn equal_jitter_keeps_tiny_ceilings_in_range() {
+        assert_eq!(equal_jitter_ms(0), 0);
+        assert_eq!(equal_jitter_ms(1), 1);
+        for _ in 0..50 {
+            assert!((2..=3).contains(&equal_jitter_ms(3)));
+        }
     }
 
     #[test]
     fn retry_after_lengthens_but_never_shortens_backoff() {
-        assert_eq!(retry_delay_ms(1, Some(120_000)), 120_000);
-        assert_eq!(retry_delay_ms(1, Some(0)), 1_000);
-        assert_eq!(retry_delay_ms(5, Some(1_000)), 16_000);
-        assert_eq!(retry_delay_ms(1, Some(u64::MAX)), 86_400_000);
+        for _ in 0..50 {
+            // Longer than the 1 s ceiling: the Retry-After is the delay.
+            assert_eq!(retry_delay_ms(1, Some(120_000)), 120_000);
+            // Past MAX_BACKOFF_MS: still honoured, up to a day.
+            assert_eq!(retry_delay_ms(10, Some(600_000)), 600_000);
+            assert_eq!(retry_delay_ms(1, Some(u64::MAX)), 86_400_000);
+            // Shorter than any draw: the drawn delay.
+            assert!((500..=1_000).contains(&retry_delay_ms(1, Some(0))));
+            assert!((8_000..=16_000).contains(&retry_delay_ms(5, Some(1_000))));
+            // Inside the drawn range: never below it.
+            assert!((900..=1_000).contains(&retry_delay_ms(1, Some(900))));
+        }
+    }
+
+    /// A destination's depth as `Store::outbox_depths` gives it, near
+    /// full as `limits` says.
+    fn depth(domain: &str, rows: u64, limits: OutboxLimits) -> OutboxDepth {
+        OutboxDepth {
+            domain: domain.to_owned(),
+            queued_rows: rows,
+            queued_bytes: rows,
+            oldest_enqueued_at: Some(0),
+            shed_rows: 0,
+            last_shed_at: None,
+            at_cap: limits.at_cap(rows, rows),
+            near_full: limits.near_full(rows, rows),
+        }
+    }
+
+    /// The domains of `rows` per domain that cross on this look.
+    fn crossed(watch: &mut NearFullWatch, rows: &[(&str, u64)]) -> Vec<String> {
+        let limits = OutboxLimits {
+            max_rows: 10,
+            max_bytes: 1_000,
+            warn_percent: 80,
+        };
+        let depths: Vec<OutboxDepth> = rows
+            .iter()
+            .filter(|(_, rows)| *rows > 0)
+            .map(|(domain, rows)| depth(domain, *rows, limits))
+            .collect();
+        watch
+            .look(&depths, limits)
+            .into_iter()
+            .map(|depth| depth.domain.clone())
+            .collect()
+    }
+
+    /// Bead mimid-1wgh.6.93: crossing 80% warns once; staying above, or
+    /// falling back only to 70%, does not warn again; falling under 70%
+    /// and crossing again does. Oracle: rows counted by hand against a
+    /// cap of 10.
+    #[test]
+    fn near_full_warns_once_per_crossing_with_hysteresis() {
+        let mut watch = NearFullWatch::default();
+        let none: Vec<String> = Vec::new();
+        assert_eq!(crossed(&mut watch, &[("b", 7)]), none, "70% is below");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), ["b"], "80% crosses");
+        assert_eq!(crossed(&mut watch, &[("b", 9)]), none, "still above");
+        assert_eq!(crossed(&mut watch, &[("b", 10)]), none, "at the cap");
+        assert_eq!(crossed(&mut watch, &[("b", 7)]), none, "70%: not re-armed");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), none, "so no flap");
+        assert_eq!(crossed(&mut watch, &[("b", 6)]), none, "60%: re-armed");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), ["b"], "crosses again");
+        assert_eq!(crossed(&mut watch, &[("b", 0)]), none, "drained");
+        assert_eq!(crossed(&mut watch, &[("b", 9)]), ["b"], "and again");
+    }
+
+    /// Each destination crosses on its own.
+    #[test]
+    fn near_full_is_per_destination() {
+        let mut watch = NearFullWatch::default();
+        assert_eq!(crossed(&mut watch, &[("b", 8), ("c", 1)]), ["b"]);
+        assert_eq!(crossed(&mut watch, &[("b", 9), ("c", 8)]), ["c"]);
+        assert_eq!(crossed(&mut watch, &[("b", 1), ("c", 9), ("d", 10)]), ["d"]);
+        assert_eq!(crossed(&mut watch, &[("b", 8), ("c", 9)]), ["b"]);
     }
 
     #[test]

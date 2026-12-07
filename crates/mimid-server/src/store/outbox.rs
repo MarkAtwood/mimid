@@ -25,6 +25,14 @@
 //! The hub's own domain is never shed: its rows are delivered in
 //! process, and catch-up, which asks a room's hub over the network,
 //! could not recover one.
+//!
+//! # Near full
+//!
+//! A destination is *near full* once its queued rows or octets reach
+//! [`OutboxLimits::warn_percent`] of the cap, so that an operator can
+//! act before anything is shed (bead mimid-1wgh.6.93). The store only
+//! reports it ([`OutboxDepth::near_full`]); `hub::fanout` warns of it.
+//! INVENTED, NOT FROM SPEC.
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 use crate::config::Domain;
@@ -36,6 +44,19 @@ pub const DEFAULT_OUTBOX_MAX_ROWS: u64 = 1_000_000;
 /// The most body octets a destination's queue holds before fanout for it
 /// is shed: 1 GiB (decision mimid-1wgh.360). INVENTED, NOT FROM SPEC.
 pub const DEFAULT_OUTBOX_MAX_BYTES: u64 = 1 << 30;
+
+/// The share of a destination's cap, in percent of `max_rows` or of
+/// `max_bytes`, at which it is near full and warned of (bead
+/// mimid-1wgh.6.93). INVENTED, NOT FROM SPEC: early enough that an
+/// operator has the last fifth of the queue to act in.
+pub const DEFAULT_OUTBOX_WARN_PERCENT: u8 = 80;
+
+/// How far, in percentage points, a destination warned of as near full
+/// must fall below [`OutboxLimits::warn_percent`] before crossing it
+/// warns again, so that a queue hovering at the threshold does not warn
+/// on every delivery and every enqueue (bead mimid-1wgh.6.93).
+/// INVENTED, NOT FROM SPEC.
+pub const OUTBOX_WARN_HYSTERESIS_PERCENT: u8 = 10;
 
 /// The least `max_bytes` accepted: the largest request body the server
 /// takes ([`crate::http::MAX_BODY_LEN`]), so a cap cannot be set under
@@ -49,6 +70,9 @@ pub struct OutboxLimits {
     pub max_rows: u64,
     /// The most body octets queued for one destination.
     pub max_bytes: u64,
+    /// The share of either cap, in percent from 1 to 100, at which a
+    /// destination is near full ([`OutboxLimits::near_full`]).
+    pub warn_percent: u8,
 }
 
 impl Default for OutboxLimits {
@@ -56,6 +80,7 @@ impl Default for OutboxLimits {
         Self {
             max_rows: DEFAULT_OUTBOX_MAX_ROWS,
             max_bytes: DEFAULT_OUTBOX_MAX_BYTES,
+            warn_percent: DEFAULT_OUTBOX_WARN_PERCENT,
         }
     }
 }
@@ -75,6 +100,34 @@ impl OutboxLimits {
     pub fn at_cap(self, rows: u64, bytes: u64) -> bool {
         rows > 0 && (rows >= self.max_rows || bytes >= self.max_bytes)
     }
+
+    /// Whether a queue of `rows` rows and `bytes` octets is near full:
+    /// either has reached [`OutboxLimits::warn_percent`] of its cap. A
+    /// queue at its cap is near full too.
+    #[must_use]
+    pub fn near_full(self, rows: u64, bytes: u64) -> bool {
+        rows > 0
+            && (reaches(rows, self.max_rows, self.warn_percent)
+                || reaches(bytes, self.max_bytes, self.warn_percent))
+    }
+
+    /// Whether a queue of `rows` rows and `bytes` octets is far enough
+    /// below the threshold for crossing it again to warn again: both
+    /// under [`OUTBOX_WARN_HYSTERESIS_PERCENT`] points below
+    /// [`OutboxLimits::warn_percent`], or empty.
+    #[must_use]
+    pub fn rearms(self, rows: u64, bytes: u64) -> bool {
+        let rearm = self
+            .warn_percent
+            .saturating_sub(OUTBOX_WARN_HYSTERESIS_PERCENT);
+        rows == 0 || !(reaches(rows, self.max_rows, rearm) || reaches(bytes, self.max_bytes, rearm))
+    }
+}
+
+/// Whether `value` is at least `percent` percent of `cap`, without
+/// overflow.
+fn reaches(value: u64, cap: u64, percent: u8) -> bool {
+    u128::from(value) * 100 >= u128::from(cap) * u128::from(percent)
 }
 
 /// A fanout not queued for a destination at its cap.
@@ -112,6 +165,10 @@ pub struct OutboxDepth {
     /// Whether it is at its cap now ([`OutboxLimits::at_cap`]); never
     /// for the hub's own domain.
     pub at_cap: bool,
+    /// Whether it is near full now ([`OutboxLimits::near_full`]): at or
+    /// past the warning threshold, at its cap included; never for the
+    /// hub's own domain.
+    pub near_full: bool,
 }
 
 /// An undelivered fanout request.
@@ -254,8 +311,9 @@ impl Store {
     }
 
     /// Every destination with rows queued or fanout shed, in order of
-    /// domain: what each holds of the outbox and whether it is at its
-    /// cap (bead mimid-1wgh.6.89). INVENTED, NOT FROM SPEC.
+    /// domain: what each holds of the outbox and whether it is near full
+    /// or at its cap (beads mimid-1wgh.6.89, mimid-1wgh.6.93). INVENTED,
+    /// NOT FROM SPEC.
     ///
     /// # Errors
     ///
@@ -276,8 +334,9 @@ impl Store {
             .map(|(domain, rows, bytes, shed, last_shed, oldest)| {
                 let queued_rows = from_sql_int(rows)?;
                 let queued_bytes = from_sql_int(bytes)?;
-                let at_cap = domain != self.own_domain.as_str()
-                    && self.outbox_limits.at_cap(queued_rows, queued_bytes);
+                let capped = domain != self.own_domain.as_str();
+                let at_cap = capped && self.outbox_limits.at_cap(queued_rows, queued_bytes);
+                let near_full = capped && self.outbox_limits.near_full(queued_rows, queued_bytes);
                 Ok(OutboxDepth {
                     domain,
                     queued_rows,
@@ -286,6 +345,7 @@ impl Store {
                     shed_rows: from_sql_int(shed)?,
                     last_shed_at: last_shed.map(from_sql_int).transpose()?,
                     at_cap,
+                    near_full,
                 })
             })
             .collect()
@@ -464,5 +524,57 @@ impl TryFrom<OutboxSqlRow> for OutboxRow {
             attempts: from_sql_int(row.attempts)?,
             next_attempt_at: from_sql_int(row.next_attempt_at)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: OutboxLimits = OutboxLimits {
+        max_rows: 10,
+        max_bytes: 1_000,
+        warn_percent: 80,
+    };
+
+    /// Bead mimid-1wgh.6.93: near full at 80% of either cap, re-armed
+    /// under 70% of both. Oracle: the percentages of 10 rows and 1000
+    /// octets, counted by hand.
+    #[test]
+    fn near_full_is_either_cap_at_the_threshold_and_rearms_under_both() {
+        assert!(!LIMITS.near_full(0, 0));
+        assert!(!LIMITS.near_full(7, 799));
+        assert!(LIMITS.near_full(8, 0), "8 of 10 rows");
+        assert!(LIMITS.near_full(1, 800), "800 of 1000 octets");
+        assert!(LIMITS.near_full(10, 1_000), "at the cap is near full too");
+        assert!(LIMITS.rearms(0, 0));
+        assert!(LIMITS.rearms(6, 699));
+        assert!(!LIMITS.rearms(7, 0), "70% is not under 70%");
+        assert!(!LIMITS.rearms(1, 700));
+    }
+
+    #[test]
+    fn the_extreme_thresholds() {
+        let at_cap = OutboxLimits {
+            warn_percent: 100,
+            ..LIMITS
+        };
+        assert!(!at_cap.near_full(9, 999));
+        assert!(at_cap.near_full(10, 0));
+        assert!(at_cap.rearms(8, 0), "under 90%");
+        let low = OutboxLimits {
+            warn_percent: 5,
+            ..LIMITS
+        };
+        assert!(low.near_full(1, 0));
+        assert!(!low.rearms(1, 0), "re-armed only when empty");
+        assert!(low.rearms(0, 0));
+        let huge = OutboxLimits {
+            max_rows: u64::MAX,
+            max_bytes: u64::MAX,
+            warn_percent: 100,
+        };
+        assert!(huge.near_full(u64::MAX, 0), "no overflow");
+        assert!(!huge.near_full(u64::MAX - 1, u64::MAX - 1));
     }
 }

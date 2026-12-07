@@ -1276,9 +1276,12 @@ async fn room_lifecycle_across_restart() {
     let heads = provider.store.outbox_heads().await.unwrap();
     assert_eq!(heads.len(), 1, "{heads:?}");
     assert_eq!(heads[0].domain.as_str(), "c.example");
-    assert_eq!(
-        (heads[0].attempts, heads[0].next_attempt_at),
-        (1, FANOUT_MS + 1_000)
+    assert_eq!(heads[0].attempts, 1);
+    // Within the 1 s backoff's jittered upper half (bead mimid-1wgh.6.90).
+    let due = heads[0].next_attempt_at;
+    assert!(
+        (FANOUT_MS + 500..=FANOUT_MS + 1_000).contains(&due),
+        "{due}"
     );
     let before = provider.state().await;
     let stored_secret = provider.store.hub_secret().await.unwrap().unwrap();
@@ -1310,10 +1313,10 @@ async fn room_lifecycle_across_restart() {
     let heads = provider.store.outbox_heads().await.unwrap();
     assert_eq!(
         (heads.len(), heads[0].attempts, heads[0].next_attempt_at),
-        (1, 1, FANOUT_MS + 1_000),
+        (1, 1, due),
         "the pending row survived"
     );
-    fanout_clock.set(FANOUT_MS + 1_000);
+    fanout_clock.set(due);
     provider.worker.wake();
     let mut carol_inbox = Cursor::at("c.example", 0);
     assert_eq!(

@@ -320,6 +320,7 @@ async fn a_fanout_shed_at_the_cap_is_recovered_by_catch_up() {
         .with_outbox_limits(OutboxLimits {
             max_rows: 1,
             max_bytes: 1 << 20,
+            ..OutboxLimits::default()
         });
     let to = follower_side.domain.clone();
     let bodies = [body(1), body(2), body(3)];
