@@ -120,11 +120,23 @@ fn numerics<'a>(lines: &'a [Msg], code: &str) -> Vec<&'a Msg> {
 
 /// Waits for the JOIN of `channel` by `mask` and the NAMES that follow;
 /// the nicks listed, with their prefixes.
+///
+/// An error numeric naming `channel` (4xx, `channel` its second
+/// parameter) fails the test at once: the JOIN was refused and will not
+/// come. Without that exit a refused JOIN left the test waiting, which
+/// in a full workspace run was 11.5 hours (bead mimid-2f1o).
 async fn joined(irc: &mut Irc, mask: &str, channel: &str) -> Vec<String> {
-    irc.until(&format!("JOIN {channel}"), |m| {
-        m.command == "JOIN" && m.source == mask && m.params[0] == channel
-    })
-    .await;
+    let refused = |m: &Msg| {
+        m.command.len() == 3
+            && m.command.starts_with('4')
+            && m.params.get(1).map(String::as_str) == Some(channel)
+    };
+    let join = irc
+        .until(&format!("JOIN {channel}"), |m| {
+            (m.command == "JOIN" && m.source == mask && m.params[0] == channel) || refused(m)
+        })
+        .await;
+    assert!(!refused(&join), "JOIN {channel} refused: {}", join.raw);
     let mut names = Vec::new();
     loop {
         let m = irc.line().await;
@@ -907,7 +919,24 @@ async fn two_daemons_chat_over_irc_and_jmap() {
         })
         .await;
     assert_eq!(seen.params, ["#lobby", "no longer in this room"]);
-    // JOIN of the same name now hosts a new room of bob's alone.
+    // alice's PART line comes from her daemon's sync of the Commit that
+    // removed bob; bob's record is still Leaving until his own daemon
+    // syncs it. JOIN of the name of a room still being left asks to go
+    // back (decision mimid-1wgh.367) while the device is still in the
+    // group, which is a 403 and not the new room (bead mimid-2f1o).
+    let lobby = {
+        let state = bob.store.state();
+        let rooms: Vec<&Room> = state.rooms.values().collect();
+        assert_eq!(rooms.len(), 1, "{rooms:#?}");
+        rooms[0].uri.clone()
+    };
+    until_record(&bob.store, &lobby, "bob is out", |(status, _)| {
+        *status == RoomStatus::Left
+    })
+    .await;
+    // JOIN of the same name now hosts a new room of bob's alone: the
+    // old room is not open, so its hub refuses him and the name is given
+    // up.
     b.send("JOIN #lobby").await;
     let names = joined(&mut b, BOB_MASK, "#lobby").await;
     assert_eq!(names, [format!("@{BOB_NICK}")]);
