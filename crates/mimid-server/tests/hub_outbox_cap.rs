@@ -4,7 +4,9 @@
 //! room's other destinations are not affected, the hub's own domain is
 //! never shed, a destination drained below its cap is queued for again,
 //! the counts survive deletes of every kind and a restart, concurrent
-//! enqueues cannot pass the cap, and `views outbox` reports it.
+//! enqueues cannot pass the cap, and `views outbox` reports it; a
+//! destination nearing its cap is warned of once per crossing (bead
+//! mimid-1wgh.6.93).
 //!
 //! Oracle: the `outbox` and `room_fanout` tables read with SQL of the
 //! test's own, which does not go through the triggers or the counts the
@@ -17,6 +19,7 @@ mod common;
 mod submit;
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,10 +29,13 @@ use common::*;
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::{SubmitMessageResponse, SubmitResult};
 use mimid_server::config::Domain;
-use mimid_server::hub::Hub;
+use mimid_server::hub::fanout::{Fanout, FanoutHandle, LocalDelivery};
+use mimid_server::hub::{Clock, Hub};
+use mimid_server::peer::PeerClient;
 use mimid_server::store::{
     AppendedEvent, EventKind, NewEvent, OutboxDepth, OutboxEntry, OutboxLimits, Store,
 };
+use mimid_telemetry::refusals::Refusal;
 use submit::*;
 use tower::ServiceExt;
 
@@ -145,6 +151,7 @@ async fn a_destination_at_its_cap_is_shed_alone_and_resumes_when_drained() {
     let limits = OutboxLimits {
         max_rows: 2,
         max_bytes: 1 << 20,
+        ..OutboxLimits::default()
     };
     let (store, _hub) = store_with_room(&path, limits).await;
     let to = ["a.example", "b.example", "c.example"];
@@ -207,6 +214,7 @@ async fn the_byte_cap_counts_octets_and_an_empty_queue_takes_anything() {
     let limits = OutboxLimits {
         max_rows: 100,
         max_bytes: 100,
+        ..OutboxLimits::default()
     };
     let (store, _hub) = store_with_room(&path, limits).await;
 
@@ -244,6 +252,7 @@ async fn the_hubs_own_domain_is_never_shed() {
     let limits = OutboxLimits {
         max_rows: 1,
         max_bytes: 1,
+        ..OutboxLimits::default()
     };
     let (store, _hub) = store_with_room(&path, limits).await;
     for n in 1..=3 {
@@ -265,6 +274,7 @@ async fn enqueue_fanout_sheds_at_the_cap_too() {
     let limits = OutboxLimits {
         max_rows: 1,
         max_bytes: 1 << 20,
+        ..OutboxLimits::default()
     };
     let (store, _hub) = store_with_room(&path, limits).await;
     let b = Domain::try_from("b.example".to_owned()).unwrap();
@@ -293,6 +303,7 @@ async fn counts_follow_every_delete_and_survive_a_restart() {
     let limits = OutboxLimits {
         max_rows: 4,
         max_bytes: 1 << 20,
+        ..OutboxLimits::default()
     };
     let (store, hub) = store_with_room(&path, limits).await;
     for n in 1..=4 {
@@ -354,6 +365,7 @@ async fn concurrent_enqueues_never_pass_the_cap() {
     let limits = OutboxLimits {
         max_rows: 5,
         max_bytes: 1 << 20,
+        ..OutboxLimits::default()
     };
     let (store, _hub) = store_with_room(&path, limits).await;
     let mut tasks = tokio::task::JoinSet::new();
@@ -407,6 +419,7 @@ async fn the_hub_accepts_logs_the_shed_and_the_admin_view_shows_it() {
     let limits = OutboxLimits {
         max_rows: 1,
         max_bytes: 1 << 20,
+        ..OutboxLimits::default()
     };
     let store = Store::open_without_fsync(&path, &domain())
         .await
@@ -456,7 +469,7 @@ async fn the_hub_accepts_logs_the_shed_and_the_admin_view_shows_it() {
     let lines: Vec<_> = logs
         .contents()
         .lines()
-        .filter(|line| line.contains("outbox cap"))
+        .filter(|line| line.contains("is at its outbox cap"))
         .map(str::to_owned)
         .collect();
     assert_eq!(lines.len(), 1, "{lines:#?}");
@@ -502,4 +515,161 @@ async fn the_hub_accepts_logs_the_shed_and_the_admin_view_shows_it() {
         .await
         .unwrap();
     assert_eq!(queued(&path).await["b.example"].0, 1);
+}
+
+/// A `LocalDelivery` that takes everything; the near-full test enqueues
+/// nothing for the hub's own domain.
+struct Accepting;
+
+impl LocalDelivery for Accepting {
+    type Error = Infallible;
+
+    async fn deliver(&self, _: &str, _: &[u8], _: u64) -> Result<(), Infallible> {
+        Ok(())
+    }
+}
+
+/// A clock standing still at `T + 1_000`.
+struct Still;
+
+impl Clock for Still {
+    fn now_ms(&self) -> u64 {
+        T + 1_000
+    }
+}
+
+/// Makes the fanout dispatcher look at the outbox, and returns once a
+/// look that began after this call has ended.
+///
+/// A look already under way when the wake is given may report the first
+/// pass; the second pass reported ended after that one was heard, so it
+/// is a later look, which began after the wake. With no peers and
+/// nothing for the hub's own domain there are no workers, so every pass
+/// reported is the dispatcher's.
+async fn look(handle: &FanoutHandle) {
+    for _ in 0..2 {
+        let passed = handle.passed().notified();
+        handle.wake();
+        passed.await;
+    }
+}
+
+/// The rows queued for `domain`, by the store's counts.
+async fn queued_rows(store: &Store, domain: &str) -> u64 {
+    store
+        .outbox_depths()
+        .await
+        .unwrap()
+        .iter()
+        .find(|depth| depth.domain == domain)
+        .map_or(0, |depth| depth.queued_rows)
+}
+
+/// Brings `to`'s queue to `rows` rows of 100 octets, enqueuing or
+/// delivering its head one row at a time, then has the dispatcher look
+/// and checks that `warned` near-full warnings have been counted since
+/// `before`.
+async fn step(store: &Store, handle: &FanoutHandle, before: u64, rows: u64, warned: u64) {
+    let to = Domain::try_from("parked.example".to_owned()).unwrap();
+    loop {
+        let queued = queued_rows(store, to.as_str()).await;
+        if queued == rows {
+            break;
+        }
+        if queued < rows {
+            store
+                .enqueue_fanout(ROOM_ID, &to, &[0; 100], T)
+                .await
+                .unwrap()
+                .expect("under the cap");
+        } else {
+            let head = store.outbox_heads_to(&to).await.unwrap()[0].id;
+            store.mark_delivered(head).await.unwrap();
+        }
+    }
+    look(handle).await;
+    assert_eq!(
+        Refusal::FanoutOutboxNearFull.total() - before,
+        warned,
+        "at {rows} rows"
+    );
+}
+
+/// Bead mimid-1wgh.6.93, through the spawned dispatcher: a destination
+/// crossing 80% of its row cap is warned of once, as WARN
+/// `fanout_outbox_near_full` naming it with its depth and its oldest
+/// row's age; staying above, or falling back only to 70%, does not warn
+/// again; falling under 70% and crossing again does, counted in
+/// `mimid.refusals` though its line falls in the first one's rate-limit
+/// window. `views outbox` shows `nearFull`.
+///
+/// Oracle: rows counted by hand against a cap of 10, and the event's
+/// count ([`Refusal::total`]) after each look. The only test in this
+/// binary that runs the dispatcher, and so the only one to count or log
+/// `fanout_outbox_near_full`, whose window and count are process-wide.
+#[tokio::test]
+async fn a_destination_nearing_its_cap_is_warned_of_once_per_crossing() {
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = OutboxLimits {
+        max_rows: 10,
+        max_bytes: 1 << 20,
+        ..OutboxLimits::default()
+    };
+    let (store, hub) = store_with_room(&dir.path().join("mimid.sqlite"), limits).await;
+    let app = mimid_server::local::router(Arc::new(hub), store.clone(), None);
+    // parked.example is not a configured peer, so its queue is parked:
+    // nothing drains it but this test.
+    let handle = Fanout::new(
+        store.clone(),
+        domain(),
+        PeerClient::new(&domain(), BTreeMap::new()).unwrap(),
+        Accepting,
+        Arc::new(Still),
+    )
+    .spawn();
+    let before = Refusal::FanoutOutboxNearFull.total();
+
+    step(&store, &handle, before, 7, 0).await; // 70%: below the threshold
+    step(&store, &handle, before, 8, 1).await; // 80%: crosses it
+    let view = outbox_view(&app).await;
+    assert_eq!(view["limits"]["warnPercent"], 80);
+    let parked = &view["destinations"][0];
+    assert_eq!(parked["domain"], "parked.example");
+    assert_eq!(parked["nearFull"], true);
+    assert_eq!(parked["atCap"], false);
+    step(&store, &handle, before, 9, 1).await; // staying above
+    step(&store, &handle, before, 7, 1).await; // 70%: not re-armed
+    step(&store, &handle, before, 8, 1).await; // so no flap
+    step(&store, &handle, before, 6, 1).await; // 60%: re-armed
+    assert_eq!(
+        outbox_view(&app).await["destinations"][0]["nearFull"],
+        false
+    );
+    step(&store, &handle, before, 8, 2).await; // crosses again
+
+    let lines: Vec<_> = logs
+        .contents()
+        .lines()
+        .filter(|line| line.contains("nearing its outbox cap"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the second crossing is in the first one's window: {lines:#?}"
+    );
+    let line = &lines[0];
+    assert!(line.contains(" WARN "), "{line}");
+    for field in [
+        "domain=parked.example",
+        "queued_rows=8",
+        "queued_bytes=800",
+        "oldest_age_ms=1000",
+        "max_rows=10",
+        "warn_percent=80",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+    handle.stop().await;
 }

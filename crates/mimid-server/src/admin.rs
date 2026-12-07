@@ -62,9 +62,10 @@
 //!   whether the hub has said that range is older than it keeps (beads
 //!   mimid-1wgh.172.3.2, mimid-1wgh.172.3.3); `views outbox`: for each
 //!   destination of the fanout outbox, the rows and octets queued for
-//!   it, its oldest row's age, whether it is at its cap, and how much
-//!   fanout was shed for it at the cap (bead mimid-1wgh.6.89, decision
-//!   mimid-1wgh.360). The directory has no view here because it is
+//!   it, its oldest row's age, whether it is near full (at the
+//!   `[fanout_outbox] warn_percent` threshold) or at its cap, and how
+//!   much fanout was shed for it at the cap (beads mimid-1wgh.6.89,
+//!   mimid-1wgh.6.93, decision mimid-1wgh.360). The directory has no view here because it is
 //!   served to anyone at `/.well-known/mimi-protocol-directory`.
 //!
 //! The answer's JSON body is printed as is, except that `dump <table>

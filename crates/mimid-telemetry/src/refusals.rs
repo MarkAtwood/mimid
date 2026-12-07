@@ -2,7 +2,7 @@
 //! mimid-sami): a counter for every one, and a line for the first of
 //! each kind in a window.
 //!
-//! Twelve events fire once per item on a path whose volume someone else
+//! The events here fire once per item on a path whose volume someone else
 //! decides. A peer that refuses every delivery, a sender that submits
 //! ten thousand messages whose expiry has passed, or a client that sends
 //! REHASH in a loop against a configuration file that does not parse,
@@ -108,11 +108,17 @@ pub enum Refusal {
     /// decision mimid-1wgh.360). A peer that stops answering decides how
     /// many.
     FanoutOutboxFull,
+    /// mimid-server: a fanout destination whose queue has crossed the
+    /// warning threshold of its outbox cap, once per crossing
+    /// (`hub::fanout`; bead mimid-1wgh.6.93). Not a refusal but its
+    /// forerunner: peers that stop answering together cross together,
+    /// and the window keeps that to one line.
+    FanoutOutboxNearFull,
 }
 
 impl Refusal {
     /// Every refusal, in the order their counts are observed.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::AgentMessageDiscarded,
         Self::AgentJmapPushTooLarge,
         Self::LiveStreamFrameRefused,
@@ -125,6 +131,7 @@ impl Refusal {
         Self::DidWebvhLogRewritten,
         Self::FanoutSequenceIgnored,
         Self::FanoutOutboxFull,
+        Self::FanoutOutboxNearFull,
     ];
 
     /// The stable event name of the line this refusal logs, and the
@@ -144,6 +151,7 @@ impl Refusal {
             Self::DidWebvhLogRewritten => "did_webvh_log_rewritten",
             Self::FanoutSequenceIgnored => "fanout_sequence_ignored",
             Self::FanoutOutboxFull => "fanout_outbox_full",
+            Self::FanoutOutboxNearFull => "fanout_outbox_near_full",
         }
     }
 

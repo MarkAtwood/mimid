@@ -79,8 +79,9 @@ pub use key_packages::{
 pub use keys::{StoredHpkeKey, StoredHubSecret};
 pub use log::{AppendedEvent, EpochSnapshot, EventKind, NewEvent, OutboxEntry};
 pub use outbox::{
-    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ROWS, MIN_OUTBOX_MAX_BYTES, OutboxDepth,
-    OutboxLimits, OutboxRow, ShedFanout,
+    DEFAULT_OUTBOX_MAX_BYTES, DEFAULT_OUTBOX_MAX_ROWS, DEFAULT_OUTBOX_WARN_PERCENT,
+    MIN_OUTBOX_MAX_BYTES, OUTBOX_WARN_HYSTERESIS_PERCENT, OutboxDepth, OutboxLimits, OutboxRow,
+    ShedFanout,
 };
 pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
 pub use retention::ExpiredEvents;

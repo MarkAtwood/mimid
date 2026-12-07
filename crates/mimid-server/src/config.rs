@@ -31,6 +31,7 @@
 //! [fanout_outbox]
 //! max_rows = 1000000
 //! max_bytes = 1073741824
+//! warn_percent = 80       # warn of a destination at 80% of either cap
 //!
 //! # Optional: when the hub refuses work 429 (crate::admission, decision
 //! # mimid-1wgh.361): a queue whose requests have all waited over
@@ -378,6 +379,12 @@ pub struct FanoutOutbox {
     /// ([`crate::store::DEFAULT_OUTBOX_MAX_BYTES`] by default).
     #[serde(default = "default_outbox_max_bytes")]
     pub max_bytes: u64,
+    /// The share of either cap, in percent from 1 to 100, at which a
+    /// destination is warned of as near full
+    /// ([`crate::store::DEFAULT_OUTBOX_WARN_PERCENT`] by default; bead
+    /// mimid-1wgh.6.93).
+    #[serde(default = "default_outbox_warn_percent")]
+    pub warn_percent: u8,
 }
 
 impl Default for FanoutOutbox {
@@ -386,6 +393,7 @@ impl Default for FanoutOutbox {
         Self {
             max_rows: limits.max_rows,
             max_bytes: limits.max_bytes,
+            warn_percent: limits.warn_percent,
         }
     }
 }
@@ -397,6 +405,7 @@ impl FanoutOutbox {
         crate::store::OutboxLimits {
             max_rows: self.max_rows,
             max_bytes: self.max_bytes,
+            warn_percent: self.warn_percent,
         }
     }
 }
@@ -407,6 +416,10 @@ fn default_outbox_max_rows() -> u64 {
 
 fn default_outbox_max_bytes() -> u64 {
     crate::store::DEFAULT_OUTBOX_MAX_BYTES
+}
+
+fn default_outbox_warn_percent() -> u8 {
+    crate::store::DEFAULT_OUTBOX_WARN_PERCENT
 }
 
 /// The `[key_material_rate]` table.
@@ -537,7 +550,9 @@ impl Config {
     /// under [`crate::client_idle::MIN_CLIENT_IDLE_SECS`], and
     /// [`ConfigError::FanoutOutboxMaxRowsZero`] or
     /// [`ConfigError::FanoutOutboxMaxBytesTooSmall`] for a
-    /// `[fanout_outbox]` that could not hold one message.
+    /// `[fanout_outbox]` that could not hold one message, and
+    /// [`ConfigError::FanoutOutboxWarnPercent`] for a `warn_percent`
+    /// outside 1 to 100.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text)?;
         if config.blob_lifetime_secs < crate::store::MIN_BLOB_LIFETIME_SECS {
@@ -559,6 +574,11 @@ impl Config {
         if config.fanout_outbox.max_bytes < crate::store::MIN_OUTBOX_MAX_BYTES {
             return Err(ConfigError::FanoutOutboxMaxBytesTooSmall(
                 config.fanout_outbox.max_bytes,
+            ));
+        }
+        if !(1..=100).contains(&config.fanout_outbox.warn_percent) {
+            return Err(ConfigError::FanoutOutboxWarnPercent(
+                config.fanout_outbox.warn_percent,
             ));
         }
         for (key, value) in [
@@ -697,6 +717,11 @@ pub enum ConfigError {
         min = crate::store::MIN_OUTBOX_MAX_BYTES
     )]
     FanoutOutboxMaxBytesTooSmall(u64),
+    /// `[fanout_outbox] warn_percent` is 0, which would warn of every
+    /// destination with a row queued, or over 100, which would never
+    /// warn.
+    #[error("fanout_outbox.warn_percent = {0} must be from 1 to 100")]
+    FanoutOutboxWarnPercent(u8),
 }
 
 /// A lowercase DNS domain name.
@@ -1097,8 +1122,10 @@ mod tests {
         ));
     }
 
-    /// `[fanout_outbox]` (decision mimid-1wgh.360): each key defaults on
-    /// its own, and a cap that could not hold one message is refused.
+    /// `[fanout_outbox]` (decision mimid-1wgh.360, bead
+    /// mimid-1wgh.6.93): each key defaults on its own, a cap that could
+    /// not hold one message is refused, and so is a warning threshold
+    /// outside 1 to 100 percent.
     #[test]
     fn fanout_outbox_defaults_overrides_and_floors() {
         use crate::store::{MIN_OUTBOX_MAX_BYTES, OutboxLimits};
@@ -1108,6 +1135,7 @@ mod tests {
             OutboxLimits {
                 max_rows: 1_000_000,
                 max_bytes: 1 << 30,
+                warn_percent: 80,
             }
         );
         assert_eq!(
@@ -1115,6 +1143,7 @@ mod tests {
             OutboxLimits {
                 max_rows: 5,
                 max_bytes: 1 << 30,
+                warn_percent: 80,
             }
         );
         let floor = format!("max_bytes = {MIN_OUTBOX_MAX_BYTES}");
@@ -1123,8 +1152,32 @@ mod tests {
             OutboxLimits {
                 max_rows: 1_000_000,
                 max_bytes: MIN_OUTBOX_MAX_BYTES,
+                warn_percent: 80,
             }
         );
+        for percent in [1_u8, 100] {
+            assert_eq!(
+                with(&format!("warn_percent = {percent}"))
+                    .unwrap()
+                    .fanout_outbox
+                    .limits()
+                    .warn_percent,
+                percent
+            );
+        }
+        for percent in [0_u8, 101, 255] {
+            assert!(matches!(
+                with(&format!("warn_percent = {percent}")),
+                Err(ConfigError::FanoutOutboxWarnPercent(n)) if n == percent
+            ));
+        }
+        for bad in [
+            "warn_percent = 256",
+            "warn_percent = -1",
+            "warn_percent = 0.8",
+        ] {
+            assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
         assert!(matches!(
             with("max_rows = 0"),
             Err(ConfigError::FanoutOutboxMaxRowsZero)

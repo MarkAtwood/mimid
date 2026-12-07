@@ -83,13 +83,15 @@
 //!   log reaches, and what this server holds as a follower (INVENTED,
 //!   NOT FROM SPEC; bead mimid-1wgh.172.3.2);
 //! - `GET /local/v1/views/outbox`: the fanout outbox per destination, as
-//!   `{"now", "limits": {"maxRows", "maxBytes"}, "destinations":
-//!   [{"domain", "own", "queuedRows", "queuedBytes", "oldestEnqueuedAt",
-//!   "oldestAgeMs", "atCap", "shedRows", "lastShedAt"}, ...]}`, times in
-//!   milliseconds by the hub's clock, `null` where there is none; a
-//!   destination is listed while it has rows queued or has ever been
-//!   shed for (INVENTED, NOT FROM SPEC; bead mimid-1wgh.6.89, decision
-//!   mimid-1wgh.360);
+//!   `{"now", "limits": {"maxRows", "maxBytes", "warnPercent"},
+//!   "destinations": [{"domain", "own", "queuedRows", "queuedBytes",
+//!   "oldestEnqueuedAt", "oldestAgeMs", "nearFull", "atCap", "shedRows",
+//!   "lastShedAt"}, ...]}`, times in milliseconds by the hub's clock,
+//!   `null` where there is none; `nearFull` when either count has
+//!   reached `warnPercent` of its cap, `atCap` included; a destination
+//!   is listed while it has rows queued or has ever been shed for
+//!   (INVENTED, NOT FROM SPEC; beads mimid-1wgh.6.89, mimid-1wgh.6.93,
+//!   decision mimid-1wgh.360);
 //! - `POST /local/v1/danger/sql`: a statement run against this
 //!   provider's database, after which the hub's rooms are rebuilt from
 //!   what it now says, so a running server cannot be left disagreeing
@@ -520,8 +522,8 @@ async fn followers_view(State(store): State<Store>) -> Response {
 }
 
 /// `GET /local/v1/views/outbox`: what each destination holds of the
-/// fanout outbox, and whether it is at its cap (decision
-/// mimid-1wgh.360).
+/// fanout outbox, and whether it is near full or at its cap (decision
+/// mimid-1wgh.360, bead mimid-1wgh.6.93).
 async fn outbox_view(State(state): State<LocalState>) -> Response {
     let depths = match state.store.outbox_depths().await {
         Ok(depths) => depths,
@@ -532,7 +534,11 @@ async fn outbox_view(State(state): State<LocalState>) -> Response {
     let limits = state.store.outbox_limits();
     Json(serde_json::json!({
         "now": now,
-        "limits": {"maxRows": limits.max_rows, "maxBytes": limits.max_bytes},
+        "limits": {
+            "maxRows": limits.max_rows,
+            "maxBytes": limits.max_bytes,
+            "warnPercent": limits.warn_percent,
+        },
         "destinations": depths
             .iter()
             .map(|depth| serde_json::json!({
@@ -542,6 +548,7 @@ async fn outbox_view(State(state): State<LocalState>) -> Response {
                 "queuedBytes": depth.queued_bytes,
                 "oldestEnqueuedAt": depth.oldest_enqueued_at,
                 "oldestAgeMs": depth.oldest_enqueued_at.map(|at| now.saturating_sub(at)),
+                "nearFull": depth.near_full,
                 "atCap": depth.at_cap,
                 "shedRows": depth.shed_rows,
                 "lastShedAt": depth.last_shed_at,

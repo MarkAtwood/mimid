@@ -746,6 +746,7 @@ async fn survive_dead_peer() {
     let limits = OutboxLimits {
         max_rows,
         max_bytes: MIN_OUTBOX_MAX_BYTES,
+        ..OutboxLimits::default()
     };
     let rig = Rig::start(peers, Some(limits)).await;
     let mut rooms = load_rooms(&rig.hub, knob("MIMID_LOAD_ROOMS", 16), "d").await;

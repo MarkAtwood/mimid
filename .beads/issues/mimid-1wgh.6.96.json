@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.96",
+  "title": "Scaling out: room-family shards behind one domain (design only; docs/design/scaling-out.md)",
+  "description": "Mark 2026-12-06: 'when we ever have to hyperscale, we can start running N hubs on N hosts and have M room families per hub, knapsacked by sizes'. Recorded in docs/design/scaling-out.md: stateless front tier (TLS, provider auth, admission), hub tier sharded by room family (a room and its parent-dependent rooms, room-policy-04 §5), follower tier sharded by user, placement by a routing directory packed by load (not a hash), live migration of a family behind one public domain, limits (one room is one host; fixed-membership uniqueness is global; the live stream needs user affinity). Not to be built for the reference implementation; work meanwhile should not close the door.",
+  "status": "open",
+  "priority": 4,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T01:07:22.447142456Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T01:07:22.447142456Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.96",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-07T01:07:23.162519019Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
