@@ -91,8 +91,9 @@ pub(super) async fn report_abuse(
     // policy component is refused at creation (decision mimid-1wgh.6.51),
     // so an unusable one is defence in depth.
     let (franking_agent, state) = {
-        let rooms = hub.rooms.lock().await;
-        let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+        let _gate = hub.gate.read().await;
+        let held = hub.hold(room_id).await?;
+        let room = held.get()?;
         let franking_agent = if room::is_franked(&room.observer)? {
             // create_room checked that this is present and names the hub's
             // key.

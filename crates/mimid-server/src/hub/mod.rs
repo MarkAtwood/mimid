@@ -48,6 +48,13 @@
 //! - If a room cannot be rebuilt after a failed request, it is dropped from
 //!   memory, and requests for it get [`HubError::NoSuchRoom`] until the hub
 //!   restarts. Its stored state is kept (decision mimid-1wgh.6.58).
+//! - Each room has a lock of its own (`registry.rs`; bead
+//!   mimid-1wgh.6.85), held across its store write, so one room still
+//!   takes one request at a time; rooms share the store's single writer.
+//!   The rules across rooms (room-policy-04 §5) read the other rooms'
+//!   facts as of their last accepted Commit, published before that
+//!   Commit's store write: a write that then fails can have caused
+//!   another room's Commit to be refused for facts never stored.
 //! - The fanout worker is woken after each write only if
 //!   [`Hub::with_fanout`] gave the hub its handle; otherwise it finds the
 //!   rows on its next pass.
@@ -65,6 +72,7 @@ mod keys;
 mod operator;
 pub mod policy;
 mod refusal;
+mod registry;
 mod room;
 mod state;
 mod submit;
@@ -78,7 +86,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mimi_mls::mls_didwebvh::CodePoints;
 use mimi_mls::observer::{Observer, ObserverError, ObserverStart, ProposalKind as MlsProposal};
 use mimi_mls::wire::ProposalRef;
-use tokio::sync::Mutex;
 
 use crate::config::{BaseUrl, Domain};
 use crate::peer::{PeerClient, PeerError};
@@ -281,10 +288,13 @@ pub struct Hub {
     store: Store,
     signing_key: HubSigningKey,
     clock: Arc<dyn Clock>,
-    /// ponytail: one lock serializes every hub write across all rooms,
-    /// matching SQLite's single writer (decision mimid-1wgh.6.7). Upgrade
-    /// path: per-room locks, with no schema change.
-    rooms: Mutex<BTreeMap<String, Room>>,
+    /// Every hosted room, each behind a lock of its own (bead
+    /// mimid-1wgh.6.85; see `registry.rs`).
+    rooms: registry::Registry,
+    /// Held for reading by each request while it holds a room, and for
+    /// writing by [`Hub::admin_statement`], which rebuilds every room
+    /// (see `registry.rs`).
+    gate: tokio::sync::RwLock<()>,
     /// The fanout worker to wake after enqueuing rows, if any.
     fanout: Option<FanoutHandle>,
     /// The client that forwards keyMaterial requests, if any.
@@ -424,7 +434,8 @@ impl Hub {
             store,
             signing_key,
             clock,
-            rooms: Mutex::new(rooms),
+            rooms: registry::Registry::with(rooms),
+            gate: tokio::sync::RwLock::new(()),
             fanout: None,
             peers: None,
             asset_client: None,
@@ -690,8 +701,9 @@ impl Hub {
         message: &mimi_mls::wire::SemiPrivateMessage,
     ) -> Result<mimi_mls::wire::Opened, HubError> {
         let reference = self.external_receiver_ref()?;
-        let rooms = self.rooms.lock().await;
-        let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+        let _gate = self.gate.read().await;
+        let held = self.hold(room_id).await?;
+        let room = held.get()?;
         // RFC 9420 §6 makes these receiver checks a MUST, and the frame
         // carries both in the clear. Without them the hub accepts a
         // member's handshake whatever group and epoch it names. The
@@ -793,8 +805,8 @@ impl Hub {
         ratchet_tree: &[u8],
     ) -> Result<(), HubError> {
         room::check_room_id(room_id, &self.domain)?;
-        let mut rooms = self.rooms.lock().await;
-        if rooms.contains_key(room_id) {
+        let _gate = self.gate.read().await;
+        if self.rooms.slot(room_id).is_some() {
             return Err(HubError::RoomExists);
         }
         let mls_store = mimi_mls::Store::open_in_memory().map_err(HubError::MlsStore)?;
@@ -812,12 +824,6 @@ impl Hub {
         if cipher_suite != SUITE_1 {
             return Err(HubError::UnsupportedCipherSuite { cipher_suite });
         }
-        if rooms
-            .values()
-            .any(|room| room.observer.group_id() == observer.group_id())
-        {
-            return Err(HubError::GroupExists);
-        }
         room::check_no_embedded_tree(group_info)?;
         room::check_group(
             &observer,
@@ -829,7 +835,25 @@ impl Hub {
             &self.limits,
         )?;
         room::check_room_metadata(&observer, room_id)?;
-        room::check_parent(&rooms, room_id, &observer)?;
+        // The checks against the other rooms and the reservation of the
+        // room ID are one hold of the map, so two creations of one room
+        // or of one group cannot both pass.
+        let slot = {
+            let map = self.rooms.map();
+            if map.contains_key(room_id) {
+                return Err(HubError::RoomExists);
+            }
+            if map
+                .values()
+                .any(|entry| entry.facts.group_id == observer.group_id())
+            {
+                return Err(HubError::GroupExists);
+            }
+            room::check_parent(&map, room_id, &observer)?;
+            drop(map);
+            self.rooms
+                .reserve(room_id, registry::RoomFacts::of(&observer, room_id))
+        };
 
         let snapshot = RoomSnapshot {
             room_id: room_id.to_owned(),
@@ -839,23 +863,23 @@ impl Hub {
             ratchet_tree: ratchet_tree.to_vec(),
             created_at: self.clock.now_ms(),
         };
-        self.store.insert_room(&snapshot).await?;
+        if let Err(error) = self.store.insert_room(&snapshot).await {
+            self.rooms.remove(room_id, &slot);
+            return Err(error.into());
+        }
         tracing::info!(
             name: "room_created",
             room_id,
             epoch = snapshot.epoch,
             "room created"
         );
-        rooms.insert(
-            snapshot.room_id,
-            Room {
-                mls_store,
-                observer,
-                pending: Vec::new(),
-                app_data: PendingAppData::default(),
-                last_accepted_at: 0,
-            },
-        );
+        registry::Held::lock(slot, false).await.fill(Room {
+            mls_store,
+            observer,
+            pending: Vec::new(),
+            app_data: PendingAppData::default(),
+            last_accepted_at: 0,
+        });
         Ok(())
     }
 
@@ -866,8 +890,9 @@ impl Hub {
     /// Returns [`HubError::NoSuchRoom`] if the room is not hosted here, and
     /// [`HubError::Mls`] if the state cannot be encoded.
     pub async fn public_state(&self, room_id: &str) -> Result<PublicState, HubError> {
-        let rooms = self.rooms.lock().await;
-        let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+        let _gate = self.gate.read().await;
+        let held = self.hold(room_id).await?;
+        let room = held.get()?;
         Ok(PublicState {
             epoch: room.observer.epoch(),
             group_context: room.observer.group_context().map_err(HubError::Mls)?,
@@ -878,11 +903,18 @@ impl Hub {
     /// A summary of every hosted room, or only of `room_id` when given
     /// (empty if it is not hosted here), ordered by room ID.
     pub async fn room_summaries(&self, room_id: Option<&str>) -> Vec<RoomSummary> {
-        let rooms = self.rooms.lock().await;
-        rooms
-            .iter()
-            .filter(|(id, _)| room_id.is_none_or(|wanted| wanted == id.as_str()))
-            .map(|(id, room)| {
+        let _gate = self.gate.read().await;
+        let mut summaries = Vec::new();
+        // One room at a time: a summary waits for that room's lock only.
+        for (id, slot) in self.rooms.slots() {
+            if room_id.is_some_and(|wanted| wanted != id.as_str()) {
+                continue;
+            }
+            let held = registry::Held::lock(slot, false).await;
+            let Ok(room) = held.get() else {
+                continue;
+            };
+            summaries.push({
                 let observer = &room.observer;
                 let participants = observer
                     .component(mimi_protocol::component_id::PARTICIPANT_LIST)
@@ -922,8 +954,9 @@ impl Hub {
                     participants,
                     roles,
                 }
-            })
-            .collect()
+            });
+        }
+        summaries
     }
 
     /// The current display text (protocol-07 §7.6 `RoomMetaData`) of each
@@ -936,22 +969,30 @@ impl Hub {
         &self,
         room_ids: impl IntoIterator<Item = &'a str>,
     ) -> BTreeMap<String, RoomTexts> {
-        let rooms = self.rooms.lock().await;
-        room_ids
+        // Looked up before the first await, so the caller's iterator is
+        // not held across one.
+        let slots: Vec<(String, Arc<registry::RoomSlot>)> = room_ids
             .into_iter()
-            .filter_map(|room_id| {
-                let data = rooms
-                    .get(room_id)?
-                    .observer
-                    .component(mimi_protocol::component_id::ROOM_METADATA)?;
-                let metadata = components::decode::<mimi_protocol::RoomMetaData>(
-                    mimi_protocol::component_id::ROOM_METADATA,
-                    data,
-                )
-                .ok()?;
-                Some((room_id.to_owned(), RoomTexts::from(&metadata)))
-            })
-            .collect()
+            .filter_map(|room_id| Some((room_id.to_owned(), self.rooms.slot(room_id)?)))
+            .collect();
+        let _gate = self.gate.read().await;
+        let mut texts = BTreeMap::new();
+        for (room_id, slot) in slots {
+            let held = registry::Held::lock(slot, false).await;
+            let Some(data) = held.get().ok().and_then(|room| {
+                room.observer
+                    .component(mimi_protocol::component_id::ROOM_METADATA)
+            }) else {
+                continue;
+            };
+            if let Ok(metadata) = components::decode::<mimi_protocol::RoomMetaData>(
+                mimi_protocol::component_id::ROOM_METADATA,
+                data,
+            ) {
+                texts.insert(room_id, RoomTexts::from(&metadata));
+            }
+        }
+        texts
     }
 
     /// protocol-07 §5.3 `POST /update/{roomId}`: validates the Commit or
@@ -1243,18 +1284,61 @@ impl Hub {
     /// [`HubError::Store`] if the statement cannot be run, and
     /// [`HubError::Rebuild`] if a room no longer rebuilds afterwards.
     pub async fn admin_statement(&self, statement: &str) -> Result<(u64, usize), HubError> {
-        let mut rooms = self.rooms.lock().await;
+        // Every room still: each request holds the gate for reading.
+        let _gate = self.gate.write().await;
         let changed = self.store.run_statement(statement).await?;
-        *rooms = rebuild_rooms(&self.store, self.requirements).await?;
+        let rooms = self
+            .rooms
+            .replace(rebuild_rooms(&self.store, self.requirements).await?);
         tracing::info!(
             name: "admin_statement_ran",
             rows = changed,
-            rooms = rooms.len(),
+            rooms,
             tables = crate::store::dump::invariants(statement).len(),
             "an operator ran a statement through the local listener and the hub's rooms \
              were rebuilt"
         );
-        Ok((changed, rooms.len()))
+        Ok((changed, rooms))
+    }
+
+    /// The room `room_id`, held: its lock taken. The caller holds the
+    /// gate for reading.
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::NoSuchRoom`] if the room is not hosted here, is being
+    /// created, or was dropped after a failed rebuild.
+    async fn hold(&self, room_id: &str) -> Result<registry::Held, HubError> {
+        let slot = self.rooms.slot(room_id).ok_or(HubError::NoSuchRoom)?;
+        let mut held = registry::Held::lock(slot, false).await;
+        held.room()?;
+        Ok(held)
+    }
+
+    /// Test only (feature `test-no-fsync`): holds the room `room_id` as a
+    /// request does while it works on it, until the returned value is
+    /// dropped, so that a test can see what waits for it and what does
+    /// not (bead mimid-1wgh.6.85).
+    ///
+    /// # Errors
+    ///
+    /// [`HubError::NoSuchRoom`] if the room is not hosted here.
+    #[cfg(any(test, feature = "test-no-fsync"))]
+    #[doc(hidden)]
+    pub async fn hold_room_for_test(&self, room_id: &str) -> Result<impl Send + '_, HubError> {
+        let gate = self.gate.read().await;
+        let held = self.hold(room_id).await?;
+        Ok((gate, held))
+    }
+
+    /// As [`Hub::hold`], for a request that writes the room: an update or
+    /// a submitMessage.
+    ///
+    /// # Errors
+    ///
+    /// As [`Hub::hold`].
+    async fn hold_for_write(&self, room_id: &str) -> Result<registry::Held, HubError> {
+        self.hold(room_id).await
     }
 }
 
@@ -1361,36 +1445,49 @@ async fn last_accepted_at(store: &Store, room_id: &str) -> Result<u64, HubError>
         .ok_or(StoreError::Corrupt("hosted room is not stored"))?)
 }
 
-/// Replaces the room `room_id` in `rooms` with one rebuilt from its stored
+/// Replaces the held room `room_id` with one rebuilt from its stored
 /// snapshot and pending proposals, undoing in-memory changes that were not
-/// stored. If that fails, the room is left out of `rooms` (decision
-/// mimid-1wgh.6.58).
-async fn restore_room(
-    hub: &Hub,
-    rooms: &mut BTreeMap<String, Room>,
-    room_id: &str,
-) -> Result<(), HubError> {
-    rooms.remove(room_id);
-    let snapshot = hub
-        .store
-        .room(room_id)
-        .await?
-        .ok_or(StoreError::Corrupt("hosted room is not stored"))?;
-    let pending = hub.store.pending_proposals(room_id, snapshot.epoch).await?;
-    let last_accepted_at = last_accepted_at(&hub.store, room_id).await?;
-    let room = rebuild(
-        &snapshot,
-        &pending,
-        last_accepted_at,
-        hub.requirements.did_webvh,
-    )?;
-    tracing::debug!(
-        room_id,
-        epoch = snapshot.epoch,
-        "room rebuilt from its stored state"
-    );
-    rooms.insert(snapshot.room_id, room);
-    Ok(())
+/// stored, and its facts with the rebuilt room's. If that fails, the room
+/// is taken out of the hub (decision mimid-1wgh.6.58).
+async fn restore_room(hub: &Hub, held: &mut registry::Held, room_id: &str) -> Result<(), HubError> {
+    held.take();
+    let rebuilt = async {
+        let snapshot = hub
+            .store
+            .room(room_id)
+            .await?
+            .ok_or(StoreError::Corrupt("hosted room is not stored"))?;
+        let pending = hub.store.pending_proposals(room_id, snapshot.epoch).await?;
+        let last_accepted_at = last_accepted_at(&hub.store, room_id).await?;
+        let room = rebuild(
+            &snapshot,
+            &pending,
+            last_accepted_at,
+            hub.requirements.did_webvh,
+        )?;
+        tracing::debug!(
+            room_id,
+            epoch = snapshot.epoch,
+            "room rebuilt from its stored state"
+        );
+        Ok::<_, HubError>(room)
+    }
+    .await;
+    match rebuilt {
+        Ok(room) => {
+            hub.rooms.set_facts(
+                room_id,
+                &held.slot,
+                registry::RoomFacts::of(&room.observer, room_id),
+            );
+            held.fill(room);
+            Ok(())
+        }
+        Err(error) => {
+            hub.rooms.remove(room_id, &held.slot);
+            Err(error)
+        }
+    }
 }
 
 /// An error from the hub.

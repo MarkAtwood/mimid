@@ -100,8 +100,9 @@ impl Hub {
         cause: Cause,
     ) -> Result<Vec<u8>, HubError> {
         let request = {
-            let rooms = self.rooms.lock().await;
-            let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+            let _gate = self.gate.read().await;
+            let held = self.hold(room_id).await?;
+            let room = held.get()?;
             let observer = &room.observer;
             let list = observer
                 .component(PARTICIPANT_LIST)

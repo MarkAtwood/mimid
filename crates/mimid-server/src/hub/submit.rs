@@ -1,7 +1,7 @@
 //! protocol-07 §5.4 `POST /submitMessage/{roomId}`: accept, frank and
 //! enqueue an application message for fanout.
 //!
-//! The steps, under the hub's writer lock (decision mimid-1wgh.6.7):
+//! The steps, under the room's lock (`registry.rs`; bead mimid-1wgh.6.85):
 //!
 //! 1. Look up the room, then decode the [`SubmitMessageRequest`]. The body
 //!    size cap is [`crate::http::MAX_BODY_LEN`], enforced before the body
@@ -77,12 +77,10 @@ pub(super) async fn submit_message(
     from: &Domain,
     request: &[u8],
 ) -> Result<Vec<u8>, HubError> {
-    let mut rooms = hub.rooms.lock().await;
+    let _gate = hub.gate.read().await;
     // A `&Room` must not live across an await: the Observer's MLS store is
-    // not `Sync`. The room is looked up again after each await.
-    if !rooms.contains_key(room_id) {
-        return Err(HubError::NoSuchRoom);
-    }
+    // not `Sync`. The room is borrowed from `held` again after each await.
+    let mut held = hub.hold_for_write(room_id).await?;
     let decoded =
         SubmitMessageRequest::tls_deserialize_exact(request).map_err(HubError::InvalidRequest)?;
     let hash = Sha256::digest(request);
@@ -94,7 +92,7 @@ pub(super) async fn submit_message(
         .event_accepted_at(room_id, EventKind::Application, &hash)
         .await?
     {
-        let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+        let room = held.get()?;
         // In a franked room only messages with a frank_aad item are ever
         // accepted; in a room without franking none were franked (decision
         // mimid-1wgh.52). Whether the room is franked is read now: a room
@@ -121,7 +119,7 @@ pub(super) async fn submit_message(
         });
     }
 
-    let room = rooms.get_mut(room_id).ok_or(HubError::NoSuchRoom)?;
+    let room = held.room()?;
     let accepted = match check(hub, room, room_id, from, &decoded)? {
         Checked::Refused(response) => return Ok(response),
         Checked::Accepted(accepted) => accepted,
@@ -157,6 +155,7 @@ pub(super) async fn submit_message(
         destinations = outbox.len(),
         "application message accepted"
     );
+    drop(held);
     hub.wake_fanout();
     Ok(accepted.response)
 }

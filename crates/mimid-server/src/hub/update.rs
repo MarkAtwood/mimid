@@ -1,7 +1,7 @@
 //! protocol-07 §5.3 `POST /update/{roomId}`: accept a Commit or proposals,
 //! log them in hub order and enqueue their fanout.
 //!
-//! The steps, under the hub's writer lock (decision mimid-1wgh.6.7):
+//! The steps, under the room's lock (`registry.rs`; bead mimid-1wgh.6.85):
 //!
 //! 1. Look up the room, then decode the [`UpdateRequest`]. The body size
 //!    cap is [`crate::http::MAX_BODY_LEN`], enforced before the body reaches
@@ -147,8 +147,9 @@
 //!   one replay of the pending proposals. Upgrade path: an Observer call
 //!   that drops stored proposals.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::iter;
+use std::sync::Arc;
 
 use mimi_mls::member::Sender;
 use mimi_mls::observer::{
@@ -169,6 +170,7 @@ use super::policy::{
     self, AppDataOp, Commit, Committer, Origin, Proposal, ProposalKind, ProposalSender, RoomState,
 };
 use super::refusal::Reason;
+use super::registry::{Entry, Held, RoomFacts};
 use super::room::{self, GROUP_INFO_MESSAGE_HEADER};
 use super::state::{identity_domain, member_domains, room_state};
 use super::{Hub, HubError, PendingAppData, Room, group_info, restore_room};
@@ -193,12 +195,34 @@ pub(super) async fn update(
     from: &Domain,
     request: &[u8],
 ) -> Result<(Vec<u8>, Option<Reason>), HubError> {
-    let mut rooms = hub.rooms.lock().await;
-    // A `&Room` must not live across an await: the Observer's MLS store is
-    // not `Sync`. The room is looked up again after each await.
-    if !rooms.contains_key(room_id) {
-        return Err(HubError::NoSuchRoom);
+    let (answer, cascade) = {
+        let _gate = hub.gate.read().await;
+        update_room(hub, room_id, from, request).await?
+    };
+    // After the gate and the room are let go: each removal is a request
+    // of its own (`registry.rs`). Boxed: this re-enters `update` for the
+    // child room, where the proposal path takes no cascade of its own.
+    if !cascade.is_empty() {
+        Box::pin(propose_cascade(hub, room_id, cascade)).await;
     }
+    Ok(answer)
+}
+
+/// The removals from parent-dependent rooms an accepted Commit leads to:
+/// each child with the departed users it still lists (step 12).
+type Cascade = Vec<(String, Vec<Vec<u8>>)>;
+
+/// [`update`] under the gate: the answer, and the removals to propose
+/// once the room is let go.
+async fn update_room(
+    hub: &Hub,
+    room_id: &str,
+    from: &Domain,
+    request: &[u8],
+) -> Result<((Vec<u8>, Option<Reason>), Cascade), HubError> {
+    // A `&Room` must not live across an await: the Observer's MLS store is
+    // not `Sync`. The room is borrowed from `held` again after each await.
+    let mut held = hub.hold_for_write(room_id).await?;
     let decoded =
         UpdateRequest::tls_deserialize_exact(request).map_err(HubError::InvalidRequest)?;
     let hash = Sha256::digest(request);
@@ -209,23 +233,20 @@ pub(super) async fn update(
     // Decision mimid-1wgh.6.50: retries are answered before any other check.
     if let Some(accepted_at) = hub.store.event_accepted_at(room_id, kind, &hash).await? {
         tracing::debug!(room_id, "update retry answered from the log");
-        return Ok((success(accepted_at)?, None));
+        return Ok(((success(accepted_at)?, None), Vec::new()));
     }
 
-    let fixed_elsewhere = fixed_rooms_elsewhere(&rooms, room_id);
-    // room-policy-04 §5's cascade: only a Commit can change who is in
-    // this room, and the set is only needed if a room hosted here depends
-    // on it as its parent (decision mimid-1wgh.111).
-    let children = match kind {
-        EventKind::Commit => parent_dependent_children(&rooms, room_id),
-        _ => Vec::new(),
+    let room = held.room()?;
+    // What the Commit changes is judged against the room as it is now;
+    // only a Commit changes the facts the other rooms read.
+    let facts_before = match kind {
+        EventKind::Commit => Some(RoomFacts::of(&room.observer, room_id)),
+        _ => None,
     };
-    let listed_before = if children.is_empty() {
-        BTreeSet::new()
-    } else {
-        listed_participants(&rooms, room_id)
+    let fixed_elsewhere = match &facts_before {
+        Some(facts) => fixed_rooms_elsewhere(&hub.rooms.map(), room_id, facts),
+        None => Vec::new(),
     };
-    let room = rooms.get_mut(room_id).ok_or(HubError::NoSuchRoom)?;
     let staged = match &decoded.bundle {
         HandshakeBundle::Commit {
             proposal_or_commit,
@@ -247,21 +268,32 @@ pub(super) async fn update(
             more_proposals,
         } => stage_proposals(hub, room, room_id, from, proposal_or_commit, more_proposals),
     };
-    let staged = staged.and_then(|staged| check_parent_rules(&rooms, room_id, staged));
-    let accepted = match staged {
-        Ok(Outcome::Accept(accepted)) => *accepted,
-        Ok(Outcome::Respond {
-            response,
-            restore,
-            reason,
-        }) => {
+    // Step 10's rules for a parent-dependent room and room-policy-04 §5's
+    // uniqueness of a fixed-membership room's participants, against the
+    // other rooms, and the room's new facts published (`registry.rs`).
+    let staged = staged.and_then(|staged| match (staged, &facts_before) {
+        (Outcome::Accept(accepted), Some(before)) => {
+            publish_commit(hub, &held, room_id, before, accepted)
+        }
+        (staged, _) => Ok((staged, Vec::new())),
+    });
+    let (accepted, cascade) = match staged {
+        Ok((Outcome::Accept(accepted), cascade)) => (*accepted, cascade),
+        Ok((
+            Outcome::Respond {
+                response,
+                restore,
+                reason,
+            },
+            _,
+        )) => {
             if restore {
-                restore_room(hub, &mut rooms, room_id).await?;
+                restore_room(hub, &mut held, room_id).await?;
             }
-            return Ok((response, reason));
+            return Ok(((response, reason), Vec::new()));
         }
         Err(error) => {
-            restore_after_error(hub, &mut rooms, room_id).await;
+            restore_after_error(hub, &mut held, room_id).await;
             return Err(error);
         }
     };
@@ -305,12 +337,12 @@ pub(super) async fn update(
             appended.seq
         }
         Err(error) => {
-            restore_after_error(hub, &mut rooms, room_id).await;
+            restore_after_error(hub, &mut held, room_id).await;
             return Err(error.into());
         }
     };
 
-    let room = rooms.get_mut(room_id).ok_or(HubError::NoSuchRoom)?;
+    let room = held.room()?;
     match accepted.write {
         Write::Commit { new_epoch, .. } => {
             room.pending.clear();
@@ -343,78 +375,43 @@ pub(super) async fn update(
             );
         }
     }
-    // room-policy-04 §5: a user who left the parent leaves its
-    // parent-dependent rooms too. The hub proposes it; it cannot commit
-    // (decision mimid-1wgh.111).
-    let departed: Vec<Vec<u8>> = listed_before
-        .difference(&listed_participants(&rooms, room_id))
-        .cloned()
-        .collect();
-    let cascade = if departed.is_empty() {
-        Vec::new()
-    } else {
-        cascade_removals(&rooms, &children, &departed)
-    };
-    drop(rooms);
+    drop(held);
     hub.wake_fanout();
-    // Boxed: this re-enters `update` for the child room, where the
-    // proposal path takes no cascade of its own.
-    Box::pin(propose_cascade(hub, room_id, cascade)).await;
-    Ok((success(accepted.accepted_at)?, None))
-}
-
-/// The users a hosted room's participant list names, empty if the room is
-/// not hosted here or its list does not decode.
-fn listed_participants(
-    rooms: &std::collections::BTreeMap<String, Room>,
-    room_id: &str,
-) -> BTreeSet<Vec<u8>> {
-    rooms
-        .get(room_id)
-        .and_then(|room| room_state(&room.observer, room_id).ok())
-        .map(|state| participant_set(&state.participants))
-        .unwrap_or_default()
+    Ok(((success(accepted.accepted_at)?, None), cascade))
 }
 
 /// The rooms this hub hosts that name `room_id` as their parent
-/// (room-policy-04 §5). A parent-dependent room elsewhere is not one this
-/// hub can act on, and §5 forbids it anyway: such a room "is always hosted
-/// on the same Hub as the parent room".
-fn parent_dependent_children(
-    rooms: &std::collections::BTreeMap<String, Room>,
-    room_id: &str,
-) -> Vec<String> {
+/// (room-policy-04 §5), by their facts. A parent-dependent room elsewhere
+/// is not one this hub can act on, and §5 forbids it anyway: such a room
+/// "is always hosted on the same Hub as the parent room".
+fn parent_dependent_children<'a>(
+    rooms: &'a BTreeMap<String, Entry>,
+    room_id: &'a str,
+) -> impl Iterator<Item = (&'a String, &'a RoomFacts)> {
     rooms
         .iter()
-        .filter(|(id, _)| id.as_str() != room_id)
-        .filter(|(id, room)| {
-            room_state(&room.observer, id).is_ok_and(|state| {
-                bool::from(state.base.parent_dependant)
-                    && state
-                        .base
-                        .parent_room
-                        .first()
-                        .is_some_and(|parent| parent.as_str() == room_id)
-            })
+        .filter(move |(id, _)| id.as_str() != room_id)
+        .map(|(id, entry)| (id, &entry.facts))
+        .filter(move |(_, facts)| {
+            facts.usable && facts.parent_dependent && facts.parent_room.as_deref() == Some(room_id)
         })
-        .map(|(id, _)| id.clone())
-        .collect()
 }
 
-/// For each of `children`, the users among `departed` that it still
-/// lists. A child that lists none of them needs nothing.
+/// For each child of `room_id`, the users among `departed` that it still
+/// lists (room-policy-04 §5; decision mimid-1wgh.111). A child that lists
+/// none of them needs nothing.
 fn cascade_removals(
-    rooms: &std::collections::BTreeMap<String, Room>,
-    children: &[String],
-    departed: &[Vec<u8>],
-) -> Vec<(String, Vec<Vec<u8>>)> {
-    children
-        .iter()
-        .filter_map(|child| {
-            let listed = listed_participants(rooms, child);
+    rooms: &BTreeMap<String, Entry>,
+    room_id: &str,
+    departed: &BTreeSet<Vec<u8>>,
+) -> Cascade {
+    if departed.is_empty() {
+        return Vec::new();
+    }
+    parent_dependent_children(rooms, room_id)
+        .filter_map(|(child, facts)| {
             let users: Vec<Vec<u8>> = departed
-                .iter()
-                .filter(|user| listed.contains(*user))
+                .intersection(&facts.participants)
                 .cloned()
                 .collect();
             (!users.is_empty()).then(|| (child.clone(), users))
@@ -457,61 +454,117 @@ async fn propose_cascade(hub: &Hub, parent_id: &str, cascade: Vec<(String, Vec<V
     }
 }
 
-/// Room-policy-04 §5's rules for a parent-dependent room, on the room
-/// `staged`, a Commit merged into `room_id`, leaves (step 10): `staged`
-/// as it is if it is not such a Commit or the rules hold, otherwise its
-/// refusal, which rebuilds the room.
+/// The cross-room rules on the Commit `accepted` merged into the held
+/// room `room_id`, whose facts were `before`, then the room's new facts
+/// published, all in one hold of the map (`registry.rs`): `accepted` and
+/// the removals it leads to, or the refusal, which rebuilds the room.
 ///
-/// Only a Commit that changes the `base_room_policy` or the participant
-/// list is checked: no other can break the rules. A user who leaves the
+/// Room-policy-04 §5's rules for a parent-dependent room (step 10) are
+/// checked only for a Commit that changes the `base_room_policy` or the
+/// participant list: no other can break them. A user who leaves the
 /// parent is still listed in the child until the hub's proposal to
 /// remove them is committed (decision mimid-1wgh.111), and the child's
 /// other Commits are not held up meanwhile.
 ///
+/// The uniqueness of a fixed-membership room's participants (step 7) was
+/// checked while staging against the facts read then; it is checked
+/// again here, so that two rooms given one participant set at once
+/// cannot both be accepted.
+///
 /// # Errors
 ///
 /// The error of `room::check_parent` that is not one of its refusals.
-fn check_parent_rules(
-    rooms: &std::collections::BTreeMap<String, Room>,
+fn publish_commit(
+    hub: &Hub,
+    held: &Held,
     room_id: &str,
-    staged: Outcome,
-) -> Result<Outcome, HubError> {
-    let Outcome::Accept(accepted) = &staged else {
-        return Ok(staged);
-    };
+    before: &RoomFacts,
+    accepted: Box<Accepted>,
+) -> Result<(Outcome, Cascade), HubError> {
     let Write::Commit {
-        policy_or_list_changed: true,
+        policy_or_list_changed,
+        list_changed,
         ..
     } = accepted.write
     else {
-        return Ok(staged);
+        return Ok((Outcome::Accept(accepted), Vec::new()));
     };
-    let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
-    match room::check_parent(rooms, room_id, &room.observer) {
-        Ok(()) => Ok(staged),
-        Err(error @ HubError::ParentNotHosted { .. }) => refuse_with(
-            room_id,
-            "a parent-dependent room's parent is not hosted here",
-            Reason::ParentRoomNotHosted,
-            &error,
-            true,
-        ),
-        Err(error @ HubError::NotInParent { .. }) => refuse_with(
-            room_id,
-            "a parent-dependent room's participants are not a subset of its parent's",
-            Reason::NotInParent,
-            &error,
-            true,
-        ),
-        Err(error) => Err(error),
+    let room = held.get()?;
+    let after = RoomFacts::of(&room.observer, room_id);
+    let mut map = hub.rooms.map();
+    if policy_or_list_changed {
+        match room::check_parent(&map, room_id, &room.observer) {
+            Ok(()) => {}
+            Err(error @ HubError::ParentNotHosted { .. }) => {
+                return Ok((
+                    refuse_with(
+                        room_id,
+                        "a parent-dependent room's parent is not hosted here",
+                        Reason::ParentRoomNotHosted,
+                        &error,
+                        true,
+                    )?,
+                    Vec::new(),
+                ));
+            }
+            Err(error @ HubError::NotInParent { .. }) => {
+                return Ok((
+                    refuse_with(
+                        room_id,
+                        "a parent-dependent room's participants are not a subset of its parent's",
+                        Reason::NotInParent,
+                        &error,
+                        true,
+                    )?,
+                    Vec::new(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
     }
+    if list_changed
+        && being_created(before)
+        && fixed_rooms_elsewhere(&map, room_id, before).contains(&after.participants)
+    {
+        return Ok((
+            refuse(
+                room_id,
+                "a fixed-membership room with these participants exists already",
+                Reason::FixedMembershipRoomExists,
+                true,
+            )?,
+            Vec::new(),
+        ));
+    }
+    // room-policy-04 §5: a user who left the parent leaves its
+    // parent-dependent rooms too. The hub proposes it; it cannot commit
+    // (decision mimid-1wgh.111).
+    let departed: BTreeSet<Vec<u8>> = before
+        .participants
+        .difference(&after.participants)
+        .cloned()
+        .collect();
+    let cascade = cascade_removals(&map, room_id, &departed);
+    if let Some(entry) = map.get_mut(room_id)
+        && Arc::ptr_eq(&entry.slot, &held.slot)
+    {
+        entry.facts = after;
+    }
+    Ok((Outcome::Accept(accepted), cascade))
+}
+
+/// Whether a room whose facts are `facts` is a fixed-membership room
+/// whose participants are not given yet (its participant list holds one
+/// entry), the only kind that can take a new participant set
+/// (room-policy-04 §5; decision mimid-1wgh.89).
+fn being_created(facts: &RoomFacts) -> bool {
+    facts.fixed_set().is_some_and(|set| set.len() == 1)
 }
 
 /// The participant sets of the fixed-membership rooms this hub hosts
-/// other than `room_id`, if `room_id` is a fixed-membership room whose
-/// participants are not given yet (its participant list holds one
-/// entry); empty otherwise, since only such a room can take new
-/// participants (room-policy-04 §5; decision mimid-1wgh.89).
+/// other than `room_id`, by their facts, if `room_id`, whose facts are
+/// `facts`, is [`being_created`]; empty otherwise, since only such a room
+/// can take new participants (room-policy-04 §5; decision mimid-1wgh.89).
 ///
 /// Parent-dependent rooms are left out of both sides of the comparison:
 /// §5's "only a single fixed-membership room can exist for any unique
@@ -521,28 +574,17 @@ fn check_parent_rules(
 /// among the clients of a Group DM, since such a room has the DM's own
 /// participant set; and it would let a chat have one call, ever.
 fn fixed_rooms_elsewhere(
-    rooms: &std::collections::BTreeMap<String, Room>,
+    rooms: &BTreeMap<String, Entry>,
     room_id: &str,
+    facts: &RoomFacts,
 ) -> Vec<BTreeSet<Vec<u8>>> {
-    let fixed = |id: &str, room: &Room| {
-        room_state(&room.observer, id).ok().filter(|state| {
-            !state.open
-                && bool::from(state.base.fixed_membership)
-                && !bool::from(state.base.parent_dependant)
-        })
-    };
-    let being_created = rooms
-        .get(room_id)
-        .and_then(|room| fixed(room_id, room))
-        .is_some_and(|state| state.participants.participants.len() == 1);
-    if !being_created {
+    if !being_created(facts) {
         return Vec::new();
     }
     rooms
         .iter()
         .filter(|(id, _)| id.as_str() != room_id)
-        .filter_map(|(id, room)| fixed(id, room))
-        .map(|state| participant_set(&state.participants))
+        .filter_map(|(_, entry)| entry.facts.fixed_set().cloned())
         .collect()
 }
 
@@ -556,12 +598,8 @@ fn participant_set(list: &mimi_protocol::ParticipantListData) -> BTreeSet<Vec<u8
 
 /// Rebuilds a room after an internal failure, logging a rebuild failure so
 /// that the original error is the one returned.
-async fn restore_after_error(
-    hub: &Hub,
-    rooms: &mut std::collections::BTreeMap<String, Room>,
-    room_id: &str,
-) {
-    if let Err(error) = restore_room(hub, rooms, room_id).await {
+async fn restore_after_error(hub: &Hub, held: &mut Held, room_id: &str) {
+    if let Err(error) = restore_room(hub, held, room_id).await {
         tracing::error!(
             name: "room_rebuild_failed",
             room_id,
@@ -604,8 +642,10 @@ enum Write {
         ratchet_tree: Vec<u8>,
         /// Whether the Commit changes the `base_room_policy` or the
         /// participant list, and so must keep room-policy-04 §5's rules
-        /// for a parent-dependent room ([`check_parent_rules`]).
+        /// for a parent-dependent room ([`publish_commit`]).
         policy_or_list_changed: bool,
+        /// Whether the Commit changes the participant list.
+        list_changed: bool,
     },
     /// The proposals to store as pending, as received, with their
     /// ProposalRefs.
@@ -725,7 +765,7 @@ fn check_epoch(
 
 /// Runs the Commit steps 3 to 10 of the module documentation, but for
 /// step 10's rules for a parent-dependent room, which need the hub's
-/// other rooms and are [`check_parent_rules`]'s.
+/// other rooms and are [`publish_commit`]'s.
 #[expect(
     clippy::too_many_arguments,
     reason = "the parts of one Room/update, each used once"
@@ -895,7 +935,10 @@ fn stage_commit(
         );
     }
     // room-policy-04 §5's rules for a parent-dependent room are checked
-    // on the merged room, by `check_parent_rules` (step 10).
+    // on the merged room, by `publish_commit` (step 10).
+    let list_changed = outcome
+        .new_data
+        .contains_key(&mimi_protocol::component_id::PARTICIPANT_LIST);
     let policy_or_list_changed = [
         mimi_room_policy::component_id::BASE_ROOM_POLICY,
         mimi_protocol::component_id::PARTICIPANT_LIST,
@@ -1099,6 +1142,7 @@ fn stage_commit(
             group_info,
             ratchet_tree,
             policy_or_list_changed,
+            list_changed,
         },
     })))
 }

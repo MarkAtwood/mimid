@@ -1,7 +1,7 @@
 //! protocol-07 §5.6 `POST /groupInfo/{roomId}`: give a client what it needs
 //! to join a room's group by external Commit.
 //!
-//! The steps, under the hub's writer lock (decision mimid-1wgh.6.7), which
+//! The steps, under the room's lock (`registry.rs`; bead mimid-1wgh.6.85), which
 //! keeps the room's in-memory state and its stored snapshot in step:
 //!
 //! 1. Look up the room, then decode the [`GroupInfoRequest`]. The body size
@@ -102,17 +102,17 @@ pub(super) async fn group_info(
     from: &Domain,
     request: &[u8],
 ) -> Result<Vec<u8>, HubError> {
-    let rooms = hub.rooms.lock().await;
+    let _gate = hub.gate.read().await;
     // protocol-07 §5.6; decision mimid-1wgh.6.60: 404, not a noSuchRoom body.
-    if !rooms.contains_key(room_id) {
-        return Err(HubError::NoSuchRoom);
-    }
+    // Held to the end, so the stored snapshot and pending proposals read
+    // below are of the epoch checked here.
+    let held = hub.hold(room_id).await?;
     let decoded =
         GroupInfoRequest::tls_deserialize_exact(request).map_err(HubError::InvalidRequest)?;
     // A `&Room` must not live across an await: the Observer's MLS store is
     // not `Sync`. It is used only inside this block.
     let epoch = {
-        let room = rooms.get(room_id).ok_or(HubError::NoSuchRoom)?;
+        let room = held.get()?;
         if let Err(reason) = check(room, room_id, from, &decoded) {
             return refuse(room_id, reason);
         }

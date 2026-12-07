@@ -57,16 +57,15 @@ pub(super) async fn catch_up(
     request: &[u8],
 ) -> Result<Vec<u8>, HubError> {
     let request = CatchUpRequest::decode(request).map_err(HubError::InvalidRequest)?;
-    {
-        let rooms = hub.rooms.lock().await;
-        if !rooms.contains_key(room_id) {
-            // A response code, not HubError::NoSuchRoom, because the
-            // refusal is part of the answer and not a transport failure
-            // (bead mimid-1wgh.37.104.14). A hub that does not wish to
-            // reveal whether a room exists answers NotAuthorized here
-            // instead, as the draft's §4.3 says it SHOULD.
-            return refuse(CatchUpResult::NoSuchRoom);
-        }
+    // Only whether the room is hosted: the answer is read from the store,
+    // so no room's lock is taken.
+    if hub.rooms.slot(room_id).is_none() {
+        // A response code, not HubError::NoSuchRoom, because the
+        // refusal is part of the answer and not a transport failure
+        // (bead mimid-1wgh.37.104.14). A hub that does not wish to
+        // reveal whether a room exists answers NotAuthorized here
+        // instead, as the draft's §4.3 says it SHOULD.
+        return refuse(CatchUpResult::NoSuchRoom);
     }
 
     // The follower wants fanout AFTER `from`, so this is the first
