@@ -339,7 +339,7 @@ The live stream's `ProviderHello` reports the value as `messageRetention`, and l
 
 ### The fanout outbox cap
 
-As hub, `mimid` queues each accepted message, Commit and Welcome for every provider with members in the room, and retries a provider that does not answer until it does. A provider that is down, slow, or not in `[peers]` (whose queue is parked: kept and never sent) would otherwise make the queue grow until the disk is full. So each destination may hold at most `max_rows` queued fanouts and `max_bytes` octets of them:
+As hub, `mimid` queues each accepted message, Commit and Welcome for every provider with members in the room, and retries a provider that does not answer until it does. Between attempts it waits a delay drawn at random from the upper half of a ceiling that starts at one second and doubles with each failure up to five minutes, so providers that failed together, after a network fault or a restart, are not all retried at the same moment; a provider's `Retry-After` is waited out when it is longer, up to a day. A provider that is down, slow, or not in `[peers]` (whose queue is parked: kept and never sent) would otherwise make the queue grow until the disk is full. So each destination may hold at most `max_rows` queued fanouts and `max_bytes` octets of them:
 
 ```toml
 [fanout_outbox]

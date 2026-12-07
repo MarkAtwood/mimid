@@ -16,6 +16,7 @@ mod common;
 mod common_fanout;
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -111,6 +112,22 @@ async fn heads(store: &Store) -> Vec<OutboxRow> {
     store.outbox_heads().await.unwrap()
 }
 
+/// When a head whose `attempts`-th attempt failed at `at` may be due
+/// again: the upper half of the backoff's ceiling, 1 s doubled per
+/// earlier failure (`hub::fanout`'s equal jitter, bead mimid-1wgh.6.90).
+fn backoff_due(at: u64, attempts: u32) -> RangeInclusive<u64> {
+    let ceiling = 1_000_u64 << (attempts - 1);
+    at + ceiling / 2..=at + ceiling
+}
+
+/// [`Fanout::deliver_due`]'s answer when a head is waiting, checked to
+/// be in `range`.
+fn due_in(next: Option<u64>, range: RangeInclusive<u64>) -> u64 {
+    let next = next.expect("a head is waiting");
+    assert!(range.contains(&next), "{next} not in {range:?}");
+    next
+}
+
 #[tokio::test]
 async fn order_kept_across_503_then_201() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,18 +138,18 @@ async fn order_kept_across_503_then_201() {
     let local = RecordingLocal::default();
     let mut worker = fanout(&store, &[("b.example", &follower.base)], &local, &clock);
 
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    let due = due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
     let received = follower.received();
     assert_eq!(received.len(), 1, "head of line: rows 2 and 3 wait");
     assert_request(&received[0], "b.example", &sent[0]);
     let head = &heads(&store).await[0];
-    assert_eq!((head.attempts, head.next_attempt_at), (1, T + 1_000));
+    assert_eq!((head.attempts, head.next_attempt_at), (1, due));
 
-    clock.set(T + 999);
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    clock.set(due - 1);
+    assert_eq!(worker.deliver_due().await.unwrap(), Some(due));
     assert_eq!(follower.received().len(), 1, "not retried early");
 
-    clock.set(T + 1_000);
+    clock.set(due);
     assert_eq!(worker.deliver_due().await.unwrap(), None);
     let received = follower.received();
     assert_eq!(received.len(), 4);
@@ -199,7 +216,7 @@ async fn stalled_queue_does_not_block_other_destinations() {
         &clock,
     );
 
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
     let received = healthy.received();
     assert_eq!(received.len(), 2);
     for (got, want) in received.iter().zip(&to_c) {
@@ -207,9 +224,12 @@ async fn stalled_queue_does_not_block_other_destinations() {
     }
     assert_eq!(stalled.received().len(), 1);
 
-    // Second failure: backoff doubles to 2 s.
+    // Second failure: the ceiling doubles to 2 s.
     clock.set(T + 1_000);
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 3_000));
+    due_in(
+        worker.deliver_due().await.unwrap(),
+        backoff_due(T + 1_000, 2),
+    );
     clock.set(T + 3_000);
     assert_eq!(worker.deliver_due().await.unwrap(), None);
     let received = stalled.received();
@@ -248,13 +268,16 @@ async fn unreachable_peer_and_bad_directories_are_retried() {
         &clock,
     );
 
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
     clock.set(T + 1_000);
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 3_000));
+    due_in(
+        worker.deliver_due().await.unwrap(),
+        backoff_due(T + 1_000, 2),
+    );
     for head in heads(&store).await {
-        assert_eq!(
-            (head.attempts, head.next_attempt_at),
-            (2, T + 3_000),
+        assert_eq!(head.attempts, 2, "{head:?}");
+        assert!(
+            backoff_due(T + 1_000, 2).contains(&head.next_attempt_at),
             "{head:?}"
         );
     }
@@ -307,20 +330,16 @@ async fn resume_after_restart_delivers_pending_rows_in_order() {
     let clock = ManualClock::new(T);
     let local = RecordingLocal::default();
     let mut worker = fanout(&store, &[("b.example", &follower.base)], &local, &clock);
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    let due = due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
     drop(worker);
     close_hub(store, hub).await;
 
     let (store, _hub) = open_hub(&path).await;
     let head = &heads(&store).await[0];
-    assert_eq!(
-        (head.attempts, head.next_attempt_at),
-        (1, T + 1_000),
-        "persisted"
-    );
+    assert_eq!((head.attempts, head.next_attempt_at), (1, due), "persisted");
     let mut worker = fanout(&store, &[("b.example", &follower.base)], &local, &clock);
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
-    clock.set(T + 1_000);
+    assert_eq!(worker.deliver_due().await.unwrap(), Some(due));
+    clock.set(due);
     assert_eq!(worker.deliver_due().await.unwrap(), None);
     let received = follower.received();
     assert_eq!(received.len(), 4);
@@ -341,7 +360,7 @@ async fn own_domain_goes_to_local_delivery_in_order() {
     let local = RecordingLocal::failing(1);
     let mut worker = fanout(&store, &[], &local, &clock);
 
-    assert_eq!(worker.deliver_due().await.unwrap(), Some(T + 1_000));
+    due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
     assert_eq!(local.attempts().len(), 1, "head of line");
     clock.set(T + 1_000);
     assert_eq!(worker.deliver_due().await.unwrap(), None);
@@ -486,11 +505,7 @@ async fn retryable_statuses_keep_the_row() {
         let local = RecordingLocal::default();
         let mut worker = fanout(&store, &[("b.example", &follower.base)], &local, &clock);
 
-        assert_eq!(
-            worker.deliver_due().await.unwrap(),
-            Some(T + 1_000),
-            "{status}"
-        );
+        due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
         assert_eq!(follower.received().len(), 1, "{status}");
         let heads = heads(&store).await;
         assert_eq!(heads.len(), 1, "{status}");
@@ -659,7 +674,8 @@ async fn a_peer_that_does_not_answer_delays_only_itself() {
 /// its head waits out the backoff, the hub's own rows and c.example's
 /// rows, enqueued interleaved with b.example's, are all delivered.
 /// Oracle: each destination's record of what it was sent, against the
-/// enqueue order; the expected retry time is the documented 1 s backoff.
+/// enqueue order; the expected retry time is within the documented 1 s
+/// backoff.
 #[tokio::test]
 async fn each_destination_keeps_its_order_and_its_own_backoff() {
     let dir = tempfile::tempdir().unwrap();
@@ -694,10 +710,9 @@ async fn each_destination_keeps_its_order_and_its_own_backoff() {
     )
     .await;
     let head = &heads(&store).await[0];
-    assert_eq!(
-        head.next_attempt_at,
-        T + 1_000,
-        "1 s backoff, b.example's own"
+    assert!(
+        backoff_due(T, 1).contains(&head.next_attempt_at),
+        "1 s backoff, b.example's own: {head:?}"
     );
     let received = backing_off.received();
     assert_eq!(
