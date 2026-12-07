@@ -63,6 +63,27 @@ sit behind one name. A hub whose domain changed would break every
 peer's view of its rooms; that is the reason the shards must stay
 behind one domain.
 
+## On managed services
+
+Mark 2026-12-06: at that scale the hub hosts would not each carry a
+SQLite file; they would lean on managed queues, caches and databases
+(SQS, Valkey, RDS or DynamoDB), which turns them into thin, CPU-bound
+workers and moves the cost into those services. The protocol's rules
+map onto them closely:
+
+| MIMI need | Managed fit |
+|---|---|
+| The first valid Commit per epoch wins (protocol-07 §5.3) | A conditional write, "insert (room, epoch) if absent": the ordering rule is a compare-and-set, durable when it succeeds, so "accepted means durable" comes with it |
+| Per-(room, destination) ordered fanout | A FIFO queue whose message group is room plus destination: ordered within a group, groups in parallel, dead-letter queues for a peer that is down |
+| A room family's owner, and moving it | A lease in a cache or the database; a move is a lease handed over |
+| The agent's live stream | Publish-subscribe on the user's channel, so a connection can land on any front host |
+| One fixed-membership room per set of users (room-policy-04 §5) | A unique key: one conditional insert |
+| Room summaries for the cross-room rules (decision mimid-1wgh.362) | A small shared read from the cache or the database |
+
+What stays hard either way: one room is still one ordered stream,
+retention is where the bill grows, and a room's ordering point lives in
+one region.
+
 ## Limits
 
 - One room cannot be split. Its ceiling is what one host can do for it;
