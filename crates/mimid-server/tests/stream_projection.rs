@@ -558,7 +558,7 @@ async fn a_pushed_position_already_shows_the_message() {
         .deliver(
             common::ROOM_ID,
             &common_notify::application_fanout(common_notify::T2, common_notify::APPLICATION_1),
-            0,
+            mimid_server::fanout_sequence::Sequences::NONE,
         )
         .await
         .unwrap();
@@ -596,7 +596,7 @@ async fn a_stored_message_moves_no_chat_state() {
             .deliver(
                 common::ROOM_ID,
                 &common_notify::application_fanout(common_notify::T2, application),
-                0,
+                mimid_server::fanout_sequence::Sequences::NONE,
             )
             .await
             .unwrap();
@@ -657,7 +657,7 @@ async fn a_deleted_message_moves_no_chat_state() {
             .deliver(
                 common::ROOM_ID,
                 &common_notify::application_fanout(common_notify::T2, application),
-                0,
+                mimid_server::fanout_sequence::Sequences::NONE,
             )
             .await
             .unwrap();

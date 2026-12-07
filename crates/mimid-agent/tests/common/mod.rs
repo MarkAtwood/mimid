@@ -614,6 +614,12 @@ async fn provider(
         Arc::clone(&follower),
         Arc::clone(&clock),
     )
+    // Every peer here is a mimid server, which takes batches (decision
+    // mimid-1wgh.363), so the two-provider tests deliver through them.
+    .with_batching(mimid_server::hub::fanout::Batching {
+        limits: mimid_server::hub::fanout::BatchLimits::default(),
+        peers: peer_map.keys().cloned().collect(),
+    })
     .spawn();
     let hub = Arc::new(
         Hub::open(store.clone(), domain.clone(), Arc::clone(&clock))

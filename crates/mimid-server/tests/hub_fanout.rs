@@ -361,27 +361,30 @@ async fn own_domain_goes_to_local_delivery_in_order() {
     let mut worker = fanout(&store, &[], &local, &clock);
 
     due_in(worker.deliver_due().await.unwrap(), backoff_due(T, 1));
-    assert_eq!(local.attempts().len(), 1, "head of line");
+    assert_eq!(local.attempts().len(), 1, "one batch");
     clock.set(T + 1_000);
     assert_eq!(worker.deliver_due().await.unwrap(), None);
     let attempts = local.attempts();
-    let expected = [&sent[0].1, &sent[0].1, &sent[1].1];
+    // The hub's own domain takes batches (decision mimid-1wgh.363): both
+    // rows, concatenated in order, and the retry is the same batch.
+    let batch = [sent[0].1.clone(), sent[1].1.clone()].concat();
+    let expected = [&batch, &batch];
     assert_eq!(attempts.len(), expected.len());
     for ((room_id, body), want) in attempts.iter().zip(expected) {
         assert_eq!(room_id, ROOM_ID);
         assert_eq!(body, want, "body byte-identical");
     }
-    // The room's fanout sequence travels with each local delivery, so a
+    // The room's fanout sequences travel with each local delivery, so a
     // hub tracks its own position exactly as a remote follower does
     // (docs/design/mimi-catchup.md §4; bead mimid-1wgh.37.104.4).
     //
-    // A RETRY carries the same number, which is what keeps a redelivery
-    // from reading as a jump: the second 1 here is the first row's
-    // second attempt.
+    // A RETRY carries the same numbers, which is what keeps a
+    // redelivery from reading as a jump.
+    let both = mimid_server::fanout_sequence::Sequences { first: 1, last: 2 };
     assert_eq!(
-        local.sequences(),
-        vec![1, 1, 2],
-        "each delivery carries its row's sequence, a retry included"
+        local.ranges(),
+        vec![both, both],
+        "each delivery carries its rows' sequences, a retry included"
     );
     assert!(heads(&store).await.is_empty());
 }

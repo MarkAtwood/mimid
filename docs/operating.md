@@ -366,6 +366,22 @@ This provider's own domain has no cap: its fanout is delivered inside the proces
 2. If it is not in `[peers]`, its queue is parked and will never drain: add it to `[peers]` and restart, or empty its queue.
 3. If it is down for good, or you will not wait for it, empty its queue with `mimid admin <config> danger sql "DELETE FROM outbox WHERE domain = '<domain>'"`. Everything in it stays fetchable by catch-up for the retention period, as shed fanout does. Do not edit `outbox_depth`: triggers keep it, and the cap is checked against it.
 4. If it is a large peer that is up and your rooms' traffic to it is simply more than the cap allows, raise `max_rows` or `max_bytes` and restart.
+5. If it is a `mimid` peer that comes back after an outage with a long queue, name it in `[fanout_batch] peers` (below) so the backlog goes many messages to a request.
+
+### Fanout batches
+
+protocol-07 lets a hub send several of a room's messages in one `/notify` request. A destination that takes them gets the queued messages of a room, oldest first, up to `max_messages` of them and `max_bytes` of body in one request. A provider that fell behind then catches up in tens of requests instead of one request per message: in the hub's load tool (`drain_backlog`, release build, ext4), a backlog of 3200 messages in 16 rooms took 18 to 28 s one per request and about 1 s in 64 requests.
+
+This provider's own users always get batches, inside the process. A peer gets them only if it is named in `peers`, because a peer that reads only the first message of a request and answers success would lose the rest without any sign: Haven's `mimihubd` does exactly that, so never name a Haven peer. Name a peer only if it reads every message of a request and discards a message it already has, as `mimid` does. Each domain must also be in `[peers]`. Every peer not named gets one message per request, the same bytes as before.
+
+```toml
+[fanout_batch]
+peers = ["b.example"]   # default: none
+max_messages = 64       # the default
+max_bytes = 1048576     # the default, 1 MiB; at most 4194304
+```
+
+A request that fails for now is retried as it was, the same messages. A request the peer refuses outright is sent again at once, one message per request, so that only the message it refuses is dropped; the first such refusal from each peer is logged as `fanout_batch_refused` (WARN), and is a sign that the peer does not take batches and should be removed from `peers`. The batch's sequence numbers go in the `mimi-fanout-sequence` header as the first with a `last` parameter, for example `41;last=48`; only consecutive sequences share a request.
 
 ### Admission: when the server answers 429
 

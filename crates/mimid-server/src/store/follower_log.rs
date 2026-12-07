@@ -18,6 +18,7 @@ use ulid::Ulid;
 use super::accounts::random_ulid;
 use super::{Store, StoreError, from_sql_int, to_sql_int};
 use crate::config::Domain;
+use crate::fanout_sequence::Sequences;
 
 /// The arm of a stored FanoutMessage (protocol-07 §5.5), as the
 /// `follower_event.kind` column stores it.
@@ -257,6 +258,32 @@ impl Store {
         messages: &[NewFanout<'_>],
         fanout_seq: u64,
     ) -> Result<AppendedFanout, StoreError> {
+        self.append_fanout_sequences(
+            room_id,
+            hub_domain,
+            received_at,
+            messages,
+            Sequences::one(fanout_seq),
+        )
+        .await
+    }
+
+    /// [`Store::append_fanout_at`] for a delivery of several consecutive
+    /// fanouts, `sequences` naming the first and the last (decision
+    /// mimid-1wgh.363): a gap is a first past the one after the highest
+    /// held, and the highest held becomes the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::append_fanout`].
+    pub async fn append_fanout_sequences(
+        &self,
+        room_id: &str,
+        hub_domain: &Domain,
+        received_at: u64,
+        messages: &[NewFanout<'_>],
+        sequences: Sequences,
+    ) -> Result<AppendedFanout, StoreError> {
         let received_at = to_sql_int(received_at)?;
         // Owned, for the committer that runs the write in the next group's
         // transaction (`store::group`; bead mimid-1wgh.6.85).
@@ -289,7 +316,7 @@ impl Store {
                         .execute(&mut **tx)
                         .await?;
                     }
-                    let gap = note_position(tx, room_id, fanout_seq).await?;
+                    let gap = note_position(tx, room_id, sequences).await?;
                     let mut new_seqs = Vec::new();
                     for message in &messages {
                         let message = message.new_fanout();
@@ -641,9 +668,11 @@ impl Store {
     }
 }
 
-/// Records that the follower now holds `fanout_seq` of `room_id`, and
+/// Records that the follower now holds `sequences` of `room_id`, and
 /// returns the first sequence newly known to be missing
-/// (docs/design/mimi-catchup.md §10).
+/// (docs/design/mimi-catchup.md §10). A batch's first sequence is what
+/// is compared, and its last is what is recorded (decision
+/// mimid-1wgh.363).
 ///
 /// A jump in live fanout is the only thing a follower can detect from
 /// its own state: it knows its own highest and nothing about the hub's,
@@ -664,12 +693,13 @@ impl Store {
 async fn note_position(
     tx: &mut Transaction<'_, Sqlite>,
     room_id: &str,
-    fanout_seq: u64,
+    sequences: Sequences,
 ) -> Result<Option<u64>, StoreError> {
-    if fanout_seq == 0 {
+    if sequences.is_none() {
         return Ok(None);
     }
-    let seq = to_sql_int(fanout_seq)?;
+    let seq = to_sql_int(sequences.first)?;
+    let last = to_sql_int(sequences.last.max(sequences.first))?;
     let held: Option<(i64, Option<i64>)> =
         sqlx::query_as("SELECT highest_fanout_seq, gap_from FROM follower_room WHERE room_id = ?")
             .bind(room_id)
@@ -690,9 +720,9 @@ async fn note_position(
         "UPDATE follower_room SET highest_fanout_seq = ? \
          WHERE room_id = ? AND highest_fanout_seq < ?",
     )
-    .bind(seq)
+    .bind(last)
     .bind(room_id)
-    .bind(seq)
+    .bind(last)
     .execute(&mut **tx)
     .await?;
     Ok(gap)

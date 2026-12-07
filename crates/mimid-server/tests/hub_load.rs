@@ -26,7 +26,9 @@
 //! the database goes; the system temporary directory by default),
 //! `MIMID_LOAD_ROOMS`, `MIMID_LOAD_SENDERS` (per room),
 //! `MIMID_LOAD_MESSAGES` (per room), `MIMID_LOAD_COMMITS` (per room),
-//! `MIMID_LOAD_BIG` (members of the large room, 1024).
+//! `MIMID_LOAD_BIG` (members of the large room, 1024), `MIMID_LOAD_BATCH`
+//! (0 sends the peer one message per request; batches otherwise, bead
+//! mimid-1wgh.6.84).
 //!
 //! Each scenario prints one line per measurement: what ran, operations,
 //! seconds, operations per second, and the latency of one request from
@@ -69,7 +71,7 @@ use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::http::router;
-use mimid_server::hub::fanout::{Fanout, FanoutHandle};
+use mimid_server::hub::fanout::{BatchLimits, Batching, Fanout, FanoutHandle};
 use mimid_server::hub::{Hub, HubError, SystemClock};
 use mimid_server::peer::PeerClient;
 use mimid_server::store::{MIN_OUTBOX_MAX_BYTES, OutboxLimits, Store};
@@ -175,10 +177,23 @@ struct Rig {
     store: Store,
     hub: Arc<Hub>,
     router: Router,
+    follower: Arc<Follower>,
+    peers: BTreeMap<Domain, BaseUrl>,
 }
 
 impl Rig {
     async fn start(peers: BTreeMap<Domain, BaseUrl>, outbox: Option<OutboxLimits>) -> Self {
+        Self::start_with(peers, outbox, true).await
+    }
+
+    /// [`Rig::start`], with fanout running only if `fanout`: without it,
+    /// every accepted message's rows stay queued until
+    /// [`Rig::spawn_fanout`].
+    async fn start_with(
+        peers: BTreeMap<Domain, BaseUrl>,
+        outbox: Option<OutboxLimits>,
+        fanout: bool,
+    ) -> Self {
         let dir = tempfile::tempdir_in(load_dir()).unwrap();
         let mut store = Store::open(&dir.path().join("hub.sqlite"), &domain())
             .await
@@ -191,28 +206,29 @@ impl Rig {
             Follower::new(domain(), store.clone(), clock.clone())
                 .with_peers(PeerClient::new(&domain(), peers.clone()).unwrap()),
         );
-        let fanout: FanoutHandle = Fanout::new(
-            store.clone(),
-            domain(),
-            PeerClient::new(&domain(), peers.clone()).unwrap(),
-            Arc::clone(&follower),
-            clock.clone(),
-        )
-        .spawn();
-        let hub = Hub::open(store.clone(), domain(), clock)
+        let mut hub = Hub::open(store.clone(), domain(), clock)
             .await
             .unwrap()
-            .with_peers(PeerClient::new(&domain(), peers).unwrap())
-            .with_fanout(fanout);
+            .with_peers(PeerClient::new(&domain(), peers.clone()).unwrap());
+        if fanout {
+            hub = hub.with_fanout(spawn_fanout(&store, &peers, &follower));
+        }
         let hub = Arc::new(hub);
         let base = BaseUrl::try_from("https://a.example".to_owned()).unwrap();
-        let router = router(directory(&base), Arc::clone(&hub), follower);
+        let router = router(directory(&base), Arc::clone(&hub), Arc::clone(&follower));
         Self {
             _dir: dir,
             store,
             hub,
             router,
+            follower,
+            peers,
         }
+    }
+
+    /// Starts fanout for a rig started without it.
+    fn spawn_fanout(&self) -> FanoutHandle {
+        spawn_fanout(&self.store, &self.peers, &self.follower)
     }
 
     /// Waits until no row for `domain` is queued, woken by each fanout
@@ -245,6 +261,34 @@ impl Rig {
                 (rows + depth.queued_rows, bytes + depth.queued_bytes)
             })
     }
+}
+
+/// The rig's fanout: its own domain to `follower`, the rest to `peers`,
+/// in batches to every peer unless `MIMID_LOAD_BATCH` is 0, when only
+/// the hub's own domain gets them (the `mimid` default for a peer not
+/// named in `[fanout_batch]`).
+fn spawn_fanout(
+    store: &Store,
+    peers: &BTreeMap<Domain, BaseUrl>,
+    follower: &Arc<Follower>,
+) -> FanoutHandle {
+    let batching = if knob("MIMID_LOAD_BATCH", 1) == 0 {
+        Batching::default()
+    } else {
+        Batching {
+            limits: BatchLimits::default(),
+            peers: peers.keys().cloned().collect(),
+        }
+    };
+    Fanout::new(
+        store.clone(),
+        domain(),
+        PeerClient::new(&domain(), peers.clone()).unwrap(),
+        Arc::clone(follower),
+        Arc::new(SystemClock),
+    )
+    .with_batching(batching)
+    .spawn()
 }
 
 /// A healthy peer: answers every `/notify` 201 at once.
@@ -569,6 +613,47 @@ async fn load_messages() {
         start.elapsed().as_secs_f64()
     );
     assert_eq!(stats.other, 0);
+}
+
+/// Catching up: a backlog of rooms × messages (3200 by default) queued
+/// for a healthy peer while fanout is stopped, then fanout started; how
+/// long the backlog takes to reach the peer, and in how many requests
+/// (bead mimid-1wgh.6.84).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "load tool: run by hand, see the module documentation"]
+async fn drain_backlog() {
+    header_line("drain_backlog");
+    let (peer, peers) = healthy_peer(PEER).await;
+    let rig = Rig::start_with(peers, None, false).await;
+    let mut rooms = load_rooms(&rig.hub, knob("MIMID_LOAD_ROOMS", 16), "b").await;
+    let per_room = knob("MIMID_LOAD_MESSAGES", 200);
+    let work: Vec<_> = rooms
+        .iter_mut()
+        .map(|room| (room.room_id.clone(), messages(room, per_room, false)))
+        .collect();
+    let stats = join_all(spawn_senders(&rig, work, Kind::Submit, None, None)).await;
+    assert_eq!(stats.other, 0);
+    let (rows, bytes) = rig.queued(PEER).await;
+    let fanout = rig.spawn_fanout();
+    let start = Instant::now();
+    let passed = Arc::clone(fanout.passed());
+    loop {
+        let pass = passed.notified();
+        tokio::pin!(pass);
+        pass.as_mut().enable();
+        if rig.queued(PEER).await.0 == 0 {
+            break;
+        }
+        pass.await;
+    }
+    let elapsed = start.elapsed();
+    println!(
+        "LOAD backlog of {rows} rows ({bytes} octets) reached the peer in {:.2} s, {:.0} rows/s, in {} requests",
+        elapsed.as_secs_f64(),
+        rows as f64 / elapsed.as_secs_f64(),
+        peer.received().len()
+    );
+    fanout.stop().await;
 }
 
 /// Baseline: rooms each with one committer sending empty Commits in turn.

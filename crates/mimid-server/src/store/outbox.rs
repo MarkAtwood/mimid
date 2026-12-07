@@ -412,6 +412,40 @@ impl Store {
         rows.into_iter().map(OutboxRow::try_from).collect()
     }
 
+    /// Returns the first rows of the (`room_id`, `domain`) queue, from its
+    /// head, in queue order: at most `max_rows` of them, and no more
+    /// than fit in `max_bytes` body octets together, except that the head
+    /// is returned whatever its size. The rows a fanout batch may take
+    /// (decision mimid-1wgh.363); none if the queue is empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::outbox_heads`], and [`StoreError::OutOfRange`] if
+    /// `max_rows` or `max_bytes` exceeds `i64::MAX`.
+    pub async fn outbox_batch(
+        &self,
+        room_id: &str,
+        domain: &Domain,
+        max_rows: usize,
+        max_bytes: u64,
+    ) -> Result<Vec<OutboxRow>, StoreError> {
+        let max_rows = i64::try_from(max_rows).map_err(|_| StoreError::OutOfRange)?;
+        let rows: Vec<OutboxSqlRow> = sqlx::query_as(
+            "SELECT id, room_id, domain, body, attempts, next_attempt_at, fanout_seq FROM ( \
+               SELECT *, ROW_NUMBER() OVER (ORDER BY id) AS position, \
+                 SUM(length(body)) OVER (ORDER BY id ROWS UNBOUNDED PRECEDING) AS running \
+               FROM outbox WHERE room_id = ? AND domain = ? ORDER BY id LIMIT ? \
+             ) WHERE position = 1 OR running <= ? ORDER BY id",
+        )
+        .bind(room_id)
+        .bind(domain.as_str())
+        .bind(max_rows)
+        .bind(to_sql_int(max_bytes)?)
+        .fetch_all(&self.reader)
+        .await?;
+        rows.into_iter().map(OutboxRow::try_from).collect()
+    }
+
     /// Returns every destination domain with a row in the outbox, in
     /// order: the destinations a fanout worker is needed for.
     ///
@@ -443,21 +477,38 @@ impl Store {
         self.delete_outbox_row(id).await
     }
 
-    /// Deletes outbox row `id`, in the next group's transaction
-    /// (`store::group`).
-    async fn delete_outbox_row(&self, id: u64) -> Result<(), StoreError> {
-        let id = to_sql_int(id)?;
+    /// Removes the delivered rows `ids`, all in one transaction: the rows
+    /// of a batch the destination accepted (decision mimid-1wgh.363).
+    /// Rows already gone are skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::OutOfRange`] if an id exceeds `i64::MAX`,
+    /// and [`StoreError::Sqlx`] if a delete fails; then none is removed.
+    pub async fn mark_all_delivered(&self, ids: &[u64]) -> Result<(), StoreError> {
+        let ids = ids
+            .iter()
+            .map(|id| to_sql_int(*id))
+            .collect::<Result<Vec<_>, _>>()?;
         self.committer
             .write(move |tx| {
                 Box::pin(async move {
-                    sqlx::query("DELETE FROM outbox WHERE id = ?")
-                        .bind(id)
-                        .execute(&mut **tx)
-                        .await?;
+                    for id in ids {
+                        sqlx::query("DELETE FROM outbox WHERE id = ?")
+                            .bind(id)
+                            .execute(&mut **tx)
+                            .await?;
+                    }
                     Ok(())
                 })
             })
             .await
+    }
+
+    /// Deletes outbox row `id`, in the next group's transaction
+    /// (`store::group`).
+    async fn delete_outbox_row(&self, id: u64) -> Result<(), StoreError> {
+        self.mark_all_delivered(&[id]).await
     }
 
     /// Removes row `id` without delivering it: the destination refused it

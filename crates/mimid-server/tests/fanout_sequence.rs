@@ -6,7 +6,8 @@
 
 use mimid_server::fanout_sequence::{
     MAX_BYTE_SEQUENCE_LEN, MAX_FIELD_VALUE_LEN, MAX_KEY_LEN, MAX_PARAMETERS, MAX_SEQUENCE,
-    MAX_STRING_LEN, MAX_TOKEN_LEN, ParseError, parse, parse_lines,
+    MAX_STRING_LEN, MAX_TOKEN_LEN, ParseError, Sequences, parse, parse_lines,
+    parse_lines_sequences, parse_sequences,
 };
 
 const CASES: &str = include_str!("fixtures/fanout-sequence/cases.txt");
@@ -187,4 +188,61 @@ fn hostile_values_fail_closed() {
             String::from_utf8_lossy(&value)
         );
     }
+}
+
+/// A batch's sequences (decision mimid-1wgh.363): the Item is the first,
+/// `last` the last. Decoded from values written by hand, compared, and
+/// re-encoded by the writer to the same bytes; `parse` still reads the
+/// Item alone, the largest sequence included; a `last` that is not a
+/// sequence at or after the Item fails.
+#[test]
+fn a_batch_reads_as_first_and_last_and_writes_back_the_same() {
+    for (value, first, last) in [
+        (&b"41;last=48"[..], 41, 48),
+        (b"7", 7, 7),
+        (
+            b"999999999999998;last=999999999999999",
+            999_999_999_999_998,
+            MAX_SEQUENCE,
+        ),
+    ] {
+        let sequences = parse_sequences(value).unwrap();
+        assert_eq!(sequences, Sequences { first, last });
+        assert_eq!(sequences.count(), last - first + 1);
+        assert_eq!(sequences.field_value().unwrap().as_bytes(), value);
+        assert_eq!(parse(value).unwrap(), first);
+    }
+    assert_eq!(
+        parse_sequences(b"5; chain=1; last=9").unwrap(),
+        Sequences { first: 5, last: 9 },
+        "other parameters skipped"
+    );
+    assert_eq!(parse_sequences(b"5;last=5").unwrap(), Sequences::one(5));
+    assert_eq!(Sequences::NONE.field_value(), None);
+    assert_eq!(Sequences::NONE.count(), 0);
+    for value in [
+        &b"5;last=4"[..],
+        b"5;last=0",
+        b"5;last=-6",
+        b"5;last=6.0",
+        b"5;last=\"6\"",
+        b"5;last",
+        b"5;last=?1",
+    ] {
+        assert_eq!(
+            parse_sequences(value),
+            Err(ParseError::BadLast),
+            "{}",
+            String::from_utf8_lossy(value)
+        );
+        assert!(parse(value).is_ok(), "parse ignores last");
+    }
+    assert_eq!(
+        parse_lines_sequences([&b"5;last=9"[..]]).unwrap(),
+        Some(Sequences { first: 5, last: 9 })
+    );
+    assert_eq!(
+        parse_lines_sequences(std::iter::empty::<&[u8]>()).unwrap(),
+        None
+    );
 }

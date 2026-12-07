@@ -82,6 +82,7 @@ use mimi_protocol::{KeyMaterialRequest, KeyMaterialResponse, WireProfile};
 
 use crate::config::Domain;
 use crate::directory::{self, Directory};
+use crate::fanout_sequence::Sequences;
 use crate::follower::consent::ConsentViolation;
 use crate::follower::{Follower, FollowerError};
 use crate::hub::{Hub, HubError, identity_domain};
@@ -346,16 +347,18 @@ async fn group_info(
     }
 }
 
-/// The room's fanout sequence for this delivery, from the
-/// [`FANOUT_SEQUENCE_HEADER`](crate::peer::FANOUT_SEQUENCE_HEADER), or 0
-/// when the request carries none (docs/design/mimi-catchup.md §4).
+/// The room's fanout sequences for this delivery, from the
+/// [`FANOUT_SEQUENCE_HEADER`](crate::peer::FANOUT_SEQUENCE_HEADER), or
+/// [`Sequences::NONE`] when the request carries none
+/// (docs/design/mimi-catchup.md §4): one, or a batch's first and last
+/// (`41;last=48`, decision mimid-1wgh.363).
 ///
-/// Zero for a hub that does not number its fanout, which is every
+/// None for a hub that does not number its fanout, which is every
 /// implementation but this one today, and the follower treats it as
 /// "nothing to compare against" rather than as a gap. The value is an
 /// RFC 9651 Integer whose unknown parameters are skipped
 /// ([`crate::fanout_sequence`]; decision mimid-1wgh.37.104.16). One that
-/// fails to parse or is not a sequence is also 0: draft-atwood-mimi-catchup
+/// fails to parse or is not a sequence is also none: draft-atwood-mimi-catchup
 /// says a field that fails to parse is ignored, the same as an absent
 /// field, which is one of RFC 9651 §4.2's two choices (decision
 /// mimid-1wgh.37.104.19); refusing the delivery over it would have the
@@ -363,13 +366,13 @@ async fn group_info(
 /// WARN, `fanout_sequence_ignored`, at most one line a minute
 /// ([`Refusal::FanoutSequenceIgnored`]), since a broken hub's numbering
 /// shows nowhere else and the hub decides how many.
-fn fanout_sequence(headers: &HeaderMap) -> u64 {
+fn fanout_sequence(headers: &HeaderMap) -> Sequences {
     let lines = headers
         .get_all(crate::peer::FANOUT_SEQUENCE_HEADER)
         .iter()
         .map(|value| value.as_bytes());
-    match crate::fanout_sequence::parse_lines(lines) {
-        Ok(sequence) => sequence.unwrap_or(0),
+    match crate::fanout_sequence::parse_lines_sequences(lines) {
+        Ok(sequences) => sequences.unwrap_or(Sequences::NONE),
         Err(error) => {
             // Decision mimid-1wgh.37.104.19: ignored as absent, logged
             // once per window (bead mimid-sami).
@@ -382,7 +385,7 @@ fn fanout_sequence(headers: &HeaderMap) -> u64 {
                      if absent"
                 );
             }
-            0
+            Sequences::NONE
         }
     }
 }
@@ -548,7 +551,7 @@ async fn notify(
     match source_domain(&headers) {
         Some(from) => {
             let accepted = follower
-                .accept_fanout_at(&room_id, &from, &body, fanout_sequence(&headers))
+                .accept_fanout_sequences(&room_id, &from, &body, fanout_sequence(&headers))
                 .await;
             // Decision mimid-1wgh.37.104.9: a delivery that revealed a
             // gap starts a fill, after the answer rather than before it.
@@ -967,6 +970,10 @@ mod tests {
     }
 
     fn sequence_of(lines: &[&'static str]) -> u64 {
+        range_of(lines).first
+    }
+
+    fn range_of(lines: &[&'static str]) -> Sequences {
         let mut headers = HeaderMap::new();
         for line in lines {
             headers.append(
@@ -979,7 +986,9 @@ mod tests {
 
     /// The `/notify` handler reads the header as an RFC 9651 Integer,
     /// skipping a parameter it does not know, such as the hash-chain
-    /// entry a later hub may send (decision mimid-1wgh.37.104.16); and a
+    /// entry a later hub may send (decision mimid-1wgh.37.104.16), and
+    /// reading `last` as a batch's last sequence (decision
+    /// mimid-1wgh.363); and a
     /// field that fails, from a bad value or from two lines, reads as
     /// no header at all (decision mimid-1wgh.37.104.19).
     ///
@@ -998,10 +1007,17 @@ mod tests {
             assert_eq!(sequence_of(&["5.0"]), 0);
             assert_eq!(sequence_of(&["0"]), 0);
             assert_eq!(sequence_of(&["5;Chain=1"]), 0);
+            // A batch (decision mimid-1wgh.363).
+            let range = |first, last| Sequences { first, last };
+            assert_eq!(range_of(&["5;last=9"]), range(5, 9));
+            assert_eq!(range_of(&["5;last=5"]), range(5, 5));
+            assert_eq!(range_of(&["5;last=3;last=9"]), range(5, 9), "the last wins");
+            assert_eq!(range_of(&["5;last=4"]), Sequences::NONE);
+            assert_eq!(range_of(&["5;last"]), Sequences::NONE);
         });
         assert_eq!(
             Refusal::FanoutSequenceIgnored.total(),
-            before + 4,
+            before + 6,
             "every failing field counted; an absent one is not a failure"
         );
         let logged = above_debug(&captured);

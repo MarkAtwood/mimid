@@ -20,6 +20,7 @@ mod generate;
 use axum::http::StatusCode;
 use common::{assert_secret_absent, capture_logs, problem_kind};
 use common_notify::*;
+use mimid_server::fanout_sequence::Sequences;
 use mimid_server::follower::FollowerError;
 use mimid_server::hub::fanout::LocalDelivery;
 use mimid_server::store::FanoutKind;
@@ -326,8 +327,16 @@ async fn local_delivery_stores_like_http() {
     let remote = Provider::start(FOLLOWER_DOMAIN).await;
     let body = history().concat();
 
-    local.follower.deliver(ROOM, &body, 0).await.unwrap();
-    local.follower.deliver(ROOM, &body, 0).await.unwrap();
+    local
+        .follower
+        .deliver(ROOM, &body, Sequences::NONE)
+        .await
+        .unwrap();
+    local
+        .follower
+        .deliver(ROOM, &body, Sequences::NONE)
+        .await
+        .unwrap();
     assert_eq!(
         remote.notify(ROOM_ENCODED, A, body).await.0,
         StatusCode::CREATED
@@ -347,7 +356,7 @@ async fn local_delivery_of_a_foreign_room_is_refused() {
     let p = Provider::start(FOLLOWER_DOMAIN).await;
     let error = p
         .follower
-        .deliver(ROOM, &commit_fanout(T1, COMMIT_CAROL), 0)
+        .deliver(ROOM, &commit_fanout(T1, COMMIT_CAROL), Sequences::NONE)
         .await
         .unwrap_err();
     assert!(matches!(error, FollowerError::NotRoomHub), "{error:?}");
@@ -482,4 +491,86 @@ async fn a_follower_tracks_its_position_and_notices_a_jump() {
         .unwrap();
     let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
     assert_eq!((at.highest, at.gap_from), (20, Some(9)));
+}
+
+/// A batch (protocol-07 §5.5's concatenated FanoutMessages; decision
+/// mimid-1wgh.363): each message is stored once, a batch that repeats
+/// some of them stores only the new ones, the position moves to the
+/// batch's last sequence, a batch starting past the one after it is a
+/// gap at that one, and a range that does not name each message says
+/// nothing about position.
+///
+/// Oracle: the messages are the hand-framed fixtures of
+/// `common/notify.rs`; the sequences are written by hand, one per
+/// message.
+#[tokio::test]
+async fn a_batch_is_stored_once_per_message_and_moves_the_position_to_its_last() {
+    let p = Provider::start(FOLLOWER_DOMAIN).await;
+    let hub = domain_of(A);
+    let range = |first, last| Sequences { first, last };
+    let stored = |events: Vec<common_notify::EventRow>| -> Vec<Vec<u8>> {
+        events.into_iter().map(|row| row.5).collect()
+    };
+    let one = application_fanout(T1, APPLICATION_1);
+    let two = commit_fanout(T2, COMMIT_CAROL);
+    let three = application_fanout(T3, APPLICATION_2);
+    let four = commit_fanout(T4, COMMIT_BOB);
+
+    let gap = p
+        .follower
+        .accept_fanout_sequences(ROOM, &hub, &[&one[..], &two, &three].concat(), range(1, 3))
+        .await
+        .unwrap();
+    assert_eq!(gap, None);
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (3, None), "the batch's last");
+    assert_eq!(
+        stored(p.events().await),
+        [one.clone(), two.clone(), three.clone()],
+        "each message, in order"
+    );
+
+    // The same message again, alone, at its own sequence: a duplicate.
+    p.follower
+        .accept_fanout_at(ROOM, &hub, &three, 3)
+        .await
+        .unwrap();
+    // A longer batch from the same message, as a retry after a restart
+    // may send: only the new message is stored.
+    p.follower
+        .accept_fanout_sequences(ROOM, &hub, &[&three[..], &four].concat(), range(3, 4))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(p.events().await),
+        [one.clone(), two.clone(), three.clone(), four.clone()]
+    );
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (4, None));
+
+    // A range naming three sequences for two messages says nothing
+    // about position. (The fixtures hold no further messages, so these
+    // and the next are the earlier ones again: position is noted for a
+    // duplicate as for a new one.)
+    let five = application_fanout(T4, APPLICATION_1);
+    let six = commit_fanout(T1, COMMIT_BOB);
+    p.follower
+        .accept_fanout_sequences(ROOM, &hub, &[&five[..], &six].concat(), range(5, 7))
+        .await
+        .unwrap();
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (4, None), "position unchanged");
+
+    // A batch whose first is 6: 5 is missing.
+    let seven = application_fanout(T2, APPLICATION_2);
+    let eight = commit_fanout(T3, COMMIT_CAROL);
+    let gap = p
+        .follower
+        .accept_fanout_sequences(ROOM, &hub, &[&seven[..], &eight].concat(), range(6, 7))
+        .await
+        .unwrap();
+    assert_eq!(gap, Some(5));
+    let at = p.store.follower_position(ROOM).await.unwrap().unwrap();
+    assert_eq!((at.highest, at.gap_from), (7, Some(5)));
+    p.close().await;
 }

@@ -270,6 +270,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&follower),
         Arc::clone(&clock),
     )
+    .with_batching(config.fanout_batch.batching())
     .spawn();
     // Asset fetches go to peers' asset hosts, so they trust the peer
     // roots too (bead mimid-9ebz).

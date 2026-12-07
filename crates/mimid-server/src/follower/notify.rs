@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 
 use super::{Follower, FollowerError};
 use crate::config::Domain;
+use crate::fanout_sequence::Sequences;
 use crate::http::MAX_BODY_LEN;
 use crate::hub::fanout::LocalDelivery;
 use crate::hub::room_uri_domain;
@@ -190,10 +191,33 @@ impl Follower {
         body: &[u8],
         fanout_seq: u64,
     ) -> Result<Option<u64>, FollowerError> {
+        self.accept_fanout_sequences(room_id, from, body, Sequences::one(fanout_seq))
+            .await
+    }
+
+    /// [`Follower::accept_fanout_at`] for a `/notify` that may carry
+    /// several consecutive fanouts, `sequences` naming the first and the
+    /// last (decision mimid-1wgh.363).
+    ///
+    /// A range that does not name exactly one sequence per FanoutMessage
+    /// of `body` says nothing true about position, and is taken as no
+    /// sequence (`fanout_sequence_ignored`), as a header that does not
+    /// parse is; the messages are stored all the same.
+    ///
+    /// # Errors
+    ///
+    /// As [`Follower::accept_fanout`].
+    pub async fn accept_fanout_sequences(
+        &self,
+        room_id: &str,
+        from: &Domain,
+        body: &[u8],
+        sequences: Sequences,
+    ) -> Result<Option<u64>, FollowerError> {
         if *from == self.domain || !self.peers.as_ref().is_some_and(|peers| peers.knows(from)) {
             return Err(FollowerError::NotAPeer);
         }
-        self.store_fanout(room_id, from, body, fanout_seq).await
+        self.store_fanout(room_id, from, body, sequences).await
     }
 
     /// The storage path shared by `/notify` and [`LocalDelivery`].
@@ -211,7 +235,8 @@ impl Follower {
         fields(
             room_id = %room_id,
             from = %from,
-            fanout_seq = fanout_seq,
+            fanout_seq = sequences.first,
+            last_fanout_seq = sequences.last,
             messages = tracing::field::Empty
         )
     )]
@@ -220,7 +245,7 @@ impl Follower {
         room_id: &str,
         from: &Domain,
         body: &[u8],
-        fanout_seq: u64,
+        sequences: Sequences,
     ) -> Result<Option<u64>, FollowerError> {
         if body.len() > MAX_BODY_LEN {
             return Err(FollowerError::BodyTooLarge);
@@ -237,10 +262,31 @@ impl Follower {
         {
             return Err(FollowerError::TimestampOutOfRange);
         }
+        let sequences = if sequences.count() > 1
+            && u64::try_from(received.len()).ok() != Some(sequences.count())
+        {
+            // Decision mimid-1wgh.363: a range must name each message.
+            if let Some(suppressed) = Refusal::FanoutSequenceIgnored.count() {
+                tracing::warn!(
+                    name: "fanout_sequence_ignored",
+                    room_id,
+                    %from,
+                    first = sequences.first,
+                    last = sequences.last,
+                    messages = received.len(),
+                    suppressed,
+                    "the delivery's fanout sequences do not match its messages; they are \
+                     ignored, as if absent"
+                );
+            }
+            Sequences::NONE
+        } else {
+            sequences
+        };
         let messages: Vec<NewFanout<'_>> = received.iter().map(Received::to_new).collect();
         let appended = self
             .store
-            .append_fanout_at(room_id, &hub, self.clock.now_ms(), &messages, fanout_seq)
+            .append_fanout_sequences(room_id, &hub, self.clock.now_ms(), &messages, sequences)
             .await?;
         // Decodable but odd: accepted, since a refusal would stall the
         // hub's queue for good (decision mimid-1wgh.6.19).
@@ -433,7 +479,7 @@ impl Follower {
                     .message
                     .tls_serialize_detached()
                     .map_err(FollowerError::Encode)?;
-                self.store_fanout(room_id, &hub, &bytes, entry.sequence)
+                self.store_fanout(room_id, &hub, &bytes, Sequences::one(entry.sequence))
                     .await?;
                 recovered += 1;
             }
@@ -491,7 +537,9 @@ impl Follower {
         // No sequence: this path replays one message the follower
         // already decided to store, so it says nothing new about its
         // position in the room's fanout.
-        self.store_fanout(room_id, &hub, &body, 0).await.map(|_| ())
+        self.store_fanout(room_id, &hub, &body, Sequences::NONE)
+            .await
+            .map(|_| ())
     }
 
     /// Probes every room at startup and then on a timer, forever
@@ -593,7 +641,7 @@ impl Follower {
                 .message
                 .tls_serialize_detached()
                 .map_err(FollowerError::Encode)?;
-            self.store_fanout(room_id, &hub, &bytes, entry.sequence)
+            self.store_fanout(room_id, &hub, &bytes, Sequences::one(entry.sequence))
                 .await?;
             recovered += 1;
         }
@@ -685,13 +733,13 @@ impl LocalDelivery for Arc<Follower> {
         &self,
         room_id: &str,
         body: &[u8],
-        fanout_seq: u64,
+        sequences: Sequences,
     ) -> Result<(), FollowerError> {
         // This provider's own hub numbers its fanout too, so its own
         // deliveries can reveal a gap -- after a crash between a hub
         // write and the local delivery, for one.
         if self
-            .store_fanout(room_id, &self.domain, body, fanout_seq)
+            .store_fanout(room_id, &self.domain, body, sequences)
             .await?
             .is_some()
         {

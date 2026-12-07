@@ -13,8 +13,20 @@
 //! still checked to be well formed: a malformed one fails the whole
 //! field, exactly as it would for a parser that knew the parameter.
 //!
-//! The writer is `u64::to_string` in [`crate::peer`]: a bare Integer,
-//! the same bytes the header carried before it was a Structured Field.
+//! The writer is [`Sequences::field_value`]: a bare Integer for one
+//! fanout, the same bytes the header carried before it was a Structured
+//! Field.
+//!
+//! # Batches
+//!
+//! A `/notify` carrying several consecutive fanouts (protocol-07 §5.5's
+//! concatenated FanoutMessages; bead mimid-1wgh.6.84) carries the first
+//! one's sequence as the Item and the last one's as the parameter
+//! [`LAST_PARAMETER`]: `41;last=48`. INVENTED, NOT FROM SPEC: the catch-up
+//! draft defines no parameter yet and makes parameters its point of
+//! extension, so a receiver that does not know `last` reads 41 and
+//! ignores it (decision mimid-1wgh.363). [`parse_sequences`] reads it;
+//! [`parse`] keeps reading the Item alone.
 //!
 //! Of RFC 9651 §4.2's two choices for a field that fails to parse, the
 //! draft takes the first: it is ignored, the same as an absent field
@@ -62,6 +74,65 @@ pub const MAX_TOKEN_LEN: usize = 512;
 /// RFC 9651 §3.3.5's minimum.
 pub const MAX_BYTE_SEQUENCE_LEN: usize = 16384;
 
+/// The parameter naming the last of a batch's consecutive sequences, the
+/// Item being the first (decision mimid-1wgh.363). INVENTED, NOT FROM
+/// SPEC.
+pub const LAST_PARAMETER: &str = "last";
+
+/// The fanout sequences one `/notify` carries: `first` to `last`, every
+/// one between them, one per FanoutMessage of the body. `first` 0 is no
+/// sequence at all (a hub that numbers none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sequences {
+    /// The first FanoutMessage's sequence, or 0 for none.
+    pub first: u64,
+    /// The last FanoutMessage's sequence; equal to `first` for one.
+    pub last: u64,
+}
+
+impl Sequences {
+    /// No sequence: the request carries no header.
+    pub const NONE: Self = Self { first: 0, last: 0 };
+
+    /// The one fanout `sequence`; 0 is [`Sequences::NONE`].
+    #[must_use]
+    pub const fn one(sequence: u64) -> Self {
+        Self {
+            first: sequence,
+            last: sequence,
+        }
+    }
+
+    /// Whether this is [`Sequences::NONE`].
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.first == 0
+    }
+
+    /// How many fanouts the range names: 0 for none.
+    #[must_use]
+    pub const fn count(self) -> u64 {
+        if self.first == 0 || self.last < self.first {
+            0
+        } else {
+            self.last - self.first + 1
+        }
+    }
+
+    /// The header's value: the bare Integer for one, `first;last=N` for
+    /// several, `None` for none.
+    #[must_use]
+    pub fn field_value(self) -> Option<String> {
+        if self.first == 0 {
+            None
+        } else if self.last > self.first {
+            Some(format!("{};{LAST_PARAMETER}={}", self.first, self.last))
+        } else {
+            Some(self.first.to_string())
+        }
+    }
+}
+
 /// Why a `mimi-fanout-sequence` value was not read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -81,6 +152,10 @@ pub enum ParseError {
     /// The Integer is outside 1 to [`MAX_SEQUENCE`].
     #[error("the Integer is outside 1..={MAX_SEQUENCE}")]
     OutOfRange,
+    /// The [`LAST_PARAMETER`] parameter is not an Integer, or is below
+    /// the Item or above [`MAX_SEQUENCE`].
+    #[error("the `last` parameter is not a sequence at or after the Item")]
+    BadLast,
 }
 
 /// Reads the field from its field lines, in the order received: RFC
@@ -94,6 +169,12 @@ pub enum ParseError {
 pub fn parse_lines<'a>(
     lines: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<Option<u64>, ParseError> {
+    combine(lines)?.map(|value| parse(&value)).transpose()
+}
+
+/// RFC 9651 §4.2's combining of field lines into one value, separated by
+/// `", "`; `None` when there are none.
+fn combine<'a>(lines: impl IntoIterator<Item = &'a [u8]>) -> Result<Option<Vec<u8>>, ParseError> {
     let mut combined: Option<Vec<u8>> = None;
     for line in lines {
         match &mut combined {
@@ -110,7 +191,7 @@ pub fn parse_lines<'a>(
             return Err(ParseError::TooLarge("field value"));
         }
     }
-    combined.map(|value| parse(&value)).transpose()
+    Ok(combined)
 }
 
 /// Reads one `mimi-fanout-sequence` field value (RFC 9651 §4.2 with
@@ -123,6 +204,48 @@ pub fn parse_lines<'a>(
 /// [`ParseError::NotInteger`] when the Item is another type, and
 /// [`ParseError::OutOfRange`] when the Integer is not a sequence.
 pub fn parse(field_value: &[u8]) -> Result<u64, ParseError> {
+    parse_item(field_value).map(|(sequence, _)| sequence)
+}
+
+/// Reads the field from its field lines as [`parse_lines`] does, with
+/// the [`LAST_PARAMETER`] parameter of a batch (decision
+/// mimid-1wgh.363). Returns `Ok(None)` when there are none.
+///
+/// # Errors
+///
+/// As [`parse_sequences`].
+pub fn parse_lines_sequences<'a>(
+    lines: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Option<Sequences>, ParseError> {
+    combine(lines)?
+        .map(|value| parse_sequences(&value))
+        .transpose()
+}
+
+/// Reads one field value as [`parse`] does, with the [`LAST_PARAMETER`]
+/// parameter: `41;last=48` is the sequences 41 to 48, and a value with
+/// no such parameter is the one sequence. Other parameters are ignored.
+///
+/// # Errors
+///
+/// As [`parse`], and [`ParseError::BadLast`] when `last` is not an
+/// Integer from the Item to [`MAX_SEQUENCE`].
+pub fn parse_sequences(field_value: &[u8]) -> Result<Sequences, ParseError> {
+    let (first, last) = parse_item(field_value)?;
+    let last = match last {
+        None => first,
+        Some(BareItem::Integer(last)) => u64::try_from(last)
+            .ok()
+            .filter(|last| (first..=MAX_SEQUENCE).contains(last))
+            .ok_or(ParseError::BadLast)?,
+        Some(BareItem::Other) => return Err(ParseError::BadLast),
+    };
+    Ok(Sequences { first, last })
+}
+
+/// [`parse`]'s work: the sequence, and the value of the last
+/// [`LAST_PARAMETER`] parameter if there is one.
+fn parse_item(field_value: &[u8]) -> Result<(u64, Option<BareItem>), ParseError> {
     if field_value.len() > MAX_FIELD_VALUE_LEN {
         return Err(ParseError::TooLarge("field value"));
     }
@@ -135,7 +258,7 @@ pub fn parse(field_value: &[u8]) -> Result<u64, ParseError> {
     input.skip_sp();
     // §4.2 step 5 and §4.2.3: a bare item, then its parameters.
     let bare = input.bare_item()?;
-    input.parameters()?;
+    let last = input.parameters()?;
     // §4.2 steps 6 and 7.
     input.skip_sp();
     if !input.0.is_empty() {
@@ -145,10 +268,11 @@ pub fn parse(field_value: &[u8]) -> Result<u64, ParseError> {
     let BareItem::Integer(value) = bare else {
         return Err(ParseError::NotInteger);
     };
-    u64::try_from(value)
+    let sequence = u64::try_from(value)
         .ok()
         .filter(|sequence| (1..=MAX_SEQUENCE).contains(sequence))
-        .ok_or(ParseError::OutOfRange)
+        .ok_or(ParseError::OutOfRange)?;
+    Ok((sequence, last))
 }
 
 /// The bare item types RFC 9651 §3.3 defines, kept only as far as the
@@ -163,7 +287,7 @@ enum BareItem {
 /// as RFC 9651 §4.2's `input_string` is.
 struct Input<'a>(&'a [u8]);
 
-impl Input<'_> {
+impl<'a> Input<'a> {
     fn first(&self) -> Option<u8> {
         self.0.first().copied()
     }
@@ -193,17 +317,27 @@ impl Input<'_> {
         }
     }
 
-    /// §4.2.3.2. Every key and value is checked and then dropped: no
-    /// parameter is defined yet (decision mimid-1wgh.37.104.16).
-    fn parameters(&mut self) -> Result<(), ParseError> {
+    /// §4.2.3.2. Every key and value is checked; all are dropped but
+    /// the value of [`LAST_PARAMETER`], the one parameter mimid defines
+    /// (decisions mimid-1wgh.37.104.16, mimid-1wgh.363), which is
+    /// returned. A repeated key overwrites (step 7), so the last
+    /// occurrence wins; a key with no value is Boolean true, not an
+    /// Integer.
+    fn parameters(&mut self) -> Result<Option<BareItem>, ParseError> {
         let mut count = 0usize;
+        let mut last = None;
         while self.first() == Some(b';') {
             self.advance(1);
             self.skip_sp();
-            self.key()?;
-            if self.first() == Some(b'=') {
+            let key = self.key()?;
+            let value = if self.first() == Some(b'=') {
                 self.advance(1);
-                self.bare_item()?;
+                self.bare_item()?
+            } else {
+                BareItem::Other
+            };
+            if key == LAST_PARAMETER.as_bytes() {
+                last = Some(value);
             }
             // A repeated key overwrites (step 7) and is not a new
             // parameter, but counting it is the stricter bound.
@@ -212,11 +346,11 @@ impl Input<'_> {
                 return Err(ParseError::TooLarge("parameters"));
             }
         }
-        Ok(())
+        Ok(last)
     }
 
-    /// §4.2.3.3.
-    fn key(&mut self) -> Result<(), ParseError> {
+    /// §4.2.3.3. Returns the key.
+    fn key(&mut self) -> Result<&'a [u8], ParseError> {
         match self.first() {
             Some(c) if c.is_ascii_lowercase() || c == b'*' => {}
             _ => return Err(ParseError::Syntax("key does not start with lcalpha or *")),
@@ -233,8 +367,9 @@ impl Input<'_> {
         if n > MAX_KEY_LEN {
             return Err(ParseError::TooLarge("key"));
         }
+        let all: &'a [u8] = self.0;
         self.advance(n);
-        Ok(())
+        Ok(&all[..n])
     }
 
     /// §4.2.4.

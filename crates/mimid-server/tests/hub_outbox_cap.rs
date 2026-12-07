@@ -29,6 +29,7 @@ use common::*;
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::{SubmitMessageResponse, SubmitResult};
 use mimid_server::config::Domain;
+use mimid_server::fanout_sequence::Sequences;
 use mimid_server::hub::fanout::{Fanout, FanoutHandle, LocalDelivery};
 use mimid_server::hub::{Clock, Hub};
 use mimid_server::peer::PeerClient;
@@ -524,7 +525,7 @@ struct Accepting;
 impl LocalDelivery for Accepting {
     type Error = Infallible;
 
-    async fn deliver(&self, _: &str, _: &[u8], _: u64) -> Result<(), Infallible> {
+    async fn deliver(&self, _: &str, _: &[u8], _: Sequences) -> Result<(), Infallible> {
         Ok(())
     }
 }
