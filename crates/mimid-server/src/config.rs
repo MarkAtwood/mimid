@@ -42,7 +42,14 @@
 //! peer_in_flight = 32     # one peer's requests worked on at once
 //! peer_waiting = 4096     # ceiling on one peer's waiting requests
 //! room_waiting = 1024     # ceiling on one room's waiting writes
+//! account_in_flight = 8   # one local account's live stream requests at once
+//! account_waiting = 256   # ceiling on one local account's waiting requests
 //! retry_after_s = 2       # Retry-After drawn from [2, 4) seconds
+//!
+//! # Optional: more (or fewer) places for some local users' accounts,
+//! # by user URI, instead of account_in_flight (bead mimid-1wgh.6.95).
+//! [admission.accounts]
+//! "mimi://example.com/u/newsbot" = 64
 //!
 //! # Optional: how peers prove who they are (crate::provider_auth).
 //! [provider_auth]
@@ -297,7 +304,7 @@ pub struct Config {
 
 /// The `[admission]` table (`crate::admission`; decision
 /// mimid-1wgh.361). Each key may be left out for its default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Admission {
     /// [`crate::admission::DEFAULT_TARGET_MS`].
@@ -310,6 +317,15 @@ pub struct Admission {
     pub peer_waiting: usize,
     /// [`crate::admission::DEFAULT_ROOM_WAITING`], at least 1.
     pub room_waiting: usize,
+    /// [`crate::admission::DEFAULT_ACCOUNT_IN_FLIGHT`], at least 1.
+    pub account_in_flight: usize,
+    /// [`crate::admission::DEFAULT_ACCOUNT_WAITING`], at least 1.
+    pub account_waiting: usize,
+    /// `[admission.accounts]`: places for the account of each user URI
+    /// named, instead of `account_in_flight`
+    /// ([`crate::admission::Accounts::with_places_by_user`]). Each URI
+    /// must be a user of this domain, each count at least 1.
+    pub accounts: BTreeMap<String, usize>,
     /// [`crate::admission::DEFAULT_RETRY_AFTER_S`], at least 1.
     pub retry_after_s: u64,
 }
@@ -322,6 +338,9 @@ impl Default for Admission {
             peer_in_flight: crate::admission::DEFAULT_PEER_IN_FLIGHT,
             peer_waiting: crate::admission::DEFAULT_PEER_WAITING,
             room_waiting: crate::admission::DEFAULT_ROOM_WAITING,
+            account_in_flight: crate::admission::DEFAULT_ACCOUNT_IN_FLIGHT,
+            account_waiting: crate::admission::DEFAULT_ACCOUNT_WAITING,
+            accounts: BTreeMap::new(),
             retry_after_s: crate::admission::DEFAULT_RETRY_AFTER_S,
         }
     }
@@ -330,13 +349,15 @@ impl Default for Admission {
 impl Admission {
     /// The limits for the router and the hub.
     #[must_use]
-    pub fn limits(self) -> crate::admission::AdmissionLimits {
+    pub fn limits(&self) -> crate::admission::AdmissionLimits {
         crate::admission::AdmissionLimits {
             target: std::time::Duration::from_millis(self.target_ms),
             interval: std::time::Duration::from_millis(self.interval_ms),
             peer_in_flight: self.peer_in_flight,
             peer_waiting: self.peer_waiting,
             room_waiting: self.room_waiting,
+            account_in_flight: self.account_in_flight,
+            account_waiting: self.account_waiting,
             retry_after_s: self.retry_after_s,
         }
     }
@@ -544,6 +565,8 @@ impl Config {
             ("peer_in_flight", config.admission.peer_in_flight),
             ("peer_waiting", config.admission.peer_waiting),
             ("room_waiting", config.admission.room_waiting),
+            ("account_in_flight", config.admission.account_in_flight),
+            ("account_waiting", config.admission.account_waiting),
             (
                 "retry_after_s",
                 usize::try_from(config.admission.retry_after_s).unwrap_or(usize::MAX),
@@ -551,6 +574,14 @@ impl Config {
         ] {
             if value == 0 {
                 return Err(ConfigError::AdmissionZero(key));
+            }
+        }
+        for (user, places) in &config.admission.accounts {
+            if *places == 0 {
+                return Err(ConfigError::AdmissionZero("accounts"));
+            }
+            if crate::hub::user_uri_domain(user).as_ref() != Some(&config.domain) {
+                return Err(ConfigError::AdmissionAccountNotLocal(user.clone()));
             }
         }
         if config.peers.contains_key(&config.domain) {
@@ -655,6 +686,10 @@ pub enum ConfigError {
     /// every request (decision mimid-1wgh.361).
     #[error("admission.{0} = 0 would refuse every request; it must be at least 1")]
     AdmissionZero(&'static str),
+    /// An `[admission.accounts]` key is not a user URI of this server's
+    /// domain: no local account could have it.
+    #[error("admission.accounts names {0:?}, which is not a user of this domain")]
+    AdmissionAccountNotLocal(String),
     /// `[fanout_outbox] max_bytes` is under
     /// [`crate::store::MIN_OUTBOX_MAX_BYTES`].
     #[error(
@@ -1036,6 +1071,30 @@ mod tests {
             Err(ConfigError::AdmissionZero("room_waiting"))
         ));
         assert!(with("bogus = 1").is_err());
+        // Bead mimid-1wgh.6.95: the local accounts' queue and its places
+        // by user.
+        let admission =
+            with("account_in_flight = 4\n[admission.accounts]\n\"mimi://a.example/u/bot\" = 64")
+                .unwrap()
+                .admission;
+        assert_eq!(admission.limits().account_in_flight, 4);
+        assert_eq!(
+            admission.limits().account_waiting,
+            crate::admission::DEFAULT_ACCOUNT_WAITING
+        );
+        assert_eq!(admission.accounts.get("mimi://a.example/u/bot"), Some(&64));
+        assert!(matches!(
+            with("account_waiting = 0"),
+            Err(ConfigError::AdmissionZero("account_waiting"))
+        ));
+        assert!(matches!(
+            with("[admission.accounts]\n\"mimi://a.example/u/bot\" = 0"),
+            Err(ConfigError::AdmissionZero("accounts"))
+        ));
+        assert!(matches!(
+            with("[admission.accounts]\n\"mimi://b.example/u/bot\" = 8"),
+            Err(ConfigError::AdmissionAccountNotLocal(_))
+        ));
     }
 
     /// `[fanout_outbox]` (decision mimid-1wgh.360): each key defaults on

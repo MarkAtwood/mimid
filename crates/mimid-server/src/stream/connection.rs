@@ -617,6 +617,32 @@ impl Connection {
             Arc::clone(&self.outstanding),
         );
         tokio::spawn(async move {
+            // The account's queue (bead mimid-1wgh.6.95). An upload has its
+            // own limit (`MAX_CONCURRENT_UPLOAD`) and may take long; it
+            // does not hold one of the account's places.
+            let place = if request.op.kind().is_upload() {
+                None
+            } else {
+                match state
+                    .0
+                    .admission
+                    .enter(account.account_id(), account.user().as_str())
+                    .await
+                {
+                    Ok(place) => Some(place),
+                    Err(refused) => {
+                        account_refused(refused);
+                        outstanding.fetch_sub(1, Ordering::SeqCst);
+                        sender
+                            .send(&ProviderMessage::Error(ErrorMessage {
+                                retry_after: Some(refused.retry_after_s),
+                                ..ErrorMessage::new(Some(id), code::RATE_LIMITED)
+                            }))
+                            .await;
+                        return;
+                    }
+                }
+            };
             let answer = match run(&state, &account, request.op).await {
                 Ok(result) => ProviderMessage::Ack(mimid_live::Ack {
                     v: VERSION,
@@ -629,6 +655,7 @@ impl Connection {
                     ProviderMessage::Error(error)
                 }
             };
+            drop(place);
             outstanding.fetch_sub(1, Ordering::SeqCst);
             sender.send(&answer).await;
         });
@@ -836,6 +863,18 @@ fn deliver(row: crate::store::MessageRow) -> ProviderMessage {
 }
 
 /// An operation error as an `Error` (decision mimid-1wgh.79).
+/// Counts and logs a refusal by the account's queue, at DEBUG: the
+/// server working as designed (bead mimid-1wgh.6.95).
+fn account_refused(refused: crate::admission::Refused) {
+    crate::metrics::instruments()
+        .admission_refusals
+        .add(1, &[opentelemetry::KeyValue::new("queue", "account")]);
+    tracing::debug!(
+        retry_after_s = refused.retry_after_s,
+        "request refused: the account's queue is over its target"
+    );
+}
+
 fn op_error(error: OpError) -> ErrorMessage {
     ErrorMessage {
         detail: error.description,

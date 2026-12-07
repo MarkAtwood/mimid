@@ -1,6 +1,7 @@
 //! Admission control on the hub's work (bead mimid-1wgh.6.85; decision
 //! mimid-1wgh.361, INVENTED, NOT FROM SPEC): per peer on the protocol
-//! endpoints and per room on every write, a request over the limit is
+//! endpoints, per local account on the live stream (bead
+//! mimid-1wgh.6.95) and per room on every write, a request over the limit is
 //! answered `429 Too Many Requests` with a jittered `Retry-After`
 //! (RFC 6585 §4; RFC 9110 §10.2.3), or on the live stream `rateLimited`
 //! with `retryAfter` (docs/design/binary-live-stream.md §5.6), before its
@@ -15,8 +16,9 @@
 //! exhaustion, set well above what a delay target lets queue.
 //!
 //! A [`Queue`] is one such waiting place: a peer's queue for one of its
-//! [`AdmissionLimits::peer_in_flight`] places in the hub, or a room's
-//! queue for its lock. Each tracks, as CoDel does, whether the waits it
+//! [`AdmissionLimits::peer_in_flight`] places in the hub, a local
+//! account's queue for one of its [`AdmissionLimits::account_in_flight`]
+//! ([`Accounts`]), or a room's queue for its lock. Each tracks, as CoDel does, whether the waits it
 //! has seen were all above the target since a time; once that has lasted
 //! an interval the queue is over target, and refuses
 //!
@@ -33,6 +35,18 @@
 //! The `Retry-After` given is drawn uniformly from the whole seconds of
 //! `[retry_after_s, 2 × retry_after_s)` ([`retry_after`]), so the peers
 //! refused in one second do not all come back in one.
+//!
+//! # Local accounts
+//!
+//! A user of this provider reaches the hub over the live stream, not as
+//! a peer. Its account has the per-peer queue's shape ([`Accounts`]):
+//! [`AdmissionLimits::account_in_flight`] requests worked on at once, or
+//! the number `[admission.accounts]` gives its user, the rest waiting,
+//! under the same delay rule, refused `rateLimited` with a jittered
+//! `retryAfter`. So one account (a buggy client, a runaway bot, a stolen
+//! token) cannot fill the queues of every room it is in. There is no
+//! penalty box for accounts: mimid's agents back off with jitter, and a
+//! client that does not is held to its few places anyway.
 //!
 //! # The penalty box
 //!
@@ -73,7 +87,7 @@
 //!   time a peer must wait: it is about the room, and the peer's requests
 //!   for other rooms are welcome.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -104,13 +118,29 @@ pub const DEFAULT_PEER_WAITING: usize = 4_096;
 /// mimid-1wgh.361).
 pub const DEFAULT_ROOM_WAITING: usize = 1_024;
 
+/// The requests of one local account the hub works on at once over the
+/// live stream; the rest wait. INVENTED, NOT FROM SPEC (decision
+/// mimid-1wgh.361, notes; bead mimid-1wgh.6.95): a person's client sends
+/// one or two at a time, a few more while it catches up after being
+/// offline; eight leaves that room and keeps one account to a small share
+/// of the store writer.
+pub const DEFAULT_ACCOUNT_IN_FLIGHT: usize = 8;
+
+/// The most requests of one local account waiting at once, past which
+/// one is refused whatever the delay. Each holds its decoded operation,
+/// at most `mimid_live::MAX_REQUEST_BYTES`; one connection has at most
+/// `mimid_live::MAX_OUTSTANDING` (16) requests running, so this is
+/// sixteen connections' worth. INVENTED, NOT FROM SPEC (bead
+/// mimid-1wgh.6.95).
+pub const DEFAULT_ACCOUNT_WAITING: usize = 256;
+
 /// The least `Retry-After` given, in seconds; the one given is drawn from
 /// `[retry_after_s, 2 × retry_after_s]`. INVENTED, NOT FROM SPEC
 /// (decision mimid-1wgh.361).
 pub const DEFAULT_RETRY_AFTER_S: u64 = 2;
 
-/// The most peers whose queues are kept while idle. INVENTED, NOT FROM
-/// SPEC.
+/// The most peers, and the most local accounts, whose queues are kept
+/// while idle. INVENTED, NOT FROM SPEC.
 pub const MAX_TRACKED_PEERS: usize = 10_000;
 
 /// The longest `Retry-After` the penalty box gives, in seconds. INVENTED,
@@ -142,6 +172,10 @@ pub struct AdmissionLimits {
     pub peer_waiting: usize,
     /// [`DEFAULT_ROOM_WAITING`].
     pub room_waiting: usize,
+    /// [`DEFAULT_ACCOUNT_IN_FLIGHT`].
+    pub account_in_flight: usize,
+    /// [`DEFAULT_ACCOUNT_WAITING`].
+    pub account_waiting: usize,
     /// [`DEFAULT_RETRY_AFTER_S`].
     pub retry_after_s: u64,
 }
@@ -154,6 +188,8 @@ impl Default for AdmissionLimits {
             peer_in_flight: DEFAULT_PEER_IN_FLIGHT,
             peer_waiting: DEFAULT_PEER_WAITING,
             room_waiting: DEFAULT_ROOM_WAITING,
+            account_in_flight: DEFAULT_ACCOUNT_IN_FLIGHT,
+            account_waiting: DEFAULT_ACCOUNT_WAITING,
             retry_after_s: DEFAULT_RETRY_AFTER_S,
         }
     }
@@ -310,11 +346,55 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// One peer's admission: its places in the hub and the queue for them.
+/// One peer's or one account's admission: its places in the hub and the
+/// queue for them.
 #[derive(Debug)]
-struct PeerGate {
+struct Gate {
     places: Arc<Semaphore>,
     queue: Queue,
+}
+
+impl Gate {
+    fn new(places: usize) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(places)),
+            queue: Queue::default(),
+        }
+    }
+
+    /// Waits for one of the gate's places: the place, or the refusal if
+    /// the queue is over its target or holds `ceiling` already.
+    async fn enter(&self, ceiling: usize, limits: &AdmissionLimits) -> Result<Place, Refused> {
+        let waiting = self.queue.arrive(ceiling, limits)?;
+        let permit = Arc::clone(&self.places)
+            .acquire_owned()
+            .await
+            .map_err(|_| Refused {
+                retry_after_s: retry_after(limits.retry_after_s),
+            })?;
+        waiting.admitted(limits)?;
+        Ok(Place(permit))
+    }
+}
+
+/// Keeps the gate of `key` in `gates`, made with `places` if new, first
+/// dropping the idle ones when there are [`MAX_TRACKED_PEERS`].
+fn gate_of<K: std::hash::Hash + Eq>(
+    gates: &Mutex<HashMap<K, Arc<Gate>>>,
+    key: K,
+    places: impl FnOnce() -> usize,
+) -> Arc<Gate> {
+    let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gate) = gates.get(&key) {
+        return Arc::clone(gate);
+    }
+    if gates.len() >= MAX_TRACKED_PEERS {
+        // Only idle gates: none is waiting or holding a place.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+    }
+    let gate = Arc::new(Gate::new(places()));
+    gates.insert(key, Arc::clone(&gate));
+    gate
 }
 
 /// An authenticated peer's standing in the penalty box.
@@ -366,7 +446,7 @@ pub type Now = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// The peers' admission, shared by every protocol request.
 pub struct Peers {
     limits: AdmissionLimits,
-    gates: Mutex<HashMap<(bool, String), Arc<PeerGate>>>,
+    gates: Mutex<HashMap<(bool, String), Arc<Gate>>>,
     standings: Mutex<HashMap<String, Standing>>,
     now: Now,
 }
@@ -379,7 +459,8 @@ impl std::fmt::Debug for Peers {
     }
 }
 
-/// A peer's place in the hub, held while its request is worked on.
+/// A peer's or an account's place in the hub, held while its request is
+/// worked on.
 #[derive(Debug)]
 pub struct Place(#[allow(dead_code, reason = "held for its drop")] OwnedSemaphorePermit);
 
@@ -409,22 +490,10 @@ impl Peers {
         &self.limits
     }
 
-    fn gate(&self, authenticated: bool, domain: &str) -> Arc<PeerGate> {
-        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
-        let key = (authenticated, domain.to_owned());
-        if let Some(gate) = gates.get(&key) {
-            return Arc::clone(gate);
-        }
-        if gates.len() >= MAX_TRACKED_PEERS {
-            // Only idle gates: none is waiting or holding a place.
-            gates.retain(|_, gate| Arc::strong_count(gate) > 1);
-        }
-        let gate = Arc::new(PeerGate {
-            places: Arc::new(Semaphore::new(self.limits.peer_in_flight)),
-            queue: Queue::default(),
-        });
-        gates.insert(key, Arc::clone(&gate));
-        gate
+    fn gate(&self, authenticated: bool, domain: &str) -> Arc<Gate> {
+        gate_of(&self.gates, (authenticated, domain.to_owned()), || {
+            self.limits.peer_in_flight
+        })
     }
 
     fn standings(&self) -> std::sync::MutexGuard<'_, HashMap<String, Standing>> {
@@ -448,18 +517,7 @@ impl Peers {
             Source::Claimed(domain) => (false, domain, None),
         };
         let gate = self.gate(authenticated, domain);
-        let admitted = async {
-            let waiting = gate.queue.arrive(self.limits.peer_waiting, &self.limits)?;
-            let permit = Arc::clone(&gate.places)
-                .acquire_owned()
-                .await
-                .map_err(|_| Refused {
-                    retry_after_s: retry_after(self.limits.retry_after_s),
-                })?;
-            waiting.admitted(&self.limits)?;
-            Ok(Place(permit))
-        }
-        .await;
+        let admitted = gate.enter(self.limits.peer_waiting, &self.limits).await;
         if let (Err(refused), true) = (&admitted, authenticated) {
             self.told(domain, *refused, certificate);
         }
@@ -565,6 +623,68 @@ impl Peers {
     }
 }
 
+/// The local accounts' admission on the live stream (bead
+/// mimid-1wgh.6.95; see the module documentation): a queue per account,
+/// no penalty box.
+pub struct Accounts {
+    limits: AdmissionLimits,
+    /// `[admission.accounts]`: places by user URI, for an account that
+    /// needs more (or fewer) than [`AdmissionLimits::account_in_flight`].
+    places_by_user: BTreeMap<String, usize>,
+    gates: Mutex<HashMap<String, Arc<Gate>>>,
+}
+
+impl std::fmt::Debug for Accounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accounts")
+            .field("limits", &self.limits)
+            .field("places_by_user", &self.places_by_user)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Accounts {
+    /// Admission under `limits`.
+    #[must_use]
+    pub fn new(limits: AdmissionLimits) -> Self {
+        Self {
+            limits,
+            places_by_user: BTreeMap::new(),
+            gates: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The same, giving the account of each user URI in `places` that
+    /// many places instead of [`AdmissionLimits::account_in_flight`]: a
+    /// bot that posts to many rooms at once, say. A count of 0 is taken
+    /// as 1.
+    #[must_use]
+    pub fn with_places_by_user(mut self, places: BTreeMap<String, usize>) -> Self {
+        self.places_by_user = places;
+        self
+    }
+
+    /// The limits in force.
+    #[must_use]
+    pub fn limits(&self) -> &AdmissionLimits {
+        &self.limits
+    }
+
+    /// Waits for one of the places of the account `account_id`, whose
+    /// user is `user`: the place, or the refusal. A refusal costs no
+    /// I/O.
+    pub async fn enter(&self, account_id: &str, user: &str) -> Result<Place, Refused> {
+        let gate = gate_of(&self.gates, account_id.to_owned(), || {
+            self.places_by_user
+                .get(user)
+                .copied()
+                .unwrap_or(self.limits.account_in_flight)
+                .max(1)
+        });
+        gate.enter(self.limits.account_waiting, &self.limits).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,6 +740,71 @@ mod tests {
         assert!(peers.boxed_certificate("b.example", "sha256:aa").is_some());
         assert!(peers.boxed_certificate("b.example", "sha256:bb").is_none());
         assert!(peers.boxed_certificate("c.example", "sha256:aa").is_none());
+    }
+
+    /// Bead mimid-1wgh.6.95: an account with its places taken and its
+    /// waiting ceiling reached is refused; another account is let in, and
+    /// a user given more places has them.
+    #[tokio::test]
+    async fn an_account_over_its_limit_is_refused_and_another_is_not() {
+        use std::future::Future;
+
+        let accounts = Accounts::new(AdmissionLimits {
+            account_in_flight: 1,
+            account_waiting: 1,
+            ..AdmissionLimits::default()
+        })
+        .with_places_by_user(BTreeMap::from([("mimi://a.example/u/bot".to_owned(), 3)]));
+        let place = accounts
+            .enter("A", "mimi://a.example/u/alice")
+            .await
+            .unwrap();
+        let waiting = accounts.enter("A", "mimi://a.example/u/alice");
+        tokio::pin!(waiting);
+        std::future::poll_fn(|context| {
+            assert!(waiting.as_mut().poll(context).is_pending(), "it waits");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let refused = accounts
+            .enter("A", "mimi://a.example/u/alice")
+            .await
+            .unwrap_err();
+        assert!((2..4).contains(&refused.retry_after_s));
+        let _other = accounts
+            .enter("B", "mimi://a.example/u/carol")
+            .await
+            .unwrap();
+        let mut bot = Vec::new();
+        for _ in 0..3 {
+            bot.push(accounts.enter("C", "mimi://a.example/u/bot").await.unwrap());
+        }
+        drop(place);
+        waiting.await.unwrap();
+    }
+
+    /// Bead mimid-1wgh.6.95: a burst of one account's requests, many more
+    /// than its places, queues and is taken as places free up.
+    #[tokio::test]
+    async fn an_accounts_draining_burst_is_not_refused() {
+        let accounts = Arc::new(Accounts::new(AdmissionLimits {
+            account_in_flight: 2,
+            ..AdmissionLimits::default()
+        }));
+        let tasks: Vec<_> = (0..64)
+            .map(|_| {
+                let accounts = Arc::clone(&accounts);
+                tokio::spawn(async move {
+                    let place = accounts.enter("A", "mimi://a.example/u/alice").await?;
+                    tokio::task::yield_now().await;
+                    drop(place);
+                    Ok::<(), Refused>(())
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
     }
 
     #[test]

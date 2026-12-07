@@ -26,7 +26,11 @@
 //! the database goes; the system temporary directory by default),
 //! `MIMID_LOAD_ROOMS`, `MIMID_LOAD_SENDERS` (per room),
 //! `MIMID_LOAD_MESSAGES` (per room), `MIMID_LOAD_COMMITS` (per room),
-//! `MIMID_LOAD_BIG` (members of the large room, 1024).
+//! `MIMID_LOAD_BIG` (members of the large room, 1024),
+//! `MIMID_LOAD_FLOOD` and `MIMID_LOAD_FLOOD_SECS` (the flooding peer's
+//! or local user's tasks and how long they flood),
+//! `MIMID_LOAD_ACCOUNT_IN_FLIGHT` (the flooding local user's places; set
+//! it very high to see the hub without the account's queue).
 //!
 //! Each scenario prints one line per measurement: what ran, operations,
 //! seconds, operations per second, and the latency of one request from
@@ -65,6 +69,7 @@ use mimi_protocol::{
     FanoutEvent, FanoutMessage, SubmitMessageRequest, SubmitMessageResponse, SubmitResult,
     UpdateResult, franking_tag,
 };
+use mimid_server::admission::{Accounts, AdmissionLimits};
 use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
@@ -365,6 +370,14 @@ fn busy(error: &HubError) -> bool {
     error.to_string().contains("busy")
 }
 
+/// A local user's account, as the live stream admits its requests
+/// (`Accounts`; bead mimid-1wgh.6.95).
+#[derive(Clone)]
+struct LocalAccount {
+    accounts: Arc<Accounts>,
+    account_id: String,
+}
+
 /// Sends `requests` in order through the in-process path a local user's
 /// requests take (the follower's relay calls the hub directly), until
 /// they run out or `stop` is set.
@@ -375,6 +388,21 @@ async fn send_local(
     kind: Kind,
     stop: Option<Arc<AtomicBool>>,
 ) -> Stats {
+    send_local_as(hub, room_id, requests, kind, stop, None).await
+}
+
+/// [`send_local`], each request first through `account`'s queue, as the
+/// live stream admits it, when one is given. A request the queue refuses
+/// is not sent again: the next one goes at once, as from a client that
+/// ignores `retryAfter`.
+async fn send_local_as(
+    hub: Arc<Hub>,
+    room_id: String,
+    requests: Vec<Vec<u8>>,
+    kind: Kind,
+    stop: Option<Arc<AtomicBool>>,
+    account: Option<LocalAccount>,
+) -> Stats {
     let mut stats = Stats::default();
     for request in requests {
         if stop
@@ -384,10 +412,26 @@ async fn send_local(
             break;
         }
         let start = Instant::now();
+        let place = match &account {
+            Some(account) => match account
+                .accounts
+                .enter(&account.account_id, std::str::from_utf8(ALICE).unwrap())
+                .await
+            {
+                Ok(place) => Some(place),
+                Err(_) => {
+                    stats.latencies.push(start.elapsed());
+                    stats.too_many += 1;
+                    continue;
+                }
+            },
+            None => None,
+        };
         let answer = match kind {
             Kind::Submit => hub.submit_message(&room_id, &domain(), &request).await,
             Kind::Update | Kind::Notify => hub.update(&room_id, &domain(), &request).await,
         };
+        drop(place);
         stats.latencies.push(start.elapsed());
         match answer {
             Ok(body) => tally(&mut stats, kind, &body),
@@ -885,4 +929,111 @@ async fn survive_burst() {
     burst.report("a peer's burst of 2048 into one room", start.elapsed());
     assert_eq!(burst.too_many, 0, "a burst is queued, not refused");
     assert_eq!(burst.accepted, (tasks * 8) as u64);
+}
+
+/// Survive contact, bead mimid-1wgh.6.95: one local account (a runaway
+/// bot, a stolen token) in 16 rooms floods them as fast as the hub
+/// answers, sending its next message at once whatever it was told, while
+/// the quiet rooms, each another local account, send one message at a
+/// time. Every request passes its account's queue as on the live stream.
+/// `MIMID_LOAD_ACCOUNT_IN_FLIGHT` sets the flooder's places (8, the
+/// default; very high for the hub without the account's queue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "load tool: run by hand, see the module documentation"]
+async fn survive_flooding_local_user() {
+    header_line("survive_flooding_local_user");
+    let (_peer, peers) = healthy_peer(PEER).await;
+    let rig = Rig::start(peers, None).await;
+    let accounts = Arc::new(Accounts::new(AdmissionLimits {
+        account_in_flight: knob(
+            "MIMID_LOAD_ACCOUNT_IN_FLIGHT",
+            mimid_server::admission::DEFAULT_ACCOUNT_IN_FLIGHT,
+        ),
+        // The flooder's tasks all wait; the ceiling is not what is
+        // measured.
+        account_waiting: 1 << 20,
+        ..AdmissionLimits::default()
+    }));
+    let mut quiet = load_rooms(&rig.hub, QUIET_ROOMS, "q").await;
+    let mut flood_rooms = load_rooms(&rig.hub, 16, "lf").await;
+
+    let quiet_accounts: Vec<LocalAccount> = (0..QUIET_ROOMS)
+        .map(|index| LocalAccount {
+            accounts: Arc::clone(&accounts),
+            account_id: format!("quiet-{index}"),
+        })
+        .collect();
+    let quiet_round = |quiet: &mut Vec<LoadRoom>| {
+        let tasks: Vec<_> = quiet_work(quiet)
+            .into_iter()
+            .zip(&quiet_accounts)
+            .map(|((room_id, list), account)| {
+                tokio::spawn(send_local_as(
+                    Arc::clone(&rig.hub),
+                    room_id,
+                    list,
+                    Kind::Submit,
+                    None,
+                    Some(account.clone()),
+                ))
+            })
+            .collect();
+        join_all(tasks)
+    };
+    let start = Instant::now();
+    let mut alone = quiet_round(&mut quiet).await;
+    alone.report("quiet rooms, alone", start.elapsed());
+    assert_eq!(alone.accepted, (QUIET_ROOMS * QUIET_MESSAGES) as u64);
+
+    let tasks_per_room = knob("MIMID_LOAD_FLOOD", 256) / flood_rooms.len();
+    let seconds = knob("MIMID_LOAD_FLOOD_SECS", 10);
+    let flooder = LocalAccount {
+        accounts: Arc::clone(&accounts),
+        account_id: "flooder".to_owned(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut flood_tasks = Vec::new();
+    for room in &mut flood_rooms {
+        for list in split(messages(room, tasks_per_room * 200, false), tasks_per_room) {
+            flood_tasks.push(tokio::spawn(send_local_as(
+                Arc::clone(&rig.hub),
+                room.room_id.clone(),
+                list,
+                Kind::Submit,
+                Some(Arc::clone(&stop)),
+                Some(flooder.clone()),
+            )));
+        }
+    }
+    let flood_count = flood_tasks.len();
+    let start = Instant::now();
+    let mut with_flood = Stats::default();
+    let mut rounds = 0;
+    while start.elapsed() < Duration::from_secs(seconds as u64) {
+        let round = quiet_round(&mut quiet).await;
+        assert_eq!(
+            round.accepted,
+            (QUIET_ROOMS * QUIET_MESSAGES) as u64,
+            "every quiet message is accepted"
+        );
+        with_flood.merge(round);
+        rounds += 1;
+    }
+    let quiet_elapsed = start.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let mut flood = join_all(flood_tasks).await;
+    with_flood.report(
+        &format!("quiet rooms, {rounds} rounds, a user flooding"),
+        quiet_elapsed,
+    );
+    flood.report(
+        &format!("flooding user ({flood_count} tasks, 16 rooms)"),
+        start.elapsed(),
+    );
+    println!(
+        "LOAD quiet p95 alone {:.2} ms, with a flooding local user {:.2} ms; rss {} MiB",
+        alone.p95_ms(),
+        with_flood.p95_ms(),
+        rss_kib() / 1024
+    );
 }

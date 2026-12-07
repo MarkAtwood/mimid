@@ -35,6 +35,7 @@ use mimi_protocol::component_id::{FRANKING_AGENT, PARTICIPANT_LIST, ROOM_METADAT
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, RoomMetaData, Utf8String};
 use mimi_room_policy::component_id::{BASE_ROOM_POLICY, ROLES_LIST};
 use mimid_live::{AckResult, ChatEntry, ErrorMessage, code};
+use mimid_server::admission::{Accounts, AdmissionLimits};
 use mimid_server::config::BaseUrl;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
@@ -46,6 +47,7 @@ use mimid_server::stream::{self, StreamOptions};
 
 const ALICE: &str = "mimi://a.example/u/alice";
 const BOB: &str = "mimi://b.example/u/bob";
+const CAROL: &str = "mimi://a.example/u/carol";
 
 struct Fixture {
     _dir: tempfile::TempDir,
@@ -53,9 +55,18 @@ struct Fixture {
     hub: Arc<Hub>,
     key_packages: Arc<KeyPackages>,
     token: BearerToken,
+    /// alice's account id.
+    account: String,
+    /// The database, read to see what a request wrote.
+    db: sqlx::SqlitePool,
+    store: mimid_server::store::Store,
 }
 
 async fn fixture() -> Fixture {
+    fixture_with(StreamOptions::default()).await
+}
+
+async fn fixture_with(options: StreamOptions) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
     let hub = Arc::new(hub);
@@ -77,19 +88,28 @@ async fn fixture() -> Fixture {
     let listener = Listener::bind().await;
     let app = stream::router(
         &BaseUrl::try_from(listener.base.clone()).unwrap(),
-        store,
+        store.clone(),
         Arc::clone(&hub),
         Arc::new(follower),
-        StreamOptions::default(),
+        options,
     )
     .unwrap();
     let base = listener.serve(app);
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}?mode=ro",
+        dir.path().join("mimid.sqlite").display()
+    ))
+    .await
+    .unwrap();
     Fixture {
         _dir: dir,
         base,
         hub,
         key_packages,
         token,
+        account,
+        db,
+        store,
     }
 }
 
@@ -246,6 +266,17 @@ impl Fixture {
             ratchet_tree: tree.to_vec(),
         })
         .await
+    }
+
+    /// A token of carol's, a second local user, with an account of her
+    /// own.
+    async fn carol(&self) -> BearerToken {
+        let account = self
+            .store
+            .create_account(&domain(), CAROL, 1)
+            .await
+            .unwrap();
+        self.store.issue_token(&account, 2).await.unwrap()
     }
 
     /// The hosted room's current name, as the hub holds it.
@@ -842,4 +873,81 @@ async fn every_chat_change_section_7_names_is_pushed() {
         AckResult::Done
     );
     watcher.changed("Chat").await;
+}
+
+/// Bead mimid-1wgh.6.95: a local account with its places taken and its
+/// waiting ceiling reached is refused `rateLimited` with a jittered
+/// `retryAfter`, before anything is written; another account's request
+/// for the same room is let through to its own checks; once the first
+/// account's places free up, its message is accepted.
+///
+/// The account's place and its one waiting request are taken on the
+/// stream's own `Accounts`, as a request in flight takes them, so no
+/// timing decides what is held.
+#[tokio::test]
+async fn an_account_over_its_queue_is_rate_limited_and_another_is_not() {
+    let accounts = Arc::new(Accounts::new(AdmissionLimits {
+        account_in_flight: 1,
+        account_waiting: 1,
+        ..AdmissionLimits::default()
+    }));
+    let mut options = StreamOptions::default();
+    options.admission = Arc::clone(&accounts);
+    let f = fixture_with(options).await;
+    let alice = f.alice(true).await;
+    let mut live = f.live().await;
+    let (group_info, tree, room_id, mut group) = group_member(&f.hub, &alice, Spec::default());
+    let Ok(AckResult::CreateRoom { .. }) = f.create(&mut live, &group_info, &tree, &room_id).await
+    else {
+        panic!("not created");
+    };
+    let data = b"over the limit";
+    let tag = mimi_protocol::franking_tag(&[9; 16], data);
+    let message = group
+        .send(
+            &alice,
+            data,
+            &[(mimi_protocol::component_id::FRANK_AAD, tag.to_vec())],
+        )
+        .unwrap();
+    let send_op = || Op::Send {
+        room: room_id.clone(),
+        message: message.clone(),
+        silent: None,
+    };
+    let events = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM room_event")
+            .fetch_one(&f.db)
+            .await
+            .unwrap()
+    };
+    let before = events().await;
+
+    let place = accounts.enter(&f.account, ALICE).await.unwrap();
+    let waiting = accounts.enter(&f.account, ALICE);
+    tokio::pin!(waiting);
+    std::future::poll_fn(|context| {
+        assert!(waiting.as_mut().poll(context).is_pending(), "it waits");
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let refused = live.call(send_op()).await.unwrap_err();
+    assert_eq!(refused.code, code::RATE_LIMITED);
+    let retry_after = refused.retry_after.expect("rateLimited carries retryAfter");
+    assert!((2..4).contains(&retry_after), "{retry_after}");
+    assert_eq!(events().await, before, "a refusal writes nothing");
+
+    // carol's account has its own queue: her request for the same room
+    // reaches its checks (she has no Chat for it, so it is refused
+    // there, not by admission).
+    let mut carol = Live::open(&f.base, &f.carol().await.expose_secret()).await;
+    let answer = carol.call(send_op()).await.unwrap_err();
+    assert_eq!(answer.code, code::INVALID_ARGUMENTS, "{answer:?}");
+
+    drop(place);
+    drop(waiting.await.unwrap());
+    let sent = live.call(send_op()).await;
+    assert!(matches!(sent, Ok(AckResult::Send { .. })), "{sent:?}");
+    assert_eq!(events().await, before + 1);
 }

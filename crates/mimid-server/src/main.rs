@@ -332,6 +332,11 @@ async fn main() -> anyhow::Result<()> {
     stream_options.message_retention = config.message_retention_secs.seconds();
     // Bead mimid-e64f.21.
     stream_options.key_material_limit = config.key_material_rate.limit();
+    // Bead mimid-1wgh.6.95: each local account's queue.
+    stream_options.admission = Arc::new(
+        mimid_server::admission::Accounts::new(config.admission.limits())
+            .with_places_by_user(config.admission.accounts.clone()),
+    );
     let _message_sweep = config.message_retention_secs.seconds().map(|seconds| {
         mimid_server::retention::MessageSweeper::new(
             store.clone(),

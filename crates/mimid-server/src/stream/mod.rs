@@ -285,6 +285,14 @@ pub struct StreamOptions {
     /// neither. [`mimid_live::Keepalive::default`] by default; a test
     /// sets it short.
     pub live_keepalive: Keepalive,
+    /// The local accounts' admission queues (`crate::admission::Accounts`;
+    /// bead mimid-1wgh.6.95): every request but `Subscribe`, `Barrier`
+    /// and `Upload` waits for one of its account's places, and is refused
+    /// `rateLimited` with `retryAfter` when the account's queue is over
+    /// its delay target or its ceiling. Under
+    /// [`crate::admission::AdmissionLimits::default`] by default; shared,
+    /// so that a test can take an account's places.
+    pub admission: Arc<crate::admission::Accounts>,
 }
 
 impl std::fmt::Debug for StreamOptions {
@@ -297,6 +305,7 @@ impl std::fmt::Debug for StreamOptions {
             .field("message_retention", &self.message_retention)
             .field("key_material_limit", &self.key_material_limit)
             .field("live_keepalive", &self.live_keepalive)
+            .field("admission", &self.admission)
             .finish_non_exhaustive()
     }
 }
@@ -312,6 +321,9 @@ impl Default for StreamOptions {
             message_retention: None,
             key_material_limit: Some(rate::DEFAULT_KEY_MATERIAL_LIMIT),
             live_keepalive: Keepalive::default(),
+            admission: Arc::new(crate::admission::Accounts::new(
+                crate::admission::AdmissionLimits::default(),
+            )),
         }
     }
 }
@@ -407,6 +419,8 @@ struct Inner {
     /// The keepalive pair the stream offers
     /// ([`StreamOptions::live_keepalive`]).
     live_keepalive: Keepalive,
+    /// The local accounts' admission ([`StreamOptions::admission`]).
+    admission: Arc<crate::admission::Accounts>,
 }
 
 /// Builds the stream router for a server reachable at `base_url`, to be
@@ -464,6 +478,7 @@ pub fn router(
         message_retention: options.message_retention,
         key_material_limiter,
         live_keepalive: options.live_keepalive,
+        admission: options.admission,
     }));
     Ok(Router::new()
         .route(mimid_live::PATH, get(connection::get_live))

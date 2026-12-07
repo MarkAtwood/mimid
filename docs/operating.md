@@ -366,9 +366,9 @@ This provider's own domain has no cap: its fanout is delivered inside the proces
 
 ### Admission: when the server answers 429
 
-A peer that sends more than the server can take, or one room busier than the rest, is answered `429 Too Many Requests` with a `Retry-After` in seconds, and on the live stream `rateLimited` with `retryAfter`, before the request is decoded, validated or written (decision mimid-1wgh.361). The limit is on delay, not size: requests queue during a burst, however large, and the server refuses only when the time they wait to be let in has stayed above `target_ms` for a whole `interval_ms`. It refuses until that queue has drained, so the delay of what it does take stays near the target.
+A peer or a local user that sends more than the server can take, or one room busier than the rest, is answered `429 Too Many Requests` with a `Retry-After` in seconds, and on the live stream `rateLimited` with `retryAfter`, before the request is decoded, validated or written (decision mimid-1wgh.361). The limit is on delay, not size: requests queue during a burst, however large, and the server refuses only when the time they wait to be let in has stayed above `target_ms` for a whole `interval_ms`. It refuses until that queue has drained, so the delay of what it does take stays near the target.
 
-There are two such queues. Each peer, by the domain it authenticated as, has `peer_in_flight` requests worked on at once and the rest waiting, on every protocol endpoint. Each room has its writes (update and submitMessage, from peers and from this provider's own users alike) waiting for the room, one at a time. Rooms do not wait for each other. A peer refused for one room is welcome in its others.
+There are three such queues. Each peer, by the domain it authenticated as, has `peer_in_flight` requests worked on at once and the rest waiting, on every protocol endpoint. Each local user's account has `account_in_flight` of its live stream requests worked on at once and the rest waiting, uploads apart (they have their own limit of four); so one account, a buggy client, a runaway bot or a stolen token, cannot fill the queues of every room it is in (bead mimid-1wgh.6.95). Each room has its writes (update and submitMessage, from peers and from this provider's own users alike) waiting for the room, one at a time. Rooms do not wait for each other. A peer refused for one room is welcome in its others.
 
 ```toml
 [admission]
@@ -377,16 +377,23 @@ interval_ms = 2000
 peer_in_flight = 32
 peer_waiting = 4096    # ceiling on one peer's waiting requests
 room_waiting = 1024    # ceiling on one room's waiting writes
+account_in_flight = 8  # one local account's live stream requests at once
+account_waiting = 256  # ceiling on one local account's waiting requests
 retry_after_s = 2      # Retry-After is drawn from [2, 4) seconds
+
+[admission.accounts]   # optional: other numbers of places, by user URI
+"mimi://example.com/u/newsbot" = 64
 ```
 
-Every key may be left out. The counts and `retry_after_s` must be at least 1. The waiting ceilings refuse whatever the delay, as a guard on memory; they are set well above what the delay target lets queue. `Retry-After` is jittered, so the peers refused in one second do not all return in the same one.
+Every key may be left out. The counts and `retry_after_s` must be at least 1. Each `[admission.accounts]` key must be a user URI of this server's domain; it gives that user's account its own number of places instead of `account_in_flight`, for a bot that posts to many rooms at once. A change takes effect at restart. The waiting ceilings refuse whatever the delay, as a guard on memory; they are set well above what the delay target lets queue. `Retry-After` is jittered, so the peers refused in one second do not all return in the same one.
+
+A local user refused by its account's queue gets `rateLimited` with a jittered `retryAfter`, and no penalty box: mimid's agents wait as told, with jitter, and a client that does not is held to its few places anyway.
 
 A peer that comes back before the `Retry-After` it was given is put in the penalty box: each early request is refused at once, with a `Retry-After` whose base doubles for each such violation, up to 600 seconds, until the peer waits as told. Violations are forgotten after ten minutes without one. Requests arriving within a second of a refusal are refused without counting, since they may have been sent before it arrived. Only an authenticated peer is boxed, never a `From` header that did not authenticate, so nobody can get a peer boxed by claiming to be it. A peer boxed after authenticating with a client certificate is refused before its request body is read.
 
 A submitMessage sent again while the first copy's write is still on its way to disk (accepted, not yet committed) cannot be answered from the request log yet. It is answered `429`, or `rateLimited` on the live stream, with a `Retry-After` of 1 or 2 seconds, and the next try gets the first copy's answer (bead mimid-1wgh.6.94). That base is fixed, not in `[admission]`: it is about the time a commit takes, which is milliseconds.
 
-Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `room`, or `retry` for a submitMessage sent again before its first copy committed).
+Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `account` for a local user's account, `room`, or `retry` for a submitMessage sent again before its first copy committed).
 
 ## Example: one provider
 

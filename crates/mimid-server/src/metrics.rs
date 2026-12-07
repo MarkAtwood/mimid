@@ -49,6 +49,7 @@ pub struct Metrics {
     pub fanout_dropped: Counter<u64>,
     /// `mimid.admission.refusals`: requests refused `429` or
     /// `rateLimited` before any work, by `queue` (`peer`, `claimed`,
+    /// `account` for a local user's account (bead mimid-1wgh.6.95),
     /// `room`, or `retry` for a submitMessage sent again before its first
     /// copy committed; `crate::admission`, decision mimid-1wgh.361, bead
     /// mimid-1wgh.6.94).
