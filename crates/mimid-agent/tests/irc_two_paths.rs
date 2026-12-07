@@ -8,7 +8,8 @@
 //! configuration file. Then, on the remote path only, what an IRC
 //! user sees while the agent is down (decisions mimid-1wgh.267 and
 //! mimid-1wgh.301), and the requests the protocol does not carry
-//! (decision mimid-1wgh.286).
+//! (decision mimid-1wgh.286), `call` among them only as a `Service`
+//! command, compared on all three paths (bead mimid-1wgh.138.21).
 //!
 //! Oracles: the in-process transcript is the oracle for the remote one;
 //! the agent-down texts are the constants the decisions name, and what
@@ -560,10 +561,10 @@ async fn agent_down_is_told_and_every_write_is_refused() {
 }
 
 /// What the front-end protocol does not carry is answered, not dropped
-/// (decision mimid-1wgh.286): a call says it cannot be sent from here,
-/// WHOIS of the user's own nick says their DID is not known here rather
-/// than "none", and a service command that runs at the agent comes back
-/// with the agent's answer, the nick it named turned into the URI. A
+/// (decision mimid-1wgh.286): WHOIS of the user's own nick says their
+/// DID is not known here rather than "none", and a service command that
+/// runs at the agent comes back with the agent's answer, the nick it
+/// named turned into the URI. A
 /// room's access is carried (decision mimid-1wgh.345 item 8): MODE -s
 /// changes it and the MODE line comes back; a catalogue number is not,
 /// and is answered with what to give instead.
@@ -578,30 +579,6 @@ async fn what_the_socket_does_not_carry_is_answered() {
     irc.send("JOIN #calls").await;
     irc.until("the NAMES end of #calls", |m| m.command == "366")
         .await;
-
-    irc.send("PRIVMSG *mimid :call #calls https://meet.example/abc")
-        .await;
-    let said = irc
-        .until("the call's answer", |m| {
-            m.command == "NOTICE" && m.source.starts_with("*mimid!")
-        })
-        .await;
-    assert!(
-        said.text().starts_with(
-            "#calls: not sent: a call cannot be sent from IRC while it runs outside the agent"
-        ),
-        "{}",
-        said.text()
-    );
-    assert!(
-        !alice
-            .store
-            .state()
-            .messages
-            .values()
-            .any(|m| !m.calls.is_empty()),
-        "no call was sent"
-    );
 
     irc.send(&format!("WHOIS {ALICE_NICK}")).await;
     let lines = irc.sync().await;
@@ -1031,5 +1008,106 @@ async fn edit_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
     assert_eq!(
         inside, program,
         "edit answered differently in process and through mimid-irc"
+    );
+}
+
+/// `call` (bead mimid-1wgh.138.21): a call link sent to `#huddle`, then
+/// a channel not shown here and no URL. After the call a TOPIC is set
+/// and waited for, so the call's own line, if it were shown to this
+/// client without echo-message, would come before it. The answer comes
+/// after the call is recorded, so the caller checks the store after.
+/// Returns every line the client received.
+async fn call_commands(addr: SocketAddr, token: &str) -> Vec<Msg> {
+    let (mut irc, _) = Irc::register(addr, token, "alice", &NO_ECHO_CAPS).await;
+    irc.send("JOIN #huddle").await;
+    irc.until("the NAMES end of #huddle", |m| {
+        m.command == "366" && m.params[1] == "#huddle"
+    })
+    .await;
+    irc.send("PRIVMSG *mimid :call #huddle https://meet.example/abc standup")
+        .await;
+    irc.sync().await;
+    irc.send("TOPIC #huddle :after the call").await;
+    irc.until("the TOPIC after the call", |m| {
+        m.command == "TOPIC" && m.text().starts_with("after the call")
+    })
+    .await;
+    for command in ["call #nowhere https://meet.example/x", "call #huddle"] {
+        irc.send(&format!("PRIVMSG *mimid :{command}")).await;
+        irc.sync().await;
+    }
+    irc.seen.clone()
+}
+
+/// `call` answers the same in process, through the front-end socket and
+/// through the `mimid-irc` program (bead mimid-1wgh.138.21, which
+/// supersedes decision mimid-1wgh.301's refusal): out of process it is
+/// sent to the agent's `Service` with the channel as the room's URI, as
+/// the other room commands are, and the call reaches the agent's store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn call_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
+    let called = |store: &mimid_agent_store::Store| {
+        store.state().messages.values().any(|m| {
+            m.calls
+                .iter()
+                .any(|c| c.url == "https://meet.example/abc" && c.description == "standup")
+        })
+    };
+    let inside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let alice = Running::start(&in_process(&server, dir.path())).await;
+        let lines = call_commands(alice.irc.unwrap(), &alice.token()).await;
+        assert!(called(&alice.store), "called in process");
+        alice.stop().await;
+        lines
+    };
+    let outside = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let remote = Remote::start(&config, &alice.token(), dir.path()).await;
+        let lines = call_commands(remote.addr, &alice.token()).await;
+        assert!(called(&alice.store), "called through the socket");
+        remote.stop().await;
+        alice.stop().await;
+        lines
+    };
+    let program = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = server(dir.path(), &[ALICE]).await;
+        let config = with_socket(&server, dir.path());
+        let alice = Running::start(&config).await;
+        let started = mimid_irc::Program::start(&program_config(&config, dir.path()))
+            .await
+            .unwrap();
+        let addr = started.irc_addr();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(started.serve(stopped));
+        let lines = call_commands(addr, &alice.token()).await;
+        assert!(called(&alice.store), "called through mimid-irc");
+        stop.send_replace(true);
+        task.await.unwrap();
+        alice.stop().await;
+        lines
+    };
+    let (inside, outside, program) = (shown(&inside), shown(&outside), shown(&program));
+    let said = |text: &str| inside.iter().any(|l| l.contains(text));
+    assert!(
+        said("#nowhere: no such channel here") && said("usage: call #channel"),
+        "the scenario ran in process, naming the room by channel: {inside:#?}"
+    );
+    assert!(
+        !said("meet.example/abc"),
+        "in process the call's line is the connection's own: {inside:#?}"
+    );
+    assert_eq!(
+        inside, outside,
+        "call answered differently in process and out of it"
+    );
+    assert_eq!(
+        inside, program,
+        "call answered differently in process and through mimid-irc"
     );
 }

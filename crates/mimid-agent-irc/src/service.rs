@@ -53,16 +53,16 @@
 //!   mimid-1wgh.343 item 10).
 //! - The reason given to `remove` and `kick`, as to `KICK`, is not sent:
 //!   neither MIMI operation carries one.
-//! - Outside the agent's process the room commands but `call` run at the
-//!   agent, a channel sent as its room URI and a nick as its user's URI.
+//! - Outside the agent's process the room commands run at the agent, a
+//!   channel sent as its room URI and a nick as its user's URI; `call`
+//!   too, though the front-end protocol has no request for a call (bead
+//!   mimid-1wgh.138.21, superseding decision mimid-1wgh.301's refusal).
 //!   The answer is said as in process (bead mimid-1wgh.138.22): the room
-//!   it names first by URI is named by its channel, and a line `burn`
-//!   sent is known by the msgid the answer names
+//!   it names first by URI is named by its channel, and a line `burn` or
+//!   `call` sent is known by the msgid the answer names
 //!   ([`mimid_agent_store::service::sent_line`]) and shown back only with
 //!   `echo-message`. Users in the answer stay URIs (decision
-//!   mimid-1wgh.301). `call` is refused there (decision
-//!   mimid-1wgh.301), though the agent's `Service` now takes it by room
-//!   URI: bead mimid-1wgh.138.21.
+//!   mimid-1wgh.301).
 
 use std::sync::Arc;
 
@@ -292,8 +292,6 @@ impl Session {
                     self.service_says(&format!("invite {number} from {from}: {how}"));
                 }
             }
-            // Outside the agent's process only: in it `run` sends the call.
-            Command::Call { room, .. } => self.call_out_of_process(room),
             Command::Dcc {
                 channel,
                 msgid,
@@ -410,11 +408,12 @@ impl Session {
         // its URI if it is a channel here, and a one-to-one room by its
         // other user's nick, sent as the user's URI; `remove` and `kick`
         // then name users, each sent as the user's URI; the rest of the
-        // line goes as typed. `call` stays here: decision mimid-1wgh.301.
-        // `edit` (bead mimid-1wgh.138.12) is one of them.
+        // line goes as typed. `edit` (bead mimid-1wgh.138.12) and `call`
+        // (bead mimid-1wgh.138.21) are among them.
         let room_command = match &command {
             Command::Expire { room, .. }
             | Command::Burn { room, .. }
+            | Command::Call { room, .. }
             | Command::Report { room, .. }
             | Command::Link { room, .. }
             | Command::Edit { room, .. } => Some((*room, None)),
@@ -455,12 +454,13 @@ impl Session {
                     format!("{verb} {room} {rest}").trim_end().to_owned()
                 }
             };
-            let burn = matches!(command, Command::Burn { .. });
+            // `burn` and `call` each send a message, the connection's own.
+            let sends = matches!(command, Command::Burn { .. } | Command::Call { .. });
             let shown = self.room_channel(&room);
             match client.service(&sent).await {
                 Ok(lines) => {
                     for line in lines {
-                        self.room_command_says(&line, burn, shown.as_ref());
+                        self.room_command_says(&line, sends, shown.as_ref());
                     }
                 }
                 Err(error) => self.service_says(&agent_did_not_answer(&error)),
@@ -899,18 +899,6 @@ impl Session {
 }
 
 impl Session {
-    /// `call` outside the agent's process, where the front-end protocol
-    /// has no request for a call (decision mimid-1wgh.286) and the
-    /// command is not sent to the agent (decision mimid-1wgh.301): a
-    /// channel not shown here is said so, else that it is not sent.
-    fn call_out_of_process(&mut self, channel: &str) {
-        if self.shown_room(channel).is_none() {
-            self.service_says(&format!("{channel}: no such channel here"));
-            return;
-        }
-        self.service_says(&format!("{channel}: not sent: {NO_CALL_OUT_OF_PROCESS}"));
-    }
-
     /// Room `uri`'s URI as the agent writes it, its record's, and the
     /// channel it is shown as here, if it has one: what a room command
     /// answered at the agent names by URI and in process by the channel
@@ -932,12 +920,13 @@ impl Session {
     /// Says `line`, of the agent's answer to a room command (bead
     /// mimid-1wgh.138.14), as the command run in process would: the room
     /// it names first by URI, if `shown` gives it a channel here, named
-    /// by the channel; for `burn`, the line telling of the message sent
-    /// becomes its msgid, kept so that the feed shows the message as this
-    /// connection's own send (only with echo-message), and if it is
-    /// queued the server's NOTICE that says so (bead mimid-1wgh.138.22).
-    fn room_command_says(&mut self, line: &str, burn: bool, shown: Option<&(String, String)>) {
-        if burn && let Some(sent) = service::sent_line(line) {
+    /// by the channel; for `burn` and `call` (`sends`), the line telling
+    /// of the message sent becomes its msgid, kept so that the feed shows
+    /// the message as this connection's own send (only with
+    /// echo-message), and if it is queued the server's NOTICE that says
+    /// so (beads mimid-1wgh.138.22, mimid-1wgh.138.21).
+    fn room_command_says(&mut self, line: &str, sends: bool, shown: Option<&(String, String)>) {
+        if sends && let Some(sent) = service::sent_line(line) {
             match sent {
                 SentLine::Sent { msgid, .. } => {
                     self.own_msgids.insert(msgid.to_owned());
@@ -979,12 +968,6 @@ impl Session {
         (room.starts_with(['#', '&']) && self.shown_room(room).is_none()).then_some(room)
     }
 }
-
-/// What `call` answers outside the agent's process, where it cannot be
-/// sent (decision mimid-1wgh.301). INVENTED, NOT FROM SPEC.
-pub(crate) const NO_CALL_OUT_OF_PROCESS: &str = "a call cannot be sent from IRC while it runs \
-     outside the agent: the front-end protocol has no request for one; send it from a client \
-     of the agent's own JMAP endpoint, or run IRC inside the agent";
 
 /// `line` with the first `uri` that stands as a word of its own (followed
 /// by the line's end, a space or punctuation, not by more of a longer

@@ -79,12 +79,11 @@
 //!   `None`; other users' come from their person records
 //!   (decision mimid-1wgh.286).
 //! - `send_call` has no request in the protocol; it is refused with
-//!   [`mimid_agent_store::api::RemoteError::NotOverTheSocket`]. The
-//!   agent's `Service` takes `call <room URI> <url>` (bead
-//!   mimid-1wgh.138.14), but mimid-irc does not send it there and refuses
-//!   a call out of process (decision mimid-1wgh.301; bead
-//!   mimid-1wgh.138.21), so from IRC a call is sent by an in-process
-//!   front end.
+//!   [`mimid_agent_store::api::RemoteError::NotOverTheSocket`]. A front
+//!   end sends a call link as the `Service` command
+//!   `call <room URI> <url> [<description>]` instead (bead
+//!   mimid-1wgh.138.14), as mimid-irc does for `*mimid call` (bead
+//!   mimid-1wgh.138.21).
 //! - A record an action's answer carries is put in the mirror only if
 //!   none of its key is there (so the front end finds what it made at
 //!   once); a record already there is left for the change feed, which
