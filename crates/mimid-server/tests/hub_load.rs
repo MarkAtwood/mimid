@@ -636,18 +636,22 @@ async fn survive_flooding_peer() {
     let mut flood_room = load_rooms(&rig.hub, 1, "flood").await;
     let mut alone = quiet_round(&rig, &mut quiet, "quiet rooms, alone").await;
 
-    let submitters = 64;
-    let notifiers = 16;
+    // Sustained: thousands of requests always in flight from the one
+    // peer, each sent again as soon as it is answered, for as long as the
+    // quiet rooms are measured.
+    let submitters = knob("MIMID_LOAD_FLOOD", 2048);
+    let notifiers = submitters / 8;
+    let seconds = knob("MIMID_LOAD_FLOOD_SECS", 10);
     let submit_path = format!("/v1/submitMessage/{}", encoded(&flood_room[0].room_id));
     let notify_path = format!("/v1/notify/{}", encoded("mimi://b.example/r/flood"));
     let submits = split(
-        messages(&mut flood_room[0], submitters * 200, true),
+        messages(&mut flood_room[0], submitters * 40, true),
         submitters,
     )
     .into_iter()
     .map(|list| (submit_path.clone(), list))
     .collect();
-    let notify_bodies = split(notifies(&mut flood_room[0], notifiers * 400), notifiers)
+    let notify_bodies = split(notifies(&mut flood_room[0], notifiers * 80), notifiers)
         .into_iter()
         .map(|list| (notify_path.clone(), list))
         .collect();
@@ -655,12 +659,28 @@ async fn survive_flooding_peer() {
     let start = Instant::now();
     let submit_tasks = spawn_senders(&rig, submits, Kind::Submit, Some(PEER), Some(&stop));
     let notify_tasks = spawn_senders(&rig, notify_bodies, Kind::Notify, Some(PEER), Some(&stop));
-    let mut with_flood = quiet_round(&rig, &mut quiet, "quiet rooms, a peer flooding").await;
+    let mut with_flood = Stats::default();
+    let mut rounds = 0;
+    while start.elapsed() < Duration::from_secs(seconds as u64) {
+        with_flood.merge(quiet_round(&rig, &mut quiet, "quiet rooms, a peer flooding").await);
+        rounds += 1;
+    }
+    let quiet_elapsed = start.elapsed();
     stop.store(true, Ordering::Relaxed);
     let mut submits = join_all(submit_tasks).await;
     let mut notifies = join_all(notify_tasks).await;
-    submits.report("flooding peer's submitMessage (64 tasks)", start.elapsed());
-    notifies.report("flooding peer's /notify (16 tasks)", start.elapsed());
+    with_flood.report(
+        &format!("quiet rooms, {rounds} rounds under the flood"),
+        quiet_elapsed,
+    );
+    submits.report(
+        &format!("flooding submitMessage ({submitters} tasks)"),
+        start.elapsed(),
+    );
+    notifies.report(
+        &format!("flooding /notify ({notifiers} tasks)"),
+        start.elapsed(),
+    );
     println!(
         "LOAD quiet p95 alone {:.2} ms, with a flooding peer {:.2} ms; rss {} MiB",
         alone.p95_ms(),
@@ -841,4 +861,28 @@ async fn survive_large_room() {
         big_commits.other, 0,
         "every Commit of the large room is accepted"
     );
+}
+
+/// Survive contact, the other half of delay-based admission (decision
+/// mimid-1wgh.361): a short burst, however large, is queued and taken,
+/// not refused. A peer sends 2048 messages into one room at once, 256
+/// requests in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "load tool: run by hand, see the module documentation"]
+async fn survive_burst() {
+    header_line("survive_burst");
+    let (_peer, peers) = healthy_peer(PEER).await;
+    let rig = Rig::start(peers, None).await;
+    let mut burst_room = load_rooms(&rig.hub, 1, "burst").await;
+    let tasks = 256;
+    let path = format!("/v1/submitMessage/{}", encoded(&burst_room[0].room_id));
+    let work = split(messages(&mut burst_room[0], tasks * 8, true), tasks)
+        .into_iter()
+        .map(|list| (path.clone(), list))
+        .collect();
+    let start = Instant::now();
+    let mut burst = join_all(spawn_senders(&rig, work, Kind::Submit, Some(PEER), None)).await;
+    burst.report("a peer's burst of 2048 into one room", start.elapsed());
+    assert_eq!(burst.too_many, 0, "a burst is queued, not refused");
+    assert_eq!(burst.accepted, (tasks * 8) as u64);
 }
