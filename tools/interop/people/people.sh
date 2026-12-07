@@ -157,7 +157,13 @@ up() {
     start_provider a
   fi
 
-  local port=$AGENT_PORT_BASE
+  # A later `up` adds people beside those already here, so start past
+  # every port a person already holds, not at the base again.
+  local port=$AGENT_PORT_BASE held
+  for held in "$DIR"/people/*/port; do
+    [ -f "$held" ] || continue
+    [ "$(cat "$held")" -ge "$port" ] && port=$(( $(cat "$held") + 1 ))
+  done
   for spec in "$@"; do
     local side=a who=$spec
     case $spec in
