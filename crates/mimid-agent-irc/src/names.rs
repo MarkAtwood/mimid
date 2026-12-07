@@ -577,6 +577,10 @@ struct Hold {
     /// it (docs/design/room-catalogue.md §6.1 "Names"; decision
     /// mimid-1wgh.317).
     catalogue: bool,
+    /// The key of the room record the user left that had this name, if
+    /// one did: JOIN of it asks to go back ([`Held::Left`]; decision
+    /// mimid-1wgh.367).
+    left: Option<Key>,
 }
 
 /// The most nicks a person's history keeps besides the one they have
@@ -631,6 +635,9 @@ pub enum Held {
     /// of the name joins (docs/design/room-catalogue.md §6.1; decision
     /// mimid-1wgh.317).
     Catalogue(String),
+    /// A room the user was in and left, by its room URI, which JOIN of
+    /// the name asks to go back into (decision mimid-1wgh.367).
+    Left(String),
 }
 
 impl Names {
@@ -864,8 +871,9 @@ impl Names {
     }
 
     /// Gives active `room` its channel name, if it has none, and keeps it
-    /// in the name store; a room no longer active gives its
-    /// name up. A one-to-one room ([`Room::direct`]) is a private query,
+    /// in the name store; a room no longer active is no longer shown, and
+    /// its name is held for it ([`Held::Left`]; decision mimid-1wgh.367)
+    /// unless another room or hold took it. A one-to-one room ([`Room::direct`]) is a private query,
     /// not a channel (docs/design/client-survey.md §10 S2): it gets no
     /// channel name, gives up any name held for it by its invite, and
     /// keeps only when its query was closed ([`Names::hidden_at`]).
@@ -909,8 +917,23 @@ impl Names {
     /// says of it.
     fn note_room_as(&mut self, room: &mut Room, second: Option<&str>) {
         if room.status != RoomStatus::Active || is_call_room(room) {
+            let channel = self
+                .channels
+                .get(&room.key)
+                .cloned()
+                .or_else(|| self.kept.channel(room));
             self.forget_room(&room.key);
-            self.keep_room(room, None);
+            let held = channel
+                .filter(|_| !is_call_room(room))
+                .and_then(|channel| self.hold_left(room, channel));
+            match held {
+                Some(channel) => {
+                    if self.kept.channel(room).as_deref() != Some(channel.as_str()) {
+                        self.keep_room(room, Some(RoomName::Channel(channel)));
+                    }
+                }
+                None => self.keep_room(room, None),
+            }
             return;
         }
         if let Some(peer) = second {
@@ -933,6 +956,71 @@ impl Names {
         let channel = self.channel_for(room, None);
         if self.kept.channel(room).as_deref() != Some(channel.as_str()) {
             self.keep_room(room, Some(RoomName::Channel(channel)));
+        }
+    }
+
+    /// Holds `channel`, the name left room `room` was shown under, for
+    /// it ([`Held::Left`]; decision mimid-1wgh.367), and returns the name
+    /// held: the one a hold on the room already has (an invite's, the
+    /// catalogue's), else `channel` if no other room or hold has it.
+    /// `None` if nothing is held.
+    fn hold_left(&mut self, room: &Room, channel: String) -> Option<String> {
+        if let Some(folded) = self.hold_of(&room.uri) {
+            let hold = self.held.get_mut(&folded)?;
+            hold.left = Some(room.key.clone());
+            return Some(hold.channel.clone());
+        }
+        let folded = fold(&channel);
+        if !is_channel_name(&channel)
+            || self.rooms.contains_key(&folded)
+            || self.held.contains_key(&folded)
+        {
+            return None;
+        }
+        self.held.insert(
+            folded,
+            Hold {
+                channel: channel.clone(),
+                room: room.uri.clone(),
+                accepted: false,
+                catalogue: false,
+                left: Some(room.key.clone()),
+            },
+        );
+        Some(channel)
+    }
+
+    /// Gives up the name held for left room `uri` ([`Held::Left`]), and
+    /// what the name store keeps for it: the room did not let the user
+    /// back in, and JOIN of the name hosts a new room (decision
+    /// mimid-1wgh.367). A hold that an invite or the catalogue shares
+    /// stays theirs.
+    pub fn release_left(&mut self, state: &mut State, uri: &str) {
+        let Some(folded) = self.hold_of(uri) else {
+            return;
+        };
+        let Some(key) = self.held.get_mut(&folded).and_then(|hold| hold.left.take()) else {
+            return;
+        };
+        self.drop_unshared_hold(&folded);
+        if let Some(room) = state.rooms.get_mut(&key) {
+            self.keep_room(room, None);
+        }
+    }
+
+    /// Removes the hold on folded `folded` unless something still holds
+    /// it: the room is being joined, the catalogue holds it, a left room
+    /// had it, or a pending invite shares it.
+    fn drop_unshared_hold(&mut self, folded: &str) {
+        let Some(hold) = self.held.get(folded) else {
+            return;
+        };
+        let shared = self
+            .invites
+            .values()
+            .any(|i| i.room.as_deref().is_some_and(|r| same_room(r, &hold.room)));
+        if !shared && !hold.accepted && !hold.catalogue && hold.left.is_none() {
+            self.held.remove(folded);
         }
     }
 
@@ -994,10 +1082,23 @@ impl Names {
         logged(kept, "forgotten person");
     }
 
-    /// Room `key`'s record is forgotten: its channel name is given up
-    /// and the store drops what it kept for it.
+    /// Room `key`'s record is forgotten: its channel name is given up,
+    /// shown or held for it as a left room, and the store drops what it
+    /// kept for it.
     pub fn room_forgotten(&mut self, key: &str) {
         self.forget_room(key);
+        let left: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, hold)| hold.left.as_deref() == Some(key))
+            .map(|(folded, _)| folded.clone())
+            .collect();
+        for folded in left {
+            if let Some(hold) = self.held.get_mut(&folded) {
+                hold.left = None;
+            }
+            self.drop_unshared_hold(&folded);
+        }
         let kept = self.kept.forget_room(key);
         logged(kept, "forgotten room");
     }
@@ -1133,6 +1234,7 @@ impl Names {
                 room: uri,
                 accepted: false,
                 catalogue: true,
+                left: None,
             },
         );
     }
@@ -1149,7 +1251,9 @@ impl Names {
             .values()
             .any(|i| i.room.as_deref().is_some_and(|r| same_room(r, &room)));
         match self.held.get_mut(&folded) {
-            Some(hold) if shared || hold.accepted => hold.catalogue = false,
+            Some(hold) if shared || hold.accepted || hold.left.is_some() => {
+                hold.catalogue = false;
+            }
             Some(_) => {
                 self.held.remove(&folded);
             }
@@ -1171,9 +1275,10 @@ impl Names {
         self.held.get(&fold(channel)).map(|hold| hold.room.as_str())
     }
 
-    /// Marks the name held for catalogue room `uri` as its room's while
-    /// the user joins it ([`Held::Joining`]), or, with `joining` false,
-    /// as the catalogue's again (the join failed).
+    /// Marks the name held for catalogue room `uri`, or for left room
+    /// `uri`, as its room's while the user joins it ([`Held::Joining`]),
+    /// or, with `joining` false, as the catalogue's or the left room's
+    /// again (the join failed).
     pub fn joining_catalogue(&mut self, uri: &str, joining: bool) {
         if let Some(folded) = self.hold_of(uri)
             && let Some(hold) = self.held.get_mut(&folded)
@@ -1228,6 +1333,7 @@ impl Names {
                             room: uri.to_owned(),
                             accepted: false,
                             catalogue: false,
+                            left: None,
                         },
                     );
                     channel
@@ -1246,9 +1352,12 @@ impl Names {
     }
 
     /// What held channel name `channel` stands for, if it is held: a
-    /// pending invite to accept, a room being joined, or a catalogue room
-    /// to join. An invite comes first: accepting it is how JOIN of its
-    /// name always answered (decision mimid-1wgh.343 item 7).
+    /// pending invite to accept, a room being joined, a catalogue room
+    /// to join, or a room the user left, to ask to go back into. An
+    /// invite comes first: accepting it is how JOIN of its name always
+    /// answered (decision mimid-1wgh.343 item 7); the catalogue comes
+    /// before a left room, so a catalogue room's JOIN answers as it did
+    /// (decision mimid-1wgh.367).
     #[must_use]
     pub fn held(&self, channel: &str) -> Option<Held> {
         let hold = self.held.get(&fold(channel))?;
@@ -1264,6 +1373,7 @@ impl Names {
             })
             .map(|(number, _)| Held::Invite(*number))
             .or_else(|| hold.catalogue.then(|| Held::Catalogue(hold.room.clone())))
+            .or_else(|| hold.left.is_some().then(|| Held::Left(hold.room.clone())))
     }
 
     /// Marks the name of pending invite `number`, if it holds one, as its
@@ -1283,7 +1393,8 @@ impl Names {
 
     /// Forgets pending invite `number`, gone from the store, and gives up
     /// its held name unless its room is being joined, another pending
-    /// invite to the room shares it, or the catalogue holds the room.
+    /// invite to the room shares it, the catalogue holds the room, or the
+    /// user left the room ([`Held::Left`]).
     pub fn forget_invite(&mut self, number: u64) {
         let Some(gone) = self.invites.remove(&number) else {
             return;
@@ -1299,6 +1410,7 @@ impl Names {
             && !shared
             && !self.held[&folded].accepted
             && !self.held[&folded].catalogue
+            && self.held[&folded].left.is_none()
         {
             self.held.remove(&folded);
         }
@@ -1322,6 +1434,28 @@ impl Names {
             self.rooms.remove(&fold(&channel));
         }
     }
+}
+
+/// The URI of a room the user left whose own name gives channel name
+/// `channel` (`#` and the name's channel characters, as a room without a
+/// kept name is given one), if there is one: a room left with no name
+/// held for it, which JOIN of `channel` would otherwise pass over without
+/// a word (decision mimid-1wgh.367). A one-to-one room and a call's room
+/// are no channel and are not matched.
+#[must_use]
+pub fn left_room_named(state: &State, channel: &str) -> Option<String> {
+    let wanted = fold(channel);
+    state
+        .rooms
+        .values()
+        .filter(|room| room.status != RoomStatus::Active && !room.direct && !is_call_room(room))
+        .find(|room| {
+            room.name.as_deref().is_some_and(|name| {
+                let clean: String = name.chars().filter(|c| channel_char(*c)).collect();
+                !clean.is_empty() && fold(&format!("#{}", cut(&clean, CHANNELLEN - 1))) == wanted
+            })
+        })
+        .map(|room| room.uri.clone())
 }
 
 /// The other user of room `key`, if it is an active one-to-one room
@@ -1755,8 +1889,14 @@ mod tests {
         assert_eq!(r3, format!("#LOBBY{}", suffix("mimi://a.example/r/r3", 0)));
         assert_eq!(names.channel("R4"), Some("#xyz"));
         assert_eq!(names.channel("R5"), Some("#r5"));
+        // A left room is not shown; its kept name is held for it
+        // (decision mimid-1wgh.367).
         assert_eq!(names.channel("R6"), None);
-        assert!(!state.rooms["R6"].ext.contains_key("irc"));
+        assert_eq!(
+            names.held("#gone"),
+            Some(Held::Left("mimi://a.example/r/r6".to_owned()))
+        );
+        assert_eq!(state.rooms["R6"].ext["irc"], json!({"channel": "#gone"}));
         assert_eq!(state.rooms["R3"].ext["irc"], json!({"channel": r3}));
         assert_eq!(names.room_of("#LoBbY"), Some(&"R2".to_owned()));
         names.forget_room("R2");
@@ -2397,10 +2537,111 @@ mod tests {
         again.load(&mut state);
         assert_eq!(again.catalogue_channel(CLUB), Some("#ClubHouse"));
 
-        // Forgotten: the name is free.
+        // Forgotten from the catalogue: the name stays held for the room
+        // the user left (decision mimid-1wgh.367), until its record is
+        // forgotten too.
         state.catalogue.forget(CLUB);
         names.note_catalogue(&mut state, CLUB);
-        assert_eq!(names.held("#ClubHouse"), None);
+        assert_eq!(names.held("#ClubHouse"), Some(Held::Left(CLUB.to_owned())));
         assert_eq!(names.catalogue_channel(CLUB), None);
+        names.room_forgotten("R1");
+        assert_eq!(names.held("#ClubHouse"), None);
+    }
+
+    /// Oracle: decision mimid-1wgh.367 (bug mimid-1wgh.138.27). A room
+    /// the user left keeps its channel name held, so JOIN of the name
+    /// asks to go back into it ([`Held::Left`]) rather than hosting a new
+    /// room; a new room of the same name gets the suffix; the room takes
+    /// the name back when it is active again; a restart reads the hold
+    /// back from the name store; giving it up after a refusal frees the
+    /// name and empties the store's slot; a forgotten record frees it.
+    #[test]
+    fn a_left_room_keeps_its_name_held() {
+        let lobby = "mimi://b.example/r/lobby";
+        let mut state = State::new(ME);
+        state.insert_room(room("R1", lobby, Some("lobby")));
+        let mut names = Names::new(ME);
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.channel("R1"), Some("#lobby"));
+
+        // Left (a kick, a removal or PART alike): no longer shown, held.
+        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.channel("R1"), None);
+        assert_eq!(names.room_of("#lobby"), None);
+        assert_eq!(names.held("#LOBBY"), Some(Held::Left(lobby.to_owned())));
+        assert_eq!(names.held_room("#lobby"), Some(lobby));
+        assert_eq!(
+            state.rooms["R1"].ext[EXT_KEY],
+            json!({"channel": "#lobby"}),
+            "kept for a restart"
+        );
+        // Noted again: nothing changes.
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.held("#lobby"), Some(Held::Left(lobby.to_owned())));
+
+        // Another room named lobby does not take it.
+        let other = "mimi://a.example/r/other";
+        state.insert_room(room("R2", other, Some("lobby")));
+        names.note_room(&mut state, "R2");
+        assert_eq!(
+            names.channel("R2"),
+            Some(format!("#lobby{}", suffix(other, 0)).as_str())
+        );
+
+        // An invite to the left room shares the name and comes first;
+        // when it goes, the left room still holds it.
+        assert_eq!(
+            names.invite_channel(&invite(3, Some(lobby), None)),
+            "#lobby"
+        );
+        assert_eq!(names.held("#lobby"), Some(Held::Invite(3)));
+        names.forget_invite(3);
+        assert_eq!(names.held("#lobby"), Some(Held::Left(lobby.to_owned())));
+
+        // A restart reads the hold back.
+        let mut again = Names::new(ME);
+        again.load(&mut state);
+        assert_eq!(again.held("#lobby"), Some(Held::Left(lobby.to_owned())));
+
+        // Joining: a second JOIN waits; a failure gives it back.
+        names.joining_catalogue(lobby, true);
+        assert_eq!(names.held("#lobby"), Some(Held::Joining));
+        names.joining_catalogue(lobby, false);
+        assert_eq!(names.held("#lobby"), Some(Held::Left(lobby.to_owned())));
+
+        // Back in: the room takes the name again.
+        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Active;
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.channel("R1"), Some("#lobby"));
+        assert_eq!(names.held("#lobby"), None);
+
+        // Left again, then refused: the name is free and nothing is kept,
+        // so a new room takes it and a restart holds nothing.
+        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        names.note_room(&mut state, "R1");
+        names.release_left(&mut state, lobby);
+        assert_eq!(names.held("#lobby"), None);
+        assert!(!state.rooms["R1"].ext.contains_key(EXT_KEY));
+        names.note_room(&mut state, "R1");
+        assert_eq!(names.held("#lobby"), None, "noted again, still free");
+        assert_eq!(
+            left_room_named(&state, "#Lobby").as_deref(),
+            Some(lobby),
+            "but a JOIN of the name can still say which room it was"
+        );
+        state.insert_room(room("R3", "mimi://a.example/r/new", Some("lobby")));
+        names.note_room(&mut state, "R3");
+        assert_eq!(names.channel("R3"), Some("#lobby"));
+
+        // A forgotten record gives its hold up.
+        let mut names = Names::new(ME);
+        let mut state = State::new(ME);
+        state.insert_room(room("R1", lobby, Some("lobby")));
+        names.note_room(&mut state, "R1");
+        state.rooms.get_mut("R1").unwrap().status = RoomStatus::Left;
+        names.note_room(&mut state, "R1");
+        names.room_forgotten("R1");
+        assert_eq!(names.held("#lobby"), None);
     }
 }

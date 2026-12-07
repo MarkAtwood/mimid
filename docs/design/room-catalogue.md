@@ -177,8 +177,10 @@ the agent, `Agent::is_discoverable(room)`, beside
 
 While the user is in the room the entry shows nothing new: the room is
 shown as a joined room everywhere already. It matters after the user
-leaves (the room stays known and joinable, where today a left room
-gives up its IRC channel name and is forgotten by every front end), and
+leaves (the room stays known and joinable, where when this was written
+a left room gave up its IRC channel name and was forgotten by every
+front end; since decision mimid-1wgh.367 IRC holds a left room's name
+for it, catalogued or not, and JOIN of it asks to go back), and
 it is the input mimid-1wgh.288 would publish from (§3.4).
 
 What else is known: name and subject from the room record, which the

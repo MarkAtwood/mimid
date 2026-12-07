@@ -1550,9 +1550,16 @@ From docs/irc-lessons.md "Must do":
   device. A removed user (off the list) and a banned one (role 1, no
   `canAddOwnClient`) are refused the GroupInfo by the hub, unless,
   removed, the room is open; the answer says so. JOIN of the channel
-  name a kicked room had hosts a new room instead, unless the catalogue
-  holds the room, since a left room's name is given up (bug
-  mimid-1wgh.138.27).
+  name a left room had asks to go back into it the same way (bug
+  mimid-1wgh.138.27; decision mimid-1wgh.367): a left room's name stays
+  held for it (crates/mimid-agent-irc names.rs `Held::Left`, kept in the
+  room's name slot) until it is active again or its record is
+  forgotten, so a kicked user's JOIN brings the device back. Only if the
+  hub or the room's policy refuses (removed, banned, or PART from a room
+  that is not open) does JOIN give the name up and host a new room
+  under it, after a NOTICE naming the old room's URI; any other failure
+  is 403 with the name still held. A hosting JOIN that finds a left
+  room of the same name with no hold says so in a NOTICE too.
   Every command reaches the service four ways, all one handler: `/msg
   *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
   ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
