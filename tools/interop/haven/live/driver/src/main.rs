@@ -47,6 +47,7 @@ use mimi_protocol::{
     SubmitMessageResponse, UpdateRequest, UpdateResult, UpdateRoomResponse, UserRolePair,
 };
 use mimid_server::config::{BaseUrl, Domain};
+use mimid_server::fanout_sequence::Sequences;
 use mimid_server::peer::{PeerClient, PeerError};
 
 mod unicode;
@@ -1022,25 +1023,29 @@ async fn finish(client: &PeerClient, haven: &Domain, alice: &Identity) {
     .unwrap();
     // 5a: a room mimid hosts: Haven should accept it.
     //
-    // Sequence 0: PeerClient::notify then sends no fanout-sequence header,
+    // Sequences::NONE: PeerClient::notify then sends no fanout-sequence header,
     // which is mimid's own addition beside the message (decision
     // mimid-1wgh.104), so these requests are exactly protocol-07 §5.5's.
     // That is what this run tests, not an accommodation of Haven.
     show(
         "5a notify for mimid's room",
-        client.notify(haven, N.own_room, fanout.clone(), 0).await,
+        client
+            .notify(haven, N.own_room, fanout.clone(), Sequences::NONE)
+            .await,
         "201",
     );
     // 5b: the same body again: §5.5 answers a duplicate 201 too.
     show(
         "5b notify duplicate",
-        client.notify(haven, N.own_room, fanout.clone(), 0).await,
+        client
+            .notify(haven, N.own_room, fanout.clone(), Sequences::NONE)
+            .await,
         "201",
     );
     // 5c: a room Haven hosts: mimid is not its hub, so §5.5 rejects it.
     show(
         "5c notify for Haven's room (mimid is not its hub; rejection expected)",
-        client.notify(haven, N.room, fanout, 0).await,
+        client.notify(haven, N.room, fanout, Sequences::NONE).await,
         "201",
     );
 

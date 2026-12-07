@@ -32,16 +32,14 @@ use mimid_server::config::Domain;
 use mimid_server::peer::{PeerClient, PeerError};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{dictionary, env_or, uri, N};
+use crate::{N, dictionary, env_or, uri};
 
-const BLNS: &str = include_str!(
-    "../../../../../../crates/mimi-content/tests/fixtures/blns/blns.base64.txt"
-);
+const BLNS: &str =
+    include_str!("../../../../../../crates/mimi-content/tests/fixtures/blns/blns.base64.txt");
 
 /// Standard base64 with padding (RFC 4648 §4), enough for the fixture.
 fn base64(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut bits, mut count, mut out) = (0u32, 0, Vec::new());
     for c in text.bytes().take_while(|&c| c != b'=') {
         let value = ALPHABET.iter().position(|&a| a == c).expect("base64");
@@ -107,7 +105,12 @@ fn texts() -> (Vec<(String, String)>, Vec<(String, Vec<u8>)>) {
             Err(e) => invalid.push((format!("blns[{i}]"), e.into_bytes())),
         }
     }
-    bases.extend(extra().into_iter().enumerate().map(|(i, t)| (format!("extra[{i}]"), t)));
+    bases.extend(
+        extra()
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (format!("extra[{i}]"), t)),
+    );
     for (label, text) in bases {
         let mut all = vec![("as given", text.clone())];
         all.extend(forms(&text));
@@ -204,7 +207,10 @@ async fn query(
             Err(_) if body.first() == Some(&0) => {
                 let n = RAW_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n == 0 {
-                    println!("  first success with a URI mimid refuses: body {}", hex(&body));
+                    println!(
+                        "  first success with a URI mimid refuses: body {}",
+                        hex(&body)
+                    );
                 }
                 Ok(true)
             }
@@ -414,7 +420,11 @@ pub async fn run(client: &PeerClient, haven: &Domain) {
     }
     println!(
         "RESULT B {} {b_total} searches: {} notFound, {b_found} found, {b_errors} other",
-        if b_errors == 0 && b_found == 0 { "ok" } else { "DIFF" },
+        if b_errors == 0 && b_found == 0 {
+            "ok"
+        } else {
+            "DIFF"
+        },
         b_total - b_found - b_errors
     );
 
