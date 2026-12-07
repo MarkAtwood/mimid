@@ -41,7 +41,6 @@
 //! writer waiting between the two would otherwise wait forever.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use mimi_mls::observer::Observer;
@@ -57,9 +56,9 @@ pub(super) struct RoomSlot {
     /// be rebuilt (decision mimid-1wgh.6.58): a request that finds `None`
     /// answers [`HubError::NoSuchRoom`].
     room: Arc<tokio::sync::Mutex<Option<Room>>>,
-    /// The requests holding or waiting for `room` that count against the
-    /// room's admission limit ([`super::Hub::hold_for_write`]).
-    queued: AtomicUsize,
+    /// The writes waiting for `room`, and how long they wait
+    /// ([`super::Hub::hold_for_write`]; `crate::admission`).
+    pub(super) queue: crate::admission::Queue,
 }
 
 /// What the cross-room rules need of a room (see the module
@@ -205,7 +204,7 @@ fn entries(rooms: BTreeMap<String, Room>) -> BTreeMap<String, Entry> {
             let facts = RoomFacts::of(&room.observer, &room_id);
             let slot = Arc::new(RoomSlot {
                 room: Arc::new(tokio::sync::Mutex::new(Some(room))),
-                queued: AtomicUsize::new(0),
+                queue: crate::admission::Queue::default(),
             });
             (room_id, Entry { slot, facts })
         })
@@ -217,20 +216,13 @@ fn entries(rooms: BTreeMap<String, Room>) -> BTreeMap<String, Entry> {
 pub(super) struct Held {
     pub(super) slot: Arc<RoomSlot>,
     guard: OwnedMutexGuard<Option<Room>>,
-    counted: bool,
 }
 
 impl Held {
-    /// Waits for `slot`'s lock. With `counted`, the hold counts against
-    /// the room's admission limit until it is dropped; the caller has
-    /// already counted it.
-    pub(super) async fn lock(slot: Arc<RoomSlot>, counted: bool) -> Self {
+    /// Waits for `slot`'s lock.
+    pub(super) async fn lock(slot: Arc<RoomSlot>) -> Self {
         let guard = Arc::clone(&slot.room).lock_owned().await;
-        Self {
-            slot,
-            guard,
-            counted,
-        }
+        Self { slot, guard }
     }
 
     /// The room, or [`HubError::NoSuchRoom`] if it is being created or
@@ -252,13 +244,5 @@ impl Held {
     /// Takes the room out of the slot, leaving `None`.
     pub(super) fn take(&mut self) -> Option<Room> {
         self.guard.take()
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        if self.counted {
-            self.slot.queued.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }

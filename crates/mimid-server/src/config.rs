@@ -32,6 +32,18 @@
 //! max_rows = 1000000
 //! max_bytes = 1073741824
 //!
+//! # Optional: when the hub refuses work 429 (crate::admission, decision
+//! # mimid-1wgh.361): a queue whose requests have all waited over
+//! # target_ms for interval_ms refuses until it has drained. These are
+//! # the defaults.
+//! [admission]
+//! target_ms = 500
+//! interval_ms = 2000
+//! peer_in_flight = 32     # one peer's requests worked on at once
+//! peer_waiting = 4096     # ceiling on one peer's waiting requests
+//! room_waiting = 1024     # ceiling on one room's waiting writes
+//! retry_after_s = 2       # Retry-After drawn from [2, 4) seconds
+//!
 //! # Optional: how peers prove who they are (crate::provider_auth).
 //! [provider_auth]
 //! mode = "enforce"        # the default for every provider
@@ -276,6 +288,58 @@ pub struct Config {
     /// [`crate::store::OutboxLimits::default`].
     #[serde(default)]
     pub fanout_outbox: FanoutOutbox,
+    /// When the hub refuses work `429` (bead mimid-1wgh.6.85; decision
+    /// mimid-1wgh.361). Defaults to
+    /// [`crate::admission::AdmissionLimits::default`].
+    #[serde(default)]
+    pub admission: Admission,
+}
+
+/// The `[admission]` table (`crate::admission`; decision
+/// mimid-1wgh.361). Each key may be left out for its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Admission {
+    /// [`crate::admission::DEFAULT_TARGET_MS`].
+    pub target_ms: u64,
+    /// [`crate::admission::DEFAULT_INTERVAL_MS`].
+    pub interval_ms: u64,
+    /// [`crate::admission::DEFAULT_PEER_IN_FLIGHT`], at least 1.
+    pub peer_in_flight: usize,
+    /// [`crate::admission::DEFAULT_PEER_WAITING`], at least 1.
+    pub peer_waiting: usize,
+    /// [`crate::admission::DEFAULT_ROOM_WAITING`], at least 1.
+    pub room_waiting: usize,
+    /// [`crate::admission::DEFAULT_RETRY_AFTER_S`], at least 1.
+    pub retry_after_s: u64,
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self {
+            target_ms: crate::admission::DEFAULT_TARGET_MS,
+            interval_ms: crate::admission::DEFAULT_INTERVAL_MS,
+            peer_in_flight: crate::admission::DEFAULT_PEER_IN_FLIGHT,
+            peer_waiting: crate::admission::DEFAULT_PEER_WAITING,
+            room_waiting: crate::admission::DEFAULT_ROOM_WAITING,
+            retry_after_s: crate::admission::DEFAULT_RETRY_AFTER_S,
+        }
+    }
+}
+
+impl Admission {
+    /// The limits for the router and the hub.
+    #[must_use]
+    pub fn limits(self) -> crate::admission::AdmissionLimits {
+        crate::admission::AdmissionLimits {
+            target: std::time::Duration::from_millis(self.target_ms),
+            interval: std::time::Duration::from_millis(self.interval_ms),
+            peer_in_flight: self.peer_in_flight,
+            peer_waiting: self.peer_waiting,
+            room_waiting: self.room_waiting,
+            retry_after_s: self.retry_after_s,
+        }
+    }
 }
 
 /// The `[fanout_outbox]` table: how much the hub queues for one
@@ -476,6 +540,19 @@ impl Config {
                 config.fanout_outbox.max_bytes,
             ));
         }
+        for (key, value) in [
+            ("peer_in_flight", config.admission.peer_in_flight),
+            ("peer_waiting", config.admission.peer_waiting),
+            ("room_waiting", config.admission.room_waiting),
+            (
+                "retry_after_s",
+                usize::try_from(config.admission.retry_after_s).unwrap_or(usize::MAX),
+            ),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::AdmissionZero(key));
+            }
+        }
         if config.peers.contains_key(&config.domain) {
             return Err(ConfigError::OwnDomainInPeers(config.domain));
         }
@@ -574,6 +651,10 @@ pub enum ConfigError {
     /// a peer.
     #[error("fanout_outbox.max_rows = 0 would queue nothing for any peer; it must be at least 1")]
     FanoutOutboxMaxRowsZero,
+    /// An `[admission]` count or `retry_after_s` is 0, which would refuse
+    /// every request (decision mimid-1wgh.361).
+    #[error("admission.{0} = 0 would refuse every request; it must be at least 1")]
+    AdmissionZero(&'static str),
     /// `[fanout_outbox] max_bytes` is under
     /// [`crate::store::MIN_OUTBOX_MAX_BYTES`].
     #[error(
@@ -732,6 +813,7 @@ mod tests {
             client_idle_unbind_secs: crate::client_idle::ClientIdle::default(),
             key_material_rate: default_key_material_rate(),
             fanout_outbox: FanoutOutbox::default(),
+            admission: Admission::default(),
         };
         assert_eq!(config, expected);
     }
@@ -928,6 +1010,32 @@ mod tests {
         ] {
             assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
         }
+    }
+
+    /// `[admission]` (decision mimid-1wgh.361): each key defaults on its
+    /// own, an override is taken, and a zero count is refused.
+    #[test]
+    fn admission_defaults_overrides_and_zeros() {
+        let with = |table: &str| Config::parse(&format!("{VALID}\n[admission]\n{table}\n"));
+        assert_eq!(
+            Config::parse(VALID).unwrap().admission.limits(),
+            crate::admission::AdmissionLimits::default()
+        );
+        let limits = with("target_ms = 250\npeer_in_flight = 8")
+            .unwrap()
+            .admission
+            .limits();
+        assert_eq!(limits.target, std::time::Duration::from_millis(250));
+        assert_eq!(limits.peer_in_flight, 8);
+        assert_eq!(
+            limits.interval,
+            std::time::Duration::from_millis(crate::admission::DEFAULT_INTERVAL_MS)
+        );
+        assert!(matches!(
+            with("room_waiting = 0"),
+            Err(ConfigError::AdmissionZero("room_waiting"))
+        ));
+        assert!(with("bogus = 1").is_err());
     }
 
     /// `[fanout_outbox]` (decision mimid-1wgh.360): each key defaults on

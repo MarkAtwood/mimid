@@ -364,6 +364,28 @@ This provider's own domain has no cap: its fanout is delivered inside the proces
 3. If it is down for good, or you will not wait for it, empty its queue with `mimid admin <config> danger sql "DELETE FROM outbox WHERE domain = '<domain>'"`. Everything in it stays fetchable by catch-up for the retention period, as shed fanout does. Do not edit `outbox_depth`: triggers keep it, and the cap is checked against it.
 4. If it is a large peer that is up and your rooms' traffic to it is simply more than the cap allows, raise `max_rows` or `max_bytes` and restart.
 
+### Admission: when the server answers 429
+
+A peer that sends more than the server can take, or one room busier than the rest, is answered `429 Too Many Requests` with a `Retry-After` in seconds, and on the live stream `rateLimited` with `retryAfter`, before the request is decoded, validated or written (decision mimid-1wgh.361). The limit is on delay, not size: requests queue during a burst, however large, and the server refuses only when the time they wait to be let in has stayed above `target_ms` for a whole `interval_ms`. It refuses until that queue has drained, so the delay of what it does take stays near the target.
+
+There are two such queues. Each peer, by the domain it authenticated as, has `peer_in_flight` requests worked on at once and the rest waiting, on every protocol endpoint. Each room has its writes (update and submitMessage, from peers and from this provider's own users alike) waiting for the room, one at a time. Rooms do not wait for each other. A peer refused for one room is welcome in its others.
+
+```toml
+[admission]
+target_ms = 500        # the defaults
+interval_ms = 2000
+peer_in_flight = 32
+peer_waiting = 4096    # ceiling on one peer's waiting requests
+room_waiting = 1024    # ceiling on one room's waiting writes
+retry_after_s = 2      # Retry-After is drawn from [2, 4) seconds
+```
+
+Every key may be left out. The counts and `retry_after_s` must be at least 1. The waiting ceilings refuse whatever the delay, as a guard on memory; they are set well above what the delay target lets queue. `Retry-After` is jittered, so the peers refused in one second do not all return in the same one.
+
+A peer that comes back before the `Retry-After` it was given is put in the penalty box: each early request is refused at once, with a `Retry-After` whose base doubles for each such violation, up to 600 seconds, until the peer waits as told. Violations are forgotten after ten minutes without one. Requests arriving within a second of a refusal are refused without counting, since they may have been sent before it arrived. Only an authenticated peer is boxed, never a `From` header that did not authenticate, so nobody can get a peer boxed by claiming to be it. A peer boxed after authenticating with a client certificate is refused before its request body is read.
+
+Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, or `room`).
+
 ## Example: one provider
 
 A provider behind a TLS proxy, with no peers yet, and the local control listener on for `mimid admin`.

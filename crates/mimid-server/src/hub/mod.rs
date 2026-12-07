@@ -295,6 +295,9 @@ pub struct Hub {
     /// writing by [`Hub::admin_statement`], which rebuilds every room
     /// (see `registry.rs`).
     gate: tokio::sync::RwLock<()>,
+    /// The limits on how long a write waits for its room
+    /// (`crate::admission`; decision mimid-1wgh.361).
+    admission: crate::admission::AdmissionLimits,
     /// The fanout worker to wake after enqueuing rows, if any.
     fanout: Option<FanoutHandle>,
     /// The client that forwards keyMaterial requests, if any.
@@ -436,6 +439,7 @@ impl Hub {
             clock,
             rooms: registry::Registry::with(rooms),
             gate: tokio::sync::RwLock::new(()),
+            admission: crate::admission::AdmissionLimits::default(),
             fanout: None,
             peers: None,
             asset_client: None,
@@ -457,6 +461,16 @@ impl Hub {
     #[must_use]
     pub fn with_body_limit(mut self, limit: usize) -> Self {
         self.body_limit = limit.min(crate::http::MAX_BODY_LEN);
+        self
+    }
+
+    /// Sets how long a write may wait for its room before the room
+    /// refuses writes ([`HubError::Busy`]; `crate::admission`, decision
+    /// mimid-1wgh.361). Without this,
+    /// [`crate::admission::AdmissionLimits::default`] applies.
+    #[must_use]
+    pub fn with_admission(mut self, limits: crate::admission::AdmissionLimits) -> Self {
+        self.admission = limits;
         self
     }
 
@@ -873,7 +887,7 @@ impl Hub {
             epoch = snapshot.epoch,
             "room created"
         );
-        registry::Held::lock(slot, false).await.fill(Room {
+        registry::Held::lock(slot).await.fill(Room {
             mls_store,
             observer,
             pending: Vec::new(),
@@ -910,7 +924,7 @@ impl Hub {
             if room_id.is_some_and(|wanted| wanted != id.as_str()) {
                 continue;
             }
-            let held = registry::Held::lock(slot, false).await;
+            let held = registry::Held::lock(slot).await;
             let Ok(room) = held.get() else {
                 continue;
             };
@@ -978,7 +992,7 @@ impl Hub {
         let _gate = self.gate.read().await;
         let mut texts = BTreeMap::new();
         for (room_id, slot) in slots {
-            let held = registry::Held::lock(slot, false).await;
+            let held = registry::Held::lock(slot).await;
             let Some(data) = held.get().ok().and_then(|room| {
                 room.observer
                     .component(mimi_protocol::component_id::ROOM_METADATA)
@@ -1310,7 +1324,7 @@ impl Hub {
     /// created, or was dropped after a failed rebuild.
     async fn hold(&self, room_id: &str) -> Result<registry::Held, HubError> {
         let slot = self.rooms.slot(room_id).ok_or(HubError::NoSuchRoom)?;
-        let mut held = registry::Held::lock(slot, false).await;
+        let mut held = registry::Held::lock(slot).await;
         held.room()?;
         Ok(held)
     }
@@ -1332,13 +1346,28 @@ impl Hub {
     }
 
     /// As [`Hub::hold`], for a request that writes the room: an update or
-    /// a submitMessage.
+    /// a submitMessage, from a peer or from a user of this provider. The
+    /// room's admission queue decides first, before the request is
+    /// decoded (`crate::admission`; decision mimid-1wgh.361): a room whose
+    /// writes have waited longer than the target for an interval, or
+    /// that has its ceiling of writes waiting, refuses.
     ///
     /// # Errors
     ///
-    /// As [`Hub::hold`].
+    /// As [`Hub::hold`], and [`HubError::Busy`] if the room refuses.
     async fn hold_for_write(&self, room_id: &str) -> Result<registry::Held, HubError> {
-        self.hold(room_id).await
+        let slot = self.rooms.slot(room_id).ok_or(HubError::NoSuchRoom)?;
+        let limits = &self.admission;
+        let waiting = slot
+            .queue
+            .arrive(limits.room_waiting, limits)
+            .map_err(|refused| busy(room_id, refused))?;
+        let mut held = registry::Held::lock(Arc::clone(&slot)).await;
+        waiting
+            .admitted(limits)
+            .map_err(|refused| busy(room_id, refused))?;
+        held.room()?;
+        Ok(held)
     }
 }
 
@@ -1490,10 +1519,34 @@ async fn restore_room(hub: &Hub, held: &mut registry::Held, room_id: &str) -> Re
     }
 }
 
+/// The [`HubError::Busy`] of a room's refusal, counted and logged at
+/// DEBUG: a refusal is the hub working as designed.
+fn busy(room_id: &str, refused: crate::admission::Refused) -> HubError {
+    crate::metrics::instruments()
+        .admission_refusals
+        .add(1, &[opentelemetry::KeyValue::new("queue", "room")]);
+    tracing::debug!(
+        room_id,
+        retry_after_s = refused.retry_after_s,
+        "write refused: the room's queue is over its target"
+    );
+    HubError::Busy {
+        retry_after_s: refused.retry_after_s,
+    }
+}
+
 /// An error from the hub.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HubError {
+    /// The room's writes have waited too long, or too many wait: ask
+    /// again after `retry_after_s` seconds (`crate::admission`; decision
+    /// mimid-1wgh.361). Nothing was decoded or written.
+    #[error("the room is busy; retry after {retry_after_s} s")]
+    Busy {
+        /// The jittered delay to give the requester, in seconds.
+        retry_after_s: u64,
+    },
     /// The room is not hosted here.
     #[error("no such room")]
     NoSuchRoom,

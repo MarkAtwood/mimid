@@ -83,7 +83,7 @@ use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::Relay;
-use mimid_server::http::router;
+use mimid_server::http::router_with_admission;
 use mimid_server::httpsig::SigningKey;
 use mimid_server::hub::HubRequirements;
 use mimid_server::hub::fanout::Fanout;
@@ -293,6 +293,7 @@ async fn main() -> anyhow::Result<()> {
         .with_base_url(config.base_url.clone())
         .with_local_key_material(Arc::clone(&key_packages) as _)
         .with_limits(config.field_limits())
+        .with_admission(config.admission.limits())
         .with_wire_profiles(wire_profiles.clone())
         .with_asset_client(asset_client),
     );
@@ -426,7 +427,13 @@ async fn main() -> anyhow::Result<()> {
     if let Some(pkix) = pkix {
         provider_auth = provider_auth.with_pkix(pkix);
     }
-    let provider_auth = Arc::new(provider_auth);
+    // One admission for the router and the authentication layer, which
+    // refuses a boxed peer's known certificate before reading its body
+    // (decision mimid-1wgh.361).
+    let admission = Arc::new(mimid_server::admission::Peers::new(
+        config.admission.limits(),
+    ));
+    let provider_auth = Arc::new(provider_auth.with_admission(Arc::clone(&admission)));
     tracing::info!(
         name: "provider_auth_configured",
         mode = ?config.provider_auth.mode,
@@ -450,7 +457,7 @@ async fn main() -> anyhow::Result<()> {
     // before provider authentication reads it (bead mimid-75nk.4).
     let proxy_policy =
         ProxyPolicy::new(config.trusted_proxy.as_ref()).context("reading [trusted_proxy]")?;
-    let app = router(directory(&config.base_url), hub, follower)
+    let app = router_with_admission(directory(&config.base_url), hub, follower, admission)
         .layer(axum::middleware::from_fn_with_state(
             provider_auth,
             mimid_server::provider_auth::check,
