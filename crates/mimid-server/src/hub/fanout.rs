@@ -39,6 +39,19 @@
 //!
 //! The outbox lives in SQLite, so delivery resumes after a restart.
 //!
+//! # Near full
+//!
+//! Each time the dispatcher looks, it also reads each destination's
+//! depth ([`Store::outbox_depths`]) and warns of one that has become
+//! near full, at `[fanout_outbox] warn_percent` of its cap
+//! ([`crate::store::OutboxLimits::near_full`]): WARN
+//! `fanout_outbox_near_full`, once per crossing, so an operator can act
+//! before anything is shed (bead mimid-1wgh.6.93). A destination warned
+//! of is not warned of again until it has fallen
+//! [`crate::store::OUTBOX_WARN_HYSTERESIS_PERCENT`] points below the
+//! threshold, so a queue that hovers there does not flap. INVENTED, NOT
+//! FROM SPEC.
+//!
 //! # Limitations
 //!
 //! - Delivery is at least once. A crash or store failure between a
@@ -66,6 +79,15 @@
 //!   has no gap to notice. The ceiling is then disk for
 //!   `max_bytes` times the number of destinations, and
 //!   `mimid admin views outbox` shows where each stands.
+//! - Which destinations were warned of as near full is kept in memory: a
+//!   restart warns again of each that is still near full. The
+//!   dispatcher sees depths only when it looks, which is after an
+//!   enqueue, so a queue that falls below the re-arming level and climbs
+//!   back between two looks is one crossing, not two. The warnings share
+//!   one rate-limit window ([`Refusal::FanoutOutboxNearFull`]), so of
+//!   several destinations crossing within a minute only the first is
+//!   logged; every crossing is counted in `mimid.refusals`, and
+//!   `mimid admin views outbox` shows each destination's `nearFull`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -80,7 +102,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use super::Clock;
 use crate::config::Domain;
 use crate::peer::{PeerClient, PeerError, RejectionFields, RetryAfter};
-use crate::store::{OutboxRow, Store, StoreError};
+use crate::store::{OutboxDepth, OutboxLimits, OutboxRow, Store, StoreError};
 
 /// The ceiling of the delay after a first failed attempt, in
 /// milliseconds; each further failure doubles it, and the delay is drawn
@@ -126,6 +148,8 @@ pub struct Fanout<L> {
     shared: Arc<Shared<L>>,
     /// Parked (room, domain) queues already logged.
     parked: BTreeSet<(String, Domain)>,
+    /// Destinations already warned of as near full.
+    near_full: NearFullWatch,
 }
 
 /// What every destination's worker shares.
@@ -165,6 +189,7 @@ impl<L: LocalDelivery> Fanout<L> {
                 clock,
             }),
             parked: BTreeSet::new(),
+            near_full: NearFullWatch::default(),
         }
     }
 
@@ -291,6 +316,7 @@ impl<L: LocalDelivery> Fanout<L> {
         tasks: &mut JoinSet<()>,
         passed: &Arc<Notify>,
     ) -> Result<(), FanoutError> {
+        self.watch_near_full().await?;
         for domain in self.shared.store.outbox_domains().await? {
             if !self.shared.serves(&domain) {
                 for row in self.shared.store.outbox_heads_to(&domain).await? {
@@ -310,6 +336,18 @@ impl<L: LocalDelivery> Fanout<L> {
                 tracing::debug!(%domain, "fanout worker started");
                 workers.insert(domain, Worker { wake, task });
             }
+        }
+        Ok(())
+    }
+
+    /// Warns of each destination that has become near full since the
+    /// last look (see the module's Near full section).
+    async fn watch_near_full(&mut self) -> Result<(), FanoutError> {
+        let depths = self.shared.store.outbox_depths().await?;
+        let limits = self.shared.store.outbox_limits();
+        let now = self.shared.clock.now_ms();
+        for depth in self.near_full.look(&depths, limits) {
+            report_near_full(depth, limits, now);
         }
         Ok(())
     }
@@ -582,6 +620,68 @@ pub(crate) fn report_shed(room_id: &str, shed: &[crate::store::ShedFanout]) {
     }
 }
 
+/// Logs that `depth`'s destination has become near full under `limits`,
+/// its oldest row's age taken at `now_ms`.
+///
+/// WARN, `fanout_outbox_near_full`, at most one line a minute
+/// ([`Refusal::FanoutOutboxNearFull`]); every crossing is counted in
+/// `mimid.refusals`. No metric by destination, for the reason
+/// [`report_shed`] gives.
+fn report_near_full(depth: &OutboxDepth, limits: OutboxLimits, now_ms: u64) {
+    if let Some(suppressed) = Refusal::FanoutOutboxNearFull.count() {
+        tracing::warn!(
+            name: "fanout_outbox_near_full",
+            domain = %depth.domain,
+            queued_rows = depth.queued_rows,
+            queued_bytes = depth.queued_bytes,
+            oldest_age_ms = depth.oldest_enqueued_at.map(|at| now_ms.saturating_sub(at)),
+            max_rows = limits.max_rows,
+            max_bytes = limits.max_bytes,
+            warn_percent = limits.warn_percent,
+            suppressed,
+            "fanout destination is nearing its outbox cap; fanout for it \
+             will be shed at the cap"
+        );
+    }
+}
+
+/// Which destinations have been warned of as near full, each until it
+/// falls far enough below the threshold to be warned of again (bead
+/// mimid-1wgh.6.93).
+#[derive(Debug, Default)]
+struct NearFullWatch {
+    warned: BTreeSet<String>,
+}
+
+impl NearFullWatch {
+    /// Takes the outbox's `depths` now, under `limits`, and returns those
+    /// that have crossed into near full since the last look. A
+    /// destination warned of stays so while it is near full or above the
+    /// re-arming level ([`OutboxLimits::rearms`]), and is forgotten
+    /// once below it or gone from `depths` (an empty queue).
+    fn look<'a>(
+        &mut self,
+        depths: &'a [OutboxDepth],
+        limits: OutboxLimits,
+    ) -> Vec<&'a OutboxDepth> {
+        let mut crossed = Vec::new();
+        let mut warned = BTreeSet::new();
+        for depth in depths {
+            let was_warned = self.warned.contains(&depth.domain);
+            if depth.near_full {
+                if !was_warned {
+                    crossed.push(depth);
+                }
+                warned.insert(depth.domain.clone());
+            } else if was_warned && !limits.rearms(depth.queued_rows, depth.queued_bytes) {
+                warned.insert(depth.domain.clone());
+            }
+        }
+        self.warned = warned;
+        crossed
+    }
+}
+
 /// Running fanout: the dispatcher and its per-destination workers.
 /// Dropping the handle leaves them running.
 #[derive(Debug)]
@@ -761,6 +861,70 @@ mod tests {
             // Inside the drawn range: never below it.
             assert!((900..=1_000).contains(&retry_delay_ms(1, Some(900))));
         }
+    }
+
+    /// A destination's depth as `Store::outbox_depths` gives it, near
+    /// full as `limits` says.
+    fn depth(domain: &str, rows: u64, limits: OutboxLimits) -> OutboxDepth {
+        OutboxDepth {
+            domain: domain.to_owned(),
+            queued_rows: rows,
+            queued_bytes: rows,
+            oldest_enqueued_at: Some(0),
+            shed_rows: 0,
+            last_shed_at: None,
+            at_cap: limits.at_cap(rows, rows),
+            near_full: limits.near_full(rows, rows),
+        }
+    }
+
+    /// The domains of `rows` per domain that cross on this look.
+    fn crossed(watch: &mut NearFullWatch, rows: &[(&str, u64)]) -> Vec<String> {
+        let limits = OutboxLimits {
+            max_rows: 10,
+            max_bytes: 1_000,
+            warn_percent: 80,
+        };
+        let depths: Vec<OutboxDepth> = rows
+            .iter()
+            .filter(|(_, rows)| *rows > 0)
+            .map(|(domain, rows)| depth(domain, *rows, limits))
+            .collect();
+        watch
+            .look(&depths, limits)
+            .into_iter()
+            .map(|depth| depth.domain.clone())
+            .collect()
+    }
+
+    /// Bead mimid-1wgh.6.93: crossing 80% warns once; staying above, or
+    /// falling back only to 70%, does not warn again; falling under 70%
+    /// and crossing again does. Oracle: rows counted by hand against a
+    /// cap of 10.
+    #[test]
+    fn near_full_warns_once_per_crossing_with_hysteresis() {
+        let mut watch = NearFullWatch::default();
+        let none: Vec<String> = Vec::new();
+        assert_eq!(crossed(&mut watch, &[("b", 7)]), none, "70% is below");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), ["b"], "80% crosses");
+        assert_eq!(crossed(&mut watch, &[("b", 9)]), none, "still above");
+        assert_eq!(crossed(&mut watch, &[("b", 10)]), none, "at the cap");
+        assert_eq!(crossed(&mut watch, &[("b", 7)]), none, "70%: not re-armed");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), none, "so no flap");
+        assert_eq!(crossed(&mut watch, &[("b", 6)]), none, "60%: re-armed");
+        assert_eq!(crossed(&mut watch, &[("b", 8)]), ["b"], "crosses again");
+        assert_eq!(crossed(&mut watch, &[("b", 0)]), none, "drained");
+        assert_eq!(crossed(&mut watch, &[("b", 9)]), ["b"], "and again");
+    }
+
+    /// Each destination crosses on its own.
+    #[test]
+    fn near_full_is_per_destination() {
+        let mut watch = NearFullWatch::default();
+        assert_eq!(crossed(&mut watch, &[("b", 8), ("c", 1)]), ["b"]);
+        assert_eq!(crossed(&mut watch, &[("b", 9), ("c", 8)]), ["c"]);
+        assert_eq!(crossed(&mut watch, &[("b", 1), ("c", 9), ("d", 10)]), ["d"]);
+        assert_eq!(crossed(&mut watch, &[("b", 8), ("c", 9)]), ["b"]);
     }
 
     #[test]
