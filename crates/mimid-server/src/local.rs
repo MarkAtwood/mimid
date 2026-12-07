@@ -92,6 +92,16 @@
 //!   is listed while it has rows queued or has ever been shed for
 //!   (INVENTED, NOT FROM SPEC; beads mimid-1wgh.6.89, mimid-1wgh.6.93,
 //!   decision mimid-1wgh.360);
+//! - `GET /local/v1/views/peers` ([`peers_router`]): the protocol
+//!   listener's admission, as `{"now", "windowS", "limits":
+//!   {"sourceConnections", "sourceHandshakes", "handshakeWindowMs",
+//!   "sourceBodies", "boxedPeerConnections"}, "blocked", "peers":
+//!   [{"domain", "blocked", "violations", "inPenalty", "penaltyEndsAt",
+//!   "penaltyRemainingMs", "connectionCap", "refusals", "connections"},
+//!   ...], "sources": [{"source", "connections", "bodies", "refusals"},
+//!   ...]}`, refusals counted over the last `windowS` seconds; a peer is
+//!   listed by its authenticated domain, never a claimed one (INVENTED,
+//!   NOT FROM SPEC; bead mimid-1wgh.6.92, decision mimid-1wgh.365);
 //! - `POST /local/v1/danger/sql`: a statement run against this
 //!   provider's database, after which the hub's rooms are rebuilt from
 //!   what it now says, so a running server cannot be left disagreeing
@@ -267,6 +277,95 @@ pub fn router_with_signer(
         )),
         None => routes,
     }
+}
+
+/// The route of the peers view, `GET /local/v1/views/peers`, over the
+/// protocol listener's admission `peers` (bead mimid-1wgh.6.92; decision
+/// mimid-1wgh.365), behind `token` as [`router`]'s routes are; for
+/// merging into [`router`]'s.
+pub fn peers_router(peers: Arc<crate::admission::Peers>, token: Option<LocalToken>) -> Router {
+    let routes = Router::new()
+        .route("/local/v1/views/peers", get(peers_view))
+        .with_state(peers);
+    match token {
+        Some(token) => routes.layer(middleware::from_fn_with_state(
+            Arc::new(token),
+            require_token,
+        )),
+        None => routes,
+    }
+}
+
+/// `GET /local/v1/views/peers`: each authenticated peer the penalty box
+/// knows, holds a connection or is blocked, and each source address with
+/// a connection, a body being read or a refusal in the window. INVENTED,
+/// NOT FROM SPEC (decision mimid-1wgh.365).
+async fn peers_view(State(peers): State<Arc<crate::admission::Peers>>) -> Response {
+    use std::collections::BTreeMap;
+
+    let now = now_ms();
+    let connections = peers.connections();
+    let mut open = connections.peer_connections();
+    let mut rows: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let row = |domain: &str, violations: u32, remaining_ms: u64, refusals: u32, open: usize| {
+        serde_json::json!({
+            "domain": domain,
+            "blocked": peers.is_blocked(domain),
+            "violations": violations,
+            "inPenalty": remaining_ms > 0,
+            "penaltyEndsAt": (remaining_ms > 0).then(|| now.saturating_add(remaining_ms)),
+            "penaltyRemainingMs": remaining_ms,
+            "connectionCap": peers.connection_cap(domain),
+            "refusals": refusals,
+            "connections": open,
+        })
+    };
+    for penalty in peers.penalties() {
+        let held = open.remove(&penalty.domain).unwrap_or(0);
+        rows.insert(
+            penalty.domain.clone(),
+            row(
+                &penalty.domain,
+                penalty.violations,
+                penalty.remaining_ms,
+                penalty.refusals,
+                held,
+            ),
+        );
+    }
+    for (domain, held) in open {
+        rows.insert(domain.clone(), row(&domain, 0, 0, 0, held));
+    }
+    for domain in peers.blocked() {
+        if !rows.contains_key(domain) {
+            rows.insert(domain.clone(), row(domain, 0, 0, 0, 0));
+        }
+    }
+    let limits = connections.limits();
+    Json(serde_json::json!({
+        "now": now,
+        "windowS": crate::connections::REFUSAL_WINDOW_S,
+        "limits": {
+            "sourceConnections": limits.source_connections,
+            "sourceHandshakes": limits.source_handshakes,
+            "handshakeWindowMs": u64::try_from(limits.handshake_window.as_millis()).unwrap_or(u64::MAX),
+            "sourceBodies": limits.source_bodies,
+            "boxedPeerConnections": limits.boxed_peer_connections,
+        },
+        "blocked": peers.blocked(),
+        "peers": rows.into_values().collect::<Vec<_>>(),
+        "sources": connections
+            .sources()
+            .into_iter()
+            .map(|source| serde_json::json!({
+                "source": source.source,
+                "connections": source.connections,
+                "bodies": source.bodies,
+                "refusals": source.refusals,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
 }
 
 /// Refuses a call without `Authorization: Bearer <token>`.

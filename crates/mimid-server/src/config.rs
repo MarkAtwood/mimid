@@ -57,6 +57,14 @@
 //! account_in_flight = 8   # one local account's live stream requests at once
 //! account_waiting = 256   # ceiling on one local account's waiting requests
 //! retry_after_s = 2       # Retry-After drawn from [2, 4) seconds
+//! # Before authentication, by source address (crate::connections,
+//! # decision mimid-1wgh.365); an IPv6 source is its /64.
+//! source_connections = 256   # open connections of one source
+//! source_handshakes = 128    # TLS handshakes of one source per window
+//! handshake_window_ms = 10000
+//! source_bodies = 64         # bodies of one source read before authentication
+//! boxed_peer_connections = 2 # connections of a peer with violations on record
+//! blocked_peers = []         # refused 403; the operator's decision only
 //!
 //! # Optional: more (or fewer) places for some local users' accounts,
 //! # by user URI, instead of account_in_flight (bead mimid-1wgh.6.95).
@@ -390,6 +398,21 @@ pub struct Admission {
     pub accounts: BTreeMap<String, usize>,
     /// [`crate::admission::DEFAULT_RETRY_AFTER_S`], at least 1.
     pub retry_after_s: u64,
+    /// [`crate::connections::DEFAULT_SOURCE_CONNECTIONS`], at least 1.
+    pub source_connections: usize,
+    /// [`crate::connections::DEFAULT_SOURCE_HANDSHAKES`], at least 1.
+    pub source_handshakes: usize,
+    /// [`crate::connections::DEFAULT_HANDSHAKE_WINDOW_MS`], at least 1.
+    pub handshake_window_ms: u64,
+    /// [`crate::connections::DEFAULT_SOURCE_BODIES`], at least 1.
+    pub source_bodies: usize,
+    /// [`crate::connections::DEFAULT_BOXED_PEER_CONNECTIONS`], at least 1.
+    pub boxed_peer_connections: usize,
+    /// Providers whose every request is refused `403`
+    /// ([`crate::admission::Peers::with_blocked`]; decision
+    /// mimid-1wgh.365). None by default: blocking a provider is the
+    /// operator's decision, never made automatically.
+    pub blocked_peers: std::collections::BTreeSet<Domain>,
 }
 
 impl Default for Admission {
@@ -404,6 +427,12 @@ impl Default for Admission {
             account_waiting: crate::admission::DEFAULT_ACCOUNT_WAITING,
             accounts: BTreeMap::new(),
             retry_after_s: crate::admission::DEFAULT_RETRY_AFTER_S,
+            source_connections: crate::connections::DEFAULT_SOURCE_CONNECTIONS,
+            source_handshakes: crate::connections::DEFAULT_SOURCE_HANDSHAKES,
+            handshake_window_ms: crate::connections::DEFAULT_HANDSHAKE_WINDOW_MS,
+            source_bodies: crate::connections::DEFAULT_SOURCE_BODIES,
+            boxed_peer_connections: crate::connections::DEFAULT_BOXED_PEER_CONNECTIONS,
+            blocked_peers: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -422,6 +451,30 @@ impl Admission {
             account_waiting: self.account_waiting,
             retry_after_s: self.retry_after_s,
         }
+    }
+
+    /// The limits by source and on boxed peers' connections, for the
+    /// protocol listener (`crate::connections`).
+    #[must_use]
+    pub fn connection_limits(&self) -> crate::connections::ConnectionLimits {
+        crate::connections::ConnectionLimits {
+            source_connections: self.source_connections,
+            source_handshakes: self.source_handshakes,
+            handshake_window: std::time::Duration::from_millis(self.handshake_window_ms),
+            source_bodies: self.source_bodies,
+            boxed_peer_connections: self.boxed_peer_connections,
+            retry_after_s: self.retry_after_s,
+        }
+    }
+
+    /// The blocked providers, as [`crate::admission::Peers::with_blocked`]
+    /// takes them.
+    #[must_use]
+    pub fn blocked(&self) -> std::collections::BTreeSet<String> {
+        self.blocked_peers
+            .iter()
+            .map(|domain| domain.as_str().to_owned())
+            .collect()
     }
 }
 
@@ -654,6 +707,17 @@ impl Config {
                 "retry_after_s",
                 usize::try_from(config.admission.retry_after_s).unwrap_or(usize::MAX),
             ),
+            ("source_connections", config.admission.source_connections),
+            ("source_handshakes", config.admission.source_handshakes),
+            (
+                "handshake_window_ms",
+                usize::try_from(config.admission.handshake_window_ms).unwrap_or(usize::MAX),
+            ),
+            ("source_bodies", config.admission.source_bodies),
+            (
+                "boxed_peer_connections",
+                config.admission.boxed_peer_connections,
+            ),
         ] {
             if value == 0 {
                 return Err(ConfigError::AdmissionZero(key));
@@ -667,7 +731,9 @@ impl Config {
                 return Err(ConfigError::AdmissionAccountNotLocal(user.clone()));
             }
         }
-        if config.peers.contains_key(&config.domain) {
+        if config.peers.contains_key(&config.domain)
+            || config.admission.blocked_peers.contains(&config.domain)
+        {
             return Err(ConfigError::OwnDomainInPeers(config.domain));
         }
         if config.provider_auth.peers.contains_key(&config.domain) {
@@ -748,7 +814,8 @@ pub enum ConfigError {
     /// The file is not a valid configuration.
     #[error("invalid config file")]
     Parse(#[from] toml::de::Error),
-    /// The peer map contains this provider's own domain.
+    /// The peer map, the provider authentication peers or
+    /// `[admission] blocked_peers` contains this provider's own domain.
     #[error("peer map lists the provider's own domain {0}")]
     OwnDomainInPeers(Domain),
     /// `[wire_profiles]` names a domain that is not in `peers`.
@@ -1253,6 +1320,44 @@ mod tests {
         assert!(matches!(
             with("[admission.accounts]\n\"mimi://b.example/u/bot\" = 8"),
             Err(ConfigError::AdmissionAccountNotLocal(_))
+        ));
+        // Bead mimid-1wgh.6.92: the limits by source, the boxed peers'
+        // connections and the blocked providers.
+        assert_eq!(
+            Config::parse(VALID).unwrap().admission.connection_limits(),
+            crate::connections::ConnectionLimits::default()
+        );
+        let admission = with(
+            "source_connections = 16\nhandshake_window_ms = 500\nblocked_peers = [\"evil.example\"]",
+        )
+        .unwrap()
+        .admission;
+        let limits = admission.connection_limits();
+        assert_eq!(limits.source_connections, 16);
+        assert_eq!(
+            limits.handshake_window,
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            limits.source_bodies,
+            crate::connections::DEFAULT_SOURCE_BODIES
+        );
+        assert!(admission.blocked().contains("evil.example"));
+        for key in [
+            "source_connections",
+            "source_handshakes",
+            "handshake_window_ms",
+            "source_bodies",
+            "boxed_peer_connections",
+        ] {
+            assert!(
+                matches!(with(&format!("{key} = 0")), Err(ConfigError::AdmissionZero(k)) if k == key),
+                "{key}"
+            );
+        }
+        assert!(matches!(
+            with("blocked_peers = [\"a.example\"]"),
+            Err(ConfigError::OwnDomainInPeers(_))
         ));
     }
 

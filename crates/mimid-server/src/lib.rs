@@ -142,6 +142,7 @@ pub mod admin;
 pub mod admission;
 pub mod client_idle;
 pub mod config;
+pub mod connections;
 pub mod directory;
 pub mod fanout_sequence;
 pub mod follower;

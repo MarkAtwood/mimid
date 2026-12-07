@@ -370,6 +370,26 @@ async fn main() -> anyhow::Result<()> {
         stream_options,
     )
     .context("building the live stream router")?;
+    // The protocol listener's connections, limited by source address
+    // before authentication; a trusted proxy's addresses are exempt
+    // (decision mimid-1wgh.365). One admission for the router, the
+    // authentication layer, which refuses a boxed peer's known
+    // certificate before reading its body (decision mimid-1wgh.361), and
+    // the admin view of peers.
+    let connections = Arc::new(
+        mimid_server::connections::Connections::new(config.admission.connection_limits())
+            .with_proxies(
+                config
+                    .trusted_proxy
+                    .as_ref()
+                    .map_or(&[][..], |proxy| &proxy.addresses),
+            ),
+    );
+    let admission = Arc::new(
+        mimid_server::admission::Peers::new(config.admission.limits())
+            .with_connections(Arc::clone(&connections))
+            .with_blocked(config.admission.blocked()),
+    );
     // The local control listener, loopback only (bead mimid-1wgh.47).
     let (stop_local, local_stopped) = tokio::sync::watch::channel(());
     let local = match config.local_listen {
@@ -394,7 +414,11 @@ async fn main() -> anyhow::Result<()> {
                         store.clone(),
                         config.local_token.clone(),
                         Some(Arc::clone(&signer)),
-                    ),
+                    )
+                    .merge(mimid_server::local::peers_router(
+                        Arc::clone(&admission),
+                        config.local_token.clone(),
+                    )),
                 )
                 .with_graceful_shutdown(async move {
                     let _ = stopped.changed().await;
@@ -433,12 +457,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(pkix) = pkix {
         provider_auth = provider_auth.with_pkix(pkix);
     }
-    // One admission for the router and the authentication layer, which
-    // refuses a boxed peer's known certificate before reading its body
-    // (decision mimid-1wgh.361).
-    let admission = Arc::new(mimid_server::admission::Peers::new(
-        config.admission.limits(),
-    ));
     let provider_auth = Arc::new(provider_auth.with_admission(Arc::clone(&admission)));
     tracing::info!(
         name: "provider_auth_configured",
@@ -469,8 +487,12 @@ async fn main() -> anyhow::Result<()> {
             mimid_server::provider_auth::check,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            proxy_policy,
+            proxy_policy.clone(),
             mimid_server::tls::forwarded_certificate,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            proxy_policy,
+            mimid_server::tls::forwarded_client,
         ))
         .merge(stream)
         .layer(axum::middleware::from_fn_with_state(
@@ -497,19 +519,12 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
     let serve_and_close = async {
-        match tls {
-            // mimid terminates TLS and asks for client certificates (bead
-            // mimid-75nk.4).
-            Some(server) => mimid_server::tls::serve(listener, server, app, shutdown).await,
-            // Connection info lets a trusted proxy's address be recognised.
-            None => axum::serve(
-                mimid_server::net::plain(listener),
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await
-            .context("serving HTTP")?,
-        }
+        // With [tls], mimid terminates TLS and asks for client
+        // certificates (bead mimid-75nk.4); without, plain HTTP, whose
+        // connection info lets a trusted proxy's address be recognised.
+        // Either way each source address is limited at accept (decision
+        // mimid-1wgh.365).
+        mimid_server::net::serve(listener, tls, app, connections, shutdown).await;
         if let Some(local) = local {
             // Nothing waits for a stop if the receiver is gone already.
             let _ = stop_local.send(());

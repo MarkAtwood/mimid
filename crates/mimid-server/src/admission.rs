@@ -69,6 +69,17 @@
 //! authenticated with. One authenticated by a signature has its body read
 //! to check the digest, and is refused right after.
 //!
+//! A violation also closes the connection it came on, once the refusal
+//! is written, and a peer with violations on record may hold at most
+//! [`crate::connections::ConnectionLimits::boxed_peer_connections`]
+//! connections until they are forgotten ([`Peers::connection_cap`];
+//! bead mimid-1wgh.6.92, decision mimid-1wgh.365). Before a request
+//! authenticates it is limited by its source address only
+//! ([`crate::connections`]). Blocking a provider
+//! ([`Peers::with_blocked`]) is the operator's decision in the
+//! configuration; nothing here blocks one by itself. [`Peers::penalties`]
+//! is what `mimid admin views peers` reads.
+//!
 //! # Limitations
 //!
 //! - The state lives in memory: a restart forgets it.
@@ -200,6 +211,22 @@ impl Default for AdmissionLimits {
 pub struct Refused {
     /// The `Retry-After` delay, in whole seconds.
     pub retry_after_s: u64,
+    /// The request was a violation of the penalty box: an authenticated
+    /// peer came back before it was told to. Its connection is closed
+    /// (`crate::connections`; decision mimid-1wgh.365).
+    pub violation: bool,
+}
+
+impl Refused {
+    /// A refusal with a `Retry-After` of `retry_after_s`, not a
+    /// violation.
+    #[must_use]
+    pub fn after(retry_after_s: u64) -> Self {
+        Self {
+            retry_after_s,
+            violation: false,
+        }
+    }
 }
 
 /// A `Retry-After` in whole seconds drawn uniformly from
@@ -288,9 +315,7 @@ impl Queue {
     /// A request arrives: its place in the queue, or the refusal if the
     /// queue is over its target or its `ceiling`. Costs no I/O.
     pub fn arrive(&self, ceiling: usize, limits: &AdmissionLimits) -> Result<Waiting<'_>, Refused> {
-        let refused = Refused {
-            retry_after_s: retry_after(limits.retry_after_s),
-        };
+        let refused = Refused::after(retry_after(limits.retry_after_s));
         let waiting = self.waiting.load(Ordering::Acquire);
         {
             let mut delay = self.delay();
@@ -331,9 +356,7 @@ impl Waiting<'_> {
             Some(_) => {}
         }
         if delay.over_target {
-            Err(Refused {
-                retry_after_s: retry_after(limits.retry_after_s),
-            })
+            Err(Refused::after(retry_after(limits.retry_after_s)))
         } else {
             Ok(())
         }
@@ -369,9 +392,7 @@ impl Gate {
         let permit = Arc::clone(&self.places)
             .acquire_owned()
             .await
-            .map_err(|_| Refused {
-                retry_after_s: retry_after(limits.retry_after_s),
-            })?;
+            .map_err(|_| Refused::after(retry_after(limits.retry_after_s)))?;
         waiting.admitted(limits)?;
         Ok(Place(permit))
     }
@@ -409,10 +430,13 @@ struct Standing {
     /// The client certificate's key id it last authenticated with, if it
     /// used one.
     certificate: Option<String>,
+    /// Its refusals in the last [`crate::connections::REFUSAL_WINDOW_S`]
+    /// seconds, for the admin view.
+    refusals: crate::connections::Recent,
 }
 
-/// What the admin views read of a peer in the penalty box (bead
-/// mimid-1wgh.6.85; the view itself is a follow-up).
+/// What the admin view (`views peers`, bead mimid-1wgh.6.92) reads of an
+/// authenticated peer the penalty box knows: one refused at least once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PeerPenalty {
@@ -423,6 +447,9 @@ pub struct PeerPenalty {
     /// How long until the peer may come back, in milliseconds; 0 if it
     /// may now.
     pub remaining_ms: u64,
+    /// Its refusals in the last [`crate::connections::REFUSAL_WINDOW_S`]
+    /// seconds.
+    pub refusals: u32,
 }
 
 /// Who a request is from, as far as admission is concerned.
@@ -449,6 +476,10 @@ pub struct Peers {
     gates: Mutex<HashMap<(bool, String), Arc<Gate>>>,
     standings: Mutex<HashMap<String, Standing>>,
     now: Now,
+    epoch: Instant,
+    connections: Arc<crate::connections::Connections>,
+    /// `[admission] blocked_peers`.
+    blocked: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Peers {
@@ -473,15 +504,90 @@ impl Peers {
             gates: Mutex::new(HashMap::new()),
             standings: Mutex::new(HashMap::new()),
             now: Arc::new(Instant::now),
+            epoch: Instant::now(),
+            connections: Arc::new(crate::connections::Connections::new(
+                crate::connections::ConnectionLimits {
+                    retry_after_s: limits.retry_after_s,
+                    ..crate::connections::ConnectionLimits::default()
+                },
+            )),
+            blocked: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// The same, refusing every request whose `From` names a domain in
+    /// `blocked` (`[admission] blocked_peers`; decision mimid-1wgh.365).
+    /// Blocking is the operator's decision only: nothing here blocks a
+    /// peer by itself.
+    #[must_use]
+    pub fn with_blocked(mut self, blocked: std::collections::BTreeSet<String>) -> Self {
+        self.blocked = blocked;
+        self
+    }
+
+    /// Whether the operator blocked `domain`.
+    #[must_use]
+    pub fn is_blocked(&self, domain: &str) -> bool {
+        self.blocked.contains(domain)
+    }
+
+    /// The domains the operator blocked, in order.
+    #[must_use]
+    pub fn blocked(&self) -> &std::collections::BTreeSet<String> {
+        &self.blocked
     }
 
     /// The same, with the penalty box reading `now` for the time: for a
     /// test that moves it on rather than waits.
     #[must_use]
     pub fn with_clock(mut self, now: Now) -> Self {
+        self.epoch = now();
         self.now = now;
         self
+    }
+
+    /// The same, with `connections` the protocol listener's: the
+    /// connections a boxed peer's violations close and whose number its
+    /// record caps (decision mimid-1wgh.365). Without it, a set of its own
+    /// under [`crate::connections::ConnectionLimits::default`].
+    #[must_use]
+    pub fn with_connections(mut self, connections: Arc<crate::connections::Connections>) -> Self {
+        self.connections = connections;
+        self
+    }
+
+    /// The protocol listener's connections.
+    #[must_use]
+    pub fn connections(&self) -> &Arc<crate::connections::Connections> {
+        &self.connections
+    }
+
+    fn second(&self) -> u64 {
+        (self.now)().saturating_duration_since(self.epoch).as_secs()
+    }
+
+    /// The most connections the authenticated peer `domain` may hold, if
+    /// it has violations on record: [`crate::connections::ConnectionLimits::boxed_peer_connections`]
+    /// until they are forgotten, else no cap.
+    #[must_use]
+    pub fn connection_cap(&self, domain: &str) -> Option<usize> {
+        let now = (self.now)();
+        let standings = self.standings();
+        let standing = standings.get(domain)?;
+        let recent = standing.last_violation.is_some_and(|last| {
+            now.saturating_duration_since(last) < Duration::from_millis(PENALTY_DECAY_MS)
+        });
+        (standing.violations > 0 && recent)
+            .then_some(self.connections.limits().boxed_peer_connections)
+    }
+
+    /// Counts a refusal of the authenticated peer `domain` that admission
+    /// did not make (its connection cap), for the admin view.
+    pub fn note_refusal(&self, domain: &str) {
+        let second = self.second();
+        if let Some(standing) = self.standings().get_mut(domain) {
+            standing.refusals.record(second);
+        }
     }
 
     /// The limits in force.
@@ -547,11 +653,10 @@ impl Peers {
         let in_grace = standing.refused_at.is_some_and(|at| {
             now.saturating_duration_since(at) < Duration::from_millis(VIOLATION_GRACE_MS)
         });
+        standing.refusals.record(self.second());
         if in_grace {
             let remaining = come_back_at.saturating_duration_since(now);
-            return Err(Refused {
-                retry_after_s: remaining.as_secs().max(1),
-            });
+            return Err(Refused::after(remaining.as_secs().max(1)));
         }
         standing.violations = standing.violations.saturating_add(1);
         standing.last_violation = Some(now);
@@ -563,7 +668,10 @@ impl Peers {
             retry_after_s,
             "peer came back before its Retry-After; refused with a longer one"
         );
-        Err(Refused { retry_after_s })
+        Err(Refused {
+            retry_after_s,
+            violation: true,
+        })
     }
 
     /// Records that the authenticated peer `domain` was refused with
@@ -577,7 +685,9 @@ impl Peers {
                 standing.violations > 0 || standing.come_back_at.is_some_and(|at| now < at)
             });
         }
+        let second = self.second();
         let standing = standings.entry(domain.to_owned()).or_default();
+        standing.refusals.record(second);
         standing.refused_at = Some(now);
         if let Some(certificate) = certificate {
             standing.certificate = Some(certificate.to_owned());
@@ -607,6 +717,7 @@ impl Peers {
     #[must_use]
     pub fn penalties(&self) -> Vec<PeerPenalty> {
         let now = (self.now)();
+        let second = self.second();
         let mut penalties: Vec<PeerPenalty> = self
             .standings()
             .iter()
@@ -616,6 +727,7 @@ impl Peers {
                 remaining_ms: standing.come_back_at.map_or(0, |at| {
                     u64::try_from(at.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
                 }),
+                refusals: standing.refusals.count(second),
             })
             .collect();
         penalties.sort_by(|a, b| a.domain.cmp(&b.domain));

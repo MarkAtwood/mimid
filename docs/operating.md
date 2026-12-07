@@ -204,6 +204,7 @@ A proxy in front of `mimid` that ends TLS and forwards the peer's client certifi
 |---|---|---|---|
 | `addresses` | list of IP addresses | required in the table | The proxy's addresses, as `mimid` sees the TCP peer. |
 | `header` | string | `"x-client-cert"` | The header that carries the leaf certificate as base64 DER. An invalid header name stops `mimid` at startup. |
+| `client_address_header` | string | unset | The header the proxy forwards the client's address in, such as `X-Forwarded-For`. mimid reads only its last value, the one the proxy appended, and only from the listed addresses. Unset, the proxy is not trusted for addresses, and requests through it are not limited by source address (see [limits before authentication](#limits-before-authentication)). An invalid header name stops `mimid` at startup. |
 
 Only the leaf certificate arrives through a proxy, so intermediate CA certificates must be in the trust configuration (`pkix_anchors` or the TLSA records). For Caddy, the forwarding is `header_up X-Client-Cert {http.request.tls.client.certificate_der_base64}` with `client_auth { mode request }`.
 
@@ -412,7 +413,35 @@ A peer that comes back before the `Retry-After` it was given is put in the penal
 
 A submitMessage sent again while the first copy's write is still on its way to disk (accepted, not yet committed) cannot be answered from the request log yet. It is answered `429`, or `rateLimited` on the live stream, with a `Retry-After` of 1 or 2 seconds, and the next try gets the first copy's answer (bead mimid-1wgh.6.94). That base is fixed, not in `[admission]`: it is about the time a commit takes, which is milliseconds.
 
-Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `account` for a local user's account, `room`, or `retry` for a submitMessage sent again before its first copy committed).
+Each refusal is logged at DEBUG and counted in the metric `mimid.admission.refusals`, by `queue` (`peer`, `claimed` for a peer that did not authenticate, `account` for a local user's account, `room`, `retry` for a submitMessage sent again before its first copy committed, `peer_connections` for a boxed peer over its connections, and `source_connections`, `source_handshakes` or `source_bodies` for the limits below).
+
+### Limits before authentication
+
+Until provider authentication has checked a request, its `From` header is only a claim. mimid never limits or penalises by a claim, since anyone could get an innocent peer limited by writing its name. Before authentication it limits each source address, which the TCP connection proves (decision mimid-1wgh.365). An IPv6 source is its /64; an IPv4-mapped address is its IPv4 address.
+
+- **Open connections:** a source with `source_connections` connections open has the next one closed as it is accepted, before any TLS or HTTP byte. The live stream's connections count too, so many agents behind one NAT address share the limit.
+- **TLS handshakes:** with `[tls]`, a source that has started `source_handshakes` handshakes in the current `handshake_window_ms` has the next connection closed as it is accepted, before the handshake.
+- **Bodies read before authentication:** a source with `source_bodies` `/v1/` request bodies being read or awaiting authentication has the next request answered `429` with a jittered `Retry-After`, before its body is read. Each body is already at most 4 MiB.
+
+Closing at accept costs nothing beyond the accept; an answer would need the TLS handshake, the very thing being limited. A request over the body limit gets an answer because its connection is already up: `429`, not `503`, because the cause is that source's own requests, not the server as a whole.
+
+Behind a `[trusted_proxy]`, every connection comes from the proxy, so its addresses are exempt from the connection and handshake limits; counting them would shut out everyone behind the proxy when one client misbehaved. The body limit then applies to the address the proxy forwards in `client_address_header`. Without that header, requests through the proxy are not limited by source, and the proxy must do it.
+
+A peer in the penalty box whose request is a violation has the connection it came on closed once the refusal is written (on HTTP/2, `GOAWAY`). Until its violations are forgotten it may hold `boxed_peer_connections` connections, and a request on another is refused `429` and that connection closed. Behind a trusted proxy the connections are the proxy's, so neither applies; the peer's requests are still refused as the penalty box says.
+
+Blocking a federated provider is the operator's decision, never made automatically: `blocked_peers` lists the domains whose every request is refused `403` (problem type `blocked-provider`) before its body is read. It refuses by the `From` claim, which harms only the blocked domain.
+
+```toml
+[admission]
+source_connections = 256      # the defaults
+source_handshakes = 128
+handshake_window_ms = 10000
+source_bodies = 64
+boxed_peer_connections = 2
+blocked_peers = []            # e.g. ["evil.example"]
+```
+
+The counts and the window must be at least 1, and `blocked_peers` may not name this server's own domain. A change takes effect at restart. The state is in memory, so a restart forgets it. `mimid admin <config> views peers` shows where each peer and each source stands; see [the admin commands](#the-admin-commands).
 
 ## Example: one provider
 
@@ -538,6 +567,7 @@ The whole file must parse, so `mimid admin` needs read access to it, including t
 | `dump tables` | none | Every table of this provider's database, its row count, and whether it holds key material. | |
 | `dump` | `<table> [--to <file>]` | The table's rows, each an object of its columns. A table holding key material (`hub_secret`, `token`, `provider_signing_key`) is served only with `--to`, to a file readable by its owner alone. The accounts and their bearer tokens are the tables `account` and `token`; before migration 0026 they were `jmap_account` and `jmap_token`, so a script that dumps those names needs the new ones. | `404` `no-such-table` for an unknown table. |
 | `views outbox` | none | `{"now", "limits": {"maxRows", "maxBytes", "warnPercent"}, "destinations": [{"domain", "own", "queuedRows", "queuedBytes", "oldestEnqueuedAt", "oldestAgeMs", "nearFull", "atCap", "shedRows", "lastShedAt"}, ...]}`: the [fanout outbox](#the-fanout-outbox-cap) per destination, ordered by domain, for every destination with fanout queued or ever shed. `own` is this provider's own domain, which is never near full or at its cap. `nearFull` is true when the destination's queued rows or octets have reached `warnPercent` of its cap, at the cap included; it reads the queue as it is now, without the hysteresis of the warning. `atCap` is true when the destination takes no further fanout. `shedRows` counts the fanouts shed for it since the database was made, and `lastShedAt` is when the last was. Times are milliseconds since the Unix epoch by the server's clock; `oldestEnqueuedAt` and `oldestAgeMs` are `null` with nothing queued. | |
+| `views peers` | none | `{"now", "windowS", "limits": {"sourceConnections", "sourceHandshakes", "handshakeWindowMs", "sourceBodies", "boxedPeerConnections"}, "blocked", "peers": [{"domain", "blocked", "violations", "inPenalty", "penaltyEndsAt", "penaltyRemainingMs", "connectionCap", "refusals", "connections"}, ...], "sources": [{"source", "connections", "bodies", "refusals"}, ...]}`: [admission](#limits-before-authentication) as it stands. `peers` lists, by domain, each peer that authenticated and was refused at least once, holds a connection, or is in `blocked_peers`; a domain that was only claimed is never listed. `violations` counts its violations not yet forgotten; `inPenalty` is true until `penaltyEndsAt` (milliseconds since the Unix epoch, `null` outside a penalty); `connectionCap` is the number of connections it may hold while it has violations on record, else `null`; `refusals` counts its refusals in the last `windowS` (60) seconds; `connections` its connections open. `sources` lists each source address with a connection open, a body being read or a refusal in the window. The state is in memory and starts empty at each restart. | |
 
 A room summary is `{"roomId", "groupId", "epoch", "members", "participants", "roles"}`. `groupId` is base64url without padding. `members` is a list of `{"leaf", "identity"}`. `participants` is a list of `{"user", "role"}` and `roles` a list of `{"index", "name"}`; each is `null` when the room has no such component or it does not decode. Identities, users and role names are JSON strings when they are UTF-8, else `{"base64url": ...}`.
 

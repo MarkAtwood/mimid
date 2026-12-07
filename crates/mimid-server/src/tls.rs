@@ -19,12 +19,17 @@
 //!   from everyone else, so a peer cannot claim a certificate it did not
 //!   present.
 //!
+//! [`serve`] is [`crate::net::serve`], which limits each source address
+//! at accept and, on shutdown, waits for the requests in flight.
+//!
 //! # Limitations
 //!
 //! - Through a proxy, only the leaf certificate arrives: intermediates
 //!   must be in the trust configuration.
-//! - On shutdown the TLS listener stops accepting; connections in flight
-//!   are not waited for.
+//! - A trusted proxy's addresses are not limited by source at accept
+//!   ([`crate::connections`]); the client address it forwards is used for
+//!   the limits only when `client_address_header` names its header
+//!   ([`forwarded_client`]).
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -47,10 +52,8 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DistinguishedName, ServerConfig, SignatureScheme};
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
 
 use crate::config::Domain;
-use tower::ServiceExt;
 
 /// `[tls]`: mimid serves HTTPS itself.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -72,6 +75,13 @@ pub struct TrustedProxyConfig {
     /// The header carrying the leaf certificate, base64 DER.
     #[serde(default = "default_header")]
     pub header: String,
+    /// The header the proxy forwards the client's address in, its last
+    /// value being the one the proxy wrote (`X-Forwarded-For` appends);
+    /// unset, the proxy is not trusted for addresses, and requests
+    /// through it are not limited by source ([`crate::connections`];
+    /// decision mimid-1wgh.365).
+    #[serde(default)]
+    pub client_address_header: Option<String>,
 }
 
 fn default_header() -> String {
@@ -288,76 +298,22 @@ pub fn server_config(config: &TlsConfig) -> Result<Arc<ServerConfig>, TlsError> 
 
 /// Serves `app` over TLS on `listener` until `shutdown` resolves. Each
 /// request carries its connection's [`ConnectInfo`] and, if the peer
-/// presented one, its [`ClientCertificate`].
+/// presented one, its [`ClientCertificate`]. [`crate::net::serve`] with
+/// the default limits by source ([`crate::connections`]).
 pub async fn serve(
     listener: TcpListener,
     tls: Arc<ServerConfig>,
     app: Router,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
-    let acceptor = TlsAcceptor::from(tls);
-    tokio::pin!(shutdown);
-    loop {
-        let (stream, peer) = tokio::select! {
-            () = &mut shutdown => return,
-            accepted = crate::net::accept(&listener) => match accepted {
-                Ok(accepted) => accepted,
-                Err(error) => {
-                    tracing::warn!(
-                        name: "tls_accept_failed",
-                        error = &error as &dyn std::error::Error,
-                        "accepting a connection failed"
-                    );
-                    continue;
-                }
-            },
-        };
-        let acceptor = acceptor.clone();
-        let app = app.clone();
-        tokio::spawn(async move {
-            let stream = match acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    // A peer's failed handshake is not this server's failure.
-                    tracing::debug!(
-                        peer = %peer,
-                        error = &error as &dyn std::error::Error,
-                        "TLS handshake failed"
-                    );
-                    return;
-                }
-            };
-            let certificate =
-                stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .map(|chain| ClientCertificate {
-                        chain: Arc::new(chain.iter().map(|c| c.as_ref().to_vec()).collect()),
-                        source: CertificateSource::Direct,
-                    });
-            let service = hyper::service::service_fn(
-                move |mut request: hyper::Request<hyper::body::Incoming>| {
-                    request.extensions_mut().insert(ConnectInfo(peer));
-                    if let Some(certificate) = &certificate {
-                        request.extensions_mut().insert(certificate.clone());
-                    }
-                    app.clone().oneshot(request.map(axum::body::Body::new))
-                },
-            );
-            let io = hyper_util::rt::TokioIo::new(stream);
-            // With upgrades: the live stream at /mimid/live is a WebSocket,
-            // and plain serve_connection closes it after the 101
-            // (mtls_binaries.rs).
-            if let Err(error) =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection_with_upgrades(io, service)
-                    .await
-            {
-                tracing::debug!(peer = %peer, error = %error, "connection ended with an error");
-            }
-        });
-    }
+    crate::net::serve(
+        listener,
+        Some(tls),
+        app,
+        Arc::new(crate::connections::Connections::default()),
+        shutdown,
+    )
+    .await;
 }
 
 /// The forwarded-certificate policy: which addresses may forward, under
@@ -366,6 +322,7 @@ pub async fn serve(
 pub struct ProxyPolicy {
     addresses: Arc<Vec<IpAddr>>,
     header: HeaderName,
+    address_header: Option<HeaderName>,
 }
 
 impl ProxyPolicy {
@@ -375,17 +332,86 @@ impl ProxyPolicy {
     ///
     /// [`TlsError::HeaderName`] if the header is not a header name.
     pub fn new(config: Option<&TrustedProxyConfig>) -> Result<Self, TlsError> {
-        let (addresses, header) = match config {
-            Some(c) => (c.addresses.clone(), c.header.clone()),
-            None => (Vec::new(), default_header()),
+        let (addresses, header, address_header) = match config {
+            Some(c) => (
+                c.addresses.clone(),
+                c.header.clone(),
+                c.client_address_header.clone(),
+            ),
+            None => (Vec::new(), default_header(), None),
         };
-        let header = HeaderName::from_bytes(header.to_ascii_lowercase().as_bytes())
-            .map_err(|_| TlsError::HeaderName(header))?;
+        let name = |header: String| {
+            HeaderName::from_bytes(header.to_ascii_lowercase().as_bytes())
+                .map_err(|_| TlsError::HeaderName(header))
+        };
         Ok(Self {
             addresses: Arc::new(addresses),
-            header,
+            header: name(header)?,
+            address_header: address_header.map(name).transpose()?,
         })
     }
+
+    /// The trusted proxy's addresses.
+    #[must_use]
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.addresses
+    }
+
+    /// Whether the request's TCP peer is a trusted proxy.
+    fn trusts(&self, request: &Request) -> bool {
+        request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| unmapped(addr.ip()))
+            .is_some_and(|ip| self.addresses.contains(&ip))
+    }
+}
+
+/// An IPv4 peer may show up as an IPv4-mapped IPv6 address.
+fn unmapped(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// The middleware for the client address a trusted proxy forwards
+/// (`[trusted_proxy] client_address_header`; decision mimid-1wgh.365):
+/// a request from a trusted proxy address gets a
+/// [`ForwardedSource`](crate::connections::ForwardedSource) from the last
+/// value of the header, the one the proxy wrote. Nothing else reads the
+/// header, and a request from any other address, or with no such header
+/// configured, gets none.
+pub async fn forwarded_client(
+    State(policy): State<ProxyPolicy>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if let Some(header) = &policy.address_header
+        && policy.trusts(&request)
+    {
+        let last = request
+            .headers()
+            .get_all(header)
+            .iter()
+            .next_back()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|text| text.rsplit(',').next())
+            .and_then(|text| text.trim().parse::<IpAddr>().ok());
+        match last {
+            Some(ip) => {
+                request
+                    .extensions_mut()
+                    .insert(crate::connections::ForwardedSource(
+                        crate::connections::SourceAddr::of(ip),
+                    ));
+            }
+            None => tracing::debug!(
+                "the trusted proxy forwarded no client address; not limited by source"
+            ),
+        }
+    }
+    next.run(request).await
 }
 
 /// The middleware for [`ProxyPolicy`]: a request from a trusted proxy
@@ -409,13 +435,8 @@ pub async fn forwarded_certificate(
         let peer = request
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| addr.ip());
-        // An IPv4 peer may show up as an IPv4-mapped IPv6 address.
-        let peer = peer.map(|ip| match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 @ IpAddr::V4(_) => v4,
-        });
-        let trusted = peer.is_some_and(|ip| policy.addresses.contains(&ip));
+            .map(|ConnectInfo(addr)| unmapped(addr.ip()));
+        let trusted = policy.trusts(&request);
         // A repeated header is not one certificate.
         if trusted && values.len() == 1 {
             match value

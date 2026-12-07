@@ -72,7 +72,19 @@
 //! body and of the mechanisms (a DNS or TLSA lookup, when one happens) and
 //! not the handler's. A body past
 //! [`MAX_BODY_LEN`](crate::http::MAX_BODY_LEN) is `refused` in it too, so
-//! every refusal this layer makes is in a span.
+//! every refusal this layer makes after it starts reading is in a span.
+//! The refusals it makes before that, cheaply and with a DEBUG event, are
+//! not:
+//!
+//! - a `From` domain in `[admission] blocked_peers`, `403` with the
+//!   problem type `blocked-provider` (decision mimid-1wgh.365);
+//! - a request whose source address has
+//!   [`source_bodies`](crate::connections::ConnectionLimits::source_bodies)
+//!   bodies being read before authentication already, `429`
+//!   ([`crate::connections`]; by the source, never by the `From` claim);
+//! - a peer in the penalty box presenting the certificate it last
+//!   authenticated with, `429` ([`crate::admission`]), whose connection
+//!   is closed if the request is a violation.
 //!
 //! # Limitations
 //!
@@ -102,6 +114,7 @@ use serde::Deserialize;
 use tracing::Instrument;
 
 use crate::config::{BaseUrl, Domain};
+use crate::connections::{ConnectionHandle, request_source};
 use crate::httpsig::{self, SignatureParams, SigningKey, TimePolicy, VerifyingKey};
 use crate::hub::Clock;
 use crate::tls::ClientCertificate;
@@ -825,13 +838,47 @@ pub async fn check(
     if !request.uri().path().starts_with("/v1/") {
         return next.run(request).await;
     }
-    let Some(from) = from_domain(request.headers()) else {
+    let from = from_domain(request.headers());
+    // A provider the operator blocked is refused before anything is read.
+    // By the claim: refusing every claim of a blocked domain harms only
+    // that domain (decision mimid-1wgh.365).
+    if let (Some(peers), Some(from)) = (&auth.admission, &from)
+        && peers.is_blocked(from.as_str())
+    {
+        tracing::debug!(
+            peer = from.as_str(),
+            status = StatusCode::FORBIDDEN.as_u16(),
+            "request refused: the provider is blocked in [admission] blocked_peers"
+        );
+        return crate::http::problem(StatusCode::FORBIDDEN, "blocked-provider");
+    }
+    // Until it authenticates, a request is limited by its source address
+    // only, never by its claim: at most so many bodies of one source
+    // read at once, held until authentication has answered (decision
+    // mimid-1wgh.365).
+    let _body = match (&auth.admission, request_source(request.extensions())) {
+        (Some(peers), Some(source)) => match peers.connections().read_body(source) {
+            Ok(slot) => Some(slot),
+            Err(refused) => {
+                tracing::debug!(
+                    source = %source,
+                    retry_after_s = refused.retry_after_s,
+                    status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                    "request refused before its body: its source has too many bodies being read"
+                );
+                return crate::http::too_many_requests(refused.retry_after_s);
+            }
+        },
+        _ => None,
+    };
+    let Some(from) = from else {
         return next.run(request).await;
     };
     // A peer in the penalty box presenting the certificate it last
     // authenticated with is refused before its body is read: presenting
     // the certificate proved its key, which a `From` claim cannot
-    // (decision mimid-1wgh.361).
+    // (decision mimid-1wgh.361). A violation closes the connection
+    // (decision mimid-1wgh.365).
     if let Some(peers) = &auth.admission
         && let Some(leaf) = request
             .extensions()
@@ -842,9 +889,15 @@ pub async fn check(
         crate::metrics::instruments()
             .admission_refusals
             .add(1, &[opentelemetry::KeyValue::new("queue", "peer")]);
+        if refused.violation
+            && let Some(connection) = request.extensions().get::<ConnectionHandle>()
+        {
+            peers.connections().close(connection);
+        }
         tracing::debug!(
             peer = from.as_str(),
             retry_after_s = refused.retry_after_s,
+            violation = refused.violation,
             "request refused before its body: the peer is in the penalty box"
         );
         return crate::http::too_many_requests(refused.retry_after_s);

@@ -202,6 +202,11 @@ pub fn router_with_admission(
 /// `From` claim's own queue, never a penalty. A request with no usable
 /// `From` goes to its handler, which refuses it `400`. The peer's place
 /// is held until the response is ready.
+///
+/// An authenticated request makes its connection the peer's; a peer with
+/// violations on record holding all the connections it may is refused
+/// `429` on another, and a violation of the penalty box closes the
+/// connection it came on (decision mimid-1wgh.365).
 async fn admit(
     State(peers): State<Arc<crate::admission::Peers>>,
     request: Request,
@@ -225,6 +230,30 @@ async fn admit(
         Source::Authenticated { .. } => "peer",
         Source::Claimed(_) => "claimed",
     };
+    // The connection is the authenticated peer's from now on; a peer with
+    // violations on record may hold only a few (decision mimid-1wgh.365).
+    let connection = request
+        .extensions()
+        .get::<crate::connections::ConnectionHandle>()
+        .cloned();
+    if let (Source::Authenticated { domain, .. }, Some(connection)) = (source, &connection)
+        && !peers
+            .connections()
+            .attach(connection, domain, peers.connection_cap(domain))
+    {
+        peers.note_refusal(domain);
+        peers.connections().close(connection);
+        crate::metrics::instruments().admission_refusals.add(
+            1,
+            &[opentelemetry::KeyValue::new("queue", "peer_connections")],
+        );
+        tracing::debug!(
+            peer = domain,
+            status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            "request refused and its connection closed: the peer holds all the connections its violations allow"
+        );
+        return too_many_requests(crate::admission::retry_after(peers.limits().retry_after_s));
+    }
     match peers.enter(source).await {
         Ok(place) => {
             let response = next.run(request).await;
@@ -235,11 +264,19 @@ async fn admit(
             crate::metrics::instruments()
                 .admission_refusals
                 .add(1, &[opentelemetry::KeyValue::new("queue", queue)]);
+            // A violation of the penalty box closes the connection it
+            // came on, once this answer is written.
+            if refused.violation
+                && let Some(connection) = &connection
+            {
+                peers.connections().close(connection);
+            }
             tracing::debug!(
                 queue,
                 retry_after_s = refused.retry_after_s,
+                violation = refused.violation,
                 status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
-                "request refused: the peer's queue is over its target"
+                "request refused: the peer's queue is over its target or the peer is in the penalty box"
             );
             too_many_requests(refused.retry_after_s)
         }
