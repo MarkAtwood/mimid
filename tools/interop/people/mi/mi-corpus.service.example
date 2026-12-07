@@ -1,0 +1,24 @@
+# Rebuild Mi's corpus: an example unit, not installed by anything; run
+# by mi-corpus.timer.example.
+#
+# Run it where the local sources are (Mark's machine: the spec texts and
+# the notes with their redaction review), then copy OUT/corpus to the
+# host Mi runs on, e.g. with an ExecStartPost rsync. On a host without
+# them, specs/ keeps its previous copy and notes/ is left out.
+#
+# /etc/mimid-mi/corpus.env (0600, outside any repository) sets
+# IETF_IMAP_PASSWORD, the address the IETF's anonymous IMAP login asks
+# for, and optionally GITHUB_TOKEN (otherwise `gh auth token`, otherwise
+# unauthenticated, 60 requests an hour).
+
+[Unit]
+Description=Rebuild Mi's corpus (mimid, drafts, WG GitHub, mimi and mls lists)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/mimid-mi/corpus.env
+ExecStart=/usr/bin/python3 -I /opt/mimid-people/mi/build_corpus.py /var/lib/mimid-mi \
+    --redactions /etc/mimid-mi/redactions.json
+Nice=10

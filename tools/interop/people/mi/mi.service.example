@@ -1,0 +1,37 @@
+# Mi, the mimid guide: an example unit, not installed by anything.
+#
+# Assumes the people's agent configs in /etc/mimid-agent/people (as
+# bots.py on dokr), mi's account made and invited to the cast's rooms,
+# this directory copied to /opt/mimid-people (with ../bots.py beside it),
+# a venv with boto3, and the corpus in /var/lib/mimid-mi/corpus
+# (build_corpus.py; see mi-corpus.service.example).
+#
+# AWS credentials: an EnvironmentFile kept outside any repository, mode
+# 0600, holding AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY (or
+# AWS_PROFILE with a credentials file the user can read).
+
+[Unit]
+Description=Mi, the mimid guide (Bedrock)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mimid-people
+Environment=AWS_REGION=us-west-2
+Environment=MI_MODEL_ID=us.anthropic.claude-sonnet-5-5
+EnvironmentFile=/etc/mimid-mi/aws.env
+ExecStart=/opt/mimid-people/venv/bin/python /opt/mimid-people/mi/mi.py \
+    --people-dir /etc/mimid-agent/people \
+    --corpus /var/lib/mimid-mi/corpus \
+    --state /var/lib/mimid-mi/mi-state
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mimid-mi/mi-state
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

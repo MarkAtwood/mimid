@@ -1,0 +1,13 @@
+# Daily rebuild of Mi's corpus: an example timer, not installed by
+# anything. Pairs with mi-corpus.service.example.
+
+[Unit]
+Description=Rebuild Mi's corpus daily
+
+[Timer]
+OnCalendar=*-*-* 05:30:00
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
