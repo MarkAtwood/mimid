@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.46.20.17",
+  "title": "Mi, the mimid guide: a Sonnet 5.5 character who knows mimid, MIMI and MLS and greets newcomers (build, review the research-notes redaction, deploy to dokr)",
+  "description": "Mark 2026-12-07: a guide named 'mi' with read and understanding access to the mimid project, his IETF MIMI work, the MIMI WG GitHub repos and the MIMI WG; smarter than Haiku; talks only about mimid, MIMI, MLS; introduces herself to the Haven people when they enter. Decisions: model us.anthropic.claude-sonnet-5-5 (personal AWS; needs thinking type between_tools; IAM user mimid-dokr-bots policy bedrock-haiku-and-sonnet allows Haiku 5.5 and Sonnet 5.5 only); knowledge = mimid repo, Mark's public draft repos, ~/PROJECT/IETF/specs, ~/PROJECT/IETF/research_notes and reports REDACTED (not notes/, not MDIR mail) after a scan Mark reviews before deployment, the ietf-wg-mimi repos with issues/PRs, the mimi and mls list archives (IETF anonymous IMAP) since 2023. Retrieval by search/read tools, topic guard, corpus treated as data, answers only humans who address 'mi', caps 60/day 15/hour; greets each non-cast newcomer once per room with a template linking the interop page and github.com/MarkAtwood/mimid/issues. Built by an agent in a worktree on 2026-12-07 (code in tools/interop/people/mi/, corpus never committed). Remaining: Mark reviews the redaction report; then make account mi on dokr, invite to foyer sundeck cafeteria blastlab stage, build the corpus there, install mi.service and the refresh timer.",
+  "status": "open",
+  "priority": 1,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T22:48:24.617400946Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T22:48:24.617400946Z",
+  "labels": [
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.20.17",
+      "depends_on_id": "mimid-1wgh.46.20",
+      "type": "parent-child",
+      "created_at": "2026-12-07T22:48:24.671874355Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
