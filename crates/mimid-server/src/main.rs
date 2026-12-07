@@ -271,6 +271,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&clock),
     )
     .with_batching(config.fanout_batch.batching())
+    .with_retry_policy(config.fanout_retry.policy())
     .spawn();
     // Asset fetches go to peers' asset hosts, so they trust the peer
     // roots too (bead mimid-9ebz).

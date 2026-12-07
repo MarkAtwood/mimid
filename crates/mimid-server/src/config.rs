@@ -44,6 +44,18 @@
 //! max_messages = 64
 //! max_bytes = 1048576     # at most 4194304, what a mimid peer takes
 //!
+//! # Optional: how fanout holds back from a peer that fails
+//! # (crate::hub::fanout's Recovery, decision mimid-1wgh.366): its
+//! # breaker opens after breaker_failures failures in a row, or once its
+//! # failures in a window of budget_window_ms pass budget_percent of its
+//! # requests (and budget_min_retries); then one row is sent as a probe
+//! # after the backoff. These are the defaults.
+//! [fanout_retry]
+//! breaker_failures = 3
+//! budget_percent = 10
+//! budget_min_retries = 10
+//! budget_window_ms = 60000
+//!
 //! # Optional: when the hub refuses work 429 (crate::admission, decision
 //! # mimid-1wgh.361): a queue whose requests have all waited over
 //! # target_ms for interval_ms refuses until it has drained. These are
@@ -327,6 +339,55 @@ pub struct Config {
     /// own users.
     #[serde(default)]
     pub fanout_batch: FanoutBatch,
+    /// How fanout holds back from a peer that fails (bead
+    /// mimid-1wgh.6.91; decision mimid-1wgh.366). Defaults to
+    /// [`crate::hub::fanout::RetryPolicy::default`].
+    #[serde(default)]
+    pub fanout_retry: FanoutRetry,
+}
+
+/// The `[fanout_retry]` table (`crate::hub::fanout`'s Recovery; decision
+/// mimid-1wgh.366). Each key may be left out for its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FanoutRetry {
+    /// Failures in a row that open a peer's breaker, at least 1
+    /// ([`crate::hub::fanout::DEFAULT_BREAKER_FAILURES`]).
+    pub breaker_failures: u32,
+    /// The share of a window's requests, in percent, that may fail
+    /// ([`crate::hub::fanout::DEFAULT_RETRY_BUDGET_PERCENT`]).
+    pub budget_percent: u32,
+    /// The failures a window allows whatever the share
+    /// ([`crate::hub::fanout::DEFAULT_RETRY_BUDGET_MIN_RETRIES`]).
+    pub budget_min_retries: u32,
+    /// The budget window in milliseconds, at least 1
+    /// ([`crate::hub::fanout::DEFAULT_RETRY_BUDGET_WINDOW_MS`]).
+    pub budget_window_ms: u64,
+}
+
+impl Default for FanoutRetry {
+    fn default() -> Self {
+        let policy = crate::hub::fanout::RetryPolicy::default();
+        Self {
+            breaker_failures: policy.breaker_failures,
+            budget_percent: policy.budget_percent,
+            budget_min_retries: policy.budget_min_retries,
+            budget_window_ms: policy.budget_window_ms,
+        }
+    }
+}
+
+impl FanoutRetry {
+    /// The setting for [`crate::hub::fanout::Fanout::with_retry_policy`].
+    #[must_use]
+    pub fn policy(&self) -> crate::hub::fanout::RetryPolicy {
+        crate::hub::fanout::RetryPolicy {
+            breaker_failures: self.breaker_failures,
+            budget_percent: self.budget_percent,
+            budget_min_retries: self.budget_min_retries,
+            budget_window_ms: self.budget_window_ms,
+        }
+    }
 }
 
 /// The `[fanout_batch]` table (`crate::hub::fanout`'s Batches; decision
@@ -668,7 +729,9 @@ impl Config {
     /// [`ConfigError::FanoutOutboxWarnPercent`] for a `warn_percent`
     /// outside 1 to 100, and [`ConfigError::FanoutBatchForUnknownPeer`]
     /// or [`ConfigError::FanoutBatchLimit`] for a `[fanout_batch]` that
-    /// names a domain not in `peers` or a limit out of range.
+    /// names a domain not in `peers` or a limit out of range, and
+    /// [`ConfigError::FanoutRetryZero`] for a `[fanout_retry]`
+    /// `breaker_failures` or `budget_window_ms` of 0.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text)?;
         if config.blob_lifetime_secs < crate::store::MIN_BLOB_LIFETIME_SECS {
@@ -762,6 +825,12 @@ impl Config {
         if !(1..=crate::http::MAX_BODY_LEN as u64).contains(&config.fanout_batch.max_bytes) {
             return Err(ConfigError::FanoutBatchLimit("max_bytes"));
         }
+        if config.fanout_retry.breaker_failures == 0 {
+            return Err(ConfigError::FanoutRetryZero("breaker_failures"));
+        }
+        if config.fanout_retry.budget_window_ms == 0 {
+            return Err(ConfigError::FanoutRetryZero("budget_window_ms"));
+        }
         // A typo here would mean "present no client certificate to that
         // peer", which is silent and looks exactly like the peer being
         // down — the failure bead mimid-75nk.14 is about. So it is a
@@ -831,6 +900,10 @@ pub enum ConfigError {
         max = crate::http::MAX_BODY_LEN
     )]
     FanoutBatchLimit(&'static str),
+    /// A `[fanout_retry]` value that must be at least 1 is 0:
+    /// `breaker_failures` or `budget_window_ms`.
+    #[error("fanout_retry.{0} must be at least 1")]
+    FanoutRetryZero(&'static str),
     /// `[peer_tls.peers]` names a domain that is not in `peers`.
     #[error("peer_tls.peers names {0}, which is not a configured peer")]
     PeerTlsForUnknownPeer(Domain),
@@ -1031,6 +1104,7 @@ mod tests {
             fanout_outbox: FanoutOutbox::default(),
             admission: Admission::default(),
             fanout_batch: FanoutBatch::default(),
+            fanout_retry: FanoutRetry::default(),
         };
         assert_eq!(config, expected);
     }
@@ -1102,6 +1176,41 @@ mod tests {
         ));
         let bad = format!("{VALID}\n[wire_profiles]\n\"b.example\" = \"draft08\"\n");
         assert!(Config::parse(&bad).is_err());
+    }
+
+    /// Decision mimid-1wgh.366: `[fanout_retry]` defaults to the named
+    /// constants, takes each key alone, and refuses a breaker or a
+    /// budget window of 0.
+    #[test]
+    fn fanout_retry_defaults_overrides_and_zeros() {
+        let config = Config::parse(VALID).unwrap();
+        assert_eq!(
+            config.fanout_retry.policy(),
+            crate::hub::fanout::RetryPolicy {
+                breaker_failures: 3,
+                budget_percent: 10,
+                budget_min_retries: 10,
+                budget_window_ms: 60_000,
+            }
+        );
+        let config = Config::parse(&format!(
+            "{VALID}\n[fanout_retry]\nbreaker_failures = 5\nbudget_percent = 0\n"
+        ))
+        .unwrap();
+        let policy = config.fanout_retry.policy();
+        assert_eq!(policy.breaker_failures, 5);
+        assert_eq!(policy.budget_percent, 0);
+        assert_eq!(policy.budget_min_retries, 10);
+        for key in ["breaker_failures", "budget_window_ms"] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("{VALID}\n[fanout_retry]\n{key} = 0\n")),
+                    Err(ConfigError::FanoutRetryZero(k)) if k == key
+                ),
+                "{key}"
+            );
+        }
+        assert!(Config::parse(&format!("{VALID}\n[fanout_retry]\nbreaker = 1\n")).is_err());
     }
 
     /// Decision mimid-1wgh.363: no peer gets batches unless named, a

@@ -56,8 +56,9 @@
 //! one per request, and the drop-on-`4xx` rule applies to each. Any other
 //! failure backs off as for one row, and the batch is pinned: the next
 //! attempt sends the same rows, so the retry is the same request, byte
-//! for byte, as §5.5's deduplication expects (decision mimid-1wgh.363;
-//! INVENTED, NOT FROM SPEC).
+//! for byte, as §5.5's deduplication expects, unless the peer's window
+//! has shrunk below it or its breaker opened (see Recovery; decision
+//! mimid-1wgh.363; INVENTED, NOT FROM SPEC).
 //!
 //! Which destinations take batches is configured ([`Batching`]): the
 //! hub's own domain, delivered in process, always does; a peer only when
@@ -65,8 +66,51 @@
 //! body and answers `201` would lose the rest without a sign (Haven's
 //! `mimihubd` does). Every other peer gets one row per request, exactly
 //! as before. The limits are looked up per destination at each attempt
-//! ([`Fanout::with_batching`]), which is where a slow start after
-//! recovery (bead mimid-1wgh.6.91) can bound them.
+//! ([`Fanout::with_batching`]), cut to the peer's window (see Recovery).
+//!
+//! # Recovery
+//!
+//! A peer that fails is held back from, so that it is not sent a request
+//! per room each round while it is down, nor its whole backlog at full
+//! speed the moment it comes back (bead mimid-1wgh.6.91; decision
+//! mimid-1wgh.366; INVENTED, NOT FROM SPEC: §5.5 says only that the hub
+//! SHOULD retry). Each peer has, in memory ([`RetryPolicy`],
+//! `[fanout_retry]`):
+//!
+//! - A circuit breaker. It opens when [`RetryPolicy::breaker_failures`]
+//!   requests in a row have failed for now (network, `5xx`, `408`,
+//!   `429`), or when a failure takes the peer past its retry budget.
+//!   While it is open nothing is sent to the peer, from any room, for
+//!   the backoff of its failures in a row (the delay a row with that
+//!   many attempts would wait, `Retry-After` included). The first
+//!   attempt after that is a probe: one row, the head of whichever queue
+//!   is due first, alone in one request, never a batch. If the peer
+//!   answers (a `201`, or a refusal for good) the breaker closes and the
+//!   peer's other queues go on; if the probe fails, the breaker opens
+//!   again for the next, longer backoff. Each row keeps its own backoff
+//!   too, so a row is sent at the later of the two.
+//! - A window: the most rows one request to a peer named in
+//!   [`Batching::peers`] may carry, within [`BatchLimits::max_messages`].
+//!   It starts at the limit, halves (to at least one) on each failure,
+//!   `429` included, drops to one when the breaker opens, and doubles
+//!   on each `201` up to the limit: after an outage a peer gets 1, 2, 4,
+//!   ... rows a request, not its backlog at once. A batch pinned for
+//!   its retry is cut to the window, so a retry of a batch larger than
+//!   half the window carries only its first rows. A peer that
+//!   takes one row a request is paced by its breaker only.
+//! - A retry budget: within each window of
+//!   [`RetryPolicy::budget_window_ms`], the requests sent to the peer
+//!   (first attempts, retries and probes alike; a batch is one) and the
+//!   ones that failed for now, each of which is a retry to come, are
+//!   counted. A failure that takes the failures past
+//!   [`RetryPolicy::budget_percent`] of the requests, or past
+//!   [`RetryPolicy::budget_min_retries`] if that is more, opens the
+//!   breaker, so a peer failing part of its requests is not sent a
+//!   retry for each on top of its traffic. Rows held during an outage
+//!   and delivered after it are not failures, so they spend none of it.
+//!
+//! The hub's own domain, delivered in process, has none of the three: a
+//! failure there is the database's, and the outbox's backoff serves.
 //!
 //! # Near full
 //!
@@ -83,6 +127,23 @@
 //!
 //! # Limitations
 //!
+//! - The breakers, windows and budgets are kept in memory: after a
+//!   restart each peer starts closed, at its full batch limit, with a
+//!   fresh budget, so a peer that came back while the hub was down is
+//!   sent full batches at once, and one still down is sent up to
+//!   `breaker_failures` requests before its breaker opens again.
+//! - The budget's window is fixed, not sliding: failures just before a
+//!   window ends and just after it starts are counted apart, so up to
+//!   twice the budget can fail within one window's length.
+//! - A probe is the head of whichever of the peer's queues is due first;
+//!   a room whose head the peer keeps failing on can be that probe each
+//!   time it is due, and pause the peer's other rooms for a backoff each
+//!   time.
+//! - A pinned batch cut to the window is a different body from the
+//!   request that failed, with the same first rows, so a follower that
+//!   deduplicates by the whole body only would process them twice. A
+//!   batching peer must deduplicate per FanoutMessage, as for the pin
+//!   after a restart.
 //! - Delivery is at least once. A crash or store failure between a
 //!   follower's `201` and the row's removal sends the row again, so
 //!   followers must deduplicate, as §5.5 requires of them.
@@ -172,6 +233,56 @@ pub const DEFAULT_BATCH_MAX_MESSAGES: usize = 64;
 /// (decision mimid-1wgh.363). INVENTED, NOT FROM SPEC.
 pub const DEFAULT_BATCH_MAX_BYTES: u64 = 1 << 20;
 
+/// How many requests to one destination in a row may fail for now
+/// before its breaker opens (see the module's Recovery section).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.366): enough that one
+/// lost connection or one `503` during a peer's restart does not pause
+/// it, few enough that a dead peer with many rooms is not sent one
+/// request per room each round.
+pub const DEFAULT_BREAKER_FAILURES: u32 = 3;
+
+/// The share of a destination's requests in a budget window, in
+/// percent, that may fail for now and be retried before a further
+/// failure opens its breaker (see the module's Recovery section).
+/// INVENTED, NOT FROM SPEC (decision mimid-1wgh.366): about 10%, as
+/// bead mimid-1wgh.6.91 asks.
+pub const DEFAULT_RETRY_BUDGET_PERCENT: u32 = 10;
+
+/// The failures a destination may have in a budget window whatever its
+/// traffic, so a quiet destination can still retry. INVENTED, NOT FROM
+/// SPEC (decision mimid-1wgh.366).
+pub const DEFAULT_RETRY_BUDGET_MIN_RETRIES: u32 = 10;
+
+/// The length of a retry budget window, in milliseconds. INVENTED, NOT
+/// FROM SPEC (decision mimid-1wgh.366).
+pub const DEFAULT_RETRY_BUDGET_WINDOW_MS: u64 = 60_000;
+
+/// How fanout holds back from a destination that fails (see the
+/// module's Recovery section; the `[fanout_retry]` table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Failures in a row that open a destination's breaker, at least 1.
+    pub breaker_failures: u32,
+    /// The share of a window's requests, in percent, that may fail
+    /// before a further failure opens the breaker.
+    pub budget_percent: u32,
+    /// The failures allowed in a window whatever the share.
+    pub budget_min_retries: u32,
+    /// The budget window, in milliseconds, at least 1.
+    pub budget_window_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            breaker_failures: DEFAULT_BREAKER_FAILURES,
+            budget_percent: DEFAULT_RETRY_BUDGET_PERCENT,
+            budget_min_retries: DEFAULT_RETRY_BUDGET_MIN_RETRIES,
+            budget_window_ms: DEFAULT_RETRY_BUDGET_WINDOW_MS,
+        }
+    }
+}
+
 /// How much one `/notify` to a destination carries (see the module's
 /// Batches section).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +366,98 @@ struct Shared<L> {
     pins: Mutex<BTreeMap<(String, Domain), Pin>>,
     /// Peers already logged as refusing a batch.
     batch_refused: Mutex<BTreeSet<Domain>>,
+    retry: RetryPolicy,
+    /// Each peer's breaker, slow start and retry budget (see the
+    /// module's Recovery section). The hub's own domain has none.
+    health: Mutex<BTreeMap<Domain, Health>>,
+}
+
+/// A peer's breaker, batch window and retry budget, in memory.
+#[derive(Debug, Clone)]
+struct Health {
+    /// Requests failed for now in a row, since the peer last answered.
+    failures: u32,
+    breaker: Breaker,
+    /// The most rows a request may carry (slow start); `usize::MAX` for
+    /// the configured limit.
+    window: usize,
+    budget: Budget,
+}
+
+impl Default for Health {
+    fn default() -> Self {
+        Self {
+            failures: 0,
+            breaker: Breaker::Closed,
+            window: usize::MAX,
+            budget: Budget::default(),
+        }
+    }
+}
+
+/// A destination's circuit breaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Breaker {
+    /// Requests go as the queues and their backoffs allow.
+    Closed,
+    /// Nothing is sent before `until`; the first attempt after it is
+    /// the probe.
+    Open { until: u64 },
+    /// The probe is due or in flight: one row, one request.
+    Probing,
+}
+
+/// A destination's requests and failures in the current budget window.
+#[derive(Debug, Clone, Copy, Default)]
+struct Budget {
+    start: u64,
+    requests: u64,
+    failures: u64,
+}
+
+impl Budget {
+    /// Starts a new window if `now` is past the current one (or before
+    /// it: the clock went back).
+    fn roll(&mut self, now: u64, window_ms: u64) {
+        if now < self.start || now >= self.start.saturating_add(window_ms) {
+            *self = Self {
+                start: now,
+                requests: 0,
+                failures: 0,
+            };
+        }
+    }
+
+    /// Whether the window's failures are past what `policy` allows for
+    /// its requests.
+    fn spent(&self, policy: RetryPolicy) -> bool {
+        let share = self
+            .requests
+            .saturating_mul(u64::from(policy.budget_percent))
+            / 100;
+        self.failures > share.max(u64::from(policy.budget_min_retries))
+    }
+}
+
+/// Why a destination's breaker opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opened {
+    /// `breaker_failures` requests in a row failed.
+    Failures,
+    /// The window's failures went past the retry budget.
+    Budget,
+    /// The probe failed.
+    Probe,
+}
+
+impl Opened {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Failures => "failures",
+            Self::Budget => "budget",
+            Self::Probe => "probe",
+        }
+    }
 }
 
 /// A batch that failed and is to be sent again as it was: its head row
@@ -307,6 +510,8 @@ impl<L: LocalDelivery> Fanout<L> {
                 batching: Batching::default(),
                 pins: Mutex::default(),
                 batch_refused: Mutex::default(),
+                retry: RetryPolicy::default(),
+                health: Mutex::default(),
             }),
             parked: BTreeSet::new(),
             near_full: NearFullWatch::default(),
@@ -326,6 +531,20 @@ impl<L: LocalDelivery> Fanout<L> {
         Arc::get_mut(&mut self.shared)
             .expect("the shared state is not yet shared before spawn")
             .batching = batching;
+        self
+    }
+
+    /// Holds back from failing peers as `retry` says (see the module's
+    /// Recovery section); without it, [`RetryPolicy::default`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Fanout::with_batching`], which cannot happen.
+    #[must_use]
+    pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("the shared state is not yet shared before spawn")
+            .retry = retry;
         self
     }
 
@@ -354,6 +573,8 @@ impl<L: LocalDelivery> Fanout<L> {
                     next_due = Some(
                         next_due.map_or(row.next_attempt_at, |next| next.min(row.next_attempt_at)),
                     );
+                } else if let Some(until) = self.shared.held_until(&row.domain) {
+                    next_due = Some(next_due.map_or(until, |next| next.min(until)));
                 } else {
                     attempted = true;
                     self.shared.attempt(row).await?;
@@ -596,22 +817,146 @@ impl<L: LocalDelivery> Shared<L> {
                     return Err(error);
                 }
             } else {
+                // Each head is admitted as its turn comes: an attempt
+                // before it may have opened the destination's breaker.
+                let mut attempted = false;
                 for row in due {
-                    self.attempt(row).await?;
+                    if let Some(until) = self.held_until(domain) {
+                        next_due = Some(next_due.map_or(until, |next| next.min(until)));
+                    } else {
+                        attempted = true;
+                        self.attempt(row).await?;
+                    }
+                }
+                if !attempted {
+                    return Ok(next_due);
                 }
             }
         }
     }
 
+    /// Whether `domain` takes batches at all: the hub's own domain and
+    /// the peers named in [`Batching::peers`].
+    fn batches(&self, domain: &Domain) -> bool {
+        *domain == self.own_domain || self.batching.peers.contains(domain)
+    }
+
     /// The limits of one request to `domain` (see the module's Batches
-    /// section): the configured ones for the hub's own domain and the
-    /// peers that take batches, one row for any other.
+    /// section): the configured ones for the hub's own domain, the
+    /// configured ones cut to the peer's window for the peers that take
+    /// batches (see the module's Recovery section), and one row for any
+    /// other.
     fn batch_limits(&self, domain: &Domain) -> BatchLimits {
-        if *domain == self.own_domain || self.batching.peers.contains(domain) {
-            self.batching.limits
-        } else {
-            BatchLimits::ONE
+        if !self.batches(domain) {
+            return BatchLimits::ONE;
         }
+        let mut limits = self.batching.limits;
+        if *domain != self.own_domain
+            && let Some(health) = lock(&self.health).get(domain)
+        {
+            limits.max_messages = limits.max_messages.min(health.window);
+        }
+        limits
+    }
+
+    /// When a head due now for `domain` may be attempted: `None` now,
+    /// or the time its breaker opens until. A breaker whose time is up
+    /// becomes [`Breaker::Probing`], so the attempt this admits is the
+    /// probe. The hub's own domain is never held.
+    fn held_until(&self, domain: &Domain) -> Option<u64> {
+        if *domain == self.own_domain {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        let mut health = lock(&self.health);
+        let health = health.get_mut(domain)?;
+        match health.breaker {
+            Breaker::Open { until } if now < until => Some(until),
+            Breaker::Open { .. } => {
+                health.breaker = Breaker::Probing;
+                None
+            }
+            Breaker::Closed | Breaker::Probing => None,
+        }
+    }
+
+    /// Whether `domain`'s next request is its breaker's probe.
+    fn probing(&self, domain: &Domain) -> bool {
+        lock(&self.health)
+            .get(domain)
+            .is_some_and(|health| health.breaker == Breaker::Probing)
+    }
+
+    /// Counts a request to the peer `domain` in its retry budget.
+    fn count_request(&self, domain: &Domain) {
+        if *domain == self.own_domain {
+            return;
+        }
+        let now = self.clock.now_ms();
+        let mut health = lock(&self.health);
+        let budget = &mut health.entry(domain.clone()).or_default().budget;
+        budget.roll(now, self.retry.budget_window_ms);
+        budget.requests = budget.requests.saturating_add(1);
+    }
+
+    /// The peer `domain` answered, accepting the request if `accepted`
+    /// or refusing it for good: its breaker closes, and an acceptance
+    /// doubles its window, up to the configured limit.
+    fn answered(&self, domain: &Domain, accepted: bool) {
+        if *domain == self.own_domain {
+            return;
+        }
+        let limit = self.batching.limits.max_messages;
+        let mut health = lock(&self.health);
+        let health = health.entry(domain.clone()).or_default();
+        let was = health.breaker;
+        health.failures = 0;
+        health.breaker = Breaker::Closed;
+        if accepted {
+            health.window = health.window.min(limit).saturating_mul(2).min(limit);
+        }
+        if was != Breaker::Closed {
+            tracing::info!(
+                name: "fanout_destination_resumed",
+                %domain,
+                window = health.window.min(limit),
+                "fanout destination answered its probe; delivery to it resumes"
+            );
+        }
+    }
+
+    /// A request to the peer `domain` failed for now, with the peer's
+    /// `retry_after_ms` if it gave one: its window halves, and its
+    /// breaker opens if the failure was the probe's, was the
+    /// `breaker_failures`th in a row, or takes the window past the retry
+    /// budget. Returns the delay the breaker opened for, if it did.
+    fn failed(&self, domain: &Domain, retry_after_ms: Option<u64>) -> Option<(Opened, u64)> {
+        if *domain == self.own_domain {
+            return None;
+        }
+        let now = self.clock.now_ms();
+        let limit = self.batching.limits.max_messages;
+        let mut health = lock(&self.health);
+        let health = health.entry(domain.clone()).or_default();
+        health.failures = health.failures.saturating_add(1);
+        health.window = (health.window.min(limit) / 2).max(1);
+        health.budget.roll(now, self.retry.budget_window_ms);
+        health.budget.failures = health.budget.failures.saturating_add(1);
+        let opened = if health.breaker == Breaker::Probing {
+            Opened::Probe
+        } else if health.failures >= self.retry.breaker_failures {
+            Opened::Failures
+        } else if health.budget.spent(self.retry) {
+            Opened::Budget
+        } else {
+            return None;
+        };
+        let delay = retry_delay_ms(u64::from(health.failures), retry_after_ms);
+        health.breaker = Breaker::Open {
+            until: now.saturating_add(delay),
+        };
+        health.window = 1;
+        Some((opened, delay))
     }
 
     /// Attempts the queue whose head is `head`: its head alone or the
@@ -651,10 +996,11 @@ impl<L: LocalDelivery> Shared<L> {
     }
 
     /// The rows to send for the queue whose head is `head`: the batch
-    /// pinned for it after a failure, or as many rows from it as the
-    /// destination's limits take whose sequences follow on one from
-    /// another; `head` alone for a destination that takes no batch, or
-    /// a head with no sequence.
+    /// pinned for it after a failure, cut to the destination's window,
+    /// or as many rows from it as the destination's limits take whose
+    /// sequences follow on one from another; `head` alone for the
+    /// breaker's probe, a destination that takes no batch, or a head
+    /// with no sequence.
     async fn batch(&self, head: OutboxRow) -> Result<Vec<OutboxRow>, FanoutError> {
         let limits = self.batch_limits(&head.domain);
         let key = (head.room_id.clone(), head.domain.clone());
@@ -662,7 +1008,14 @@ impl<L: LocalDelivery> Shared<L> {
             .get(&key)
             .filter(|pin| pin.head == head.id)
             .map(|pin| pin.rows);
-        let max_rows = pinned.unwrap_or(limits.max_messages);
+        // The probe is one row; a pinned batch is cut to the window,
+        // which a failure has halved since it was sent (decision
+        // mimid-1wgh.366).
+        let max_rows = if self.probing(&head.domain) {
+            1
+        } else {
+            pinned.map_or(limits.max_messages, |rows| rows.min(limits.max_messages))
+        };
         if max_rows <= 1 || head.fanout_seq == 0 {
             return Ok(vec![head]);
         }
@@ -706,6 +1059,7 @@ impl<L: LocalDelivery> Shared<L> {
             .flat_map(|row| row.body.iter().copied())
             .collect();
         let (room_id, domain) = (&head.room_id, &head.domain);
+        self.count_request(domain);
         let result: Result<(), Failure> = if *domain == self.own_domain {
             self.local
                 .deliver(room_id, &body, sequences)
@@ -733,11 +1087,13 @@ impl<L: LocalDelivery> Shared<L> {
                 let ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
                 self.store.mark_all_delivered(&ids).await?;
                 lock(&self.pins).remove(&key);
+                self.answered(domain, true);
                 tracing::debug!(%room_id, %domain, id = head.id, rows = rows.len(), "fanout delivered");
                 Ok(Outcome::Delivered)
             }
             Err((error, _, true)) if rows.len() > 1 => {
                 lock(&self.pins).remove(&key);
+                self.answered(domain, false);
                 if lock(&self.batch_refused).insert(domain.clone()) {
                     let error: &(dyn Error + 'static) = &*error;
                     let rejection = RejectionFields::of(error);
@@ -759,6 +1115,7 @@ impl<L: LocalDelivery> Shared<L> {
             Err((error, _, true)) => {
                 self.store.drop_refused(head.id).await?;
                 lock(&self.pins).remove(&key);
+                self.answered(domain, false);
                 let error: &(dyn Error + 'static) = &*error;
                 let rejection = RejectionFields::of(error);
                 crate::metrics::instruments().fanout_dropped.add(
@@ -797,17 +1154,25 @@ impl<L: LocalDelivery> Shared<L> {
             Err((error, retry_after, false)) => {
                 let now = self.clock.now_ms();
                 let attempts = head.attempts.saturating_add(1);
-                let delay = retry_delay_ms(
-                    attempts,
-                    retry_after.map(|guidance| retry_after_ms(guidance, now)),
-                );
+                let retry_after = retry_after.map(|guidance| retry_after_ms(guidance, now));
+                let delay = retry_delay_ms(attempts, retry_after);
                 self.store
                     .record_attempt(head.id, now.saturating_add(delay))
                     .await?;
+                if let Some((opened, paused_ms)) = self.failed(domain, retry_after) {
+                    tracing::warn!(
+                        name: "fanout_destination_paused",
+                        %domain,
+                        reason = opened.as_str(),
+                        retry_in_ms = paused_ms,
+                        "fanout destination keeps failing; nothing is sent to it until \
+                         then, and then one row as a probe"
+                    );
+                }
                 // A single row too, where batches are sent: its retry is
                 // that row alone, even if rows that could join it arrive
                 // meanwhile.
-                if self.batch_limits(domain).max_messages > 1 {
+                if self.batches(domain) {
                     lock(&self.pins).insert(
                         key,
                         Pin {
@@ -1054,6 +1419,42 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+
+    /// Decision mimid-1wgh.366: the failures allowed are the larger of
+    /// `budget_percent` of the window's requests (rounded down) and the
+    /// floor; a new window starts empty, and so does a clock gone back.
+    #[test]
+    fn the_retry_budget_is_a_share_of_requests_with_a_floor_per_window() {
+        let policy = RetryPolicy {
+            budget_min_retries: 2,
+            ..RetryPolicy::default()
+        };
+        let mut budget = Budget {
+            start: 1_000,
+            ..Budget::default()
+        };
+        budget.requests = 39;
+        budget.failures = 4;
+        assert!(budget.spent(policy), "4 > max(2, 3.9 rounded down)");
+        budget.requests = 40;
+        assert!(!budget.spent(policy), "4 <= 4");
+        budget.requests = 0;
+        budget.failures = 2;
+        assert!(!budget.spent(policy), "the floor");
+        budget.failures = 3;
+        assert!(budget.spent(policy));
+        budget.roll(60_999, 60_000);
+        assert_eq!((budget.requests, budget.failures), (0, 3), "same window");
+        budget.roll(61_000, 60_000);
+        assert_eq!((budget.start, budget.failures), (61_000, 0), "next window");
+        budget.failures = 5;
+        budget.roll(60_000, 60_000);
+        assert_eq!(
+            (budget.start, budget.failures),
+            (60_000, 0),
+            "clock went back"
+        );
+    }
 
     #[test]
     fn the_ceiling_doubles_from_one_second_up_to_five_minutes() {

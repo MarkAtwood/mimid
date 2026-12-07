@@ -382,7 +382,25 @@ max_messages = 64       # the default
 max_bytes = 1048576     # the default, 1 MiB; at most 4194304
 ```
 
-A request that fails for now is retried as it was, the same messages. A request the peer refuses outright is sent again at once, one message per request, so that only the message it refuses is dropped; the first such refusal from each peer is logged as `fanout_batch_refused` (WARN), and is a sign that the peer does not take batches and should be removed from `peers`. The batch's sequence numbers go in the `mimi-fanout-sequence` header as the first with a `last` parameter, for example `41;last=48`; only consecutive sequences share a request.
+A request that fails for now is retried as it was, the same messages, unless the peer's window has shrunk below it (see [Fanout to a peer that fails](#fanout-to-a-peer-that-fails)). A request the peer refuses outright is sent again at once, one message per request, so that only the message it refuses is dropped; the first such refusal from each peer is logged as `fanout_batch_refused` (WARN), and is a sign that the peer does not take batches and should be removed from `peers`. The batch's sequence numbers go in the `mimi-fanout-sequence` header as the first with a `last` parameter, for example `41;last=48`; only consecutive sequences share a request.
+
+### Fanout to a peer that fails
+
+As hub, `mimid` holds back from a peer that keeps failing, so that a peer that is down is not sent a request for every room each round, and a peer that has just come back is not handed its whole backlog at once (decision mimid-1wgh.366). Each peer has:
+
+- **A breaker.** After `breaker_failures` requests in a row fail for now (no answer, `5xx`, `408` or `429`), nothing more is sent to that peer, from any room, for the backoff its failures have earned (two to four seconds after the third failure, doubling with each further one up to five minutes, or the peer's `Retry-After` if longer). The breaker opening is logged as `fanout_destination_paused` (WARN) with the `domain`, `reason` (`failures`, `budget` or `probe`) and `retry_in_ms`. Then a single message is sent as a probe, alone in its request. If the peer answers, the breaker closes, `fanout_destination_resumed` (INFO) is logged, and the peer's other rooms go on; if not, the breaker opens again for a longer backoff.
+- **A batch window**, for a peer named in `[fanout_batch] peers`. Each failure halves the most messages a request to it may carry, and the breaker opening sets it to one; each success doubles it, up to `max_messages`. After an outage the peer gets 1, 2, 4, 8, ... messages a request until it is back to the limit. A request that failed is retried with no more messages than the window allows, so its retry may be the first part of it only.
+- **A retry budget.** Each request that fails for now is a retry to come. In each window of `budget_window_ms`, a peer may have failures up to `budget_percent` of the requests sent to it, or `budget_min_retries` if that is more; the failure past that opens the breaker, as above, with `reason="budget"`. A peer that fails one request in three is so paused, though its failures never come three in a row.
+
+The hub's own users are not held back: their delivery is inside the process. All of this is kept in memory: after a restart every peer starts afresh, at its full batch size.
+
+```toml
+[fanout_retry]
+breaker_failures = 3        # the default; at least 1
+budget_percent = 10         # the default
+budget_min_retries = 10     # the default
+budget_window_ms = 60000    # the default; at least 1
+```
 
 ### Admission: when the server answers 429
 
