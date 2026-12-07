@@ -28,7 +28,7 @@ use mimid_agent_store::record::{
     CatalogueDetails, DetailsRecord, DetailsSource, RoomFacts, RoomStatus, SightingKind,
 };
 use mimid_agent_store::service::SYSTEM_CHAT_CREATE_HELP;
-use mimid_agent_store::service::catalogue::LOOKUP_WARNING;
+use mimid_agent_store::service::catalogue::{JOIN_SEEN, LOOKUP_WARNING};
 use mimid_live::OpKind;
 
 /// A room no hub serves, whose details bob's catalogue is given by hand,
@@ -335,8 +335,7 @@ async fn the_catalogue_in_the_system_chat_across_two_providers() {
     assert_eq!(
         said,
         [format!(
-            "joining {}: its members, its hub and your provider now see that you joined; the \
-             room follows at the next sync",
+            "joining {}: {JOIN_SEEN}; the room follows at the next sync",
             open.uri
         )]
     );

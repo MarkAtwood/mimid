@@ -1203,8 +1203,8 @@ impl Session {
         match store.join_catalogue_room(uri).await {
             Ok(room) => {
                 self.server_notice(&format!(
-                    "mimid: joining {room}: its members, its hub and your provider now see \
-                     that you joined; {target} follows once the room arrives"
+                    "mimid: joining {room}: {}; {target} follows once the room arrives",
+                    mimid_agent_store::service::catalogue::JOIN_SEEN
                 ));
                 self.save().await;
             }
@@ -1215,7 +1215,10 @@ impl Session {
                         "473",
                         &[
                             target,
-                            &one_line(&format!("Cannot join channel (+i): {error}")),
+                            &one_line(&format!(
+                                "Cannot join channel (+i): {error}; {}",
+                                mimid_agent_store::service::catalogue::JOIN_REFUSED
+                            )),
                         ],
                     );
                 } else {
