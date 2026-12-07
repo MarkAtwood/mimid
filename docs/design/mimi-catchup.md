@@ -139,10 +139,15 @@ The component is added per request and not to the standing list,
 because RFC 9421 §2.5 makes a covered field that is absent an error and
 every other endpoint's request has no sequence.
 
-One value per request is enough, which §5.5's "concatenated
-FanoutMessages" hides: the hub writes one outbox row per (event,
-destination) and sends one row per request, so a `/notify` carries one
-fanout.
+The hub writes one outbox row per (event, destination). Sent one row per
+request, a `/notify` carries one fanout and one value is enough. Sent as
+a batch, §5.5's "concatenated FanoutMessages" (bead mimid-1wgh.6.84), a
+request carries several, and the header names them as the first with a
+`last` parameter, `41;last=48`; only consecutive sequences share a
+request, so a hole is still a request boundary and still reads as a
+gap. A receiver that does not know `last` reads the first, as for any
+parameter it ignores (decision mimid-1wgh.363; INVENTED, and not yet in
+draft-atwood-mimi-catchup).
 
 ## 5. The catch-up primitive
 

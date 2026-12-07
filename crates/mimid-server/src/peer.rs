@@ -58,6 +58,7 @@ use reqwest::{StatusCode, redirect};
 
 use crate::config::{BaseUrl, Domain};
 use crate::directory::DIRECTORY_PATH;
+use crate::fanout_sequence::Sequences;
 use crate::http::{MAX_BODY_LEN, PROTOCOL_CONTENT_TYPE};
 use crate::hub::Clock;
 use crate::hub::assets::{ASSET_TIMEOUT, MAX_ASSET_LEN};
@@ -86,9 +87,10 @@ pub const CATCH_UP_ENDPOINT: &str = "catchUp";
 /// carries it, so a proxy that strips or rewrites the sequence fails the
 /// signature rather than silently renumbering a room.
 ///
-/// Its value is an RFC 9651 Integer: [`PeerClient::notify`] writes it bare,
-/// and [`crate::fanout_sequence`] reads it with any parameters skipped
-/// (decision mimid-1wgh.37.104.16).
+/// Its value is an RFC 9651 Integer: [`PeerClient::notify`] writes it bare
+/// for one fanout, and with a `last` parameter for a batch (decision
+/// mimid-1wgh.363), and [`crate::fanout_sequence`] reads it with any
+/// other parameter skipped (decision mimid-1wgh.37.104.16).
 pub const FANOUT_SEQUENCE_HEADER: &str = "mimi-fanout-sequence";
 
 /// The longest directory document accepted, in bytes. INVENTED, NOT FROM
@@ -544,9 +546,11 @@ impl PeerClient {
 
     /// protocol-07 §5.5 `POST /notify/{roomId}`: sends `body`, the
     /// concatenated FanoutMessages, for the room `room_id` to `domain`,
-    /// at the room's fanout `sequence` ([`FANOUT_SEQUENCE_HEADER`]; 0
-    /// sends no header). Only a `201` response counts as accepted; its
-    /// body is not read.
+    /// at the room's fanout `sequences` ([`FANOUT_SEQUENCE_HEADER`]: one
+    /// sequence as a bare Integer, several as `first;last=N`, decision
+    /// mimid-1wgh.363; [`Sequences::NONE`] sends no header). Only a
+    /// `201` response counts as accepted, for every FanoutMessage of the
+    /// body; its body is not read.
     ///
     /// # Errors
     ///
@@ -571,16 +575,16 @@ impl PeerClient {
         domain: &Domain,
         room_id: &str,
         body: Vec<u8>,
-        sequence: u64,
+        sequences: Sequences,
     ) -> Result<(), PeerError> {
         // The sequence goes BESIDE the message, not inside FanoutMessage
         // (decision mimid-1wgh.104): a structure other implementations
         // already parse stays unchanged, a proxy cannot strip the
         // sequence without its absence being visible, and the number
         // models the delivery rather than the content.
-        let extra = (sequence > 0)
-            .then(|| HeaderValue::from_str(&sequence.to_string()).ok())
-            .flatten()
+        let extra = sequences
+            .field_value()
+            .and_then(|value| HeaderValue::from_str(&value).ok())
             .map(|value| (FANOUT_SEQUENCE_HEADER, value));
         // protocol-07 §5.5; decision mimid-1wgh.5.15
         self.call_with(

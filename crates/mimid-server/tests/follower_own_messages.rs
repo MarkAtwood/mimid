@@ -46,6 +46,7 @@ use mimi_mls::Identity;
 use mimi_mls::member::Member;
 use mimi_mls::tls_codec::Deserialize;
 use mimi_protocol::{Frank, SubmitMessageResponse, SubmitResult, UpdateResult, UpdateRoomResponse};
+use mimid_server::fanout_sequence::Sequences;
 use mimid_server::follower::relay::Relay;
 use mimid_server::follower::{Follower, FollowerError};
 use mimid_server::hub::Hub;
@@ -438,9 +439,18 @@ async fn inner_message_dedup_is_per_room_on_both_paths() {
     let other = "mimi://a.example/r/two";
     let first = application_fanout(common_notify::T2, APPLICATION_1);
     let again = application_fanout(OTHER_TIME, APPLICATION_1);
-    p.follower.deliver(ROOM, &first, 0).await.unwrap();
-    p.follower.deliver(ROOM, &again, 0).await.unwrap();
-    p.follower.deliver(other, &again, 0).await.unwrap();
+    p.follower
+        .deliver(ROOM, &first, Sequences::NONE)
+        .await
+        .unwrap();
+    p.follower
+        .deliver(ROOM, &again, Sequences::NONE)
+        .await
+        .unwrap();
+    p.follower
+        .deliver(other, &again, Sequences::NONE)
+        .await
+        .unwrap();
     let rows: Vec<(String, Vec<u8>)> =
         sqlx::query_as("SELECT room_id, bytes FROM follower_event ORDER BY seq")
             .fetch_all(&p.db)

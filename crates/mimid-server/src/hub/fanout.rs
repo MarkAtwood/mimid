@@ -2,8 +2,9 @@
 //! to each destination provider, in order.
 //!
 //! Each (room, domain) pair is a FIFO queue. Only its head row is ever
-//! attempted. It is retried until accepted, unless the peer refuses it
-//! for good: a `4xx` other than `408` and `429` drops the row, so one
+//! attempted, alone or as the first of a batch (see Batches below). It
+//! is retried until accepted, unless the peer refuses it for good: a
+//! `4xx` other than `408` and `429` drops the row, so one
 //! message a peer will not take does not hold up every later Commit and
 //! Welcome of the room (decision mimid-1wgh.6.19, amended 2026-11-15 after
 //! Haven said it would refuse messages it cannot deliver). Network
@@ -39,6 +40,34 @@
 //!
 //! The outbox lives in SQLite, so delivery resumes after a restart.
 //!
+//! # Batches
+//!
+//! protocol-07 §5.5 lets the hub "include multiple concatenated
+//! FanoutMessage objects relevant to the same room" in one `/notify`, and
+//! answers the request with one status. A destination that takes them
+//! gets a queue's rows from its head, in queue order, as one request:
+//! at most [`BatchLimits::max_messages`] rows and
+//! [`BatchLimits::max_bytes`] octets of body (a head larger than that
+//! goes alone), and only rows whose fanout sequences are consecutive, so
+//! that the request's `mimi-fanout-sequence` can name them as `first;last=N`
+//! and a hole still shows the follower a gap ([`Sequences`]). A `201`
+//! deletes every row of the batch. A refusal for good says nothing about
+//! which message was refused, so the batch's rows are sent again at once,
+//! one per request, and the drop-on-`4xx` rule applies to each. Any other
+//! failure backs off as for one row, and the batch is pinned: the next
+//! attempt sends the same rows, so the retry is the same request, byte
+//! for byte, as §5.5's deduplication expects (decision mimid-1wgh.363;
+//! INVENTED, NOT FROM SPEC).
+//!
+//! Which destinations take batches is configured ([`Batching`]): the
+//! hub's own domain, delivered in process, always does; a peer only when
+//! named, because a peer that reads only the first FanoutMessage of a
+//! body and answers `201` would lose the rest without a sign (Haven's
+//! `mimihubd` does). Every other peer gets one row per request, exactly
+//! as before. The limits are looked up per destination at each attempt
+//! ([`Fanout::with_batching`]), which is where a slow start after
+//! recovery (bead mimid-1wgh.6.91) can bound them.
+//!
 //! # Near full
 //!
 //! Each time the dispatcher looks, it also reads each destination's
@@ -57,11 +86,19 @@
 //! - Delivery is at least once. A crash or store failure between a
 //!   follower's `201` and the row's removal sends the row again, so
 //!   followers must deduplicate, as §5.5 requires of them.
-//! - ponytail: one request per FanoutMessage body, and one at a time to
-//!   each destination; the ceiling is throughput to a busy peer, where
-//!   each request waits for the one before it. Upgrade path: concatenate
-//!   a room's queued FanoutMessages into one request, which §5.5 allows
-//!   (bead mimid-1wgh.6.84).
+//! - One request at a time to each destination, and a batch holds one
+//!   room's rows only; the ceiling is throughput to a busy peer across
+//!   many rooms, where each room's request waits for the one before it.
+//!   A peer not named in [`Batching::peers`] gets one row per request,
+//!   so for it the ceiling is one round trip per message.
+//! - A batch's pin is kept in memory: after a restart the first attempt
+//!   may send a longer batch than the one that failed, a different body
+//!   with the same first rows, which a follower that deduplicates by the
+//!   whole body only (§5.5's byte-exact rule) would process twice. mimid
+//!   deduplicates per FanoutMessage. A batching peer must too.
+//! - Only the first refusal of a batch by each peer is logged
+//!   (`fanout_batch_refused`), once per process; the rows sent singly
+//!   after it are logged as any row is.
 //! - The backoff's randomness is the MLS provider's, drawn through
 //!   [`crate::admission::retry_after`]; if it fails, the delay is half
 //!   the ceiling, the same for every destination that failed together.
@@ -92,7 +129,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use mimid_telemetry::refusals::Refusal;
@@ -101,6 +138,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::Clock;
 use crate::config::Domain;
+use crate::fanout_sequence::Sequences;
 use crate::peer::{PeerClient, PeerError, RejectionFields, RetryAfter};
 use crate::store::{OutboxDepth, OutboxLimits, OutboxRow, Store, StoreError};
 
@@ -124,6 +162,55 @@ pub const MAX_RETRY_AFTER_MS: u64 = 24 * 60 * 60 * 1_000;
 /// in milliseconds. INVENTED, NOT FROM SPEC.
 pub const STORE_RETRY_MS: u64 = 5_000;
 
+/// The most FanoutMessages one batched `/notify` carries by default
+/// (decision mimid-1wgh.363). INVENTED, NOT FROM SPEC: enough that a
+/// backlog of thousands goes in tens of requests.
+pub const DEFAULT_BATCH_MAX_MESSAGES: usize = 64;
+
+/// The most body octets of one batched `/notify` by default: 1 MiB, a
+/// quarter of what a mimid peer takes ([`crate::http::MAX_BODY_LEN`])
+/// (decision mimid-1wgh.363). INVENTED, NOT FROM SPEC.
+pub const DEFAULT_BATCH_MAX_BYTES: u64 = 1 << 20;
+
+/// How much one `/notify` to a destination carries (see the module's
+/// Batches section).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLimits {
+    /// The most FanoutMessages, at least 1; 1 is no batching.
+    pub max_messages: usize,
+    /// The most body octets, which a single row may exceed.
+    pub max_bytes: u64,
+}
+
+impl BatchLimits {
+    /// One FanoutMessage per request: no batching.
+    pub const ONE: Self = Self {
+        max_messages: 1,
+        max_bytes: 0,
+    };
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self {
+            max_messages: DEFAULT_BATCH_MAX_MESSAGES,
+            max_bytes: DEFAULT_BATCH_MAX_BYTES,
+        }
+    }
+}
+
+/// Which destinations take batches, and how large (decision
+/// mimid-1wgh.363; the `[fanout_batch]` table).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Batching {
+    /// The limits for the hub's own domain and for each peer in
+    /// [`Batching::peers`].
+    pub limits: BatchLimits,
+    /// The peers whose `/notify` takes several FanoutMessages. Every
+    /// other peer gets one per request.
+    pub peers: BTreeSet<Domain>,
+}
+
 /// Delivers fanout to the hub's own provider: the follower side of the same
 /// server (decision mimid-1wgh.6.17).
 pub trait LocalDelivery: Send + Sync + 'static {
@@ -132,14 +219,17 @@ pub trait LocalDelivery: Send + Sync + 'static {
 
     /// Accepts `body`, the concatenated FanoutMessages of a `/notify`
     /// request (protocol-07 §5.5), for the room `room_id`, at the room's
-    /// `fanout_seq` (docs/design/mimi-catchup.md §4; 0 when the fanout
-    /// has none). Returning `Ok` has the meaning of a `201` response.
-    /// The same body may be delivered more than once.
+    /// fanout `sequences` (docs/design/mimi-catchup.md §4): one per
+    /// FanoutMessage, first to last, or [`Sequences::NONE`] when the
+    /// fanout has none. Returning `Ok` has the meaning of a `201`
+    /// response, for every FanoutMessage of the body. The same
+    /// FanoutMessage may be delivered more than once, alone or in
+    /// another body.
     fn deliver(
         &self,
         room_id: &str,
         body: &[u8],
-        fanout_seq: u64,
+        sequences: Sequences,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 }
 
@@ -159,6 +249,33 @@ struct Shared<L> {
     peers: PeerClient,
     local: L,
     clock: Arc<dyn Clock>,
+    batching: Batching,
+    /// The batch each (room, domain) queue last failed to deliver, sent
+    /// again as it was (see the module's Batches section).
+    pins: Mutex<BTreeMap<(String, Domain), Pin>>,
+    /// Peers already logged as refusing a batch.
+    batch_refused: Mutex<BTreeSet<Domain>>,
+}
+
+/// A batch that failed and is to be sent again as it was: its head row
+/// and how many rows it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pin {
+    head: u64,
+    rows: usize,
+}
+
+/// What became of an attempt's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// Accepted, and removed.
+    Delivered,
+    /// One row refused for good, and dropped.
+    Dropped,
+    /// A batch refused for good: its rows are to be sent one by one.
+    Split,
+    /// Not delivered; the head's next attempt is recorded.
+    Retry,
 }
 
 impl<L> std::fmt::Debug for Fanout<L> {
@@ -187,10 +304,29 @@ impl<L: LocalDelivery> Fanout<L> {
                 peers,
                 local,
                 clock,
+                batching: Batching::default(),
+                pins: Mutex::default(),
+                batch_refused: Mutex::default(),
             }),
             parked: BTreeSet::new(),
             near_full: NearFullWatch::default(),
         }
+    }
+
+    /// Sends batches as `batching` says (see the module's Batches
+    /// section); without it, only the hub's own domain gets them, with
+    /// [`BatchLimits::default`].
+    ///
+    /// # Panics
+    ///
+    /// If called after [`Fanout::spawn`] or with a clone of the state
+    /// shared, which cannot happen: `spawn` consumes the value.
+    #[must_use]
+    pub fn with_batching(mut self, batching: Batching) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("the shared state is not yet shared before spawn")
+            .batching = batching;
+        self
     }
 
     /// Attempts every queue head that is due, of every destination in
@@ -467,44 +603,117 @@ impl<L: LocalDelivery> Shared<L> {
         }
     }
 
-    /// Attempts one head row: removes it on success, or records the attempt
-    /// and the time of the next one.
+    /// The limits of one request to `domain` (see the module's Batches
+    /// section): the configured ones for the hub's own domain and the
+    /// peers that take batches, one row for any other.
+    fn batch_limits(&self, domain: &Domain) -> BatchLimits {
+        if *domain == self.own_domain || self.batching.peers.contains(domain) {
+            self.batching.limits
+        } else {
+            BatchLimits::ONE
+        }
+    }
+
+    /// Attempts the queue whose head is `head`: its head alone or the
+    /// first rows from it as one batch, then, if the batch was refused
+    /// for good, each of those rows alone until one is not delivered.
     ///
     /// Its own span: this is the hop between two providers, and a
     /// message that took a long time to arrive took it here or in the
-    /// peer (bead mimid-604m). The fields are the row's, so a trace
-    /// names the room, the peer and the sequence; the message's own id
-    /// is not here and cannot be, since the hub does not decrypt.
+    /// peer (bead mimid-604m). The fields are the head row's, so a trace
+    /// names the room, the peer and the sequence, and `rows` says how
+    /// many went with it; the message's own id is not here and cannot
+    /// be, since the hub does not decrypt.
     #[tracing::instrument(
         level = "debug",
         name = "fanout_attempt",
         skip_all,
         fields(
-            room_id = %row.room_id,
-            domain = %row.domain,
-            id = row.id,
-            fanout_seq = row.fanout_seq,
-            attempts = row.attempts
+            room_id = %head.room_id,
+            domain = %head.domain,
+            id = head.id,
+            fanout_seq = head.fanout_seq,
+            attempts = head.attempts,
+            rows = tracing::field::Empty
         )
     )]
-    async fn attempt(&self, row: OutboxRow) -> Result<(), FanoutError> {
-        let OutboxRow {
-            id,
-            room_id,
-            domain,
-            body,
-            attempts,
-            fanout_seq,
-            ..
-        } = row;
-        let result: Result<(), Failure> = if domain == self.own_domain {
+    async fn attempt(&self, head: OutboxRow) -> Result<(), FanoutError> {
+        let rows = self.batch(head).await?;
+        tracing::Span::current().record("rows", rows.len());
+        if self.send(&rows).await? == Outcome::Split {
+            for row in rows {
+                if self.send(std::slice::from_ref(&row)).await? == Outcome::Retry {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows to send for the queue whose head is `head`: the batch
+    /// pinned for it after a failure, or as many rows from it as the
+    /// destination's limits take whose sequences follow on one from
+    /// another; `head` alone for a destination that takes no batch, or
+    /// a head with no sequence.
+    async fn batch(&self, head: OutboxRow) -> Result<Vec<OutboxRow>, FanoutError> {
+        let limits = self.batch_limits(&head.domain);
+        let key = (head.room_id.clone(), head.domain.clone());
+        let pinned = lock(&self.pins)
+            .get(&key)
+            .filter(|pin| pin.head == head.id)
+            .map(|pin| pin.rows);
+        let max_rows = pinned.unwrap_or(limits.max_messages);
+        if max_rows <= 1 || head.fanout_seq == 0 {
+            return Ok(vec![head]);
+        }
+        let candidates = self
+            .store
+            .outbox_batch(&head.room_id, &head.domain, max_rows, limits.max_bytes)
+            .await?;
+        if candidates.first().map(|row| row.id) != Some(head.id) {
+            // The head moved since it was read; only this worker removes
+            // rows of its queues, so this is a row the admin CLI deleted.
+            return Ok(vec![head]);
+        }
+        let mut rows: Vec<OutboxRow> = Vec::with_capacity(candidates.len());
+        for row in candidates {
+            if let Some(previous) = rows.last()
+                && previous.fanout_seq.checked_add(1) != Some(row.fanout_seq)
+            {
+                break;
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    /// Sends `rows`, consecutive rows of one queue from its head, as one
+    /// request, and settles them by its answer: removes them all on
+    /// success, drops a single row refused for good, or records the
+    /// next attempt on the head and pins a batch to be sent again.
+    /// [`Outcome::Split`] leaves the rows of a batch refused for good
+    /// for the caller to send one by one.
+    async fn send(&self, rows: &[OutboxRow]) -> Result<Outcome, FanoutError> {
+        let (Some(head), Some(tail)) = (rows.first(), rows.last()) else {
+            return Ok(Outcome::Delivered);
+        };
+        let sequences = Sequences {
+            first: head.fanout_seq,
+            last: tail.fanout_seq,
+        };
+        let body: Vec<u8> = rows
+            .iter()
+            .flat_map(|row| row.body.iter().copied())
+            .collect();
+        let (room_id, domain) = (&head.room_id, &head.domain);
+        let result: Result<(), Failure> = if *domain == self.own_domain {
             self.local
-                .deliver(&room_id, &body, fanout_seq)
+                .deliver(room_id, &body, sequences)
                 .await
                 .map_err(|error| (Box::new(error) as _, None, false))
         } else {
             self.peers
-                .notify(&domain, &room_id, body, fanout_seq)
+                .notify(domain, room_id, body, sequences)
                 .await
                 .map_err(|error| {
                     let (retry_after, refused) = match &error {
@@ -518,13 +727,38 @@ impl<L: LocalDelivery> Shared<L> {
                     (Box::new(error) as _, retry_after, refused)
                 })
         };
+        let key = (room_id.clone(), domain.clone());
         match result {
             Ok(()) => {
-                self.store.mark_delivered(id).await?;
-                tracing::debug!(%room_id, %domain, id, "fanout delivered");
+                let ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
+                self.store.mark_all_delivered(&ids).await?;
+                lock(&self.pins).remove(&key);
+                tracing::debug!(%room_id, %domain, id = head.id, rows = rows.len(), "fanout delivered");
+                Ok(Outcome::Delivered)
+            }
+            Err((error, _, true)) if rows.len() > 1 => {
+                lock(&self.pins).remove(&key);
+                if lock(&self.batch_refused).insert(domain.clone()) {
+                    let error: &(dyn Error + 'static) = &*error;
+                    let rejection = RejectionFields::of(error);
+                    tracing::warn!(
+                        name: "fanout_batch_refused",
+                        %room_id,
+                        %domain,
+                        id = head.id,
+                        rows = rows.len(),
+                        error,
+                        status = rejection.status,
+                        response_len = rejection.response_len,
+                        "a peer named in [fanout_batch] peers refused a batch; its rows \
+                         are sent again one per request"
+                    );
+                }
+                Ok(Outcome::Split)
             }
             Err((error, _, true)) => {
-                self.store.drop_refused(id).await?;
+                self.store.drop_refused(head.id).await?;
+                lock(&self.pins).remove(&key);
                 let error: &(dyn Error + 'static) = &*error;
                 let rejection = RejectionFields::of(error);
                 crate::metrics::instruments().fanout_dropped.add(
@@ -547,8 +781,8 @@ impl<L: LocalDelivery> Shared<L> {
                         name: "fanout_delivery_refused",
                         %room_id,
                         %domain,
-                        id,
-                        attempts = attempts.saturating_add(1),
+                        id = head.id,
+                        attempts = head.attempts.saturating_add(1),
                         error,
                         status = rejection.status,
                         response_len = rejection.response_len,
@@ -558,26 +792,40 @@ impl<L: LocalDelivery> Shared<L> {
                         "fanout delivery refused by the peer; dropped"
                     );
                 }
+                Ok(Outcome::Dropped)
             }
             Err((error, retry_after, false)) => {
                 let now = self.clock.now_ms();
-                let attempts = attempts.saturating_add(1);
+                let attempts = head.attempts.saturating_add(1);
                 let delay = retry_delay_ms(
                     attempts,
                     retry_after.map(|guidance| retry_after_ms(guidance, now)),
                 );
                 self.store
-                    .record_attempt(id, now.saturating_add(delay))
+                    .record_attempt(head.id, now.saturating_add(delay))
                     .await?;
+                // A single row too, where batches are sent: its retry is
+                // that row alone, even if rows that could join it arrive
+                // meanwhile.
+                if self.batch_limits(domain).max_messages > 1 {
+                    lock(&self.pins).insert(
+                        key,
+                        Pin {
+                            head: head.id,
+                            rows: rows.len(),
+                        },
+                    );
+                }
                 let error: &(dyn Error + 'static) = &*error;
                 let rejection = RejectionFields::of(error);
-                // The attempt failed but the row stays queued, so the
+                // The attempt failed but the rows stay queued, so the
                 // delivery itself has not failed yet: warn, not error.
                 tracing::warn!(
                     name: "fanout_delivery_failed",
                     %room_id,
                     %domain,
-                    id,
+                    id = head.id,
+                    rows = rows.len(),
                     attempts,
                     retry_in_ms = delay,
                     error,
@@ -585,10 +833,18 @@ impl<L: LocalDelivery> Shared<L> {
                     response_len = rejection.response_len,
                     "fanout delivery failed; will retry"
                 );
+                Ok(Outcome::Retry)
             }
         }
-        Ok(())
     }
+}
+
+/// `mutex`'s guard, poisoned or not: the maps it guards hold no
+/// invariant a panic elsewhere could break halfway.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Logs the fanouts of an accepted message in `room_id` that were shed

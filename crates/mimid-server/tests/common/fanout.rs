@@ -17,6 +17,7 @@ use mimi_mls::wire::MLSMessage;
 use mimi_mls::{Identity, KeyPackageKind, member::Member};
 use mimi_protocol::{FanoutEvent, FanoutMessage, IdentifierUri, NotifyRequest};
 use mimid_server::config::BaseUrl;
+use mimid_server::fanout_sequence::Sequences;
 use mimid_server::hub::Clock;
 use mimid_server::hub::fanout::LocalDelivery;
 use tokio::sync::Notify;
@@ -306,6 +307,9 @@ pub struct RecordingLocal {
     /// The fanout sequence of each delivery, in order
     /// (docs/design/mimi-catchup.md §4).
     sequences: Arc<Mutex<Vec<u64>>>,
+    /// The fanout sequences of each delivery, first and last, in order
+    /// (decision mimid-1wgh.363).
+    ranges: Arc<Mutex<Vec<Sequences>>>,
     failures: Arc<AtomicUsize>,
     /// Notified after each attempt is recorded, so a test waits for one
     /// instead of looking again every so often.
@@ -325,9 +329,15 @@ impl RecordingLocal {
         self.attempts.lock().unwrap().clone()
     }
 
-    /// The fanout sequence of each delivery, in order.
+    /// The fanout sequence of each delivery, in order: the first of a
+    /// batch.
     pub fn sequences(&self) -> Vec<u64> {
         self.sequences.lock().unwrap().clone()
+    }
+
+    /// The fanout sequences of each delivery, first and last, in order.
+    pub fn ranges(&self) -> Vec<Sequences> {
+        self.ranges.lock().unwrap().clone()
     }
 
     /// Notified as each attempt is recorded, for a caller waiting on
@@ -361,7 +371,7 @@ impl LocalDelivery for RecordingLocal {
         &self,
         room_id: &str,
         body: &[u8],
-        fanout_seq: u64,
+        sequences: Sequences,
     ) -> Result<(), Self::Error> {
         self.attempts
             .lock()
@@ -370,7 +380,8 @@ impl LocalDelivery for RecordingLocal {
         // Recorded separately so the existing attempts assertions do
         // not change shape: the sequence the hub passed its own
         // follower (docs/design/mimi-catchup.md §4).
-        self.sequences.lock().unwrap().push(fanout_seq);
+        self.sequences.lock().unwrap().push(sequences.first);
+        self.ranges.lock().unwrap().push(sequences);
         self.attempted.notify_waiters();
         let failed = self
             .failures

@@ -33,6 +33,17 @@
 //! max_bytes = 1073741824
 //! warn_percent = 80       # warn of a destination at 80% of either cap
 //!
+//! # Optional: fanout batches (crate::hub::fanout, decision
+//! # mimid-1wgh.363): a room's queued FanoutMessages in one /notify, for
+//! # this provider's own users always and for the peers named here. Name
+//! # a peer only if its /notify reads every FanoutMessage of a body
+//! # (mimid does; Haven's mimihubd reads the first and drops the rest).
+//! # The limits are the defaults.
+//! [fanout_batch]
+//! peers = ["b.example"]   # default: none
+//! max_messages = 64
+//! max_bytes = 1048576     # at most 4194304, what a mimid peer takes
+//!
 //! # Optional: when the hub refuses work 429 (crate::admission, decision
 //! # mimid-1wgh.361): a queue whose requests have all waited over
 //! # target_ms for interval_ms refuses until it has drained. These are
@@ -301,6 +312,56 @@ pub struct Config {
     /// [`crate::admission::AdmissionLimits::default`].
     #[serde(default)]
     pub admission: Admission,
+    /// Which destinations get a room's queued FanoutMessages in one
+    /// `/notify`, and how many (bead mimid-1wgh.6.84; decision
+    /// mimid-1wgh.363). Defaults to no peer, and
+    /// [`crate::hub::fanout::BatchLimits::default`] for this provider's
+    /// own users.
+    #[serde(default)]
+    pub fanout_batch: FanoutBatch,
+}
+
+/// The `[fanout_batch]` table (`crate::hub::fanout`'s Batches; decision
+/// mimid-1wgh.363). Each key may be left out for its default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FanoutBatch {
+    /// The peers whose `/notify` takes several FanoutMessages; each must
+    /// be in `peers`. None by default: a peer that reads only the first
+    /// would lose the rest.
+    pub peers: std::collections::BTreeSet<Domain>,
+    /// The most FanoutMessages in one request, at least 1
+    /// ([`crate::hub::fanout::DEFAULT_BATCH_MAX_MESSAGES`]).
+    pub max_messages: usize,
+    /// The most body octets in one request, from 1 to
+    /// [`crate::http::MAX_BODY_LEN`]
+    /// ([`crate::hub::fanout::DEFAULT_BATCH_MAX_BYTES`]).
+    pub max_bytes: u64,
+}
+
+impl Default for FanoutBatch {
+    fn default() -> Self {
+        let limits = crate::hub::fanout::BatchLimits::default();
+        Self {
+            peers: std::collections::BTreeSet::new(),
+            max_messages: limits.max_messages,
+            max_bytes: limits.max_bytes,
+        }
+    }
+}
+
+impl FanoutBatch {
+    /// The setting for [`crate::hub::fanout::Fanout::with_batching`].
+    #[must_use]
+    pub fn batching(&self) -> crate::hub::fanout::Batching {
+        crate::hub::fanout::Batching {
+            limits: crate::hub::fanout::BatchLimits {
+                max_messages: self.max_messages,
+                max_bytes: self.max_bytes,
+            },
+            peers: self.peers.clone(),
+        }
+    }
 }
 
 /// The `[admission]` table (`crate::admission`; decision
@@ -552,7 +613,9 @@ impl Config {
     /// [`ConfigError::FanoutOutboxMaxBytesTooSmall`] for a
     /// `[fanout_outbox]` that could not hold one message, and
     /// [`ConfigError::FanoutOutboxWarnPercent`] for a `warn_percent`
-    /// outside 1 to 100.
+    /// outside 1 to 100, and [`ConfigError::FanoutBatchForUnknownPeer`]
+    /// or [`ConfigError::FanoutBatchLimit`] for a `[fanout_batch]` that
+    /// names a domain not in `peers` or a limit out of range.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text)?;
         if config.blob_lifetime_secs < crate::store::MIN_BLOB_LIFETIME_SECS {
@@ -617,6 +680,22 @@ impl Config {
         {
             return Err(ConfigError::WireProfileForUnknownPeer(domain.clone()));
         }
+        // As `[wire_profiles]`: a typo would leave a peer meant to get
+        // batches without them, silently.
+        if let Some(domain) = config
+            .fanout_batch
+            .peers
+            .iter()
+            .find(|domain| !config.peers.contains_key(*domain))
+        {
+            return Err(ConfigError::FanoutBatchForUnknownPeer(domain.clone()));
+        }
+        if config.fanout_batch.max_messages == 0 {
+            return Err(ConfigError::FanoutBatchLimit("max_messages"));
+        }
+        if !(1..=crate::http::MAX_BODY_LEN as u64).contains(&config.fanout_batch.max_bytes) {
+            return Err(ConfigError::FanoutBatchLimit("max_bytes"));
+        }
         // A typo here would mean "present no client certificate to that
         // peer", which is silent and looks exactly like the peer being
         // down — the failure bead mimid-75nk.14 is about. So it is a
@@ -675,6 +754,16 @@ pub enum ConfigError {
     /// `[wire_profiles]` names a domain that is not in `peers`.
     #[error("wire_profiles names {0}, which is not a configured peer")]
     WireProfileForUnknownPeer(Domain),
+    /// `[fanout_batch] peers` names a domain that is not in `peers`.
+    #[error("fanout_batch.peers names {0}, which is not a configured peer")]
+    FanoutBatchForUnknownPeer(Domain),
+    /// A `[fanout_batch]` limit is out of range: `max_messages` 0, or
+    /// `max_bytes` 0 or over [`crate::http::MAX_BODY_LEN`].
+    #[error(
+        "fanout_batch.{0} is out of range: max_messages at least 1, max_bytes from 1 to {max}",
+        max = crate::http::MAX_BODY_LEN
+    )]
+    FanoutBatchLimit(&'static str),
     /// `[peer_tls.peers]` names a domain that is not in `peers`.
     #[error("peer_tls.peers names {0}, which is not a configured peer")]
     PeerTlsForUnknownPeer(Domain),
@@ -874,6 +963,7 @@ mod tests {
             key_material_rate: default_key_material_rate(),
             fanout_outbox: FanoutOutbox::default(),
             admission: Admission::default(),
+            fanout_batch: FanoutBatch::default(),
         };
         assert_eq!(config, expected);
     }
@@ -945,6 +1035,50 @@ mod tests {
         ));
         let bad = format!("{VALID}\n[wire_profiles]\n\"b.example\" = \"draft08\"\n");
         assert!(Config::parse(&bad).is_err());
+    }
+
+    /// Decision mimid-1wgh.363: no peer gets batches unless named, a
+    /// named one must be a peer, and the limits stay within what a mimid
+    /// peer takes.
+    #[test]
+    fn fanout_batch_is_off_for_peers_unless_named() {
+        let config = Config::parse(VALID).unwrap();
+        assert!(config.fanout_batch.peers.is_empty());
+        assert_eq!(
+            config.fanout_batch.batching().limits,
+            crate::hub::fanout::BatchLimits::default()
+        );
+        let config = Config::parse(&format!(
+            "{VALID}\n[fanout_batch]\npeers = [\"b.example\"]\nmax_messages = 8\n"
+        ))
+        .unwrap();
+        let batching = config.fanout_batch.batching();
+        assert!(batching.peers.contains(&domain("b.example")));
+        assert_eq!(batching.limits.max_messages, 8);
+        assert_eq!(
+            batching.limits.max_bytes,
+            crate::hub::fanout::DEFAULT_BATCH_MAX_BYTES
+        );
+        let unknown = format!("{VALID}\n[fanout_batch]\npeers = [\"z.example\"]\n");
+        assert!(matches!(
+            Config::parse(&unknown),
+            Err(ConfigError::FanoutBatchForUnknownPeer(d)) if d.as_str() == "z.example"
+        ));
+        let max = crate::http::MAX_BODY_LEN;
+        for (table, key) in [
+            ("max_messages = 0", "max_messages"),
+            ("max_bytes = 0", "max_bytes"),
+            (&*format!("max_bytes = {}", max + 1), "max_bytes"),
+        ] {
+            assert!(
+                matches!(
+                    Config::parse(&format!("{VALID}\n[fanout_batch]\n{table}\n")),
+                    Err(ConfigError::FanoutBatchLimit(k)) if k == key
+                ),
+                "{table}"
+            );
+        }
+        assert!(Config::parse(&format!("{VALID}\n[fanout_batch]\nmax_bytes = {max}\n")).is_ok());
     }
 
     #[test]
