@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.97",
+  "title": "Tighten stream_rooms test: a second account in the same room is accepted while the first is over its queue (6.95 test gap)",
+  "description": "The 6.95 test an_account_over_its_queue_is_rate_limited_and_another_is_not uses a second account (carol) who is not a member of the room, so her Send passes admission but is refused invalidArguments by the operation's own checks: it shows she is not stopped by admission, not that her message is accepted. Make carol a member and assert her message is accepted while alice is refused rateLimited.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T01:24:11.498804744Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T01:24:11.498804744Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.97",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-07T01:24:11.554289165Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
