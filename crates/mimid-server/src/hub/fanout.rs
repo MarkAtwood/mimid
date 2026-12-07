@@ -23,8 +23,11 @@
 //! each time it is woken ([`FanoutHandle::wake`]): it starts a worker for
 //! a domain that has none, wakes the one it has, and parks the rows of a
 //! domain that is not a peer. Each worker attempts only its own domain's
-//! queue heads, one request at a time, so each (room, domain) queue keeps
-//! its order; its backoff and `Retry-After` delays are those of its own
+//! queue heads, a peer's one request at a time, so each (room, domain)
+//! queue keeps its order. The hub's own domain, delivered in process, has
+//! every due head attempted at once, one per room, so that their writes
+//! share the store's grouped transactions (bead mimid-1wgh.6.85). A
+//! worker's backoff and `Retry-After` delays are those of its own
 //! rows, and hold nothing else up. A worker that has run out of rows
 //! stays, waiting to be woken, rather than exit: one idle task per
 //! destination, where exiting would race a row enqueued as it left. Only
@@ -370,23 +373,50 @@ impl<L: LocalDelivery> Shared<L> {
 
     /// [`Fanout::deliver_due`] for `domain`'s queues only, which this
     /// destination's worker alone attempts.
-    async fn deliver_due_to(&self, domain: &Domain) -> Result<Option<u64>, FanoutError> {
+    async fn deliver_due_to(self: &Arc<Self>, domain: &Domain) -> Result<Option<u64>, FanoutError> {
         loop {
             let now = self.clock.now_ms();
-            let mut attempted = false;
             let mut next_due: Option<u64> = None;
+            let mut due = Vec::new();
             for row in self.store.outbox_heads_to(domain).await? {
                 if row.next_attempt_at > now {
                     next_due = Some(
                         next_due.map_or(row.next_attempt_at, |next| next.min(row.next_attempt_at)),
                     );
                 } else {
-                    attempted = true;
-                    self.attempt(row).await?;
+                    due.push(row);
                 }
             }
-            if !attempted {
+            if due.is_empty() {
                 return Ok(next_due);
+            }
+            if *domain == self.own_domain {
+                // The hub's own domain is delivered in process: its
+                // rooms' heads at once, each the head of its own queue,
+                // so their writes share the store's groups (bead
+                // mimid-1wgh.6.85) rather than taking an fsync each in
+                // turn. A peer's heads stay one request at a time
+                // (decision mimid-1wgh.359).
+                let mut attempts = JoinSet::new();
+                for row in due {
+                    let shared = Arc::clone(self);
+                    attempts.spawn(async move { shared.attempt(row).await });
+                }
+                let mut failed = None;
+                while let Some(done) = attempts.join_next().await {
+                    match done {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => failed = Some(error),
+                        Err(panicked) => std::panic::resume_unwind(panicked.into_panic()),
+                    }
+                }
+                if let Some(error) = failed {
+                    return Err(error);
+                }
+            } else {
+                for row in due {
+                    self.attempt(row).await?;
+                }
             }
         }
     }
