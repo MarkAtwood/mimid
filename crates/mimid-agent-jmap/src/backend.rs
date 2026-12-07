@@ -867,8 +867,10 @@ impl AgentChat {
         // An invited Chat: destroying it declines (draft-atwood-jmap-chat-00
         // §Invitations; decision mimid-1wgh.333), as IRC's decline does:
         // the user leaves the room the invite added them to, which the
-        // other members see (decision mimid-1wgh.358). A destroy has no
-        // words to say that with; the log says what was done.
+        // other members see (decision mimid-1wgh.358), or only this device
+        // does when another device of the user accepted it (bead
+        // mimid-1wgh.138.25). A destroy has no words to say that with;
+        // the log says what was done.
         if let Some(number) = self.invite_of_chat(id) {
             let declined = self
                 .store

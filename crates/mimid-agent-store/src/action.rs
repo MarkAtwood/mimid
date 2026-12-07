@@ -2891,7 +2891,10 @@ impl Store {
     /// it ("reject (leave)"). The other members see a leave
     /// ([`Declined::Leaving`]), or in a fixed-membership room the user
     /// cannot leave the removal of every device of theirs
-    /// ([`Declined::Unplugging`]); no record of the room is made here.
+    /// ([`Declined::Unplugging`]), or, when another device of the user
+    /// accepted the room, the removal of this device alone
+    /// ([`Declined::RemovingThisDevice`]; bead mimid-1wgh.138.25); no
+    /// record of the room is made here.
     /// [`Declined::Kept`] says when nothing was sent, and why: this
     /// device's leaf then stays in the group. Declining a user's invites
     /// for good is [`Store::deny`].
@@ -2906,8 +2909,8 @@ impl Store {
     /// [`ActionError::Agent`] if there is no such invite, the provider has
     /// not been reached since an offline start (the invite stays
     /// pending), or the agent's state cannot be saved. Proposals the
-    /// agent queued are [`Declined::Leaving`] or [`Declined::Unplugging`]
-    /// with `queued`, not an error.
+    /// agent queued are [`Declined::Leaving`], [`Declined::Unplugging`]
+    /// or [`Declined::RemovingThisDevice`] with `queued`, not an error.
     pub async fn decline_invite(&self, number: u64) -> Result<Declined, ActionError> {
         let declined = self.agent.lock().await.decline_invite(number).await?;
         self.sight_invite(number, crate::record::SightingKind::Declined);

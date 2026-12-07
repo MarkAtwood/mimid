@@ -114,6 +114,13 @@ pub(crate) enum Finish {
     /// [`Finish::Leave`] with `alone` false once accepted: another user's
     /// client commits it.
     RemoveOwnClients,
+    /// This client alone is being removed from the room, the user staying
+    /// a participant on another device of theirs that accepted it
+    /// (room-policy-04 §8.1.2 `canRemoveOwnClient`; a declined invite,
+    /// bead mimid-1wgh.138.25). As [`Finish::RemoveOwnClients`] once
+    /// accepted, save that the record of the user's acceptance stands and
+    /// no unplug is recorded.
+    RemoveThisClient,
     /// The room is joined; its group, which the external Commit made and
     /// OpenMLS keeps, has this ID (hex).
     Join {
@@ -421,5 +428,15 @@ mod tests {
         assert_eq!(text, r#"{"finish":"remove_own_clients"}"#);
         let back: Finish = serde_json::from_str(&text).unwrap();
         assert_eq!(back, Finish::RemoveOwnClients);
+    }
+
+    /// The stored form of a removal of this client alone (bead
+    /// mimid-1wgh.138.25), which a later version must still read.
+    #[test]
+    fn a_removal_of_this_client_is_stored_by_name() {
+        let text = serde_json::to_string(&Finish::RemoveThisClient).unwrap();
+        assert_eq!(text, r#"{"finish":"remove_this_client"}"#);
+        let back: Finish = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, Finish::RemoveThisClient);
     }
 }

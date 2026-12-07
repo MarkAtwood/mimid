@@ -409,3 +409,177 @@ async fn a_declined_invite_whose_leave_is_refused_is_dropped_here() {
     }
     assert!(bob.rooms().is_empty(), "{:?}", bob.rooms());
 }
+
+/// alice hosts a room with `options` and invites bob, whose phone and
+/// laptop both get its Welcome. The phone accepts and records it; the
+/// laptop learns that from the account's Chats and then declines.
+/// Returns alice, the phone, the laptop, the room and what the laptop's
+/// decline did.
+async fn bob_declines_on_his_laptop(
+    dir: &std::path::Path,
+    server: &Server,
+    options: &HostOptions,
+) -> (Agent, Agent, Agent, String, Declined) {
+    let mut alice = device(server, ALICE, dir, "alice").await;
+    let mut phone = device(server, BOB, dir, "phone").await;
+    let mut laptop = device(server, BOB, dir, "laptop").await;
+    phone.publish_key_packages(1).await.unwrap();
+    laptop.publish_key_packages(1).await.unwrap();
+    let room = alice.host_room(options).await.unwrap();
+    alice.invite(&room, BOB).await.unwrap();
+    assert_eq!(
+        leaves(&alice, &room),
+        [
+            (ALICE.to_owned(), None),
+            (BOB.to_owned(), None),
+            (BOB.to_owned(), None)
+        ]
+    );
+    accept(&mut phone, server, &room).await;
+    catch_up(&mut phone, &alice, server, &room).await;
+    // The phone records the room as accepted (decision mimid-1wgh.63).
+    phone.join_own_rooms().await.unwrap();
+    let number = poll_until(&mut laptop, server, |e| match e {
+        Event::InviteArrived { number } => Some(*number),
+        _ => None,
+    })
+    .await;
+    // The laptop reads the account's Chats, which say so; its pending
+    // invite keeps it from joining the room by external Commit.
+    let own = laptop.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    let declined = laptop.decline_invite(number).await.unwrap();
+    assert!(laptop.invites().is_empty());
+    assert!(laptop.rooms().is_empty(), "{:?}", laptop.rooms());
+    (alice, phone, laptop, room, declined)
+}
+
+/// Reads everything `agent` has; nothing of `room` comes out of it.
+async fn nothing_of(agent: &mut Agent, room: &str) {
+    loop {
+        let events = agent.poll().await.unwrap();
+        if events.is_empty() {
+            break;
+        }
+        assert!(
+            events.iter().all(|e| !format!("{e:?}").contains(room)),
+            "{events:?}"
+        );
+    }
+}
+
+/// Declining on one device when another device of the user accepted the
+/// room (bead mimid-1wgh.138.25; decision mimid-1wgh.358 as Mark revised
+/// its exception 1): only the declining device leaves the group, by a
+/// Remove of its own leaf that alice commits. bob stays a participant,
+/// his phone still reads the room, the record of his acceptance stands
+/// (a new device of his joins), and the laptop records no unplug, so
+/// `rejoin_unplugged` refuses it as after any single-device removal
+/// (bead mimid-1wgh.138.19, 2b).
+#[tokio::test]
+async fn declining_on_one_device_after_another_accepted_removes_only_that_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let (mut alice, mut phone, mut laptop, room, declined) =
+        bob_declines_on_his_laptop(dir.path(), &server, &HostOptions::named("ordinary")).await;
+    assert_eq!(
+        declined,
+        Declined::RemovingThisDevice {
+            room: room.clone(),
+            queued: false
+        }
+    );
+    // alice, the one client of another user, commits it.
+    poll_until(&mut alice, &server, |e| match e {
+        Event::MembersChanged {
+            room: r,
+            committer: Some(c),
+            ..
+        } if *r == room && c == ALICE => Some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        leaves(&alice, &room),
+        [(ALICE.to_owned(), None), (BOB.to_owned(), None)]
+    );
+    assert_eq!(alice.participants(&room).unwrap(), [ALICE, BOB]);
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    // The phone follows the Commit and still reads the room.
+    catch_up(&mut phone, &alice, &server, &room).await;
+    assert_eq!(phone.rooms()[0].status, RoomStatus::Active);
+    sends(
+        &mut alice,
+        &server,
+        &room,
+        "just the phone now",
+        ALICE,
+        &mut [&mut phone],
+    )
+    .await;
+    sends(&mut phone, &server, &room, "yes", BOB, &mut [&mut alice]).await;
+    // The laptop reads its removal; nothing of the room comes out.
+    nothing_of(&mut laptop, &room).await;
+    assert!(laptop.rooms().is_empty(), "{:?}", laptop.rooms());
+    let refused = laptop.rejoin_unplugged(&room).await;
+    assert!(
+        matches!(&refused, Err(AgentError::Invalid(_))),
+        "{refused:?}"
+    );
+    // The laptop's next pass neither rejoins the room nor withdraws the
+    // phone's acceptance: a new device of bob's joins it.
+    let own = laptop.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    let mut tablet = device(&server, BOB, dir.path(), "tablet").await;
+    let own = tablet.join_own_rooms().await.unwrap();
+    assert_eq!(own.joined, std::slice::from_ref(&room), "{own:?}");
+}
+
+/// As above in a room whose roles lack `canRemoveOwnClient`
+/// (room-policy-04 §8.1.2): the hub refuses the Remove, so only the
+/// invite here goes, with the honest answer of decision mimid-1wgh.358
+/// exception 2. The laptop's leaf stays in the group, the phone is
+/// untouched, and the phone's acceptance stands.
+#[tokio::test]
+async fn declining_on_one_device_in_a_room_refusing_it_drops_it_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let options = HostOptions {
+        roles: Some(common::roles_without_leaving()),
+        ..HostOptions::named("no exit")
+    };
+    let (mut alice, mut phone, mut laptop, room, declined) =
+        bob_declines_on_his_laptop(dir.path(), &server, &options).await;
+    assert!(
+        matches!(
+            &declined,
+            Declined::Kept { room: Some(r), why: NotSent::Refused(_) } if *r == room
+        ),
+        "{declined:?}"
+    );
+    assert_eq!(
+        leaves(&alice, &room),
+        [
+            (ALICE.to_owned(), None),
+            (BOB.to_owned(), None),
+            (BOB.to_owned(), None)
+        ]
+    );
+    assert_eq!(hub_users(&server, &room).await, [ALICE, BOB]);
+    sends(
+        &mut alice,
+        &server,
+        &room,
+        "still there?",
+        ALICE,
+        &mut [&mut phone],
+    )
+    .await;
+    nothing_of(&mut laptop, &room).await;
+    assert!(laptop.rooms().is_empty(), "{:?}", laptop.rooms());
+    let own = laptop.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    let mut tablet = device(&server, BOB, dir.path(), "tablet").await;
+    let own = tablet.join_own_rooms().await.unwrap();
+    assert_eq!(own.joined, std::slice::from_ref(&room), "{own:?}");
+}
