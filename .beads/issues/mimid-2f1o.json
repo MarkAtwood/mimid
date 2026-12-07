@@ -1,0 +1,19 @@
+{
+  "id": "mimid-2f1o",
+  "title": "two_daemons_chat_over_irc_and_jmap spins for hours under full workspace load",
+  "description": "In a full cargo test --workspace --all-features --no-fail-fast run on main 984b51fe (2026-12-06), crates/mimid-agent/tests/irc.rs two_daemons_chat_over_irc_and_jmap ran ~11.5 h with 37 min CPU before it was killed: spinning, not idle. Alone it passes in ~1 s. Reproduce under load, find the loop, fix it, and give any wait a positive second exit.",
+  "status": "closed",
+  "priority": 1,
+  "issue_type": "bug",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T16:48:03.595927461Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T17:01:08.543495897Z",
+  "started_at": "2026-12-07T16:48:08.826592931Z",
+  "closed_at": "2026-12-07T17:01:08.543495897Z",
+  "close_reason": "Cause: test race exposed by mimid-1wgh.138.27. The test sent bob's JOIN #lobby once alice saw his PART; bob's record was still Leaving (his daemon had not synced the removing Commit), so JOIN took the Held::Left path, join_catalogue_room failed 'this device is in \u003croom\u003e already', and the front end answered 403 (decision mimid-1wgh.367 'any other failure is 403'). joined() ignored the 403 and waited forever. The 'spin' was the two idle daemons' 100 ms sync_interval_ms poll (sync done ~20/s, ~5-10% of a core), not a product loop. Rate: 17/200 hung at 40 parallel on 984b51fe; 0/200 on 5840b297 (before 138.27). Fix 23361a9d: wait on bob's store for status Left before the JOIN; joined() fails at once on a 4xx naming the channel (proved: without the wait 19/200 failed in \u003c=5.8 s instead of hanging). After: 0/400 at 40 parallel, max 8.7 s. Not changed: the 403 text while a room is still Leaving says 'the room you left: this device is in \u003croom\u003e already', which reads oddly; product behaviour follows decision mimid-1wgh.367.",
+  "labels": [
+    "flaky"
+  ]
+}
