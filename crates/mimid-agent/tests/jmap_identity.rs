@@ -111,6 +111,7 @@ fn controller(seed: u8, id: &str, user: &str, device: &[u8]) -> DidLog {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key],

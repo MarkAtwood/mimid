@@ -61,6 +61,7 @@ impl Controller {
             &Parameters {
                 update_keys: Some(vec![first.multikey()]),
                 next_key_hashes: Some(vec![second.key_hash(), recovery.key_hash()]),
+                portable: false,
             },
             &first,
             devices,
@@ -84,6 +85,7 @@ impl Controller {
                 &Parameters {
                     update_keys: Some(vec![signer.multikey()]),
                     next_key_hashes: Some(vec![after.key_hash(), self.recovery.key_hash()]),
+                    portable: false,
                 },
                 &signer,
                 devices,
