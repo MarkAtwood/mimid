@@ -61,6 +61,7 @@ fn alice_log(devices: &[PublicKey]) -> DidLog {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         devices,
@@ -310,6 +311,7 @@ fn a_log_naming_two_mimi_uris_gives_no_user() {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &[key(&alice)],

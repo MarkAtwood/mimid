@@ -146,6 +146,7 @@ fn log(user: &str, seed: u8, devices: &[&Agent]) -> DidLog {
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         &keys,

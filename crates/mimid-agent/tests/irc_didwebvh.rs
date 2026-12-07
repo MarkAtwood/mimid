@@ -99,6 +99,7 @@ fn write_controller(seed: u8, id: &str, user: &str, devices: &[PublicKey], path:
         &Parameters {
             update_keys: Some(vec![signer.multikey()]),
             next_key_hashes: None,
+            portable: false,
         },
         &signer,
         devices,

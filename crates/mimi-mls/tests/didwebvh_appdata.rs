@@ -93,6 +93,7 @@ impl UserLog {
             &Parameters {
                 update_keys: Some(vec![key.multikey()]),
                 next_key_hashes: None,
+                portable: false,
             },
             &key,
             devices,
