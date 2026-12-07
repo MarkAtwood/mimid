@@ -877,9 +877,10 @@ async fn every_chat_change_section_7_names_is_pushed() {
 
 /// Bead mimid-1wgh.6.95: a local account with its places taken and its
 /// waiting ceiling reached is refused `rateLimited` with a jittered
-/// `retryAfter`, before anything is written; another account's request
-/// for the same room is let through to its own checks; once the first
-/// account's places free up, its message is accepted.
+/// `retryAfter`, before anything is written; another account, a member
+/// of the same room, has its message accepted meanwhile (bead
+/// mimid-1wgh.6.97); once the first account's places free up, its
+/// message is accepted too.
 ///
 /// The account's place and its one waiting request are taken on the
 /// stream's own `Accounts`, as a request in flight takes them, so no
@@ -901,6 +902,7 @@ async fn an_account_over_its_queue_is_rate_limited_and_another_is_not() {
     else {
         panic!("not created");
     };
+    let (carol, mut carol_group) = add_carol(&f, &mut live, &alice, &mut group, &room_id).await;
     let data = b"over the limit";
     let tag = mimi_protocol::franking_tag(&[9; 16], data);
     let message = group
@@ -938,16 +940,104 @@ async fn an_account_over_its_queue_is_rate_limited_and_another_is_not() {
     assert!((2..4).contains(&retry_after), "{retry_after}");
     assert_eq!(events().await, before, "a refusal writes nothing");
 
-    // carol's account has its own queue: her request for the same room
-    // reaches its checks (she has no Chat for it, so it is refused
-    // there, not by admission).
-    let mut carol = Live::open(&f.base, &f.carol().await.expose_secret()).await;
-    let answer = carol.call(send_op()).await.unwrap_err();
-    assert_eq!(answer.code, code::INVALID_ARGUMENTS, "{answer:?}");
+    // carol's account has its own queue: her message to the same room,
+    // while alice is still over hers, is accepted and written (bead
+    // mimid-1wgh.6.97).
+    let mut carol_live = Live::open(&f.base, &f.carol().await.expose_secret()).await;
+    let carol_message = franked(&carol, &mut carol_group, b"carol, not limited");
+    let sent = carol_live
+        .call(Op::Send {
+            room: room_id.clone(),
+            message: carol_message,
+            silent: None,
+        })
+        .await;
+    assert!(matches!(sent, Ok(AckResult::Send { .. })), "{sent:?}");
+    assert_eq!(events().await, before + 1, "carol's message is written");
+    let refused = live.call(send_op()).await.unwrap_err();
+    assert_eq!(refused.code, code::RATE_LIMITED, "alice is still over hers");
 
     drop(place);
     drop(waiting.await.unwrap());
     let sent = live.call(send_op()).await;
     assert!(matches!(sent, Ok(AckResult::Send { .. })), "{sent:?}");
-    assert_eq!(events().await, before + 1);
+    assert_eq!(events().await, before + 2);
+}
+
+/// `identity` encrypts `data` with a `frank_aad` item over it
+/// (protocol-07 §5.4.1.1).
+fn franked(identity: &Identity, member: &mut Member, data: &[u8]) -> Vec<u8> {
+    let tag = mimi_protocol::franking_tag(&[9; 16], data);
+    member
+        .send(
+            identity,
+            data,
+            &[(mimi_protocol::component_id::FRANK_AAD, tag.to_vec())],
+        )
+        .unwrap()
+}
+
+/// alice, over `live`, adds carol, a second local user, to the room
+/// `group` is alice's member of, with role member; carol joins from the
+/// Welcome, and her account follows the room as this server's follower
+/// does on a Welcome, so it has a bound Chat for it. Returns carol and
+/// her member of the group.
+async fn add_carol(
+    f: &Fixture,
+    live: &mut Live,
+    alice: &Identity,
+    group: &mut Member,
+    room_id: &str,
+) -> (Identity, Member) {
+    let carol =
+        Identity::generate(CAROL.as_bytes(), mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+    let key_package = carol.key_package(KeyPackageKind::OneTime).unwrap();
+    let added = mimi_mls::member::AppDataUpdate::Update {
+        component_id: PARTICIPANT_LIST,
+        update: mimi_protocol::ParticipantListUpdate {
+            changed_role_participants: vec![],
+            removed_indices: vec![],
+            added_participants: vec![mimi_protocol::UserRolePair {
+                user: CAROL.as_bytes().to_vec(),
+                role_index: update::ROLE_MEMBER,
+            }],
+        }
+        .tls_serialize_detached()
+        .unwrap(),
+    };
+    let bundle = group
+        .commit(
+            alice,
+            &[&key_package],
+            &[],
+            &[added],
+            mimi_protocol::components::apply_commit_op,
+        )
+        .unwrap();
+    group.merge_pending_commit(alice).unwrap();
+    let tree = group.ratchet_tree().unwrap();
+    let welcome = bundle.welcome.expect("carol is added");
+    let updated = live
+        .call(Op::Update {
+            room: room_id.to_owned(),
+            request: update::commit_request(
+                &bundle.commit,
+                Some(&welcome),
+                &bundle.group_info,
+                &tree,
+            ),
+        })
+        .await;
+    assert!(
+        matches!(updated, Ok(AckResult::Update { .. })),
+        "{updated:?}"
+    );
+    let carol_group = Member::join_welcome(&carol, &welcome, Some(&tree))
+        .unwrap()
+        .member;
+    f.store
+        .add_follower_member(room_id, &domain(), CAROL, 0, 1)
+        .await
+        .unwrap();
+    (carol, carol_group)
 }
