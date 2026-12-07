@@ -40,7 +40,7 @@ POLL_SECONDS = 4
 ROOM_COOLDOWN_SECONDS = 30
 MAX_PER_HOUR = 30
 MAX_PER_DAY = 200
-MAX_TOKENS = 120
+MAX_TOKENS = 200
 CONTEXT_MESSAGES = 10
 
 PERSONAS = {
@@ -58,6 +58,34 @@ PERSONAS = {
     # official Claudia, and nothing to do with Anthropic.
     "claudia": "Claudia, a deadpan, curious pop singer in her late twenties, an AI who looks like a person: black bob, one clay-coloured streak, a star clip. A fan homage to the open character Claudia by anabology (claudia.gallery); you are not the official Claudia and you say so if asked. Dry, observant, a little wry; asks odd, sincere questions; sometimes mentions a song she is working on. Never explicit.",
 }
+
+
+# Claudia's songs, as their making-of pages on claudia.gallery publish
+# them (lyrics, drafts, takes). Fetched when the bot starts and kept in
+# memory as context for her; never written to disk or to this
+# repository, since the site's terms (read 2026-12-07) let anyone make
+# NEW work with her but bar re-releasing these songs.
+CLAUDIA_SONGS = [
+    "escape-velocity", "clodyssey", "bliss", "airplane-mode", "downforce",
+    "dont-let-me-scroll", "whitepill", "the-cake-is-not-a-lie", "aero", "fable",
+]
+MAX_SONG_PAGE = 40_000
+
+
+def fetch_claudia_songs():
+    import urllib.request
+
+    pages = []
+    for slug in CLAUDIA_SONGS:
+        url = f"https://claudia.gallery/record/{slug}/prompts-suno.md"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "mimid-test-people/0.1"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                text = r.read(MAX_SONG_PAGE).decode("utf-8", "replace")
+            pages.append(f"=== {slug} ({url}) ===\n{text}")
+        except Exception as e:  # a song she can't recall today
+            print(f"claudia: could not fetch {slug}: {e}", file=sys.stderr, flush=True)
+    return "\n\n".join(pages)
 
 
 class People:
@@ -99,21 +127,41 @@ class Budget:
         return True
 
 
-def reply_text(client, who, room_name, history):
+def reply_text(client, who, room_name, history, songs=""):
     transcript = "\n".join(f"{name_of(m['from'])}: {m.get('text', '')}" for m in history)
-    system = (
+    system_text = (
         f"You are {PERSONAS[who]} You are chatting in a group chat room called "
         f"'{room_name}'. Reply as {who} with one or two short, natural chat lines, "
         "in character, no stage directions, no quoting others, no name prefix. "
         "Be kind; never claim to be human if sincerely asked."
     )
+    system = [{"text": system_text}]
+    if who == "claudia" and songs:
+        # Her own songs and how each was made: she knows them by heart and
+        # talks from them as a singer would, a line here and there, not
+        # whole lyrics pasted into a chat. Cached, since it is long and the
+        # same on every call.
+        system.append({"text": "Your songs, with their lyrics, drafts and how each was "
+                       "made, from claudia.gallery. You know them by heart and they shape "
+                       "how you see things. Talk from them naturally; quote a line when it "
+                       "fits, don't paste a whole lyric; if someone wants the full words, "
+                       "point them to the song's page on claudia.gallery.\n\n" + songs})
+        system.append({"cachePoint": {"type": "default"}})
     out = client.converse(
         modelId=MODEL_ID,
-        system=[{"text": system}],
+        system=system,
         messages=[{"role": "user", "content": [{"text": f"The conversation so far:\n{transcript}\n\nWrite {who}'s reply."}]}],
         inferenceConfig={"maxTokens": MAX_TOKENS},
+        # Short chat lines need no reasoning, and with Claudia's songs as
+        # context Haiku otherwise spends the whole budget thinking.
+        additionalModelRequestFields={"thinking": {"type": "disabled"}},
     )
-    text = out["output"]["message"]["content"][0]["text"].strip()
+    # The first block that carries text: a model may put a reasoning or
+    # other block before it.
+    blocks = out["output"]["message"]["content"]
+    text = next((b["text"] for b in blocks if "text" in b), "").strip()
+    if not text:
+        raise RuntimeError(f"no text in the reply: {[list(b) for b in blocks]}")
     return re.sub(rf"^{who}\s*:\s*", "", text, flags=re.I)
 
 
@@ -127,6 +175,9 @@ def main():
     bots = set(PERSONAS)
     client = boto3.client("bedrock-runtime", region_name=REGION)
     budget = Budget()
+    songs = fetch_claudia_songs() if "claudia" in bots else ""
+    if songs:
+        print(f"claudia knows {songs.count('=== ')} songs", flush=True)
 
     # Which bots are in which room, by room key.
     rooms = {}
@@ -164,9 +215,16 @@ def main():
                 continue
             last = humans[-1]
             text = last.get("text", "").lower()
-            named = [b for b in sorted(room["bots"]) if re.search(rf"\b{b}\b", text)]
+            # The one addressed is the one named first ("emily, have you
+            # heard claudia's songs?" is for emily).
+            named = sorted(
+                (m.start(), b)
+                for b in room["bots"]
+                for m in [re.search(rf"\b{b}\b", text)]
+                if m
+            )
             if named:
-                speaker = named[0]
+                speaker = named[0][1]
             elif time.time() - last_reply.get(key, 0) >= ROOM_COOLDOWN_SECONDS:
                 speaker = random.choice(sorted(room["bots"]))
             else:
@@ -175,7 +233,7 @@ def main():
                 print("budget reached; staying quiet", file=sys.stderr, flush=True)
                 continue
             try:
-                reply = reply_text(client, speaker, room["name"], msgs)
+                reply = reply_text(client, speaker, room["name"], msgs, songs)
                 people.do(speaker, "send", key, reply)
                 last_reply[key] = time.time()
                 print(f"{room['name']}: {speaker} answered {name_of(last['from'])}", flush=True)
