@@ -1533,6 +1533,26 @@ From docs/irc-lessons.md "Must do":
   (bead mimid-1wgh.138.19); a new device of the user joins once the
   room is accepted again. Each answer says what the other members see,
   a Commit in all three cases. The system Chat takes all three.
+  A kicked user comes back by asking, never by itself (room-policy-04
+  §2.1, "The user is allowed to re-enter the room at any time";
+  decision mimid-1wgh.364; bead mimid-1wgh.138.26, Mark's choice B):
+  `join <room>` (IRC's service and the system Chat), and JOIN of a
+  channel name the catalogue holds for the room, reach
+  `Agent::join_open`, which adds this device by
+  external Commit as §8.1.1 `canAddOwnClient` lets a listed participant
+  do, whether or not the group holds another client of the user's, and
+  the answer says the members see the device come back. Each kicked
+  device comes back only when it is asked on: the automatic paths
+  (`join_own_rooms`, which skips a room the device holds as left and
+  needs another leaf of the user's in the tree, and the rejoins of
+  `recover_gaps` and `resync`, which need the device's own) still
+  refuse, so `join` after an unplug also brings a device back, on any
+  device. A removed user (off the list) and a banned one (role 1, no
+  `canAddOwnClient`) are refused the GroupInfo by the hub, unless,
+  removed, the room is open; the answer says so. JOIN of the channel
+  name a kicked room had hosts a new room instead, unless the catalogue
+  holds the room, since a left room's name is given up (bug
+  mimid-1wgh.138.27).
   Every command reaches the service four ways, all one handler: `/msg
   *mimid <command>`, the raw verb `MIMID <command>` (`/quote MIMID
   ...`; Mark, 2026-11-22) and `SQUERY *mimid :<command>`, each answered
@@ -2638,9 +2658,10 @@ Added on 2026-11-20:
       update, committed by another user's client; refused when no such
       client is in the group. From the hub's acceptance the room's
       record of the user's acceptance is withdrawn (decision
-      mimid-1wgh.63 item 6), so no sync brings it back; nor does
-      `Agent::join_open`, which refuses a participant with no client in
-      the group as after a kick. `Agent::rejoin_unplugged` and
+      mimid-1wgh.63 item 6), so no sync brings it back.
+      `Agent::join_open`, the user's request, does, on any device, as
+      after a kick (decision mimid-1wgh.364; bead mimid-1wgh.138.26).
+      `Agent::rejoin_unplugged` and
       `Store::rejoin_unplugged` do, on the device that unplugged only
       (bead mimid-1wgh.138.17): from the hub's acceptance of the Removes
       that device keeps the room in its state's `unplugged` list, the

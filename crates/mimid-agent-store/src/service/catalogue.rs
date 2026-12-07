@@ -35,6 +35,19 @@ pub const LOOKUP_WARNING: &str = "a look-up asks the room's hub about the room: 
      and the hub learn that you asked, and whoever runs the hub can tell the room's owner, or \
      whoever showed you the room, that you looked";
 
+/// What a join that was sent revealed (§5.3), after `joining <room>: `.
+/// A participant whose clients were all kicked comes back this way, on
+/// request only (room-policy-04 §2.1; decision mimid-1wgh.364; bead
+/// mimid-1wgh.138.26), and the others see this device return.
+pub const JOIN_SEEN: &str = "its members, its hub and your provider now see that you joined, \
+     or, if you are still one of its participants (kicked, say), that this device came back";
+
+/// What a join the room's hub or policy refused means, after the
+/// refusal: a kick is undone by asking, a removal or a ban is not
+/// (decision mimid-1wgh.364).
+pub const JOIN_REFUSED: &str = "only a participant (one kicked, say) or, in an open room, \
+     anyone may join; a removed user needs an invite, a banned one an unban";
+
 /// `seconds` since the UNIX epoch as the UTC date `YYYY-MM-DD`.
 #[must_use]
 pub fn day(seconds: u64) -> String {
@@ -290,13 +303,15 @@ pub(super) async fn join<C: Caller + Send>(caller: &mut C, room: &str) {
     let store = caller.store();
     match store.join_catalogue_room(&uri).await {
         Ok(uri) => caller.say(&format!(
-            "joining {uri}: its members, its hub and your provider now see that you joined; \
-             the room follows at the next sync"
+            "joining {uri}: {JOIN_SEEN}; the room follows at the next sync"
         )),
         Err(ActionError::Agent(AgentError::NotPermitted { .. })) => caller.say(&format!(
             "{uri} cannot be joined from outside: its role 0 lacks canOpenJoin; ask a member \
              for an invite"
         )),
+        Err(error) if error.refused_by_hub_or_policy() => {
+            caller.say(&format!("join of {uri} failed: {error}; {JOIN_REFUSED}"));
+        }
         Err(error) => caller.say(&format!("join of {uri} failed: {error}")),
     }
 }

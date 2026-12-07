@@ -66,7 +66,7 @@
 //! | `sync` | syncs now, and says what the sync did | yes |
 //! | `catalogue [<text>]` | lists the room catalogue, newest first, numbered, from what is stored ([`catalogue`]; docs/design/room-catalogue.md §6.1) | yes |
 //! | `lookup <room> [again]` | asks the room's hub about one room (`Store::lookup_room`, §5) | yes |
-//! | `join <room>` | joins a room by external Commit (`Store::join_catalogue_room`) | yes |
+//! | `join <room>` | joins a room by external Commit (`Store::join_catalogue_room`), or brings this device back into one the user was kicked from, never by itself (room-policy-04 §2.1; decision mimid-1wgh.364) | yes |
 //! | `forget-room <room>` | deletes a room from the catalogue (`Store::forget_catalogue_room`) | yes |
 //! | `create <#name> [discoverable] [open] [public]` | hosts a room with that access (`Store::create_room_with`, §7.1) | yes, its name free text ([`RoomName::Text`]; decision mimid-1wgh.344) |
 //! | `access <room> [discoverable or private] [open or invite] [public]` | shows or changes a room's access (`Store::set_room_access`, §7.2) | yes |
@@ -78,7 +78,7 @@
 //! | `report <room> <msgid>... [<reason>]` | reports messages to the room's hub as abusive (`Store::report`) | yes |
 //! | `leave <room>` | leaves the room: off its participant list, with every device (`Store::leave`); refused in a fixed-membership room, citing room-policy-04 §5 and naming `unplug` ([`leave`]; bead mimid-1wgh.138.2) | yes |
 //! | `unplug <room>` | takes every device of the user out of the room's group and leaves the user a participant (`Store::remove_own_clients`, room-policy-04 §5, §8.1.2 `canRemoveOwnClient`): the one way out of a one-to-one room ([`leave`]) | yes |
-//! | `plug <room>` | undoes `unplug` from the device that ran it: this device rejoins by external Commit, the user still a participant (`Store::rejoin_unplugged`, room-policy-04 §8.1.1 `canAddOwnClient`); refused on a device that did not unplug the room, so a kicked user is not let back ([`leave`]; bead mimid-1wgh.138.17) | yes |
+//! | `plug <room>` | undoes `unplug` from the device that ran it: this device rejoins by external Commit, the user still a participant (`Store::rejoin_unplugged`, room-policy-04 §8.1.1 `canAddOwnClient`); refused on a device that did not unplug the room, so a kicked user is not let back by it ([`leave`]; bead mimid-1wgh.138.17) | yes |
 //! | `msgid <msgid or message ID>` | the message a client's msgid (a ULID) or a trace's message ID (64 hex digits) names: its message ID and msgid, room, sender and the time the hub accepted it, from the records only ([`msgid`]; bead mimid-1wgh.138.3) | yes |
 //! | `status` | what waits in the agent's outbox, room by room (each kind of entry, how often the oldest was sent again, how long a `retryAfter` holds the room), and which groups this device holds out of sync or behind a gap; read without the agent's lock ([`status`]; bead mimid-1wgh.138.6) | yes |
 //! | `ban <room> <user> [<expiry>] [<reason>]` | bans the user: the room's "banned" role and every device removed, in one Commit (`Store::ban`, room-policy-04 §8.1.3 `canBan`); the reason and the expiry are kept here only, the expiry a duration as `expire` takes it, with its unit; a user banned already gets the terms given, with nothing sent (`Store::set_ban_terms`) ([`moderation`]; bead mimid-1wgh.138.9) | yes |
@@ -277,7 +277,8 @@ pub const HELP: &[&str] = &[
     "                discoverable rooms you are in, rooms you looked up",
     "  lookup <room> [again]  ask the room's hub what the room is now; the hub",
     "                learns that you asked; again asks a room that was closed",
-    "  join <room>   join a room from outside at once, if it is open",
+    "  join <room>   join a room from outside at once, if it is open, or come",
+    "                back to one you were kicked from",
     "  forget-room <room>  delete a room from the catalogue",
     "  create #name [discoverable] [open] [public]  host a room that anyone may",
     "                find, join, or both (public)",
@@ -286,7 +287,7 @@ pub const HELP: &[&str] = &[
     "  remove #channel <nick> [<reason>]  take someone out of the room, as",
     "                KICK does: only a new invite brings them back",
     "  kick #channel <nick> [<reason>]  take someone's devices out of the room;",
-    "                they stay a participant, and their devices can rejoin",
+    "                they stay a participant, and may come back with join",
     "  report #channel <msgid>... [<reason>]  report messages to the room's hub",
     "                as abusive; <reason> is a number 0-255, then free text",
     "  xdcc list [#channel]  number the newest attachments, here or in one",
@@ -507,7 +508,7 @@ pub const SYSTEM_CHAT_ROOM_HELP: &[(&str, &[&str])] = &[
         "kick",
         &[
             "  kick <room> <user> [<reason>]  take someone's devices out of the room;",
-            "                they stay a participant, and their devices can rejoin",
+            "                they stay a participant, and may come back with join",
         ],
     ),
     (

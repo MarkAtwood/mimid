@@ -786,6 +786,13 @@ enum JoinAs {
     /// this device removed them all ([`Agent::rejoin_unplugged`]; §8.1.1
     /// `canAddOwnClient`).
     Unplugged,
+    /// A new client of a participant, on the user's explicit request of
+    /// this one room ([`Agent::join_open`]; §8.1.1 `canAddOwnClient`).
+    /// The group need hold no client of the user: one whose clients were
+    /// all kicked "is allowed to re-enter the room at any time"
+    /// (room-policy-04 §2.1), and does so by asking, never by itself
+    /// (decision mimid-1wgh.364; bead mimid-1wgh.138.26).
+    Requested,
     /// A user not in the participant list, who adds itself to it in
     /// `role` (§8.1.1 `canOpenJoin`; [`Agent::join_open`]).
     Open {
@@ -3371,7 +3378,10 @@ impl Agent {
     /// device that got the Welcome decides that ([`Agent::join`]). A room
     /// also joins only if the group already holds a client of this user,
     /// so a participant whose clients were all kicked does not come back
-    /// this way, and never if this device has a pending invite to it. The
+    /// this way, only by asking ([`Agent::join_open`]; decision
+    /// mimid-1wgh.364), and never if this device has a pending invite to
+    /// it. A room this device has a record of, one it left or was removed
+    /// from included, is not joined either. The
     /// hub's room policy decides (room-policy-04 §8.1.1 `canAddOwnClient`).
     ///
     /// First, it records each room this device is an active member of as
@@ -3754,7 +3764,15 @@ impl Agent {
     /// (room-policy-04 §8.1.1 `canOpenJoin`; decision mimid-1wgh.322). A
     /// user already in it joins as a new client of its own, with no
     /// change to the list (§8.1.1 `canAddOwnClient`), as
-    /// [`Agent::join_own_rooms`] does (decision mimid-1wgh.339 item 1).
+    /// [`Agent::join_own_rooms`] does (decision mimid-1wgh.339 item 1),
+    /// but whether or not the group holds another client of the user's:
+    /// a participant whose clients were all kicked "is allowed to re-enter
+    /// the room at any time" (room-policy-04 §2.1), and this call, the
+    /// user's own request, is how mimid's agent does so, never by itself
+    /// (decision mimid-1wgh.364; bead mimid-1wgh.138.26). The others see
+    /// the Commit that adds this device. A user removed from the list, or
+    /// banned in it (a role without `canAddOwnClient`), is refused the
+    /// GroupInfo by the hub unless, removed, the room is open.
     /// A user not in it, of a room whose role 0 does not hold
     /// `canOpenJoin`, is refused before any Commit is made (item 2). The
     /// Commit goes through the outbox as every external Commit does, and
@@ -3820,9 +3838,11 @@ impl Agent {
         let participant = participants
             .iter()
             .any(|pair| normalized_uri(&String::from_utf8_lossy(&pair.user)) == me);
-        // Decision mimid-1wgh.339 items 1 and 2.
+        // Decision mimid-1wgh.339 items 1 and 2; a participant with no
+        // client in the group, kicked, comes back this way on request
+        // (decision mimid-1wgh.364; bead mimid-1wgh.138.26).
         let join_as = if participant {
-            JoinAs::OwnClient { rejoin: false }
+            JoinAs::Requested
         } else {
             let role = details
                 .roles_list
@@ -3875,9 +3895,10 @@ impl Agent {
     ///
     /// Only the device that unplugged the room may: a user whom another
     /// member kicked is also listed with no client, and
-    /// [`Agent::join_own_rooms`] and [`Agent::join_open`] keep that user
-    /// out (decision mimid-1wgh.61 item 3). This device's own record of
-    /// the unplug is what tells the two apart.
+    /// [`Agent::join_own_rooms`] keeps that user out (decision
+    /// mimid-1wgh.61 item 3), who comes back only by asking
+    /// ([`Agent::join_open`]; decision mimid-1wgh.364). This device's own
+    /// record of the unplug is what tells the two apart.
     ///
     /// # Errors
     ///
@@ -4170,7 +4191,7 @@ impl Agent {
         // room-policy-04 §8.1.1 canOpenJoin: the joiner "can add itself",
         // which it does in its own external Commit (bead mimid-1wgh.4.80).
         let app_updates = match join_as {
-            JoinAs::OwnClient { .. } | JoinAs::Unplugged => Vec::new(),
+            JoinAs::OwnClient { .. } | JoinAs::Unplugged | JoinAs::Requested => Vec::new(),
             JoinAs::Open { role } => {
                 vec![list_change(vec![], &[self.me.as_str()], role).map_err(never)?]
             }
@@ -4432,9 +4453,12 @@ impl Agent {
         }
         // Decision mimid-1wgh.61 item 3: another client of this user is
         // in the group. A rejoin replaces this device's own leaf, an open
-        // join adds a user who has no client in it yet, and a rejoin
-        // after an unplug one whose clients this device removed (bead
-        // mimid-1wgh.138.17).
+        // join adds a user who has no client in it yet, a rejoin after an
+        // unplug one whose clients this device removed (bead
+        // mimid-1wgh.138.17), and a join the user asked for may bring
+        // back a participant whose clients were all kicked (decision
+        // mimid-1wgh.364; bead mimid-1wgh.138.26): only the automatic
+        // join of JoinAs::OwnClient is held to it.
         let me = normalized_uri(&self.me);
         let own_leaf = member.own_leaf_index();
         // Decision mimid-1wgh.364 item 2: a rejoin replaces this device's

@@ -120,12 +120,13 @@
 //! - [`Agent::remove_own_clients`] (room-policy-04 §5, §8.1.2
 //!   `canRemoveOwnClient`) is refused when no client of another user is
 //!   in the group, since nobody could commit it. Its participant stays
-//!   listed with no client. Only [`Agent::rejoin_unplugged`] on the
-//!   device that removed them brings the user's devices back, and only
-//!   that device: [`Agent::join_own_rooms`] skips the room, since the
-//!   record of the user's acceptance is withdrawn, [`Agent::join_open`]
-//!   refuses a participant with no client in the group, as after a kick,
-//!   and a new invite cannot add a user who is still a participant. Once
+//!   listed with no client. Nothing brings the user's devices back by
+//!   itself: [`Agent::join_own_rooms`] skips the room, since the record
+//!   of the user's acceptance is withdrawn, and a new invite cannot add a
+//!   user who is still a participant. [`Agent::rejoin_unplugged`] on the
+//!   device that removed them does, and so does [`Agent::join_open`],
+//!   the user's request, on any device, as after a kick (decision
+//!   mimid-1wgh.364). Once
 //!   it has rejoined, a new device of the user joins by its next
 //!   [`Agent::join_own_rooms`], but the user's other devices that the
 //!   unplug took out stay out (bead mimid-1wgh.138.19).
@@ -174,7 +175,9 @@
 //!   [`Agent::unban`] gives role 2 back and adds no client, and the
 //!   user's devices do not rejoin by themselves (an admin removes and
 //!   invites the user again); a kicked user stays a participant whose
-//!   devices do not come back by themselves either. Every operation is
+//!   devices do not come back by themselves either, only each on the
+//!   user's request ([`Agent::join_open`]; room-policy-04 §2.1, decision
+//!   mimid-1wgh.364). Every operation is
 //!   one Commit by this device; there are no moderation proposals.
 //! - A room keeps the `roles_list` it was created with. Rooms hosted by an
 //!   earlier version have no admin role, and in them every member holds

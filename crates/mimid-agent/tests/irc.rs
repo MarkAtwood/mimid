@@ -3673,6 +3673,67 @@ async fn monitor_reports_reachability_not_participation() {
     alice.stop().await;
 }
 
+/// A kicked user comes back by asking (room-policy-04 §2.1: "The user is
+/// allowed to re-enter the room at any time"; decision mimid-1wgh.364;
+/// bead mimid-1wgh.138.26): after the service's `kick`, bob's `join` of
+/// the room adds his device by external Commit, the answer says the
+/// others see it return, he gets the channel back, and alice's MONITOR
+/// reports him reachable again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kicked_user_comes_back_by_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &ALL_CAPS).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    a.send(&format!("MONITOR + {BOB_NICK}")).await;
+    a.until_command("730").await;
+
+    a.send(&format!("PRIVMSG *mimid :kick #lobby {BOB_NICK}"))
+        .await;
+    a.until_command("731").await;
+    b.until("bob out of #lobby", |m| {
+        ["PART", "KICK"].contains(&m.command.as_str()) && m.params[0] == "#lobby"
+    })
+    .await;
+
+    // The service's answer comes either way, so a refused join fails
+    // here rather than leaving the waits below with nothing to wait for.
+    let uri = alice
+        .store
+        .state()
+        .rooms
+        .values()
+        .next()
+        .unwrap()
+        .uri
+        .clone();
+    b.send(&format!("PRIVMSG *mimid :join {uri}")).await;
+    let said = service_says(&mut b).await;
+    assert!(
+        said.starts_with(&format!("joining {uri}: ")) && said.contains("this device came back"),
+        "{said}"
+    );
+    let back = b
+        .until("bob's JOIN #lobby again", |m| {
+            m.command == "JOIN" && m.source == BOB_MASK
+        })
+        .await;
+    assert_eq!(back.params[0], "#lobby");
+    let online = a.until_command("730").await;
+    assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
 /// The nicks of the NAMES reply to `NAMES channel`, prefixes stripped.
 async fn names_of(irc: &mut Irc, channel: &str) -> Vec<String> {
     irc.send(&format!("NAMES {channel}")).await;

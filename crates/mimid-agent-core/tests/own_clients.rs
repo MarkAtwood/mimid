@@ -12,11 +12,12 @@
 //!   still names the user, in the role it had.
 //! - The leaves the other member sees: none of the user's.
 //! - Each of the user's devices gets `Event::Left`.
-//! - The room does not come back: `Agent::join_own_rooms` on each of the
-//!   user's devices, and on a new one, joins nothing (decision
-//!   mimid-1wgh.63 item 6: a device that left withdraws the record of
-//!   the user's acceptance). Nor does `Agent::join_open`, the user's own
-//!   request, while the group holds no client of the user.
+//! - The room does not come back by itself: `Agent::join_own_rooms` on
+//!   each of the user's devices, and on a new one, joins nothing
+//!   (decision mimid-1wgh.63 item 6: a device that left withdraws the
+//!   record of the user's acceptance). The user's own request,
+//!   `Agent::join_open`, would bring any device back, as after a kick
+//!   (decision mimid-1wgh.364; tests/admin.rs), and is not made here.
 //! - The way back (bead mimid-1wgh.138.17): `Agent::rejoin_unplugged` on
 //!   the device that unplugged joins by external Commit (§8.1.1
 //!   `canAddOwnClient`, the user still a participant); the hub accepts
@@ -147,16 +148,6 @@ async fn bob_unplugs(options: &HostOptions, kick: bool) {
     let own = bob3.join_own_rooms().await.unwrap();
     assert!(own.joined.is_empty(), "{own:?}");
     assert!(own.failed.is_empty(), "{own:?}");
-    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
-
-    // Nor does join: with no client of bob's in the group, his external
-    // Commit is refused before it is sent, as after a kick (decision
-    // mimid-1wgh.61 item 3).
-    let refused = bob.join_open(&room).await;
-    assert!(
-        matches!(&refused, Err(AgentError::Invalid(why)) if why.contains("no client of")),
-        "{refused:?}"
-    );
     assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
 
     // The way back is the device that unplugged: bob's second device,

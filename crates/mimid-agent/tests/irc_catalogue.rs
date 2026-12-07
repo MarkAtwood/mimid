@@ -34,6 +34,7 @@ use mimid_agent_store::catalogue::NewSighting;
 use mimid_agent_store::record::{
     CatalogueDetails, CatalogueRoom, DetailsRecord, DetailsSource, RoomFacts, SightingKind,
 };
+use mimid_agent_store::service::catalogue::JOIN_SEEN;
 use mimid_agent_store::{State, Store};
 use mimid_frontend::flow;
 use mimid_live::OpKind;
@@ -453,8 +454,7 @@ async fn the_catalogue_on_irc_across_two_providers() {
     assert_eq!(
         said,
         [format!(
-            "joining {}: its members, its hub and your provider now see that you joined; the \
-             room follows at the next sync",
+            "joining {}: {JOIN_SEEN}; the room follows at the next sync",
             drop_in.uri
         )]
     );
