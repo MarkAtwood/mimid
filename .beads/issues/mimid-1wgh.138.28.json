@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.138.28",
+  "title": "IRC JOIN of a left room's name while this device's leave is still in progress: say so, not 'this device is in \u003croom\u003e already'",
+  "description": "Found fixing the livelock (mimid-2f1o): since mimid-1wgh.138.27 (decision mimid-1wgh.367), JOIN of a left room's channel tries to go back in first; while the device's own record is still Leaving (its daemon has not yet synced the Commit that removed it), join_catalogue_room fails with 'this device is in \u003croom\u003e already' and IRC answers 403 'Cannot join \u003curi\u003e, the room you left: this device is in \u003curi\u003e already'. Correct by 367 but reads oddly. Answer instead that the leave is still going through and to try again in a moment (a NOTICE plus 403, or wait for the leave to finish before answering).",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T17:01:42.369566043Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T17:01:42.369566043Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.138.28",
+      "depends_on_id": "mimid-1wgh.138",
+      "type": "parent-child",
+      "created_at": "2026-12-07T17:01:42.419216642Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
