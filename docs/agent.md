@@ -541,7 +541,7 @@ Clients log in with the agent token or an app password, exactly as with `[irc]`:
 
 **Running several.** The agent's in-process `[irc]` and any number of `mimid-irc` programs may run against one agent at once, each with its own `state_dir` and `instance`. They name people and rooms independently, each in its own store: the same room can be `#lobby` on one and `#lobby-x7q2` on another if their names were given in a different order, a query closed on one stays open on the other, and each shows the system notices its own logins have not seen. Give each its own `listen` port.
 
-What `mimid-irc` cannot do that `[irc]` can: send a call (`*mimid call`; send it from a JMAP client of the agent), show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list. The room catalogue's commands work there, but a number from `catalogue` is refused (give the channel or the room URI), and a change of `MODE ±s±i` or a catalogue `JOIN` that the room's policy refuses is answered with a NOTICE or 403 instead of 482 or 473 (bead mimid-ltf0).
+What `mimid-irc` cannot do that `[irc]` can: show the user's own DID in `WHOIS` (`/msg *mimid identity <your nick>` asks the agent), and add a node to the agent's `tailnet deny` list. The room catalogue's commands work there, but a number from `catalogue` is refused (give the channel or the room URI), and a change of `MODE ±s±i` or a catalogue `JOIN` that the room's policy refuses is answered with a NOTICE or 403 instead of 482 or 473 (bead mimid-ltf0).
 
 ## Goguma
 

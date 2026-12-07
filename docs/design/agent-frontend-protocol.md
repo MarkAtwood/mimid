@@ -803,9 +803,12 @@ since superseded by decision mimid-1wgh.177).
    part is the client's `ChangeHook`), and those service commands'
    `Caller`, which hands out the `Store` itself. What an IRC user sees
    when the agent cannot do a request, and how IRC answers what the
-   protocol does not carry (a call, the user's own DID), is decision
+   protocol does not carry (the user's own DID), is decision
    mimid-1wgh.301; a test runs one scenario on both paths and requires
-   the same lines. Then the program (bead mimid-wmdj.1.7; decision
+   the same lines. A call has no request of its own either, but
+   `*mimid call` goes to the agent as `Service`, the channel sent as
+   the room's URI, as the other room commands do (bead
+   mimid-1wgh.138.21, which supersedes .301's refusal of it). Then the program (bead mimid-wmdj.1.7; decision
    mimid-1wgh.303): `mimid-irc`, the crate `crates/mimid-irc` (a crate
    and not a bin of mimid-agent-irc, so the library the agent links
    gains none of a program's dependencies). It has its own TOML file

@@ -294,8 +294,7 @@
 //!   connections stay open and are told, PING is answered at once, every
 //!   write is refused with [`mimid_agent_store::api::AGENT_DOWN`] in the
 //!   command's own failure reply and nothing is queued, and a login
-//!   cannot be checked and is told so. `*mimid call` cannot be sent (the
-//!   protocol has no request for a call). WHOIS and METADATA say the
+//!   cannot be checked and is told so. WHOIS and METADATA say the
 //!   user's own DID is not known here. The `*mimid` commands that run at
 //!   the agent name users in their answers by URI, not by nick. `PING`
 //!   waits for the agent's lock at the agent, so a PONG says as much as
