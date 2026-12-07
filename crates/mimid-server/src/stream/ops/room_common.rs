@@ -107,6 +107,27 @@ pub(super) async fn has_bound_chat(
 /// `tooLarge` (decision mimid-1wgh.81).
 pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError {
     match error {
+        // Decision mimid-1wgh.361: this server's hub's room, or the room's
+        // hub elsewhere, is over its delay target; the client is told
+        // when to try again (docs/design/binary-live-stream.md §5.6).
+        FollowerError::Relay(RelayError::Hub(crate::hub::HubError::Busy { retry_after_s })) => {
+            OpError::rate_limited(retry_after_s)
+        }
+        FollowerError::Relay(
+            RelayError::Peer(PeerError::Rejected {
+                status: 429,
+                retry_after,
+                ..
+            })
+            | RelayError::Hub(crate::hub::HubError::Peer(PeerError::Rejected {
+                status: 429,
+                retry_after,
+                ..
+            })),
+        ) => OpError::rate_limited(match retry_after {
+            Some(crate::peer::RetryAfter::Delay(delay)) => delay.as_secs().max(1),
+            _ => crate::admission::DEFAULT_RETRY_AFTER_S,
+        }),
         FollowerError::Relay(
             RelayError::Peer(error) | RelayError::Hub(crate::hub::HubError::Peer(error)),
         ) => {

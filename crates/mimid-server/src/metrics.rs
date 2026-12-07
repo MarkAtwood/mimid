@@ -47,6 +47,10 @@ pub struct Metrics {
     /// `mimid.fanout.dropped`: fanout rows a peer refused for good and
     /// mimid dropped, by `peer` and `status`.
     pub fanout_dropped: Counter<u64>,
+    /// `mimid.admission.refusals`: requests refused `429` or
+    /// `rateLimited` before any work, by `queue` (`peer`, `claimed` or
+    /// `room`; `crate::admission`, decision mimid-1wgh.361).
+    pub admission_refusals: Counter<u64>,
 }
 
 /// The process's [`Metrics`], built on first use from the global meter.
@@ -86,6 +90,10 @@ pub fn instruments() -> &'static Metrics {
             fanout_dropped: meter
                 .u64_counter("mimid.fanout.dropped")
                 .with_description("Fanout deliveries a peer refused for good, dropped")
+                .build(),
+            admission_refusals: meter
+                .u64_counter("mimid.admission.refusals")
+                .with_description("Requests refused before any work: a queue over its delay target")
                 .build(),
         }
     })

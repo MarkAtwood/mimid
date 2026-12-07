@@ -334,7 +334,7 @@ pub(super) fn check_room_metadata(observer: &Observer, room_id: &str) -> Result<
 /// [`HubError::InvalidParticipantList`] if this group's list does not
 /// decode.
 pub(super) fn check_parent(
-    rooms: &std::collections::BTreeMap<String, super::Room>,
+    rooms: &std::collections::BTreeMap<String, super::registry::Entry>,
     room_id: &str,
     observer: &Observer,
 ) -> Result<(), HubError> {
@@ -356,10 +356,13 @@ pub(super) fn check_parent(
         .unwrap_or_default();
     // A room is not its own parent: the subset rule would hold of it
     // trivially.
+    // The parent as its facts have it (`registry.rs`): its state as of
+    // its last accepted Commit.
     let parent = rooms
         .get(&parent_id)
         .filter(|_| parent_id != room_id)
-        .and_then(|room| super::state::room_state(&room.observer, &parent_id).ok())
+        .map(|entry| &entry.facts)
+        .filter(|facts| facts.usable)
         .ok_or_else(|| HubError::ParentNotHosted {
             parent_id: parent_id.clone(),
         })?;
@@ -374,10 +377,7 @@ pub(super) fn check_parent(
         .ok_or(HubError::MissingParticipantList)?;
     let participants = ParticipantListData::tls_deserialize_exact(participants)
         .map_err(HubError::InvalidParticipantList)?;
-    match super::policy::participants_outside_parent(
-        &users(&participants),
-        &users(&parent.participants),
-    ) {
+    match super::policy::participants_outside_parent(&users(&participants), &parent.participants) {
         0 => Ok(()),
         outside => Err(HubError::NotInParent { outside }),
     }

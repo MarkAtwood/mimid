@@ -671,6 +671,10 @@ pub struct ProviderAuth {
     /// Nonces seen on verified signatures, shared by the signature
     /// mechanisms.
     nonces: Arc<NonceCache>,
+    /// The peers' admission, whose penalty box refuses a boxed peer's
+    /// known client certificate before the body is read
+    /// ([`ProviderAuth::with_admission`]).
+    admission: Option<Arc<crate::admission::Peers>>,
 }
 
 impl fmt::Debug for ProviderAuth {
@@ -707,7 +711,19 @@ impl ProviderAuth {
             base_url: base_url.to_string().trim_end_matches('/').to_owned(),
             clock,
             observed: Mutex::new(BTreeSet::new()),
+            admission: None,
         }
+    }
+
+    /// Refuses a request whose client certificate is the one a peer in
+    /// `peers`' penalty box last authenticated with, before its body is
+    /// read (`crate::admission`; decision mimid-1wgh.361). `peers` is the
+    /// one the router admits through
+    /// ([`crate::http::router_with_admission`]).
+    #[must_use]
+    pub fn with_admission(mut self, peers: Arc<crate::admission::Peers>) -> Self {
+        self.admission = Some(peers);
+        self
     }
 
     /// Adds mechanism 2, DNS-published keys looked up with `resolver`
@@ -812,6 +828,27 @@ pub async fn check(
     let Some(from) = from_domain(request.headers()) else {
         return next.run(request).await;
     };
+    // A peer in the penalty box presenting the certificate it last
+    // authenticated with is refused before its body is read: presenting
+    // the certificate proved its key, which a `From` claim cannot
+    // (decision mimid-1wgh.361).
+    if let Some(peers) = &auth.admission
+        && let Some(leaf) = request
+            .extensions()
+            .get::<ClientCertificate>()
+            .and_then(|certificate| certificate.chain.first())
+        && let Some(refused) = peers.boxed_certificate(from.as_str(), &pkix::leaf_key_id(leaf))
+    {
+        crate::metrics::instruments()
+            .admission_refusals
+            .add(1, &[opentelemetry::KeyValue::new("queue", "peer")]);
+        tracing::debug!(
+            peer = from.as_str(),
+            retry_after_s = refused.retry_after_s,
+            "request refused before its body: the peer is in the penalty box"
+        );
+        return crate::http::too_many_requests(refused.retry_after_s);
+    }
     let (mut parts, body) = request.into_parts();
     let path = parts
         .uri

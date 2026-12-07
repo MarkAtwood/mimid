@@ -380,11 +380,24 @@ impl Store {
     /// Returns [`StoreError::OutOfRange`] if `id` exceeds `i64::MAX`, and
     /// [`StoreError::Sqlx`] if the delete fails.
     pub async fn mark_delivered(&self, id: u64) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM outbox WHERE id = ?")
-            .bind(to_sql_int(id)?)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.delete_outbox_row(id).await
+    }
+
+    /// Deletes outbox row `id`, in the next group's transaction
+    /// (`store::group`).
+    async fn delete_outbox_row(&self, id: u64) -> Result<(), StoreError> {
+        let id = to_sql_int(id)?;
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    sqlx::query("DELETE FROM outbox WHERE id = ?")
+                        .bind(id)
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await
     }
 
     /// Removes row `id` without delivering it: the destination refused it
@@ -395,11 +408,7 @@ impl Store {
     /// Returns [`StoreError::OutOfRange`] if `id` exceeds `i64::MAX`, and
     /// [`StoreError::Sqlx`] if the delete fails.
     pub async fn drop_refused(&self, id: u64) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM outbox WHERE id = ?")
-            .bind(to_sql_int(id)?)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        self.delete_outbox_row(id).await
     }
 
     /// Records a failed attempt on row `id`: counts it and sets the time of
@@ -410,12 +419,22 @@ impl Store {
     /// Returns [`StoreError::OutOfRange`] if `id` or `next_attempt_at`
     /// exceeds `i64::MAX`, and [`StoreError::Sqlx`] if the update fails.
     pub async fn record_attempt(&self, id: u64, next_attempt_at: u64) -> Result<(), StoreError> {
-        sqlx::query("UPDATE outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?")
-            .bind(to_sql_int(next_attempt_at)?)
-            .bind(to_sql_int(id)?)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        let (id, next_attempt_at) = (to_sql_int(id)?, to_sql_int(next_attempt_at)?);
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    sqlx::query(
+                        "UPDATE outbox SET attempts = attempts + 1, next_attempt_at = ? \
+                         WHERE id = ?",
+                    )
+                    .bind(next_attempt_at)
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
     }
 }
 

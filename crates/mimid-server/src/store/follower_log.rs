@@ -80,6 +80,46 @@ pub struct NewFanout<'a> {
     pub welcome_refs: Vec<&'a [u8]>,
 }
 
+/// A [`NewFanout`] owned, for a write the committer runs later.
+struct OwnedFanout {
+    bytes: Vec<u8>,
+    hash: [u8; 32],
+    message_hash: [u8; 32],
+    sender_msg_id: [u8; 16],
+    hub_timestamp: u64,
+    kind: FanoutKind,
+    group_id: Option<Vec<u8>>,
+    welcome_refs: Vec<Vec<u8>>,
+}
+
+impl OwnedFanout {
+    fn of(message: &NewFanout<'_>) -> Self {
+        Self {
+            bytes: message.bytes.to_vec(),
+            hash: message.hash,
+            message_hash: message.message_hash,
+            sender_msg_id: message.sender_msg_id,
+            hub_timestamp: message.hub_timestamp,
+            kind: message.kind,
+            group_id: message.group_id.map(<[u8]>::to_vec),
+            welcome_refs: message.welcome_refs.iter().map(|r| r.to_vec()).collect(),
+        }
+    }
+
+    fn new_fanout(&self) -> NewFanout<'_> {
+        NewFanout {
+            bytes: &self.bytes,
+            hash: self.hash,
+            message_hash: self.message_hash,
+            sender_msg_id: self.sender_msg_id,
+            hub_timestamp: self.hub_timestamp,
+            kind: self.kind,
+            group_id: self.group_id.as_deref(),
+            welcome_refs: self.welcome_refs.iter().map(Vec::as_slice).collect(),
+        }
+    }
+}
+
 /// What [`Store::append_fanout`] wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendedFanout {
@@ -218,43 +258,59 @@ impl Store {
         fanout_seq: u64,
     ) -> Result<AppendedFanout, StoreError> {
         let received_at = to_sql_int(received_at)?;
-        let mut tx = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO follower_room (room_id, hub_domain, first_seen) VALUES (?, ?, ?) \
-             ON CONFLICT (room_id) DO NOTHING",
-        )
-        .bind(room_id)
-        .bind(hub_domain.as_str())
-        .bind(received_at)
-        .execute(&mut *tx)
-        .await?;
-        if let Some(group_id) = messages.iter().find_map(|message| message.group_id) {
-            sqlx::query(
-                "UPDATE follower_room SET group_id = ? WHERE room_id = ? AND group_id IS NULL",
-            )
-            .bind(group_id)
-            .bind(room_id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let gap = note_position(&mut tx, room_id, fanout_seq).await?;
-        let mut new_seqs = Vec::new();
-        for message in messages {
-            if let Some(seq) = insert_fanout(&mut tx, room_id, received_at, message).await? {
-                new_seqs.push(from_sql_int(seq)?);
-            }
-        }
-        let group_id: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT group_id FROM follower_room WHERE room_id = ?")
-                .bind(room_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        Ok(AppendedFanout {
-            new_seqs,
-            group_id,
-            gap_from: gap,
-        })
+        // Owned, for the committer that runs the write in the next group's
+        // transaction (`store::group`; bead mimid-1wgh.6.85).
+        let room_id = room_id.to_owned();
+        let hub_domain = hub_domain.as_str().to_owned();
+        let messages: Vec<OwnedFanout> = messages.iter().map(OwnedFanout::of).collect();
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    let room_id = room_id.as_str();
+                    sqlx::query(
+                        "INSERT INTO follower_room (room_id, hub_domain, first_seen) \
+                         VALUES (?, ?, ?) ON CONFLICT (room_id) DO NOTHING",
+                    )
+                    .bind(room_id)
+                    .bind(hub_domain)
+                    .bind(received_at)
+                    .execute(&mut **tx)
+                    .await?;
+                    if let Some(group_id) = messages
+                        .iter()
+                        .find_map(|message| message.group_id.as_deref())
+                    {
+                        sqlx::query(
+                            "UPDATE follower_room SET group_id = ? \
+                             WHERE room_id = ? AND group_id IS NULL",
+                        )
+                        .bind(group_id)
+                        .bind(room_id)
+                        .execute(&mut **tx)
+                        .await?;
+                    }
+                    let gap = note_position(tx, room_id, fanout_seq).await?;
+                    let mut new_seqs = Vec::new();
+                    for message in &messages {
+                        let message = message.new_fanout();
+                        if let Some(seq) = insert_fanout(tx, room_id, received_at, &message).await?
+                        {
+                            new_seqs.push(from_sql_int(seq)?);
+                        }
+                    }
+                    let group_id: Option<Vec<u8>> =
+                        sqlx::query_scalar("SELECT group_id FROM follower_room WHERE room_id = ?")
+                            .bind(room_id)
+                            .fetch_one(&mut **tx)
+                            .await?;
+                    Ok(AppendedFanout {
+                        new_seqs,
+                        group_id,
+                        gap_from: gap,
+                    })
+                })
+            })
+            .await
     }
 
     /// Every followed room whose fanout this provider could probe, with

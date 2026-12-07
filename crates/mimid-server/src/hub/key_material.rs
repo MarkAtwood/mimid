@@ -131,13 +131,12 @@ pub(super) async fn key_material(
     crate::hub::note_non_user_uri("requestingUser", identity);
 
     let required = {
-        // A `&Room` must not live across an await, and the lock must not be
-        // held across the request to the peer.
-        let rooms = hub.rooms.lock().await;
+        // A `&Room` must not live across an await, and neither the room
+        // nor the gate may be held across the request to the peer.
+        let _gate = hub.gate.read().await;
         // An absent roomId names no hosted room (decision mimid-1wgh.6.63).
-        let room = rooms
-            .get(tbs.room_id.as_str())
-            .ok_or(HubError::NoSuchRoom)?;
+        let held = hub.hold(tbs.room_id.as_str()).await?;
+        let room = held.get()?;
         let state = match room_state(&room.observer, tbs.room_id.as_str()) {
             Ok(state) => state,
             Err(error) => {

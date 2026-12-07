@@ -121,7 +121,23 @@ impl FromRef<Roles> for Arc<Follower> {
 
 /// Builds the server's HTTP router: the directory document and the hub's
 /// and follower's protocol endpoints. `follower` must serve the hub's domain.
+/// Peers are admitted under [`crate::admission::AdmissionLimits::default`].
 pub fn router(directory: Directory, hub: Arc<Hub>, follower: Arc<Follower>) -> Router {
+    let peers = Arc::new(crate::admission::Peers::new(
+        crate::admission::AdmissionLimits::default(),
+    ));
+    router_with_admission(directory, hub, follower, peers)
+}
+
+/// As [`router`], with every protocol request admitted through `peers`
+/// (`crate::admission`; decision mimid-1wgh.361), which the server shares
+/// with [`crate::provider_auth::ProviderAuth::with_admission`].
+pub fn router_with_admission(
+    directory: Directory,
+    hub: Arc<Hub>,
+    follower: Arc<Follower>,
+    peers: Arc<crate::admission::Peers>,
+) -> Router {
     let protocol = Router::new()
         .route("/v1/update/{roomId}", post(update))
         .route("/v1/submitMessage/{roomId}", post(submit_message))
@@ -135,6 +151,7 @@ pub fn router(directory: Directory, hub: Arc<Hub>, follower: Arc<Follower>) -> R
         .route("/v1/identifierQuery/{domain}", post(identifier_query))
         .route("/v1/proxyDownload/{downloadUrl}", get(proxy_download))
         .layer(DefaultBodyLimit::max(MAX_BODY_LEN))
+        .layer(axum::middleware::from_fn_with_state(peers, admit))
         .with_state(Roles { hub, follower });
     // Each request runs in an `http_request` span (see the module
     // documentation). The layer's request, end-of-stream and failure events
@@ -175,6 +192,69 @@ pub fn router(directory: Directory, hub: Arc<Hub>, follower: Arc<Follower>) -> R
         .merge(protocol)
         .layer(axum::middleware::from_fn(record_metrics))
         .layer(trace)
+}
+
+/// Admits a protocol request through its peer's queue
+/// (`crate::admission`) before the handler reads, decodes or writes
+/// anything: the authenticated provider's queue and penalty box when
+/// [`crate::provider_auth::check`] put one in the request, else the
+/// `From` claim's own queue, never a penalty. A request with no usable
+/// `From` goes to its handler, which refuses it `400`. The peer's place
+/// is held until the response is ready.
+async fn admit(
+    State(peers): State<Arc<crate::admission::Peers>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use crate::admission::Source;
+    use crate::provider_auth::{AuthenticatedProvider, Mechanism};
+
+    let authenticated = request.extensions().get::<AuthenticatedProvider>().cloned();
+    let claimed = from_domain(request.headers());
+    let source = match (&authenticated, &claimed) {
+        (Some(provider), _) => Source::Authenticated {
+            domain: provider.domain.as_str(),
+            certificate: matches!(provider.mechanism, Mechanism::Dane | Mechanism::Pkix)
+                .then_some(provider.key_id.as_str()),
+        },
+        (None, Some(domain)) => Source::Claimed(domain.as_str()),
+        (None, None) => return next.run(request).await,
+    };
+    let queue = match source {
+        Source::Authenticated { .. } => "peer",
+        Source::Claimed(_) => "claimed",
+    };
+    match peers.enter(source).await {
+        Ok(place) => {
+            let response = next.run(request).await;
+            drop(place);
+            response
+        }
+        Err(refused) => {
+            crate::metrics::instruments()
+                .admission_refusals
+                .add(1, &[opentelemetry::KeyValue::new("queue", queue)]);
+            tracing::debug!(
+                queue,
+                retry_after_s = refused.retry_after_s,
+                status = StatusCode::TOO_MANY_REQUESTS.as_u16(),
+                "request refused: the peer's queue is over its target"
+            );
+            too_many_requests(refused.retry_after_s)
+        }
+    }
+}
+
+/// `429 Too Many Requests` (RFC 6585 §4) with `Retry-After` in seconds
+/// (RFC 9110 §10.2.3) and the problem type `too-many-requests`
+/// (decision mimid-1wgh.361).
+pub(crate) fn too_many_requests(retry_after_s: u64) -> Response {
+    let mut response = problem(StatusCode::TOO_MANY_REQUESTS, "too-many-requests");
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from(retry_after_s),
+    );
+    response
 }
 
 /// Counts each request and its duration by matched route and status
@@ -627,14 +707,20 @@ async fn identifier_query(
 /// 2026-12-06). Returns `None` if the header is missing, repeated or
 /// malformed.
 fn source_domain(headers: &HeaderMap) -> Option<Domain> {
+    let domain = from_domain(headers)?;
+    Span::current().record("peer", domain.as_str());
+    Some(domain)
+}
+
+/// The domain of the request's single `From` header, `mimi@<domain>`
+/// (protocol-07 §4.1), if it is one.
+fn from_domain(headers: &HeaderMap) -> Option<Domain> {
     let mut values = headers.get_all(header::FROM).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
     };
     let domain = value.to_str().ok()?.strip_prefix(FROM_PREFIX)?;
-    let domain = Domain::try_from(domain.to_owned()).ok()?;
-    Span::current().record("peer", domain.as_str());
-    Some(domain)
+    Domain::try_from(domain.to_owned()).ok()
 }
 
 /// The `400` for a missing or malformed `From` header: a correctly refused
@@ -759,6 +845,8 @@ fn respond(result: Result<Vec<u8>, HubError>) -> Response {
         Err(error) => error,
     };
     let (status, kind): (StatusCode, &str) = match &error {
+        // Decision mimid-1wgh.361: logged and counted where it was refused.
+        HubError::Busy { retry_after_s } => return too_many_requests(*retry_after_s),
         HubError::NoSuchRoom => (StatusCode::NOT_FOUND, "no-such-room"),
         HubError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "undecodable-request"),
         HubError::NotImplemented(_) => (StatusCode::NOT_IMPLEMENTED, "not-implemented"),

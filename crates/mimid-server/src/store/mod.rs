@@ -20,7 +20,10 @@
 //!   file alone is not a whole backup.
 //! - Every commit waits for an fsync of the `-wal` file
 //!   (`synchronous = FULL`), so the store's write rate is the disk's
-//!   flush rate (bead mimid-67e0.7).
+//!   flush rate (bead mimid-67e0.7). The writes of accepted messages,
+//!   Commits, proposals and their delivery are grouped: concurrent ones
+//!   share one transaction and one fsync ([`group`]; bead
+//!   mimid-1wgh.6.85). Other writes commit on their own.
 
 mod accepted;
 mod accounts;
@@ -30,6 +33,7 @@ mod consent;
 mod consent_record;
 pub mod dump;
 mod follower_log;
+pub mod group;
 mod key_packages;
 mod keys;
 mod log;
@@ -157,6 +161,9 @@ pub struct Store {
     /// The cap on each destination's outbox queue
     /// ([`Store::with_outbox_limits`]).
     outbox_limits: OutboxLimits,
+    /// The writes of accepted messages and their delivery, grouped into
+    /// shared transactions (`group`; bead mimid-1wgh.6.85).
+    committer: group::Committer,
 }
 
 impl Store {
@@ -271,6 +278,7 @@ impl Store {
             .connect_with(options.read_only(true))
             .await?;
         Ok(Self {
+            committer: group::Committer::spawn(pool.clone()),
             pool,
             reader,
             revoked: Arc::new(tokio::sync::watch::Sender::new(BTreeSet::new())),
@@ -444,6 +452,11 @@ pub enum StoreError {
     /// The OS CSPRNG failed while minting an id.
     #[error("no system randomness")]
     Random,
+    /// The group of writes this one was part of did not commit, so
+    /// nothing of it is stored (`group`). The cause is logged once for
+    /// the group, as `store_group_commit_failed`.
+    #[error("the write was not committed")]
+    NotCommitted,
 }
 
 #[cfg(test)]
