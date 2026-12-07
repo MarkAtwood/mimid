@@ -104,10 +104,14 @@ impl Store {
         event: &NewEvent<'_>,
         outbox: &[OutboxEntry<'_>],
     ) -> Result<AppendedEvent, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let appended = insert_event(self, &mut tx, event, outbox).await?;
-        tx.commit().await?;
-        Ok(appended)
+        let (event, outbox, store) = (OwnedEvent::of(event), owned(outbox), self.clone());
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    insert_event(&store, tx, &event.new_event(), &entries(&outbox)).await
+                })
+            })
+            .await
     }
 
     /// The fanouts of `room_id` that went to `domain` after
@@ -246,22 +250,29 @@ impl Store {
         proposals: &[&[u8]],
         outbox: &[OutboxEntry<'_>],
     ) -> Result<AppendedEvent, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let appended = insert_event(self, &mut tx, event, outbox).await?;
-        for proposal in proposals {
-            sqlx::query(
-                "INSERT INTO pending_proposal (room_id, epoch, proposal, hub_accepted_time) \
-                 VALUES (?, ?, ?, ?)",
-            )
-            .bind(event.room_id)
-            .bind(to_sql_int(event.epoch)?)
-            .bind(proposal)
-            .bind(to_sql_int(event.accepted_at)?)
-            .execute(&mut *tx)
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(appended)
+        let (event, outbox, store) = (OwnedEvent::of(event), owned(outbox), self.clone());
+        let proposals: Vec<Vec<u8>> = proposals.iter().map(|proposal| proposal.to_vec()).collect();
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    let event = event.new_event();
+                    let appended = insert_event(&store, tx, &event, &entries(&outbox)).await?;
+                    for proposal in proposals {
+                        sqlx::query(
+                            "INSERT INTO pending_proposal \
+                             (room_id, epoch, proposal, hub_accepted_time) VALUES (?, ?, ?, ?)",
+                        )
+                        .bind(event.room_id)
+                        .bind(to_sql_int(event.epoch)?)
+                        .bind(proposal)
+                        .bind(to_sql_int(event.accepted_at)?)
+                        .execute(&mut **tx)
+                        .await?;
+                    }
+                    Ok(appended)
+                })
+            })
+            .await
     }
 
     /// Appends the Commit `event` to its room's log, replaces the room's
@@ -280,27 +291,36 @@ impl Store {
         outbox: &[OutboxEntry<'_>],
     ) -> Result<AppendedEvent, StoreError> {
         let epoch = to_sql_int(snapshot.epoch)?;
-        let mut tx = self.pool.begin().await?;
-        let appended = insert_event(self, &mut tx, event, outbox).await?;
-        let updated = sqlx::query(
-            "UPDATE room SET epoch = ?, group_info = ?, ratchet_tree = ? WHERE room_id = ?",
-        )
-        .bind(epoch)
-        .bind(snapshot.group_info)
-        .bind(snapshot.ratchet_tree)
-        .bind(event.room_id)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() != 1 {
-            return Err(StoreError::Corrupt("committed room is not stored"));
-        }
-        sqlx::query("DELETE FROM pending_proposal WHERE room_id = ? AND epoch < ?")
-            .bind(event.room_id)
-            .bind(epoch)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(appended)
+        let (event, outbox, store) = (OwnedEvent::of(event), owned(outbox), self.clone());
+        let (group_info, ratchet_tree) =
+            (snapshot.group_info.to_vec(), snapshot.ratchet_tree.to_vec());
+        self.committer
+            .write(move |tx| {
+                Box::pin(async move {
+                    let event = event.new_event();
+                    let appended = insert_event(&store, tx, &event, &entries(&outbox)).await?;
+                    let updated = sqlx::query(
+                        "UPDATE room SET epoch = ?, group_info = ?, ratchet_tree = ? \
+                         WHERE room_id = ?",
+                    )
+                    .bind(epoch)
+                    .bind(group_info)
+                    .bind(ratchet_tree)
+                    .bind(event.room_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    if updated.rows_affected() != 1 {
+                        return Err(StoreError::Corrupt("committed room is not stored"));
+                    }
+                    sqlx::query("DELETE FROM pending_proposal WHERE room_id = ? AND epoch < ?")
+                        .bind(event.room_id)
+                        .bind(epoch)
+                        .execute(&mut **tx)
+                        .await?;
+                    Ok(appended)
+                })
+            })
+            .await
     }
 
     /// The pending proposals of `epoch` in `room_id`, in the order they
@@ -394,6 +414,54 @@ impl Store {
                 .await?;
         last.map(from_sql_int).transpose()
     }
+}
+
+/// A [`NewEvent`] owned, for a write the committer runs later
+/// (`store::group`).
+struct OwnedEvent {
+    room_id: String,
+    epoch: u64,
+    accepted_at: u64,
+    kind: EventKind,
+    hash: Vec<u8>,
+}
+
+impl OwnedEvent {
+    fn of(event: &NewEvent<'_>) -> Self {
+        Self {
+            room_id: event.room_id.to_owned(),
+            epoch: event.epoch,
+            accepted_at: event.accepted_at,
+            kind: event.kind,
+            hash: event.hash.to_vec(),
+        }
+    }
+
+    fn new_event(&self) -> NewEvent<'_> {
+        NewEvent {
+            room_id: &self.room_id,
+            epoch: self.epoch,
+            accepted_at: self.accepted_at,
+            kind: self.kind,
+            hash: &self.hash,
+        }
+    }
+}
+
+/// `outbox` owned, as (domain, body) pairs.
+fn owned(outbox: &[OutboxEntry<'_>]) -> Vec<(String, Vec<u8>)> {
+    outbox
+        .iter()
+        .map(|entry| (entry.domain.to_owned(), entry.body.to_vec()))
+        .collect()
+}
+
+/// The entries of an [`owned`] outbox.
+fn entries(outbox: &[(String, Vec<u8>)]) -> Vec<OutboxEntry<'_>> {
+    outbox
+        .iter()
+        .map(|(domain, body)| OutboxEntry { domain, body })
+        .collect()
 }
 
 /// Inserts `event` and its `outbox` rows in `tx`, at the room's next
