@@ -769,6 +769,10 @@ enum NotJoined {
         /// Another client of the user is still in the group.
         account_remains: bool,
     },
+    /// A rejoin whose external Commit was refused: the room is out of
+    /// sync with no group, and the refusal is reported
+    /// (`Agent::rejoin_refused`; bead mimid-1wgh.138.23).
+    RejoinRefused,
 }
 
 /// What this device joins a room as by external Commit.
@@ -1412,6 +1416,15 @@ impl Agent {
                     }
                     self.members.insert(uri, member);
                 }
+                // A room whose rejoin was refused has no group, and waits
+                // for Agent::resync as it is (Agent::rejoin_refused); that
+                // is reported when it happens, not at every start.
+                Err(e) if room.out_of_sync.is_some() => tracing::info!(
+                    name: "out_of_sync_room_without_group",
+                    room_id = uri.as_str(),
+                    error = &e as &dyn std::error::Error,
+                    "a room marked out of sync has no group to load; it waits for a resync"
+                ),
                 Err(e) => self.deliver(vec![Event::Problem {
                     room: Some(uri.clone()),
                     description: format!("cannot reload the MLS group: {e}"),
@@ -3998,11 +4011,16 @@ impl Agent {
     /// replaced by the new one in the transaction that queues the Commit,
     /// as for the gap's rejoin, and kept if the Commit cannot be made.
     ///
-    /// Unlike `Agent::recover_gaps`, a failure does not leave the room:
-    /// it is the answer to the user. One before the Commit is made (no
-    /// GroupInfo, pending proposals) leaves the group as it was, and a gap
-    /// is tried again by the next sync, as before; a Commit the hub
-    /// refuses is handled by the outbox as for the gap's rejoin.
+    /// Unlike `Agent::recover_gaps`, a failure does not leave a room whose
+    /// group this device holds: it is the answer to the user. One before
+    /// the Commit is made (no GroupInfo, pending proposals) leaves the
+    /// group as it was, and a gap is tried again by the next sync, as
+    /// before. A Commit the hub refuses, now or when the outbox sends it
+    /// again, leaves the room marked out of sync with no group, and this
+    /// is how it is tried again, from the room's GroupInfo as it is then
+    /// (bead mimid-1wgh.138.23; decision mimid-1wgh.368). Such a room is
+    /// left, as `Agent::recover_gaps` leaves one, if the hub refuses its
+    /// GroupInfo or the tree no longer holds this device's leaf.
     ///
     /// # Errors
     ///
@@ -4014,21 +4032,32 @@ impl Agent {
     /// [`AgentError::Invalid`] if the room's tree no longer holds this
     /// device's leaf: a Commit it could not read removed it, and a rejoin
     /// would undo that (decision mimid-1wgh.364). The group is kept as it
-    /// was then too.
+    /// was then too, where there is one. After the Commit is sent:
+    /// [`AgentError::Refused`] or the provider's [`AgentError::Method`]
+    /// if it is refused, the room then out of sync with no group;
+    /// [`AgentError::UpdateQueued`] if its answer was lost.
     #[tracing::instrument(level = "debug", name = "agent_resync", skip_all, fields(room = room))]
     pub async fn resync(&mut self, room: &str) -> Result<(), AgentError> {
         self.require_provider("resyncing a room")?;
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
         }
-        let member = self.member(room)?;
-        let out_of_sync = member.out_of_sync().is_some()
-            || self
-                .state
-                .rooms
-                .get(room)
-                .is_some_and(|r| r.out_of_sync.is_some());
-        if !out_of_sync && !self.state.gaps.contains_key(room) {
+        let marked = self
+            .state
+            .rooms
+            .get(room)
+            .is_some_and(|r| r.out_of_sync.is_some());
+        // A room whose rejoin was refused has no group, and is marked
+        // (Agent::rejoin_refused; bead mimid-1wgh.138.23).
+        let groupless = !self.members.contains_key(room);
+        if groupless && !marked {
+            return Err(AgentError::NoSuchRoom(room.to_owned()));
+        }
+        if let Some(member) = self.members.get(room)
+            && !marked
+            && member.out_of_sync().is_none()
+            && !self.state.gaps.contains_key(room)
+        {
             return Err(AgentError::Invalid(format!(
                 "the group of {room} is in sync at epoch {} and not behind a gap",
                 member.epoch()
@@ -4045,10 +4074,23 @@ impl Agent {
         }
         let invited = self.invited_groups();
         let mut kept = self.self_room();
-        let joined = self
-            .join_external(room, &invited, true, &mut kept)
-            .await
-            .map_err(|(error, _)| error);
+        let joined = match self.join_external(room, &invited, true, &mut kept).await {
+            Ok(()) => Ok(()),
+            // With no group to keep, a room this device was removed from
+            // in what it missed (decision mimid-1wgh.364), or whose
+            // GroupInfo the hub no longer gives it, is left, as
+            // Agent::recover_gaps leaves one.
+            Err((error, why))
+                if groupless
+                    && (matches!(why, NotJoined::Removed { .. })
+                        || (why == NotJoined::Skip
+                            && matches!(error, AgentError::Refused { .. }))) =>
+            {
+                self.rejoin_failed(room, &error, why)?;
+                Err(error)
+            }
+            Err((error, _)) => Err(error),
+        };
         match &joined {
             Ok(()) => tracing::info!(
                 name: "room_resynced",
@@ -4245,7 +4287,13 @@ impl Agent {
         // and the next sync sends the same Commit again.
         self.send_update(&entry, "external join", false)
             .await
-            .map_err(later)
+            .map_err(|e| {
+                if rejoin && e.request_outcome() == RequestOutcome::Refused {
+                    (e, NotJoined::RejoinRefused)
+                } else {
+                    later(e)
+                }
+            })
     }
 
     /// Rejoins, by external Commit, each room whose group fell behind
@@ -4253,11 +4301,16 @@ impl Agent {
     /// such a client "MAY rejoin the room by external Commit"). A room the
     /// hub lets back in is joined at its
     /// current epoch ([`Agent::joined_externally`] reports the lost
-    /// messages); one it refuses, or that cannot be joined, is left, with
-    /// an [`Event::Problem`] saying it needs a new invite and an
-    /// [`Event::MessagesLost`]. One whose tree no longer holds this
-    /// device's leaf is left the same way, the problem saying the missed
-    /// changes removed it: rejoining would undo a kick or a removal
+    /// messages). One whose external Commit the hub refuses is marked out
+    /// of sync with no group ([`Agent::update_refused`]): a lost race for
+    /// the epoch is tried again by the next call, any other refusal waits
+    /// for [`Agent::resync`] (bead mimid-1wgh.138.23; decision
+    /// mimid-1wgh.368). One whose GroupInfo the hub refuses, or that
+    /// cannot be joined, is left, with an [`Event::Problem`] saying it
+    /// needs a new invite and an [`Event::MessagesLost`]. One whose tree
+    /// no longer holds this device's leaf is left the same way, the
+    /// problem saying the missed changes removed it: rejoining would undo
+    /// a kick or a removal
     /// (decision mimid-1wgh.364). A room with something in the outbox, or
     /// that the server cannot be asked about now, waits for the next
     /// [`Agent::receive`].
@@ -4294,7 +4347,9 @@ impl Agent {
                     room_id = room.as_str(),
                     "rejoined a room whose group fell behind, by external Commit"
                 ),
-                Err((error, NotJoined::Later)) if !matches!(error, AgentError::Refused { .. }) => {
+                // Marked out of sync and reported (Agent::rejoin_refused).
+                Err((_, NotJoined::RejoinRefused)) => {}
+                Err((error, NotJoined::Later)) => {
                     tracing::info!(
                         name: "room_rejoin_deferred",
                         room_id = room.as_str(),
@@ -4302,58 +4357,75 @@ impl Agent {
                         "a room whose group fell behind is not rejoined yet; trying again later"
                     );
                 }
-                Err((error, why)) => {
-                    // Decision mimid-1wgh.364 item 2: removed in the gap.
-                    let removed = match why {
-                        NotJoined::Removed { account_remains } => Some(account_remains),
-                        _ => None,
-                    };
-                    tracing::warn!(
-                        name: "room_rejoin_failed",
-                        room_id = room.as_str(),
-                        error = &error as &dyn std::error::Error,
-                        removed = removed.is_some(),
-                        "a room whose group fell behind cannot be rejoined"
-                    );
-                    self.in_transaction(|agent| {
-                        let gap = agent.state.gaps.remove(&room);
-                        agent.finish_leaving(&room);
-                        // binary-live-stream.md Section 8.1, as for a
-                        // Commit that removed the account's last client.
-                        if removed == Some(false) && !agent.state.unbind.contains(&room) {
-                            agent.state.unbind.push(room.clone());
-                        }
-                        let mut events = vec![Event::Left { room: room.clone() }];
-                        if let Some(gap) = gap {
-                            events.push(Event::MessagesLost {
-                                room: room.clone(),
-                                from: gap.from,
-                                to: gap.to,
-                            });
-                        }
-                        let description = if removed.is_some() {
-                            format!(
-                                "this device missed changes to the room that the server no \
-                                 longer has, and they removed it ({error})"
-                            )
-                        } else {
-                            format!(
-                                "this device missed changes to the room that the server no \
-                                 longer has, and could not rejoin it ({error}); it needs a \
-                                 new invite"
-                            )
-                        };
-                        events.push(Event::Problem {
-                            room: Some(room.clone()),
-                            description,
-                        });
-                        agent.deliver(events);
-                        Ok(())
-                    })?;
-                }
+                Err((error, why)) => self.rejoin_failed(&room, &error, why)?,
             }
         }
         Ok(())
+    }
+
+    /// A rejoin of `room` ([`Agent::recover_gaps`], or [`Agent::resync`]
+    /// of a room with no group) that failed with `error` before its
+    /// Commit was sent, for a reason `why` that does not pass: the room is
+    /// left, with [`Event::Left`], the [`Event::MessagesLost`] of its gap
+    /// if it is behind one, and an [`Event::Problem`] saying it was
+    /// removed in what it missed ([`NotJoined::Removed`], decision
+    /// mimid-1wgh.364) or needs a new invite.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] or [`AgentError::State`] if the outcome
+    /// cannot be written.
+    fn rejoin_failed(
+        &mut self,
+        room: &str,
+        error: &AgentError,
+        why: NotJoined,
+    ) -> Result<(), AgentError> {
+        // Decision mimid-1wgh.364 item 2: removed in the gap.
+        let removed = match why {
+            NotJoined::Removed { account_remains } => Some(account_remains),
+            _ => None,
+        };
+        tracing::warn!(
+            name: "room_rejoin_failed",
+            room_id = room,
+            error = error as &dyn std::error::Error,
+            removed = removed.is_some(),
+            "a room whose group fell behind cannot be rejoined"
+        );
+        self.in_transaction(|agent| {
+            let gap = agent.state.gaps.remove(room);
+            agent.finish_leaving(room);
+            // binary-live-stream.md Section 8.1, as for a Commit that
+            // removed the account's last client.
+            if removed == Some(false) && !agent.state.unbind.iter().any(|r| r == room) {
+                agent.state.unbind.push(room.to_owned());
+            }
+            let mut events = vec![Event::Left {
+                room: room.to_owned(),
+            }];
+            if let Some(gap) = gap {
+                events.push(Event::MessagesLost {
+                    room: room.to_owned(),
+                    from: gap.from,
+                    to: gap.to,
+                });
+            }
+            let description = if removed.is_some() {
+                format!("this device missed changes to the room, and they removed it ({error})")
+            } else {
+                format!(
+                    "this device missed changes to the room and could not rejoin it ({error}); \
+                     it needs a new invite"
+                )
+            };
+            events.push(Event::Problem {
+                room: Some(room.to_owned()),
+                description,
+            });
+            agent.deliver(events);
+            Ok(())
+        })
     }
 
     /// Inside a transaction: the hub accepted the external Commit that
@@ -6926,7 +6998,9 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let Ok(request) = UpdateRequest::tls_deserialize_exact(&entry.wire[..]) else {
             return self.in_transaction(|agent| {
-                agent.update_refused(entry)?;
+                if agent.update_refused(entry, false, "it does not decode")? {
+                    return Ok(());
+                }
                 agent.give_up(entry.id, &entry.room, "it does not decode")
             });
         };
@@ -6943,14 +7017,11 @@ impl Agent {
             // sending it again would be refused again. The entry ends as a
             // hub's refusal does (decision mimid-1wgh.349).
             Err(e) if e.request_outcome() == RequestOutcome::Refused => {
+                let why = format!("the provider refused it: {e}");
                 self.in_transaction(|agent| {
-                    agent.update_refused(entry)?;
-                    if again {
-                        agent.give_up(
-                            entry.id,
-                            &entry.room,
-                            &format!("the provider refused it: {e}"),
-                        )
+                    let rejoin = agent.update_refused(entry, false, &why)?;
+                    if again && !rejoin {
+                        agent.give_up(entry.id, &entry.room, &why)
                     } else {
                         Ok(())
                     }
@@ -6985,14 +7056,13 @@ impl Agent {
         )
         .trim()
         .to_owned();
+        // protocol-07 §5.3: another Commit took the epoch first.
+        let lost_race = matches!(response.result, UpdateResult::WrongEpoch { .. });
+        let why = format!("the hub refused it: {reason}");
         self.in_transaction(|agent| {
-            agent.update_refused(entry)?;
-            if again {
-                agent.give_up(
-                    entry.id,
-                    &entry.room,
-                    &format!("the hub refused it: {reason}"),
-                )
+            let rejoin = agent.update_refused(entry, lost_race, &why)?;
+            if again && !rejoin {
+                agent.give_up(entry.id, &entry.room, &why)
             } else {
                 Ok(())
             }
@@ -7411,10 +7481,28 @@ impl Agent {
     }
 
     /// Inside a transaction: the hub refused the Room/update of outbox
-    /// entry `entry`, or it cannot be sent. A Commit is cleared from its
-    /// group, and the group an external Commit made is deleted; proposals
-    /// leave nothing to undo here. The entry leaves the outbox.
-    fn update_refused(&mut self, entry: &outbox::Pending) -> Result<(), AgentError> {
+    /// entry `entry`, or it cannot be sent, for `reason`. A Commit is
+    /// cleared from its group, and the group an external Commit made is
+    /// deleted; proposals leave nothing to undo here. The entry leaves the
+    /// outbox.
+    ///
+    /// The external Commit of a rejoin ([`Agent::resync`],
+    /// [`Agent::recover_gaps`]) replaced the room's old group when it was
+    /// queued, so the room is left with none: it is marked out of sync,
+    /// and a later rejoin is made from the room's GroupInfo as it is then
+    /// (bead mimid-1wgh.138.23; decision mimid-1wgh.368). A refusal that
+    /// `lost_race` (`wrongEpoch`: another Commit took the epoch) of a room
+    /// behind a gap keeps the gap, and the next sync rejoins it; any other
+    /// waits for [`Agent::resync`], with an [`Event::Problem`] saying so,
+    /// and the messages the gap lost are reported now. Returns whether the
+    /// entry was such a rejoin, whose refusal has been reported here.
+    fn update_refused(
+        &mut self,
+        entry: &outbox::Pending,
+        lost_race: bool,
+        reason: &str,
+    ) -> Result<bool, AgentError> {
+        let mut rejoin = false;
         match (entry.kind, &entry.finish) {
             (outbox::Kind::Commit, _) => {
                 if let Some(member) = self.members.get_mut(&entry.room) {
@@ -7422,10 +7510,19 @@ impl Agent {
                 }
             }
             (outbox::Kind::ExternalCommit, Some(outbox::Finish::Join { group_id, .. })) => {
+                // ExternalJoin::member is in the new epoch already.
+                let mut epoch = None;
                 if let Ok(id) = hex::decode(group_id)
                     && let Ok(member) = Member::load(&self.identity, &id)
                 {
+                    epoch = Some(member.epoch().saturating_sub(1));
                     forget_group(&self.identity, member);
+                }
+                // Only a rejoin is of a room this device is in: the other
+                // joins are of a room it has not joined or has left.
+                if self.state.rooms.get(&entry.room).map(|r| r.status) == Some(RoomStatus::Active) {
+                    rejoin = true;
+                    self.rejoin_refused(&entry.room, epoch, lost_race, reason);
                 }
             }
             // A declined invite's room whose leave was refused: this
@@ -7443,7 +7540,60 @@ impl Agent {
             }
             _ => {}
         }
-        self.drop_outbox(entry.id)
+        self.drop_outbox(entry.id)?;
+        Ok(rejoin)
+    }
+
+    /// Inside a transaction: the external Commit of a rejoin of `room`,
+    /// made from the GroupInfo of `epoch`, was refused for `reason`
+    /// ([`Agent::update_refused`]). Its old group was replaced when the
+    /// Commit was queued and the new one is deleted, so the room has no
+    /// group: it stays active and is marked out of sync, and nothing of
+    /// it is read until a rejoin. Never left for this: whether this
+    /// device may come back is asked again of the room's GroupInfo by
+    /// that rejoin, which leaves the room if the hub refuses it or its
+    /// tree no longer holds this device (decision mimid-1wgh.364).
+    fn rejoin_refused(&mut self, room: &str, epoch: Option<u64>, lost_race: bool, reason: &str) {
+        let retried = lost_race && self.state.gaps.contains_key(room);
+        tracing::warn!(
+            name: "room_rejoin_refused",
+            room_id = room,
+            reason,
+            retried,
+            "the external Commit of a rejoin was refused; the room is out of sync"
+        );
+        if let Some(member) = self.members.remove(room) {
+            forget_group(&self.identity, member);
+        }
+        self.media_secrets.remove(room);
+        self.leaf_cache.remove(room);
+        if let Some(held) = self.state.rooms.get_mut(room) {
+            let epoch = epoch
+                .or(held.out_of_sync.as_ref().map(|(epoch, _)| *epoch))
+                .unwrap_or_default();
+            held.out_of_sync = Some((epoch, format!("its rejoin was refused: {reason}")));
+        }
+        // A lost race is tried again from the next GroupInfo by the next
+        // sync's Agent::recover_gaps, which reports the gap then.
+        if retried {
+            return;
+        }
+        let mut events = Vec::new();
+        if let Some(gap) = self.state.gaps.remove(room) {
+            events.push(Event::MessagesLost {
+                room: room.to_owned(),
+                from: gap.from,
+                to: gap.to,
+            });
+        }
+        events.push(Event::Problem {
+            room: Some(room.to_owned()),
+            description: format!(
+                "this device's rejoin of the room was refused ({reason}); the room is out of \
+                 sync, with no group, until resync rejoins it"
+            ),
+        });
+        self.deliver(events);
     }
 
     /// Inside a transaction: outbox entry `entry` of `room` is given up,
@@ -7515,6 +7665,8 @@ impl Agent {
         self.leaf_cache.remove(room);
         if let Some(r) = self.state.rooms.get_mut(room) {
             r.status = RoomStatus::Left;
+            // No group is left to be out of sync.
+            r.out_of_sync = None;
         }
         // A declined room's record of the user's acceptance, if any, is
         // another device's, which is still in it (bead mimid-1wgh.138.25).

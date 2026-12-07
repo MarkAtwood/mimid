@@ -1475,7 +1475,9 @@ impl Store {
     /// [`ActionError::NoSuchRoom`], and [`ActionError::Agent`] if the
     /// agent is not in the room, its group is in sync and not behind a
     /// gap, the outbox holds entries for it, or the hub refuses the
-    /// Commit. A Commit the agent queued is [`Outcome::Queued`].
+    /// Commit; the room is then out of sync with no group, and this
+    /// tries again (bead mimid-1wgh.138.23). A Commit the agent queued is
+    /// [`Outcome::Queued`].
     pub async fn resync(&self, key: &str) -> Result<Outcome, ActionError> {
         let uri = self.room_uri(key)?;
         let mut agent = self.agent.lock().await;

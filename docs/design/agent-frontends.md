@@ -1713,10 +1713,17 @@ From docs/irc-lessons.md "Must do":
   transaction that queues the Commit, as for the gap's rejoin; a
   failure before the Commit is made (no GroupInfo, pending proposals)
   leaves the group as it was, and unlike the gap's rejoin no failure
-  leaves the room; a Commit the hub refuses leaves the room with no
-  group, as the gap's rejoin does. Outside the agent's process the IRC front end sends
-  a channel or a one-to-one room's nick as the room's URI, and the
-  other three as typed. The system Chat takes all four.
+  leaves a room whose group it holds. A Commit the hub refuses, of
+  `resync` or of the gap's rejoin, leaves the room marked out of sync
+  with no group (bead mimid-1wgh.138.23; decision mimid-1wgh.368): a
+  lost race for the epoch (`wrongEpoch`) of a room behind a gap is
+  tried again by the next sync, any other refusal waits for `resync`,
+  which rejoins from the room's GroupInfo as it is then. That rejoin
+  leaves the room if the hub refuses the GroupInfo or the tree no
+  longer holds this device's leaf (decision mimid-1wgh.364). Outside
+  the agent's process the IRC front end sends a channel or a
+  one-to-one room's nick as the room's URI, and the other three as
+  typed. The system Chat takes all four.
 
 #### Which class each Modern verb is in
 
