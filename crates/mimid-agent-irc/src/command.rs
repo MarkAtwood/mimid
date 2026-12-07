@@ -1161,6 +1161,12 @@ impl Session {
                 self.join_catalogue(target, &uri).await;
                 return;
             }
+            // Decision mimid-1wgh.367: the name of a room the user left
+            // asks to go back into it first.
+            Some(Held::Left(uri)) => {
+                self.join_left(target, &uri).await;
+                return;
+            }
             None => {}
         }
         if !is_channel_name(target) {
@@ -1173,8 +1179,24 @@ impl Session {
             );
             return;
         }
-        // §7.1: JOIN of a name that is not one of the user's rooms hosts a
-        // new room with that name.
+        // A room left with no name held for it (left before names were
+        // held, or its name was taken): the new room is not that one, and
+        // the answer says so (decision mimid-1wgh.367).
+        let left = crate::names::left_room_named(&self.shared.store.state(), target);
+        if let Some(uri) = left {
+            self.server_notice_cut(&format!(
+                "mimid: hosting a new room {target}; {uri}, a room you left with that name, is \
+                 another room, still listed under its URI (/msg *mimid rooms; join <uri> asks \
+                 to go back)"
+            ));
+        }
+        self.host(target).await;
+    }
+
+    /// Hosts a new room named after channel name `target` (§7.1: JOIN of
+    /// a name that is not one of the user's rooms hosts a new room with
+    /// that name). Its JOIN comes when the room is recorded.
+    async fn host(&mut self, target: &str) {
         let store = self.store();
         let name = &target[1..];
         match store.create_room(store.new_key(), name, &[]).await {
@@ -1183,6 +1205,64 @@ impl Session {
                 self.numeric(
                     "403",
                     &[target, &one_line(&format!("Cannot host the room: {error}"))],
+                );
+            }
+        }
+    }
+
+    /// Asks to go back into room `uri`, which the user left and which
+    /// `target` was its channel name (decision mimid-1wgh.367), by
+    /// external Commit, as the service's `join` does
+    /// ([`mimid_agent_store::Store::join_catalogue_room`]): a kicked user,
+    /// still a participant, comes back (room-policy-04 §2.1; decision
+    /// mimid-1wgh.364), and so does anyone if the room is open. The
+    /// room's JOIN comes when it arrives, under `target`.
+    ///
+    /// If the hub or the room's policy refuses (the user was removed or
+    /// banned, or left a room that is not open), the name is given up and
+    /// a new room is hosted under it, as JOIN of any other name does,
+    /// after a NOTICE that says so and names the old room. Any other
+    /// failure is 403, and the name stays held for the old room.
+    async fn join_left(&mut self, target: &str, uri: &str) {
+        self.shared.names().joining_catalogue(uri, true);
+        let store = self.store();
+        match store.join_catalogue_room(uri).await {
+            Ok(room) => {
+                self.server_notice(&format!(
+                    "mimid: joining {room}: {}; {target} follows once the room arrives",
+                    mimid_agent_store::service::catalogue::JOIN_SEEN
+                ));
+                self.save().await;
+            }
+            Err(error) if error.refused_by_hub_or_policy() => {
+                {
+                    // The state before the names (crate::locks).
+                    let mut state = self.shared.store.state();
+                    let mut names = self.shared.names();
+                    names.joining_catalogue(uri, false);
+                    names.release_left(&mut state, uri);
+                }
+                self.server_notice_cut(&format!(
+                    "mimid: hosting a new room {target}: {uri}, the room it was, did not let you \
+                     back in, and is still listed under its URI (/msg *mimid rooms)"
+                ));
+                self.server_notice_cut(&format!(
+                    "mimid: {error}; {}",
+                    mimid_agent_store::service::catalogue::JOIN_REFUSED
+                ));
+                self.host(target).await;
+            }
+            Err(error) => {
+                self.shared.names().joining_catalogue(uri, false);
+                self.numeric(
+                    "403",
+                    &[
+                        target,
+                        &one_line(&format!(
+                            "Cannot join {uri}, the room you left: {error}; JOIN another name to \
+                             host a new room"
+                        )),
+                    ],
                 );
             }
         }

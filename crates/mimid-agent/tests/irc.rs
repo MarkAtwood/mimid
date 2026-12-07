@@ -3734,6 +3734,174 @@ async fn a_kicked_user_comes_back_by_join() {
     alice.stop().await;
 }
 
+/// The first of the front end's answer to a JOIN (a server NOTICE from
+/// `mimid: `) and `mask`'s JOIN: whichever comes first, so that a JOIN
+/// that hosts a room without a word fails at once rather than waiting
+/// for a NOTICE that never comes.
+async fn join_answer(irc: &mut Irc, mask: &str) -> Msg {
+    irc.until("the JOIN's answer or the JOIN", |m| {
+        (m.command == "NOTICE" && m.text().starts_with("mimid: "))
+            || (m.command == "JOIN" && m.source == mask)
+    })
+    .await
+}
+
+/// Bug mimid-1wgh.138.27 (decision mimid-1wgh.367): IRC `JOIN` of the
+/// channel a kicked user was in brings them back into that room, as the
+/// service's `join <uri>` does (room-policy-04 §2.1: "The user is allowed
+/// to re-enter the room at any time"), and does not host a new room of
+/// the same name. Before the fix the left room had given its name up, and
+/// JOIN hosted a new `#lobby` without a word.
+///
+/// Oracles: room-policy-04 §2.1; alice's MONITOR reports bob's device
+/// back, and bob's store holds the one room, active, with alice's URI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_of_the_channel_a_kicked_user_was_in_rejoins_that_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &ALL_CAPS).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    a.send(&format!("MONITOR + {BOB_NICK}")).await;
+    a.until_command("730").await;
+    let uri = alice
+        .store
+        .state()
+        .rooms
+        .values()
+        .next()
+        .unwrap()
+        .uri
+        .clone();
+
+    a.send(&format!("PRIVMSG *mimid :kick #lobby {BOB_NICK}"))
+        .await;
+    a.until_command("731").await;
+    b.until("bob out of #lobby", |m| {
+        ["PART", "KICK"].contains(&m.command.as_str()) && m.params[0] == "#lobby"
+    })
+    .await;
+    until_record(&bob.store, &uri, "bob's record is left", |(status, _)| {
+        *status == RoomStatus::Left
+    })
+    .await;
+
+    b.send("JOIN #lobby").await;
+    let answer = join_answer(&mut b, BOB_MASK).await;
+    assert_eq!(
+        answer.command, "NOTICE",
+        "a JOIN with no answer: {answer:?}"
+    );
+    assert!(
+        answer
+            .text()
+            .starts_with(&format!("mimid: joining {uri}: "))
+            && answer.text().contains("this device came back"),
+        "{}",
+        answer.text()
+    );
+    let back = b
+        .until("bob's JOIN #lobby again", |m| {
+            m.command == "JOIN" && m.source == BOB_MASK
+        })
+        .await;
+    assert_eq!(back.params[0], "#lobby");
+    let online = a.until_command("730").await;
+    assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
+    {
+        let state = bob.store.state();
+        let rooms: Vec<&Room> = state.rooms.values().collect();
+        assert_eq!(rooms.len(), 1, "no new room: {rooms:#?}");
+        assert_eq!(rooms[0].uri, uri);
+        assert_eq!(rooms[0].status, RoomStatus::Active);
+    }
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
+/// Decision mimid-1wgh.367: JOIN of the channel of a room the user left
+/// for good (here by PART, which takes them off the participant list,
+/// protocol-07 §3.5), in a room that is not open, asks to go back, is
+/// refused by the hub, and only then hosts a new room under the name,
+/// saying so first: the NOTICE names the old room's URI, which is not
+/// lost. Before the fix the new room came without a word.
+///
+/// Oracles: the hub's refusal (room-policy-04 §8.1.1: only a listed
+/// participant holds `canAddOwnClient`); bob's store holds both rooms,
+/// the old one left, and alice's room never shows bob again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_of_a_channel_left_for_good_hosts_a_new_room_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(config(&server, ALICE, dir.path(), "any"))).await;
+    let bob = Served::start(&irc_only(&server, BOB, dir.path(), "any")).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &[]).await;
+    let (mut b, _) = Irc::register(bob.irc, &bob.token, "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    joined(&mut a, ALICE_MASK, "#lobby").await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    joined(&mut b, BOB_MASK, "#lobby").await;
+    let old = alice
+        .store
+        .state()
+        .rooms
+        .values()
+        .next()
+        .unwrap()
+        .uri
+        .clone();
+
+    b.send("PART #lobby").await;
+    parted(&mut b, BOB_MASK, "#lobby").await;
+    parted(&mut a, BOB_MASK, "#lobby").await;
+    until_record(&bob.store, &old, "bob's record is left", |(status, _)| {
+        *status == RoomStatus::Left
+    })
+    .await;
+
+    b.send("JOIN #lobby").await;
+    let answer = join_answer(&mut b, BOB_MASK).await;
+    assert_eq!(
+        answer.command, "NOTICE",
+        "a JOIN with no answer: {answer:?}"
+    );
+    assert!(
+        answer.text().contains(&old) && answer.text().contains("new room"),
+        "{}",
+        answer.text()
+    );
+    let new = b
+        .until("bob's JOIN of the new room", |m| {
+            m.command == "JOIN" && m.source == BOB_MASK
+        })
+        .await;
+    assert_eq!(new.params[0], "#lobby");
+    {
+        let state = bob.store.state();
+        assert_eq!(state.rooms.len(), 2, "{:#?}", state.rooms);
+        let left = state.rooms.values().find(|r| r.uri == old).unwrap();
+        assert_eq!(left.status, RoomStatus::Left);
+        let hosted = state.rooms.values().find(|r| r.uri != old).unwrap();
+        assert_eq!(hosted.status, RoomStatus::Active);
+        assert_eq!(hosted.name.as_deref(), Some("lobby"));
+    }
+    let names = names_of(&mut a, "#lobby").await;
+    assert!(!names.iter().any(|n| n == BOB_NICK), "{names:?}");
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
 /// The nicks of the NAMES reply to `NAMES channel`, prefixes stripped.
 async fn names_of(irc: &mut Irc, channel: &str) -> Vec<String> {
     irc.send(&format!("NAMES {channel}")).await;

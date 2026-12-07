@@ -27,7 +27,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use common::irc::{Irc, Msg};
-use common::{ALICE, Running, config, config_toml, server};
+use common::{ALICE, BOB, Running, config, config_toml, server};
 use mimid_agent::Config;
 use mimid_agent::config::IrcSetting;
 use mimid_agent_irc::names_db::{DATABASE_FILE, DbNames};
@@ -1110,4 +1110,110 @@ async fn call_answers_the_same_in_and_out_of_process_and_through_mimid_irc() {
         inside, program,
         "call answered differently in process and through mimid-irc"
     );
+}
+
+/// bob's nick and hostmask (tests/irc.rs).
+const BOB_NICK: &str = "bob-a-s5ov";
+const BOB_MASK: &str = "bob-a-s5ov!bob@a.example";
+
+/// Bug mimid-1wgh.138.27 (decision mimid-1wgh.367), outside the agent's
+/// process: bob's IRC front end runs over his daemon's front-end socket,
+/// its names in its own `irc.sqlite`, where the name his left room held
+/// is kept. After the service's `kick`, his `JOIN #lobby` brings his
+/// device back into alice's room, as `join <uri>` does (room-policy-04
+/// §2.1), and hosts no new room. tests/irc.rs has the same in process.
+///
+/// Oracles: room-policy-04 §2.1; alice's MONITOR reports bob's device
+/// back, and bob's agent holds the one room, active, with alice's URI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_of_a_kicked_rooms_channel_rejoins_it_out_of_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&in_process(&server, dir.path())).await;
+    let bob_config = Config::parse(&config_toml(
+        &server,
+        BOB,
+        dir.path(),
+        "any",
+        "[frontend]\nenabled = true\n",
+    ))
+    .unwrap();
+    let bob = Running::start(&bob_config).await;
+    let names = tempfile::tempdir().unwrap();
+    let remote = Remote::start(&bob_config, &bob.token(), names.path()).await;
+    let (mut a, _) = Irc::register(alice.irc.unwrap(), &alice.token(), "alice", &ALL_CAPS).await;
+    let (mut b, _) = Irc::register(remote.addr, &bob.token(), "bob", &[]).await;
+
+    a.send("JOIN #lobby").await;
+    a.until("the NAMES end of #lobby", |m| {
+        m.command == "366" && m.params[1] == "#lobby"
+    })
+    .await;
+    a.send(&format!("INVITE {BOB} #lobby")).await;
+    a.until_command("341").await;
+    b.until("bob's JOIN #lobby", |m| {
+        m.command == "JOIN" && m.source == BOB_MASK && m.params[0] == "#lobby"
+    })
+    .await;
+    a.send(&format!("MONITOR + {BOB_NICK}")).await;
+    a.until_command("730").await;
+    let uri = alice
+        .store
+        .state()
+        .rooms
+        .values()
+        .next()
+        .unwrap()
+        .uri
+        .clone();
+
+    a.send(&format!("PRIVMSG *mimid :kick #lobby {BOB_NICK}"))
+        .await;
+    a.until_command("731").await;
+    b.until("bob out of #lobby", |m| {
+        ["PART", "KICK"].contains(&m.command.as_str()) && m.params[0] == "#lobby"
+    })
+    .await;
+
+    b.send("JOIN #lobby").await;
+    let answer = b
+        .until("the JOIN's answer or the JOIN", |m| {
+            (m.command == "NOTICE" && m.text().starts_with("mimid: "))
+                || (m.command == "JOIN" && m.source == BOB_MASK)
+        })
+        .await;
+    assert_eq!(
+        answer.command, "NOTICE",
+        "a JOIN with no answer: {answer:?}"
+    );
+    assert!(
+        answer
+            .text()
+            .starts_with(&format!("mimid: joining {uri}: "))
+            && answer.text().contains("this device came back"),
+        "{}",
+        answer.text()
+    );
+    let back = b
+        .until("bob's JOIN #lobby again", |m| {
+            m.command == "JOIN" && m.source == BOB_MASK
+        })
+        .await;
+    assert_eq!(back.params[0], "#lobby");
+    let online = a.until_command("730").await;
+    assert_eq!(online.params, [ALICE_NICK, BOB_MASK]);
+    {
+        let state = bob.store.state();
+        let rooms: Vec<_> = state.rooms.values().collect();
+        assert_eq!(rooms.len(), 1, "no new room: {rooms:#?}");
+        assert_eq!(rooms[0].uri, uri);
+        assert_eq!(
+            rooms[0].status,
+            mimid_agent_store::record::RoomStatus::Active
+        );
+    }
+
+    remote.stop().await;
+    bob.stop().await;
+    alice.stop().await;
 }

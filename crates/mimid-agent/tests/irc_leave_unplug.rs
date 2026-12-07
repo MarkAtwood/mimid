@@ -207,14 +207,6 @@ async fn leave_and_unplug_through_the_service() {
         record(&alice.store, &planning),
         Some((RoomStatus::Active, both.clone()))
     );
-    b.send("MIMID plug #planning").await;
-    let gone = notice(&mut b).await;
-    assert!(
-        gone.text().contains("names no room") && gone.text().contains("give the URI"),
-        "{}",
-        gone.raw
-    );
-
     // plug, by the raw verb and the one-to-one room's nick: bob's device
     // rejoins it, still a participant, and the two write to each other.
     b.send(&format!("MIMID plug {ALICE_NICK}")).await;
@@ -233,8 +225,11 @@ async fn leave_and_unplug_through_the_service() {
     says(&mut a, "bob@a.example", "welcome back", &mut b, ALICE_MASK).await;
     says(&mut b, ALICE_NICK, "glad to be", &mut a, BOB_MASK).await;
 
-    // plug through /msg *mimid, by the URI.
-    b.send(&format!("PRIVMSG *mimid :plug {planning}")).await;
+    // plug through /msg *mimid, by the channel name the left room still
+    // holds (decision mimid-1wgh.367; before it the name was given up
+    // and the answer said it named no room, hence the URI in unplug's
+    // answer).
+    b.send("PRIVMSG *mimid :plug #planning").await;
     let plugged = notice(&mut b).await;
     assert!(
         plugged
