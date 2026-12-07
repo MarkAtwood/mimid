@@ -104,9 +104,27 @@ impl Store {
         event: &NewEvent<'_>,
         outbox: &[OutboxEntry<'_>],
     ) -> Result<AppendedEvent, StoreError> {
+        self.queue_event(event, outbox).await?.committed().await
+    }
+
+    /// As [`Store::append_event`], returning once the write is queued
+    /// behind every write queued before it (`store::group`): the caller
+    /// may let go of a lock, then wait for the write to be committed.
+    /// Writes queued in turn are stored in that order.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::OutOfRange`] or [`StoreError::NotCommitted`] if the
+    /// write cannot be queued; the write's own errors come from
+    /// [`Queued::committed`](super::group::Queued::committed).
+    pub async fn queue_event(
+        &self,
+        event: &NewEvent<'_>,
+        outbox: &[OutboxEntry<'_>],
+    ) -> Result<super::group::Queued<AppendedEvent>, StoreError> {
         let (event, outbox, store) = (OwnedEvent::of(event), owned(outbox), self.clone());
         self.committer
-            .write(move |tx| {
+            .enqueue(move |tx| {
                 Box::pin(async move {
                     insert_event(&store, tx, &event.new_event(), &entries(&outbox)).await
                 })

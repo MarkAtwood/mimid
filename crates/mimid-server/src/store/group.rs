@@ -92,6 +92,22 @@ impl Committer {
         T: Send + 'static,
         F: for<'t> FnOnce(&'t mut Tx) -> TxFuture<'t, Result<T, StoreError>> + Send + 'static,
     {
+        self.enqueue(work).await?.committed().await
+    }
+
+    /// Queues `work` behind every job sent before it, and returns once it
+    /// is queued, not once it is committed: a caller holding a lock can
+    /// let go of it before waiting for the fsync, and the jobs it queued
+    /// under the lock still run in the order it queued them.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotCommitted`] if the committer has stopped.
+    pub(super) async fn enqueue<T, F>(&self, work: F) -> Result<Queued<T>, StoreError>
+    where
+        T: Send + 'static,
+        F: for<'t> FnOnce(&'t mut Tx) -> TxFuture<'t, Result<T, StoreError>> + Send + 'static,
+    {
         let (answer, answered) = oneshot::channel();
         let job: Job = Box::new(move |tx| {
             Box::pin(async move {
@@ -113,7 +129,26 @@ impl Committer {
             .send(job)
             .await
             .map_err(|_| StoreError::NotCommitted)?;
-        answered.await.map_err(|_| StoreError::NotCommitted)?
+        Ok(Queued(answered))
+    }
+}
+
+/// A write queued for the committer ([`Store::queue_event`](super::Store::queue_event)), not yet
+/// known to be committed.
+#[derive(Debug)]
+#[must_use = "a queued write is only known to be stored once committed() says so"]
+pub struct Queued<T>(oneshot::Receiver<Result<T, StoreError>>);
+
+impl<T> Queued<T> {
+    /// Waits for the group holding the write to commit: the write's
+    /// result once it is durable.
+    ///
+    /// # Errors
+    ///
+    /// The write's own error, or [`StoreError::NotCommitted`] if its
+    /// group did not commit.
+    pub async fn committed(self) -> Result<T, StoreError> {
+        self.0.await.map_err(|_| StoreError::NotCommitted)?
     }
 }
 

@@ -21,6 +21,9 @@
 //!    message is accepted unfranked (decision mimid-1wgh.52).
 //! 7. In one transaction the message is logged and a FanoutMessage is
 //!    enqueued for every destination domain (decision mimid-1wgh.6.17).
+//!    The write is queued under the room's lock and waited for after it,
+//!    so the room's next message is taken while this one's fsync runs;
+//!    the answer still waits for the commit.
 //!
 //! Nothing is written unless every step passes. The ciphertext is never
 //! decrypted: the hub reads only the clear `group_id`, `epoch` and
@@ -45,6 +48,10 @@
 //!   time rather than stored. It is byte-identical because `server_frank`
 //!   is an HMAC and Ed25519 signatures are deterministic (RFC 8032 §5.1.6;
 //!   decision mimid-1wgh.6.50).
+//! - A retry that arrives while the first copy's write is queued but not
+//!   yet committed is not found in the log, and its own write fails on
+//!   the logged hash: it is answered as an internal error, and the next
+//!   retry gets the logged answer.
 //! - Destinations are the domains of current members' credential
 //!   identities, plus the origin. An identity that is not a `mimi://` URI
 //!   with a valid domain gets no delivery.
@@ -132,9 +139,15 @@ pub(super) async fn submit_message(
             body: &accepted.fanout_body,
         })
         .collect();
-    let appended = hub
+    // Queued under the room's lock, so the room's messages are stored in
+    // the order they were stamped, and waited for after it is let go: a
+    // message changes nothing in the room's MLS state, only its stamp
+    // floor, which a failed write leaves harmlessly raised, so the room's
+    // next message need not wait for this one's fsync and the two can
+    // share one (`store::group`; bead mimid-1wgh.6.85).
+    let queued = hub
         .store
-        .append_event(
+        .queue_event(
             &NewEvent {
                 room_id,
                 epoch: accepted.epoch,
@@ -145,6 +158,8 @@ pub(super) async fn submit_message(
             &outbox,
         )
         .await?;
+    drop(held);
+    let appended = queued.committed().await?;
     super::fanout::report_shed(room_id, &appended.shed);
     let seq = appended.seq;
     tracing::info!(
@@ -155,7 +170,6 @@ pub(super) async fn submit_message(
         destinations = outbox.len(),
         "application message accepted"
     );
-    drop(held);
     hub.wake_fanout();
     Ok(accepted.response)
 }
