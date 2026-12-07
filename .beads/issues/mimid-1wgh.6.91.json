@@ -2,13 +2,16 @@
   "id": "mimid-1wgh.6.91",
   "title": "Retry budget and slow start on recovery, for fanout and the agent (don't snap a recovering peer to death)",
   "description": "Mark 2026-12-06: 'dont snap yourself to death when you think you have come back'. (1) Retry budget: retries may add at most about 10% to normal traffic per destination (fanout) and per provider (agent); past the budget a failure waits for the circuit to reopen instead of retrying (Google SRE client-side throttling / AWS SDK adaptive retry). (2) Circuit breaker with a single probe: after repeated failures, stop attempting a destination; after the backoff, let one request through; only on success reopen. (3) Slow start: when a destination recovers, ramp its in-flight work up (AIMD) instead of draining the backlog at full speed; matters once fanout batching (mimid-1wgh.6.84) or per-destination concurrency above 1 exists. (4) The agent after a server restart: reconnects are already equal-jittered (backoff.rs); check that the first sync after reconnect does not pull everything at once from a provider that just came back. Decision bead for the values (INVENTED). Do after mimid-1wgh.6.85.",
-  "status": "open",
+  "notes": "Server half (fanout) implemented: decision mimid-1wgh.366 (breaker after 3 failures in a row with a one-row probe, slow start of the batch window, 10% retry budget on failures, [fanout_retry]); crates/mimid-server/src/hub/fanout.rs Recovery; tests crates/mimid-server/tests/hub_fanout_recovery.rs. The agent half (items 1-4 for providers) is split into mimid-1wgh.6.98.",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T23:47:06.631086863Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-06T23:47:06.631086863Z",
+  "updated_at": "2026-12-07T04:20:46.585311289Z",
+  "closed_at": "2026-12-07T04:20:46.585311289Z",
+  "close_reason": "Server half done in c0a19aaf (decision mimid-1wgh.366); agent half split into mimid-1wgh.6.98.",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.6.91",

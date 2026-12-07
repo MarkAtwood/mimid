@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.98",
+  "title": "Agent half of 6.91: retry budget, breaker with one probe and slow start per provider in the agent",
+  "description": "Split from mimid-1wgh.6.91 (Mark 2026-12-06: 'dont snap yourself to death when you think you have come back'), whose server half (fanout) is done under decision mimid-1wgh.366. Left for the agent (crates/mimid-agent-core and friends, out of reach while bead 138.26 changes them): (1) a retry budget per provider: retries may add about 10% to normal traffic, past it a failure waits for the circuit to reopen; (2) a breaker with a single probe after repeated failures to a provider; (3) slow start: when a provider comes back, ramp in-flight work up instead of draining at once; (4) after a server restart reconnects are already equal-jittered (backoff.rs): check that the first sync after a reconnect does not pull everything at once from a provider that just came back. Values in a decision bead (INVENTED); reuse decision mimid-1wgh.366's where they fit.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T04:15:05.110606454Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T04:15:05.110606454Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.98",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-07T04:15:05.171801142Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
