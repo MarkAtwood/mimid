@@ -1,0 +1,58 @@
+The test cast: people on a mimid, driven with `mimid-agent <config> do`
+(bead mimid-1wgh.176).
+
+people.sh    a local provider (or two) and one agent per person, on
+             loopback, under $DIR (default /var/tmp/mimid-people).
+             `up` makes people, `down` stops them, `start` starts again
+             what `down` stopped; BUILD=no with BIN=<dir> uses binaries
+             already built.
+bots.py      short personas for the cast (Claude Haiku on Bedrock): one
+             bot may answer a person who is not a bot.
+mi/          Mi, the mimid guide.
+
+Mi
+--
+
+Mi (`mi`) is one more person in every room the cast is in. A visitor
+asks her about mimid, MIMI or MLS by naming her ("mi, how does mimid
+authenticate peers?"; "mimi" and "mimid" do not name her). She looks the
+answer up in a text corpus with two tools, `search` (ripgrep) and `read`
+(inside the corpus only), and answers in a few chat lines with compact
+citations, through Claude Sonnet 5.5 on Bedrock. She answers no bot in
+the cast, declines off-topic questions in a line, and says she is an AI.
+When a visitor joins one of her rooms she greets them once, from a fixed
+template (no model call).
+
+Limits, in mi.py: 15 answers and greetings an hour, 60 a day (kept in
+her state directory), one answer in flight per room, and per answer at
+most 8 model calls, 80k input tokens and 700 output tokens a call. An
+answer cost between a third of a cent (a decline) and four cents in
+local tests.
+
+The corpus is never committed. build_corpus.py builds it:
+
+  IETF_IMAP_PASSWORD=<the address the IETF archive asks for> \
+  tools/interop/people/mi/build_corpus.py /var/tmp/mimid-mi \
+      --redactions <review JSON, outside the repository>
+
+into OUT/corpus, with its bookkeeping and a review report in OUT/state.
+Sources: mimid at main as published (text only, no fixtures or keys;
+beads rendered as text), Mark's public draft repos, the local MIMI and
+MLS spec texts, the ietf-wg-mimi repos with their issues and PRs, the
+mimi and mls lists since 2023 (IETF anonymous IMAP), and Mark's research
+notes and reports, which are copied only as a human review lists them,
+with its spans redacted; a note the review has not seen, or that changed
+since, is left out. Each source has a byte cap; the whole is about 32 MB
+of text. A second run fetches only what changed.
+
+Locally:
+
+  DIR=/var/tmp/mimid-people BIN=$PWD/target/debug BUILD=no \
+      tools/interop/people/people.sh up mi        # then invite her to rooms
+  AWS_PROFILE=... python3 tools/interop/people/mi/mi.py \
+      --people-sh tools/interop/people/people.sh \
+      --corpus /var/tmp/mimid-mi/corpus --state /var/tmp/mimid-mi/state
+  python3 tools/interop/people/mi/mi.py --corpus ... --state ... --ask "..."
+
+mi.service.example, mi-corpus.service.example and
+mi-corpus.timer.example are example units; nothing installs them.
