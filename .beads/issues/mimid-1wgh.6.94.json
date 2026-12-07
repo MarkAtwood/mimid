@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.6.94",
+  "title": "submitMessage: a retry that arrives while the original is queued but not committed answers 429 with a short Retry-After, not 500",
+  "description": "Mark 2026-12-06 (decision walk, item 4, option C). Since mimid-1wgh.6.85 (e1ed90bf), submitMessage queues its write under the room lock and waits for the grouped commit after releasing it; a retry of the same request arriving in that window misses the request record (F11; written at commit), collides with the original and is answered 500, though the original was accepted. Answer it instead with 429 and a short jittered Retry-After (a named constant, e.g. 1 s, INVENTED), so the sender's next attempt finds the logged answer; the error is honest ('busy, try again') and stays out of server-error logs and alerts. Detect the case precisely (the collision with an in-flight, not-yet-committed write of the same request), so a genuine failure still answers 500. Regression test first: hold a submitMessage between queueing and commit (make the commit observable without sleeps), send its retry, assert 429 with Retry-After; release; the next retry gets the original answer. Option B (the retry waits for the original's commit and returns its answer) was considered and not chosen.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T00:37:04.130750221Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T00:37:04.130750221Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.6.94",
+      "depends_on_id": "mimid-1wgh.6",
+      "type": "parent-child",
+      "created_at": "2026-12-07T00:37:05.077537401Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

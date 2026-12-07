@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.362",
+  "title": "Decision: a Commit's cross-room summary is published before its store write commits; the window is accepted",
+  "description": "Mark 2026-12-06 (decision walk, item 5, option A). Since mimid-1wgh.6.85 (hub/registry.rs), each room keeps a summary (members, kind, parent) in the room map for room-policy-04 §5's cross-room rules (fixed-membership uniqueness, parent/child subset, removal cascade); a Commit publishes its new summary before its grouped store write commits, and restores the old one if the write fails. In that window another room can be judged against state never stored: harmlessly refused (retry), or harmfully accepted (a child gains a member its parent never stored, breaking the subset MUST in stored state). Readings: A accept the window (it needs a failed store write, i.e. disk full or I/O error, landing in milliseconds, on a rare cross-room membership Commit; a store failure is already a crisis for the hub); B publish after commit only for Commits that change cross-room facts; C pending reservations refused 429 while unresolved. CHOSEN: A. Recorded in hub/registry.rs's Limitations. Revisit if store-write failures turn out not to be rare, or if a stored subset violation is ever seen (dump::INVARIANTS could check it).",
+  "status": "closed",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T00:38:12.735893849Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T00:38:15.548477696Z",
+  "closed_at": "2026-12-07T00:38:15.548477696Z",
+  "close_reason": "Mark 2026-12-06: A.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.362",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-07T00:38:13.742219474Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
