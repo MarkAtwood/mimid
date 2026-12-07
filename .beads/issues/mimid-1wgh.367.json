@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.367",
+  "title": "Decision: IRC JOIN of a left room's channel name asks to go back first; hosts a new room only after a refusal, and says so",
+  "description": "Bug mimid-1wgh.138.27. What IRC JOIN of a channel name means once the room that had it was left.\n\nTHE TEXT. room-policy-04 §2.1: \"Kick: To temporarily remove a participant's clients from a room. The user is allowed to re-enter the room at any time.\" §8.1.1 canAddOwnClient: a holder \"that is in the participant list, can add its own client (via an external commit or external proposal)\". protocol-07 §3.5: a user who leaves (PART) is taken off the participant list. Modern IRC JOIN names a channel; mimid's §7.1 (docs/design/agent-frontends.md) hosts a new room for a name that is not one of the user's rooms. Neither text says what a name means once its room is left.\n\nTHE GAP. Names::note_room_as gave a left room's channel name up at once; only a catalogue room had it held again (decision mimid-1wgh.317). A room joined from an invite is not in the catalogue, so a kicked user's JOIN #lobby hosted a NEW room called lobby, with no word, while /msg *mimid join \u003curi\u003e brought the device back (decision mimid-1wgh.364, bead mimid-1wgh.138.26).\n\nREADINGS:\n(a) Hold the name only while the user is still on the participant list (kicked). The agent's room record cannot say so: Event::Left drops the user from the record's participants for a kick and a removal alike, and only the hub-signed GroupInfo tells them apart, which needs a request (decision mimid-1wgh.364).\n(b) Record every left room as a catalogue sighting, so the catalogue hold covers it. That changes what the catalogue keeps (room-catalogue.md §3.1 records Member sightings for discoverable rooms only) for a front end's naming problem.\n(c) The IRC front end keeps a left room's channel name held for it, in the room's name slot (ext[\"irc\"], or irc.sqlite out of process), until the room is active again (it takes the name back) or its record is forgotten. JOIN of the name asks to go back (Store::join_catalogue_room, Agent::join_open, as the service's join does). If the hub or the room's policy refuses (the user was removed or banned, or left by PART a room that is not open), the hold is given up and JOIN hosts a new room under the name as before, after a NOTICE naming the old room's URI and why; any other failure is 403 and the name stays held.\n\nCHOSEN: (c). It does what the user asked of the name (the channel they were in), needs no change to the store or the catalogue, and is never silent: either the room comes back, or a NOTICE says a new room was hosted and which room was not. A name the catalogue also holds keeps the catalogue's JOIN (473 on refusal; decision mimid-1wgh.343 item 7), as before. A plain hosting JOIN that finds a left room of the same name with no hold (left before this change) says so in a NOTICE too.\n\nCOST. JOIN of a left room's name asks that room's hub for its GroupInfo before hosting anything: one round trip, and the hub learns the user asked. A user who PARTed an open room and JOINs its name goes back into it rather than getting a new room (IRC's reading of JOIN after PART). A left room keeps its name from other new rooms (they get the collision suffix) until it is rejoined, refused, or forgotten; a hub that cannot be reached keeps the name held (403 each time), and JOIN of another name hosts. Holds are bounded by the room records the store keeps.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-07T04:48:10.239714245Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-07T05:03:26.364689392Z",
+  "closed_at": "2026-12-07T05:03:26.364689392Z",
+  "close_reason": "Chosen by agent 2026-12-06 for bug mimid-1wgh.138.27: reading (c); b09a6e0a",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.367",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-07T04:48:10.957472673Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
