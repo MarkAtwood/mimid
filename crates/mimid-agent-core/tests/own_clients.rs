@@ -235,6 +235,22 @@ async fn bob_unplugs(options: &HostOptions, kick: bool) {
         "{refused:?}"
     );
     assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
+    // bob's other device has not read the kick yet, so its pass records
+    // the room accepted again, and a new device of bob's then tries it:
+    // the GroupInfo's tree holds no client of bob's, so it does not join
+    // (decisions mimid-1wgh.61 item 3, mimid-1wgh.364; bead mimid-xd9l).
+    bob3.join_own_rooms().await.unwrap();
+    let mut bob4 = device(&server, BOB, dir.path(), "bob4").await;
+    let own = bob4.join_own_rooms().await.unwrap();
+    assert!(own.joined.is_empty(), "{own:?}");
+    assert!(
+        own.skipped
+            .iter()
+            .any(|(r, why)| *r == room && why.contains("no client of")),
+        "{own:?}"
+    );
+    left(&mut bob3, &server, &room).await;
+    assert_eq!(leaves(&alice, &room), [(ALICE.to_owned(), None)]);
 }
 
 /// A one-to-one room (room-policy-04 §5): bob cannot leave it, and can

@@ -763,6 +763,12 @@ enum NotJoined {
     Never,
     /// Not this device's to join.
     Skip,
+    /// A rejoin of a room whose tree no longer holds this device's leaf:
+    /// it was removed in what it missed (decision mimid-1wgh.364).
+    Removed {
+        /// Another client of the user is still in the group.
+        account_remains: bool,
+    },
 }
 
 /// What this device joins a room as by external Commit.
@@ -3983,7 +3989,11 @@ impl Agent {
     /// provider; [`AgentError::NoSuchRoom`] for a room this device is not
     /// in; [`AgentError::Invalid`] for a group in sync and not behind a
     /// gap, or a room with entries in the outbox, which go first. After
-    /// the GroupInfo request, as [`Agent::join_open`].
+    /// the GroupInfo request, as [`Agent::join_open`], and
+    /// [`AgentError::Invalid`] if the room's tree no longer holds this
+    /// device's leaf: a Commit it could not read removed it, and a rejoin
+    /// would undo that (decision mimid-1wgh.364). The group is kept as it
+    /// was then too.
     #[tracing::instrument(level = "debug", name = "agent_resync", skip_all, fields(room = room))]
     pub async fn resync(&mut self, room: &str) -> Result<(), AgentError> {
         self.require_provider("resyncing a room")?;
@@ -4189,7 +4199,13 @@ impl Agent {
                 )
                 .map_err(|e| AgentError::mls("joining by external Commit", e))?;
                 let tree = agent
-                    .check_external_join(room, &joined.member, &hub_sender, join_as)
+                    .check_external_join(
+                        room,
+                        &joined.member,
+                        joined.resync_removed,
+                        &hub_sender,
+                        join_as,
+                    )
                     .map_err(|(e, reason)| {
                         why = reason;
                         e
@@ -4218,7 +4234,10 @@ impl Agent {
     /// current epoch ([`Agent::joined_externally`] reports the lost
     /// messages); one it refuses, or that cannot be joined, is left, with
     /// an [`Event::Problem`] saying it needs a new invite and an
-    /// [`Event::MessagesLost`]. A room with something in the outbox, or
+    /// [`Event::MessagesLost`]. One whose tree no longer holds this
+    /// device's leaf is left the same way, the problem saying the missed
+    /// changes removed it: rejoining would undo a kick or a removal
+    /// (decision mimid-1wgh.364). A room with something in the outbox, or
     /// that the server cannot be asked about now, waits for the next
     /// [`Agent::receive`].
     ///
@@ -4262,16 +4281,27 @@ impl Agent {
                         "a room whose group fell behind is not rejoined yet; trying again later"
                     );
                 }
-                Err((error, _)) => {
+                Err((error, why)) => {
+                    // Decision mimid-1wgh.364 item 2: removed in the gap.
+                    let removed = match why {
+                        NotJoined::Removed { account_remains } => Some(account_remains),
+                        _ => None,
+                    };
                     tracing::warn!(
                         name: "room_rejoin_failed",
                         room_id = room.as_str(),
                         error = &error as &dyn std::error::Error,
-                        "a room whose group fell behind cannot be rejoined; it needs a new invite"
+                        removed = removed.is_some(),
+                        "a room whose group fell behind cannot be rejoined"
                     );
                     self.in_transaction(|agent| {
                         let gap = agent.state.gaps.remove(&room);
                         agent.finish_leaving(&room);
+                        // binary-live-stream.md Section 8.1, as for a
+                        // Commit that removed the account's last client.
+                        if removed == Some(false) && !agent.state.unbind.contains(&room) {
+                            agent.state.unbind.push(room.clone());
+                        }
                         let mut events = vec![Event::Left { room: room.clone() }];
                         if let Some(gap) = gap {
                             events.push(Event::MessagesLost {
@@ -4280,13 +4310,21 @@ impl Agent {
                                 to: gap.to,
                             });
                         }
-                        events.push(Event::Problem {
-                            room: Some(room.clone()),
-                            description: format!(
+                        let description = if removed.is_some() {
+                            format!(
+                                "this device missed changes to the room that the server no \
+                                 longer has, and they removed it ({error})"
+                            )
+                        } else {
+                            format!(
                                 "this device missed changes to the room that the server no \
                                  longer has, and could not rejoin it ({error}); it needs a \
                                  new invite"
-                            ),
+                            )
+                        };
+                        events.push(Event::Problem {
+                            room: Some(room.clone()),
+                            description,
                         });
                         agent.deliver(events);
                         Ok(())
@@ -4365,6 +4403,7 @@ impl Agent {
         &self,
         room: &str,
         member: &Member,
+        old_leaf: Option<u32>,
         hub_sender: &mimi_mls::wire::ExternalSender,
         join_as: JoinAs,
     ) -> Result<Option<Vec<u8>>, (AgentError, NotJoined)> {
@@ -4398,6 +4437,21 @@ impl Agent {
         // mimid-1wgh.138.17).
         let me = normalized_uri(&self.me);
         let own_leaf = member.own_leaf_index();
+        // Decision mimid-1wgh.364 item 2: a rejoin replaces this device's
+        // leaf, so the tree must still hold it. If it does not, a Commit
+        // this device missed removed it (a kick, a removal, or the user's
+        // own removal of this device), and rejoining would undo that.
+        if join_as == (JoinAs::OwnClient { rejoin: true }) && old_leaf.is_none() {
+            let account_remains = member.members().iter().any(|(leaf, user)| {
+                *leaf != own_leaf && normalized_uri(&String::from_utf8_lossy(user)) == me
+            });
+            return Err((
+                AgentError::Invalid(format!(
+                    "this device was removed from {room} by a change it missed"
+                )),
+                NotJoined::Removed { account_remains },
+            ));
+        }
         if join_as == (JoinAs::OwnClient { rejoin: false })
             && !member.members().iter().any(|(leaf, user)| {
                 *leaf != own_leaf && normalized_uri(&String::from_utf8_lossy(user)) == me
