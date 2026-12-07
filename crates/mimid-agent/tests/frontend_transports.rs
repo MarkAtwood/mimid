@@ -299,17 +299,25 @@ async fn the_websocket_requires_an_allowed_origin_and_host() {
         );
         // The listener's address is a name of it too.
         let by_address = format!("127.0.0.1:{}", addr.port());
-        for headers in [
-            &[("origin", ALLOWED_ORIGIN)][..],
-            &[("origin", ALLOWED_ORIGIN), ("host", &by_address)][..],
+        // Each connection names its own instance: the previous one is
+        // only dropped, and the agent may not have seen it close yet, so
+        // reusing the name could be answered `Busy` (decision
+        // mimid-1wgh.266; bead mimid-rb2m).
+        for (headers, instance) in [
+            (&[("origin", ALLOWED_ORIGIN)][..], "by-name"),
+            (
+                &[("origin", ALLOWED_ORIGIN), ("host", &by_address)][..],
+                "by-address",
+            ),
         ] {
             let socket = upgrade(headers).await.expect("upgraded");
             let mut raw = Raw::WebSocket(Box::new(socket));
-            raw.send(&hello(&token, &format!("origin-{mount}")).encode())
+            raw.send(&hello(&token, &format!("origin-{mount}-{instance}")).encode())
                 .await;
+            let answer = raw.recv().await;
             assert!(
-                matches!(raw.recv().await, Some(AgentMessage::Hello(_))),
-                "{mount}"
+                matches!(answer, Some(AgentMessage::Hello(_))),
+                "{mount} {instance}: {answer:?}"
             );
         }
 
