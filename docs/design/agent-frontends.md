@@ -1592,16 +1592,26 @@ From docs/irc-lessons.md "Must do":
   room as `leave` does (draft-ietf-mimi-arch-03 §2: invited users "can
   accept (join) or reject (leave)"), and in a fixed-membership room,
   which §5 of room-policy-04 does not let them leave, their devices
-  leave it as `unplug` does. The agent joins the group from the Welcome
-  without showing it (no record, no event, no acceptance recorded) only
-  to send those proposals, and the inviter's IRC client sees the user
-  PART the channel its invite showed them JOIN. The answer says what
-  the other members see, and says the proposals are queued when the
-  provider cannot be reached mid-send. Nothing is sent, and the answer
-  says the device stays in the group, when another device of the user
-  accepted the room, when the Welcome cannot be joined, or when the
-  room refuses the leave; with the provider not reached since an
-  offline start the invite stays pending. The
+  leave it as `unplug` does. When another device of the user accepted
+  the room already (the account's Chats say so; decision mimid-1wgh.63),
+  the user stays in it there and only the declining device leaves the
+  group, by a Remove of its own leaf (room-policy-04 §8.1.2
+  `canRemoveOwnClient`) that a client of another user commits; the
+  participant list and the user's other devices do not change, the
+  record of the acceptance stands, and no unplug is recorded, so `plug`
+  does not bring that device back (bead mimid-1wgh.138.25, Mark's
+  revision of the decision's exception 1). The agent joins the group
+  from the Welcome without showing it (no record, no event, no
+  acceptance recorded) only to send those proposals, and the inviter's
+  IRC client sees the user PART the channel its invite showed them JOIN,
+  save after a single device's removal, which leaves the user in it. The
+  answer says what the other members see, and says the proposals are
+  queued when the provider cannot be reached mid-send. Nothing is
+  sent, and the answer says the device stays in the group, when the
+  Welcome cannot be joined, or when the room refuses the leave or the
+  removal (its roles lack `canRemoveSelf` or `canRemoveOwnClient`);
+  with the provider not reached since an offline start the invite
+  stays pending. The
   invite is named by the number `invites` printed, by
   `&invite-<number>`, by the channel its INVITE line named, or by its
   room's URI. `delete-local` deletes the room's record here with its

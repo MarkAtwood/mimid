@@ -118,8 +118,10 @@ async fn save<C: Caller + Send>(caller: &mut C) {
     }
 }
 
-/// `decline <invite>`: a leave of the invite's room, or an unplug of a
-/// fixed-membership one (decision mimid-1wgh.358).
+/// `decline <invite>`: a leave of the invite's room, an unplug of a
+/// fixed-membership one, or the removal of this device alone from a room
+/// another device of the user accepted (decision mimid-1wgh.358; bead
+/// mimid-1wgh.138.25).
 pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
     let Some((invite, named)) = invite_named(caller, name) else {
         return;
@@ -185,6 +187,22 @@ pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
                 }
             ),
         ),
+        Declined::RemovingThisDevice { queued, .. } => (
+            "this device leaves the room: another device of yours accepted it, so you stay in \
+             it there"
+                .to_owned(),
+            format!(
+                "{}the other members see it: a Commit removes this device only; your other \
+                 devices stay in the group and the participant list still names you. Nothing \
+                 of the room is kept here, and plug does not bring this device back",
+                if queued {
+                    "not sent yet: the removal of this device is queued and is sent when your \
+                     provider can be reached; then "
+                } else {
+                    ""
+                }
+            ),
+        ),
         Declined::Out { .. } => (
             "you were already out of the room".to_owned(),
             "nothing is sent: a Commit had removed your device before you declined, and the \
@@ -193,10 +211,6 @@ pub(super) async fn decline<C: Caller + Send>(caller: &mut C, name: &str) {
         ),
         Declined::Kept { why, .. } => {
             let what = match why {
-                NotSent::AcceptedElsewhere => format!(
-                    "dropped here only: another device of yours accepted the room, so you do not \
-                     leave it; leave {name} on that device leaves it"
-                ),
                 NotSent::Unusable(error) => format!(
                     "dropped here only: its Welcome cannot be joined ({error}), so this device \
                      cannot send the leave"

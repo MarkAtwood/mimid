@@ -1022,6 +1022,18 @@ pub enum Declined {
         /// As for [`Declined::Leaving`].
         queued: bool,
     },
+    /// Another device of the user accepted the room (decision
+    /// mimid-1wgh.63), so the user stays in it on that device: only this
+    /// device leaves the group, by a Remove of its own leaf
+    /// (room-policy-04 §8.1.2 `canRemoveOwnClient`), which a client of
+    /// another user commits. The participant list and the user's other
+    /// devices do not change (bead mimid-1wgh.138.25).
+    RemovingThisDevice {
+        /// The room URI.
+        room: String,
+        /// As for [`Declined::Leaving`].
+        queued: bool,
+    },
     /// A Commit held for the room had removed this device already, so
     /// nothing was sent.
     Out {
@@ -1043,9 +1055,6 @@ pub enum Declined {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NotSent {
-    /// A device of the user accepted the room (decision mimid-1wgh.63):
-    /// leaving would undo that. [`Agent::leave`] on that device leaves.
-    AcceptedElsewhere,
     /// The Welcome could not be joined, so this device cannot send in the
     /// group; the error.
     Unusable(String),
@@ -1491,14 +1500,20 @@ impl Agent {
     /// fixed-membership room the user cannot leave (room-policy-04 §5),
     /// those of [`Agent::remove_own_clients`]; a client of another user
     /// commits them (decision mimid-1wgh.214), and the other members see
-    /// it as a leave or an unplug.
+    /// it as a leave or an unplug. When a device of the user accepted the
+    /// room already (the account's Chats as last listed; decision
+    /// mimid-1wgh.63), the user stays in it on that device: this device
+    /// sends a Remove of its own leaf only (room-policy-04 §8.1.2
+    /// `canRemoveOwnClient`; [`Declined::RemovingThisDevice`]; bead
+    /// mimid-1wgh.138.25), the other members see one device of the user's
+    /// go, and no unplug is recorded, so [`Agent::rejoin_unplugged`] does
+    /// not bring it back.
     ///
     /// Nothing is sent, and only the invite here is dropped
-    /// ([`Declined::Kept`]), when a device of the user accepted the room
-    /// already (the account's Chats as last listed; decision
-    /// mimid-1wgh.63), when the Welcome cannot be joined, and when the
-    /// provider or the hub refuses the proposals; then this device's leaf
-    /// stays in the group and the participant list still names the user.
+    /// ([`Declined::Kept`]), when the Welcome cannot be joined, and when
+    /// the provider or the hub refuses the proposals (a room whose roles
+    /// lack the capability); then this device's leaf stays in the group
+    /// and the participant list still names the user.
     ///
     /// # Errors
     ///
@@ -1515,19 +1530,14 @@ impl Agent {
             .room
             .clone();
         // Leaving would take the user out of a room another device of
-        // theirs accepted (INVENTED, NOT FROM SPEC; decision mimid-1wgh.358).
+        // theirs accepted, so only this device goes (INVENTED, NOT FROM
+        // SPEC; decision mimid-1wgh.358 as revised, bead
+        // mimid-1wgh.138.25).
         let accepted = chat_room.as_deref().is_some_and(|room| {
             self.chats
                 .as_ref()
                 .is_some_and(|chats| chats.all().iter().any(|c| c.room == room && c.accepted))
         });
-        if accepted {
-            self.in_transaction(|agent| agent.drop_invite(number))?;
-            return Ok(Declined::Kept {
-                room: chat_room,
-                why: NotSent::AcceptedElsewhere,
-            });
-        }
         self.require_provider("declining an invite")?;
         // A failed join is rolled back whole; the invite is dropped after.
         let room = match self.in_transaction(|agent| agent.join_now(number, true)) {
@@ -1556,8 +1566,11 @@ impl Agent {
             return Ok(Declined::Out { room });
         }
         let alone = participants(self.member(&room)?)?.len() <= 1;
-        let unplug = !alone && self.is_fixed_membership(&room)?;
-        let sent = if unplug {
+        let unplug = !accepted && !alone && self.is_fixed_membership(&room)?;
+        let sent = if accepted {
+            self.remove_clients(&room, outbox::Finish::RemoveThisClient)
+                .await
+        } else if unplug {
             self.remove_own_clients(&room).await
         } else {
             self.leave(&room).await
@@ -1578,7 +1591,9 @@ impl Agent {
                 });
             }
         };
-        Ok(if unplug {
+        Ok(if accepted {
+            Declined::RemovingThisDevice { room, queued }
+        } else if unplug {
             Declined::Unplugging { room, queued }
         } else {
             Declined::Leaving { room, queued }
@@ -5114,7 +5129,7 @@ impl Agent {
         // One transaction: the proposals OpenMLS stores and the outbox
         // entry with the leave.
         let entry = self.in_transaction(|agent| {
-            let request = agent.leave_request(room, Some(index))?;
+            let request = agent.leave_request(room, Some(index), true)?;
             agent.queue_update(
                 room,
                 outbox::Kind::Proposals,
@@ -5156,14 +5171,33 @@ impl Agent {
     /// [`AgentError::UpdateQueued`] if the proposals are queued, and the
     /// errors of reaching the server.
     pub async fn remove_own_clients(&mut self, room: &str) -> Result<(), AgentError> {
+        self.remove_clients(room, outbox::Finish::RemoveOwnClients)
+            .await
+    }
+
+    /// [`Agent::remove_own_clients`] with `finish`
+    /// [`outbox::Finish::RemoveOwnClients`], or with
+    /// [`outbox::Finish::RemoveThisClient`] the same for this client
+    /// alone: a Remove of its own leaf, the user's other clients staying
+    /// (room-policy-04 §8.1.2 `canRemoveOwnClient`; a declined invite
+    /// another device of the user accepted, bead mimid-1wgh.138.25).
+    async fn remove_clients(
+        &mut self,
+        room: &str,
+        finish: outbox::Finish,
+    ) -> Result<(), AgentError> {
         if self.state.rooms.get(room).map(|r| r.status) != Some(RoomStatus::Active) {
             return Err(AgentError::NoSuchRoom(room.to_owned()));
         }
+        let all = finish == outbox::Finish::RemoveOwnClients;
+        let what = if all {
+            "removal of own clients"
+        } else {
+            "removal of this client"
+        };
         match self.waiting_departure(room)? {
-            Some(entry) if entry.finish == Some(outbox::Finish::RemoveOwnClients) => {
-                return self
-                    .send_update(&entry, "removal of own clients", false)
-                    .await;
+            Some(entry) if entry.finish.as_ref() == Some(&finish) => {
+                return self.send_update(&entry, what, false).await;
             }
             Some(_) => {
                 return Err(AgentError::Invalid(format!(
@@ -5185,16 +5219,10 @@ impl Agent {
             )));
         }
         let entry = self.in_transaction(|agent| {
-            let request = agent.leave_request(room, None)?;
-            agent.queue_update(
-                room,
-                outbox::Kind::Proposals,
-                &request,
-                Some(&outbox::Finish::RemoveOwnClients),
-            )
+            let request = agent.leave_request(room, None, all)?;
+            agent.queue_update(room, outbox::Kind::Proposals, &request, Some(&finish))
         })?;
-        self.send_update(&entry, "removal of own clients", false)
-            .await
+        self.send_update(&entry, what, false).await
     }
 
     /// The outbox entry of a leave or a removal of this user's clients of
@@ -5207,19 +5235,26 @@ impl Agent {
                 entry.room == room
                     && matches!(
                         entry.finish,
-                        Some(outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients)
+                        Some(
+                            outbox::Finish::Leave { .. }
+                                | outbox::Finish::RemoveOwnClients
+                                | outbox::Finish::RemoveThisClient
+                        )
                     )
             }))
     }
 
     /// The UpdateRequest of a leave of `room` (see [`Agent::leave`]), the
     /// user at `index` in its participant list, or with `None` of a
-    /// removal of this user's clients ([`Agent::remove_own_clients`]); the
-    /// proposals are stored in the group.
+    /// removal of this user's clients ([`Agent::remove_own_clients`]), or
+    /// with `None` and not `siblings` of this client alone (a declined
+    /// invite another device of the user accepted; bead
+    /// mimid-1wgh.138.25); the proposals are stored in the group.
     fn leave_request(
         &mut self,
         room: &str,
         index: Option<u32>,
+        siblings: bool,
     ) -> Result<UpdateRequest, AgentError> {
         let member = self
             .members
@@ -5227,11 +5262,15 @@ impl Agent {
             .ok_or_else(|| AgentError::NoSuchRoom(room.to_owned()))?;
         let own_leaf = member.own_leaf_index();
         let me = normalized_uri(&self.me);
-        let siblings: Vec<u32> = leaf_users(member)
-            .into_iter()
-            .filter(|client| client.leaf != own_leaf && normalized_uri(&client.user) == me)
-            .map(|client| client.leaf)
-            .collect();
+        let siblings: Vec<u32> = if siblings {
+            leaf_users(member)
+                .into_iter()
+                .filter(|client| client.leaf != own_leaf && normalized_uri(&client.user) == me)
+                .map(|client| client.leaf)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let remove = member
             .propose_self_remove(&self.identity)
             .map_err(|e| AgentError::mls("building the Remove proposal", e))?;
@@ -7204,7 +7243,11 @@ impl Agent {
             }
             (
                 outbox::Kind::Proposals,
-                Some(finish @ (outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients)),
+                Some(
+                    finish @ (outbox::Finish::Leave { .. }
+                    | outbox::Finish::RemoveOwnClients
+                    | outbox::Finish::RemoveThisClient),
+                ),
             ) => {
                 // A removal of this user's clients needs another user's
                 // client to commit it, as a leave by a user who is not
@@ -7214,7 +7257,12 @@ impl Agent {
                     && r.status == RoomStatus::Active
                 {
                     r.status = RoomStatus::Leaving;
-                    self.withdraw(room);
+                    // The user stays in the room on the device that
+                    // accepted it, so its record stands (bead
+                    // mimid-1wgh.138.25).
+                    if *finish != outbox::Finish::RemoveThisClient {
+                        self.withdraw(room);
+                    }
                     // Bead mimid-1wgh.138.17: what Agent::rejoin_unplugged
                     // asks for.
                     // A declined room is not one to plug back in.
@@ -7307,7 +7355,11 @@ impl Agent {
             // (decision mimid-1wgh.358).
             (
                 outbox::Kind::Proposals,
-                Some(outbox::Finish::Leave { .. } | outbox::Finish::RemoveOwnClients),
+                Some(
+                    outbox::Finish::Leave { .. }
+                    | outbox::Finish::RemoveOwnClients
+                    | outbox::Finish::RemoveThisClient,
+                ),
             ) if self.is_declining(&entry.room) => {
                 self.finish_leaving(&entry.room);
             }
@@ -7386,7 +7438,11 @@ impl Agent {
         if let Some(r) = self.state.rooms.get_mut(room) {
             r.status = RoomStatus::Left;
         }
-        self.withdraw(room);
+        // A declined room's record of the user's acceptance, if any, is
+        // another device's, which is still in it (bead mimid-1wgh.138.25).
+        if !self.is_declining(room) {
+            self.withdraw(room);
+        }
     }
 
     /// Handles one FanoutMessage, stored in a Chat bound to `chat_room`
