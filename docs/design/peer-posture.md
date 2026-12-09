@@ -45,17 +45,29 @@ What the drafts say is weaker than the rule:
   aad_items is a zero-length vector." A message with no items in a room
   that lists `frank_aad` is anticipated by the text.
 
-So mimid read "required" as "present in every message", where the
-draft's text says "understood by every member". The working group's
-intent may be mimid's reading, not the text's: on mimi-protocol #166 a
-draft author is reported to have said that a room that requires
-franking lists `frank_aad` as a required component, and only as a
-supported one otherwise (relayed 2026-12-09; not yet read here, §10).
-If that is the settled reading, listing `frank_aad` as required is how a
-room says "franked messages only", mimid's refusal is right, and a peer
-whose leaves claim support for `frank_aad` but whose clients never send
-it is the one out of line. Either way, a conforming-by-the-text
-implementation whose
+The draft's text says "understood by every member", but the working
+group's settled reading is mimid's. On mimi-protocol #166 a protocol-07
+author wrote: "if your implementation requires franking, then include
+0x0020 as a required component. Otherwise include it only as a
+supported component", and "If your group requires franking then absent
+0x0020 is an error. If not, it isn't." mimid's open pull request #169
+writes the receiver's side into §5.4.1.3: a client MUST discard a
+message with no frank, or only part of one, when the room requires
+franking. Listing `frank_aad` as required is how a room says "franked
+messages only", mimid's refusal is right, and a peer whose leaves claim
+`frank_aad` (as the 2026-12-09 peer's did) but whose clients never send
+it is the one out of line.
+
+**This note's default is more lenient than that, on purpose.** Mark
+chose `learn` by default on 2026-12-09 knowing the #166 reading and
+#169: interoperating with a peer that has not built franking yet is
+worth more to a reference implementation than refusing it, provided the
+leniency is visible (every such message is logged as *wrong*, §6) and
+cannot be used to step back from franking once a peer has done it
+(§4.1). An operator who wants #169's rule sets `require`. When #169 or
+its successor is merged, the default is reconsidered.
+
+Even so, an implementation whose
 clients do not frank cannot send into a mimid-hosted room, and is told
 only `notAllowed`. On 2026-12-09 that was the other implementation's
 first message into such a room (20:08:12Z), and its operator could not
@@ -117,8 +129,8 @@ default:
 | Mode | An unfranked message in a franked room from this peer |
 |---|---|
 | `require` | refused (hub: `notAllowed`; agent: discarded), *wrong*, as decision mimid-1wgh.6.3 did for everyone |
-| `learn` (default) | accepted and marked unverified, *surprising*, until the peer is pinned; then refused, *downgrade* |
-| `allow` | accepted and marked unverified, *surprising*, pinned or not |
+| `learn` (default) | accepted and marked unverified, logged *wrong*, until the peer is pinned; then refused, *downgrade* |
+| `allow` | accepted and marked unverified, logged *wrong*, pinned or not |
 
 A message that carries a partial frank (a `franking_tag` with no frank
 from the hub, or a frank with no tag, or one that does not verify) is
@@ -243,7 +255,7 @@ against the text before the kind is built (§10).
 
 | Kind | Class | Where seen | Concerns |
 |---|---|---|---|
-| `unfranked_in_franked_room` | surprising, or downgrade if pinned | hub submitMessage; agent receive | protocol-07 §5.4.1; mls-extensions-11 §4.9, §5 |
+| `unfranked_in_franked_room` | wrong (#166), or downgrade if pinned; accepted under `learn` and `allow` all the same | hub submitMessage; agent receive | protocol-07 §5.4.1; mimi-protocol #166, #169 |
 | `rate_limited_without_retry_after` | surprising | hub, a peer's 429 to keyMaterial | RFC 6585 §4 † |
 | `consent_granted_without_update` | surprising | follower: keyMaterial Success after a requestConsent with no updateConsent | protocol-07 §5.7 † |
 | `commit_refused_before_welcome` | surprising | hub fanout: a peer refuses an Add Commit with 404 and then takes the Welcome | protocol-07 §5.5 † |
@@ -320,21 +332,16 @@ mimid-1wgh.6.3, not an edit of it.
 
 ## 10. Uncertainties
 
-- **Which reading of "required" the working group holds.** mimi-protocol
-  #166, and the closed #213 and #216, are reported to settle that
-  listing `frank_aad` as required is how a room requires franking. Read
-  them before building. If they do, three things here change: the
-  catalogue gains `frank_aad_claimed_not_sent` (class *wrong*: a leaf
-  lists `frank_aad` in a room that requires it, and its user's messages
-  carry none); `learn` by default is a leniency toward a peer that is
-  out of line rather than toward one the text allows, which Mark should
-  see before it ships; and the working-group question below becomes a
-  request to write the intent into the text, not a question about it.
-  On 2026-12-09 the other implementation's leaves did list `frank_aad`
-  in both `app_components` and `safe_aad`: mimid's hub refuses an Add
-  of a leaf that misses a required component (mimi-mls observer;
-  decisions mimid-krmn.6, mimid-krmn.7), and erin's Add into haven-c3
-  was accepted at epoch 2.
+- **Settled 2026-12-09: which reading of "required" holds.** Read
+  mimi-protocol #166, #169, #213 and #216: listing `frank_aad` as
+  required is how a room requires franking, and an unfranked message
+  there is an error (#166) that receivers must discard (#169, open).
+  §1 and §6 follow it; the default stays `learn` by Mark's choice made
+  knowing this. The 2026-12-09 peer's leaves listed `frank_aad` in both
+  `app_components` and `safe_aad` (mimid's hub refuses an Add of a leaf
+  that misses a required component, decisions mimid-krmn.6,
+  mimid-krmn.7, and erin's Add into haven-c3 was accepted at epoch 2),
+  so it claimed what it does not send.
 - The † references in §6 are from memory of the drafts and have not
   been checked against the text in `~/PROJECT/IETF/specs/`. Each is
   read before its kind is built, and a kind whose reference does not
@@ -350,9 +357,8 @@ mimid-1wgh.6.3, not an edit of it.
   One is simplest and is what HSTS does; a peer whose clients frank
   inconsistently (some versions do, some do not) would be pinned and
   then refused. The 2026-12-09 peer franks never, so it does not tell.
-- The working-group question: protocol-07 could say a client MUST
-  include `frank_aad` when the room has a `franking_agent`, or that a
-  hub MAY refuse a message without it, and SubmitResult could say why
-  a message was refused. Either would make this note's posture a
-  fallback rather than the only signal. Candidate for the hub-to-hub
-  findings of 2026-12-09 (IETF repository bead IETF-zb1b); not sent.
+- The working-group question that remains: #169 settles the
+  receiver; nothing yet says the hub may refuse an unfranked message in
+  a room that requires franking, or lets SubmitResult say why it did.
+  Candidate for the hub-to-hub findings of 2026-12-09 (IETF repository
+  bead IETF-zb1b); not sent.
