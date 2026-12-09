@@ -2,11 +2,13 @@
   "id": "mimid-0anz",
   "title": "Deploy 04a7048c (mimid-1gaw fix) to dokr after the 2026-12-09 interop day",
   "description": "Mark, 2026-12-09: deploy after interop. Build mimid in the bookworm container, install on dokr with a .pre-\u003cdate\u003e rollback copy, restart mimid. Check: the log shows store_client_ids_moved clients=1, mark's client row is .../d/jotbyxkc..., and mimid-agent.service stops logging 'could not make this user's self room'.",
-  "status": "open",
+  "status": "closed",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T17:01:53.091793169Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T17:01:53.091793169Z"
+  "updated_at": "2026-12-09T18:45:30.941723465Z",
+  "closed_at": "2026-12-09T18:45:30.941723465Z",
+  "close_reason": "Deployed 2026-12-09 18:39:49Z during Jason's break (Mark's OK): mimid 62f323ea (04a7048c + mimid-1014), sha256 f6cbc4de..., rollback /usr/local/bin/mimid.pre-20261209b. Checked: 'moved clients bound under the client ID derivation before 90849d97' clients=1 (10 key_package rows re-pointed); mark's row is .../d/jotbyxkck5dbtbyg23wderef3c5ktmb7m2v6jmo6i2atzywqauja; mark's agent made its self room at 18:39:51Z, no 'could not make this user' since."
 }
