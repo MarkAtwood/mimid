@@ -924,3 +924,59 @@ async fn commit_dropping_frank_aad_from_safe_aad_is_refused() {
     db.close().await;
     close_hub(store, hub).await;
 }
+
+/// A proposal request whose Removes take out every member leaf leaves no
+/// client that could commit them: the room is abandoned, and the hub says
+/// so once (bead mimid-2pwx). A request that leaves a member is not.
+#[tokio::test]
+async fn proposals_removing_every_member_log_the_room_abandoned() {
+    use mimi_room_policy::{Capability, Role, RoleData};
+    const ABANDONED: &str = "mimi://a.example/r/abandoned";
+    let logs = capture_logs();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mimid.sqlite");
+    let (store, hub) = open_hub(&path).await;
+    // roles_list(), with the member role also holding canRemoveOwnClient,
+    // as mimid's own rooms grant it.
+    let mut roles = RoleData::tls_deserialize_exact(roles_list()).unwrap();
+    let member: &mut Role = roles
+        .roles
+        .iter_mut()
+        .find(|role| role.role_index == ROLE_MEMBER)
+        .unwrap();
+    member
+        .role_capabilities
+        .push(Capability::CAN_REMOVE_OWN_CLIENT);
+    let (mut room, group_info, tree) = member_group_with(
+        &hub,
+        b"group-abandoned",
+        &members_list(&[ALICE, BOB]),
+        roles.tls_serialize_detached().unwrap(),
+        base_room_policy(),
+    );
+    hub.create_room(ABANDONED, ALICE, &group_info, &tree)
+        .await
+        .unwrap();
+    let bobs = room.bob_group.propose_self_remove(&room.bob).unwrap();
+    let alices = room.alice_group.propose_self_remove(&room.alice).unwrap();
+    let abandoned = |text: &str| {
+        text.lines()
+            .filter(|line| line.contains("room abandoned") && line.contains(ABANDONED))
+            .count()
+    };
+
+    let only_bob = hub
+        .update(ABANDONED, &b(), &proposal_request(&bobs, &[]))
+        .await
+        .unwrap();
+    assert_eq!(response(&only_bob), (success(NOW), String::new()));
+    assert_eq!(abandoned(&logs.contents()), 0, "alice is still a member");
+
+    let last = hub
+        .update(ABANDONED, &a(), &proposal_request(&alices, &[]))
+        .await
+        .unwrap();
+    assert_eq!(response(&last), (success(NOW + 1), String::new()));
+    assert_eq!(abandoned(&logs.contents()), 1, "{}", logs.contents());
+    close_hub(store, hub).await;
+}

@@ -1173,6 +1173,40 @@ impl Observer {
             .collect()
     }
 
+    /// Whether the proposals pending in this epoch remove every member
+    /// leaf, by a Remove naming it or a SelfRemove it sent, so that no
+    /// member is left who could commit them (RFC 9420 §12.4: a Commit is
+    /// sent by a member, and its committer cannot remove itself). Such a
+    /// room is abandoned; nothing in protocol-07 closes it (bead
+    /// mimid-2pwx).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObserverError::Merge`] if the pending proposals cannot be
+    /// read from `store`.
+    pub fn pending_removes_every_member(&self, store: &Store) -> Result<bool, ObserverError> {
+        let queued = self
+            .group
+            .queued_proposals(store.provider().storage())
+            .map_err(|e| ObserverError::Merge(e.into()))?;
+        let mut removed = std::collections::BTreeSet::new();
+        for (_, proposal) in &queued {
+            match proposal.proposal() {
+                OpenMlsProposal::Remove(remove) => {
+                    removed.insert(remove.removed().u32());
+                }
+                OpenMlsProposal::SelfRemove => {
+                    if let openmls::prelude::Sender::Member(leaf) = proposal.sender() {
+                        removed.insert(leaf.u32());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut members = self.group.members().peekable();
+        Ok(members.peek().is_some() && members.all(|member| removed.contains(&member.index.u32())))
+    }
+
     /// The current members whose credential is `did_webvh`, as (leaf index,
     /// SCID), while the rules are enforced; empty otherwise.
     pub fn did_webvh_members(&self) -> Vec<(u32, String)> {

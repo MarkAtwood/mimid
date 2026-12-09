@@ -132,6 +132,12 @@
 //!   proposal; [`Hub::create_room`] already refuses such a group, so this
 //!   is defence in depth (decision mimid-1wgh.6.51). A room without a
 //!   `base_room_policy` is an open room (decision mimid-1wgh.52).
+//! - A room whose pending proposals remove every member is abandoned: no
+//!   member is left to commit them, and protocol-07 has no way to close a
+//!   room. The hub keeps it as it is and logs `room_abandoned` once, when
+//!   the proposals that complete it are accepted; removing it is the
+//!   operator's (bead mimid-2pwx). This is how a room ends that its
+//!   creator left after an invite was refused.
 //! - The hub never staples proposals to an external Commit (decision
 //!   mimid-1wgh.6.4), so `externalProposals` in its fanout is always
 //!   empty.
@@ -373,6 +379,24 @@ async fn update_room(
                 destinations = outbox.len(),
                 "proposals accepted"
             );
+            // Bead mimid-2pwx: with every member removed, no member is left
+            // to commit, so the room stays as it is. protocol-07 has no
+            // room deletion; the room is kept, and this says which.
+            match room.observer.pending_removes_every_member(&room.mls_store) {
+                Ok(true) => tracing::info!(
+                    name: "room_abandoned",
+                    room_id,
+                    epoch = accepted.epoch,
+                    "room abandoned: its pending proposals remove every member, \
+                     so no member can commit them; the room is kept"
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::debug!(
+                    room_id,
+                    error = &error as &dyn std::error::Error,
+                    "pending proposals unreadable; abandonment not checked"
+                ),
+            }
         }
     }
     drop(held);
