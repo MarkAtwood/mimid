@@ -337,7 +337,13 @@ async fn update(
     body: Bytes,
 ) -> Response {
     match source_domain(&headers) {
-        Some(from) => respond(hub.update(&room_id, &from, &body).await),
+        Some(from) => {
+            let result = hub.update(&room_id, &from, &body).await;
+            if matches!(result, Err(HubError::InvalidRequest(_))) {
+                malformed(Some(hub.posture()), &from, Some(&room_id)).await;
+            }
+            respond(result)
+        }
         None => bad_from(),
     }
 }
@@ -358,7 +364,13 @@ async fn submit_message(
     body: Bytes,
 ) -> Response {
     match source_domain(&headers) {
-        Some(from) => respond(hub.submit_message(&room_id, &from, &body).await),
+        Some(from) => {
+            let result = hub.submit_message(&room_id, &from, &body).await;
+            if matches!(result, Err(HubError::InvalidRequest(_))) {
+                malformed(Some(hub.posture()), &from, Some(&room_id)).await;
+            }
+            respond(result)
+        }
         None => bad_from(),
     }
 }
@@ -379,7 +391,13 @@ async fn group_info(
     body: Bytes,
 ) -> Response {
     match source_domain(&headers) {
-        Some(from) => respond(hub.group_info(&room_id, &from, &body).await),
+        Some(from) => {
+            let result = hub.group_info(&room_id, &from, &body).await;
+            if matches!(result, Err(HubError::InvalidRequest(_))) {
+                malformed(Some(hub.posture()), &from, Some(&room_id)).await;
+            }
+            respond(result)
+        }
         None => bad_from(),
     }
 }
@@ -403,13 +421,16 @@ async fn group_info(
 /// WARN, `fanout_sequence_ignored`, at most one line a minute
 /// ([`Refusal::FanoutSequenceIgnored`]), since a broken hub's numbering
 /// shows nowhere else and the hub decides how many.
-fn fanout_sequence(headers: &HeaderMap) -> Sequences {
+///
+/// `None` for a header that does not parse, which the caller treats as
+/// [`Sequences::NONE`] and records as the peer's malformed input.
+fn fanout_sequence(headers: &HeaderMap) -> Option<Sequences> {
     let lines = headers
         .get_all(crate::peer::FANOUT_SEQUENCE_HEADER)
         .iter()
         .map(|value| value.as_bytes());
     match crate::fanout_sequence::parse_lines_sequences(lines) {
-        Ok(sequences) => sequences.unwrap_or(Sequences::NONE),
+        Ok(sequences) => Some(sequences.unwrap_or(Sequences::NONE)),
         Err(error) => {
             // Decision mimid-1wgh.37.104.19: ignored as absent, logged
             // once per window (bead mimid-sami).
@@ -422,8 +443,22 @@ fn fanout_sequence(headers: &HeaderMap) -> Sequences {
                      if absent"
                 );
             }
-            Sequences::NONE
+            None
         }
+    }
+}
+
+/// Records `from`'s malformed input in `posture`, as `refused_malformed`
+/// (docs/design/peer-posture.md §6; decision mimid-1wgh.371): in the table
+/// and the counter only, since the refusal already logged its own line.
+async fn malformed(
+    posture: Option<&Arc<crate::peer_posture::PeerPosture>>,
+    from: &Domain,
+    room_id: Option<&str>,
+) {
+    if let Some(posture) = posture {
+        let kind = mimid_telemetry::peer_deviation::Kind::RefusedMalformed;
+        posture.observe(from, kind, kind.class(), room_id).await;
     }
 }
 
@@ -446,7 +481,13 @@ async fn catch_up(
     body: Bytes,
 ) -> Response {
     match source_domain(&headers) {
-        Some(from) => respond(hub.catch_up(&room_id, &from, &body).await),
+        Some(from) => {
+            let result = hub.catch_up(&room_id, &from, &body).await;
+            if matches!(result, Err(HubError::InvalidRequest(_))) {
+                malformed(Some(hub.posture()), &from, Some(&room_id)).await;
+            }
+            respond(result)
+        }
         None => bad_from(),
     }
 }
@@ -467,7 +508,13 @@ async fn report_abuse(
     body: Bytes,
 ) -> Response {
     match source_domain(&headers) {
-        Some(from) => respond(hub.report_abuse(&room_id, &from, &body).await),
+        Some(from) => {
+            let result = hub.report_abuse(&room_id, &from, &body).await;
+            if matches!(result, Err(HubError::InvalidRequest(_))) {
+                malformed(Some(hub.posture()), &from, Some(&room_id)).await;
+            }
+            respond(result)
+        }
         None => bad_from(),
     }
 }
@@ -517,6 +564,7 @@ async fn key_material(
             Ok(plain) => Bytes::from(plain),
             Err(error) => {
                 refused(&error, StatusCode::BAD_REQUEST);
+                malformed(Some(hub.posture()), &from, None).await;
                 return problem(StatusCode::BAD_REQUEST, "undecodable-request");
             }
         }
@@ -547,6 +595,7 @@ async fn key_material(
         Ok(request) => request,
         Err(error) => {
             refused(&error, StatusCode::BAD_REQUEST);
+            malformed(Some(hub.posture()), &from, None).await;
             return problem(StatusCode::BAD_REQUEST, "undecodable-request");
         }
     };
@@ -587,9 +636,22 @@ async fn notify(
 ) -> Response {
     match source_domain(&headers) {
         Some(from) => {
+            let sequences = match fanout_sequence(&headers) {
+                Some(sequences) => sequences,
+                None => {
+                    malformed(follower.posture(), &from, Some(&room_id)).await;
+                    Sequences::NONE
+                }
+            };
             let accepted = follower
-                .accept_fanout_sequences(&room_id, &from, &body, fanout_sequence(&headers))
+                .accept_fanout_sequences(&room_id, &from, &body, sequences)
                 .await;
+            if matches!(
+                accepted,
+                Err(FollowerError::InvalidRequest(_) | FollowerError::TimestampOutOfRange)
+            ) {
+                malformed(follower.posture(), &from, Some(&room_id)).await;
+            }
             // Decision mimid-1wgh.37.104.9: a delivery that revealed a
             // gap starts a fill, after the answer rather than before it.
             if let Ok(Some(_)) = &accepted {
@@ -1018,7 +1080,7 @@ mod tests {
                 HeaderValue::from_static(line),
             );
         }
-        fanout_sequence(&headers)
+        fanout_sequence(&headers).unwrap_or(Sequences::NONE)
     }
 
     /// The `/notify` handler reads the header as an RFC 9651 Integer,

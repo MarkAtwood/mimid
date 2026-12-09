@@ -11,6 +11,7 @@ mod common;
 #[path = "common/submit.rs"]
 mod submit;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
@@ -26,7 +27,8 @@ use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::directory::directory;
 use mimid_server::follower::Follower;
 use mimid_server::http::router;
-use mimid_server::hub::{Hub, HubError};
+use mimid_server::hub::{Hub, HubError, SystemClock};
+use mimid_server::peer_posture::{FrankingConfig, FrankingMode, PeerPosture};
 use mimid_server::store::Store;
 use sqlx::SqlitePool;
 use submit::*;
@@ -298,45 +300,189 @@ async fn from_domain_mismatch_is_refused_before_any_write() {
     f.close().await;
 }
 
-/// A peer the operator listed has its unfranked messages accepted in a
-/// franked room, delivered unfranked; any other peer's are still
-/// `notAllowed` (`Hub::with_unfranked_peers`; interop 2026-12-09, a
-/// provider whose clients do not frank). A retry is answered the same.
+/// The hub with the franking modes `franking` (docs/design/peer-posture.md
+/// §4) over the fixture's store.
+async fn with_franking(f: Fixture, franking: &FrankingConfig) -> Fixture {
+    let posture = PeerPosture::open(
+        f.store.clone(),
+        from("a.example"),
+        Arc::new(SystemClock),
+        franking,
+        &[],
+        BTreeSet::new(),
+    )
+    .await
+    .unwrap();
+    Fixture {
+        hub: f.hub.with_posture(Arc::new(posture)),
+        ..f
+    }
+}
+
+fn franking(default: FrankingMode) -> FrankingConfig {
+    toml::from_str(&format!("default = \"{}\"", default.as_str())).unwrap()
+}
+
+/// The class of the peer's row of `kind`, if it has one.
+async fn observed(f: &Fixture, peer: &str, kind: &str) -> Option<String> {
+    f.hub
+        .posture()
+        .view()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|view| view.peer == peer)?
+        .rows
+        .into_iter()
+        .find(|row| row.kind == kind)
+        .map(|row| row.class)
+}
+
+/// `learn`, the default (decision mimid-1wgh.371): a peer that has never
+/// franked has its unfranked message accepted unfranked, observed
+/// *wrong*, and a retry is answered the same; once it sends a franked one
+/// it is pinned, and its next unfranked one is refused, a *downgrade*.
+/// The hub's own domain stays `require`.
 #[tokio::test]
-async fn a_listed_peer_has_its_unfranked_message_accepted_unfranked() {
+async fn learn_accepts_a_peer_until_it_franks_then_refuses_a_downgrade() {
     let mut f = fixture().await;
     let message = f
         .alice
         .member
         .send(&f.alice.identity, b"unfranked", &[])
         .unwrap();
-    let request = submit_request(&message, ALICE);
-
-    let other = Fixture {
-        hub: f
-            .hub
-            .with_unfranked_peers([from("b.example")].into_iter().collect()),
-        ..f
-    };
-    assert_eq!(
-        other.submit(&request, "a.example").await,
-        SubmitResult::NotAllowed,
-        "a.example is not listed"
-    );
-    assert_eq!(row_counts(&other.db).await, (0, 0));
-
-    let f = Fixture {
-        hub: other
-            .hub
-            .with_unfranked_peers([from("a.example")].into_iter().collect()),
-        ..other
-    };
-    let accepted = f.submit(&request, "a.example").await;
+    let request = submit_request(&message, BOB);
+    let accepted = f.submit(&request, "b.example").await;
     assert!(
         matches!(accepted, SubmitResult::Accepted { frank: None, .. }),
         "{accepted:?}"
     );
-    assert_eq!(f.submit(&request, "a.example").await, accepted, "a retry");
+    assert_eq!(f.submit(&request, "b.example").await, accepted, "a retry");
+    assert_eq!(
+        observed(&f, "b.example", "unfranked_in_franked_room")
+            .await
+            .as_deref(),
+        Some("wrong")
+    );
+    assert_eq!(
+        f.submit(&submit_request(&message, ALICE), "a.example")
+            .await,
+        SubmitResult::NotAllowed,
+        "the hub's own domain is require"
+    );
+
+    let (franked, _) = f.alice.franked(b"franked", &[3; 16]);
+    let result = f.submit(&submit_request(&franked, BOB), "b.example").await;
+    assert!(
+        matches!(result, SubmitResult::Accepted { frank: Some(_), .. }),
+        "{result:?}"
+    );
+    assert!(f.hub.posture().is_pinned(&from("b.example")));
+
+    let again = f
+        .alice
+        .member
+        .send(&f.alice.identity, b"unfranked again", &[])
+        .unwrap();
+    let counts = row_counts(&f.db).await;
+    assert_eq!(
+        f.submit(&submit_request(&again, BOB), "b.example").await,
+        SubmitResult::NotAllowed
+    );
+    assert_eq!(row_counts(&f.db).await, counts, "nothing written");
+    assert_eq!(
+        observed(&f, "b.example", "unfranked_in_franked_room")
+            .await
+            .as_deref(),
+        Some("downgrade")
+    );
+    f.close().await;
+}
+
+/// `require` refuses a peer's first unfranked message; `allow` accepts
+/// one from a pinned peer; a malformed `frank_aad` item is refused in
+/// every mode.
+#[tokio::test]
+async fn require_refuses_allow_accepts_and_a_partial_frank_is_always_refused() {
+    let f = fixture().await;
+    let mut f = with_franking(f, &franking(FrankingMode::Require)).await;
+    let message = f
+        .alice
+        .member
+        .send(&f.alice.identity, b"unfranked", &[])
+        .unwrap();
+    assert_eq!(
+        f.submit(&submit_request(&message, BOB), "b.example").await,
+        SubmitResult::NotAllowed
+    );
+    assert_eq!(
+        observed(&f, "b.example", "unfranked_in_franked_room")
+            .await
+            .as_deref(),
+        Some("wrong")
+    );
+
+    for mode in [
+        FrankingMode::Require,
+        FrankingMode::Learn,
+        FrankingMode::Allow,
+    ] {
+        f = with_franking(f, &franking(mode)).await;
+        // protocol-07 §5.4.1: the franking_tag is 32 bytes.
+        let short = f
+            .alice
+            .member
+            .send(
+                &f.alice.identity,
+                b"short tag",
+                &[(mimi_protocol::component_id::FRANK_AAD, vec![0; 31])],
+            )
+            .unwrap();
+        assert_eq!(
+            f.submit(&submit_request(&short, BOB), "b.example").await,
+            SubmitResult::NotAllowed,
+            "{mode:?}"
+        );
+    }
+
+    let mut f = with_franking(f, &franking(FrankingMode::Allow)).await;
+    let (franked, _) = f.alice.franked(b"franked", &[4; 16]);
+    let result = f.submit(&submit_request(&franked, BOB), "b.example").await;
+    assert!(
+        matches!(result, SubmitResult::Accepted { .. }),
+        "{result:?}"
+    );
+    assert!(f.hub.posture().is_pinned(&from("b.example")));
+    let after = f
+        .alice
+        .member
+        .send(&f.alice.identity, b"unfranked after a pin", &[])
+        .unwrap();
+    let result = f.submit(&submit_request(&after, BOB), "b.example").await;
+    assert!(
+        matches!(result, SubmitResult::Accepted { frank: None, .. }),
+        "{result:?}"
+    );
+    f.close().await;
+}
+
+/// `unfranked_peers`, the stopgap of bead mimid-dcha, is read as `allow`
+/// for each listed peer, one the operator gave no other mode.
+#[tokio::test]
+async fn the_legacy_list_is_allow() {
+    let f = fixture().await;
+    let posture = PeerPosture::open(
+        f.store.clone(),
+        from("a.example"),
+        Arc::new(SystemClock),
+        &franking(FrankingMode::Require),
+        &[from("b.example")],
+        BTreeSet::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(posture.mode(&from("b.example")), FrankingMode::Allow);
+    assert_eq!(posture.mode(&from("c.example")), FrankingMode::Require);
     f.close().await;
 }
 
@@ -578,4 +724,42 @@ async fn trace_logs_never_contain_hub_secrets() {
     assert_secret_absent(&text, &secret.signature_private_key, "signing key");
     assert_secret_absent(&text, &secret.hub_key, "hub_key");
     f.close().await;
+}
+
+/// A peer's undecodable submitMessage is answered `400`, logged where it
+/// was refused, and recorded as `refused_malformed` in the peer table
+/// (docs/design/peer-posture.md §6), with no line of its own.
+#[tokio::test]
+async fn an_undecodable_request_from_a_peer_is_recorded_as_malformed() {
+    let f = fixture().await;
+    let hub = Arc::new(f.hub);
+    let follower = Arc::new(Follower::new(
+        domain(),
+        f.store.clone(),
+        Arc::new(FixedClock(0)),
+    ));
+    let (status, _) = post(
+        (&hub, &follower),
+        ROOM_ID_ENCODED,
+        Some("mimi@b.example"),
+        vec![0xff],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let rows: Vec<_> = hub
+        .posture()
+        .view()
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|view| {
+            view.rows
+                .into_iter()
+                .map(move |row| (view.peer.clone(), row.kind))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("b.example".to_owned(), "refused_malformed".to_owned())]
+    );
 }

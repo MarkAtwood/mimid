@@ -16,11 +16,16 @@
 //! 4. The `From` domain must be the `sendingUri` domain (decision
 //!    mimid-1wgh.6.9).
 //! 5. Room policy must let `sendingUri` send ([`policy::authorize_send`]).
-//! 6. In a franked room, one whose Safe AAD requires `frank_aad`, the
-//!    message must carry a `frank_aad` Safe AAD item (decision
-//!    mimid-1wgh.6.3); the hub computes `server_frank` and signs the
-//!    `FrankingIntegrityTBS` (§5.4.1.2). In a room without franking the
-//!    message is accepted unfranked (decision mimid-1wgh.52).
+//! 6. In a franked room, one whose Safe AAD requires `frank_aad`, a
+//!    message with a `frank_aad` Safe AAD item is franked: the hub
+//!    computes `server_frank` and signs the `FrankingIntegrityTBS`
+//!    (§5.4.1.2). One with a malformed item is refused. One with none is
+//!    accepted unfranked or refused by the sending peer's franking posture
+//!    ([`crate::peer_posture`]; decision mimid-1wgh.371, which made
+//!    `learn` the default in place of decision mimid-1wgh.6.3's refusal),
+//!    and observed either way. A decodable item in any room pins the
+//!    peer. In a room without franking the message is accepted unfranked
+//!    (decision mimid-1wgh.52).
 //! 7. In one transaction the message is logged and a FanoutMessage is
 //!    enqueued for every destination domain (decision mimid-1wgh.6.17).
 //!    The write is queued under the room's lock and waited for after it,
@@ -119,7 +124,8 @@ pub(super) async fn submit_message(
         // accepted; in a room without franking none were franked (decision
         // mimid-1wgh.52). Whether the room is franked is read now: a room
         // that changed its Safe AAD since would answer a retry differently.
-        // A peer of `unfranked_peers` may have had one accepted without.
+        // One without a frank_aad item was accepted by the peer's
+        // posture (crate::peer_posture), whatever it is now.
         let frank = if room::is_franked(&room.observer)? {
             match frank_aad(&decoded) {
                 Ok(franking_tag) => Some(frank(
@@ -130,7 +136,7 @@ pub(super) async fn submit_message(
                     &franking_tag,
                     accepted_at,
                 )?),
-                Err(_) if hub.unfranked_peers.contains(from) => None,
+                Err(NO_FRANK_AAD) => None,
                 Err(_) => {
                     return Err(HubError::Store(StoreError::Corrupt(
                         "logged message has no frank_aad",
@@ -148,8 +154,16 @@ pub(super) async fn submit_message(
     }
 
     let room = held.room()?;
-    let accepted = match check(hub, room, room_id, from, &decoded)? {
-        Checked::Refused(response) => return Ok(response),
+    // docs/design/peer-posture.md §4.1: a frank_aad item that decodes,
+    // in any room, shows the peer's clients frank.
+    let franks = frank_aad(&decoded).is_ok();
+    let mut unfranked = None;
+    let accepted = match check(hub, room, room_id, from, &decoded, &mut unfranked)? {
+        Checked::Refused(response) => {
+            drop(held);
+            note_posture(hub, room_id, from, franks, unfranked).await;
+            return Ok(response);
+        }
         Checked::Accepted(accepted) => accepted,
     };
     let outbox: Vec<_> = accepted
@@ -202,7 +216,34 @@ pub(super) async fn submit_message(
         "application message accepted"
     );
     hub.wake_fanout();
+    note_posture(hub, room_id, from, franks, unfranked).await;
     Ok(accepted.response)
+}
+
+/// Records what a submitMessage showed of its peer: a pin when it carried
+/// a `frank_aad` item that decodes, and the observation of an unfranked
+/// message in a franked room, of `unfranked`'s class (decision
+/// mimid-1wgh.371). After the room's lock is let go.
+async fn note_posture(
+    hub: &Hub,
+    room_id: &str,
+    from: &Domain,
+    franks: bool,
+    unfranked: Option<mimid_telemetry::peer_deviation::Class>,
+) {
+    if franks {
+        hub.posture.pin(from).await;
+    }
+    if let Some(class) = unfranked {
+        hub.posture
+            .observe(
+                from,
+                mimid_telemetry::peer_deviation::Kind::UnfrankedInFrankedRoom,
+                class,
+                Some(room_id),
+            )
+            .await;
+    }
 }
 
 /// The [`HubError::Busy`] of a retry that found its first copy's write
@@ -243,13 +284,16 @@ struct Accepted {
 }
 
 /// Runs steps 3 to 6 of the module documentation and, if all pass, franks
-/// the message and builds its FanoutMessage.
+/// the message and builds its FanoutMessage. An unfranked message in a
+/// franked room sets `unfranked` to its observation's class, accepted or
+/// not.
 fn check(
     hub: &Hub,
     room: &mut Room,
     room_id: &str,
     from: &Domain,
     request: &SubmitMessageRequest,
+    unfranked: &mut Option<mimid_telemetry::peer_deviation::Class>,
 ) -> Result<Checked, HubError> {
     let observer = &room.observer;
     let message = &request.app_message;
@@ -300,11 +344,12 @@ fn check(
         return respond(SubmitResult::NotAllowed).map(Checked::Refused);
     }
 
-    // The hub franks every message in a franked room, one whose Safe AAD
-    // requires frank_aad (decision mimid-1wgh.6.3); there a message
-    // without a valid frank_aad item is refused. In a room without
-    // franking, messages are accepted unfranked: franking is a SHOULD
-    // (decision mimid-1wgh.52).
+    // The hub franks every message with a frank_aad item in a franked
+    // room, one whose Safe AAD requires frank_aad; a malformed item is
+    // refused, and a message with none is the peer's posture's to decide
+    // (decision mimid-1wgh.371, in place of decision mimid-1wgh.6.3's
+    // refusal). In a room without franking, messages are accepted
+    // unfranked: franking is a SHOULD (decision mimid-1wgh.52).
     // Bug mimid-7n7n.35, decision mimid-1wgh.244: after the room's last event.
     let accepted_at = room.stamp(hub.clock.now_ms());
     let observer = &room.observer;
@@ -318,10 +363,17 @@ fn check(
                 &franking_tag,
                 accepted_at,
             )?),
-            // A peer the operator listed (`Hub::with_unfranked_peers`):
-            // delivered unfranked. INVENTED, NOT FROM SPEC.
-            Err("no frank_aad item") if hub.unfranked_peers.contains(from) => {
-                tracing::debug!(room_id, %from, "submitMessage accepted unfranked from a listed peer");
+            // The peer's posture decides (docs/design/peer-posture.md §4;
+            // decision mimid-1wgh.371): delivered unfranked, or refused.
+            // A malformed item is refused in every mode, below.
+            // INVENTED, NOT FROM SPEC.
+            Err(NO_FRANK_AAD) => {
+                let decision = hub.posture.unfranked(from);
+                *unfranked = Some(decision.class);
+                if !decision.accepted {
+                    return refuse(room_id, "no frank_aad item, refused by the peer's posture");
+                }
+                tracing::debug!(room_id, %from, "submitMessage accepted unfranked by the peer's posture");
                 None
             }
             Err(reason) => return refuse(room_id, reason),
@@ -366,6 +418,10 @@ fn refuse(room_id: &str, reason: &str) -> Result<Checked, HubError> {
     respond(SubmitResult::NotAllowed).map(Checked::Refused)
 }
 
+/// [`frank_aad`]'s reason for a message with no `frank_aad` item at all,
+/// which the peer's posture may accept, unlike a malformed one.
+const NO_FRANK_AAD: &str = "no frank_aad item";
+
 /// The `franking_tag` of the request's `frank_aad` Safe AAD item
 /// (protocol-07 §5.4.1, §10.1).
 ///
@@ -381,7 +437,7 @@ fn frank_aad(request: &SubmitMessageRequest) -> Result<[u8; 32], &'static str> {
     let (_, data) = items
         .iter()
         .find(|(component_id, _)| *component_id == FRANK_AAD)
-        .ok_or("no frank_aad item")?;
+        .ok_or(NO_FRANK_AAD)?;
     FrankAad::tls_deserialize_exact(data.as_slice())
         .map(|frank_aad| frank_aad.franking_tag)
         .map_err(|_| "malformed frank_aad item")

@@ -38,6 +38,7 @@ mod key_packages;
 mod keys;
 mod log;
 mod outbox;
+mod peer_observation;
 mod projection;
 mod retention;
 mod rooms;
@@ -83,6 +84,7 @@ pub use outbox::{
     MIN_OUTBOX_MAX_BYTES, OUTBOX_WARN_HYSTERESIS_PERCENT, OutboxDepth, OutboxLimits, OutboxRow,
     ShedFanout,
 };
+pub use peer_observation::{MAX_OBSERVED_PEERS, PeerObservation, RecordedObservation};
 pub use projection::{ChatRow, MessageChanges, MessageRow, MetadataUpdate, ProjectionCursor};
 pub use retention::ExpiredEvents;
 pub use rooms::RoomSnapshot;
@@ -518,7 +520,7 @@ mod tests {
             applied,
             [
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
-                24, 25, 26, 27, 28, 29, 30
+                24, 25, 26, 27, 28, 29, 30, 31
             ]
         );
 

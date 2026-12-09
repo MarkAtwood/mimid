@@ -1289,3 +1289,45 @@ async fn the_follower_view_says_where_it_is_and_what_is_missing() {
     let _ = app;
     store.close().await;
 }
+
+/// `GET /local/v1/peers` lists what each peer was seen doing with its
+/// franking mode and pin; `POST /local/v1/peers/forget` clears a pin,
+/// and the hub's posture forgets it at once (decision mimid-1wgh.371).
+#[tokio::test]
+async fn peers_are_listed_and_forgotten() {
+    let (_dir, hub, app) = fixture().await;
+    let peer = mimid_server::config::Domain::try_from("b.example".to_owned()).unwrap();
+    hub.posture().pin(&peer).await;
+    let (status, body) = call(
+        &app,
+        Request::get("/local/v1/peers").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["peers"][0]["peer"], "b.example");
+    assert_eq!(value["peers"][0]["franking"], "learn");
+    assert_eq!(value["peers"][0]["pinned"], true);
+    assert_eq!(value["peers"][0]["observations"][0]["kind"], "franks");
+    assert_eq!(value["peers"][0]["observations"][0]["class"], "pin");
+
+    let (status, body) = call(
+        &app,
+        Request::post("/local/v1/peers/forget")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"peer":"B.example","kind":"franks"}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["removed"], 1);
+    assert!(!hub.posture().is_pinned(&peer));
+    let (_, body) = call(
+        &app,
+        Request::get("/local/v1/peers").body(Body::empty()).unwrap(),
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["peers"], serde_json::json!([]));
+}

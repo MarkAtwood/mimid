@@ -250,16 +250,17 @@ no time finer than the first and last sighting.
 
 Each kind is a constant with its class and the section it concerns. The
 first entries are what the 2026-12-09 interop showed, so every one has
-a sighting behind it. Spec references marked † are to be checked
-against the text before the kind is built (§10).
+a sighting behind it. The references were checked against the text in
+`~/PROJECT/IETF/specs/` when the kinds were built (bead mimid-nako),
+except the one marked ‡, whose text is not there.
 
 | Kind | Class | Where seen | Concerns |
 |---|---|---|---|
 | `unfranked_in_franked_room` | wrong (#166), or downgrade if pinned; accepted under `learn` and `allow` all the same | hub submitMessage; agent receive | protocol-07 §5.4.1; mimi-protocol #166, #169 |
-| `rate_limited_without_retry_after` | surprising | hub, a peer's 429 to keyMaterial | RFC 6585 §4 † |
-| `consent_granted_without_update` | surprising | follower: keyMaterial Success after a requestConsent with no updateConsent | protocol-07 §5.7 † |
-| `commit_refused_before_welcome` | surprising | hub fanout: a peer refuses an Add Commit with 404 and then takes the Welcome | protocol-07 §5.5 † |
-| `problem_status_mismatch` | wrong | any peer answer: a problem body whose `status` is not the HTTP status | RFC 9457 §3.1.4 † |
+| `rate_limited_without_retry_after` | surprising | hub, a peer's 429 to keyMaterial | RFC 6585 §4 ‡ |
+| `consent_granted_without_update` | surprising | follower: keyMaterial Success after a requestConsent with no updateConsent | protocol-07 §5.7, §8 |
+| `commit_refused_before_welcome` | surprising | hub fanout: a peer refuses an Add Commit with 404 and then takes the Welcome | protocol-07 §5.5 |
+| `problem_status_mismatch` | wrong | any peer answer: a problem body whose `status` is not the HTTP status | RFC 9457 §3.1.2 |
 | `refused_malformed` | wrong | every existing refusal of a peer's malformed input | the refusal's own section |
 
 `refused_malformed` records in the table what `mimid_telemetry::refusals`
@@ -342,10 +343,14 @@ mimid-1wgh.6.3, not an edit of it.
   that misses a required component, decisions mimid-krmn.6,
   mimid-krmn.7, and erin's Add into haven-c3 was accepted at epoch 2),
   so it claimed what it does not send.
-- The † references in §6 are from memory of the drafts and have not
-  been checked against the text in `~/PROJECT/IETF/specs/`. Each is
-  read before its kind is built, and a kind whose reference does not
-  hold is reclassed or dropped.
+- **Settled with bead mimid-nako: the references in §6.** Checked
+  against `~/PROJECT/IETF/specs/`. protocol-07 §5.5 and §5.7 hold;
+  consent's updateConsent is §8 as well as §5.7. RFC 9457's `status`
+  rule ("MUST use the same status code in the actual HTTP response") is
+  §3.1.2, not §3.1.4, which is `detail`; the kind stays *wrong*. RFC
+  6585 is not in the directory, so its §4 is unchecked (‡); the kind
+  stays *surprising*, which is all the absence of an optional header
+  could be.
 - Where the agent's table lives. The frank check is in mimid-agent-core
   (no SQL of its own beyond OpenMLS's store); the observations would sit
   more naturally in mimid-agent-store's database beside the records,

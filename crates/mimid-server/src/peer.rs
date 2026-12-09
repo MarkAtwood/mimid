@@ -115,7 +115,7 @@ pub const MAX_PREVIEW_LEN: usize = 4 * 1024;
 const MAX_LOGGED_DESCRIPTION_LEN: usize = 256;
 
 /// A protocol-07 §5.1 directory endpoint that [`PeerClient`] posts to.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Endpoint {
     /// §5.2 `POST /keyMaterial/{targetUser}`.
     KeyMaterial,
@@ -317,6 +317,10 @@ pub struct PeerClient {
     /// keyMaterial answers held until a #190 peer's retry hint runs out
     /// (decision mimid-1wgh.356).
     retry_holds: RetryHolds,
+    /// Where what a peer's answers show of it is recorded
+    /// ([`crate::peer_posture`]; decision mimid-1wgh.371); none in tools
+    /// that do not care.
+    posture: Option<Arc<crate::peer_posture::PeerPosture>>,
 }
 
 /// The contents of a `[peer_tls]` file.
@@ -486,6 +490,7 @@ impl PeerClient {
             signer: None,
             profiles: BTreeMap::new(),
             retry_holds: RetryHolds::default(),
+            posture: None,
         })
     }
 
@@ -507,6 +512,17 @@ impl PeerClient {
     #[must_use]
     pub fn with_clocks(mut self, clocks: Arc<PeerClocks>) -> Self {
         self.clocks = Some(clocks);
+        self
+    }
+
+    /// Records in `posture` what a peer's refusals show of it
+    /// (docs/design/peer-posture.md §6): a keyMaterial `429` with no
+    /// `Retry-After` (`rate_limited_without_retry_after`), and a problem
+    /// body whose `status` is not the response's
+    /// (`problem_status_mismatch`).
+    #[must_use]
+    pub fn with_posture(mut self, posture: Arc<crate::peer_posture::PeerPosture>) -> Self {
+        self.posture = Some(posture);
         self
     }
 
@@ -1138,7 +1154,18 @@ impl PeerClient {
         let status = response.status();
         if !expect.contains(&status) {
             let retry_after = retry_after(response.headers());
-            let rejected = RejectedResponse::new(endpoint, read_rejected(response).await);
+            let problem = is_problem(response.headers());
+            let body = read_rejected(response).await;
+            // RFC 9457 §3.1.2: "Generators MUST use the same status code
+            // in the actual HTTP response".
+            let mismatch = problem
+                && body
+                    .as_deref()
+                    .and_then(problem_status)
+                    .is_some_and(|said| said != status.as_u16());
+            self.observe_refusal(domain, endpoint, status, retry_after.is_none(), mismatch)
+                .await;
+            let rejected = RejectedResponse::new(endpoint, body);
             completed(
                 (domain, endpoint.name()),
                 status,
@@ -1184,6 +1211,35 @@ impl PeerClient {
             None,
         );
         read.ok_or(PeerError::ResponseTooLarge)
+    }
+
+    /// Records what a refusal from `domain` showed of it, with
+    /// [`PeerClient::with_posture`].
+    async fn observe_refusal(
+        &self,
+        domain: &Domain,
+        endpoint: Endpoint,
+        status: StatusCode,
+        no_retry_after: bool,
+        mismatch: bool,
+    ) {
+        use mimid_telemetry::peer_deviation::Kind;
+        let Some(posture) = &self.posture else {
+            return;
+        };
+        // RFC 6585 §4 (not among the texts kept locally; unchecked):
+        // a 429 MAY include a Retry-After header.
+        if endpoint == Endpoint::KeyMaterial
+            && status == StatusCode::TOO_MANY_REQUESTS
+            && no_retry_after
+        {
+            let kind = Kind::RateLimitedWithoutRetryAfter;
+            posture.observe(domain, kind, kind.class(), None).await;
+        }
+        if mismatch {
+            let kind = Kind::ProblemStatusMismatch;
+            posture.observe(domain, kind, kind.class(), None).await;
+        }
     }
 
     /// [`PeerClient::call`] expecting `200` and returning the body.
@@ -1326,6 +1382,27 @@ async fn read_rejected(response: reqwest::Response) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// Whether `headers` say the body is an RFC 9457 problem
+/// (`application/problem+json`, parameters ignored).
+fn is_problem(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| {
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/problem+json")
+        })
+}
+
+/// The `status` member of a problem body (RFC 9457 §3.1.2), if it is a
+/// JSON object with a number there that is an HTTP status.
+fn problem_status(body: &[u8]) -> Option<u16> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    u16::try_from(value.get("status")?.as_u64()?).ok()
 }
 
 /// Reads `response`'s body, or returns `None` once it exceeds `limit`

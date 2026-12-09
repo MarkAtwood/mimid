@@ -120,6 +120,30 @@ Rules:
 - Fanout (`/notify`) is accepted only from domains listed here. Other providers get `403`.
 - Only listed peers are checked for clock skew.
 
+### `[franking]`
+
+How the hub treats an unfranked message in a room that requires franking (one whose `app_components` lists `frank_aad`), by the domain of the provider that relayed it ([peer-posture.md](design/peer-posture.md) §4; decision mimid-1wgh.371).
+
+```toml
+[franking]
+default = "learn"            # require | learn | allow
+
+[franking.peers."peer.example"]
+mode = "require"
+```
+
+| Mode | An unfranked message from a peer not yet seen franking | from a peer seen franking |
+|---|---|---|
+| `require` | refused (`notAllowed`) | refused |
+| `learn`, the default | accepted, logged as `wrong` | refused, logged as `downgrade` |
+| `allow` | accepted, logged as `wrong` | accepted, logged as `wrong` |
+
+A peer is *seen franking* (pinned) the first time it relays a message with a frank, and stays pinned across restarts until `mimid admin peers forget` clears it. This server's own users are always `require`. A message with half a frank (the frank but not its tag, or the other way round) is refused in every mode. A change takes effect at restart.
+
+`learn` changes what an unconfigured server does: before it, an unfranked message in a franked room was refused from every peer. `unfranked_peers`, the list that did this before, is read for one release as `mode = "allow"` for each listed domain that `[franking.peers]` does not name, and `mimid` logs `franking_legacy_key` at start; move the domains to `[franking.peers]`.
+
+What a peer does that is wrong or surprising is logged as `peer_deviation` (INFO for surprising, WARN for wrong and downgrade), at most once a minute for each peer and kind with the count of those not logged, counted as `mimid.peer_deviations` (by kind, class and peer, unconfigured peers as `other`), and kept in the database's `peer_observation` table, which `mimid admin peers` lists.
+
 ### `[provider_auth]`
 
 How peers prove which provider they are, and how this server proves its own identity. Without the table, every provider is held to `enforce` with no configured keys, DNS keys and DANE on.
@@ -587,6 +611,8 @@ The whole file must parse, so `mimid admin` needs read access to it, including t
 | `dump tables` | none | Every table of this provider's database, its row count, and whether it holds key material. | |
 | `dump` | `<table> [--to <file>]` | The table's rows, each an object of its columns. A table holding key material (`hub_secret`, `token`, `provider_signing_key`) is served only with `--to`, to a file readable by its owner alone. The accounts and their bearer tokens are the tables `account` and `token`; before migration 0026 they were `jmap_account` and `jmap_token`, so a script that dumps those names needs the new ones. | `404` `no-such-table` for an unknown table. |
 | `views outbox` | none | `{"now", "limits": {"maxRows", "maxBytes", "warnPercent"}, "destinations": [{"domain", "own", "queuedRows", "queuedBytes", "oldestEnqueuedAt", "oldestAgeMs", "nearFull", "atCap", "shedRows", "lastShedAt"}, ...]}`: the [fanout outbox](#the-fanout-outbox-cap) per destination, ordered by domain, for every destination with fanout queued or ever shed. `own` is this provider's own domain, which is never near full or at its cap. `nearFull` is true when the destination's queued rows or octets have reached `warnPercent` of its cap, at the cap included; it reads the queue as it is now, without the hysteresis of the warning. `atCap` is true when the destination takes no further fanout. `shedRows` counts the fanouts shed for it since the database was made, and `lastShedAt` is when the last was. Times are milliseconds since the Unix epoch by the server's clock; `oldestEnqueuedAt` and `oldestAgeMs` are `null` with nothing queued. | |
+| `peers` | none | `{"peers": [{"peer", "franking", "pinned", "observations": [{"kind", "class", "firstSeen", "lastSeen", "count"}, ...]}, ...]}`: each peer with an observation, a `[franking.peers]` entry or a pin, its franking mode, whether it was seen franking, and what it was seen doing ([`[franking]`](#franking)). A pin is the observation of kind `franks`, class `pin`. Times are milliseconds since the Unix epoch. `count` lags by what was observed since the last `peer_deviation` line of that peer and kind. | |
+| `peers forget` | `<domain> [<kind>]` | `{"removed": <rows>}`. Clears the peer's observations of `kind`, or all of them, its pin included (`franks` is the pin alone). | |
 | `views peers` | none | `{"now", "windowS", "limits": {"sourceConnections", "sourceHandshakes", "handshakeWindowMs", "sourceBodies", "boxedPeerConnections"}, "blocked", "peers": [{"domain", "blocked", "violations", "inPenalty", "penaltyEndsAt", "penaltyRemainingMs", "connectionCap", "refusals", "connections"}, ...], "sources": [{"source", "connections", "bodies", "refusals"}, ...]}`: [admission](#limits-before-authentication) as it stands. `peers` lists, by domain, each peer that authenticated and was refused at least once, holds a connection, or is in `blocked_peers`; a domain that was only claimed is never listed. `violations` counts its violations not yet forgotten; `inPenalty` is true until `penaltyEndsAt` (milliseconds since the Unix epoch, `null` outside a penalty); `connectionCap` is the number of connections it may hold while it has violations on record, else `null`; `refusals` counts its refusals in the last `windowS` (60) seconds; `connections` its connections open. `sources` lists each source address with a connection open, a body being read or a refusal in the window. The state is in memory and starts empty at each restart. | |
 
 A room summary is `{"roomId", "groupId", "epoch", "members", "participants", "roles"}`. `groupId` is base64url without padding. `members` is a list of `{"leaf", "identity"}`. `participants` is a list of `{"user", "role"}` and `roles` a list of `{"index", "name"}`; each is `null` when the room has no such component or it does not decode. Identities, users and role names are JSON strings when they are UTF-8, else `{"base64url": ...}`.

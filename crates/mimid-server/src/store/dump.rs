@@ -149,7 +149,13 @@ impl Store {
 /// not a promise. What each says is what another provider or another
 /// user cannot get back, since that is what an operator cannot see from
 /// their own side.
-pub const INVARIANTS: [(&str, &str); 7] = [
+pub const INVARIANTS: [(&str, &str); 8] = [
+    (
+        "peer_observation",
+        "what each peer was seen doing, and the franking pins (docs/design/peer-posture.md \
+         §4.1). A pin deleted here lets its peer send unfranked messages again under \
+         `learn` until it franks again; `mimid admin peers forget` does the same and says so",
+    ),
     (
         "outbox_depth",
         "each destination's queued rows and octets, which triggers on outbox keep and the \

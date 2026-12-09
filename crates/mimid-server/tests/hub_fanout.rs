@@ -847,3 +847,78 @@ async fn spawned_fanout_parks_an_unknown_domain() {
         .collect();
     assert_eq!(lines.len(), 1, "{lines:#?}");
 }
+
+/// docs/design/peer-posture.md §6 `commit_refused_before_welcome`: a
+/// peer that refuses a room's Commit with `404` and then takes its
+/// Welcome is observed as *surprising*; one that refuses with `403` is
+/// not.
+#[tokio::test]
+async fn a_commit_refused_404_then_a_welcome_taken_is_observed() {
+    use mimi_mls::member::Member;
+    use mimi_mls::tls_codec::Deserialize;
+    use mimi_mls::{Identity, KeyPackageKind};
+    use mimi_protocol::{FanoutEvent, FanoutMessage};
+    use mimid_server::peer_posture::PeerPosture;
+
+    let alice = Identity::generate(ALICE, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+    let bob = Identity::generate(BOB, mimi_mls::Store::open_in_memory().unwrap()).unwrap();
+    let mut group = Member::create(&alice, b"refused-commit", &[], &[]).unwrap();
+    let key_package = bob.key_package(KeyPackageKind::OneTime).unwrap();
+    let bundle = group
+        .commit(&alice, &[&key_package], &[], &[], no_components)
+        .unwrap();
+    let commit = MLSMessage::tls_deserialize_exact(&bundle.commit).unwrap();
+    let welcome = FanoutMessage {
+        timestamp: 2,
+        event: FanoutEvent::Welcome {
+            message: MLSMessage::tls_deserialize_exact(bundle.welcome.clone().unwrap()).unwrap(),
+            ratchet_tree_option: mimi_mls::wire::RatchetTreeOption::distribution_service(),
+        },
+    };
+    let welcome = mimi_mls::tls_codec::Serialize::tls_serialize_detached(&welcome).unwrap();
+
+    for (refusal, observed) in [(404_u16, true), (403, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _hub) = hub_with_room(&dir.path().join("db")).await;
+        let clock = ManualClock::new(T);
+        let posture = Arc::new(
+            PeerPosture::open_default(store.clone(), domain(), clock.clone())
+                .await
+                .unwrap(),
+        );
+        let follower = Follower::start(&[Reply::status(refusal), Reply::status(201)]).await;
+        let (_, body) = notify_body(ROOM_ID, 1, &commit);
+        store
+            .enqueue_fanout(ROOM_ID, &dom("b.example"), &body, T)
+            .await
+            .unwrap();
+        store
+            .enqueue_fanout(ROOM_ID, &dom("b.example"), &welcome, T)
+            .await
+            .unwrap();
+        let local = RecordingLocal::default();
+        let mut worker = fanout(&store, &[("b.example", &follower.base)], &local, &clock)
+            .with_posture(Arc::clone(&posture));
+        assert_eq!(worker.deliver_due().await.unwrap(), None);
+        assert_eq!(follower.received().len(), 2);
+        let rows: Vec<_> = posture
+            .view()
+            .await
+            .unwrap()
+            .into_iter()
+            .flat_map(|view| view.rows)
+            .map(|row| (row.kind, row.class))
+            .collect();
+        if observed {
+            assert_eq!(
+                rows,
+                [(
+                    "commit_refused_before_welcome".to_owned(),
+                    "surprising".to_owned()
+                )]
+            );
+        } else {
+            assert!(rows.is_empty(), "{refusal}: {rows:?}");
+        }
+    }
+}

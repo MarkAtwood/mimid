@@ -228,6 +228,25 @@ async fn main() -> anyhow::Result<()> {
         config.peers.keys().cloned(),
         Duration::from_secs(config.peer_clock_tolerance_secs),
     );
+    // docs/design/peer-posture.md; decision mimid-1wgh.371. The stopgap
+    // list of bead mimid-dcha is read as mode `allow`, with a warning.
+    mimid_server::peer_posture::warn_legacy(&config.unfranked_peers);
+    let posture = Arc::new(
+        mimid_server::peer_posture::PeerPosture::open(
+            store.clone(),
+            config.domain.clone(),
+            Arc::clone(&clock),
+            &config.franking,
+            &config.unfranked_peers,
+            config
+                .peers
+                .keys()
+                .map(|peer| peer.as_str().to_owned())
+                .collect(),
+        )
+        .await
+        .context("reading the peer posture")?,
+    );
     // Only this sets it, once.
     let _ = serving.set(DumpSources {
         store: store.clone(),
@@ -247,6 +266,7 @@ async fn main() -> anyhow::Result<()> {
                     .with_clocks(Arc::clone(&clocks))
                     .with_signer(Arc::clone(&signer))
                     .with_wire_profiles(wire_profiles.clone())
+                    .with_posture(Arc::clone(&posture))
             })
             .context("building the peer client")
     };
@@ -259,7 +279,8 @@ async fn main() -> anyhow::Result<()> {
         Follower::new(config.domain.clone(), store.clone(), Arc::clone(&clock))
             .with_peers(peers()?)
             .with_key_packages(Arc::clone(&key_packages))
-            .with_limits(config.field_limits()),
+            .with_limits(config.field_limits())
+            .with_posture(Arc::clone(&posture)),
     );
     // The hub's own domain is delivered to the follower in-process
     // (decision mimid-1wgh.6.17).
@@ -272,6 +293,7 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_batching(config.fanout_batch.batching())
     .with_retry_policy(config.fanout_retry.policy())
+    .with_posture(Arc::clone(&posture))
     .spawn();
     // Asset fetches go to peers' asset hosts, so they trust the peer
     // roots too (bead mimid-9ebz).
@@ -291,7 +313,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("starting the hub")?
         .with_fanout(fanout)
-        .with_unfranked_peers(config.unfranked_peers.iter().cloned().collect())
+        .with_posture(Arc::clone(&posture))
         .with_peers(peers()?)
         .with_base_url(config.base_url.clone())
         .with_local_key_material(Arc::clone(&key_packages) as _)

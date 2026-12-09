@@ -155,6 +155,9 @@ pub struct Follower {
     relay: OnceLock<Relay>,
     /// Size limits on fields received (bead mimid-1wgh.52.2).
     limits: crate::limits::FieldLimits,
+    /// Where a peer's malformed input is recorded
+    /// ([`Follower::with_posture`]).
+    posture: Option<Arc<crate::peer_posture::PeerPosture>>,
     /// The rooms a catch-up fill is running for, so two triggers do not
     /// ask for and apply the same fanout twice (decision
     /// mimid-1wgh.37.104.9).
@@ -194,8 +197,24 @@ impl Follower {
             positions,
             relay: OnceLock::new(),
             limits: crate::limits::FieldLimits::default(),
+            posture: None,
             filling: std::sync::Mutex::default(),
         }
+    }
+
+    /// Records in `posture` the malformed input a peer sends the
+    /// follower's routes (`refused_malformed`, docs/design/peer-posture.md
+    /// §6; decision mimid-1wgh.371).
+    #[must_use]
+    pub fn with_posture(mut self, posture: Arc<crate::peer_posture::PeerPosture>) -> Self {
+        self.posture = Some(posture);
+        self
+    }
+
+    /// The posture [`Follower::with_posture`] set, if any.
+    #[must_use]
+    pub fn posture(&self) -> Option<&Arc<crate::peer_posture::PeerPosture>> {
+        self.posture.as_ref()
     }
 
     /// Sets the size limits on fields the follower receives (bead

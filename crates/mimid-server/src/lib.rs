@@ -155,6 +155,7 @@ pub mod metrics;
 pub mod net;
 pub mod peer;
 pub mod peer_clock;
+pub mod peer_posture;
 pub mod provider_auth;
 pub mod retention;
 pub mod retry_hint;

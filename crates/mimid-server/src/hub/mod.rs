@@ -302,10 +302,9 @@ pub struct Hub {
     fanout: Option<FanoutHandle>,
     /// The client that forwards keyMaterial requests, if any.
     peers: Option<PeerClient>,
-    /// Peers whose submitMessage the hub accepts without a `frank_aad`
-    /// item in a franked room, delivered unfranked
-    /// ([`Hub::with_unfranked_peers`]). INVENTED, NOT FROM SPEC.
-    unfranked_peers: std::collections::BTreeSet<Domain>,
+    /// Each peer's franking posture and the log of what peers do
+    /// ([`crate::peer_posture`]; [`Hub::with_posture`]).
+    posture: Arc<crate::peer_posture::PeerPosture>,
     /// The HTTP client for proxyDownload fetches; [`assets`]'s own when
     /// `None`.
     asset_client: Option<reqwest::Client>,
@@ -431,6 +430,14 @@ impl Hub {
     ) -> Result<Self, HubError> {
         let signing_key = HubSigningKey::load(&store).await?;
         let rooms = rebuild_rooms(&store, requirements).await?;
+        let posture = Arc::new(
+            crate::peer_posture::PeerPosture::open_default(
+                store.clone(),
+                domain.clone(),
+                Arc::clone(&clock),
+            )
+            .await?,
+        );
         tracing::info!(
             name: "hub_rooms_rebuilt",
             rooms = rooms.len(),
@@ -446,7 +453,7 @@ impl Hub {
             admission: crate::admission::AdmissionLimits::default(),
             fanout: None,
             peers: None,
-            unfranked_peers: std::collections::BTreeSet::new(),
+            posture,
             asset_client: None,
             base_url: None,
             local_key_material: None,
@@ -526,17 +533,24 @@ impl Hub {
         self
     }
 
-    /// Accepts a submitMessage from any of `peers` that carries no
-    /// `frank_aad` item in a franked room, and delivers it unfranked,
-    /// where it would otherwise be `notAllowed` (decision mimid-1wgh.6.3).
-    /// For interop with a provider whose clients do not frank: protocol-07
-    /// §5.4.1 does not say a client must. Empty, the default, accepts
-    /// none. INVENTED, NOT FROM SPEC; the receiving agents must accept
-    /// such a message too (bead mimid-dcha).
+    /// Sets each peer's franking posture and where what peers do is
+    /// recorded (docs/design/peer-posture.md; decision mimid-1wgh.371):
+    /// an unfranked submitMessage in a franked room is accepted or
+    /// refused by the sending peer's mode and pin
+    /// ([`crate::peer_posture::PeerPosture::unfranked`]). Without this,
+    /// every peer is `learn`, over the hub's store. INVENTED, NOT FROM
+    /// SPEC.
     #[must_use]
-    pub fn with_unfranked_peers(mut self, peers: std::collections::BTreeSet<Domain>) -> Self {
-        self.unfranked_peers = peers;
+    pub fn with_posture(mut self, posture: Arc<crate::peer_posture::PeerPosture>) -> Self {
+        self.posture = posture;
         self
+    }
+
+    /// The posture [`Hub::with_posture`] set, for the routes that read and
+    /// clear it and the code that observes peers.
+    #[must_use]
+    pub fn posture(&self) -> &Arc<crate::peer_posture::PeerPosture> {
+        &self.posture
     }
 
     /// Fetches proxyDownload assets with `client` instead of [`assets`]'s

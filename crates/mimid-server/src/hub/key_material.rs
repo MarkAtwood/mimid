@@ -228,7 +228,57 @@ pub(super) async fn key_material(
         clients = relayed.clients.len(),
         "keyMaterial relayed"
     );
+    if *from == hub.domain
+        && matches!(
+            relayed.user_status,
+            KeyMaterialUserCode::Success | KeyMaterialUserCode::PartialSuccess
+        )
+    {
+        note_consent(
+            hub,
+            &target_domain,
+            tbs.requesting_user.as_str(),
+            target_user,
+        )
+        .await;
+    }
     Ok(response)
+}
+
+/// docs/design/peer-posture.md §6 `consent_granted_without_update`: the
+/// peer `target_domain` served KeyPackages of `target_user` to this
+/// provider's `requester`, who had asked the target's consent
+/// (protocol-07 §5.7 requestConsent) and was sent no updateConsent grant
+/// for it. The drafts allow consent by other means (§8), so it is
+/// *surprising*. A store failure leaves it unobserved.
+async fn note_consent(hub: &Hub, target_domain: &Domain, requester: &str, target_user: &str) {
+    use mimid_telemetry::peer_deviation::Kind;
+    let requester = super::state::lookup_uri(requester, "requestingUser");
+    let target = super::state::lookup_uri(target_user, "targetUser");
+    let records = match hub.store.consent_records(&requester).await {
+        Ok(records) => records,
+        Err(error) => {
+            tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "consent records unreadable; consent not compared"
+            );
+            return;
+        }
+    };
+    let pair: Vec<_> = records
+        .iter()
+        .filter(|record| record.requester_uri == *requester && record.target_uri == *target)
+        .collect();
+    let asked = pair.iter().any(|record| record.requested);
+    let granted = pair
+        .iter()
+        .any(|record| record.decision == Some(crate::store::ConsentDecision::Grant));
+    if asked && !granted {
+        let kind = Kind::ConsentGrantedWithoutUpdate;
+        hub.posture
+            .observe(target_domain, kind, kind.class(), None)
+            .await;
+    }
 }
 
 /// The components to ask the target for: those the room requires and

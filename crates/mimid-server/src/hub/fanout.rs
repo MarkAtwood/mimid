@@ -353,6 +353,28 @@ pub struct Fanout<L> {
     near_full: NearFullWatch,
 }
 
+/// The kind of the first FanoutMessage of a row's body, as far as
+/// `commit_refused_before_welcome` needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstEvent {
+    Commit,
+    Welcome,
+    Other,
+}
+
+/// The kind of the first FanoutMessage of `body`, or `None` if it does
+/// not decode.
+fn first_event(body: &[u8]) -> Option<FirstEvent> {
+    use mimi_mls::tls_codec::Deserialize;
+    use mimi_protocol::{FanoutEvent, FanoutMessage};
+    let message = FanoutMessage::tls_deserialize(&mut &body[..]).ok()?;
+    Some(match message.event {
+        FanoutEvent::Commit { .. } => FirstEvent::Commit,
+        FanoutEvent::Welcome { .. } => FirstEvent::Welcome,
+        _ => FirstEvent::Other,
+    })
+}
+
 /// What every destination's worker shares.
 struct Shared<L> {
     store: Store,
@@ -370,6 +392,12 @@ struct Shared<L> {
     /// Each peer's breaker, slow start and retry budget (see the
     /// module's Recovery section). The hub's own domain has none.
     health: Mutex<BTreeMap<Domain, Health>>,
+    /// Where what peers do is recorded ([`Fanout::with_posture`]).
+    posture: Option<Arc<crate::peer_posture::PeerPosture>>,
+    /// The (room, domain) queues whose Commit the peer refused `404` for
+    /// good, until a Welcome to the same queue is delivered
+    /// (`commit_refused_before_welcome`). At most one entry per queue.
+    commit_refused: Mutex<BTreeSet<(String, Domain)>>,
 }
 
 /// A peer's breaker, batch window and retry budget, in memory.
@@ -512,6 +540,8 @@ impl<L: LocalDelivery> Fanout<L> {
                 batch_refused: Mutex::default(),
                 retry: RetryPolicy::default(),
                 health: Mutex::default(),
+                posture: None,
+                commit_refused: Mutex::default(),
             }),
             parked: BTreeSet::new(),
             near_full: NearFullWatch::default(),
@@ -545,6 +575,21 @@ impl<L: LocalDelivery> Fanout<L> {
         Arc::get_mut(&mut self.shared)
             .expect("the shared state is not yet shared before spawn")
             .retry = retry;
+        self
+    }
+
+    /// Records in `posture` a peer that refuses a room's Commit with
+    /// `404` and then takes its Welcome (docs/design/peer-posture.md §6,
+    /// `commit_refused_before_welcome`; decision mimid-1wgh.371).
+    ///
+    /// # Panics
+    ///
+    /// As [`Fanout::with_batching`].
+    #[must_use]
+    pub fn with_posture(mut self, posture: Arc<crate::peer_posture::PeerPosture>) -> Self {
+        Arc::get_mut(&mut self.shared)
+            .expect("the shared state is not yet shared before spawn")
+            .posture = Some(posture);
         self
     }
 
@@ -899,6 +944,28 @@ impl<L: LocalDelivery> Shared<L> {
         budget.requests = budget.requests.saturating_add(1);
     }
 
+    /// `rows` were delivered to the queue `key`: if its Commit was refused
+    /// `404` and one of them is a Welcome, the peer took the Welcome of a
+    /// room whose Commit it had refused (docs/design/peer-posture.md §6,
+    /// `commit_refused_before_welcome`, protocol-07 §5.5).
+    async fn welcome_after_refused_commit(&self, key: &(String, Domain), rows: &[OutboxRow]) {
+        let Some(posture) = &self.posture else {
+            return;
+        };
+        if !lock(&self.commit_refused).contains(key)
+            || !rows
+                .iter()
+                .any(|row| first_event(&row.body) == Some(FirstEvent::Welcome))
+        {
+            return;
+        }
+        lock(&self.commit_refused).remove(key);
+        let kind = mimid_telemetry::peer_deviation::Kind::CommitRefusedBeforeWelcome;
+        posture
+            .observe(&key.1, kind, kind.class(), Some(&key.0))
+            .await;
+    }
+
     /// The peer `domain` answered, accepting the request if `accepted`
     /// or refusing it for good: its breaker closes, and an acceptance
     /// doubles its window, up to the configured limit.
@@ -1087,6 +1154,7 @@ impl<L: LocalDelivery> Shared<L> {
                 let ids: Vec<u64> = rows.iter().map(|row| row.id).collect();
                 self.store.mark_all_delivered(&ids).await?;
                 lock(&self.pins).remove(&key);
+                self.welcome_after_refused_commit(&key, rows).await;
                 self.answered(domain, true);
                 tracing::debug!(%room_id, %domain, id = head.id, rows = rows.len(), "fanout delivered");
                 Ok(Outcome::Delivered)
@@ -1118,6 +1186,12 @@ impl<L: LocalDelivery> Shared<L> {
                 self.answered(domain, false);
                 let error: &(dyn Error + 'static) = &*error;
                 let rejection = RejectionFields::of(error);
+                if self.posture.is_some()
+                    && rejection.status == Some(404)
+                    && first_event(&head.body) == Some(FirstEvent::Commit)
+                {
+                    lock(&self.commit_refused).insert(key.clone());
+                }
                 crate::metrics::instruments().fanout_dropped.add(
                     1,
                     &[

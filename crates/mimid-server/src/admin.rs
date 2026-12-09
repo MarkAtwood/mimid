@@ -75,6 +75,13 @@
 //!   directory has no view here because it is
 //!   served to anyone at `/.well-known/mimi-protocol-directory`.
 //!
+//! - `peers`: what each peer has been seen doing, from the
+//!   `peer_observation` table, with its franking mode and whether it is
+//!   pinned as one whose clients frank; `peers forget <domain> [<kind>]`:
+//!   clears that peer's rows of `kind`, or all of them, a pin included
+//!   (docs/design/peer-posture.md §5.5; decision mimid-1wgh.371).
+//!   INVENTED, NOT FROM SPEC.
+//!
 //! The answer's JSON body is printed as is, except that `dump <table>
 //! --to <file>` writes it there and prints where it went. A problem
 //! answer is an error, whose message carries the status and the problem
@@ -91,7 +98,7 @@ use crate::local::LocalToken;
 pub enum AdminError {
     /// The command line is not a known command with its argument.
     #[error(
-        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
+        "usage: mimid admin <config.toml> hub-sender | rooms | room <roomId> | remove <roomId> <userUri> | ban <roomId> <userUri> | users | add-user <userUri> | token <userUri> [name] | tokens <userUri> | revoke-token <id> | consent | provider-key [--private] | dump tables | dump <table> [--to <file>] | danger sql <statement> | views room <roomId> | views retention | views followers | views outbox | views peers | peers | peers forget <domain> [<kind>] | user <userUri> | set-name <userUri> [name] | set-attr <userUri> <key> [value] | delete-user <userUri>"
     )]
     Usage,
     /// The answer could not be written to the file asked for.
@@ -190,6 +197,16 @@ enum Command {
     /// `delete-user <userUri>`: the account, its tokens, its clients,
     /// their KeyPackages and its blobs. What it leaves is in the answer.
     DeleteUser(String),
+    /// `peers`: each peer's observations, mode and pin (decision
+    /// mimid-1wgh.371).
+    Peers,
+    /// `peers forget <domain> [<kind>]`: clears its rows.
+    PeersForget {
+        /// The peer's domain.
+        peer: String,
+        /// One kind, or every one.
+        kind: Option<String>,
+    },
 }
 
 /// Which view `views` asks for.
@@ -273,6 +290,15 @@ impl Command {
                 value: Some(value.clone()),
             }),
             [c, user] if c == "delete-user" => Ok(Self::DeleteUser(user.clone())),
+            [c] if c == "peers" => Ok(Self::Peers),
+            [c, f, peer] if c == "peers" && f == "forget" => Ok(Self::PeersForget {
+                peer: peer.clone(),
+                kind: None,
+            }),
+            [c, f, peer, kind] if c == "peers" && f == "forget" => Ok(Self::PeersForget {
+                peer: peer.clone(),
+                kind: Some(kind.clone()),
+            }),
             _ => Err(AdminError::Usage),
         }
     }
@@ -367,6 +393,11 @@ pub async fn run(
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(serde_json::json!({ "attribute": [key, value] }).to_string()),
         Command::DeleteUser(user) => client.delete(format!("{base}/users/{}", segment(user))),
+        Command::Peers => client.get(format!("{base}/peers")),
+        Command::PeersForget { peer, kind } => client
+            .post(format!("{base}/peers/forget"))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::json!({ "peer": peer, "kind": kind }).to_string()),
     };
     let request = match token {
         Some(token) => request.bearer_auth(token.secret()),
@@ -458,7 +489,25 @@ mod tests {
             Command::parse(&args(&["views", "peers"])).unwrap(),
             Command::Views(ViewKind::Peers)
         );
+        assert_eq!(Command::parse(&args(&["peers"])).unwrap(), Command::Peers);
+        assert_eq!(
+            Command::parse(&args(&["peers", "forget", "b.example"])).unwrap(),
+            Command::PeersForget {
+                peer: "b.example".to_owned(),
+                kind: None
+            }
+        );
+        assert_eq!(
+            Command::parse(&args(&["peers", "forget", "b.example", "franks"])).unwrap(),
+            Command::PeersForget {
+                peer: "b.example".to_owned(),
+                kind: Some("franks".to_owned())
+            }
+        );
         for bad in [
+            &["peers", "forget"][..],
+            &["peers", "b.example"][..],
+            &["peers", "forget", "b.example", "franks", "x"][..],
             &[][..],
             &["room"][..],
             &["rooms", "x"][..],

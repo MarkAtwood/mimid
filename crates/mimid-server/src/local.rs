@@ -269,6 +269,10 @@ pub fn router_with_signer(
         // mimid-1wgh.172.5). INVENTED, NOT FROM SPEC.
         .route("/local/v1/users/{user}", get(get_user).delete(delete_user))
         .route("/local/v1/users/{user}/profile", post(set_profile))
+        // What each peer was seen doing, and its franking pin (decision
+        // mimid-1wgh.371). INVENTED, NOT FROM SPEC.
+        .route("/local/v1/peers", get(peers_posture))
+        .route("/local/v1/peers/forget", post(forget_peer))
         .with_state(LocalState { hub, store, signer });
     match token {
         Some(token) => routes.layer(middleware::from_fn_with_state(
@@ -802,6 +806,62 @@ async fn list_consent(State(store): State<Store>) -> Response {
         }))
         .into_response(),
         Err(error) => store_failure("list consent", &error),
+    }
+}
+
+/// `GET /local/v1/peers`: every peer with an observation, a configured
+/// franking mode or a pin, each with its mode, its pin and its rows
+/// (docs/design/peer-posture.md §5.5). INVENTED, NOT FROM SPEC.
+async fn peers_posture(State(hub): State<Arc<Hub>>) -> Response {
+    match hub.posture().view().await {
+        Ok(views) => Json(serde_json::json!({
+            "peers": views
+                .iter()
+                .map(|view| serde_json::json!({
+                    "peer": view.peer,
+                    "franking": view.mode.as_str(),
+                    "pinned": view.pinned,
+                    "observations": view
+                        .rows
+                        .iter()
+                        .map(|row| serde_json::json!({
+                            "kind": row.kind,
+                            "class": row.class,
+                            "firstSeen": row.first_seen_ms,
+                            "lastSeen": row.last_seen_ms,
+                            "count": row.count,
+                        }))
+                        .collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(error) => store_failure("list peers", &error),
+    }
+}
+
+/// The body of `POST /local/v1/peers/forget`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetPeer {
+    /// The peer's domain.
+    peer: String,
+    /// One kind, or every one when absent or null.
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// `POST /local/v1/peers/forget`: `{"peer", "kind"}` clears the peer's
+/// rows of `kind`, or all of them, a pin included, and answers
+/// `{"removed": n}`. INVENTED, NOT FROM SPEC.
+async fn forget_peer(State(hub): State<Arc<Hub>>, Json(body): Json<ForgetPeer>) -> Response {
+    match hub
+        .posture()
+        .forget(&body.peer.to_ascii_lowercase(), body.kind.as_deref())
+        .await
+    {
+        Ok(removed) => Json(serde_json::json!({ "removed": removed })).into_response(),
+        Err(error) => store_failure("forget a peer", &error),
     }
 }
 

@@ -350,6 +350,7 @@ async fn serve_key_material(
 /// A hub hosting [`ROOM_ID`] that reaches `provider` as `c.example`.
 struct Fixture {
     _dir: tempfile::TempDir,
+    store: mimid_server::store::Store,
     hub: Arc<Hub>,
     follower: Arc<Follower>,
     provider: Provider,
@@ -368,7 +369,7 @@ async fn fixture_with_profiles(
     let provider = Provider::start(replies).await;
     let dir = tempfile::tempdir().unwrap();
     let (store, hub) = open_hub(&dir.path().join("mimid.sqlite")).await;
-    let follower = Follower::new(domain(), store, Arc::new(FixedClock(0)));
+    let follower = Follower::new(domain(), store.clone(), Arc::new(FixedClock(0)));
     let peers = BTreeMap::from([(domain_of(TARGET_DOMAIN), provider.base.clone())]);
     let hub = hub
         .with_peers(
@@ -380,6 +381,7 @@ async fn fixture_with_profiles(
     create_room(&hub).await;
     Fixture {
         _dir: dir,
+        store,
         hub: Arc::new(hub),
         follower: Arc::new(follower),
         provider,
@@ -464,6 +466,71 @@ async fn response_is_relayed_verbatim() {
     let (status, relayed) = f.post(CATHY_ENCODED, "b.example", body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(relayed, response);
+}
+
+/// docs/design/peer-posture.md §6 `consent_granted_without_update`: a
+/// local user who asked the target's consent and was sent no grant gets
+/// KeyPackages from the target's provider all the same, which is
+/// observed of that provider as *surprising*; with a grant, or for a
+/// requester of another provider, nothing is.
+#[tokio::test]
+async fn key_material_served_after_a_request_with_no_grant_is_observed() {
+    use mimid_server::store::{ConsentDecision, ConsentKey};
+    let response = success_response(&mls_rs_key_package());
+    let alice = std::str::from_utf8(ALICE).unwrap();
+    let key = ConsentKey {
+        requester_uri: alice,
+        target_uri: CATHY,
+        room_id: None,
+    };
+    let rows = |f: &Fixture| {
+        let hub = Arc::clone(&f.hub);
+        async move {
+            hub.posture()
+                .view()
+                .await
+                .unwrap()
+                .into_iter()
+                .flat_map(|view| {
+                    view.rows
+                        .into_iter()
+                        .map(move |row| (view.peer.clone(), row.kind, row.class))
+                })
+                .collect::<Vec<_>>()
+        }
+    };
+    let ask_alice = Ask {
+        requesting_user: ALICE,
+        credential_identity: ALICE,
+        ..Ask::default()
+    };
+
+    let f = fixture(vec![ok(response.clone()), ok(response.clone())]).await;
+    f.store
+        .create_consent_record(alice, &key, true, None, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    f.ask("b.example", &request(&Ask::default())).await.unwrap();
+    assert!(rows(&f).await.is_empty(), "bob is not this provider's");
+    f.ask("a.example", &request(&ask_alice)).await.unwrap();
+    assert_eq!(
+        rows(&f).await,
+        [(
+            TARGET_DOMAIN.to_owned(),
+            "consent_granted_without_update".to_owned(),
+            "surprising".to_owned()
+        )]
+    );
+
+    let f = fixture(vec![ok(response)]).await;
+    f.store
+        .create_consent_record(alice, &key, true, Some(ConsentDecision::Grant), 0)
+        .await
+        .unwrap()
+        .unwrap();
+    f.ask("a.example", &request(&ask_alice)).await.unwrap();
+    assert!(rows(&f).await.is_empty(), "a grant was sent");
 }
 
 /// To a target provider on the #190 profile the hub names the components
