@@ -1,0 +1,12 @@
+{
+  "id": "mimid-3e9z",
+  "title": "mimid-agent: a second device for a person, so a member can replace their own client",
+  "description": "Interop 2026-12-09, test 4 asked for a member replacing their own client across hubs (add the new client, remove the old). It did not run: mimid's scriptable agent has one device per person and no way to add a second (finding 5 of the interop log). Needs a way to enrol a second client for an existing person and have it join the person's rooms, then remove the old leaf.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T21:40:19.404188554Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T21:40:19.404188554Z"
+}
