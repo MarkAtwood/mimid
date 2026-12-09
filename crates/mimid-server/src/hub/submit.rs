@@ -119,18 +119,24 @@ pub(super) async fn submit_message(
         // accepted; in a room without franking none were franked (decision
         // mimid-1wgh.52). Whether the room is franked is read now: a room
         // that changed its Safe AAD since would answer a retry differently.
+        // A peer of `unfranked_peers` may have had one accepted without.
         let frank = if room::is_franked(&room.observer)? {
-            let franking_tag = frank_aad(&decoded).map_err(|_| {
-                HubError::Store(StoreError::Corrupt("logged message has no frank_aad"))
-            })?;
-            Some(frank(
-                hub,
-                room,
-                room_id,
-                &decoded.sending_uri,
-                &franking_tag,
-                accepted_at,
-            )?)
+            match frank_aad(&decoded) {
+                Ok(franking_tag) => Some(frank(
+                    hub,
+                    room,
+                    room_id,
+                    &decoded.sending_uri,
+                    &franking_tag,
+                    accepted_at,
+                )?),
+                Err(_) if hub.unfranked_peers.contains(from) => None,
+                Err(_) => {
+                    return Err(HubError::Store(StoreError::Corrupt(
+                        "logged message has no frank_aad",
+                    )));
+                }
+            }
         } else {
             None
         };
@@ -303,18 +309,23 @@ fn check(
     let accepted_at = room.stamp(hub.clock.now_ms());
     let observer = &room.observer;
     let frank = if room::is_franked(observer)? {
-        let franking_tag = match frank_aad(request) {
-            Ok(tag) => tag,
+        match frank_aad(request) {
+            Ok(franking_tag) => Some(frank(
+                hub,
+                room,
+                room_id,
+                &request.sending_uri,
+                &franking_tag,
+                accepted_at,
+            )?),
+            // A peer the operator listed (`Hub::with_unfranked_peers`):
+            // delivered unfranked. INVENTED, NOT FROM SPEC.
+            Err("no frank_aad item") if hub.unfranked_peers.contains(from) => {
+                tracing::debug!(room_id, %from, "submitMessage accepted unfranked from a listed peer");
+                None
+            }
             Err(reason) => return refuse(room_id, reason),
-        };
-        Some(frank(
-            hub,
-            room,
-            room_id,
-            &request.sending_uri,
-            &franking_tag,
-            accepted_at,
-        )?)
+        }
     } else {
         None
     };

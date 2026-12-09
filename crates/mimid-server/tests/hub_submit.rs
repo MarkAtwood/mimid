@@ -298,6 +298,48 @@ async fn from_domain_mismatch_is_refused_before_any_write() {
     f.close().await;
 }
 
+/// A peer the operator listed has its unfranked messages accepted in a
+/// franked room, delivered unfranked; any other peer's are still
+/// `notAllowed` (`Hub::with_unfranked_peers`; interop 2026-12-09, a
+/// provider whose clients do not frank). A retry is answered the same.
+#[tokio::test]
+async fn a_listed_peer_has_its_unfranked_message_accepted_unfranked() {
+    let mut f = fixture().await;
+    let message = f
+        .alice
+        .member
+        .send(&f.alice.identity, b"unfranked", &[])
+        .unwrap();
+    let request = submit_request(&message, ALICE);
+
+    let other = Fixture {
+        hub: f
+            .hub
+            .with_unfranked_peers([from("b.example")].into_iter().collect()),
+        ..f
+    };
+    assert_eq!(
+        other.submit(&request, "a.example").await,
+        SubmitResult::NotAllowed,
+        "a.example is not listed"
+    );
+    assert_eq!(row_counts(&other.db).await, (0, 0));
+
+    let f = Fixture {
+        hub: other
+            .hub
+            .with_unfranked_peers([from("a.example")].into_iter().collect()),
+        ..other
+    };
+    let accepted = f.submit(&request, "a.example").await;
+    assert!(
+        matches!(accepted, SubmitResult::Accepted { frank: None, .. }),
+        "{accepted:?}"
+    );
+    assert_eq!(f.submit(&request, "a.example").await, accepted, "a retry");
+    f.close().await;
+}
+
 #[tokio::test]
 async fn message_without_frank_aad_is_not_allowed() {
     let mut f = fixture().await;

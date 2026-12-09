@@ -106,6 +106,12 @@
 //! tree from the Commits it sees. Others get `distributionService`, the
 //! default (`mimid_agent_core::AgentConfig::full_tree_hubs`).
 //!
+//! `unfranked_from` lists the provider domains whose users' messages are
+//! taken unfranked in a room that requires franking, where they would
+//! otherwise be discarded (decision mimid-1wgh.6.3): for interop with a
+//! provider whose clients do not frank. Empty by default. INVENTED, NOT
+//! FROM SPEC.
+//!
 //! `blob_quota_bytes` and `blob_quota_count` bound the uploads no stored
 //! Message names yet (RFC 8620 §6's quota of unreferenced blobs; decision
 //! mimid-1wgh.68): an upload past either deletes the oldest of them older
@@ -369,6 +375,11 @@ pub struct Config {
     /// every Commit (`mimid_agent_core::AgentConfig::full_tree_hubs`).
     #[serde(default)]
     pub full_tree_hubs: Vec<String>,
+    /// Provider domains whose users' unfranked messages are taken in a
+    /// room that requires franking (`mimid_agent_core::Agent::set_unfranked_from`).
+    /// Empty by default. INVENTED, NOT FROM SPEC.
+    #[serde(default)]
+    pub unfranked_from: Vec<String>,
     /// draft-atwood-mls-didwebvh-credential (bead mimid-1wgh.4.81.18).
     #[serde(default)]
     pub did_webvh: DidWebvhSetting,
@@ -950,6 +961,7 @@ impl Config {
             invites,
             allowed_origins,
             full_tree_hubs,
+            unfranked_from,
             did_webvh,
             x509,
             blob_quota_bytes,
@@ -990,6 +1002,7 @@ impl Config {
                 allowed_origins == &running.allowed_origins,
             ),
             ("full_tree_hubs", full_tree_hubs == &running.full_tree_hubs),
+            ("unfranked_from", unfranked_from == &running.unfranked_from),
             (
                 "blob_quota_bytes",
                 blob_quota_bytes == &running.blob_quota_bytes,
@@ -1318,7 +1331,14 @@ mod tests {
                 config.full_tree_hubs.is_empty(),
                 "distributionService by default"
             );
+            assert!(config.unfranked_from.is_empty(), "none by default");
         }
+        let config = Config::parse(&format!(
+            "{}\nunfranked_from = [\"mimi.other.example\"]",
+            config_with_listen("127.0.0.1:0")
+        ))
+        .unwrap();
+        assert_eq!(config.unfranked_from, ["mimi.other.example"]);
         let config = Config::parse(&format!(
             "{}\nfull_tree_hubs = [\"mimi.hub.example\"]",
             config_with_listen("127.0.0.1:0")

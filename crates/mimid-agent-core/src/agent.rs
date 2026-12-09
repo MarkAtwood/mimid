@@ -1115,6 +1115,8 @@ pub struct Agent {
     members: BTreeMap<String, Member>,
     /// [`AgentConfig::full_tree_hubs`], lowercase.
     full_tree_hubs: std::collections::BTreeSet<String>,
+    /// [`Agent::set_unfranked_from`], lowercase.
+    unfranked_from: std::collections::BTreeSet<String>,
     /// A room whose proposals from another member or the hub are stored
     /// and not yet committed ([`Agent::maybe_commit_waiting`]).
     deferred_commit: Option<String>,
@@ -1337,6 +1339,7 @@ impl Agent {
                 .iter()
                 .map(|d| d.to_ascii_lowercase())
                 .collect(),
+            unfranked_from: std::collections::BTreeSet::new(),
             deferred_commit: None,
             commit_waits: BTreeMap::new(),
             leave_commit_stagger: LEAVE_COMMIT_STAGGER,
@@ -5813,6 +5816,18 @@ impl Agent {
         self.self_room_enabled = enabled;
     }
 
+    /// Takes an unfranked message in a room that requires franking when
+    /// its authenticated MLS sender's domain is one of `domains`, where it
+    /// would otherwise be discarded (decision mimid-1wgh.6.3): for
+    /// interop with a provider whose clients do not frank, whose hub must
+    /// accept them too (`unfranked_peers` in mimid-server). Compared
+    /// without regard to ASCII case. Empty, the default, takes none. Not
+    /// stored: set it right after [`Agent::open`]. INVENTED, NOT FROM
+    /// SPEC.
+    pub fn set_unfranked_from(&mut self, domains: &[String]) {
+        self.unfranked_from = domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+    }
+
     /// [`Agent::set_self_room_enabled`] as last set.
     pub fn self_room_enabled(&self) -> bool {
         self.self_room_enabled
@@ -8123,6 +8138,8 @@ impl Agent {
                 let (sender_key, sender_binding) = self
                     .sender_of(&room, sender_leaf)
                     .map_or((Vec::new(), None), |(key, binding)| (key, Some(binding)));
+                let allow_unfranked = frank::uri_domain(&sender)
+                    .is_some_and(|d| self.unfranked_from.contains(&d.to_ascii_lowercase()));
                 let Some(member) = self.members.get(&room) else {
                     return;
                 };
@@ -8141,6 +8158,7 @@ impl Agent {
                             safe_aad: &safe_aad,
                             frank,
                             accepted_at,
+                            allow_unfranked,
                         })?;
                         Ok(message)
                     });

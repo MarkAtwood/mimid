@@ -122,6 +122,15 @@ pub(crate) struct Received<'a> {
     pub safe_aad: &'a [(u16, Vec<u8>)],
     pub frank: Option<&'a Frank>,
     pub accepted_at: u64,
+    /// Whether an unfranked message is taken in a room that requires
+    /// franking: the sender's domain is one the agent was told takes them
+    /// ([`crate::Agent::set_unfranked_from`]). INVENTED, NOT FROM SPEC.
+    pub allow_unfranked: bool,
+}
+
+/// The domain of a `mimi://<domain>/...` URI.
+pub(crate) fn uri_domain(uri: &str) -> Option<&str> {
+    room_domain(uri)
 }
 
 /// Runs the checks in the module documentation: `Ok(None)` for an
@@ -138,7 +147,7 @@ pub(crate) fn check(received: &Received<'_>) -> Result<Option<VerifiedFrank>, St
         })
         .transpose()?;
     let (tag, frank) = match (tag, received.frank) {
-        (None, None) if requires_frank(received.member) => {
+        (None, None) if requires_frank(received.member) && !received.allow_unfranked => {
             return Err("the room requires franking and the message has no frank".to_owned());
         }
         (None, None) => return Ok(None),
@@ -319,6 +328,16 @@ mod tests {
         tag: Option<[u8; 32]>,
         frank: Option<&Frank>,
     ) -> Result<Option<VerifiedFrank>, String> {
+        run_allowing(member, content, tag, frank, false)
+    }
+
+    fn run_allowing(
+        member: &Member,
+        content: &MimiContent,
+        tag: Option<[u8; 32]>,
+        frank: Option<&Frank>,
+        allow_unfranked: bool,
+    ) -> Result<Option<VerifiedFrank>, String> {
         let data = content.encode().unwrap();
         let safe_aad: Vec<(u16, Vec<u8>)> = tag
             .map(|tag| vec![(FRANK_AAD, tag.to_vec())])
@@ -332,6 +351,7 @@ mod tests {
             safe_aad: &safe_aad,
             frank,
             accepted_at: AT,
+            allow_unfranked,
         })
     }
 
@@ -391,6 +411,20 @@ mod tests {
         let mut bare = content(ALICE, ROOM);
         bare.mimi_extensions.sender_uri = None;
         assert!(run(&f.member, &bare, Some(tag_of(&bare)), Some(&frank)).is_err());
+    }
+
+    /// A sender of a domain the agent takes unfranked messages from
+    /// (`Agent::set_unfranked_from`): its wholly unfranked message is
+    /// taken in a franked room, unverified; a partial frank still is not.
+    #[test]
+    fn a_franked_room_takes_an_unfranked_message_only_where_allowed() {
+        let f = fixture(true, "mimi://a.example");
+        let good = content(ALICE, ROOM);
+        assert!(run_allowing(&f.member, &good, None, None, false).is_err());
+        assert_eq!(run_allowing(&f.member, &good, None, None, true), Ok(None));
+        let frank = sign(&f.hub, ALICE, ROOM);
+        assert!(run_allowing(&f.member, &good, Some(tag_of(&good)), None, true).is_err());
+        assert!(run_allowing(&f.member, &good, None, Some(&frank), true).is_err());
     }
 
     #[test]

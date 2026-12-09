@@ -227,6 +227,14 @@ pub struct Config {
     /// provider's choice.
     #[serde(default = "default_require_room_policy")]
     pub require_room_policy: bool,
+    /// Peers whose submitMessage is accepted without a `frank_aad` item in
+    /// a franked room this provider hosts, and delivered unfranked
+    /// ([`crate::hub::Hub::with_unfranked_peers`]). Empty by default: such
+    /// a message is `notAllowed` (decision mimid-1wgh.6.3). For interop
+    /// with a provider whose clients do not frank. INVENTED, NOT FROM
+    /// SPEC.
+    #[serde(default)]
+    pub unfranked_peers: Vec<Domain>,
     /// How far, in seconds, a configured peer's clock may be from this
     /// server's before mimid logs a warning ([`crate::peer_clock`]).
     /// Defaults to [`crate::peer_clock::DEFAULT_TOLERANCE_SECS`].
@@ -1085,6 +1093,7 @@ mod tests {
             local_token: None,
             require_franking: false,
             require_room_policy: true,
+            unfranked_peers: Vec::new(),
             peer_clock_tolerance_secs: 5,
             max_name_octets: 1024,
             max_description_octets: 4096,

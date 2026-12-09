@@ -302,6 +302,10 @@ pub struct Hub {
     fanout: Option<FanoutHandle>,
     /// The client that forwards keyMaterial requests, if any.
     peers: Option<PeerClient>,
+    /// Peers whose submitMessage the hub accepts without a `frank_aad`
+    /// item in a franked room, delivered unfranked
+    /// ([`Hub::with_unfranked_peers`]). INVENTED, NOT FROM SPEC.
+    unfranked_peers: std::collections::BTreeSet<Domain>,
     /// The HTTP client for proxyDownload fetches; [`assets`]'s own when
     /// `None`.
     asset_client: Option<reqwest::Client>,
@@ -442,6 +446,7 @@ impl Hub {
             admission: crate::admission::AdmissionLimits::default(),
             fanout: None,
             peers: None,
+            unfranked_peers: std::collections::BTreeSet::new(),
             asset_client: None,
             base_url: None,
             local_key_material: None,
@@ -518,6 +523,19 @@ impl Hub {
     #[must_use]
     pub fn with_peers(mut self, peers: PeerClient) -> Self {
         self.peers = Some(peers);
+        self
+    }
+
+    /// Accepts a submitMessage from any of `peers` that carries no
+    /// `frank_aad` item in a franked room, and delivers it unfranked,
+    /// where it would otherwise be `notAllowed` (decision mimid-1wgh.6.3).
+    /// For interop with a provider whose clients do not frank: protocol-07
+    /// §5.4.1 does not say a client must. Empty, the default, accepts
+    /// none. INVENTED, NOT FROM SPEC; the receiving agents must accept
+    /// such a message too (bead mimid-dcha).
+    #[must_use]
+    pub fn with_unfranked_peers(mut self, peers: std::collections::BTreeSet<Domain>) -> Self {
+        self.unfranked_peers = peers;
         self
     }
 

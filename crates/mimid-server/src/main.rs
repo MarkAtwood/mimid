@@ -291,6 +291,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("starting the hub")?
         .with_fanout(fanout)
+        .with_unfranked_peers(config.unfranked_peers.iter().cloned().collect())
         .with_peers(peers()?)
         .with_base_url(config.base_url.clone())
         .with_local_key_material(Arc::clone(&key_packages) as _)
