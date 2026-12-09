@@ -2,13 +2,14 @@
   "id": "mimid-1wgh.371",
   "title": "Franking posture follows the peer: learn by default, and a generic peer-deviation log",
   "description": "Mark, 2026-12-09, after the interop refusal of an unfranked message (mimid-dcha): strictness toward a peer follows what the peer has shown it does. Default 'learn': an unfranked message in a franked room is accepted (unverified) from a peer never seen franking, and refused as a downgrade once the peer has been seen franking; per-peer 'require' and 'allow'. And a generic log of what peers do that is surprising or wrong (event peer_deviation, a counter, a table), with franking as its first user. Supersedes decision mimid-1wgh.6.3 as the default. Design: docs/design/peer-posture.md. Open before building (note §10): mimi-protocol #166/#213/#216 are reported to settle that listing frank_aad as required is how a room requires franking; if so, 'learn' by default is leniency toward a peer that is out of line, and Mark sees that before it ships.",
+  "notes": "2026-12-09, after reading mimi-protocol #166/#169/#213/#216 (WG reading: a required frank_aad means the room requires franking; an unfranked message there is an error receivers must discard, #169 open): Mark kept 'learn' by default, knowingly more lenient than #169. Such messages are logged class 'wrong'. Reconsider when #169 merges. Note §1, §6, §10 updated.",
   "status": "open",
   "priority": 2,
   "issue_type": "decision",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T20:52:21.954096991Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T20:52:21.954096991Z",
+  "updated_at": "2026-12-09T21:16:41.901140271Z",
   "dependencies": [
     {
       "issue_id": "mimid-1wgh.371",
