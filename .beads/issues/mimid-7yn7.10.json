@@ -1,0 +1,26 @@
+{
+  "id": "mimid-7yn7.10",
+  "title": "Rate-limit inbound keyMaterial per requesting provider and per target user (protocol-07 §5.2)",
+  "description": "Found 2026-12-09 while comparing with Haven before the interop day. mimid's follower serves POST /keyMaterial/{targetUser} (crates/mimid-server/src/follower/key_packages.rs, serve_key_material) to any provider whose request authenticates under [provider_auth]'s default mode, not only configured [peers] (unlike consent entries and /notify, decisions mimid-1wgh.7.41 and .7.4), and with no limit per requester or target: [key_material_rate] limits only our own accounts' KeyMaterial/fetch on the live stream (bead mimid-e64f.21). With consent implicit (decision mimid-1wgh.7.9) a provider can claim every one-time KeyPackage of a user, then the last-resort one (served once, bead mimid-gunw), leaving real inviters keyMaterialExhausted until the user's clients publish more; each claim also tells the requester the user's client count and capabilities. Haven's hub allows five keyMaterial requests an hour per provider per target user, then answers 429. Add a limit keyed on (From domain, targetUser), and probably one on From domain alone, as named constants with config overrides; answer 429 with Retry-After (mimid's own PeerClient already reads it). Test hostile input: a burst past the limit from one peer does not exhaust the target, and a second peer is unaffected. See mimid-7yn7.6 (consent rate limits as a hostile-peer vector).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T08:23:40.428597003Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T08:23:40.428597003Z",
+  "labels": [
+    "security",
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-7yn7.10",
+      "depends_on_id": "mimid-7yn7",
+      "type": "parent-child",
+      "created_at": "2026-12-09T08:23:40.490000031Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

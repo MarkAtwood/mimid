@@ -1,0 +1,27 @@
+{
+  "id": "mimid-1wgh.369",
+  "title": "Revisit decision mimid-1wgh.7.9: should mimid's keyMaterial require an explicit consent grant (protocol-07 §8)?",
+  "description": "Open decision, filed 2026-12-09 at Mark's request; not yet decided. Decision mimid-1wgh.7.9 (2026-10-18) made v1 consent implicit: keyMaterial is served unless the target user has revoked the requester (crates/mimid-server/src/follower/consent.rs, refusal). It was made before mimid had the §5.7 consent endpoints and Consent/set; those now exist. protocol-07 §8 allows both models (connection-oriented and per-room consent) and does not say which a provider defaults to. Haven chose explicit: without a grant it answers noConsent (seen 2026-12-08 when alice invited erin). Readings: (A) keep implicit, rely on rate limits (sibling bead) and from-allowed invites on the agent; (B) explicit by default, grant from allow, from accepting a requestConsent, or from a contact; (C) a per-server or per-account setting, defaulting to one of those; (D) also count our user's own invitation of someone as consent for that person to fetch them back. Costs: explicit adds a consent round trip before every first cross-provider invite to a mimid user (B and C need the requester's provider to implement requestConsent; interop with any that do not would break); implicit leaves the KeyPackage-drain and unwanted-add vectors to rate limits alone. Needs Mark's decision; then record the chosen reading here with its section and close.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T08:23:40.586218039Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T08:23:40.586218039Z",
+  "labels": [
+    "security",
+    "interop",
+    "human"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.369",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-09T08:23:40.639457186Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
