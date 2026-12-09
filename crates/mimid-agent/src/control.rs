@@ -119,13 +119,50 @@ pub enum ControlError {
         source: reqwest::Error,
     },
     /// The daemon refused.
-    #[error("{at} answered {status}")]
+    #[error("{at} answered {status}{}", .reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default())]
     Refused {
         /// Where it was asked.
         at: String,
         /// What it answered.
         status: reqwest::StatusCode,
+        /// Why, as the answer's `{"error": ...}` said it (or its text,
+        /// where it was not that shape), with control characters
+        /// escaped and at most [`REASON_CHARS`] of it; `None` for an
+        /// empty answer.
+        reason: Option<String>,
     },
+}
+
+/// How much of a refusal's reason [`ControlError::Refused`] keeps: the
+/// reasons the daemon gives are a line, and this is printed to a
+/// terminal.
+pub const REASON_CHARS: usize = 1024;
+
+/// The reason in a refusal's body `text`, fit for a terminal: the
+/// `error` string of a JSON object, or else the text itself.
+fn reason(text: &str) -> Option<String> {
+    let said = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(object)) => match object.get("error") {
+            Some(serde_json::Value::String(error)) => error.clone(),
+            _ => text.to_owned(),
+        },
+        _ => text.to_owned(),
+    };
+    let said = said.trim();
+    if said.is_empty() {
+        return None;
+    }
+    // The reason can carry a hub's or a peer's words, so a control
+    // character is shown escaped and not sent to the terminal.
+    let mut shown = String::new();
+    for c in said.chars().take(REASON_CHARS) {
+        if c.is_control() {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    Some(shown)
 }
 
 /// Asks the daemon at `at` to sync now, authorised by the token in
@@ -232,9 +269,6 @@ async fn with(
             source,
         })?;
     let status = answer.status();
-    if !status.is_success() {
-        return Err(ControlError::Refused { at: host, status });
-    }
     let text = answer
         .text()
         .await
@@ -242,5 +276,48 @@ async fn with(
             at: host.clone(),
             source,
         })?;
-    serde_json::from_str(&text).map_err(|_| ControlError::Refused { at: host, status })
+    if !status.is_success() {
+        return Err(ControlError::Refused {
+            at: host,
+            status,
+            reason: reason(&text),
+        });
+    }
+    serde_json::from_str(&text).map_err(|_| ControlError::Refused {
+        at: host,
+        status,
+        reason: Some("the answer is not JSON".to_owned()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reason_is_the_error_string_or_the_text() {
+        assert_eq!(
+            reason(r#"{"error": "no room called nowhere"}"#).as_deref(),
+            Some("no room called nowhere")
+        );
+        // Not the expected shape: the text, as it came.
+        assert_eq!(
+            reason(r#"{"error": 7}"#).as_deref(),
+            Some(r#"{"error": 7}"#)
+        );
+        assert_eq!(reason("Unauthorized\n").as_deref(), Some("Unauthorized"));
+        assert_eq!(reason(""), None);
+        assert_eq!(reason(r#"{"error": "  "}"#), None);
+    }
+
+    #[test]
+    fn a_reason_reaches_the_terminal_escaped_and_bounded() {
+        let hostile = json!({"error": "a\u{1b}[2Jb\u{0}c"}).to_string();
+        let shown = reason(&hostile).unwrap();
+        assert_eq!(shown, r"a\u{1b}[2Jb\u{0}c");
+        let long = json!({"error": "x".repeat(REASON_CHARS + 1)}).to_string();
+        assert_eq!(reason(&long).unwrap().chars().count(), REASON_CHARS);
+        let at = json!({"error": "x".repeat(REASON_CHARS)}).to_string();
+        assert_eq!(reason(&at).unwrap().chars().count(), REASON_CHARS);
+    }
 }

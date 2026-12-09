@@ -50,6 +50,37 @@ async fn did(config: &Config, at: std::net::SocketAddr, words: &[&str]) -> Value
     serde_json::from_slice(&out).unwrap()
 }
 
+/// `do <words>` for `config`, which the daemon at `at` must refuse: what
+/// the operator is shown.
+async fn refused(config: &Config, at: std::net::SocketAddr, words: &[&str]) -> String {
+    let mut said: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    said.push("--at".to_owned());
+    said.push(at.to_string());
+    let mut out = Vec::new();
+    match mimid_agent::dump::drive(config, &said, &mut out).await {
+        Ok(()) => panic!("{words:?} was done: {}", String::from_utf8_lossy(&out)),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// A refused command shows the daemon's reason and not only its status
+/// (bead mimid-8ln4: the CLI printed "422 Unprocessable Entity" and
+/// nothing else).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_command_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    let alice = Running::start(&alice_config).await;
+
+    let said = refused(&alice_config, alice.addr, &["send", "nowhere", "hi"]).await;
+    assert!(said.contains("422"), "{said}");
+    assert!(said.contains("no room called nowhere"), "{said}");
+
+    alice.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_join_talk_and_are_kicked() {
     let dir = tempfile::tempdir().unwrap();
