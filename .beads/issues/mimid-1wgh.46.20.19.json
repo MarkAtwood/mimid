@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.46.20.19",
+  "title": "Interop 9 Dec: Jason's added tests after C and D (batch /notify, consent without roomId, did:webvh room, cross-hub remove and client replace, hub restart, sixth keyMaterial 429)",
+  "description": "From Jason Bolduc, private email 'A few things we'd like to test tomorrow' (8 Dec 2026). After C and D: (1) a /notify from mimid's hub carrying several FanoutMessages (Haven fixed its batch decode in interop#32, 7cf4995; see mimid-1wgh.46.28); (2) requestConsent to erin with no roomId, then keyMaterial for one room; (3) a room with a did:webvh member so each side verifies the other's leaves (Haven refuses an Update whose new leaf is did:webvh: mimid-1wgh.46.20.13); (4) a member removed by Commit across the two hubs, and a member replacing their own client (add new, remove old); (5) with Mark's OK, a restart of Haven's hub at a quiet point, to see mimid reconnect and catch up; (6) a sixth keyMaterial for erin within the hour, to see how mimid takes the 429 (Haven: five per hour per provider per target user; mimid's PeerClient keeps Retry-After, crates/mimid-server/src/peer.rs). Record each as the plan's other runs.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T06:41:44.942876912Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T06:41:44.942876912Z",
+  "labels": [
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.20.19",
+      "depends_on_id": "mimid-1wgh.46.20",
+      "type": "parent-child",
+      "created_at": "2026-12-09T06:41:45.021751755Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

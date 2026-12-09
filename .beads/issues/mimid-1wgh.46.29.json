@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.46.29",
+  "title": "haven latency erin: move rev past Haven 5be99f50 and drop the three accommodations (tree from our store, franked 502, listing app_components herself)",
+  "description": "Jason Bolduc, email of 8 Dec 2026: once tools/interop/haven/latency/erin is past havenmessenger/interop 5be99f50 (now pinned at c1a0e33), the three workarounds can go: the ratchet tree taken from our store (interop#28, mimid-1wgh.46.24), the franked SubmitMessageResponse 502 (interop#27, mimid-1wgh.46.25), and erin listing app_components herself (interop#25, mimid-1wgh.46.27). Bump mimi-core, mimihubd-api and openmls to the revisions Haven pins there.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T06:41:45.147314036Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T06:41:45.147314036Z",
+  "labels": [
+    "interop"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.46.29",
+      "depends_on_id": "mimid-1wgh.46",
+      "type": "parent-child",
+      "created_at": "2026-12-09T06:41:45.214699453Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
