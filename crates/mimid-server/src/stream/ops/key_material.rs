@@ -14,8 +14,10 @@
 //! provider otherwise; to the room's hub when another provider hosts it,
 //! even for a local target, so that hub sees the request it will forward
 //! the Welcome for. A provider that cannot be reached, or answers with a
-//! 5xx, is `serverUnavailable`; one that answers with a 4xx is
-//! `invalidArguments` (decision JM-6).
+//! 5xx, is `serverUnavailable`; one that answers with 429 is
+//! `rateLimited`, with its `Retry-After` delay or the default (bead
+//! mimid-1014); one that answers with another 4xx is `invalidArguments`
+//! (decision JM-6).
 //!
 //! The answer is the whole KeyMaterialResponse exactly as the provider
 //! answered (findings log F5).
@@ -93,10 +95,14 @@ pub(crate) async fn fetch_core(
         // A provider asked for the material: the room's hub (this server
         // relays) or the target's provider (this server is the hub).
         // Decision JM-6: a 4xx is invalidArguments; no answer, a 5xx or a
-        // broken directory is serverUnavailable.
+        // broken directory is serverUnavailable. A 429 is rateLimited, as
+        // for the other relayed operations (bead mimid-1014).
         Err(FollowerError::Relay(
             RelayError::Peer(error) | RelayError::Hub(crate::hub::HubError::Peer(error)),
         )) => {
+            if let Some(limited) = super::room_common::peer_rate_limited(&error) {
+                return Err(limited);
+            }
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "KeyMaterial/fetch: the provider did not answer the request"

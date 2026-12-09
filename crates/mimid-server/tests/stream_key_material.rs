@@ -18,6 +18,9 @@ mod key_packages;
 #[path = "common/live.rs"]
 mod live;
 #[allow(dead_code, reason = "each test binary uses part of the helpers")]
+#[path = "common/relay.rs"]
+mod relay;
+#[allow(dead_code, reason = "each test binary uses part of the helpers")]
 #[path = "common/update.rs"]
 mod update;
 
@@ -29,7 +32,8 @@ use live::{Listener, Live, Op};
 use mimi_mls::tls_codec::{Deserialize, Serialize};
 use mimi_protocol::{ClientKeyMaterial, KeyMaterialResponse, KeyMaterialUserCode, Protocol};
 use mimid_live::{AckResult, ErrorMessage, code};
-use mimid_server::config::BaseUrl;
+
+use mimid_server::config::{BaseUrl, Domain};
 use mimid_server::follower::Follower;
 use mimid_server::follower::key_packages::KeyPackages;
 use mimid_server::follower::relay::{LocalUser, Relay};
@@ -56,12 +60,17 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_peers(BTreeMap::new()).await
+}
+
+/// As [`fixture`], with `peers` as the configuration's peer map.
+async fn fixture_with_peers(peers: BTreeMap<Domain, BaseUrl>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open_without_fsync(&dir.path().join("mimid.sqlite"), &domain())
         .await
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let peers = || PeerClient::new(&domain(), BTreeMap::new()).unwrap();
+    let peers = || PeerClient::new(&domain(), peers.clone()).unwrap();
     let key_packages = Arc::new(KeyPackages::new(
         store.clone(),
         domain(),
@@ -205,6 +214,36 @@ async fn an_unreachable_target_provider_is_server_unavailable() {
     assert_eq!(
         error.detail.as_deref(),
         Some("the provider asked could not be reached")
+    );
+}
+
+/// Interop 2026-12-09 test 6 (bead mimid-1014): Haven answered its
+/// limit's sixth keyMaterial with 429 and a problem body, no
+/// Retry-After. The account must be told to wait, not that its request
+/// was wrong.
+#[tokio::test]
+async fn a_target_provider_over_its_limit_is_rate_limited() {
+    let provider = relay::MockHub::start(
+        429,
+        br#"{"type":"about:blank","title":"Too many keyMaterial requests for this target","status":429}"#
+            .to_vec(),
+    )
+    .await;
+    let peers = BTreeMap::from([(
+        Domain::try_from("c.example".to_owned()).unwrap(),
+        provider.base.clone(),
+    )]);
+    let f = fixture_with_peers(peers).await;
+    let error = f
+        .fetch(ROOM_ID, &request(&ask(CAROL, ROOM_ID)))
+        .await
+        .unwrap_err();
+    assert_eq!(provider.received().len(), 1, "the provider was asked");
+    assert_eq!(error.code, code::RATE_LIMITED, "{error:?}");
+    assert_eq!(
+        error.retry_after,
+        Some(mimid_server::admission::DEFAULT_RETRY_AFTER_S),
+        "no Retry-After: the default wait"
     );
 }
 

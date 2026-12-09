@@ -1147,6 +1147,13 @@ impl PeerClient {
                 rejected.len,
                 Some(&rejected.preview),
             );
+            // Whether the refusal said when to try again, `None` included,
+            // so an operator can tell (bead mimid-1014).
+            tracing::debug!(
+                status = status.as_u16(),
+                retry_after = ?retry_after,
+                "peer refused the request"
+            );
             return Err(PeerError::Rejected {
                 status: status.as_u16(),
                 retry_after,

@@ -1654,9 +1654,11 @@ KeyMaterialResponse:
   (draft-ietf-mimi-protocol-07 §5.2).
 
 A provider it asks that cannot be reached, or answers with a server
-error, makes the request `serverUnavailable`; one that answers with a
-client error makes it `invalidArguments` (mimid's choice, decision
-JM-6 of the mimid-1wgh.12 plan).
+error, makes the request `serverUnavailable`; one that answers 429
+makes it `rateLimited`, with the provider's `Retry-After` delay or
+the default (bead mimid-1014); one that answers with another client
+error makes it `invalidArguments` (mimid's choice, decision JM-6 of
+the mimid-1wgh.12 plan).
 
 `Ack` fields:
 

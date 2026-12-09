@@ -100,6 +100,23 @@ pub(super) async fn has_bound_chat(
         .any(|chat| chat.room_id == room_id && chat.bound))
 }
 
+/// A provider's 429 as `rateLimited`, with its `Retry-After` delay in
+/// seconds, or [`crate::admission::DEFAULT_RETRY_AFTER_S`] when it gave
+/// none or gave a date (bead mimid-1014). `None` for any other error.
+pub(super) fn peer_rate_limited(error: &PeerError) -> Option<OpError> {
+    match error {
+        PeerError::Rejected {
+            status: 429,
+            retry_after,
+            ..
+        } => Some(OpError::rate_limited(match retry_after {
+            Some(crate::peer::RetryAfter::Delay(delay)) => delay.as_secs().max(1),
+            _ => crate::admission::DEFAULT_RETRY_AFTER_S,
+        })),
+        _ => None,
+    }
+}
+
 /// A relay failure as an operation error: a hub that does not answer, answers
 /// 5xx or has a broken directory is `serverUnavailable`; a 4xx, or a
 /// request the relay refuses as malformed, is `invalidArguments`
@@ -114,23 +131,11 @@ pub(super) fn relay_error(method: &'static str, error: FollowerError) -> OpError
             OpError::rate_limited(retry_after_s)
         }
         FollowerError::Relay(
-            RelayError::Peer(PeerError::Rejected {
-                status: 429,
-                retry_after,
-                ..
-            })
-            | RelayError::Hub(crate::hub::HubError::Peer(PeerError::Rejected {
-                status: 429,
-                retry_after,
-                ..
-            })),
-        ) => OpError::rate_limited(match retry_after {
-            Some(crate::peer::RetryAfter::Delay(delay)) => delay.as_secs().max(1),
-            _ => crate::admission::DEFAULT_RETRY_AFTER_S,
-        }),
-        FollowerError::Relay(
             RelayError::Peer(error) | RelayError::Hub(crate::hub::HubError::Peer(error)),
         ) => {
+            if let Some(limited) = peer_rate_limited(&error) {
+                return limited;
+            }
             tracing::debug!(
                 method,
                 error = &error as &dyn std::error::Error,
