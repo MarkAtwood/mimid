@@ -210,21 +210,7 @@ impl Daemon {
             .x509
             .to_trust_store()
             .map_err(|e| AgentError::Invalid(format!("[x509]: {e}")))?;
-        let server_roots = config.server_tls.read_roots()?;
-        let mut agent = Agent::open(AgentConfig {
-            server_url: config.server_url.clone(),
-            token: server_token,
-            user_uri: config.user_uri.clone(),
-            state_dir: config.state_dir.clone(),
-            full_tree_hubs: config.full_tree_hubs.clone(),
-            did_webvh: config
-                .did_webvh
-                .to_agent()
-                .map_err(|e| AgentError::Invalid(format!("[did_webvh]: {e}")))?,
-            world_access: config.world_access(),
-            server_roots,
-        })
-        .await?;
+        let mut agent = Agent::open(agent_config(config, server_token)?).await?;
         // Before any KeyPackage is published, so that every one lists x509
         // (bead mimid-7yn7.4.1.3).
         if let Some(trust) = x509 {
@@ -1110,6 +1096,52 @@ fn read_server_token(path: &std::path::Path) -> Result<String, StartError> {
         });
     }
     Ok(token.to_owned())
+}
+
+/// The agent's configuration as the daemon opens it, with `server_token`
+/// read from `token_file`. [`device_key`] opens the identity the same way,
+/// so the key it prints is the one the daemon will use.
+fn agent_config(config: &Config, server_token: String) -> Result<AgentConfig, StartError> {
+    Ok(AgentConfig {
+        server_url: config.server_url.clone(),
+        token: server_token,
+        user_uri: config.user_uri.clone(),
+        state_dir: config.state_dir.clone(),
+        full_tree_hubs: config.full_tree_hubs.clone(),
+        did_webvh: config
+            .did_webvh
+            .to_agent()
+            .map_err(|e| AgentError::Invalid(format!("[did_webvh]: {e}")))?,
+        world_access: config.world_access(),
+        server_roots: config.server_tls.read_roots()?,
+    })
+}
+
+/// `mimid-agent <config> device-key`: this device's MLS signature key, the
+/// key a did:webvh controller lists for it (docs/agent.md `[did_webvh]`).
+/// INVENTED, NOT FROM SPEC.
+///
+/// It opens the agent as the daemon does, but without `[did_webvh]`'s
+/// `log_file` and `witness_file`, minting the identity in `state_dir` if
+/// there is none, and publishes nothing: an identity that
+/// has published a KeyPackage or joined a room can no longer take its
+/// first `did_webvh` credential, so the key has to be had before the
+/// daemon first starts. Run it with the daemon stopped.
+///
+/// # Errors
+///
+/// As [`Daemon::start`] for the configuration, the server token and
+/// opening the agent.
+pub async fn device_key(config: &Config) -> Result<String, StartError> {
+    config.check()?;
+    // Without the log: before the first one there is no file to read, and
+    // the key does not depend on it.
+    let mut config = config.clone();
+    config.did_webvh.log_file = None;
+    config.did_webvh.witness_file = None;
+    let server_token = read_server_token(&config.token_file)?;
+    let agent = Agent::open(agent_config(&config, server_token)?).await?;
+    Ok(hex::encode(agent.signature_public_key()))
 }
 
 /// Tells the EventSource streams to look whenever the store publishes

@@ -22,6 +22,9 @@ base64 = "=0.22.1"
 # 32 octets of the OS RNG for the local bearer token; already in the
 # lockfile.
 getrandom = "=0.3.4"
+# `device-key` prints the signature key as hex; the version
+# mimid-agent-core uses.
+hex = "0.4.3"
 # The crate-jmap revision mimid-agent-jmap uses.
 jmap-chat-types = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }
 jmap-server = { git = "https://github.com/MarkAtwood/crate-jmap", rev = "cce4362f" }

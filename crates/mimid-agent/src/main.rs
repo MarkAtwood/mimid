@@ -32,6 +32,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -53,7 +54,7 @@ async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let Some(config_path) = args.next().map(PathBuf::from) else {
         bail!(
-            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ...]"
+            "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ... | device-key]"
         );
     };
     let rest: Vec<String> = args
@@ -68,6 +69,10 @@ async fn main() -> anyhow::Result<()> {
             "dump" => Ok(mimid_agent::dump::dump(&config, words, &mut out).await?),
             "danger" => Ok(mimid_agent::danger::danger(&config, words, &mut out)?),
             "do" => Ok(mimid_agent::dump::drive(&config, words, &mut out).await?),
+            "device-key" if words.is_empty() => {
+                writeln!(out, "{}", mimid_agent::device_key(&config).await?)?;
+                Ok(())
+            }
             "setup" => Ok(mimid_agent::cli::setup(
                 &config,
                 words,
@@ -76,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
             )?),
             _ => {
                 bail!(
-                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ...]"
+                    "usage: mimid-agent <config.toml> [app-password ... | setup ... | dump ... | danger ... | do ... | device-key]"
                 )
             }
         };

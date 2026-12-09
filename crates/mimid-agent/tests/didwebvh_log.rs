@@ -412,3 +412,36 @@ async fn the_log_file_is_taken_when_written_without_waiting_for_a_turn() {
 
     d.stop().await;
 }
+
+/// `mimid-agent <config> device-key` gives the key a did:webvh controller
+/// must list, before the daemon first starts: the same key each time,
+/// nothing published by asking, and a daemon started afterwards takes a
+/// log naming it as its first credential, which an identity that had
+/// published a KeyPackage could not.
+#[tokio::test]
+async fn device_key_is_the_key_the_daemon_takes_its_first_log_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE]).await;
+    let file = dir.join("d.jsonl");
+    let table = format!("[did_webvh]\nlog_file = \"{}\"\n", file.display());
+    let config = config(&server, ALICE, dir, "d", &table);
+
+    let printed = mimid_agent::device_key(&config).await.unwrap();
+    assert_eq!(
+        mimid_agent::device_key(&config).await.unwrap(),
+        printed,
+        "the identity minted by the first call is the one kept"
+    );
+    let key: PublicKey = hex::decode(&printed).unwrap().try_into().unwrap();
+
+    let (log, _) = controller(0x5a, "alice", ALICE, &[key]);
+    write_log(&file, &log);
+    let d = Running::start(&config).await;
+    let (status, answer) = post_log(&d, &log).await;
+    assert_eq!(
+        (status, answer["unchanged"].clone()),
+        (200, json!(true)),
+        "the daemon holds the log as its credential: {answer}"
+    );
+}

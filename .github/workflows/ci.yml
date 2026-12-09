@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          for d in tools/interop/{chat,seed,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
+          for d in tools/interop/{chat,seed,didwebvh-controller,haven/probe,haven/live/driver,haven/latency/alice,haven/room-policy,haven/unicode}; do
             cargo check --manifest-path "$d/Cargo.toml" --all-targets
           done
         shell: bash -e {0}

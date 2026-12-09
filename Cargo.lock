@@ -2660,6 +2660,7 @@ dependencies = [
  "futures",
  "futures-util",
  "getrandom 0.3.4",
+ "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "instant-acme",

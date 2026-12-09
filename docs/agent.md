@@ -401,6 +401,14 @@ draft-atwood-mls-didwebvh-credential. The table is optional, and so is each key 
 
 `credential_type` and `heads_component` must match the server's `[did_webvh]` values and those of every other member of the user's rooms. The key `heads_extension_type` of earlier versions is refused as unknown.
 
+**Setting up a device.** The log has to list this device's signature key, and a device can take its first `did_webvh` credential only before it has published a KeyPackage or joined a room, which the daemon does as soon as it first starts. So get the key first, with the daemon not yet started:
+
+```
+mimid-agent <config.toml> device-key     # this device's signature key, hex; publishes nothing
+```
+
+It makes the device's identity in `state_dir` if there is none and prints its key, the same each time. Give it to the controller, write the log to `log_file`, then start the daemon. A device that has already run with a BasicCredential cannot switch: give that user a new device (a new `state_dir`) instead.
+
 The HTTP endpoint also accepts a newer log at `POST /mimid/did-webvh/log`, with the same Host and token checks as JMAP, and `/msg *mimid did-webvh refresh` (or the same in the JMAP system Chat) reads `log_file` again at once.
 
 ### `[x509]`

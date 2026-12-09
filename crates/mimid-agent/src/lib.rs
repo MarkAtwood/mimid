@@ -307,7 +307,7 @@ pub mod validity;
 pub use config::{
     Config, ConfigError, FrontendSetting, Invites, IrcSetting, JmapSetting, SelfRoomSetting,
 };
-pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError};
+pub use daemon::{BLOBS_DIR, CREDENTIAL_RECHECK, Daemon, StartError, device_key};
 pub use http::{
     CAPABILITIES, CHAT_CAPABILITY, CORE_CAPABILITY, MAX_CONCURRENT_UPLOAD, MAX_SIZE_UPLOAD,
 };

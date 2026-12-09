@@ -1,0 +1,19 @@
+[package]
+name = "mimid-didwebvh-controller"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not part of any workspace, like the other interop tools.
+[workspace]
+
+[[bin]]
+name = "mimid-didwebvh-controller"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.104"
+hex = "0.4.3"
+mls-didwebvh = { path = "../../../crates/mls-didwebvh" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "=1.0.157"
