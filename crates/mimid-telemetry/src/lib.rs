@@ -1,7 +1,8 @@
 //! What `mimid` and `mimid-agent` say about themselves: the log's JSON
 //! format ([`logging`]), the OpenTelemetry export both can be configured
 //! with ([`Telemetry`]), the refusals whose volume a sender would
-//! otherwise decide ([`refusals`]), and the windowed latency histogram a
+//! otherwise decide ([`refusals`]), what peers do that is surprising or
+//! wrong ([`peer_deviation`]), and the windowed latency histogram a
 //! binary names its operations' instruments with ([`latency`]).
 //!
 //! `tracing` is the instrumentation API everywhere in mimid. This crate
@@ -31,13 +32,16 @@
 //!   format ([`logging::LOG_FORMAT_VAR`]); a collector is named in the
 //!   binary's own configuration file, because an agent on a user's
 //!   machine must not export anything the user did not ask for.
-//! - The crate holds one instrument, `mimid.refusals`, because a refusal
-//!   is counted in the libraries under both binaries. Everything else a
+//! - The crate holds two instruments, `mimid.refusals` and
+//!   `mimid.peer_deviations`, because both are counted in the libraries
+//!   under both binaries. Everything else a
 //!   binary measures it names itself, since the vocabulary is its own:
 //!   `route` and `peer` mean nothing to an agent. [`latency`] holds the
 //!   type of such an instrument and none of its own.
 //! - A metric label is never a value an unauthenticated sender chooses,
-//!   so `mimid.refusals` is labelled by event and not by reason.
+//!   so `mimid.refusals` is labelled by event and not by reason, and
+//!   `mimid.peer_deviations` by peer only where the peer is one the
+//!   operator configured ([`peer_deviation::PeerLabel`]).
 
 #![forbid(unsafe_code)]
 
@@ -46,6 +50,7 @@ mod export;
 pub mod latency;
 #[cfg(feature = "export")]
 pub mod logging;
+pub mod peer_deviation;
 pub mod refusals;
 #[cfg(any(test, feature = "testing"))]
 pub mod timeline;

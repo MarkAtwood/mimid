@@ -228,13 +228,13 @@ impl Counted {
     }
 }
 
-fn window_ms() -> u64 {
+pub(crate) fn window_ms() -> u64 {
     u64::try_from(WINDOW.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Milliseconds since this function was first called. Monotonic, so a
 /// clock the operator moves cannot close or reopen a window.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
