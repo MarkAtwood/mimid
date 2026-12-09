@@ -2,11 +2,15 @@
   "id": "mimid-8ln4",
   "title": "mimid-agent do: add 'remove \u003croom\u003e \u003cuser\u003e', and print the error body on a refused command",
   "description": "Interop 2026-12-09 17:12Z: Jason asked us to remove erin's stale leaf and re-add her in haven-c. 'do kick' removes her clients but keeps her a participant (protocol-07 §7.5, Agent::kick), so 'do invite' then answers 422 'already a participant'. Store::change_members already takes MemberChanges.remove (Agent::remove, room-policy-04 §8.1.2 canRemoveParticipant), but drive.rs has no verb for it; we made a new room instead. Also: control.rs with() turns a non-2xx into ControlError::Refused{status} and drops the {\"error\": ...} body, so the CLI printed only '422 Unprocessable Entity'; print the body's error. Consider a 'remove+invite in one Commit' form, which Jason's case wanted.",
-  "status": "open",
+  "status": "in_progress",
   "priority": 3,
   "issue_type": "task",
+  "assignee": "Mark Atwood",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T17:14:20.055813965Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T17:14:20.055813965Z"
+  "updated_at": "2026-12-09T23:44:18.036960877Z",
+  "started_at": "2026-12-09T23:44:18.036960877Z",
+  "lease_expires_at": "2026-12-09T23:49:18.036960877Z",
+  "heartbeat_at": "2026-12-09T23:44:18.036960877Z"
 }
