@@ -24,7 +24,7 @@ tls_codec = { version = "=0.5.0", features = ["derive", "mls"] }
 minicbor = { version = "=2.3.0", features = ["alloc"] }
 sha2 = "=0.11.1"
 hmac = "=0.13.0"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 iri-string = { version = "=0.7.14", default-features = false, features = ["alloc"] }
 # Tests only: Unicode normalization forms for the Unicode stress tests (bead
 # mimid-1wgh.54); the version already in the lockfile.

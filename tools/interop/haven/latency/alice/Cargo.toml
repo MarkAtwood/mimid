@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 mimid-agent-store = { path = "../../../../../crates/mimid-agent-store" }
 mimid-frontend-client = { path = "../../../../../crates/mimid-frontend-client" }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 tokio = { version = "1.53.3", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 
 # Copied from the mimid workspace root so the openmls fork resolves the same.
