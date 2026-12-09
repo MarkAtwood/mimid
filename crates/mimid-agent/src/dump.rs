@@ -35,7 +35,8 @@ pub enum DumpError {
          attach <room> <file> [text...] | fetch <room> <seq> <to> | \
          subject <room> <text...> | edit <room> <seq> <text...> | \
          retract <room> <seq> | react <room> <seq> <reaction> | \
-         unreact <room> <seq> <reaction> | changes [since] [--at <address>]"
+         unreact <room> <seq> <reaction> | changes [since] | \
+         consent request|cancel|allow|deny <user> | consents [--at <address>]"
     )]
     Usage,
     /// The answer could not be written.

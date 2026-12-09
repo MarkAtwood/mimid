@@ -22,6 +22,10 @@
 //! | `do react <room> <seq> <reaction>` | reacts to one |
 //! | `do unreact <room> <seq> <reaction>` | takes the reaction back |
 //! | `do changes [since]` | what has happened since a change number |
+//! | `do consent request <user>` | asks the user for consent to fetch their KeyPackages, which inviting them needs (protocol-07 §5.7 requestConsent) |
+//! | `do consent cancel <user>` | withdraws that request |
+//! | `do consent allow <user>` / `do consent deny <user>` | answers a user who asked this person (Consent/set `grant` or `revoke`) |
+//! | `do consents` | the consent records the provider holds for this person |
 //!
 //! A message is named by its room and its sequence number, which is
 //! what `do messages` shows: a store key is a ULID nobody wants to
@@ -198,6 +202,29 @@ pub(crate) enum Command {
         #[serde(default)]
         since: Option<u64>,
     },
+    /// Asks, withdraws, grants or refuses consent to fetch KeyPackages.
+    Consent {
+        /// Which of the four.
+        verb: ConsentVerb,
+        /// The other user's URI.
+        user: String,
+    },
+    /// The consent records the provider holds for this person.
+    Consents,
+}
+
+/// What `do consent` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ConsentVerb {
+    /// `Store::request_consent`.
+    Request,
+    /// `Store::cancel_consent`.
+    Cancel,
+    /// `Store::allow`.
+    Allow,
+    /// `Store::deny`.
+    Deny,
 }
 
 /// `POST /mimid/do` (see the module documentation).
@@ -528,6 +555,44 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 })),
             }
         }
+        Command::Consent { verb, user } => {
+            let done = match verb {
+                ConsentVerb::Request => store.request_consent(&user).await,
+                ConsentVerb::Cancel => store.cancel_consent(&user).await,
+                ConsentVerb::Allow => store.allow(&user).await,
+                ConsentVerb::Deny => store.deny(&user).await,
+            };
+            done.map_err(|error| error.to_string())?;
+            Ok(json!({"consent": verb_name(verb), "user": user}))
+        }
+        Command::Consents => {
+            let records = store
+                .consents_now()
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!(
+                records
+                    .iter()
+                    .map(|record| json!({
+                        "requester": record.requester,
+                        "target": record.target,
+                        "room": record.room,
+                        "decision": record.decision,
+                        "requested": record.requested,
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+    }
+}
+
+/// The word a driver typed for `verb`, to answer with.
+fn verb_name(verb: ConsentVerb) -> &'static str {
+    match verb {
+        ConsentVerb::Request => "request",
+        ConsentVerb::Cancel => "cancel",
+        ConsentVerb::Allow => "allow",
+        ConsentVerb::Deny => "deny",
     }
 }
 
@@ -671,6 +736,64 @@ pub fn body(words: &[String]) -> Option<Value> {
         }),
         ["changes"] => json!({"do": "changes"}),
         ["changes", since] => json!({"do": "changes", "since": since.parse::<u64>().ok()?}),
+        [
+            "consent",
+            verb @ ("request" | "cancel" | "allow" | "deny"),
+            user,
+        ] => {
+            json!({"do": "consent", "verb": verb, "user": user})
+        }
+        ["consents"] => json!({"do": "consents"}),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn command(line: &str) -> Command {
+        let value = body(&words(line)).unwrap_or_else(|| panic!("{line:?} is not a command"));
+        serde_json::from_value(value).unwrap_or_else(|e| panic!("{line:?}: {e}"))
+    }
+
+    #[test]
+    fn consent_verbs_reach_their_command() {
+        let erin = "mimi://mimi.havenmessenger.com/u/erin";
+        for (word, verb) in [
+            ("request", ConsentVerb::Request),
+            ("cancel", ConsentVerb::Cancel),
+            ("allow", ConsentVerb::Allow),
+            ("deny", ConsentVerb::Deny),
+        ] {
+            match command(&format!("consent {word} {erin}")) {
+                Command::Consent { verb: got, user } => {
+                    assert_eq!(got, verb);
+                    assert_eq!(user, erin);
+                    assert_eq!(verb_name(got), word);
+                }
+                other => panic!("consent {word}: {other:?}"),
+            }
+        }
+        assert!(matches!(command("consents"), Command::Consents));
+    }
+
+    #[test]
+    fn consent_refuses_other_shapes() {
+        for line in [
+            "consent",
+            "consent request",
+            "consent grant mimi://a.example/u/x",
+            "consent request mimi://a.example/u/x mimi://a.example/u/y",
+            "consents now",
+        ] {
+            assert_eq!(body(&words(line)), None, "{line:?}");
+        }
+        let unknown = json!({"do": "consent", "verb": "grant", "user": "u"});
+        assert!(serde_json::from_value::<Command>(unknown).is_err());
+    }
 }
