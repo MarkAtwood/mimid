@@ -1,0 +1,28 @@
+{
+  "id": "mimid-1wgh.370",
+  "title": "Knock in mimid: an unsolicited per-room consent grant is a request to join (protocol-07 §5.7, §8)",
+  "description": "Mark, 2026-12-09, agreeing to the recommendation. INVENTED, NOT FROM SPEC as a meaning; no new wire. protocol-07 §1.1 leaves knock flows out of scope; §8's example has Bob send a room-specific connection grant to Alice and then 'a Knock request', which no draft defines; room-policy-04 §8.7 only reserves canKnock and canAcceptKnock. Readings: (1) wait for the WG; (2) a knock carried by consent: an updateConsent grant with a roomId that no requestConsent of ours asked for, arriving at a user's provider, is shown to that user as 'X asks to join R', and they answer with an ordinary invite, whose keyMaterial now succeeds because X has consented; (3) an MLS new_member_proposal Add sent to R's hub (RFC 9420 §12.1.8), gated by the reserved capabilities (wg bead, sibling). Chosen: (2), because it uses only defined messages, works today with any provider implementing §5.7 (Haven does), and leaves room-level knocking to the WG. Costs: the knock goes to one user, not the room, so the knocker must know an admin; there is no room-level queue; a grant for a room the recipient cannot add to (no canAddParticipant) is still shown, with that said; unsolicited grants are a spam vector and need the inbound limits of mimid-7yn7.10. Scope when scheduled: the follower already stores received grants (crates/mimid-server/src/follower/consent.rs); the agent turns an unsolicited room-scoped grant into an account-level notice in the system Chat and IRC *mimid, and 'do invites'/'invites' lists it with its room; a declined or ignored one changes nothing on the wire. The outgoing side, a user knocking from mimid, is 'consent allow \u003cuser\u003e \u003croom\u003e' (a room argument for allow, not yet taken) followed by telling the admin out of band or the notice on their side.",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T09:00:11.357051136Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T09:00:11.747392577Z",
+  "closed_at": "2026-12-09T09:00:11.747392577Z",
+  "close_reason": "Decided by Mark 2026-12-09: reading (2). Not implemented yet; scope in the description.",
+  "labels": [
+    "interop",
+    "consent"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.370",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-09T09:00:11.425735118Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
