@@ -2,13 +2,15 @@
   "id": "mimid-1wgh.46.20.18",
   "title": "Interop 9 Dec: the dokr cast cannot ask erin for consent, so run C stops at keyMaterial NoConsent",
   "description": "On 2026-12-08 22:39 PT, asked by Jason (email 'Re: mimid interop day...', 8 Dec) to add erin to a mimid room before the day: 'mimid-agent alice.toml do create haven-c mimi://mimi.havenmessenger.com/u/erin' answered 422. Hub log: keyMaterial relayed to mimi.havenmessenger.com, user_status=NoConsent clients=0; the room (mimi://mimi.reviewcommit.com/r/4h2g47ldnz2sdsm2ff6ecntl74) was made and abandoned. 'mimid admin consent' shows no entries. The plan's B precondition (requestConsent/updateConsent first) was never done for the cast. The 'do' vocabulary (crates/mimid-agent/src/drive.rs) has no consent verb; the service command 'consent request \u003cuser\u003e' is reachable only through IRC *mimid or the JMAP system Chat, and alice has no system Chat until her first account-level notice, and no IRC. Ways out: (1) add 'do consent request|cancel \u003cuser\u003e' and 'do consents' to drive.rs (Store::request_consent exists) and deploy to dokr; (2) erin grants alice consent unsolicited from Haven's side; (3) mimid-chat --server-url with alice's token. That attempt used one of Haven's five keyMaterial fetches per hour for erin.",
-  "status": "open",
+  "status": "closed",
   "priority": 1,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T06:41:44.742316403Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T06:41:44.742316403Z",
+  "updated_at": "2026-12-09T07:09:41.745593572Z",
+  "closed_at": "2026-12-09T07:09:41.745593572Z",
+  "close_reason": "ebdaaac5 adds 'do consent request|cancel|allow|deny \u003cuser\u003e' and 'do consents'; deployed to dokr 2026-12-08 23:07 PT. alice's requestConsent to erin: Haven answered 202 (07:08:12Z); her record shows requested, no decision yet. Run C waits on erin granting it.",
   "labels": [
     "interop"
   ],
