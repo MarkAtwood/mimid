@@ -1,0 +1,25 @@
+{
+  "id": "mimid-1wgh.37.128",
+  "title": "wg: say 'this room requires franking' in room policy, not in the safe_aad required list",
+  "description": "Draft, not sent (memory: dont-flood-upstream; Mark decides whether and where). Target: an issue on room-policy, cross-referenced from mimi-protocol #169 (Mark's open PR) and #166. Keep it short; no JMAP; no other implementation named.\n\n---\nTitle: Requiring franking is room policy; the safe_aad required list says something else\n\nToday a room requires franking by listing frank_aad (0x0020) as a required component (mimi-protocol #166), and #169 has receivers discard an unfranked message in such a room. mls-extensions-11 §5 defines that list as the components 'that must be understood by the entire group'. One bit now means two things: every member can parse frank_aad (interop), and every message must carry it (the room's rule).\n\nIn interop testing an implementation whose clients parse frank_aad but do not yet send it listed support, joined a room that requires franking, and had its first message refused. By the text of mls-extensions it claimed nothing false; by #166 it was out of line. Neither side could tell from the wire which reading the other held.\n\nProposal:\n1. Keep franking's mechanics as they are (FrankAAD, the tag, the server frank, verification): those MUSTs are the format.\n2. Add to room policy an explicit statement that the room requires franking (a boolean in the base room policy, or its own component).\n3. The hub refuses, and receivers discard (#169), an unfranked message only where the room's policy says so. The required safe_aad list keeps the meaning mls-extensions gives it.\n4. A client that understands frank_aad can then say so truthfully without committing to send it; joining a room whose policy requires franking is what commits it.\n\nThis also answers #216's point that whether a room requires franking belongs in room policy.\n---\n\nEvidence (mimid side): 2026-12-09 interop, room haven-c3, submitMessage 20:08:12Z refused 'no frank_aad item'; the joining leaf listed 0x0020 in app_components and safe_aad (mimid's hub refuses an Add otherwise; decisions mimid-krmn.6/.7). Design context: docs/design/peer-posture.md; decision mimid-1wgh.371. Check before sending: room-policy-04's current base policy fields, so the proposal names the right struct; whether #169 should be amended to point at the policy field rather than stand alone.",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "task",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T21:21:22.860532003Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T21:21:22.860532003Z",
+  "labels": [
+    "wg"
+  ],
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.37.128",
+      "depends_on_id": "mimid-1wgh.37",
+      "type": "parent-child",
+      "created_at": "2026-12-09T21:21:22.927498348Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
