@@ -231,8 +231,13 @@ peer_observation(
 Rows are written only for authenticated peers, so their number is
 bounded by the configured peers times the catalogue. Agent: the same
 shape in its own database, bounded by `MAX_OBSERVED_DOMAINS` (INVENTED,
-1024); past it the least recently seen row that is not a pin goes.
-A pin is never evicted (§4.2).
+1024); past it the least recently seen domain that has no pin goes,
+with all its rows, since the bound counts domains. A pin is never
+evicted (§4.2): with every domain pinned, a new domain's observation is
+logged and counted but not written.
+
+A pin is a row of its own, kind `franks` and class `pin` (INVENTED, NOT
+FROM SPEC), so `forget <domain> franks` clears the pin alone.
 
 The table is not a log of messages: it holds no content, no user, and
 no time finer than the first and last sighting.
@@ -309,8 +314,8 @@ mimid-1wgh.6.3, not an edit of it.
 - The log: the first (peer, kind) is logged with `new = true`; a second
   within the window is not, and the next after it carries `suppressed`;
   another peer's same kind is logged at once.
-- The table's bound in the agent evicts the least recently seen row and
-  never a pin.
+- The table's bound in the agent evicts the least recently seen domain
+  and never a pin.
 - Hostile: a peer that sends ten thousand unfranked messages writes one
   row, one `new` line, and a line per window.
 - Fixtures: the unfranked message is a real one from the other
@@ -351,10 +356,12 @@ mimid-1wgh.6.3, not an edit of it.
   6585 is not in the directory, so its §4 is unchecked (‡); the kind
   stays *surprising*, which is all the absence of an optional header
   could be.
-- Where the agent's table lives. The frank check is in mimid-agent-core
-  (no SQL of its own beyond OpenMLS's store); the observations would sit
-  more naturally in mimid-agent-store's database beside the records,
-  with the check asking through a trait. To be settled in the plan.
+- **Settled with bead mimid-nako's plan: where the agent's table
+  lives.** In mimid-agent-core (`peers`), in the agent's database under
+  its own `schema_version` part, because the decision is made inside
+  `Agent::receive` under the agent's lock and a pin commits in the
+  transaction of the message that set it; mimid-agent-store reaches it
+  through `Agent::peers` and `Agent::forget_peer`.
 - Whether the agent enforces room policy on a sender itself. If it
   does, an unfranked message costs less than §1 says, because the
   receiver catches what the hub could not. Not checked.

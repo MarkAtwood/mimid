@@ -240,6 +240,7 @@ mod lock;
 pub mod lookup;
 pub mod media;
 mod outbox;
+pub mod peers;
 mod provider;
 pub mod self_room;
 mod server_tls;

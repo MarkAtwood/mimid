@@ -26,6 +26,8 @@
 //! | `do consent cancel <user>` | withdraws that request |
 //! | `do consent allow <user>` / `do consent deny <user>` | answers a user who asked this person (Consent/set `grant` or `revoke`) |
 //! | `do consents` | the consent records the provider holds for this person |
+//! | `do peers` | what each sender's domain was seen doing, with its franking mode and pin (docs/design/peer-posture.md §5.5) |
+//! | `do peers forget <domain> [<kind>]` | clears that domain's rows of `kind`, or all of them, a pin included |
 //!
 //! A message is named by its room and its sequence number, which is
 //! what `do messages` shows: a store key is a ULID nobody wants to
@@ -211,6 +213,18 @@ pub(crate) enum Command {
     },
     /// The consent records the provider holds for this person.
     Consents,
+    /// What each sender's domain was seen doing (decision
+    /// mimid-1wgh.371).
+    Peers,
+    /// Clears a domain's rows, a pin included.
+    #[serde(rename = "forget-peer")]
+    ForgetPeer {
+        /// The domain.
+        peer: String,
+        /// One kind, or every one.
+        #[serde(default)]
+        kind: Option<String>,
+    },
 }
 
 /// What `do consent` does.
@@ -583,6 +597,37 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                     .collect::<Vec<Value>>()
             ))
         }
+        Command::Peers => {
+            let views = store.peers().await.map_err(|error| error.to_string())?;
+            Ok(json!(
+                views
+                    .iter()
+                    .map(|view| json!({
+                        "peer": view.peer,
+                        "franking": view.mode.as_str(),
+                        "pinned": view.pinned,
+                        "observations": view
+                            .rows
+                            .iter()
+                            .map(|row| json!({
+                                "kind": row.kind,
+                                "class": row.class,
+                                "firstSeen": row.first_seen_ms,
+                                "lastSeen": row.last_seen_ms,
+                                "count": row.count,
+                            }))
+                            .collect::<Vec<Value>>(),
+                    }))
+                    .collect::<Vec<Value>>()
+            ))
+        }
+        Command::ForgetPeer { peer, kind } => {
+            let removed = store
+                .forget_peer(&peer, kind.as_deref())
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"peer": peer, "removed": removed}))
+        }
     }
 }
 
@@ -744,6 +789,11 @@ pub fn body(words: &[String]) -> Option<Value> {
             json!({"do": "consent", "verb": verb, "user": user})
         }
         ["consents"] => json!({"do": "consents"}),
+        ["peers"] => json!({"do": "peers"}),
+        ["peers", "forget", peer] => json!({"do": "forget-peer", "peer": peer}),
+        ["peers", "forget", peer, kind] => {
+            json!({"do": "forget-peer", "peer": peer, "kind": kind})
+        }
         _ => return None,
     })
 }
@@ -780,6 +830,30 @@ mod tests {
             }
         }
         assert!(matches!(command("consents"), Command::Consents));
+    }
+
+    /// `do peers` and `do peers forget <domain> [<kind>]` (decision
+    /// mimid-1wgh.371); other shapes are not commands.
+    #[test]
+    fn peers_reach_their_command() {
+        assert!(matches!(command("peers"), Command::Peers));
+        match command("peers forget b.example") {
+            Command::ForgetPeer { peer, kind } => {
+                assert_eq!(peer, "b.example");
+                assert_eq!(kind, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        match command("peers forget b.example franks") {
+            Command::ForgetPeer { peer, kind } => {
+                assert_eq!(peer, "b.example");
+                assert_eq!(kind.as_deref(), Some("franks"));
+            }
+            other => panic!("{other:?}"),
+        }
+        for line in ["peers forget", "peers b.example", "peers forget a b c"] {
+            assert_eq!(body(&words(line)), None, "{line:?}");
+        }
     }
 
     #[test]

@@ -123,10 +123,15 @@ pub(crate) struct Received<'a> {
     pub frank: Option<&'a Frank>,
     pub accepted_at: u64,
     /// Whether an unfranked message is taken in a room that requires
-    /// franking: the sender's domain is one the agent was told takes them
-    /// ([`crate::Agent::set_unfranked_from`]). INVENTED, NOT FROM SPEC.
+    /// franking: what the sender domain's franking posture says
+    /// ([`crate::peers`]; decision mimid-1wgh.371). INVENTED, NOT FROM
+    /// SPEC.
     pub allow_unfranked: bool,
 }
+
+/// [`check`]'s reason for discarding an unfranked message in a room that
+/// requires franking, which the caller observes of the sender's domain.
+pub(crate) const NO_FRANK: &str = "the room requires franking and the message has no frank";
 
 /// The domain of a `mimi://<domain>/...` URI.
 pub(crate) fn uri_domain(uri: &str) -> Option<&str> {
@@ -148,7 +153,7 @@ pub(crate) fn check(received: &Received<'_>) -> Result<Option<VerifiedFrank>, St
         .transpose()?;
     let (tag, frank) = match (tag, received.frank) {
         (None, None) if requires_frank(received.member) && !received.allow_unfranked => {
-            return Err("the room requires franking and the message has no frank".to_owned());
+            return Err(NO_FRANK.to_owned());
         }
         (None, None) => return Ok(None),
         (Some(_), None) => {
@@ -413,8 +418,8 @@ mod tests {
         assert!(run(&f.member, &bare, Some(tag_of(&bare)), Some(&frank)).is_err());
     }
 
-    /// A sender of a domain the agent takes unfranked messages from
-    /// (`Agent::set_unfranked_from`): its wholly unfranked message is
+    /// A sender of a domain whose posture takes unfranked messages
+    /// ([`crate::peers`]): its wholly unfranked message is
     /// taken in a franked room, unverified; a partial frank still is not.
     #[test]
     fn a_franked_room_takes_an_unfranked_message_only_where_allowed() {

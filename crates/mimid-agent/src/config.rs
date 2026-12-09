@@ -106,11 +106,15 @@
 //! tree from the Commits it sees. Others get `distributionService`, the
 //! default (`mimid_agent_core::AgentConfig::full_tree_hubs`).
 //!
-//! `unfranked_from` lists the provider domains whose users' messages are
-//! taken unfranked in a room that requires franking, where they would
-//! otherwise be discarded (decision mimid-1wgh.6.3): for interop with a
-//! provider whose clients do not frank. Empty by default. INVENTED, NOT
-//! FROM SPEC.
+//! `[franking]` sets how an unfranked message in a room that requires
+//! franking is treated, by the domain of its authenticated sender
+//! (docs/design/peer-posture.md §4, §7; decision mimid-1wgh.371):
+//! `default` is `learn` (shown, unverified, until that domain is seen
+//! franking, then discarded as a downgrade), `require` (discarded) or
+//! `allow` (shown); `[franking.peers."<domain>"] mode` sets one domain's.
+//! `unfranked_from`, the stopgap of bead mimid-dcha, is read for one
+//! release as `mode = "allow"` for each listed domain that `[franking]`
+//! does not name, with a warning at start. INVENTED, NOT FROM SPEC.
 //!
 //! `blob_quota_bytes` and `blob_quota_count` bound the uploads no stored
 //! Message names yet (RFC 8620 §6's quota of unreferenced blobs; decision
@@ -375,11 +379,17 @@ pub struct Config {
     /// every Commit (`mimid_agent_core::AgentConfig::full_tree_hubs`).
     #[serde(default)]
     pub full_tree_hubs: Vec<String>,
-    /// Provider domains whose users' unfranked messages are taken in a
-    /// room that requires franking (`mimid_agent_core::Agent::set_unfranked_from`).
-    /// Empty by default. INVENTED, NOT FROM SPEC.
+    /// The stopgap of bead mimid-dcha: provider domains whose users'
+    /// unfranked messages are taken in a room that requires franking.
+    /// Read for one release as `[franking.peers."<domain>"] mode =
+    /// "allow"`, with a warning at start. INVENTED, NOT FROM SPEC.
     #[serde(default)]
     pub unfranked_from: Vec<String>,
+    /// `[franking]`: each sender domain's franking mode, `learn` by
+    /// default (`mimid_agent_core::Agent::set_franking`; decision
+    /// mimid-1wgh.371). INVENTED, NOT FROM SPEC.
+    #[serde(default)]
+    pub franking: FrankingSetting,
     /// draft-atwood-mls-didwebvh-credential (bead mimid-1wgh.4.81.18).
     #[serde(default)]
     pub did_webvh: DidWebvhSetting,
@@ -962,6 +972,7 @@ impl Config {
             allowed_origins,
             full_tree_hubs,
             unfranked_from,
+            franking,
             did_webvh,
             x509,
             blob_quota_bytes,
@@ -1003,6 +1014,7 @@ impl Config {
             ),
             ("full_tree_hubs", full_tree_hubs == &running.full_tree_hubs),
             ("unfranked_from", unfranked_from == &running.unfranked_from),
+            ("[franking]", franking == &running.franking),
             (
                 "blob_quota_bytes",
                 blob_quota_bytes == &running.blob_quota_bytes,
@@ -1303,6 +1315,42 @@ pub enum ConfigError {
     Frontend(&'static str),
 }
 
+/// `[franking]` (docs/design/peer-posture.md §7; decision
+/// mimid-1wgh.371). INVENTED, NOT FROM SPEC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrankingSetting {
+    /// The mode of a domain with none of its own; `learn` by default.
+    #[serde(default)]
+    pub default: mimid_agent_core::peers::FrankingMode,
+    /// `[franking.peers."<domain>"]`: a domain's own mode.
+    #[serde(default)]
+    pub peers: std::collections::BTreeMap<String, PeerFrankingSetting>,
+}
+
+/// `[franking.peers."<domain>"]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerFrankingSetting {
+    /// The domain's mode.
+    pub mode: mimid_agent_core::peers::FrankingMode,
+}
+
+impl FrankingSetting {
+    /// The modes as the agent takes them.
+    #[must_use]
+    pub fn settings(&self) -> mimid_agent_core::peers::FrankingSettings {
+        mimid_agent_core::peers::FrankingSettings {
+            default: self.default,
+            peers: self
+                .peers
+                .iter()
+                .map(|(domain, setting)| (domain.to_ascii_lowercase(), setting.mode))
+                .collect(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1339,6 +1387,27 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(config.unfranked_from, ["mimi.other.example"]);
+        let config = Config::parse(&format!(
+            "{}\n[franking]\ndefault = \"require\"\n[franking.peers.\"Peer.Example\"]\nmode = \"allow\"",
+            config_with_listen("127.0.0.1:0")
+        ))
+        .unwrap();
+        let settings = config.franking.settings();
+        assert_eq!(
+            settings.default,
+            mimid_agent_core::peers::FrankingMode::Require
+        );
+        assert_eq!(
+            settings.peers["peer.example"],
+            mimid_agent_core::peers::FrankingMode::Allow
+        );
+        assert!(
+            Config::parse(&format!(
+                "{}\n[franking]\ndefault = \"sometimes\"",
+                config_with_listen("127.0.0.1:0")
+            ))
+            .is_err()
+        );
         let config = Config::parse(&format!(
             "{}\nfull_tree_hubs = [\"mimi.hub.example\"]",
             config_with_listen("127.0.0.1:0")

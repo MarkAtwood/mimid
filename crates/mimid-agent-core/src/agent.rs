@@ -1115,8 +1115,9 @@ pub struct Agent {
     members: BTreeMap<String, Member>,
     /// [`AgentConfig::full_tree_hubs`], lowercase.
     full_tree_hubs: std::collections::BTreeSet<String>,
-    /// [`Agent::set_unfranked_from`], lowercase.
-    unfranked_from: std::collections::BTreeSet<String>,
+    /// Each sender domain's franking posture and the log of what they do
+    /// ([`crate::peers`]; [`Agent::set_franking`]).
+    peers: crate::peers::Peers,
     /// A room whose proposals from another member or the hub are stored
     /// and not yet committed ([`Agent::maybe_commit_waiting`]).
     deferred_commit: Option<String>,
@@ -1324,6 +1325,8 @@ impl Agent {
             return Err(error);
         }
         let (identity, state) = dir.load_or_create(&config.user_uri, &config.did_webvh)?;
+        let peers =
+            crate::peers::Peers::open(identity.store().connection()).map_err(|e| dir.refused(e))?;
         provider.restore_sent(&state.sent);
         let mut agent = Self {
             me: config.user_uri,
@@ -1339,7 +1342,7 @@ impl Agent {
                 .iter()
                 .map(|d| d.to_ascii_lowercase())
                 .collect(),
-            unfranked_from: std::collections::BTreeSet::new(),
+            peers,
             deferred_commit: None,
             commit_waits: BTreeMap::new(),
             leave_commit_stagger: LEAVE_COMMIT_STAGGER,
@@ -5816,16 +5819,67 @@ impl Agent {
         self.self_room_enabled = enabled;
     }
 
-    /// Takes an unfranked message in a room that requires franking when
-    /// its authenticated MLS sender's domain is one of `domains`, where it
-    /// would otherwise be discarded (decision mimid-1wgh.6.3): for
-    /// interop with a provider whose clients do not frank, whose hub must
-    /// accept them too (`unfranked_peers` in mimid-server). Compared
-    /// without regard to ASCII case. Empty, the default, takes none. Not
-    /// stored: set it right after [`Agent::open`]. INVENTED, NOT FROM
-    /// SPEC.
-    pub fn set_unfranked_from(&mut self, domains: &[String]) {
-        self.unfranked_from = domains.iter().map(|d| d.to_ascii_lowercase()).collect();
+    /// Sets each sender domain's franking mode (docs/design/peer-posture.md
+    /// §4; decision mimid-1wgh.371): an unfranked message in a room that
+    /// requires franking is shown, unverified, or discarded by the mode of
+    /// its authenticated MLS sender's domain and whether that domain was
+    /// seen franking. Each of `legacy_allow` (`unfranked_from`, bead
+    /// mimid-dcha) is `allow` unless `settings` names it. Domains are
+    /// compared without regard to ASCII case. Not stored: set it right
+    /// after [`Agent::open`]; until then every domain is `learn`.
+    /// INVENTED, NOT FROM SPEC.
+    pub fn set_franking(
+        &mut self,
+        mut settings: crate::peers::FrankingSettings,
+        legacy_allow: &[String],
+    ) {
+        settings.peers = settings
+            .peers
+            .into_iter()
+            .map(|(domain, mode)| (domain.to_ascii_lowercase(), mode))
+            .collect();
+        for domain in legacy_allow {
+            settings
+                .peers
+                .entry(domain.to_ascii_lowercase())
+                .or_insert(crate::peers::FrankingMode::Allow);
+        }
+        self.peers.set_settings(settings);
+    }
+
+    /// Every sender domain with an observation, a configured franking mode
+    /// or a pin, with its mode and rows (`do peers`;
+    /// docs/design/peer-posture.md §5.5).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the table cannot be read.
+    pub fn peers(&self) -> Result<Vec<crate::peers::PeerView>, AgentError> {
+        self.peers
+            .view(self.connection())
+            .map_err(|e| self.dir.database_error("reading the peer table", e))
+    }
+
+    /// Clears `domain`'s rows of `kind`, or all of them, a pin included
+    /// (`do peers forget`); returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::Database`] if the table cannot be written.
+    pub fn forget_peer(&mut self, domain: &str, kind: Option<&str>) -> Result<u64, AgentError> {
+        let connection = self.identity.store().connection();
+        let removed = self
+            .peers
+            .forget(connection, domain, kind)
+            .map_err(|e| self.dir.database_error("clearing the peer table", e))?;
+        tracing::info!(
+            name: "peer_forgotten",
+            peer = domain,
+            kind = kind.unwrap_or("*"),
+            removed,
+            "peer observations forgotten"
+        );
+        Ok(removed)
     }
 
     /// [`Agent::set_self_room_enabled`] as last set.
@@ -6822,6 +6876,8 @@ impl Agent {
     /// again from the database.
     fn roll_back(&mut self) {
         let _ = self.connection().execute_batch("ROLLBACK");
+        // A pin written in the transaction is gone with it.
+        self.peers.reload(self.identity.store().connection());
         self.undelivered.clear();
         self.deferred_commit = None;
         match crate::state::read(self.connection(), &self.me) {
@@ -8138,11 +8194,16 @@ impl Agent {
                 let (sender_key, sender_binding) = self
                     .sender_of(&room, sender_leaf)
                     .map_or((Vec::new(), None), |(key, binding)| (key, Some(binding)));
-                let allow_unfranked = frank::uri_domain(&sender)
-                    .is_some_and(|d| self.unfranked_from.contains(&d.to_ascii_lowercase()));
+                // docs/design/peer-posture.md §4; decision mimid-1wgh.371.
+                let domain = frank::uri_domain(&sender)
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                let posture = self.peers.unfranked(&domain);
+                let allow_unfranked = posture.accepted;
                 let Some(member) = self.members.get(&room) else {
                     return;
                 };
+                let franked_room = frank::requires_frank(member);
                 let checked =
                     received(&data, &sender, &room, accepted_at).and_then(|mut message| {
                         message.sender_key = sender_key;
@@ -8162,6 +8223,28 @@ impl Agent {
                         })?;
                         Ok(message)
                     });
+                let unfranked = match &checked {
+                    Ok(message) => franked_room && message.frank.is_none(),
+                    Err(description) => description == frank::NO_FRANK,
+                };
+                if !domain.is_empty() {
+                    let connection = self.identity.store().connection();
+                    if checked
+                        .as_ref()
+                        .is_ok_and(|message| message.frank.is_some())
+                    {
+                        self.peers.pin(connection, &domain);
+                    }
+                    if unfranked {
+                        self.peers.observe(
+                            connection,
+                            &domain,
+                            mimid_telemetry::peer_deviation::Kind::UnfrankedInFrankedRoom,
+                            posture.class,
+                            &room,
+                        );
+                    }
+                }
                 match checked {
                     Ok(message) => events.push(Event::Message(Box::new(message))),
                     Err(description) => events.push(Event::Problem {

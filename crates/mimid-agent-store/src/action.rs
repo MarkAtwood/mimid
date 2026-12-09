@@ -1487,6 +1487,27 @@ impl Store {
         Ok(outcome)
     }
 
+    /// What each sender's domain was seen doing, with its franking mode and
+    /// pin (`Agent::peers`; docs/design/peer-posture.md §5.5, decision
+    /// mimid-1wgh.371).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError`] if the agent's table cannot be read.
+    pub async fn peers(&self) -> Result<Vec<mimid_agent_core::peers::PeerView>, AgentError> {
+        self.agent.lock().await.peers()
+    }
+
+    /// Clears `domain`'s rows of `kind`, or all of them, a pin included
+    /// (`Agent::forget_peer`); returns how many went.
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError`] if the agent's table cannot be written.
+    pub async fn forget_peer(&self, domain: &str, kind: Option<&str>) -> Result<u64, AgentError> {
+        self.agent.lock().await.forget_peer(domain, kind)
+    }
+
     /// The MLS epoch of room `key` at this device and its epoch
     /// authenticator (RFC 9420 §8.7), for members to compare out of band
     /// (`Agent::epoch`, `Agent::epoch_authenticator`; bead

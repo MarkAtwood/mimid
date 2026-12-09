@@ -9,6 +9,8 @@
 //! - `journal`: the delivery journal ([`crate::journal`]);
 //! - `outbox`: what this agent is sending, until the provider's answer is
 //!   handled ([`crate::outbox`]);
+//! - `peer_observation`: what senders' domains were seen doing, and the
+//!   franking pins ([`crate::peers`]), the `schema_version` part `peers`;
 //! - `schema_version`: one row per part of the database that keeps its
 //!   own schema, `agent` for this crate's tables ([`SCHEMA_VERSION`]); a
 //!   caller that keeps its own tables in the database (mimid-agent-store's
@@ -760,7 +762,7 @@ impl StateDir {
     }
 
     /// The database is refused: `detail` says why.
-    fn refused(&self, detail: impl Into<String>) -> AgentError {
+    pub(crate) fn refused(&self, detail: impl Into<String>) -> AgentError {
         AgentError::State {
             path: self.path.clone(),
             detail: detail.into(),

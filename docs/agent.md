@@ -57,7 +57,7 @@ With `[irc]` on, an IRC client also reloads the configuration file with `REHASH`
 
 The agent reads the file again and answers one notice per setting that changed, saying whether it is in use now or needs a restart, and then `382 Rehashing`. A file it cannot read or parse gets a notice and no `382`, and every setting in use stays as it was. The notices name settings and never their values.
 
-Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `blob_quota_bytes`, `blob_quota_count` and the tables `[server_tls]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
+Only `invites` can change under a running agent. Everything else in the file was taken when the agent started -- into a listening socket, the open database, the MLS identity, a running loop, the HTTP routes or the log's own setup -- and a change to it is reported as needing a restart, on every `REHASH` until the agent is started again. That list is `server_url`, `user_uri`, `token_file`, `state_dir`, `listen`, `sync_interval_ms`, `key_packages`, `allowed_origins`, `full_tree_hubs`, `unfranked_from`, `blob_quota_bytes`, `blob_quota_count` and the tables `[server_tls]`, `[franking]`, `[did_webvh]`, `[x509]`, `[jmap]`, `[irc]`, `[tls]`, `[tailnet]`, `[self_room]` and `[telemetry]`, each named as a whole.
 
 `REHASH` reads the configuration file and nothing else: not the TLS certificate at a `[tls]` path, which the agent re-reads on its own schedule, and not a `[did_webvh]` log file, which it re-reads whenever the file changes. So a setting it does not name did not change.
 
@@ -129,6 +129,22 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 There is no separate push setting: the live stream delivers as it goes. A stream that ends, or that the server refuses, is opened again by a sync the agent runs 1 second after the loss, then after 2, 4 and so on up to 60 seconds while it stays down (each delay drawn between half and all of that, so the agents of a restarted server do not all come back at once); the delay goes back to 1 second once a connection the server spoke on is lost. A connection refused at its hello (a revoked token: `unauthorized`) or closed before the server said anything more does not reset the delay, so such a stream settles at one try a minute. Any other sync, a fallback poll or one a client's write starts, also opens the stream, and `sync_interval_ms` keeps polling meanwhile. Attachments, sent or received, go over a second connection to the same endpoint, opened at the first transfer and closed after 30 seconds unused, so a large file does not hold up the answers on the first; if it cannot be opened, transfers fail until a delay that grows the same way, from 1 to 60 seconds, has run out. A received attachment that could not be fetched for a reason that may pass (the server down or busy) is tried again at later syncs, after a delay doubling from 30 seconds to an hour, at most 12 times. None of these delays is a setting. There is no `binding` key any more (decision mimid-1wgh.177): a file that still has one is refused at start as having an unknown key, so remove it.
 
 The connections to the server, and every connection the agent's listeners accept (`listen`, `[jmap] listen_tls`, `[irc]`, `[frontend]`), have Nagle's algorithm off (`TCP_NODELAY`): with it on, a small write that follows another not yet acknowledged waits for the peer's delayed ACK, about 40 ms on Linux (bead mimid-6z9i).
+
+### `[franking]`
+
+How the agent treats an unfranked message in a room that requires franking (one whose `app_components` lists `frank_aad`), by the domain of its sender ([peer-posture.md](design/peer-posture.md) §4; decision mimid-1wgh.371). The same shape as the server's:
+
+```toml
+[franking]
+default = "learn"            # require | learn | allow
+
+[franking.peers."peer.example"]
+mode = "allow"
+```
+
+`require` discards such a message; `learn`, the default, shows it, unverified, until a message from that domain has carried a frank that verifies, and discards it after; `allow` shows it.. Every one is logged as `peer_deviation` (WARN, class `wrong`, or `downgrade` when the domain was seen franking), at most once a minute per domain with the count of those not logged, and counted as `mimid.peer_deviations` by kind and class. A message with half a frank is discarded in every mode. The domains seen franking are kept in the agent's database and survive a restart; `do peers` lists them with what each domain was seen doing, and `do peers forget <domain> [<kind>]` clears that (kind `franks` is the pin alone). The table holds at most 1024 domains; past that the least recently seen one without a pin is dropped.
+
+`unfranked_from`, the list that did this before, is read for one release as `mode = "allow"` for each listed domain that `[franking.peers]` does not name, and the agent logs `franking_legacy_key` at start; move the domains to `[franking.peers]`. Both need a restart to change.
 
 ### `[server_tls]`
 
