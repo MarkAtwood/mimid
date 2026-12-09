@@ -2,7 +2,7 @@
   "id": "mimid-2pwx",
   "title": "Room create leaves a half-made room on our hub when keyMaterial answers NoConsent",
   "description": "Seen at interop 2026-12-09 (test 3: hannah created haven-t3 with erin; keyMaterial 200 NoConsent, clients 0; the agent answered 422 but the room r/6l5u6n... was already created on our hub with only hannah) and on 2026-12-08 (run C's first try). The agent creates the room on the hub before keyMaterial for the invitees answers, so a refusal leaves a room nobody asked for. Fix: fetch the invitees' key material before creating the room on the hub, or undo the creation on refusal. Bear in mind: keyMaterial carries roomId (protocol-07 §5.2), so the room URI must exist before the fetch, but not necessarily on the hub.",
-  "notes": "Investigated 2026-12-09: the agent does leave (test 3: hannah left 17:52:21.7Z, proposals=2 at epoch 1), but as the last member her self-Remove can never be committed, so the hub keeps the room with her listed, no client holding it. Mark chose: keep the room, make it visible, admin cleans up. Part 1 (this change): Observer::pending_removes_every_member (mimi-mls) and a room_abandoned INFO line when the proposals that complete it are accepted. Part 2, after peer posture (mimid-nako) merges since it edits admin.rs/local.rs/store: mimid admin close-room \u003croom\u003e.\nPart 1 committed: 23462268 feat(hub): log a room whose pending proposals remove every member.",
+  "notes": "Investigated 2026-12-09: the agent does leave (test 3: hannah left 17:52:21.7Z, proposals=2 at epoch 1), but as the last member her self-Remove can never be committed, so the hub keeps the room with her listed, no client holding it. Mark chose: keep the room, make it visible, admin cleans up. Part 1 (this change): Observer::pending_removes_every_member (mimi-mls) and a room_abandoned INFO line when the proposals that complete it are accepted. Part 2, after peer posture (mimid-nako) merges since it edits admin.rs/local.rs/store: mimid admin close-room \u003croom\u003e.\nPart 1 committed: 23462268 feat(hub): log a room whose pending proposals remove every member.\nMark 2026-12-09, part 2: mimid admin close-room \u003croom\u003e works only on an abandoned room (refuses one with a member able to commit); it marks the room closed (rows kept, later requests answered as for no such room, no fanout, listed as closed), not deleted. Waits for mimid-mv92 (both edit hub/fanout.rs).",
   "status": "in_progress",
   "priority": 2,
   "issue_type": "bug",
@@ -10,7 +10,7 @@
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-09T21:40:17.378744034Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T22:39:02.978516467Z",
+  "updated_at": "2026-12-09T23:43:53.253736913Z",
   "started_at": "2026-12-09T21:50:55.936215789Z",
   "lease_expires_at": "2026-12-09T21:55:55.936215789Z",
   "heartbeat_at": "2026-12-09T21:50:55.936215789Z"
