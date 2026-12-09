@@ -5,8 +5,8 @@
 //! and mimihubd/examples/mls_lab.rs, the MLS client its lab walks drive
 //! over stdin, does no networking, has no operation that processes a
 //! received message, and joins only from a Welcome that carries the
-//! ratchet tree, which mimid's does not (see `HAVEN-ONLY` below). So this
-//! is one, built from what Haven does ship:
+//! ratchet tree, which mimid's does not (the tree travels beside it). So
+//! this is one, built from what Haven does ship:
 //!
 //! - the client lane of mimihubd (`mimihubd-api`: its request types and
 //!   its RFC 9421 signatures), as a provider's own client-facing service
@@ -27,7 +27,7 @@
 //! `run` reads, from the environment: LANE (the lane's origin, as the hub
 //! sees it addressed, `https://localhost:8445`), LANE_SEED (the seed file),
 //! LANE_CA (PEM roots for the lane's certificate), ERIN and ALICE (user
-//! URIs), TREE_CMD (see `HAVEN-ONLY` below), KEY_PACKAGES (how many to
+//! URIs), KEY_PACKAGES (how many to
 //! publish, default 4) and HOST (`1`: erin makes the room herself, on
 //! mimihubd, and invites alice; otherwise she waits to be invited). It writes one JSON object per line on standard
 //! output, each stamped with the wall clock in microseconds since the
@@ -54,7 +54,6 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read as _;
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as B64;
@@ -302,41 +301,21 @@ impl Erin {
             .build()
     }
 
-    fn join(&mut self, room: &str, welcome: &[u8]) {
+    fn join(&mut self, room: &str, welcome: &[u8], tree_option: &[u8]) {
         let message = MlsMessageIn::tls_deserialize_exact(welcome).expect("Welcome");
         let MlsMessageBodyIn::Welcome(welcome) = message.extract() else {
             panic!("not a Welcome");
         };
-        // HAVEN-ONLY: the ratchet tree. mimid's Welcome carries no
-        // ratchet_tree extension (protocol-07 §5.3: the tree travels in
-        // the bundle's RatchetTreeOption), and mimid's hub sends the tree
-        // as a `full` RatchetTreeOption in the Welcome's FanoutMessage
-        // (§5.5). mimihubd c1a0e33 queues only the bare Welcome for its
-        // user (`welcome_new_members` cuts the FanoutMessage's tail), so
-        // its lane gives a client no tree, and has no route to fetch one
-        // (§5.6 groupInfo is a provider route). TREE_CMD stands in for
-        // the tail Haven dropped: it prints, as hex, the room's tree from
-        // mimid's hub store, the tree that FanoutMessage carried (bead
-        // mimid-1wgh.46.24). It runs once, at the join, outside the
-        // measured exchanges.
-        let cmd = env("TREE_CMD");
-        let mut words = cmd.split_whitespace();
-        let output = Command::new(words.next().expect("TREE_CMD"))
-            .args(words)
-            .arg(room)
-            .output()
-            .expect("TREE_CMD runs");
-        assert!(
-            output.status.success(),
-            "TREE_CMD: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let hex = String::from_utf8(output.stdout).expect("hex");
-        let tree = (0..hex.trim().len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex.trim()[i..i + 2], 16).expect("hex"))
-            .collect::<Vec<u8>>();
-        let tree = RatchetTreeIn::tls_deserialize_exact(&tree[..]).expect("RatchetTree");
+        // The tree: mimid's Welcome carries no ratchet_tree extension
+        // (protocol-07 §5.3: the tree travels in the bundle's
+        // RatchetTreeOption), and mimihubd hands its lane client the
+        // RatchetTreeOption that came with the Welcome's FanoutMessage
+        // since ff4e72e (havenmessenger/interop#28; bead mimid-1wgh.46.24).
+        // erin joins only from a `full` tree (draft-ietf-mls-ratchet-tree-
+        // options §3), which is what mimid's hub sends.
+        let (&kind, tree) = tree_option.split_first().expect("a RatchetTreeOption");
+        assert_eq!(kind, 1, "the RatchetTreeOption is not `full`");
+        let tree = RatchetTreeIn::tls_deserialize_exact(tree).expect("RatchetTree");
         let group = StagedWelcome::new_from_welcome(
             &self.provider,
             &Self::join_config(),
@@ -416,20 +395,29 @@ fn host(lane: &Lane, erin: &mut Erin) -> String {
         PARTICIPANT_LIST,
         participant_list(&[(&erin.uri, created.creator_role)]),
     );
-    // HAVEN-ONLY: the GroupContext's `app_components`. mls-extensions-11
-    // §5: "A GroupContext is invalid if its app_data_dictionary extension
-    // contains an entry for a component other than app_components and
-    // safe_aad that is not listed in app_components", and mimid's agent
-    // refuses to join such a group. mimihubd c1a0e33's createRoom answers
-    // roles_list, base room policy and operational policy without it, and
-    // its own lab client (mls_lab `create`) adds none, so a room made as
-    // Haven makes one cannot be joined by a mimid client (bead
-    // mimid-1wgh.46.27). erin lists every component the
-    // GroupContext holds, and her leaf lists them too, as §5 requires of
-    // every member's.
-    let mut held: Vec<u16> = dictionary.entries().map(|c| c.id()).collect();
+    // mls-extensions-11 §5: "A GroupContext is invalid if its
+    // app_data_dictionary extension contains an entry for a component other
+    // than app_components and safe_aad that is not listed in
+    // app_components", and mimid's agent refuses to join such a group.
+    // mimihubd's createRoom answers app_components naming the components a
+    // lane room starts with since 0d2a126 (havenmessenger/interop#25; bead
+    // mimid-1wgh.46.27), and erin adds none beyond those, so the list is the
+    // hub's; this checks it covers what the GroupContext holds. Her leaf
+    // lists them too, as §5 requires of every member's.
+    let mut held: Vec<u16> = dictionary
+        .entries()
+        .map(|c| c.id())
+        .filter(|&id| id != APP_COMPONENTS && id != SAFE_AAD)
+        .collect();
     held.sort_unstable();
-    let _ = dictionary.insert(APP_COMPONENTS, components_list(&held));
+    let listed = dictionary
+        .get(&APP_COMPONENTS)
+        .expect("createRoom answers app_components");
+    assert_eq!(
+        listed,
+        components_list(&held).as_slice(),
+        "the hub's app_components names exactly what the GroupContext holds"
+    );
     let mut leaf: Vec<u16> = LEAF_COMPONENTS.iter().chain(&held).copied().collect();
     leaf.sort_unstable();
     leaf.dedup();
@@ -694,7 +682,14 @@ fn run() {
                 .as_deref()
                 .map(|b| B64.decode(b).expect("base64"));
             match (event.kind, bytes, event.room.as_deref()) {
-                (EventKind::Welcome, Some(welcome), Some(room)) => erin.join(room, &welcome),
+                (EventKind::Welcome, Some(welcome), Some(room)) => {
+                    let tree_option = event
+                        .ratchet_tree_option
+                        .as_deref()
+                        .map(|b| B64.decode(b).expect("base64"))
+                        .expect("a Welcome event with its ratchet_tree_option");
+                    erin.join(room, &welcome, &tree_option)
+                }
                 (EventKind::Message, Some(message), Some(room)) => handle(
                     &lane,
                     &mut erin,

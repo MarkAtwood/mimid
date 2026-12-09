@@ -216,7 +216,7 @@ Latency run (beads mimid-1wgh.46.23, mimid-1wgh.46.26)
   mimihubd lets a lane user make 600 requests a minute and erin makes one
   per exchange, so a run that fast gets 429s past about 590 exchanges.
   Requirements: cargo, openssl, unshare with unprivileged user namespaces,
-  setpriv (util-linux), python3 (erin's TREE_CMD).
+  setpriv (util-linux).
 
   2026-12-06, mimid 54d646cd (TCP_NODELAY everywhere, one fanout worker
   per domain, no socat), Haven c1a0e33, N=200, release, on a loaded
@@ -259,25 +259,18 @@ Latency run (beads mimid-1wgh.46.23, mimid-1wgh.46.26)
   mimid-6z9i) and before the hub had a fanout worker per domain (alice's
   own delivery waited behind the notify to Haven).
 
-  Accommodations, none of which changes mimid:
-  - HAVEN-ONLY (erin/src/main.rs join): mimihubd queues a Welcome for its
-    user without the FanoutMessage's RatchetTreeOption, and mimid's
-    Welcome has no ratchet_tree extension, so erin reads the tree that
-    FanoutMessage carried from mimid's hub store (bead mimid-1wgh.46.24).
-  - mimihubd cannot read a franked SubmitMessageResponse (its DIV-9), so
-    in a room on mimid's hub erin's lane submitMessage answers 502
-    although mimid's hub accepted the reply and delivers it (bead
-    mimid-1wgh.46.25). The table counts the statuses; the run does not
-    depend on them. A room on mimihubd does not frank, and answers 200.
-  - HAVEN-ONLY (erin/src/main.rs host): mimihubd's createRoom answers the
-    room's components without app_components, and a GroupContext that
-    holds state for a component its app_components does not list is
-    invalid (mls-extensions-11 §5), so mimid's agent refuses the Welcome.
-    erin adds app_components listing them all, in the GroupContext and in
-    her leaf (bead mimid-1wgh.46.27).
-  - Not an open-join room: Haven refuses a roles_list whose role 0 holds
-    canOpenJoin (bead mimid-1wgh.46.21, havenmessenger/interop#24), so
-    erin invites alice by KeyPackage.
+  Since Haven 5be99f50 erin needs none of the three accommodations the
+  2026-12-06 run made (bead mimid-1wgh.46.29): she joins with the
+  RatchetTreeOption mimihubd hands its lane client beside the Welcome
+  (ff4e72e, havenmessenger/interop#28; bead mimid-1wgh.46.24), her lane
+  submitMessage in a room on mimid's hub answers 200 now that mimihubd
+  reads a franked SubmitMessageResponse (264f746, #27; bead
+  mimid-1wgh.46.25), and a room she hosts carries the app_components
+  mimihubd's createRoom answers (0d2a126, #25; bead mimid-1wgh.46.27),
+  which she checks covers what the GroupContext holds. The room is still
+  not open-join: erin invites alice by KeyPackage, as she had to while
+  Haven refused a roles_list whose role 0 holds canOpenJoin (bead
+  mimid-1wgh.46.21, havenmessenger/interop#24, fixed in f4b780d).
 
 The driver covers every PeerClient call Haven's directory offers: directory,
 keyMaterial, submitMessage, update (one change; Add beside the change; two

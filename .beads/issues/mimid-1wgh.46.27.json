@@ -2,14 +2,14 @@
   "id": "mimid-1wgh.46.27",
   "title": "haven: a room made as mimihubd's lane makes one has no GroupContext app_components, so a mimid client cannot join it (mls-extensions-11 §5)",
   "description": "Seen in the latency run's Haven-hosted direction (mimid-1wgh.46.26), Haven c1a0e33. mimihubd's lane createRoom answers the components a room's group starts with: roles_list (0x0025), base room policy (0x0027) and operational policy (0x0024); the client adds participant_list (0x0022). Nothing names app_components (0x0001), and Haven's own lab client (mimihubd/examples/mls_lab.rs create) adds none except in did_webvh mode. mls-extensions-11 §5: 'A GroupContext is invalid if its app_data_dictionary extension contains an entry for a component other than app_components and safe_aad that is not listed in app_components. This applies when a group is created, ... and to the GroupContext a new member receives.' mimid's agent enforces it (mimi-mls required_lists, ComponentNotListed; decision mimid-krmn.6), so alice's agent refused the Welcome ('joining invite 1: joining from the Welcome') and never joined. Workaround in the harness only (HAVEN-ONLY in tools/interop/haven/latency/erin/src/main.rs host): erin adds app_components listing every component the GroupContext holds, and lists them in her own leaf; mimihubd took that seed and the agent joined. Fix is Haven's: createRoom answers app_components with the rest (and the lab client keeps it), and every member's leaf lists them. Report upstream only with Mark's OK.",
-  "notes": "Issue: https://github.com/havenmessenger/interop/issues/25\n2026-12-08: Jason says interop#25 is fixed and live on mimi.havenmessenger.com (hub #34, 0d2a126: createRoom answers app_components naming the lane room's starting components; client side crypto-core e755977). The hub does not check either rule yet (Haven DIV-27). Verify on 9 Dec before closing.",
+  "notes": "Issue: https://github.com/havenmessenger/interop/issues/25\n2026-12-08: Jason says interop#25 is fixed and live on mimi.havenmessenger.com (hub #34, 0d2a126: createRoom answers app_components naming the lane room's starting components; client side crypto-core e755977). The hub does not check either rule yet (Haven DIV-27). Verify on 9 Dec before closing.\n2026-12-09: verified against Haven 5be99f50 in the latency run (tools/interop/haven/latency, both HOST=mimid and HOST=haven, N=30, tmpfs) with erin's accommodation removed (bead mimid-1wgh.46.29): all exchanges completed. Not yet checked against the live mimi.havenmessenger.com.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T22:52:55.026235924Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T06:41:54.626133117Z",
+  "updated_at": "2026-12-09T09:41:59.359671896Z",
   "labels": [
     "haven"
   ],

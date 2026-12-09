@@ -2,14 +2,14 @@
   "id": "mimid-1wgh.46.24",
   "title": "haven: mimihubd's lane hands a client a followed room's Welcome without its RatchetTreeOption, so it cannot join a mimid room",
   "description": "Seen in the latency run (mimid-1wgh.46.23), Haven c1a0e33. mimid's agent sends its Welcome without a ratchet_tree extension (protocol-07 §5.3: the tree travels in the bundle's RatchetTreeOption), and mimid's hub sends the Welcome to Haven in a FanoutMessage whose RatchetTreeOption is full (§5.5; decision mimid-1wgh.6.12). mimihubd's notify (follower.rs deliver_followed -\u003e lib.rs deliver_notified_welcome_to) queues only the bare Welcome: mimi_core::gate::welcome_new_members returns bytes[..consumed], cutting the tail. The lane's welcome event and inboxFetch carry that MLS object alone, and the lane has no route to the room hub's groupInfo (§5.6 is a provider route). So a client on mimihubd's lane has no tree and cannot join any room whose Welcome omits ratchet_tree. Haven's own clients put the tree in the Welcome (mls_lab: 'The group carries its ratchet tree in the Welcome'), which is why Haven-to-Haven works. Workaround in the harness only: erin reads the tree from mimid's hub store (HAVEN-ONLY in tools/interop/haven/latency/erin/src/main.rs). Fix is Haven's: keep the RatchetTreeOption with the queued Welcome and give it to the client. Report upstream only with Mark's OK.",
-  "notes": "Asked as a question 2026-12-06 with Mark's OK (Haven's own client API, not MIMI; maybe they expect clients to fetch the tree, distributionService): https://github.com/havenmessenger/interop/issues/28\n2026-12-08: Jason says interop#28 is fixed and live (#35, #36): the lane queues a Welcome with its RatchetTreeOption and carries it as ratchet_tree_option (base64) beside the Welcome; the JSON compatibility fetch still hands out the Welcome alone. Client joins with that tree (crypto-core e755977). Our latency-erin workaround stays valid. Verify on 9 Dec before closing.",
+  "notes": "Asked as a question 2026-12-06 with Mark's OK (Haven's own client API, not MIMI; maybe they expect clients to fetch the tree, distributionService): https://github.com/havenmessenger/interop/issues/28\n2026-12-08: Jason says interop#28 is fixed and live (#35, #36): the lane queues a Welcome with its RatchetTreeOption and carries it as ratchet_tree_option (base64) beside the Welcome; the JSON compatibility fetch still hands out the Welcome alone. Client joins with that tree (crypto-core e755977). Our latency-erin workaround stays valid. Verify on 9 Dec before closing.\n2026-12-09: verified against Haven 5be99f50 in the latency run (tools/interop/haven/latency, both HOST=mimid and HOST=haven, N=30, tmpfs) with erin's accommodation removed (bead mimid-1wgh.46.29): all exchanges completed. Not yet checked against the live mimi.havenmessenger.com.",
   "status": "open",
   "priority": 2,
   "issue_type": "task",
   "owner": "mark@reviewcommit.com",
   "created_at": "2026-12-06T21:23:15.008276335Z",
   "created_by": "Mark Atwood",
-  "updated_at": "2026-12-09T06:41:54.840008483Z",
+  "updated_at": "2026-12-09T09:41:59.190803929Z",
   "labels": [
     "haven"
   ],

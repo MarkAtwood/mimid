@@ -518,25 +518,12 @@ enabled = true
         .await;
 
     // --- erin.
-    let tree_cmd = format!(
-        "python3 -I {} {}",
-        work.join("tree.py").display(),
-        mimid_dir.join("mimid.sqlite").display()
-    );
-    write(
-        &work.join("tree.py"),
-        "import sqlite3, sys\n\
-         c = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True)\n\
-         r = c.execute('SELECT hex(ratchet_tree) FROM room WHERE room_id = ?', (sys.argv[2],)).fetchone()\n\
-         sys.exit('no such room: ' + sys.argv[2]) if r is None else print(r[0])\n",
-    );
     let erin_env: Vec<(&str, String)> = vec![
         ("LANE", "https://localhost:8445".to_owned()),
         ("LANE_SEED", seed),
         ("LANE_CA", c("ca.pem")),
         ("ERIN", ERIN.to_owned()),
         ("ALICE", ALICE.to_owned()),
-        ("TREE_CMD", tree_cmd),
         ("KEY_PACKAGES", "4".to_owned()),
         ("HOST", if haven_hosts { "1" } else { "0" }.to_owned()),
     ];
@@ -772,7 +759,9 @@ fn read_exchange(lines: &[Line], i: usize, x: &mut Exchange) {
             {
                 x.notify_ms = u128::from(ms);
             }
-        } else if line.src == "haven" && line.text.starts_with("[mimihubd] notify:") {
+        } else if line.src == "haven" && line.text.starts_with("[mimihubd] notify: 201") {
+            // The answer line only: since 7cf4995 mimihubd also writes a
+            // `notify: message i/n queued` line per FanoutMessage first.
             haven_lines.push(line.at);
         } else if let Some(v) = erin_json(line)
             && v["ev"] == "ping"

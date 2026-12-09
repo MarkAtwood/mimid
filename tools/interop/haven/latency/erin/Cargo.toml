@@ -13,8 +13,8 @@ publish = false
 [dependencies]
 # Haven at the commit the run measured; bump `rev` (and openmls below, to
 # the revision Haven's Cargo.toml pins there) to measure a newer Haven.
-mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8" }
-mimihubd-api = { git = "https://github.com/havenmessenger/interop", rev = "c1a0e3355320464e7aba04b5be906c2cc84ba2f8" }
+mimi-core = { git = "https://github.com/havenmessenger/interop", rev = "5be99f50c65e140d612d8cf42e0a2d69a0319497" }
+mimihubd-api = { git = "https://github.com/havenmessenger/interop", rev = "5be99f50c65e140d612d8cf42e0a2d69a0319497" }
 # extensions-draft, as mimihubd builds it: AppDataUpdate and the app data
 # dictionary, which mimid's rooms use.
 openmls = { git = "https://github.com/openmls/openmls", rev = "ba267737b9511e538a77a41f4480fbed28ff4e83", features = ["extensions-draft"] }
