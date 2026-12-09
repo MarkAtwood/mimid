@@ -2110,6 +2110,54 @@ async fn within_a_few(irc: &mut Irc, what: &str, want: impl Fn(&Msg) -> bool) ->
     panic!("{what} did not arrive in {ROUND_TRIPS} round trips: {seen:#?}");
 }
 
+/// A change saved before a client's line arrives is shown before that
+/// line is answered (bead mimid-wrwb): the connection applies what the
+/// store has published before it reads the line, rather than taking
+/// whichever of the two its loop happens to pick. Twenty rounds, each a
+/// coin toss before the fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_saved_before_a_line_is_shown_before_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE]).await;
+    let alice = Served::start(&irc_only(&server, ALICE, dir.path(), "any")).await;
+    let peer = "mimi://far.example/u/bob";
+    let room: Room = serde_json::from_value(json!({
+        "key": alice.store.new_key(),
+        "uri": "mimi://a.example/r/ops",
+        "name": "ops",
+        "status": "active",
+        "participants": [{"user": ALICE, "role": 1}, {"user": peer, "role": 2}],
+        "roleNames": {"1": "admin", "2": "member"},
+    }))
+    .unwrap();
+    let bob = {
+        let agent = alice.store.agent().lock().await;
+        alice.store.state().insert_room(room);
+        let bob = alice.store.add_person(alice.store.new_key(), peer, None);
+        alice.store.state().insert_person(bob.clone());
+        alice.store.save().await.unwrap();
+        drop(agent);
+        bob
+    };
+    let (mut a, _) = Irc::register(alice.irc, &alice.token, "alice", &METADATA_CAPS).await;
+    a.sync().await;
+    a.send("METADATA * SUB display-name").await;
+    a.until("770", |m| m.command == "770").await;
+    a.sync().await;
+
+    for round in 0..20 {
+        let name = format!("Bob {round}");
+        alice.store.rename_person(&bob.key, Some(name.clone()));
+        alice.store.save().await.unwrap();
+        let said = a.sync().await;
+        assert!(
+            said.iter()
+                .any(|m| m.command == "METADATA" && m.params.last() == Some(&name)),
+            "round {round}: the rename before the PONG: {said:#?}"
+        );
+    }
+}
+
 /// A subscriber is told when a key it subscribed to changes, and only
 /// then (bead mimid-i0id.13), and WHOIS carries the keys that are set
 /// to a client that took the capability (760 RPL_WHOISKEYVALUE).

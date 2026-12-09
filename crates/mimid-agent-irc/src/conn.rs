@@ -849,6 +849,27 @@ impl Session {
     }
 
     /// Takes what the change feed published since the last look.
+    /// Applies what the store has published past this connection's
+    /// mark, before a line is answered: `select!` picks at random among
+    /// ready branches, so without this a line read in the same turn as a
+    /// change could be answered first, and a client's PING would not
+    /// follow a change saved before it was sent (bead mimid-wrwb). The
+    /// wake-ups already queued for those changes are taken off the feed;
+    /// one that arrives later finds nothing new.
+    async fn catch_up(&mut self) {
+        let Some(feed) = self.feed.as_mut() else {
+            return;
+        };
+        if self.shared.store.last_seq() <= self.mark {
+            return;
+        }
+        while matches!(
+            feed.try_recv(),
+            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_))
+        ) {}
+        self.on_feed().await;
+    }
+
     async fn on_feed(&mut self) {
         let store = Arc::clone(&self.shared.store);
         match store.changes_since(self.mark) {
@@ -1047,6 +1068,7 @@ pub(crate) async fn run<S>(
                 Some(Incoming::Line(bytes)) => {
                     last_heard = Instant::now();
                     ping_sent = None;
+                    session.catch_up().await;
                     session.on_line(&bytes).await;
                 }
                 Some(Incoming::TooLong) => {
