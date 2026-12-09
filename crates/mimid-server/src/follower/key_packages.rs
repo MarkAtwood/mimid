@@ -152,6 +152,17 @@ pub fn client_uri(domain: &Domain, signature_key: &[u8]) -> String {
     )
 }
 
+/// The URI [`client_uri`] gave before commit 90849d97: the SHA-256 of
+/// the bare `signature_key`, without its length prefix. A hub keeps
+/// nothing under it; [`crate::store::Store::open`] finds rows a hub made
+/// then and moves them to their [`client_uri`] (bead mimid-1gaw).
+pub(crate) fn legacy_client_uri(domain: &Domain, signature_key: &[u8]) -> String {
+    format!(
+        "mimi://{domain}/d/{}",
+        base32(Sha256::digest(signature_key).as_slice())
+    )
+}
+
 /// The exact octets of the SignaturePublicKey (RFC 9420 §5.1.1,
 /// `opaque signature_key<V>`) whose key is `key`: the variable-length
 /// prefix of RFC 9420 §2.1.2, then the key.

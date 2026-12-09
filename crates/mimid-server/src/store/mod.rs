@@ -294,6 +294,15 @@ impl Store {
                 configured: domain.to_string(),
             });
         }
+        let moved = clients::move_legacy_client_ids(&pool, domain).await?;
+        if moved > 0 {
+            tracing::info!(
+                name: "store_client_ids_moved",
+                clients = moved,
+                "moved clients bound under the client ID derivation before 90849d97 to their \
+                 current IDs"
+            );
+        }
         // Opened here, all of them, and kept: neither an idle timeout nor a
         // maximum lifetime retires one, so no query runs the pragma
         // statement a new connection needs (bead mimid-604m.3).

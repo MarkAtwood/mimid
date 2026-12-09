@@ -6,8 +6,14 @@
 //! ([`Store::insert_key_package_with`]); an external Commit the hub
 //! accepted makes one ([`Store::bind_client`]); [`Store::unbind_client`]
 //! removes one with its KeyPackages.
+//!
+//! A row a hub bound before commit 90849d97 has its ID under the old
+//! derivation; [`move_legacy_client_ids`], run when the store opens, moves
+//! it to its current one (bead mimid-1gaw).
 
 use super::{Store, StoreError, from_sql_int, to_sql_int};
+use crate::config::Domain;
+use crate::follower::key_packages::{client_uri, legacy_client_uri};
 
 /// One bound signature key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,98 @@ pub struct ClientChanges {
     pub new_modseq: u64,
     /// Whether more changes follow `new_modseq`.
     pub has_more: bool,
+}
+
+/// Moves every client whose ID is [`legacy_client_uri`] of its signature
+/// key to its [`client_uri`], with its KeyPackages and KeyPackage claims,
+/// in one transaction, and returns how many moved. The hub looks a client
+/// up by [`client_uri`] only, so before this a client bound before commit
+/// 90849d97 could not create a room (Room/create rule 2) and was listed
+/// under an ID its own device does not derive (bead mimid-1gaw).
+///
+/// The change log shows the old ID destroyed and the new one created. A
+/// client already bound under both IDs keeps the current row, which takes
+/// the old row's KeyPackages; when both hold a last-resort KeyPackage the
+/// old one is deleted, as a KeyPackage replaced on upload is. A row whose
+/// ID is neither derivation of its key, or whose current ID another user
+/// holds, is left as it is.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Sqlx`] if a query fails; nothing is moved then.
+pub(super) async fn move_legacy_client_ids(
+    pool: &sqlx::SqlitePool,
+    domain: &Domain,
+) -> Result<u64, StoreError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let rows: Vec<(String, String, Vec<u8>, Option<i64>)> = sqlx::query_as(
+        "SELECT client_id, user_uri, signature_key, last_active_ms FROM client \
+         WHERE signature_key IS NOT NULL",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut moved = 0;
+    for (old, user_uri, signature_key, last_active_ms) in rows {
+        let new = client_uri(domain, &signature_key);
+        if old == new || old != legacy_client_uri(domain, &signature_key) {
+            continue;
+        }
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT user_uri FROM client WHERE client_id = ?")
+                .bind(&new)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match owner {
+            Some(owner) if owner != user_uri => continue,
+            Some(_) => {
+                sqlx::query(
+                    "UPDATE client SET last_active_ms = ?1 WHERE client_id = ?2 \
+                     AND ?1 IS NOT NULL AND (last_active_ms IS NULL OR last_active_ms < ?1)",
+                )
+                .bind(last_active_ms)
+                .bind(&new)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "DELETE FROM key_package WHERE client_id = ?1 AND last_resort = 1 \
+                     AND EXISTS (SELECT 1 FROM key_package WHERE client_id = ?2 AND last_resort = 1)",
+                )
+                .bind(&old)
+                .bind(&new)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO client (client_id, user_uri, signature_key, last_active_ms) \
+                     VALUES (?, ?, ?, ?)",
+                )
+                .bind(&new)
+                .bind(&user_uri)
+                .bind(&signature_key)
+                .bind(last_active_ms)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        for statement in [
+            "UPDATE key_package SET client_id = ?1 WHERE client_id = ?2",
+            "UPDATE key_package_claim SET client_id = ?1 WHERE client_id = ?2",
+        ] {
+            sqlx::query(statement)
+                .bind(&new)
+                .bind(&old)
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query("DELETE FROM client WHERE client_id = ?")
+            .bind(&old)
+            .execute(&mut *tx)
+            .await?;
+        moved += 1;
+    }
+    tx.commit().await?;
+    Ok(moved)
 }
 
 impl Store {
@@ -413,6 +511,175 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        store.close().await;
+    }
+
+    /// A client bound before 90849d97 has its ID under the old derivation,
+    /// the hash of the bare signature key; the hub now looks clients up by
+    /// the hash of the prefixed key, so such a client could not create a
+    /// room (bead mimid-1gaw). Opening the store moves it, with its
+    /// KeyPackages and claims, to its ID under the current derivation, and
+    /// the change log shows the old ID destroyed and the new one created.
+    /// A row whose ID is neither derivation of its key is left alone.
+    #[tokio::test]
+    async fn opening_moves_a_client_bound_under_the_old_id_to_its_current_id() {
+        use crate::follower::key_packages::{client_uri, legacy_client_uri};
+        use crate::store::{InsertOptions, KeyPackageInsert, NewKeyPackage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let domain = Domain::try_from("b.example".to_owned()).unwrap();
+        let key = [7u8; 32];
+        let old = legacy_client_uri(&domain, &key);
+        let new = client_uri(&domain, &key);
+        assert_ne!(old, new);
+        let store = Store::open(&path, &domain).await.unwrap();
+        for (reference, last_resort) in [(&b"kp-1"[..], false), (&b"kp-2"[..], true)] {
+            let inserted = store
+                .insert_key_package_with(
+                    &NewKeyPackage {
+                        client_id: &old,
+                        user_uri: BOB,
+                        signature_key: &key,
+                        reference,
+                        bytes: reference,
+                        last_resort,
+                        not_after: u64::from(u32::MAX),
+                    },
+                    InsertOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(inserted, KeyPackageInsert::Inserted);
+        }
+        sqlx::query(
+            "INSERT INTO key_package_claim (ref, user_uri, client_id, requester, room_id, claimed_at) \
+             VALUES (x'00', ?, ?, 'mimi://c.example/u/carol', 'r', 1)",
+        )
+        .bind(BOB)
+        .bind(&old)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            store.bind_client(BOB, "c1", b"c1", None).await.unwrap(),
+            ClientBinding::Bound
+        );
+        let state = store.client_modseq(BOB).await.unwrap();
+        store.close().await;
+
+        let store = Store::open(&path, &domain).await.unwrap();
+        let mut listed: Vec<String> = store
+            .clients_with_keys(BOB)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.client_id)
+            .collect();
+        listed.sort();
+        let mut expected = vec!["c1".to_owned(), new.clone()];
+        expected.sort();
+        assert_eq!(listed, expected);
+        assert!(store.clients_of_user(BOB).await.unwrap().contains(&new));
+        let held: Vec<String> =
+            sqlx::query_scalar("SELECT client_id FROM key_package ORDER BY ref")
+                .fetch_all(&store.reader)
+                .await
+                .unwrap();
+        assert_eq!(held, [new.clone(), new.clone()]);
+        let claimed: String = sqlx::query_scalar("SELECT client_id FROM key_package_claim")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap();
+        assert_eq!(claimed, new);
+        let changes = store
+            .client_changes(BOB, state, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(changes.created, std::slice::from_ref(&new));
+        assert_eq!(changes.destroyed, std::slice::from_ref(&old));
+        // KeyPackages stayed: their change log shows nothing removed.
+        let removed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM key_package_change WHERE destroyed = 1")
+                .fetch_one(&store.reader)
+                .await
+                .unwrap();
+        assert_eq!(removed, 0);
+        store.close().await;
+
+        // Opening again changes nothing.
+        let store = Store::open(&path, &domain).await.unwrap();
+        let after = store.client_modseq(BOB).await.unwrap();
+        assert_eq!(
+            store
+                .client_changes(BOB, after, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .created,
+            Vec::<String>::new()
+        );
+        assert_eq!(store.client_count(BOB).await.unwrap(), 2);
+        store.close().await;
+    }
+
+    /// A client bound under both IDs (it uploaded under the current one
+    /// after the change) keeps one row: the current one, holding both
+    /// rows' KeyPackages, the current row's last-resort one winning.
+    #[tokio::test]
+    async fn opening_merges_a_client_bound_under_both_ids() {
+        use crate::follower::key_packages::{client_uri, legacy_client_uri};
+        use crate::store::{InsertOptions, KeyPackageInsert, NewKeyPackage};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mimid.sqlite");
+        let domain = Domain::try_from("b.example".to_owned()).unwrap();
+        let key = [9u8; 32];
+        let old = legacy_client_uri(&domain, &key);
+        let new = client_uri(&domain, &key);
+        let store = Store::open(&path, &domain).await.unwrap();
+        for (client_id, reference, last_resort) in [
+            (&old, &b"old-1"[..], false),
+            (&old, &b"old-lr"[..], true),
+            (&new, &b"new-1"[..], false),
+            (&new, &b"new-lr"[..], true),
+        ] {
+            let inserted = store
+                .insert_key_package_with(
+                    &NewKeyPackage {
+                        client_id,
+                        user_uri: BOB,
+                        signature_key: &key,
+                        reference,
+                        bytes: reference,
+                        last_resort,
+                        not_after: u64::from(u32::MAX),
+                    },
+                    InsertOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(inserted, KeyPackageInsert::Inserted);
+        }
+        store.close().await;
+
+        let store = Store::open(&path, &domain).await.unwrap();
+        assert_eq!(
+            store.clients_of_user(BOB).await.unwrap(),
+            std::slice::from_ref(&new)
+        );
+        let held: Vec<(Vec<u8>, String)> =
+            sqlx::query_as("SELECT ref, client_id FROM key_package ORDER BY ref")
+                .fetch_all(&store.reader)
+                .await
+                .unwrap();
+        assert_eq!(
+            held,
+            [
+                (b"new-1".to_vec(), new.clone()),
+                (b"new-lr".to_vec(), new.clone()),
+                (b"old-1".to_vec(), new.clone()),
+            ]
         );
         store.close().await;
     }

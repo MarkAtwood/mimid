@@ -12,6 +12,8 @@ mimid <config.toml>
 
 The one argument is the configuration file. `mimid` reads it, opens the database, binds its listeners and logs `mimid listening` (event `server_listening`) once it serves. Any error in the configuration stops it before it binds anything.
 
+Opening the database also moves any device bound before commit 90849d97 to the client ID it has now. Its row, KeyPackages and claims move, and `Client/changes` shows the old ID destroyed and the new one created. Until it moves, such a device cannot create a room. The move is logged once as `store_client_ids_moved`, with the count; a later start finds nothing to move.
+
 Environment variables:
 
 | Variable | Values | Default | Meaning |

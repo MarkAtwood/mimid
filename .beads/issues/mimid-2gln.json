@@ -1,0 +1,12 @@
+{
+  "id": "mimid-2gln",
+  "title": "dokr: the follower probes its own hub for five rooms every 15 min and is refused",
+  "description": "Seen 2026-12-09 while watching dokr's mimid log: every 15 minutes, all day (20-25 lines an hour, back at least to 05:00 UTC), mimid_server::follower::notify logs WARN 'could not probe this room's hub; the next probe tries again' error='the room's hub refused or failed a request' for the same five rooms, all on mimi.reviewcommit.com itself: r/7khn3fh6snbnwfckoazbonb37m, r/fqhur3hwdtsimj7wabuiac26fa, r/soqg6udmmmakc6fusgwvvz4az4, r/vkh44pc6mirh6jp5oebhled3ym, r/yr52hfq4rjp3yfgfjzylqakhdm. follower_room has them with hub_domain mimi.reviewcommit.com, gone=0, gap_from 0 (7khn3f: first_seen 1796668046607, highest_fanout_seq 3). Find out what the hub answers the probe and why (room no longer on the hub? the follower probing its own domain over the peer path?), then either stop probing or mark the room gone. Not urgent: no user-visible effect found.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T16:45:23.274955782Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T16:45:23.274955782Z"
+}
