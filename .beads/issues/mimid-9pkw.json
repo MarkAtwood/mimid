@@ -1,0 +1,22 @@
+{
+  "id": "mimid-9pkw",
+  "title": "Operator commands inline: run the operator's commands from IRC (*mimid, QUOTE) and JMAP's system Chat",
+  "description": "Mark, 2026-12-10: operators should be able to do the op commands inline, e.g. in the IRC interface by sending quote verbs and messages to the *mimid service user, instead of only from a shell on the host.\n\nScope:\n- Which commands: the agent's users add/list/disable/remove/password (MU7), and the hub's admin commands the agent can reach over the hub's loopback admin API in the multi-user mode (peers and posture, close-room, rooms, users/tokens).\n- Two forms on IRC: messages to the mimid service nick (the existing service parser in mimid-agent-store service, shared with JMAP's system Chat per decision mimid-1wgh.220, which today has user commands like grant/revoke/link/verified), and raw verbs via QUOTE; consider IRC's own OPER for turning operator mode on for the connection.\n- Who is an operator: a flag on the users row (INVENTED), set by the CLI only; every operator command checks it at one place (AGENTS.md: one authorization point per boundary, with a test that a non-operator is refused). Whether operator mode also needs a fresh re-authentication (OPER with a password) is a decision to make.\n- Output: replies as service messages, secrets (a new app password) shown once to the operator only, never into a room; every operator action logged with who did it (no secrets).\n- The shell CLI stays; both call the same handlers.\nDepends on MU7 (enrolment commands) and the multi-user daemon (MU6). Goes into the operator guide (mimid-d1xb).",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T17:38:26.620558974Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T17:38:26.620558974Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-9pkw",
+      "depends_on_id": "mimid-vc8m.7",
+      "type": "blocks",
+      "created_at": "2026-12-10T17:38:28.137092707Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
