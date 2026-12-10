@@ -1,0 +1,12 @@
+{
+  "id": "mimid-ejry",
+  "title": "frontend_socket::the_self_room_appears_in_no_frame hung under heavy load",
+  "description": "2026-12-10, during MU6c's full check run at load average ~150 (two full workspace runs at once): the test hung and was killed; the frontend_socket binary (14 tests) passes alone. A hang (not a failure) under load suggests a wait on an event that never arrives when timing shifts. Find what it waits on.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "bug",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T22:28:07.278521722Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T22:28:07.278521722Z"
+}
