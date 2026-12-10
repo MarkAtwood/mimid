@@ -36,16 +36,16 @@ use crate::users::UserId;
 ///
 /// The identity comes from the `agent_state` row, which holds the user
 /// URI, the signature public key as hex and the MLS group ID of each
-/// room. An empty array where that row is not there yet. The database
-/// must serve one user (bead mimid-vc8m.3; naming one of several is bead
-/// mimid-vc8m.7's).
+/// room. An empty array where that row is not there yet. `user` is the
+/// `users.name` whose groups to describe; `None` for the database's one
+/// user, refused when it has several (docs/design/multi-user-agent.md §5).
 ///
 /// # Errors
 ///
 /// [`AgentError`] if the database cannot be read or the identity it
 /// names cannot be loaded.
-pub fn describe_groups(path: &Path) -> Result<Value, AgentError> {
-    let state = read_state(path)?;
+pub fn describe_groups(path: &Path, user: Option<&str>) -> Result<Value, AgentError> {
+    let state = read_state(path, user)?;
     let Some((user, user_uri, signature_public_key, group_rooms)) = state else {
         return Ok(json!([]));
     };
@@ -112,7 +112,7 @@ type Named = (UserId, String, String, Vec<(String, String)>);
 
 /// The user, the signature public key and the group IDs the one
 /// `agent_state` row holds.
-fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
+fn read_state(path: &Path, named: Option<&str>) -> Result<Option<Named>, AgentError> {
     let state = |detail: String| AgentError::State {
         path: path.to_owned(),
         detail,
@@ -129,20 +129,34 @@ fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
     connection
         .pragma_update(None, "query_only", true)
         .map_err(|error| state(format!("query_only could not be set: {error}")))?;
-    let rows: Vec<(i64, String)> = connection
-        .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
-        .and_then(|mut select| {
-            select
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
-        })
-        .map_err(|error| state(format!("the agent_state row could not be read: {error}")))?;
+    let rows: Vec<(i64, String)> = match named {
+        Some(name) => connection
+            .prepare(
+                "SELECT agent_state.user_id, agent_state.record FROM agent_state
+                 JOIN users ON users.id = agent_state.user_id WHERE users.name = ?1",
+            )
+            .and_then(|mut select| {
+                select
+                    .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            }),
+        None => connection
+            .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
+            .and_then(|mut select| {
+                select
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            }),
+    }
+    .map_err(|error| state(format!("the agent_state row could not be read: {error}")))?;
     let (user, record) = match rows.as_slice() {
         [] => return Ok(None),
         [(user, record)] => (UserId::new(*user), record),
         _ => {
             return Err(state(
-                "the database holds more than one user's agent_state row".to_owned(),
+                "the database holds more than one user's agent_state row: name one with \
+                 --user <name>"
+                    .to_owned(),
             ));
         }
     };

@@ -5,6 +5,24 @@
 //! messages at their time (docs/design/agent-frontends.md §7.20 to §7.23).
 //! The loops are mimid-agent-store's [`Runner`], which embedders run too;
 //! the daemon adds its did:webvh log watch before each sync.
+//!
+//! A daemon runs one user or several (docs/design/multi-user-agent.md §5;
+//! bead mimid-vc8m.6): the one its configuration names, or, with no user
+//! in it ([`Config::serves_table`]), every enabled user of the database's
+//! `users` table. Each user has its own agent, store, live-stream
+//! connection and loops, under the one state-directory lock; the listeners
+//! are shared, and a login binds each connection to its user's one store.
+//!
+//! # Limitations
+//!
+//! - The users are read at start: a user enrolled, disabled or removed
+//!   while the daemon runs takes effect at the next start.
+//! - A provider that names another user for one user's live-stream token
+//!   stops the whole daemon, as it did with one user: the token in the
+//!   table is wrong and the operator must see it.
+//! - The users' writes to the one database file wait for one another in
+//!   SQLite's busy handler (a write-ahead log, a busy timeout on every
+//!   connection); a fair queue in front of the file is bead mimid-vc8m.9.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -12,11 +30,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mimid_agent_core::{Agent, AgentConfig, AgentError};
+use mimid_agent_core::{Agent, AgentConfig, AgentError, Tenant};
 use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
 use mimid_agent_jmap::{AgentChat, BlobStore, Options};
 use mimid_agent_store::Store;
-use mimid_agent_store::credentials::Credentials;
+use mimid_agent_store::credentials::{Credentials, Logins};
 use mimid_agent_store::push::PushSubscriptions;
 use mimid_agent_store::runner::{
     AfterSync, BeforeSync, Runner, RunnerHooks, RunnerOptions, top_up_key_packages,
@@ -28,7 +46,8 @@ use tokio::sync::{Semaphore, broadcast, watch};
 use crate::config::{Config, ConfigError};
 use crate::didwebvh::LogWatch;
 use crate::http::{
-    self, CHANGE_BUFFER, Endpoint, Jmap, MAX_CONCURRENT_REQUESTS, MAX_CONCURRENT_UPLOAD, stopped,
+    self, CHANGE_BUFFER, Endpoint, Jmap, Listener, MAX_CONCURRENT_REQUESTS, MAX_CONCURRENT_UPLOAD,
+    stopped,
 };
 use crate::token::{LocalToken, TokenError};
 use mimid_agent_store::links::AttachmentLinks;
@@ -64,29 +83,45 @@ pub struct Daemon {
     /// the two ways to ask for it, and a daemon with `[jmap]` only has
     /// no REHASH, so it is built whether or not `[irc]` is on.
     reload: Option<Arc<crate::reload::Reloader>>,
-    /// The plaintext store the front ends share; its sync is the loop's.
-    store: Arc<Store>,
-    /// The credentials every front end checks logins against.
-    credentials: Arc<Credentials>,
+    /// Every user the daemon runs, in the order of the `users` table (one
+    /// for a configuration that names its user).
+    users: Vec<User>,
+    /// The credential checks of the database, across users.
+    logins: Arc<Logins>,
     stop: watch::Sender<bool>,
     sync_interval: Duration,
-    /// The live stream's wake-up: it wakes the sync loop.
-    stream_wake: Arc<tokio::sync::Notify>,
     key_packages: u32,
-    user_uri: String,
     server_url: String,
-    /// The watch of `[did_webvh].log_file`, when set.
+    /// The watch of `[did_webvh].log_file`, when set: one user's, so only
+    /// with a configuration that names its user.
     log_watch: Option<LogWatch>,
-    /// The Web Push subscriptions the pushing front ends share, with
-    /// `[jmap] webpush` or `[irc] webpush`.
+}
+
+/// One user the daemon runs: the user's one store, which every
+/// connection of the user is served by, and what is the user's beside it.
+struct User {
+    /// The plaintext store the front ends share for this user; its sync
+    /// is the user's loop's.
+    store: Arc<Store>,
+    /// The user's credentials (the listing, adding and revoking).
+    credentials: Arc<Credentials>,
+    /// The live stream's wake-up: it wakes the user's sync loop.
+    stream_wake: Arc<tokio::sync::Notify>,
+    /// The user's Web Push subscriptions, with `[jmap] webpush` or
+    /// `[irc] webpush`.
     pushes: Option<Arc<PushSubscriptions>>,
+    /// The user's JMAP Chat front end, with JMAP on.
+    chat: Option<Arc<AgentChat>>,
+    /// Ticks whenever the user's JMAP states may have moved: one channel
+    /// for both HTTP listeners, so the states are recomputed once.
+    changes: broadcast::Sender<()>,
 }
 
 /// The HTTP endpoint: its listener and what its routes share.
 struct Http {
     listener: TcpListener,
     local_addr: SocketAddr,
-    endpoint: Arc<Endpoint>,
+    endpoint: Arc<Listener>,
 }
 
 /// The HTTPS endpoint: the bound socket, the certificate every TLS
@@ -96,7 +131,7 @@ struct Https {
     listener: TcpListener,
     local_addr: SocketAddr,
     config: Arc<rustls::ServerConfig>,
-    endpoint: Arc<Endpoint>,
+    endpoint: Arc<Listener>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -104,7 +139,14 @@ impl std::fmt::Debug for Daemon {
         f.debug_struct("Daemon")
             .field("local_addr", &self.local_addr())
             .field("irc_addr", &self.irc_addr())
-            .field("user_uri", &self.user_uri)
+            .field(
+                "users",
+                &self
+                    .users
+                    .iter()
+                    .map(|user| user.store.user())
+                    .collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -182,6 +224,17 @@ pub enum StartError {
     /// The front-end socket could not be set up (`[frontend]`).
     #[error("the front-end socket")]
     FrontendSocket(#[from] crate::frontend_socket::SocketError),
+    /// With no user in the configuration, the database has no enabled
+    /// user to run (docs/design/multi-user-agent.md §5).
+    #[error(
+        "{}: no enabled user to run; the configuration names no user_uri, so the users \
+         are the rows of the database's users table, and there are none enabled",
+        path.display()
+    )]
+    NoUsers {
+        /// The database.
+        path: PathBuf,
+    },
 }
 
 impl Daemon {
@@ -204,26 +257,69 @@ impl Daemon {
     /// See [`StartError`].
     pub async fn start(config: &Config) -> Result<Self, StartError> {
         config.check()?;
-        let server_token = read_server_token(&config.token_file)?;
         let token = LocalToken::load_or_create(&config.state_dir)?;
-        let x509 = config
-            .x509
-            .to_trust_store()
-            .map_err(|e| AgentError::Invalid(format!("[x509]: {e}")))?;
-        let mut agent = Agent::open(agent_config(config, server_token)?).await?;
-        // Before any KeyPackage is published, so that every one lists x509
-        // (bead mimid-7yn7.4.1.3).
-        if let Some(trust) = x509 {
-            tracing::info!(
-                name: "agent_x509_anchors",
-                anchors = trust.anchor_count(),
-                intermediates = trust.intermediate_count(),
-                "x509 credentials are checked against the configured anchors"
-            );
-            agent.support_x509(trust);
+        let database = config.state_dir.join(mimid_agent_core::DATABASE_FILE);
+        // docs/design/multi-user-agent.md §5: the one user the
+        // configuration names, made or reused as before, or every enabled
+        // user of the table, each opened under the one lock of the state
+        // directory.
+        let agents = if config.serves_table() {
+            let lock = Arc::new(mimid_agent_core::StateLock::take_dir(
+                &config.state_dir,
+                config.world_access(),
+            )?);
+            let users = mimid_agent_core::users::enabled_at(&database)?;
+            if users.is_empty() {
+                return Err(StartError::NoUsers { path: database });
+            }
+            let mut agents = Vec::with_capacity(users.len());
+            for user in users {
+                let agent_config = agent_config(
+                    config,
+                    user.user_uri().to_owned(),
+                    user.live_token().to_owned(),
+                )?;
+                agents.push(
+                    Agent::open_for_held(agent_config, user.tenant(), Arc::clone(&lock)).await?,
+                );
+            }
+            agents
+        } else {
+            let server_token = read_server_token(&config.token_file)?;
+            vec![Agent::open(agent_config(config, config.user_uri.clone(), server_token)?).await?]
+        };
+        let mut x509_logged = false;
+        let mut opened = Vec::with_capacity(agents.len());
+        for mut agent in agents {
+            // Before any KeyPackage is published, so that every one lists
+            // x509 (bead mimid-7yn7.4.1.3).
+            if let Some(trust) = config
+                .x509
+                .to_trust_store()
+                .map_err(|e| AgentError::Invalid(format!("[x509]: {e}")))?
+            {
+                if !x509_logged {
+                    tracing::info!(
+                        name: "agent_x509_anchors",
+                        anchors = trust.anchor_count(),
+                        intermediates = trust.intermediate_count(),
+                        "x509 credentials are checked against the configured anchors"
+                    );
+                    x509_logged = true;
+                }
+                agent.support_x509(trust);
+            }
+            // docs/design/self-room.md; decisions mimid-1wgh.237, mimid-1wgh.245.
+            agent.set_self_room_enabled(config.self_room.enabled);
+            agent.set_franking(config.franking.settings(), &config.unfranked_from);
+            // Started from the saved hello with the provider out of reach
+            // (bead mimid-7n7n.18), there is nothing to top up against; the
+            // sync loop tops up once it reaches the provider.
+            if agent.provider_reached() {
+                top_up_key_packages(&mut agent, config.key_packages).await;
+            }
+            opened.push(agent);
         }
-        // docs/design/self-room.md; decisions mimid-1wgh.237, mimid-1wgh.245.
-        agent.set_self_room_enabled(config.self_room.enabled);
         // docs/design/peer-posture.md §7; decision mimid-1wgh.371.
         if !config.unfranked_from.is_empty() {
             tracing::warn!(
@@ -234,24 +330,12 @@ impl Daemon {
                  each listed domain, for one release; set that instead"
             );
         }
-        agent.set_franking(config.franking.settings(), &config.unfranked_from);
-        // Started from the saved hello with the provider out of reach
-        // (bead mimid-7n7n.18), there is nothing to top up against; the
-        // sync loop tops up once it reaches the provider.
-        if agent.provider_reached() {
-            top_up_key_packages(&mut agent, config.key_packages).await;
-        }
-        // docs/design/frontend-auth.md §3: the one credential check of
-        // every front end; the agent token is one credential (§3.4).
-        // The agent's one user (bead mimid-vc8m.3: N = 1 until bead
-        // mimid-vc8m.6), whose rows every table below is opened for.
-        let tenant = agent.tenant().clone();
-        let credentials = Arc::new(Credentials::open(
-            &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
-            &tenant,
-        )?);
+        // docs/design/frontend-auth.md §3, multi-user-agent.md §4: the one
+        // credential check of every front end, across users, and each
+        // user's own credentials over it.
+        let logins = Arc::new(Logins::open(&database)?);
         // The operator's, no user's (docs/design/multi-user-agent.md §4).
-        credentials.logins().set_operator_token(token.as_bytes())?;
+        logins.set_operator_token(token.as_bytes())?;
         // docs/design/frontend-auth.md §5; decision A6 is checked here
         // for the tailscale source.
         let tls = match &config.tls {
@@ -260,7 +344,6 @@ impl Daemon {
             )),
             None => None,
         };
-        let stream_wake = agent.stream_wake();
         let listener = match config.listen {
             Some(addr) => {
                 let bind = |source| StartError::Bind { addr, source };
@@ -282,66 +365,94 @@ impl Daemon {
             }
             None => None,
         };
-        // The store first, the front ends over it (docs/design/
-        // agent-frontends.md §3 step 6): the decrypted records, kept across
-        // restarts (bead mimid-1wgh.13.12), with the attachments (bead
-        // mimid-1wgh.14).
-        let blobs =
-            BlobStore::open_with_access(config.state_dir.join(BLOBS_DIR), config.world_access())?
-                .with_quota(config.blob_quota());
-        let store = Store::new(agent, config.invites.into()).with_blobs(blobs);
-        // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
-        store.set_share_reads(config.self_room.share_reads);
-        // The records in the agent's own database, so a sync's records and
-        // its acknowledgement commit together (bead mimid-1vul.10).
-        store.open_database()?;
-        let store = Arc::new(store);
-        // One subscription store for every front end that pushes: the
-        // rows are keyed by front end and the VAPID key is the agent's,
-        // so IRC's soju.im/webpush and JMAP's chatPush share it (bead
-        // mimid-1wgh.99).
-        let pushes = if config.jmap.webpush || config.irc.as_ref().is_some_and(|irc| irc.webpush) {
-            Some(Arc::new(PushSubscriptions::open(
-                &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
-                &tenant,
-            )?))
-        } else {
-            None
+        // docs/design/agent-frontends.md §7.30: links any front end can
+        // hand its client. A client off this machine reaches only the TLS
+        // listener, so with one the links are its https URLs; a loopback
+        // link would be useless to the remote clients that TLS is there
+        // for.
+        let link_base = match (&tls_listener, &listener) {
+            (Some((_, tls_addr)), Some(_)) => {
+                Some(https_endpoint(config.tls.as_ref(), *tls_addr).0)
+            }
+            (None, Some((_, local_addr))) => Some(format!("http://{local_addr}")),
+            _ => None,
         };
+        let pushing = config.jmap.webpush || config.irc.as_ref().is_some_and(|irc| irc.webpush);
+        let mut users = Vec::with_capacity(opened.len());
+        for agent in opened {
+            let tenant: Tenant = agent.tenant().clone();
+            let user_uri = agent.user().to_owned();
+            let stream_wake = agent.stream_wake();
+            // The store first, the front ends over it (docs/design/
+            // agent-frontends.md §3 step 6): the decrypted records, kept
+            // across restarts (bead mimid-1wgh.13.12), with the
+            // attachments (bead mimid-1wgh.14), in the one blob directory
+            // every user shares (docs/design/multi-user-agent.md §2.3).
+            let blobs = BlobStore::open_with_access(
+                config.state_dir.join(BLOBS_DIR),
+                config.world_access(),
+            )?
+            .with_quota(config.blob_quota());
+            let store = Store::new(agent, config.invites.into()).with_blobs(blobs);
+            // docs/design/self-room.md §7.2; decision mimid-1wgh.226.
+            store.set_share_reads(config.self_room.share_reads);
+            // The records in the agent's own database, so a sync's records
+            // and its acknowledgement commit together (bead mimid-1vul.10).
+            store.open_database()?;
+            if let Some(base) = &link_base {
+                store.set_attachment_links(AttachmentLinks::new(token.link_key(), base.clone()));
+            }
+            let store = Arc::new(store);
+            let credentials = Arc::new(logins.credentials(&tenant)?);
+            // One subscription store per user for every front end that
+            // pushes: the rows are keyed by front end, so IRC's
+            // soju.im/webpush and JMAP's chatPush share it (bead
+            // mimid-1wgh.99).
+            let pushes = if pushing {
+                Some(Arc::new(PushSubscriptions::open(&database, &tenant)?))
+            } else {
+                None
+            };
+            // One AgentChat over the user's store for both endpoints: the
+            // plain one and, with `[jmap] listen_tls`, the TLS one. Each
+            // gets its own Session and dispatcher, because their URLs
+            // differ, but the account, its states and its push store are
+            // one (bead mimid-e13m.6).
+            let chat = if config.jmap.enabled && listener.is_some() {
+                // `[jmap] vtc`: off by default, because this capability
+                // hands out key material (decision mimid-1wgh.119). Off,
+                // the VTC methods are not registered at all and the
+                // Session does not name the capability.
+                let mut options = Options::default();
+                if config.jmap.vtc {
+                    options.vtc = mimid_agent_jmap::VtcOptions::enabled();
+                }
+                // The system Chat's `passwords` and `password revoke` act
+                // on the user's own credentials (bead mimid-7n7n.31).
+                let mut chat =
+                    AgentChat::over(Arc::clone(&store), http::account_id(&user_uri), options)?
+                        .with_credentials(Arc::clone(&credentials));
+                if let Some(pushes) = &pushes {
+                    chat = chat.enable_push(Arc::clone(pushes));
+                }
+                Some(Arc::new(chat))
+            } else {
+                None
+            };
+            users.push(User {
+                store,
+                credentials,
+                stream_wake,
+                pushes,
+                chat,
+                changes: broadcast::channel(CHANGE_BUFFER).0,
+            });
+        }
+        let stores: Arc<Vec<Arc<Store>>> =
+            Arc::new(users.iter().map(|user| Arc::clone(&user.store)).collect());
         let (stop, stop_receiver) = watch::channel(false);
-        // One AgentChat over the store for both endpoints: the plain one
-        // and, with `[jmap] listen_tls`, the TLS one. Each gets its own
-        // Session and dispatcher, because their URLs differ, but the
-        // account, its states and its push store are one (bead
-        // mimid-e13m.6).
-        let account = http::account_id(&config.user_uri);
-        let chat = if config.jmap.enabled && listener.is_some() {
-            // `[jmap] vtc`: off by default, because this capability hands
-            // out key material (decision mimid-1wgh.119). Off, the VTC
-            // methods are not registered at all and the Session does not
-            // name the capability.
-            let mut options = Options::default();
-            if config.jmap.vtc {
-                options.vtc = mimid_agent_jmap::VtcOptions::enabled();
-            }
-            // The system Chat's `passwords` and `password revoke` act on
-            // the table every front end checks (bead mimid-7n7n.31).
-            let mut chat = AgentChat::over(Arc::clone(&store), account.clone(), options)?
-                .with_credentials(Arc::clone(&credentials));
-            // One subscription store for every front end that pushes: the
-            // rows are keyed by front end, and the VAPID key is the
-            // agent's (bead mimid-1wgh.99).
-            if let Some(pushes) = &pushes {
-                chat = chat.enable_push(Arc::clone(pushes));
-            }
-            Some(Arc::new(chat))
-        } else {
-            None
-        };
-        // What the endpoints share: one change channel, so the states are
-        // recomputed once for both, and the request and upload limits are
-        // the agent's rather than each listener's.
-        let (changes, _) = broadcast::channel(CHANGE_BUFFER);
+        // What the endpoints share: the request and upload limits are the
+        // agent's rather than each listener's or each user's.
         let in_flight = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
         let uploads = Arc::new(Semaphore::new(MAX_CONCURRENT_UPLOAD));
         // docs/design/frontend-auth.md §6.6: with `source = "local-ca"`
@@ -364,11 +475,15 @@ impl Daemon {
         };
         // What every front-end transport shares: one connection limit
         // and one set of instance names (decision mimid-1wgh.334 item 4).
+        // The front-end protocol serves an agent of one user; with
+        // several it answers every hello with a refusal (docs/design/
+        // multi-user-agent.md §5; bead mimid-g7qi).
         let frontend = config.frontend.serves().then(|| {
             crate::frontend_socket::Shared::new(
-                Arc::clone(&store),
-                Arc::clone(&credentials),
+                Arc::clone(&users[0].store),
+                Arc::clone(&users[0].credentials),
                 tailnet.clone(),
+                users.len(),
             )
         });
         // `[frontend] websocket`: /mimid/frontend on its own TLS
@@ -389,89 +504,82 @@ impl Daemon {
                     stop_receiver.clone(),
                 )
             });
-            let jmap = match &chat {
-                Some(chat) => {
-                    let push = chat.push_store().is_some();
-                    let (session, _) = http::session(
-                        base,
-                        &config.user_uri,
-                        &account,
-                        Some(chat.vtc_options()),
-                        push,
-                    )?;
-                    Some(Jmap {
-                        dispatcher: http::dispatcher(chat, &credentials, &account),
-                        chat: Arc::clone(chat),
-                        session,
-                        capabilities: http::allowed_capabilities(chat.vtc_options().enabled, push),
-                    })
-                }
-                None => None,
-            };
-            Ok::<_, StartError>(Arc::new(Endpoint {
-                credentials: Arc::clone(&credentials),
-                store: Arc::clone(&store),
-                jmap,
-                in_flight: Arc::clone(&in_flight),
-                uploads: Arc::clone(&uploads),
-                changes: changes.clone(),
-                // The store's own: its write methods wake the loop too.
-                sync_now: Arc::clone(store.sync_wanted()),
-                stop: stop_receiver.clone(),
-                allowed_origins: config.allowed_origins.clone(),
-                local_ca: ca_page.clone(),
-                port,
-                names,
-                frontend,
-            }))
-        };
-        let http = match &listener {
-            Some((_, local_addr)) => {
-                // docs/design/agent-frontends.md §7.30: links any front
-                // end can hand its client. A client off this machine
-                // reaches only the TLS listener, so with one the links are
-                // its https URLs; a loopback link would be useless to the
-                // remote clients that TLS is there for.
-                let link_base = match &tls_listener {
-                    Some((_, tls_addr)) => https_endpoint(config.tls.as_ref(), *tls_addr).0,
-                    None => format!("http://{local_addr}"),
+            let mut endpoints = Vec::with_capacity(users.len());
+            for user in &users {
+                let jmap = match &user.chat {
+                    Some(chat) => {
+                        let push = chat.push_store().is_some();
+                        let account = chat.account_id().clone();
+                        let (session, _) = http::session(
+                            base,
+                            user.store.user(),
+                            &account,
+                            Some(chat.vtc_options()),
+                            push,
+                        )?;
+                        Some(Jmap {
+                            dispatcher: http::dispatcher(chat, &user.credentials, &account),
+                            chat: Arc::clone(chat),
+                            session,
+                            capabilities: http::allowed_capabilities(
+                                chat.vtc_options().enabled,
+                                push,
+                            ),
+                        })
+                    }
+                    None => None,
                 };
-                store.set_attachment_links(AttachmentLinks::new(token.link_key(), link_base));
-                let endpoint = endpoint_for(
+                endpoints.push(Arc::new(Endpoint {
+                    credentials: Arc::clone(&user.credentials),
+                    store: Arc::clone(&user.store),
+                    stores: Arc::clone(&stores),
+                    jmap,
+                    in_flight: Arc::clone(&in_flight),
+                    uploads: Arc::clone(&uploads),
+                    changes: user.changes.clone(),
+                    // The store's own: its write methods wake the loop too.
+                    sync_now: Arc::clone(user.store.sync_wanted()),
+                    stop: stop_receiver.clone(),
+                    allowed_origins: config.allowed_origins.clone(),
+                    local_ca: ca_page.clone(),
+                    port,
+                    names: names.clone(),
+                    frontend: frontend.clone(),
+                }));
+            }
+            // At least one user: start refuses none.
+            Listener::new(Arc::clone(&logins), endpoints)
+                .map(Arc::new)
+                .ok_or_else(|| StartError::NoUsers {
+                    path: database.clone(),
+                })
+        };
+        let http = match listener {
+            Some((listener, local_addr)) => Some(Http {
+                endpoint: endpoint_for(
                     &format!("http://{local_addr}"),
                     local_addr.port(),
                     Vec::new(),
                     false,
-                )?;
-                Some(endpoint)
-            }
+                )?,
+                listener,
+                local_addr,
+            }),
             // Config::check refuses JMAP on without listen.
             None => None,
         };
-        let https = match &tls_listener {
-            Some((_, local_addr)) => {
-                let (base, names) = https_endpoint(config.tls.as_ref(), *local_addr);
-                Some(endpoint_for(&base, local_addr.port(), names, true)?)
-            }
-            None => None,
-        };
-        let http = match (listener, http) {
-            (Some((listener, local_addr)), Some(endpoint)) => Some(Http {
-                listener,
-                local_addr,
-                endpoint,
-            }),
-            _ => None,
-        };
         // Config::check refuses [jmap] listen_tls without [tls], so the
         // certificate is here whenever the listener is.
-        let https = match (tls_listener, https, &tls) {
-            (Some((listener, local_addr)), Some(endpoint), Some(tls)) => Some(Https {
-                listener,
-                local_addr,
-                config: tls.server_config(),
-                endpoint,
-            }),
+        let https = match (tls_listener, &tls) {
+            (Some((listener, local_addr)), Some(tls)) => {
+                let (base, names) = https_endpoint(config.tls.as_ref(), local_addr);
+                Some(Https {
+                    endpoint: endpoint_for(&base, local_addr.port(), names, true)?,
+                    listener,
+                    local_addr,
+                    config: tls.server_config(),
+                })
+            }
             _ => None,
         };
         // docs/design/frontend-auth.md §6.6, decision mimid-1wgh.127: a
@@ -503,7 +611,7 @@ impl Daemon {
             Arc::new(crate::reload::Reloader::new(
                 path.to_owned(),
                 config,
-                Arc::clone(&store),
+                stores.to_vec(),
                 tls.clone(),
             ))
         });
@@ -511,16 +619,20 @@ impl Daemon {
             Some(setting) => {
                 // docs/design/frontend-auth.md §4.1: the IRC client's PASS
                 // is any credential; the one check at the IRC boundary
-                // (AGENTS.md).
+                // (AGENTS.md). docs/design/multi-user-agent.md §5: a
+                // login binds the connection to its user's store.
                 let mut options = IrcOptions::new(setting.listen, setting.server_name.clone());
                 options.listen_tls = setting.listen_tls;
                 if let Some(addr) = setting.listen_tls {
                     crate::tls::warn_if_public("irc", addr);
                 }
-                let irc = IrcFrontEnd::bind(
-                    Arc::clone(&store),
+                let irc = IrcFrontEnd::bind_users(
+                    users
+                        .iter()
+                        .map(|user| (Arc::clone(&user.store), Arc::clone(&user.credentials)))
+                        .collect(),
                     options,
-                    Arc::clone(&credentials),
+                    Arc::clone(&logins),
                     tls.as_ref().map(|t| t.server_config()),
                 )
                 .await?;
@@ -541,11 +653,14 @@ impl Daemon {
                     irc.enable_rehash(Arc::clone(reload) as Arc<dyn mimid_agent_irc::Reload>);
                 }
                 // client-survey.md §10 S4: push on by default, with its own
-                // switch; the subscriptions in the agent's database.
-                if setting.webpush
-                    && let Some(subscriptions) = &pushes
-                {
-                    irc.enable_web_push(Arc::clone(subscriptions))?;
+                // switch; each user's subscriptions in the agent's
+                // database, the VAPID key the process's.
+                if setting.webpush {
+                    for user in &users {
+                        if let Some(subscriptions) = &user.pushes {
+                            irc.enable_web_push(Arc::clone(subscriptions))?;
+                        }
+                    }
                 }
                 Some(irc)
             }
@@ -589,7 +704,7 @@ impl Daemon {
             _ => None,
         };
         // docs/design/agent-frontend-protocol.md §4; beads mimid-wmdj.1.3,
-        // mimid-wmdj.1.10. Last, after Agent::open took the state lock (so
+        // mimid-wmdj.1.10. Last, after the agents took the state lock (so
         // the default path is this daemon's to replace) and after every
         // other listener, so a start that fails leaves no socket behind.
         let frontend_socket = match &frontend {
@@ -612,22 +727,20 @@ impl Daemon {
             ca_bootstrap,
             tls,
             reload,
-            store,
-            credentials,
+            users,
+            logins,
             stop,
             sync_interval: config.sync_interval(),
-            stream_wake,
             key_packages: config.key_packages,
-            user_uri: config.user_uri.clone(),
             server_url: config.server_url.clone(),
             // Bead mimid-1wgh.4.81.28: Agent::open has read the file; a
-            // change from now on is taken while running.
+            // change from now on is taken while running. Config::check
+            // refuses the file without a configured user.
             log_watch: config
                 .did_webvh
                 .log_file
                 .clone()
                 .map(|log| LogWatch::new(log, config.did_webvh.witness_file.clone())),
-            pushes,
         })
     }
 
@@ -641,7 +754,7 @@ impl Daemon {
     /// handler directly; `None` without `listen`.
     #[cfg(test)]
     pub(crate) fn endpoint(&self) -> Option<&Arc<Endpoint>> {
-        self.http.as_ref().map(|http| &http.endpoint)
+        self.http.as_ref().and_then(|http| http.endpoint.first())
     }
 
     /// The address the HTTPS endpoint listens on; `None` without
@@ -700,17 +813,38 @@ impl Daemon {
             .map(crate::frontend_socket::FrontendWebSocket::local_addr)
     }
 
-    /// The plaintext store the front ends share. Its sync is the daemon's
-    /// sync loop's: nothing else may call [`Store::sync`] while the daemon
+    /// The plaintext store of the daemon's first user (its only one, with
+    /// a configuration that names its user). Its sync is the daemon's sync
+    /// loop's: nothing else may call [`Store::sync`] while the daemon
     /// serves.
     pub fn store(&self) -> &Arc<Store> {
-        &self.store
+        &self.users[0].store
     }
 
-    /// The credentials every front end checks logins against, with the
-    /// outstanding WebSocket tickets (a test moves their clock).
+    /// Every user's store, in the order of the `users` table: each user's
+    /// one store, which every connection of that user is served by.
+    pub fn stores(&self) -> impl Iterator<Item = &Arc<Store>> {
+        self.users.iter().map(|user| &user.store)
+    }
+
+    /// The store of the user whose URI is `user_uri`, if the daemon runs
+    /// that user.
+    #[must_use]
+    pub fn store_of(&self, user_uri: &str) -> Option<&Arc<Store>> {
+        self.stores().find(|store| store.user() == user_uri)
+    }
+
+    /// The first user's credentials (see [`Daemon::store`]), over the
+    /// checks every front end makes, with the outstanding WebSocket
+    /// tickets (a test moves their clock).
     pub fn credentials(&self) -> &Arc<Credentials> {
-        &self.credentials
+        &self.users[0].credentials
+    }
+
+    /// The credential checks of the database, across users.
+    #[must_use]
+    pub fn logins(&self) -> &Arc<Logins> {
+        &self.logins
     }
 
     /// The configuration reload, for a caller that asks for one on a
@@ -727,15 +861,16 @@ impl Daemon {
             .map(|reload| Arc::clone(reload) as Arc<dyn mimid_agent_irc::Reload>)
     }
 
-    /// The Web Push subscriptions its pushing front ends share; `None`
-    /// with neither `[jmap] webpush` nor `[irc] webpush`.
+    /// The Web Push subscriptions of the first user (see
+    /// [`Daemon::store`]), which its pushing front ends share; `None` with
+    /// neither `[jmap] webpush` nor `[irc] webpush`.
     ///
     /// The handle, so a caller can follow
     /// [`PushSubscriptions::changed`]: a subscription a push service
     /// says is gone is dropped through this one.
     #[must_use]
     pub fn push_subscriptions(&self) -> Option<&Arc<PushSubscriptions>> {
-        self.pushes.as_ref()
+        self.users[0].pushes.as_ref()
     }
 
     /// Serves the front ends and runs the sync loop until `shutdown`
@@ -763,7 +898,8 @@ impl Daemon {
         let jmap = self
             .http
             .as_ref()
-            .is_some_and(|http| http.endpoint.jmap.is_some());
+            .and_then(|http| http.endpoint.first())
+            .is_some_and(|endpoint| endpoint.jmap.is_some());
         tracing::info!(
             name: "agent_listening",
             listen = %self.local_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
@@ -781,7 +917,8 @@ impl Daemon {
             frontend_listen_tls = %self.frontend_tls_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_websocket = %self.frontend_websocket_addr().map_or_else(|| "none".to_owned(), |a| a.to_string()),
             frontend_websocket_jmap = self.https.as_ref().is_some_and(|https| https.endpoint.frontend.is_some()),
-            user = %self.user_uri,
+            users = self.users.len(),
+            user = %self.users[0].store.user(),
             server_url = %self.server_url,
             "mimid-agent listening"
         );
@@ -802,63 +939,62 @@ impl Daemon {
         // sync loop, before which LogWatch compares the files (bead
         // mimid-67e0.1).
         let mut log_watch = self.log_watch;
+        let first_store = Arc::clone(&self.users[0].store);
         let log_events = log_watch.as_mut().and_then(LogWatch::events).map(|events| {
-            tokio::spawn(events.run(Arc::clone(self.store.sync_wanted()), stop.subscribe()))
+            tokio::spawn(events.run(Arc::clone(first_store.sync_wanted()), stop.subscribe()))
         });
-        // The sync and expiry loops, and the live stream's wake-ups
-        // (each Deliver, Position or Changed, and each reconnection delay
-        // while the stream is down, wakes the sync loop, which alone
-        // receives: Store::sync).
-        let runner = Runner::start(
-            &self.store,
-            RunnerOptions::new(self.sync_interval, self.key_packages)
-                .with_stream_wake(Some(Arc::clone(&self.stream_wake))),
-            &stop.subscribe(),
-            {
-                let hooks = RunnerHooks::new().after(Box::new(StopOnWrongUser {
-                    stop: stop.clone(),
-                    error: Arc::clone(&wrong_user),
-                }) as Box<dyn AfterSync>);
-                match log_watch {
-                    Some(watch) => hooks.before(Box::new(watch) as Box<dyn BeforeSync>),
-                    None => hooks,
-                }
-            },
-        );
+        // Per user (docs/design/multi-user-agent.md §5): the sync and
+        // expiry loops, and the live stream's wake-ups (each Deliver,
+        // Position or Changed, and each reconnection delay while the
+        // stream is down, wakes the user's sync loop, which alone
+        // receives: Store::sync). The log watch is the one user's, only
+        // with a configuration that names its user.
+        let mut runners = Vec::with_capacity(self.users.len());
+        for user in &self.users {
+            let hooks = RunnerHooks::new().after(Box::new(StopOnWrongUser {
+                stop: stop.clone(),
+                error: Arc::clone(&wrong_user),
+            }) as Box<dyn AfterSync>);
+            let hooks = match log_watch.take() {
+                Some(watch) => hooks.before(Box::new(watch) as Box<dyn BeforeSync>),
+                None => hooks,
+            };
+            runners.push(Runner::start(
+                &user.store,
+                RunnerOptions::new(self.sync_interval, self.key_packages)
+                    .with_stream_wake(Some(Arc::clone(&user.stream_wake))),
+                &stop.subscribe(),
+                hooks,
+            ));
+        }
         let reload = self
             .tls
             .as_ref()
             .map(|tls| tokio::spawn(Arc::clone(tls).reload_loop(stop.subscribe())));
         let recheck = tokio::spawn(recheck_credentials(
-            Arc::clone(&self.credentials),
+            Arc::clone(&self.logins),
             stop.subscribe(),
         ));
-        // Only the local EventSource streams, which are JMAP's, read the
-        // ticks.
-        let feed = self
-            .http
-            .as_ref()
-            .filter(|http| http.endpoint.jmap.is_some())
-            .map(|http| {
-                tokio::spawn(forward_feed(
-                    Arc::clone(&self.store),
-                    Arc::clone(&http.endpoint),
-                ))
-            });
-        // chatPush delivery, when the endpoint has a subscription store
-        // (bead mimid-1wgh.99). It follows the same change feed the
-        // EventSource does, and ends with `stop`.
-        let pushing = self
-            .http
-            .as_ref()
-            .and_then(|http| http.endpoint.jmap.as_ref())
-            .filter(|jmap| jmap.chat.push_store().is_some())
-            .map(|jmap| {
-                tokio::spawn(mimid_agent_jmap::push::deliver(
-                    Arc::clone(&jmap.chat),
+        // Per user. Only the local EventSource streams, which are JMAP's,
+        // read the ticks; chatPush delivery, when the user's chat has a
+        // subscription store (bead mimid-1wgh.99), follows the same change
+        // feed the EventSource does, and ends with `stop`.
+        let mut feeds = Vec::new();
+        let mut pushing = Vec::new();
+        for user in &self.users {
+            let Some(chat) = &user.chat else { continue };
+            feeds.push(tokio::spawn(forward_feed(
+                Arc::clone(&user.store),
+                user.changes.clone(),
+                stop.subscribe(),
+            )));
+            if chat.push_store().is_some() {
+                pushing.push(tokio::spawn(mimid_agent_jmap::push::deliver(
+                    Arc::clone(chat),
                     stop.subscribe(),
-                ))
-            });
+                )));
+            }
+        }
         let irc = self
             .irc
             .map(|irc| tokio::spawn(irc.serve(stop.subscribe())));
@@ -922,7 +1058,9 @@ impl Daemon {
         // The HTTP server ends only once stopped, or on an error.
         stop.send_replace(true);
         signal.abort();
-        runner.join().await;
+        for runner in runners {
+            runner.join().await;
+        }
         let served_ca = match serving_ca {
             Some(task) => match task.await {
                 Ok(result) => result,
@@ -968,16 +1106,21 @@ impl Daemon {
             },
             None => Ok(()),
         };
+        let per_user = pushing
+            .into_iter()
+            .map(|task| ("chatPush delivery", Some(task)))
+            .chain(feeds.into_iter().map(|task| ("feed", Some(task))));
         for (name, task) in [
             ("credential recheck", Some(recheck)),
             ("certificate reload", reload),
             ("did:webvh log watch", log_events),
-            ("chatPush delivery", pushing),
-            ("feed", feed),
             ("IRC front end", irc),
             ("front-end socket", frontend_socket),
             ("front-end TCP listeners", frontend_net),
-        ] {
+        ]
+        .into_iter()
+        .chain(per_user)
+        {
             if let Some(task) = task
                 && let Err(error) = task.await
             {
@@ -997,7 +1140,9 @@ impl Daemon {
         // returning then means the state directory is free, which is
         // what an embedder stopping one agent and starting another on the
         // same directory needs (bead mimid-036n).
-        self.store.state_lock().release();
+        // One lock for every user's agent (docs/design/multi-user-agent.md
+        // §5): releasing it through any store releases it.
+        first_store.state_lock().release();
         tracing::info!(name: "agent_stopped", "mimid-agent stopped");
         let wrong_user = wrong_user
             .lock()
@@ -1054,7 +1199,7 @@ impl AfterSync for StopOnWrongUser {
 /// Reads the credential table again every [`CREDENTIAL_RECHECK`] until
 /// stopped: a change another process made (the `app-password` CLI) then
 /// reaches the front ends ([`Credentials::changes`]). A failure is logged.
-async fn recheck_credentials(credentials: Arc<Credentials>, mut stop: watch::Receiver<bool>) {
+async fn recheck_credentials(credentials: Arc<Logins>, mut stop: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             () = stopped(&mut stop) => return,
@@ -1118,11 +1263,15 @@ pub(crate) fn read_server_token(path: &std::path::Path) -> Result<String, StartE
 /// The agent's configuration as the daemon opens it, with `server_token`
 /// read from `token_file`. [`device_key`] opens the identity the same way,
 /// so the key it prints is the one the daemon will use.
-fn agent_config(config: &Config, server_token: String) -> Result<AgentConfig, StartError> {
+fn agent_config(
+    config: &Config,
+    user_uri: String,
+    server_token: String,
+) -> Result<AgentConfig, StartError> {
     Ok(AgentConfig {
         server_url: config.server_url.clone(),
         token: server_token,
-        user_uri: config.user_uri.clone(),
+        user_uri,
         state_dir: config.state_dir.clone(),
         full_tree_hubs: config.full_tree_hubs.clone(),
         did_webvh: config
@@ -1151,21 +1300,34 @@ fn agent_config(config: &Config, server_token: String) -> Result<AgentConfig, St
 /// opening the agent.
 pub async fn device_key(config: &Config) -> Result<String, StartError> {
     config.check()?;
+    if config.serves_table() {
+        return Err(StartError::Config(ConfigError::Users(
+            "device-key is one user's: it needs user_uri and token_file",
+        )));
+    }
     // Without the log: before the first one there is no file to read, and
     // the key does not depend on it.
     let mut config = config.clone();
     config.did_webvh.log_file = None;
     config.did_webvh.witness_file = None;
     let server_token = read_server_token(&config.token_file)?;
-    let agent = Agent::open(agent_config(&config, server_token)?).await?;
+    let agent = Agent::open(agent_config(
+        &config,
+        config.user_uri.clone(),
+        server_token,
+    )?)
+    .await?;
     Ok(hex::encode(agent.signature_public_key()))
 }
 
 /// Tells the EventSource streams to look whenever the store publishes
 /// changes (each save that has some), until the daemon stops: the JMAP
 /// front end has shown them by then ([`mimid_agent_store::Frontend`]).
-async fn forward_feed(store: Arc<Store>, endpoint: Arc<Endpoint>) {
-    let mut stop = endpoint.stop.clone();
+async fn forward_feed(
+    store: Arc<Store>,
+    changes: broadcast::Sender<()>,
+    mut stop: watch::Receiver<bool>,
+) {
     let mut published = store.subscribe();
     loop {
         tokio::select! {
@@ -1173,7 +1335,7 @@ async fn forward_feed(store: Arc<Store>, endpoint: Arc<Endpoint>) {
             received = published.recv() => match received {
                 Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                     // No receiver only means no stream is open.
-                    let _ = endpoint.changes.send(());
+                    let _ = changes.send(());
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             },

@@ -6,7 +6,12 @@
 //! | `danger sql <statement>` | runs it in one transaction and says what it changed |
 //! | `danger blob put <file>` | writes a blob and prints its id |
 //! | `danger blob rm <id>` | removes one |
-//! | `danger out-of-sync <room> <epoch> <reason>` | marks a group out of sync |
+//! | `danger out-of-sync <room> <epoch> <reason> [--user <name>]` | marks a group of a user's out of sync |
+//!
+//! `out-of-sync` is one user's: in a database of several users
+//! (docs/design/multi-user-agent.md §5) it needs `--user <name>`, the
+//! `users.name` of the user whose group it is; with one user it may be
+//! left out. `sql` and `blob` act on the whole file.
 //!
 //! The namespace is the warning, and there is no prompt: a prompt is
 //! defeated by a pipe and makes the tool useless in a script. What
@@ -130,7 +135,7 @@ pub enum EditError {
     /// The command line is not an edit command with its arguments.
     #[error(
         "usage: mimid-agent <config.toml> danger sql <statement> | blob put <file> | \
-         blob rm <id> | out-of-sync <room> <epoch> <reason>"
+         blob rm <id> | out-of-sync <room> <epoch> <reason> [--user <name>]"
     )]
     Usage,
     /// A daemon holds the state directory.
@@ -179,9 +184,13 @@ pub enum EditError {
     #[error("no agent_state row: this database has never run an agent")]
     NoState,
     /// The database holds more than one user's `agent_state`, and the
-    /// command names none (bead mimid-vc8m.7 will).
-    #[error("the database holds more than one user's agent_state row")]
+    /// command names none.
+    #[error("the database holds more than one user's agent_state row: name one with --user <name>")]
     ManyUsers,
+    /// `--user` names no user of the database, or one with no
+    /// `agent_state`.
+    #[error("no user {0:?} with an agent_state row")]
+    NoUser(String),
     /// A blob id that is a path, which would reach outside the store.
     #[error("{0} is not a blob id")]
     NotABlob(String),
@@ -224,7 +233,7 @@ pub fn edit(
     args: &[String],
     out: &mut dyn Write,
 ) -> Result<(), EditError> {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (words, user) = crate::dump::take_user(args).ok_or(EditError::Usage)?;
     let database = state_dir.join(mimid_agent_core::DATABASE_FILE);
     if !database.exists() {
         return Err(EditError::NoDatabase(database));
@@ -265,8 +274,8 @@ pub fn edit(
             out_of_sync(
                 &mut connection,
                 &database,
-                room,
-                epoch,
+                user.as_deref(),
+                (room, epoch),
                 &rest.join(" "),
                 out,
             )
@@ -435,8 +444,8 @@ fn blob_remove(
 fn out_of_sync(
     connection: &mut Connection,
     path: &Path,
-    room: &str,
-    epoch: u64,
+    named: Option<&str>,
+    (room, epoch): (&str, u64),
     reason: &str,
     out: &mut dyn Write,
 ) -> Result<(), EditError> {
@@ -445,19 +454,31 @@ fn out_of_sync(
         source,
     };
     let tx = connection.transaction().map_err(sqlite)?;
-    // The database's one user's (bead mimid-vc8m.3; naming one of several
-    // is bead mimid-vc8m.7's).
-    let rows: Vec<(i64, String)> = tx
-        .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
-        .and_then(|mut select| {
-            select
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
-        })
-        .map_err(sqlite)?;
-    let (user, record_json) = match rows.as_slice() {
-        [] => return Err(EditError::NoState),
-        [(user, record)] => (*user, record),
+    // The user `--user` names, or the database's one user.
+    let rows: Vec<(i64, String)> = match named {
+        Some(name) => tx
+            .prepare(
+                "SELECT agent_state.user_id, agent_state.record FROM agent_state
+                 JOIN users ON users.id = agent_state.user_id WHERE users.name = ?1",
+            )
+            .and_then(|mut select| {
+                select
+                    .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            }),
+        None => tx
+            .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
+            .and_then(|mut select| {
+                select
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect()
+            }),
+    }
+    .map_err(sqlite)?;
+    let (user, record_json) = match (rows.as_slice(), named) {
+        ([], Some(name)) => return Err(EditError::NoUser(name.to_owned())),
+        ([], None) => return Err(EditError::NoState),
+        ([(user, record)], _) => (*user, record),
         _ => return Err(EditError::ManyUsers),
     };
     let amended = mimid_agent_core::mark_out_of_sync(record_json, room, epoch, reason)

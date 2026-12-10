@@ -481,6 +481,27 @@ async fn hello(
             return None;
         }
     };
+    // docs/design/multi-user-agent.md §5: the front-end protocol serves
+    // an agent of one user until it has sessions (bead mimid-g7qi). An
+    // agent of several is refused before any credential is looked at,
+    // the same answer for every hello, so it says nothing of whose a
+    // credential is.
+    if let Some(users) = shared.several_users {
+        refused(peer, "several-users");
+        send(
+            tx,
+            error(
+                None,
+                ErrorCode::Refused,
+                format!(
+                    "this agent runs {users} users; the front-end protocol serves an agent \
+                     of one user only, until front-end sessions (bead mimid-g7qi)"
+                ),
+            ),
+        )
+        .await;
+        return None;
+    }
     // The one credential check of this boundary (AGENTS.md security
     // table): the table every other listener checks, on the blocking
     // pool since a miss derives a key. The agent token admits the front

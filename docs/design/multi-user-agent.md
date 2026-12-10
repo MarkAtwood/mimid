@@ -7,7 +7,8 @@ provider only, enrolled by the operator, tens of users, IRC and JMAP
 both, a mode of `mimid-agent` rather than a new binary, the OpenMLS
 storage made multi-tenant by a patch to the openmls fork, and the
 answers to the questions in §8. There are no existing accounts to
-carry over. Nothing is built yet; the plan is in bead mimid-vc8m.
+carry over. The plan is in bead mimid-vc8m; each section says what is
+built as of which bead.
 Values marked INVENTED are open to change.
 
 ## 1. What changes and what does not
@@ -182,10 +183,15 @@ As built (bead mimid-vc8m.4):
   (`Login::tenant`); one from the agent's answer over the front-end
   socket has none. The in-process JMAP and IRC front ends refuse a login
   of a user other than their store's.
-- The canary is `crates/mimid-agent/tests/tenant_canary.rs`. Until bead
-  mimid-vc8m.6 the two users' agents open in turn in one state
-  directory, and the front ends are driven over the store in the test
-  rather than through the daemon, which still runs one user.
+- The canary is `crates/mimid-agent/tests/tenant_canary.rs`. The two
+  users' rows are filled with their agents opened in turn; since bead
+  mimid-vc8m.6 the reads go through one daemon running both, alice's
+  credential used over HTTP (JMAP) and IRC, and the deletes through the
+  store that daemon serves alice from, with bob disabled for that half
+  so that every row of his that changes is one alice's deletes reached.
+  Pointing either routing point (§5) at the wrong user fails it: the HTTP
+  listener's shows bob's Session, the IRC front end's refuses alice's
+  registration.
 
 ## 4. Logging in
 
@@ -292,6 +298,72 @@ single-user in the first version, configured against one user. Serving
 N users through them needs sessions in the front-end protocol, in the
 agent, the Rust client and the C client: bead mimid-g7qi.
 
+As built (bead mimid-vc8m.6):
+
+- **Configuration.** `user_uri` and `token_file` go together: both name
+  the one user the daemon runs, made or reused as before, so a
+  configuration of one user is unchanged; neither (`Config::serves_table`)
+  runs every enabled user of `users`, each with the live-stream token in
+  its row. One without the other is refused, as is `[did_webvh]
+  log_file` or `witness_file` without a user (they are one user's), and
+  a table with no enabled user is refused at start
+  (`StartError::NoUsers`). A disabled row (`users.disabled`) is not run
+  and its credentials are no login. The users are read at start only.
+- **One lock, N agents.** The daemon takes the state directory's lock
+  once (`StateLock::take_dir`) and opens each user's agent under it
+  (`Agent::open_for_held`). Each user has its own `Agent`, `Store`,
+  live-stream connection and `Runner` (sync, expiry, KeyPackage top-up),
+  its own `Credentials` over the one `Logins`, its own push
+  subscriptions and its own JMAP `AgentChat`. A provider that names
+  another user for one user's live-stream token stops the whole daemon,
+  as it does with one. The did:webvh log watch is the one user's, so it
+  runs only with a configured user.
+- **Routing, one place per front end.** The listeners are shared and a
+  login picks the store: for HTTP, `http::Listener` holds one router per
+  user behind one guard, which checks the credential through `Logins`
+  and hands the request to the router of the login's `Tenant`
+  (`Listener::route`); a login with no user (the operator token with
+  several users) is 401. The Session therefore lists that user's one
+  account, and a request naming another account is `accountNotFound`,
+  since the dispatcher knows only its own. For IRC, a connection starts
+  on a lobby (the first user's, for what registration needs before
+  anyone is logged in) and is bound at login to its user's `Shared`
+  (`conn::Routes::route`, from PASS, SASL PLAIN or SCRAM), never moved
+  again; the `mimid` service nick and the system Chat then speak for that
+  user. A tailnet node names no user, so it logs in only while the
+  front end serves one.
+- **One store per user, however many connections.** Every connection of
+  a user, IRC or JMAP, is served by that user's one `Store`: a message
+  sent on one is seen on the others, as from a bouncer. The tests are in
+  `crates/mimid-agent/tests/multi_user.rs`.
+- **The front-end socket** stays one user's: with several users running
+  it answers every hello with `Refused`, naming the count and bead
+  mimid-g7qi, before the credential is read.
+- **Writes.** Every connection to the one file is in WAL with a busy
+  timeout of 10 s, and the agent's and store's write transactions begin
+  `IMMEDIATE`, so concurrent users' writes wait for each other rather
+  than fail; a test sends as two users at once with both sync loops
+  running. A fair queue in front of the file, so one user's burst cannot
+  hold the others behind it for long, is bead mimid-vc8m.9 (MU6b); a cap
+  on one user's connections is bead mimid-vc8m.10 (MU6c). Each write
+  is one transaction opened in one place per kind (`Database::save_with`,
+  the agent's `Db`), which is where such a gate would go.
+- **Web Push.** One VAPID key for the process (decision for Mark to
+  confirm): the key is in the global table `push_server_keys`, made once
+  and shared by every user, because a push service sees only the
+  application server's key and every user's subscriptions are made by
+  the one agent. The subscriptions stay per user. Separate keys per user
+  would let a push service tell the users of one agent apart, which it
+  can do anyway by endpoint, and would cost a key per user.
+- **Operator tools.** `dump` and `danger out-of-sync` take `--user
+  <name>` (a `users.name`) and need it with several users; with one it
+  may be left out. `dump <table> --user <name>` writes that user's rows
+  of a table keyed by user. `dump users` is allowed to a terminal and
+  never writes `live_token` or `scram_salt` (`dump::SECRET_COLUMNS`).
+  `app-password` needs a configured user; `rotate-token` works either
+  way. Telemetry's `service.instance.id` is the state directory when no
+  user is configured.
+
 ## 6. Enrolment
 
 `mimid-agent <config> users add <name>`:
@@ -374,6 +446,10 @@ Settled with Mark, 2026-12-09:
   (§2.1); the upstream offer is drafted in a bead, not sent.
 - Limits: none enforced at first, usage shown, a blob quota next (§7).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
+- Running N users (§5, bead mimid-vc8m.6): one VAPID key per process,
+  subscriptions per user, flagged for Mark to confirm; the write gate
+  and the connection cap split off as beads mimid-vc8m.9 and
+  mimid-vc8m.10.
 
 - Removing a user: leave every room properly, remove own clients from
   fixed-membership rooms, close rooms the user is last in, resumable;

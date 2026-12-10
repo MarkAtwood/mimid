@@ -308,38 +308,91 @@ impl Shared {
     /// The credential `presented` is, if any, refused if `username` (SASL
     /// PLAIN's authcid) is not its user's name: `None` also outside the
     /// agent's process while the agent cannot be asked, which
-    /// [`Session::login_failed`] then says.
+    /// [`Session::login_failed`] then says. Whether the login has a user
+    /// this front end serves is [`Routes::route`]'s.
     pub(crate) async fn check_password(
         &self,
         presented: &[u8],
         username: Option<&[u8]>,
     ) -> Option<Login> {
-        let login = self.credentials.check_plain(presented, username).await?;
-        self.bound(login)
+        self.credentials.check_plain(presented, username).await
     }
 
-    /// Whether `nick`, sent with `PASS`, may log in: it must be the name
-    /// of the user the store is (docs/design/multi-user-agent.md §4: the
-    /// IRC nick with `PASS` is the username, and a login is bound to the
-    /// store's user, [`Shared::bound`]), under the casemapping, as a nick
-    /// is compared anywhere.
+    /// Whether `nick`, sent with `PASS`, is the name of this front end's
+    /// user (docs/design/multi-user-agent.md §4: the IRC nick with `PASS`
+    /// is the username), under the casemapping, as a nick is compared
+    /// anywhere.
     pub(crate) fn nick_is_user(&self, nick: &str) -> bool {
         mimid_agent_core::users::name_of(self.store.user())
             .is_some_and(|name| crate::names::fold(nick) == crate::names::fold(name))
     }
 
-    /// `login`, if it may use this front end's store: in the agent's
-    /// process, a login is bound to the user whose credential matched
-    /// (docs/design/multi-user-agent.md §3), and this front end serves one
-    /// store, so another user's login is none here (bead mimid-vc8m.6
-    /// picks the store by it instead). Outside the process the agent
+    /// Whether this front end serves `login`'s user: in the agent's
+    /// process, the user whose credential matched must be this store's
+    /// (docs/design/multi-user-agent.md §3). Outside the process the agent
     /// checked it and no `Tenant` crosses the socket.
-    pub(crate) fn bound(&self, login: Login) -> Option<Login> {
+    fn serves(&self, login: &Login) -> bool {
         match &self.agent {
-            Agent::InProcess { store, .. } => {
-                (login.tenant() == Some(store.tenant())).then_some(login)
-            }
-            Agent::Remote(_) => Some(login),
+            Agent::InProcess { store, .. } => login.tenant() == Some(store.tenant()),
+            Agent::Remote(_) => true,
+        }
+    }
+}
+
+/// The users one front end serves, each with its [`Shared`] over that
+/// user's one store, and where a connection starts before a login picks
+/// its user (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6).
+///
+/// A connection begins on the lobby, which is the first user's `Shared`,
+/// for what registration needs before anyone is logged in: the server
+/// name, the credential checks (which are the database's, across users),
+/// the limiter, the keepalive, tailnet identity, and whether Web Push is
+/// on and its VAPID key (one for the process). Nothing before
+/// registration reads the store. Once a login has a user, the connection
+/// moves to that user's `Shared` ([`Routes::route`]) for its life, so
+/// every connection of one user is served by the same store and sees the
+/// same change feed, as with a bouncer.
+pub(crate) struct Routes {
+    lobby: Arc<Shared>,
+    users: Vec<Arc<Shared>>,
+}
+
+impl Routes {
+    /// `users`, the first of which is the lobby: at least one.
+    pub(crate) fn new(users: Vec<Arc<Shared>>) -> Option<Self> {
+        let lobby = Arc::clone(users.first()?);
+        Some(Self { lobby, users })
+    }
+
+    /// Where a connection starts.
+    pub(crate) fn lobby(&self) -> &Arc<Shared> {
+        &self.lobby
+    }
+
+    /// Every user's `Shared`.
+    pub(crate) fn all(&self) -> &[Arc<Shared>] {
+        &self.users
+    }
+
+    /// The `Shared` of `login`'s user, if this front end serves it: the
+    /// one place a connection is bound to its user. A login of a user
+    /// this front end does not run (a user disabled since the start, or
+    /// none) is no login here.
+    pub(crate) fn route(&self, login: &Login) -> Option<Arc<Shared>> {
+        self.users
+            .iter()
+            .find(|shared| shared.serves(login))
+            .cloned()
+    }
+
+    /// The one user's `Shared`, for a login that names no user (a matched
+    /// tailnet node, docs/design/frontend-auth.md §4.6): `None` when this
+    /// front end serves several users, since nothing then says whose the
+    /// connection is.
+    pub(crate) fn only(&self) -> Option<Arc<Shared>> {
+        match self.users.as_slice() {
+            [only] => Some(Arc::clone(only)),
+            _ => None,
         }
     }
 }
@@ -429,7 +482,11 @@ pub(crate) struct ShownMessage {
 
 /// One connection's state.
 pub(crate) struct Session {
+    /// The lobby until a login picks the user, then that user's
+    /// ([`Routes`]).
     pub(crate) shared: Arc<Shared>,
+    /// The users this front end serves.
+    pub(crate) routes: Arc<Routes>,
     pub(crate) peer: SocketAddr,
     /// What is to be written after this turn.
     out: Vec<u8>,
@@ -550,9 +607,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    fn new(shared: Arc<Shared>, peer: SocketAddr) -> Self {
+    fn new(routes: Arc<Routes>, peer: SocketAddr) -> Self {
         Self {
-            shared,
+            shared: Arc::clone(routes.lobby()),
+            routes,
             peer,
             out: Vec::new(),
             caps: Caps::default(),
@@ -944,7 +1002,7 @@ pub(crate) fn one_line(text: &str) -> String {
 
 /// Serves one connection until it closes or `stop` becomes true.
 pub(crate) async fn run<S>(
-    shared: Arc<Shared>,
+    routes: Arc<Routes>,
     stream: S,
     peer: SocketAddr,
     mut stop: watch::Receiver<bool>,
@@ -954,9 +1012,9 @@ pub(crate) async fn run<S>(
     let (read, mut write) = tokio::io::split(stream);
     let (lines, mut incoming) = mpsc::channel(READ_AHEAD);
     let reader = tokio::spawn(read_lines(read, lines));
-    let ping_after = shared.ping_after;
-    let pong_within = shared.pong_within;
-    let mut session = Session::new(shared, peer);
+    let ping_after = routes.lobby().ping_after;
+    let pong_within = routes.lobby().pong_within;
+    let mut session = Session::new(routes, peer);
     // docs/design/frontend-auth.md §7.1: connections not logged in are
     // capped, and have LOGIN_WITHIN to log in.
     match session.shared.credentials.limiter().admit(peer.ip()) {

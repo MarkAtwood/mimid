@@ -10,6 +10,13 @@
 //! | `dump blob <id>` | one blob's bytes, which need `--to` |
 //! | `dump state` | what is not a row: the counts, the outbox, the journal |
 //!
+//! In a database of several users (docs/design/multi-user-agent.md §5),
+//! `--user <name>` (a `users.name`) picks whose: `dump state` needs it,
+//! and `dump <table>` then writes only that user's rows of a table keyed
+//! by user (`user_id`, or OpenMLS's `owner`). With one user it may be
+//! left out. `dump users` never writes a user's live-stream token or SCRAM
+//! salt: those columns are left out of the rows.
+//!
 //! A read is not dangerous on one's own agent. The keys and the
 //! plaintext are already in the user's own file, 0600 under a 0700
 //! directory, and this saves them writing SQL rather than giving them
@@ -52,9 +59,9 @@ use serde_json::{Map, Value, json};
 /// table of OpenMLS's, which hold the private keys and the epoch
 /// secrets. `agent_state` is in it because its row is documented to
 /// hold no private key. The room catalogue's tables are in it: room URIs,
-/// who showed them and when. `users` is not, since each row holds that
-/// user's live-stream token.
-pub const PLAIN: [&str; 17] = [
+/// who showed them and when. `users` is, because its rows are written
+/// without the columns that are secret ([`SECRET_COLUMNS`]).
+pub const PLAIN: [&str; 18] = [
     "agent_state",
     "bans",
     "blob_refs",
@@ -72,7 +79,13 @@ pub const PLAIN: [&str; 17] = [
     "rooms",
     "schema_version",
     "sqlite_sequence",
+    "users",
 ];
+
+/// The columns a dump never writes, by table, to a file or a terminal:
+/// a user's live-stream token, a bearer secret, and the user's SCRAM salt
+/// (docs/design/multi-user-agent.md §2.2, §4).
+pub const SECRET_COLUMNS: [(&str, &str); 2] = [("users", "live_token"), ("users", "scram_salt")];
 
 /// Why a dump could not be made.
 #[derive(Debug, thiserror::Error)]
@@ -80,7 +93,7 @@ pub const PLAIN: [&str; 17] = [
 pub enum DumpError {
     /// The command line is not a dump command with its arguments.
     #[error(
-        "usage: mimid-agent <config.toml> dump tables | <table> | blobs | blob <id> | state [--to <file>]"
+        "usage: mimid-agent <config.toml> dump tables | <table> | blobs | blob <id> | state [--to <file>] [--user <name>]"
     )]
     Usage,
     /// There is no database at the configured state directory.
@@ -105,9 +118,12 @@ pub enum DumpError {
         source: std::io::Error,
     },
     /// The database holds more than one user's `agent_state`, and the
-    /// command names none (bead mimid-vc8m.7 will).
-    #[error("the database holds more than one user's agent_state row")]
+    /// command names none.
+    #[error("the database holds more than one user's agent_state row: name one with --user <name>")]
     ManyUsers,
+    /// `--user` names no user of the database.
+    #[error("no user {0:?} in the database")]
+    NoUser(String),
     /// The database has no such table.
     #[error("no table {table}: `dump tables` lists them")]
     NoTable {
@@ -178,6 +194,11 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// `name` as an SQL string literal.
+fn quoted_text(name: &str) -> String {
+    format!("'{}'", name.replace('\'', "''"))
+}
+
 /// Runs `dump <args>` against the database at `database` and the blob
 /// store at `blobs`, writing to `out`.
 ///
@@ -191,6 +212,8 @@ pub fn dump(
     out: &mut dyn Write,
 ) -> Result<(), DumpError> {
     let (words, to) = destination(args)?;
+    let words: Vec<String> = words.into_iter().map(str::to_owned).collect();
+    let (words, user) = take_user(&words).ok_or(DumpError::Usage)?;
     // A dump of a database that is not there would otherwise make an
     // empty one and report it.
     if !database.exists() {
@@ -204,14 +227,50 @@ pub fn dump(
         }
         None => out,
     };
+    let user = user.as_deref();
     match words.as_slice() {
         ["tables"] => tables(database, out),
-        ["state"] => state(database, blobs, out),
+        ["state"] => state(database, blobs, user, out),
         ["blobs"] => blob_list(blobs, out),
         ["blob", id] => blob(blobs, id, to.is_some(), out),
-        [table] => rows(database, table, to.is_some(), out),
+        [table] => rows(database, table, user, to.is_some(), out),
         _ => Err(DumpError::Usage),
     }
+}
+
+/// `args` with any `--user <name>` taken out of it, and the name: the
+/// user a command of the operator's tools is about, in a database of
+/// several (docs/design/multi-user-agent.md §5). `None` for a `--user`
+/// with no name, or two of them.
+#[must_use]
+pub fn take_user(args: &[String]) -> Option<(Vec<&str>, Option<String>)> {
+    let mut words = Vec::new();
+    let mut user = None;
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        if word == "--user" {
+            let name = rest.next()?;
+            if user.replace(name.clone()).is_some() {
+                return None;
+            }
+        } else {
+            words.push(word.as_str());
+        }
+    }
+    Some((words, user))
+}
+
+/// The `users.id` of the user named `name`.
+fn user_id(connection: &Connection, path: &Path, name: &str) -> Result<i64, DumpError> {
+    sql(
+        path,
+        connection
+            .query_row("SELECT id FROM users WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional(),
+    )?
+    .ok_or_else(|| DumpError::NoUser(name.to_owned()))
 }
 
 /// `args` with any `--to <file>` taken out of it.
@@ -305,7 +364,13 @@ fn tables(path: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
 }
 
 /// Writes `table`'s rows, one JSON object a line.
-fn rows(path: &Path, table: &str, to_file: bool, out: &mut dyn Write) -> Result<(), DumpError> {
+fn rows(
+    path: &Path,
+    table: &str,
+    user: Option<&str>,
+    to_file: bool,
+    out: &mut dyn Write,
+) -> Result<(), DumpError> {
     let connection = open(path)?;
     let names = table_names(&connection, path)?;
     if !names.iter().any(|name| name == table) {
@@ -318,19 +383,58 @@ fn rows(path: &Path, table: &str, to_file: bool, out: &mut dyn Write) -> Result<
             table: table.to_owned(),
         });
     }
-    let mut statement = sql(
-        path,
-        connection.prepare(&format!("SELECT * FROM {}", quoted(table))),
-    )?;
+    // With --user, that user's rows of a table keyed by user, by
+    // `user_id` or OpenMLS's `owner` (docs/design/multi-user-agent.md
+    // §2); every row of a global table.
+    let filter = match user {
+        Some(name) => {
+            let id = user_id(&connection, path, name)?;
+            let mut keyed = sql(
+                path,
+                connection.prepare(&format!(
+                    "SELECT name FROM pragma_table_info({})",
+                    quoted_text(table)
+                )),
+            )?;
+            let names: Vec<String> = sql(
+                path,
+                keyed
+                    .query_map([], |row| row.get(0))
+                    .and_then(Iterator::collect),
+            )?;
+            if names.iter().any(|c| c == "user_id") {
+                Some(("user_id", rusqlite::types::Value::Integer(id)))
+            } else if names.iter().any(|c| c == "owner") {
+                Some((
+                    "owner",
+                    rusqlite::types::Value::Blob(id.to_be_bytes().to_vec()),
+                ))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let query = match &filter {
+        Some((column, _)) => format!("SELECT * FROM {} WHERE {column} = ?1", quoted(table)),
+        None => format!("SELECT * FROM {}", quoted(table)),
+    };
+    let mut statement = sql(path, connection.prepare(&query))?;
     let columns: Vec<String> = statement
         .column_names()
         .iter()
         .map(|c| (*c).to_owned())
         .collect();
-    let mut queried = sql(path, statement.query([]))?;
+    let mut queried = match filter {
+        Some((_, key)) => sql(path, statement.query([key]))?,
+        None => sql(path, statement.query([]))?,
+    };
     while let Some(row) = sql(path, queried.next())? {
         let mut object = Map::new();
         for (index, column) in columns.iter().enumerate() {
+            if SECRET_COLUMNS.contains(&(table, column.as_str())) {
+                continue;
+            }
             let value = match sql(path, row.get_ref(index))? {
                 ValueRef::Null => Value::Null,
                 ValueRef::Integer(number) => json!(number),
@@ -407,7 +511,12 @@ fn blob(blobs: &Path, id: &str, to_file: bool, out: &mut dyn Write) -> Result<()
 
 /// Writes what is not a row: the counts, the outbox, the journal, and
 /// what a dump cannot see.
-fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError> {
+fn state(
+    path: &Path,
+    blobs: &Path,
+    named: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), DumpError> {
     let connection = open(path)?;
     let names = table_names(&connection, path)?;
     let mut counts = Map::new();
@@ -420,22 +529,40 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
     // crate's own.
     let mut agent = Value::Null;
     let user: Option<String> = if names.iter().any(|name| name == "agent_state") {
-        // The database's one user's (bead mimid-vc8m.3; naming one of
-        // several is bead mimid-vc8m.7's).
-        let rows: Vec<(String, String)> = sql(
-            path,
-            connection
-                .prepare(
-                    "SELECT users.user_uri, agent_state.record FROM agent_state
-                     JOIN users ON users.id = agent_state.user_id
-                     ORDER BY agent_state.user_id LIMIT 2",
-                )
-                .and_then(|mut select| {
-                    select
-                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                        .collect()
-                }),
-        )?;
+        // The user --user names, or the database's one user.
+        let rows: Vec<(String, String)> = match named {
+            Some(name) => {
+                user_id(&connection, path, name)?;
+                sql(
+                    path,
+                    connection
+                        .prepare(
+                            "SELECT users.user_uri, agent_state.record FROM agent_state
+                             JOIN users ON users.id = agent_state.user_id
+                             WHERE users.name = ?1",
+                        )
+                        .and_then(|mut select| {
+                            select
+                                .query_map([name], |row| Ok((row.get(0)?, row.get(1)?)))?
+                                .collect()
+                        }),
+                )?
+            }
+            None => sql(
+                path,
+                connection
+                    .prepare(
+                        "SELECT users.user_uri, agent_state.record FROM agent_state
+                         JOIN users ON users.id = agent_state.user_id
+                         ORDER BY agent_state.user_id LIMIT 2",
+                    )
+                    .and_then(|mut select| {
+                        select
+                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect()
+                    }),
+            )?,
+        };
         if rows.len() > 1 {
             return Err(DumpError::ManyUsers);
         }
@@ -496,7 +623,7 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
     // What MLS holds, from the crate that owns it: this one may not use
     // OpenMLS (AGENTS.md), and the shape of a group is OpenMLS's.
     let groups = if names.iter().any(|name| name == "agent_state") {
-        mimid_agent_core::groups::describe_groups(path)
+        mimid_agent_core::groups::describe_groups(path, named)
             .map_err(|source| DumpError::Groups { source })?
     } else {
         Value::Array(Vec::new())

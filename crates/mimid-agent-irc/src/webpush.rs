@@ -120,10 +120,15 @@ pub enum WebPushError {
 }
 
 impl WebPush {
-    /// The sender over `subscriptions`, with the VAPID key kept there,
-    /// made now if there is none.
+    /// The sender over `subscriptions`, with the VAPID key kept in the
+    /// file, made now if there is none. The key is the process's and no
+    /// user's ([`PushSubscriptions::server_key`](mimid_agent_store::push::PushSubscriptions::server_key)): `CAP LS` and ISUPPORT
+    /// advertise it before a login picks the user, so every user's sender
+    /// signs with the one key (docs/design/multi-user-agent.md §5; bead
+    /// mimid-vc8m.6, for Mark to confirm), while each user's subscriptions
+    /// stay that user's.
     pub(crate) fn new(subscriptions: Arc<PushSubscriptions>) -> Result<Self, WebPushError> {
-        let key = subscriptions.key(VAPID_KEY, || {
+        let key = subscriptions.server_key(VAPID_KEY, || {
             push_crypto::random_secret()
                 .map(|k| k.to_bytes().to_vec())
                 .map_err(|e| e.to_string())

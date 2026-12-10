@@ -101,6 +101,25 @@ These commands open `mimid.sqlite` themselves, so they work whether or not the a
 
 The agent stores each credential, the agent token included, as a SCRAM-SHA-256 verifier (4,096 iterations) in the `credentials` table of `mimid.sqlite`. At most 64 are unrevoked at once. A revoked one is listed for 30 days, then deleted. Design: docs/design/frontend-auth.md §3.
 
+## Several users
+
+One agent can hold the keys of several users of the same provider, each a row of the `users` table in `mimid.sqlite` rather than a state directory of its own (design: docs/design/multi-user-agent.md). Leave `user_uri` and `token_file` out of the configuration and the agent runs every enabled user of that table: each with its own live-stream connection (the token is in the user's row), sync loop, expiry and KeyPackage top-up, all under the one `lock`. The users are read at start; one added, disabled or removed while the agent runs takes effect at the next start. A database with no enabled user is refused at start. With `user_uri` and `token_file` set, the agent runs that one user exactly as before.
+
+The listeners are shared, and the login picks the user:
+
+- An app password is `<name>.<secret>`, the name being the user's. A JMAP client's Session lists that user's account and nothing else, and a request naming another user's account is answered `accountNotFound`. An IRC client's nick with `PASS` must be that name.
+- Every connection of one user, IRC or JMAP, is served by that user's one store, so a message sent from one client appears on the user's others at once, as with a bouncer.
+- The agent token in `agent-token` is the operator's. While the database has exactly one enabled user it is that user's login too, as before; with several it is no user's, and JMAP and IRC refuse it. `/msg *mimid` and JMAP's system Chat speak for the user who logged in.
+- A Tailscale node (`[tailnet] identity`) names no user, so it logs in to IRC only while the agent runs one.
+- The front-end socket (`[frontend]`) serves an agent of one user: with several, it refuses every hello, saying how many users the agent runs (bead mimid-g7qi).
+- The Web Push subscriptions are each user's; the VAPID key is one for the agent, in the global table `push_server_keys`.
+- `app-password` needs `user_uri`: with several users, each manages their own app passwords from their client (`*mimid` or the system Chat). `rotate-token` works either way.
+- `dump state`, `dump <table>` and `danger out-of-sync` take `--user <name>`. With several users `dump state` and `danger out-of-sync` need it; `dump <table> --user <name>` writes only that user's rows of a table keyed by user. `dump users` lists the users without their live-stream tokens or salts.
+
+The users' writes go to the one SQLite file, which takes one writer at a time: each waits for the others (up to 10 seconds) rather than failing. A fair queue in front of the file, so one user's burst of sends cannot hold the others behind it, is bead mimid-vc8m.9; a cap on one user's connections is bead mimid-vc8m.10. Neither is built.
+
+Adding users from the command line (`users add`, bead mimid-vc8m.7) is not built yet.
+
 ## Setting up a client
 
 ```sh
@@ -119,8 +138,8 @@ The file is TOML. Parsing is strict: an unknown key in any table is an error, an
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `server_url` | string | required | The base URL of the user's mimid server, starting with `http://` or `https://`. The agent reaches the server over its live stream at `<server_url>/mimid/live` (`ws://` or `wss://`), the only protocol between them. A quiet stream is sent a WebSocket Ping every 32 to 48 seconds, and one that answers nothing for two minutes is dropped at the next Ping due, between 120 and 168 seconds after the server was last heard, and opened again (after the delay described below the table), so a carrier a NAT has reaped costs a reconnect rather than a lost delivery (decision mimid-1wgh.133). The agent probes on the keepalive pair the server states, and states the same pair in its own hello for the server to probe it on: `minIntervalSeconds` 30 and `maxIdleSeconds` 120. The rules are in [binary-live-stream.md §13](design/binary-live-stream.md#13-keepalive). There is no setting for the pair. |
-| `user_uri` | string | required | The user's URI, `mimi://<domain>/u/<id>`. |
-| `token_file` | path | required | The file holding the user's bearer token at `server_url`, as `mimid admin ... token` issued it, without the JSON around it. |
+| `user_uri` | string | none | The user's URI, `mimi://<domain>/u/<id>`. Set it with `token_file` to run that one user; leave both out to run every user of the database (see [Several users](#several-users)). One without the other is refused. |
+| `token_file` | path | none | The file holding the user's bearer token at `server_url`, as `mimid admin ... token` issued it, without the JSON around it. Goes with `user_uri`. |
 | `state_dir` | path | required | The agent's state directory. See [Files](#files). |
 | `allow_world_access_to_state` | boolean | `false` | Start with a state directory or file that every user of the machine can reach. Without it such a one is refused. See [Files](#files). |
 | `listen` | socket address, loopback | none; required while JMAP is on | Where the HTTP endpoint listens: JMAP Chat and the did:webvh log endpoint. It must be a loopback address (`127.0.0.1:<port>` or `[::1]:<port>`); any other is refused. With `[jmap] enabled = false` it may be left out, and then there is no HTTP listener. |
@@ -402,7 +421,7 @@ endpoint = "http://127.0.0.1:4318"
 
 Differences from the server:
 
-- `service.instance.id` is `user_uri`, so a collector that holds several agents, or an agent and its provider, can tell them apart. It also tells the collector which user this agent is; leave the table out if you do not want that.
+- `service.instance.id` is `user_uri` (the state directory when the agent runs several users), so a collector that holds several agents, or an agent and its provider, can tell them apart. It also tells the collector which user this agent is; leave the table out if you do not want that.
 - The spans follow a message, not a user action: `store_open_direct`, `store_host_room`, `store_send`, `store_sync` and `store_received` in the store, `agent_send_content` and `agent_receive` in the agent, and under those `mls_encrypt_and_stage`, `provider_submit`, `agent_host_room`, `agent_invite`, `finish_outbox`, `provider_fetch` and `handle_message`. They are at DEBUG, which `[telemetry] span_level` exports without the log printing them. `store_send`, `agent_send_content` and `store_received` carry `msgid`, the message ID as lowercase hex, which is the rendering a record keeps, so one message's path can be followed across both binaries. An IRC `msgid` tag and a JMAP `senderMsgId` are not that string: both carry the ULID built from the hub's acceptance time and octets 1 to 10 of the message ID, so the service command `msgid <id>` joins the two: given either, it answers with the other, while the agent still keeps the message (see [`[irc]`](#irc)). A front end's own work has no span, so a trace starts at the store.
 
 `service_name` defaults to `mimid` in both binaries. Set it to `mimid-agent` if one collector takes the agent's export and a server's, so the two are not one service.
@@ -624,6 +643,6 @@ The agent also refuses to start when `token_file` holds another user's token: th
 
 A directory that holds files of an older layout (`state.json`, `mls.sqlite`, `chat.sqlite` or `agent.sqlite`) is refused; nothing is converted. A database of another schema version is refused too: one of the single-user layout (before the `users` table) is refused with an error naming the version it holds and the one the agent reads, and is left as it was; the agent needs a fresh state directory (docs/design/multi-user-agent.md §2.2).
 
-`mimid.sqlite` has one user, made from `user_uri` and `token_file` at the first start (or by the first `app-password` command). A database made for another `user_uri`, or holding more than one user, is refused.
+With `user_uri` set, `mimid.sqlite` has one user, made from `user_uri` and `token_file` at the first start (or by the first `app-password` command). A database made for another `user_uri`, or holding more than one user, is refused; leave `user_uri` and `token_file` out to run them all (see [Several users](#several-users)).
 
 Keep `token_file` readable only by the user.

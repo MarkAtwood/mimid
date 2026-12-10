@@ -1,56 +1,60 @@
-//! The two-user canary (docs/design/multi-user-agent.md §3; bead
-//! mimid-vc8m.4): alice and bob, users of one agent database
-//! (`mimid.sqlite` in one state directory) and of one blob store, each
-//! with a room, a message with two attachments (one file both of them
-//! sent, one their own), a contact, an app password, a push
+//! The two-user canary (docs/design/multi-user-agent.md §3, §5; beads
+//! mimid-vc8m.4, mimid-vc8m.6): alice and bob, users of one agent
+//! database (`mimid.sqlite` in one state directory) and of one blob
+//! store, each with a room, a message with two attachments (one file both
+//! of them sent, one their own), a contact, an app password, a push
 //! subscription and a peer observation.
 //!
-//! Opened as alice, every read path reachable before the daemon runs
-//! several users (bead mimid-vc8m.6) shows alice's and nothing of bob's:
-//! the store's records, its change feed and its blob references; JMAP's
-//! `Chat/get`, `Message/query`, `Message/get` and `ChatContact/get`
-//! through `AgentChat` over the store; IRC's `LIST` and `CHATHISTORY`
-//! through the IRC front end over the store; the credential table, the
-//! push subscriptions and the peer table. A credential of one user's
-//! yields that user's `Tenant` only, and the other's is no login.
+//! Then one daemon runs both, with a configuration that names no user,
+//! and alice's credential is used against it the way a client would: over
+//! HTTP, JMAP's Session, `Chat/get`, `Message/query`, `Message/get` and
+//! `ChatContact/get` show alice's and nothing of bob's, and a request
+//! naming bob's account is refused as an unknown account; over IRC,
+//! `LIST` and `CHATHISTORY` show alice's, and bob's credential is no
+//! login under alice's nick. The store the daemon serves alice from shows
+//! alice's records, blob references and peers only; the credential table
+//! and the push subscriptions, opened as alice, show hers only. A
+//! credential of one user's yields that user's `Tenant` only.
 //!
-//! Then alice deletes: her message, her room (and its blobs, past the
-//! upload age), her app password, her push subscription and her peer
-//! rows, and her credentials are opened again, which purges old revoked
-//! rows. Every row of bob's, in every table keyed by user (OpenMLS's by
-//! owner), is as it was before, and both files bob's message names are
-//! still in the blob store.
+//! Then alice deletes, through the store the daemon serves her from: her
+//! message, her room (and its blobs, past the upload age), her app
+//! password, her push subscription and her peer rows, and her credentials
+//! are opened again, which purges old revoked rows. Every row of bob's,
+//! in every table keyed by user (OpenMLS's by owner), is as it was before,
+//! and both files bob's message names are still in the blob store. Bob is
+//! disabled for this half, so that his own agent, which would write its
+//! journal and KeyPackages while it ran, writes nothing: every row of his
+//! that changes is one alice's deletes reached.
 //!
 //! Oracles: markers. Each user's data carries strings that are that
 //! user's only; a read as alice must hold alice's markers (so it is not
 //! empty by accident) and none of bob's. Bob's rows are compared with a
 //! snapshot taken by SQL before alice's deletes.
 //!
-//! Each user's agent is opened in turn, not both at once: one state
-//! directory has one lock, and running several users' agents in one
-//! process is bead mimid-vc8m.6. Peer observations are written by SQL:
-//! the agent makes one only from a message of another provider.
+//! The rows are filled with each user's agent opened in turn, before any
+//! daemon runs. Peer observations are written by SQL: the agent makes
+//! one only from a message of another provider.
 
 #![forbid(unsafe_code)]
 
 mod common;
+#[path = "common/multi.rs"]
+mod multi;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use common::irc::Irc;
-use common::{ALICE, BOB, server};
-use jmap_server::{Dispatcher, Id, JmapRequest, State};
+use common::{ALICE, BOB, Client, server};
 use mimid_agent_core::{Agent, AgentConfig, Tenant};
-use mimid_agent_irc::{IrcFrontEnd, IrcOptions};
-use mimid_agent_jmap::{AgentChat, Options};
 use mimid_agent_store::action::OutgoingFile;
 use mimid_agent_store::blobs::BlobStore;
 use mimid_agent_store::credentials::Credentials;
 use mimid_agent_store::db::Database;
 use mimid_agent_store::push::{PushSubscriptions, Subscription};
 use mimid_agent_store::{InvitePolicy, Store};
+use multi::{Multi, database, irc_answer, state_dir, table_config};
 use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
 use serde_json::{Value, json};
@@ -86,14 +90,6 @@ fn markers(name: &str) -> Vec<String> {
     ]
 }
 
-fn state_dir(dir: &Path) -> std::path::PathBuf {
-    dir.join("state")
-}
-
-fn database(dir: &Path) -> std::path::PathBuf {
-    state_dir(dir).join(mimid_agent_core::DATABASE_FILE)
-}
-
 /// `user`'s store over an agent opened for `tenant` in the one state
 /// directory, its blobs in the one blob store.
 async fn open(server: &common::Server, dir: &Path, user: &str, tenant: &Tenant) -> Arc<Store> {
@@ -112,7 +108,7 @@ async fn open(server: &common::Server, dir: &Path, user: &str, tenant: &Tenant) 
     )
     .await
     .unwrap();
-    let blobs = BlobStore::open(dir.join("blobs")).unwrap();
+    let blobs = BlobStore::open(state_dir(dir).join(mimid_agent::BLOBS_DIR)).unwrap();
     let store = Store::new(agent, InvitePolicy::Any).with_blobs(blobs);
     store.open_database().unwrap();
     Arc::new(store)
@@ -261,27 +257,24 @@ fn rows_of(path: &Path, tenant: &Tenant) -> BTreeMap<String, Vec<String>> {
     all
 }
 
-/// One JMAP method call on `dispatcher` for account `account`; its
-/// response arguments.
-async fn call(dispatcher: &Dispatcher<Id>, account: &Id, method: &str, mut args: Value) -> Value {
-    args["accountId"] = json!(account.as_ref());
-    let request: JmapRequest = serde_json::from_value(json!({
-        "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"],
-        "methodCalls": [[method, args, "c0"]],
-    }))
-    .unwrap();
-    let response = dispatcher
-        .dispatch(request, account.clone(), State::from("0"))
+/// A JMAP call naming `account` on `client`'s API, with `client`'s
+/// credential; the first method response, name and arguments.
+async fn call_as(client: &Client, account: &str, method: &str, mut args: Value) -> (String, Value) {
+    args["accountId"] = json!(account);
+    let (status, response) = client
+        .post(&json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"],
+            "methodCalls": [[method, args, "c0"]],
+        }))
         .await;
-    let response = serde_json::to_value(response).unwrap();
+    assert_eq!(status, 200, "{response}");
     let [name, args, _] = &response["methodResponses"][0].as_array().unwrap()[..] else {
         panic!("{response}");
     };
-    assert_eq!(name, method, "{args}");
-    args.clone()
+    (name.as_str().unwrap().to_owned(), args.clone())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE, BOB]).await;
@@ -298,46 +291,19 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
 
     let alice = fill(&server, dir.path(), ALICE, alice).await;
     let bob = fill(&server, dir.path(), BOB, bob).await;
-    // Bob's credential is bob's login, and alice's is alice's: the check
-    // is across users, and the token names its user (bead
-    // mimid-vc8m.5). Before the snapshot: an open of a user's table
-    // purges that user's old revoked rows.
-    let bobs_credentials = Arc::new(Credentials::open(&path, &bob.tenant).unwrap());
-    assert_eq!(
-        bobs_credentials
-            .logins()
-            .check_plain(alice.secret.as_bytes(), None)
-            .unwrap()
-            .tenant(),
-        Some(&alice.tenant)
-    );
-    assert_eq!(
-        bobs_credentials
-            .logins()
-            .check_plain(bob.secret.as_bytes(), None)
-            .unwrap()
-            .tenant(),
-        Some(&bob.tenant)
-    );
-    // Bob's revoked credential is old enough to purge, so that alice's
-    // open of her table, which purges hers, is seen not to purge his.
-    Connection::open(&path)
-        .unwrap()
-        .execute(
-            "UPDATE credentials SET revoked_at = 1 WHERE user_id = ?1 AND revoked_at IS NOT NULL",
-            [bob.tenant.user_id().get()],
-        )
-        .unwrap();
-    let bobs_rows = rows_of(&path, &bob.tenant);
-    assert!(
-        bobs_rows.values().map(Vec::len).sum::<usize>() > 10,
-        "bob has rows to keep: {bobs_rows:#?}"
-    );
     let mine: Vec<&str> = alice.markers.iter().map(String::as_str).collect();
 
-    // ---- reads, as alice ----
-    let store = open(&server, dir.path(), ALICE, &alice.tenant).await;
+    // ---- reads, as alice, of a daemon of both ----
+    let config = table_config(
+        &server,
+        dir.path(),
+        "[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.canary\"\n",
+    );
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 2);
+    let store = Arc::clone(&daemon.alice);
     assert_eq!(store.tenant(), &alice.tenant);
+    assert_eq!(daemon.bob().tenant(), &bob.tenant);
     {
         let state = store.state();
         let records = format!("{:?} {:?} {:?}", state.rooms, state.messages, state.people);
@@ -350,17 +316,21 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         &[alice.own_blob.as_str()],
         &bob,
     );
+    let peers = format!("{:?}", store.peers().await.unwrap());
+    only_mine("the peer table", &peers, &[mine[5]], &bob);
 
-    // A credential is its own user's only.
-    let credentials = Arc::new(Credentials::open(&path, store.tenant()).unwrap());
-    let login = credentials
-        .logins()
-        .check_plain(alice.secret.as_bytes(), None)
-        .expect("alice's password is alice's login");
-    assert_eq!(login.tenant(), Some(&alice.tenant));
+    // A credential is its own user's only, under its own name only.
+    let credentials = Credentials::open(&path, &alice.tenant).unwrap();
+    let logins = credentials.logins();
+    assert_eq!(
+        logins
+            .check_plain(alice.secret.as_bytes(), None)
+            .unwrap()
+            .tenant(),
+        Some(&alice.tenant)
+    );
     for name in ["alice", "bob"] {
         let username = Some(name.as_bytes());
-        let logins = credentials.logins();
         assert_eq!(
             logins
                 .check_plain(bob.secret.as_bytes(), username)
@@ -377,8 +347,8 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
     }
     let listed = format!("{:?}", credentials.list());
     only_mine("the credential list", &listed, &[mine[3]], &bob);
-
-    let push = PushSubscriptions::open(&path, store.tenant()).unwrap();
+    drop(credentials);
+    let push = PushSubscriptions::open(&path, &alice.tenant).unwrap();
     let endpoints = format!(
         "{:?}",
         push.list("irc")
@@ -388,36 +358,35 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
             .collect::<Vec<_>>()
     );
     only_mine("the push subscriptions", &endpoints, &[mine[4]], &bob);
+    drop(push);
 
-    let peers = format!("{:?}", store.peers().await.unwrap());
-    only_mine("the peer table", &peers, &[mine[5]], &bob);
-
-    // JMAP, through the handlers over the store.
-    let account = Id::from("alice");
-    let chat =
-        Arc::new(AgentChat::over(Arc::clone(&store), account.clone(), Options::default()).unwrap());
-    let mut dispatcher = Dispatcher::new();
-    AgentChat::register(&chat, &mut dispatcher);
-    let chats = call(&dispatcher, &account, "Chat/get", json!({"ids": null})).await;
+    // JMAP over HTTP, with alice's password.
+    let client = Client::connect(&daemon.base(), &alice.secret).await;
+    let bobs_client = Client::connect(&daemon.base(), &bob.secret).await;
+    only_mine(
+        "the JMAP Session",
+        &client.session.to_string(),
+        &[ALICE],
+        &bob,
+    );
+    assert!(
+        !client.session.to_string().contains(BOB),
+        "{}",
+        client.session
+    );
+    let chats = client.call("Chat/get", json!({"ids": null})).await;
     let mut ids = Vec::new();
     for chat in chats["list"].as_array().unwrap() {
-        let query = call(
-            &dispatcher,
-            &account,
-            "Message/query",
-            json!({"filter": {"chatId": chat["id"].clone()}}),
-        )
-        .await;
+        let query = client
+            .call(
+                "Message/query",
+                json!({"filter": {"chatId": chat["id"].clone()}}),
+            )
+            .await;
         ids.extend(query["ids"].as_array().unwrap().iter().cloned());
     }
-    let messages = call(&dispatcher, &account, "Message/get", json!({"ids": ids})).await;
-    let contacts = call(
-        &dispatcher,
-        &account,
-        "ChatContact/get",
-        json!({"ids": null}),
-    )
-    .await;
+    let messages = client.call("Message/get", json!({"ids": ids})).await;
+    let contacts = client.call("ChatContact/get", json!({"ids": null})).await;
     only_mine("JMAP Chat/get", &chats.to_string(), &[mine[0]], &bob);
     only_mine("JMAP Message/get", &messages.to_string(), &[mine[1]], &bob);
     only_mine(
@@ -426,79 +395,72 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         &[mine[2]],
         &bob,
     );
+    // alice's credential naming bob's account: an unknown account, and
+    // nothing of bob's in the answer.
+    for method in ["Chat/get", "ChatContact/get"] {
+        let (name, answer) =
+            call_as(&client, &bobs_client.account, method, json!({"ids": null})).await;
+        assert_eq!(name, "error", "{method}: {answer}");
+        assert_eq!(answer["type"], "accountNotFound", "{method}: {answer}");
+        only_mine(method, &answer.to_string(), &[], &bob);
+    }
 
-    // IRC, through the front end over the store, logged in with alice's
-    // password; bob's is refused.
-    let irc = IrcFrontEnd::bind(
-        Arc::clone(&store),
-        IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.canary"),
-        Arc::clone(&credentials),
-        None,
-    )
-    .await
-    .unwrap();
-    let irc_addr = irc.local_addr();
-    let (stop_irc, stopped) = tokio::sync::watch::channel(false);
-    let serving = tokio::spawn(irc.serve(stopped));
-    let (mut client, _) = Irc::register(
+    // IRC, logged in with alice's password; bob's is refused under
+    // alice's nick.
+    let irc_addr = daemon.irc.unwrap();
+    let (mut irc, _) = Irc::register(
         irc_addr,
         &alice.secret,
         "alice",
         &["batch", "message-tags", "server-time", "draft/chathistory"],
     )
     .await;
-    client.send("LIST").await;
-    let listed = client.sync().await;
+    irc.send("LIST").await;
+    let listed = irc.sync().await;
     let channels: Vec<String> = listed
         .iter()
         .filter(|m| m.command == "322")
         .map(|m| m.params[1].clone())
         .collect();
     assert_eq!(channels.len(), 1, "alice's one room: {listed:#?}");
-    client
-        .send(&format!("CHATHISTORY LATEST {} * 50", channels[0]))
+    irc.send(&format!("CHATHISTORY LATEST {} * 50", channels[0]))
         .await;
-    let history: Vec<String> = client.sync().await.into_iter().map(|m| m.raw).collect();
+    let history: Vec<String> = irc.sync().await.into_iter().map(|m| m.raw).collect();
     only_mine("IRC CHATHISTORY", &history.join("\n"), &[mine[1]], &bob);
-    let mut refused = Irc::connect(irc_addr).await;
-    refused.send(&format!("PASS {}", bob.secret)).await;
-    refused.send("NICK bob").await;
-    refused.send("USER bob 0 * :bob").await;
-    let answer = refused
-        .until("a refusal", |m| m.command == "464" || m.command == "001")
-        .await;
-    assert_eq!(answer.command, "464", "bob's password is no login here");
-    drop(refused);
-    drop(client);
-    stop_irc.send(true).unwrap();
-    serving.await.unwrap();
-    // A login is bound to its user: alice's store behind a front end
-    // given bob's table, where bob's password matches, still refuses it.
-    let crossed = IrcFrontEnd::bind(
-        Arc::clone(&store),
-        IrcOptions::new("127.0.0.1:0".parse().unwrap(), "irc.canary"),
-        Arc::clone(&bobs_credentials),
-        None,
-    )
-    .await
-    .unwrap();
-    let crossed_addr = crossed.local_addr();
-    let (stop_crossed, stopped) = tokio::sync::watch::channel(false);
-    let serving = tokio::spawn(crossed.serve(stopped));
-    let mut refused = Irc::connect(crossed_addr).await;
-    refused.send(&format!("PASS {}", bob.secret)).await;
-    refused.send("NICK bob").await;
-    refused.send("USER bob 0 * :bob").await;
-    let answer = refused
-        .until("a refusal", |m| m.command == "464" || m.command == "001")
-        .await;
-    assert_eq!(answer.command, "464", "bob's login is not alice's store's");
-    drop(refused);
-    stop_crossed.send(true).unwrap();
-    serving.await.unwrap();
-    drop(bobs_credentials);
+    let everything: Vec<&str> = irc.seen.iter().map(|m| m.raw.as_str()).collect();
+    only_mine("IRC", &everything.join("\n"), &[mine[1]], &bob);
+    drop(irc);
+    assert_eq!(irc_answer(irc_addr, &bob.secret, "alice").await, "464");
+    drop((client, bobs_client));
+    drop(store);
+    daemon.stop().await;
 
-    // ---- deletes, as alice ----
+    // ---- deletes, as alice, through the daemon that serves her ----
+    // Bob's revoked credential is old enough to purge, so that alice's
+    // open of her table, which purges hers, is seen not to purge his.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE credentials SET revoked_at = 1 WHERE user_id = ?1 AND revoked_at IS NOT NULL",
+            [bob.tenant.user_id().get()],
+        )
+        .unwrap();
+    // Bob is not run for this half, so his own agent writes nothing.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE users SET disabled = 1 WHERE id = ?1",
+            [bob.tenant.user_id().get()],
+        )
+        .unwrap();
+    let bobs_rows = rows_of(&path, &bob.tenant);
+    assert!(
+        bobs_rows.values().map(Vec::len).sum::<usize>() > 10,
+        "bob has rows to keep: {bobs_rows:#?}"
+    );
+    let daemon = Multi::start(&config).await;
+    assert!(daemon.bob.is_none());
+    let store = Arc::clone(&daemon.alice);
     let message = store
         .state()
         .messages
@@ -522,20 +484,20 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         None,
         "alice's own file"
     );
+    let credentials = Credentials::open(&path, &alice.tenant).unwrap();
     credentials.revoke(mine[3], "canary").unwrap();
+    drop(credentials);
+    let push = PushSubscriptions::open(&path, &alice.tenant).unwrap();
     assert!(push.unregister("irc", mine[4]).unwrap());
+    drop(push);
     assert!(store.forget_peer(mine[5], None).await.unwrap() > 0);
     // The change feed of alice's session holds her deletes, none of bob's.
     let feed = format!("{:?}", store.changes_since(0).unwrap());
     only_mine("the change feed", &feed, &[], &bob);
-    drop(chat);
-    drop(dispatcher);
-    drop(credentials);
-    drop(push);
     // Opening alice's table again purges her old revoked rows, not his.
-    drop(Credentials::open(&path, store.tenant()).unwrap());
-    store.close().await.unwrap();
+    drop(Credentials::open(&path, &alice.tenant).unwrap());
     drop(store);
+    daemon.stop().await;
 
     // ---- bob's rows and files are as they were ----
     let now = rows_of(&path, &bob.tenant);
@@ -547,7 +509,7 @@ async fn one_users_reads_and_deletes_never_reach_the_others_rows() {
         .collect();
     assert!(changed.is_empty(), "bob's rows changed: {changed:#?}");
     assert_eq!(now, bobs_rows, "bob's tables");
-    let blobs = BlobStore::open(dir.path().join("blobs")).unwrap();
+    let blobs = BlobStore::open(state_dir(dir.path()).join(mimid_agent::BLOBS_DIR)).unwrap();
     assert!(
         blobs.get(&bob.own_blob).unwrap().is_some(),
         "bob's own file"

@@ -10,8 +10,12 @@
 //!   the daemon's one user (and the CLI's) as it starts that user's loops;
 //! - [`crate::users::add`] and [`crate::users::ensure`], enrolment, which
 //!   makes the row;
-//! - [`crate::users::only_user`], the operator's tools that read a
-//!   database file without a configuration (`dump`, `danger`);
+//! - [`crate::users::enabled_users`] and [`crate::users::enabled_at`],
+//!   the daemon that runs every enabled user of the table as it starts
+//!   each one's loops (bead mimid-vc8m.6);
+//! - [`crate::users::only_user`] and [`crate::users::named`], the
+//!   operator's tools that read a database file without a configuration
+//!   (`dump`, `danger`);
 //! - [`crate::users::accounts`], every user's row for mimid-agent-store's
 //!   credential checks, which hand on one user's `Tenant` only when a
 //!   credential of that user's matched (docs/design/multi-user-agent.md

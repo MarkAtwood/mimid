@@ -69,6 +69,13 @@ const GLOBAL: &[(&str, &str)] = &[
          user's (docs/design/multi-user-agent.md §4; bead mimid-vc8m.5)",
     ),
     (
+        "push_server_keys",
+        "keys that identify the agent and no user: the IRC front end's Web Push \
+         application-server (VAPID) key, which identifies the server to a push \
+         service and is advertised before a login picks the user \
+         (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6)",
+    ),
+    (
         "sqlite_sequence",
         "SQLite's own counter for AUTOINCREMENT columns",
     ),

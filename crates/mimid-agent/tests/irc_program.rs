@@ -515,7 +515,12 @@ async fn web_push_lives_in_irc_sqlite() {
         .map(|s| s.endpoint)
         .collect();
     assert_eq!(endpoints, [endpoint]);
-    assert!(kept.key("irc-vapid", || Err("none".to_owned())).is_ok());
+    // The VAPID key is the process's, in the global table (docs/design/
+    // multi-user-agent.md §5).
+    assert!(
+        kept.server_key("irc-vapid", || Err("none".to_owned()))
+            .is_ok()
+    );
     let agents = PushSubscriptions::open(
         &config.state_dir.join(mimid_agent::DATABASE_FILE),
         &agent_user,
@@ -526,7 +531,9 @@ async fn web_push_lives_in_irc_sqlite() {
         "nothing in the agent's"
     );
     assert!(
-        agents.key("irc-vapid", || Err("none".to_owned())).is_err(),
+        agents
+            .server_key("irc-vapid", || Err("none".to_owned()))
+            .is_err(),
         "no VAPID key in the agent's"
     );
 }

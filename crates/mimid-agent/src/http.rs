@@ -109,6 +109,20 @@
 //!    (decision mimid-1wgh.334 item 7): on the plain one the path is not
 //!    routed.
 //!
+//! **Whose.** The endpoint serves every user the daemon runs, each over
+//! that user's one store ([`Endpoint`], one per user; [`Listener`], one per
+//! listener): a request whose credential checks out is handed to the
+//! endpoint of the user the credential is of ([`Listener::route`]), and
+//! is served there, with that user's one account in the Session and that
+//! user's store behind every method, upload, download, stream and socket
+//! (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6). A login of no
+//! user the daemon runs is the same `401` as a wrong credential. A request
+//! naming another account is answered as one naming an account that does
+//! not exist: `accountNotFound` (RFC 8620 §3.6.2) from the API, `404`
+//! from an upload or download. An attachment link names no user: the
+//! link's MAC is the daemon's, and the blob must be live in some user's
+//! store.
+//!
 //! A response to a request whose `Origin` is in the list, the `401`
 //! included, carries `Access-Control-Allow-Origin` with that exact origin;
 //! with a non-empty list every response carries `Vary: Origin`. With the
@@ -170,7 +184,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
-use axum::middleware::{self, Next};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -190,7 +203,7 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-use mimid_agent_store::credentials::{CredentialId, Credentials, Login};
+use mimid_agent_store::credentials::{CredentialId, Credentials, Login, Logins};
 use mimid_agent_store::links::LINK_PATH;
 
 /// Resolves once `stop` is true (or its sender is gone). The `Ref`
@@ -363,12 +376,81 @@ const OCTET_STREAM: &str = "application/octet-stream";
 pub(crate) const NOT_FOUND_BODY: &str =
     r#"{"type":"about:blank","title":"Not Found","status":404}"#;
 
-/// What the routes share.
+/// What one listener's routes share, across the users it serves: the
+/// checks of [`guard`], and each user's [`Endpoint`] with its routes.
+pub(crate) struct Listener {
+    /// The credential checks, across users.
+    pub(crate) logins: Arc<Logins>,
+    /// Each user's endpoint and its routes, in the daemon's order.
+    pub(crate) users: Vec<(Arc<Endpoint>, Router)>,
+    /// Origins allowed cross-origin access (CORS), exactly as configured.
+    pub(crate) allowed_origins: Vec<String>,
+    /// The listening port, for the Host check.
+    pub(crate) port: u16,
+    /// The names the Host check accepts besides the loopback ones
+    /// ([`Endpoint::names`]).
+    pub(crate) names: Vec<String>,
+    /// The CA setup page, with `[tls] source = "local-ca"`.
+    pub(crate) local_ca: Option<Arc<CaPage>>,
+    /// The front-end WebSocket's mount, as [`Endpoint::frontend`].
+    pub(crate) frontend: Option<Arc<crate::frontend_socket::WebSocketMount>>,
+}
+
+impl Listener {
+    /// The endpoints of `users`, each user's with its routes, on one
+    /// listener: the first user's settings are the listener's (every
+    /// user's endpoint is built from the same configuration).
+    pub(crate) fn new(logins: Arc<Logins>, users: Vec<Arc<Endpoint>>) -> Option<Self> {
+        let first = users.first()?;
+        let (allowed_origins, port, names, local_ca, frontend) = (
+            first.allowed_origins.clone(),
+            first.port,
+            first.names.clone(),
+            first.local_ca.clone(),
+            first.frontend.clone(),
+        );
+        Some(Self {
+            logins,
+            users: users
+                .into_iter()
+                .map(|endpoint| {
+                    let routes = user_router(Arc::clone(&endpoint));
+                    (endpoint, routes)
+                })
+                .collect(),
+            allowed_origins,
+            port,
+            names,
+            local_ca,
+            frontend,
+        })
+    }
+
+    /// The endpoint and routes of `login`'s user: the one place a request
+    /// is bound to its user (docs/design/multi-user-agent.md §3, §5).
+    /// `None` for a login of no user this listener serves.
+    pub(crate) fn route(&self, login: &Login) -> Option<&(Arc<Endpoint>, Router)> {
+        let tenant = login.tenant()?;
+        self.users
+            .iter()
+            .find(|(endpoint, _)| endpoint.store.tenant() == tenant)
+    }
+
+    /// The first user's endpoint.
+    pub(crate) fn first(&self) -> Option<&Arc<Endpoint>> {
+        self.users.first().map(|(endpoint, _)| endpoint)
+    }
+}
+
+/// What one user's routes share.
 pub(crate) struct Endpoint {
     /// The credentials a bearer token is checked against.
     pub(crate) credentials: Arc<Credentials>,
-    /// The plaintext store the front ends share.
+    /// The user's plaintext store, which every front end serves the user
+    /// from.
     pub(crate) store: Arc<Store>,
+    /// Every user's store, for an attachment link, which names no user.
+    pub(crate) stores: Arc<Vec<Arc<Store>>>,
     /// The JMAP Chat front end; `None` with `[jmap] enabled = false`.
     pub(crate) jmap: Option<Jmap>,
     pub(crate) in_flight: Arc<Semaphore>,
@@ -750,9 +832,32 @@ pub(crate) fn session(
     Ok((session, state))
 }
 
-/// The endpoint's routes.
-pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
+/// A listener's routes: [`guard`], which hands a request to the routes of
+/// its login's user, and the routes that are no user's.
+pub(crate) fn router(listener: Arc<Listener>) -> Router {
     let router = Router::new()
+        .fallback(guard)
+        .with_state(Arc::clone(&listener));
+    // Beads mimid-wmdj.1.10, mimid-wmdj.1.15: the front-end protocol over
+    // a WebSocket, beside the guard, so its own checks
+    // (frontend_socket::websocket) are the ones on it, as on its own
+    // listener.
+    let router = match &listener.frontend {
+        Some(mount) => router.merge(crate::frontend_socket::websocket_router(Arc::clone(mount))),
+        None => router,
+    };
+    match &listener.local_ca {
+        // docs/design/frontend-auth.md §6.6: the CA setup page, on every
+        // listener of this endpoint, so it can be fetched over the HTTPS
+        // listener a phone will use and read locally with curl.
+        Some(page) => router.merge(ca_router(Arc::clone(page))),
+        None => router,
+    }
+}
+
+/// One user's routes, behind [`guard`].
+fn user_router(endpoint: Arc<Endpoint>) -> Router {
+    Router::new()
         .route("/.well-known/jmap", get(get_session))
         .route("/jmap/api", post(post_api))
         .route("/jmap/eventsource", get(get_eventsource))
@@ -785,28 +890,13 @@ pub(crate) fn router(endpoint: Arc<Endpoint>) -> Router {
         // ticket for the WebSocket.
         .route(WS_TICKET_PATH, post(post_ws_ticket))
         .layer(DefaultBodyLimit::max(MAX_SIZE_REQUEST))
-        .layer(middleware::from_fn_with_state(Arc::clone(&endpoint), guard))
-        .with_state(Arc::clone(&endpoint));
-    // Beads mimid-wmdj.1.10, mimid-wmdj.1.15: the front-end protocol over
-    // a WebSocket, merged after the guard's layer, so its own checks
-    // (frontend_socket::websocket) are the ones on it, as on its own
-    // listener.
-    let router = match &endpoint.frontend {
-        Some(mount) => router.merge(crate::frontend_socket::websocket_router(Arc::clone(mount))),
-        None => router,
-    };
-    match &endpoint.local_ca {
-        // docs/design/frontend-auth.md §6.6: the CA setup page, on every
-        // listener of this endpoint, so it can be fetched over the HTTPS
-        // listener a phone will use and read locally with curl.
-        Some(page) => router.merge(ca_router(Arc::clone(page))),
-        None => router,
-    }
+        .with_state(endpoint)
 }
 
 /// The Host check, the CORS preflight and the bearer token, in that order
-/// (see the module documentation); the CORS headers on the response.
-async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Next) -> Response {
+/// (see the module documentation), then the routes of the login's user
+/// ([`Listener::route`]); the CORS headers on the response.
+async fn guard(State(endpoint): State<Arc<Listener>>, request: Request) -> Response {
     if !host_allowed(
         request.headers(),
         request.uri(),
@@ -863,33 +953,42 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
     }
     // The checks are across users (docs/design/multi-user-agent.md §4).
     let login = presented.as_ref().and_then(|presented| match presented {
-        Presented::Ticket(ticket) => endpoint.credentials.redeem_ticket(ticket),
-        Presented::Bearer(secret) => endpoint.credentials.logins().check_bearer(secret, None),
-        Presented::Basic { username, secret } => endpoint.credentials.logins().check_bearer(
+        Presented::Ticket(ticket) => endpoint.logins.redeem_ticket(ticket),
+        Presented::Bearer(secret) => endpoint.logins.check_bearer(secret, None),
+        Presented::Basic { username, secret } => endpoint.logins.check_bearer(
             secret,
             (!username.is_empty()).then_some(username.as_slice()),
         ),
     });
-    // docs/design/multi-user-agent.md §3: a login is bound to the user
-    // whose credential matched. This endpoint serves one store, so a login
-    // of any other user's is no login here (bead mimid-vc8m.6 picks the
-    // store by it instead).
-    let login = login.filter(|login| login.tenant() == Some(endpoint.store.tenant()));
+    // docs/design/multi-user-agent.md §3, §5: a login is bound to the
+    // user whose credential matched, and served by that user's routes
+    // over that user's store; a login of no user served here is none.
+    let routes = match &login {
+        Some(login) => endpoint.route(login).map(|(_, routes)| routes.clone()),
+        // An attachment link and the CA page are no user's: any user's
+        // routes serve them, the link checked against every store.
+        None if link || ca => endpoint.users.first().map(|(_, routes)| routes.clone()),
+        None => None,
+    };
+    let login = login.filter(|_| routes.is_some());
     if let Some(login) = &login {
-        login_succeeded(&endpoint, login, presented.as_ref(), peer);
+        login_succeeded(&endpoint.logins, login, presented.as_ref(), peer);
     }
     let mut request = request;
-    let authorized = link || ca || login.is_some();
     if let Some(login) = login {
         request.extensions_mut().insert(login);
     }
-    let mut response = if authorized {
-        next.run(request).await
+    let mut response = if let Some(routes) = routes {
+        use tower::ServiceExt as _;
+        match routes.oneshot(request).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
     } else {
         // §7.1: the refusal is the protocol's normal one, after the
         // source's delay; never a silent drop.
         if !link && !ca {
-            login_failed(&endpoint, presented.as_ref(), peer).await;
+            login_failed(&endpoint.logins, presented.as_ref(), peer).await;
         }
         let mut response = problem_response(StatusCode::UNAUTHORIZED, UNAUTHORIZED_BODY);
         let headers = response.headers_mut();
@@ -1151,7 +1250,7 @@ const MAX_BASIC_LEN: usize = 512;
 /// the credential records the use with its peer, and §7.2's line is
 /// logged (INFO from the network, DEBUG on loopback).
 fn login_succeeded(
-    endpoint: &Endpoint,
+    logins: &Logins,
     login: &Login,
     presented: Option<&Presented>,
     peer: Option<SocketAddr>,
@@ -1159,10 +1258,8 @@ fn login_succeeded(
     let mechanism = presented.map_or("bearer", Presented::mechanism);
     match peer {
         Some(peer) => {
-            endpoint.credentials.limiter().succeeded(peer.ip());
-            endpoint
-                .credentials
-                .note_used(login.id, &format!("jmap {peer}"));
+            logins.limiter().succeeded(peer.ip());
+            logins.note_used(login.id, &format!("jmap {peer}"));
             if peer.ip().is_loopback() {
                 tracing::debug!(peer = %peer, mechanism, credential = %login.name, "JMAP login");
             } else {
@@ -1177,7 +1274,7 @@ fn login_succeeded(
             }
         }
         None => {
-            endpoint.credentials.note_used(login.id, "jmap");
+            logins.note_used(login.id, "jmap");
             tracing::debug!(mechanism, credential = %login.name, "JMAP login");
         }
     }
@@ -1186,11 +1283,7 @@ fn login_succeeded(
 /// Counts a failed login and waits the source's delay before the `401`
 /// (§7.1); logs it (§7.2). A request with no `Authorization` header at
 /// all is counted too: it is how a wrong-password client retries.
-async fn login_failed(
-    endpoint: &Endpoint,
-    presented: Option<&Presented>,
-    peer: Option<SocketAddr>,
-) {
+async fn login_failed(logins: &Logins, presented: Option<&Presented>, peer: Option<SocketAddr>) {
     let mechanism = presented.map_or("none", Presented::mechanism);
     let reason = match presented {
         None => "no-credential",
@@ -1203,8 +1296,7 @@ async fn login_failed(
         tracing::debug!(mechanism, reason, "JMAP login failed");
         return;
     };
-    let failure = endpoint
-        .credentials
+    let failure = logins
         .limiter()
         .failed(peer.ip(), presented.and_then(Presented::login_name));
     if failure.slowing_starts {
@@ -1524,7 +1616,14 @@ async fn attachment_link(
         tracing::debug!("agent attachment link refused");
         return not_found();
     }
-    let Some(attachment) = endpoint.store.live_attachment(&blob_id) else {
+    // The link names no user: the blob must be live in some user's store
+    // (docs/design/multi-user-agent.md §5), and blobs are one store for
+    // every user (§2.3).
+    let Some(attachment) = endpoint
+        .stores
+        .iter()
+        .find_map(|store| store.live_attachment(&blob_id))
+    else {
         return not_found();
     };
     let content = match tokio::task::spawn_blocking(move || blobs.get(&blob_id)).await {

@@ -98,9 +98,15 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(&config_path)?;
     // `service.instance.id` is the user's URI: a collector that holds
     // both this agent's export and its provider's can then tell whose
-    // agent it is.
-    let telemetry = Telemetry::new(config.telemetry.as_ref(), &config.user_uri)
-        .context("starting telemetry")?;
+    // agent it is. An agent of the users of its table has no one user,
+    // and is named by its state directory.
+    let instance = if config.serves_table() {
+        config.state_dir.display().to_string()
+    } else {
+        config.user_uri.clone()
+    };
+    let telemetry =
+        Telemetry::new(config.telemetry.as_ref(), &instance).context("starting telemetry")?;
     // The latency histograms (bead mimid-604m.11), after the global meter
     // provider `Telemetry::new` set, or they would be no-ops.
     if config.telemetry.as_ref().is_some_and(|t| t.metrics) {
