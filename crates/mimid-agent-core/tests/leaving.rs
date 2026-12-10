@@ -40,9 +40,12 @@ fn stored_group(agent: Agent, room: &str) -> (Identity, Member) {
     let path = agent.database_path().to_owned();
     let user = agent.user().to_owned();
     let key = agent.signature_public_key().to_vec();
+    let owner = agent.user_id().mls_owner();
     drop(agent);
     let group_id = group_id(&path, room);
-    let identity = Identity::load(user.as_bytes(), &key, Store::open(&path).unwrap()).unwrap();
+    let store =
+        Store::from_connection_for(rusqlite::Connection::open(&path).unwrap(), owner).unwrap();
+    let identity = Identity::load(user.as_bytes(), &key, store).unwrap();
     let member = Member::load(&identity, &group_id).unwrap();
     (identity, member)
 }

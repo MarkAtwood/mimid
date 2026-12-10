@@ -51,10 +51,12 @@ use serde_json::{Map, Value, json};
 /// table of OpenMLS's, which hold the private keys and the epoch
 /// secrets. `agent_state` is in it because its row is documented to
 /// hold no private key. The room catalogue's tables are in it: room URIs,
-/// who showed them and when.
-pub const PLAIN: [&str; 17] = [
+/// who showed them and when. `users` is not, since each row holds that
+/// user's live-stream token.
+pub const PLAIN: [&str; 18] = [
     "agent_state",
     "bans",
+    "blob_refs",
     "catalogue_details",
     "catalogue_rooms",
     "catalogue_sightings",
@@ -102,6 +104,10 @@ pub enum DumpError {
         /// What the system said.
         source: std::io::Error,
     },
+    /// The database holds more than one user's `agent_state`, and the
+    /// command names none (bead mimid-vc8m.7 will).
+    #[error("the database holds more than one user's agent_state row")]
+    ManyUsers,
     /// The database has no such table.
     #[error("no table {table}: `dump tables` lists them")]
     NoTable {
@@ -414,15 +420,26 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
     // crate's own.
     let mut agent = Value::Null;
     let user: Option<String> = if names.iter().any(|name| name == "agent_state") {
-        let row: Option<(String, String)> = sql(
+        // The database's one user's (bead mimid-vc8m.3; naming one of
+        // several is bead mimid-vc8m.7's).
+        let rows: Vec<(String, String)> = sql(
             path,
             connection
-                .query_row("SELECT user, record FROM agent_state", [], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional(),
+                .prepare(
+                    "SELECT users.user_uri, agent_state.record FROM agent_state
+                     JOIN users ON users.id = agent_state.user_id
+                     ORDER BY agent_state.user_id LIMIT 2",
+                )
+                .and_then(|mut select| {
+                    select
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect()
+                }),
         )?;
-        match row {
+        if rows.len() > 1 {
+            return Err(DumpError::ManyUsers);
+        }
+        match rows.into_iter().next() {
             Some((user, record)) => {
                 agent = mimid_agent_core::describe_state(&record)
                     .map_err(|source| DumpError::NotJson { source })?;
@@ -434,9 +451,11 @@ fn state(path: &Path, blobs: &Path, out: &mut dyn Write) -> Result<(), DumpError
         let json: Option<String> = sql(
             path,
             connection
-                .query_row("SELECT record FROM meta WHERE key = 'user'", [], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT record FROM meta WHERE key = 'user' ORDER BY user_id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
                 .optional(),
         )?;
         json.and_then(|text| serde_json::from_str(&text).ok())

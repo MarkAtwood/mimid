@@ -48,6 +48,9 @@ pub enum CliError {
     /// The credential table refused or failed.
     #[error(transparent)]
     Credentials(#[from] CredentialError),
+    /// The database's user could not be had.
+    #[error(transparent)]
+    Agent(#[from] mimid_agent_core::AgentError),
     /// The token file could not be written.
     #[error("the agent token")]
     Token(#[from] TokenError),
@@ -60,13 +63,22 @@ pub enum CliError {
     Tls(#[from] crate::tls::TlsError),
 }
 
-/// The credential table of `config`'s agent, opened as the CLI opens it.
+/// The credential table of `config`'s agent, opened as the CLI opens it:
+/// the user's, whose row is made from the configuration as the daemon
+/// makes it if this runs before the daemon's first start
+/// (`mimid_agent_core::users::single_user_at`; bead mimid-vc8m.3).
 ///
 /// # Errors
 ///
-/// [`CredentialError`].
-pub fn open_credentials(config: &Config) -> Result<Credentials, CredentialError> {
-    Credentials::open(&config.state_dir.join(mimid_agent_core::DATABASE_FILE))
+/// [`CliError::Agent`] if the database's user cannot be had (another
+/// user's database, an old one, an unreadable `token_file`), and
+/// [`CliError::Credentials`].
+pub fn open_credentials(config: &Config) -> Result<Credentials, CliError> {
+    let path = config.state_dir.join(mimid_agent_core::DATABASE_FILE);
+    let live_token = crate::daemon::read_server_token(&config.token_file)
+        .map_err(|e| CliError::Agent(mimid_agent_core::AgentError::Invalid(e.to_string())))?;
+    let user = mimid_agent_core::users::single_user_at(&path, &config.user_uri, &live_token)?;
+    Ok(Credentials::open(&path, user)?)
 }
 
 /// Runs `app-password <args>` for `config`, writing to `out`.

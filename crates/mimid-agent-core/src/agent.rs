@@ -1107,6 +1107,11 @@ pub struct Agent {
     /// ([`crate::hello`]).
     server_url: String,
     me: String,
+    /// The user's row in the database's `users` table, which every
+    /// per-user query of this agent names (bead mimid-vc8m.3). The one
+    /// place the agent keeps it, so that bead mimid-vc8m.4's `Tenant`
+    /// replaces it here.
+    user_id: crate::UserId,
     identity: Identity,
     state: State,
     dir: StateDir,
@@ -1324,12 +1329,14 @@ impl Agent {
             provider.close().await;
             return Err(error);
         }
-        let (identity, state) = dir.load_or_create(&config.user_uri, &config.did_webvh)?;
-        let peers =
-            crate::peers::Peers::open(identity.store().connection()).map_err(|e| dir.refused(e))?;
+        let (identity, state, user_id) =
+            dir.load_or_create(&config.user_uri, &config.token, &config.did_webvh)?;
+        let peers = crate::peers::Peers::open(identity.store().connection(), user_id)
+            .map_err(|e| dir.refused(e))?;
         provider.restore_sent(&state.sent);
         let mut agent = Self {
             me: config.user_uri,
+            user_id,
             server_url: config.server_url.clone(),
             identity,
             state,
@@ -1678,6 +1685,14 @@ impl Agent {
     #[must_use]
     pub fn database_path(&self) -> &Path {
         self.dir.path()
+    }
+
+    /// The user's row in the database's `users` table
+    /// ([`crate::users`]): what a caller that keeps per-user rows in the
+    /// agent's database ([`Agent::database_path`]) keys them by.
+    #[must_use]
+    pub fn user_id(&self) -> crate::UserId {
+        self.user_id
     }
 
     /// This device's Ed25519 signature public key: what the user's
@@ -3471,12 +3486,13 @@ impl Agent {
         self.record_acceptance(&chats).await?;
         // A room whose external Commit is waiting in the outbox for an
         // answer is finished by the next Agent::receive, never joined again.
-        let waiting: std::collections::BTreeSet<String> = outbox::all(self.connection())
-            .map_err(|e| self.dir.database_error("reading the outbox", e))?
-            .into_iter()
-            .filter(|entry| entry.kind == outbox::Kind::ExternalCommit)
-            .map(|entry| entry.room)
-            .collect();
+        let waiting: std::collections::BTreeSet<String> =
+            outbox::all(self.connection(), self.user_id)
+                .map_err(|e| self.dir.database_error("reading the outbox", e))?
+                .into_iter()
+                .filter(|entry| entry.kind == outbox::Kind::ExternalCommit)
+                .map(|entry| entry.room)
+                .collect();
         let mut rooms = Vec::new();
         for chat in chats {
             if self.state.rooms.contains_key(&chat.room)
@@ -3567,7 +3583,7 @@ impl Agent {
         {
             return Ok(());
         }
-        let waiting = outbox::all(self.connection())
+        let waiting = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .any(|entry| entry.kind == outbox::Kind::ExternalCommit);
@@ -3839,7 +3855,7 @@ impl Agent {
                 "this device is in {room} already"
             )));
         }
-        let waiting = outbox::all(self.connection())
+        let waiting = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .any(|entry| entry.kind == outbox::Kind::ExternalCommit && entry.room == room);
@@ -3954,7 +3970,7 @@ impl Agent {
                  can plug it back in, and devices another member removed do not come back so"
             )));
         }
-        let waiting = outbox::all(self.connection())
+        let waiting = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .any(|entry| entry.kind == outbox::Kind::ExternalCommit && entry.room == room);
@@ -4069,7 +4085,7 @@ impl Agent {
                 member.epoch()
             )));
         }
-        let waiting = outbox::all(self.connection())
+        let waiting = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .any(|entry| entry.room == room);
@@ -4329,11 +4345,12 @@ impl Agent {
         if self.state.gaps.is_empty() {
             return Ok(());
         }
-        let waiting: std::collections::BTreeSet<String> = outbox::all(self.connection())
-            .map_err(|e| self.dir.database_error("reading the outbox", e))?
-            .into_iter()
-            .map(|entry| entry.room)
-            .collect();
+        let waiting: std::collections::BTreeSet<String> =
+            outbox::all(self.connection(), self.user_id)
+                .map_err(|e| self.dir.database_error("reading the outbox", e))?
+                .into_iter()
+                .map(|entry| entry.room)
+                .collect();
         let rooms: Vec<String> = self.state.gaps.keys().cloned().collect();
         for room in rooms {
             if waiting.contains(&room) {
@@ -5159,6 +5176,7 @@ impl Agent {
             agent.state.sent = agent.provider.sent_digests();
             let entry = outbox::insert(
                 agent.connection(),
+                agent.user_id,
                 room,
                 outbox::Kind::Message,
                 &ciphertext,
@@ -5168,7 +5186,7 @@ impl Agent {
             )
             .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
             if silent {
-                outbox::mark_silent(agent.connection(), entry)
+                outbox::mark_silent(agent.connection(), agent.user_id, entry)
                     .map_err(|e| agent.dir.database_error("writing the outbox", e))?;
             }
             Ok((message, entry))
@@ -5384,7 +5402,7 @@ impl Agent {
     /// The outbox entry of a leave or a removal of this user's clients of
     /// `room` that an earlier call left without an answer, if any.
     fn waiting_departure(&self, room: &str) -> Result<Option<outbox::Pending>, AgentError> {
-        Ok(outbox::all(self.connection())
+        Ok(outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .find(|entry| {
@@ -5750,7 +5768,7 @@ impl Agent {
                 "{room} is not a self room this device may leave"
             )));
         }
-        let busy = outbox::all(self.connection())
+        let busy = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .into_iter()
             .any(|entry| entry.room == room);
@@ -6480,7 +6498,7 @@ impl Agent {
             self.state.handled.clear();
         }
         self.remember_sent()?;
-        journal::read(self.connection())
+        journal::read(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the journal", e))
     }
 
@@ -6574,7 +6592,7 @@ impl Agent {
     /// [`AgentError::Database`] if the journal cannot be written; the
     /// events then come again.
     pub fn acknowledge(&mut self, receipt: Receipt) -> Result<(), AgentError> {
-        journal::remove(self.connection(), &receipt)
+        journal::remove(self.connection(), self.user_id, &receipt)
             .map_err(|e| self.dir.database_error("acknowledging", e))
     }
 
@@ -6609,7 +6627,7 @@ impl Agent {
                 "fail point: acknowledging in the caller's transaction".to_owned(),
             ));
         }
-        journal::remove(transaction, &receipt)
+        journal::remove(transaction, self.user_id, &receipt)
             .map_err(|e| self.dir.database_error("acknowledging", e))
     }
 
@@ -6795,8 +6813,13 @@ impl Agent {
     /// save to the journal: both, or neither and the events wait for the
     /// next save. Inside [`Agent::in_transaction`] they commit with it.
     fn save(&mut self) -> Result<(), AgentError> {
-        crate::state::save(self.connection(), &self.state, &self.undelivered)
-            .map_err(|e| self.dir.database_error("writing the state", e))?;
+        crate::state::save(
+            self.connection(),
+            self.user_id,
+            &self.state,
+            &self.undelivered,
+        )
+        .map_err(|e| self.dir.database_error("writing the state", e))?;
         self.undelivered.clear();
         Ok(())
     }
@@ -6849,7 +6872,9 @@ impl Agent {
         // halves, because `roll_back` clears `undelivered`: an entry
         // durable before an attempt must not become one the attempt
         // drops.
-        if !self.undelivered.is_empty() || !crate::state::is_saved(self.connection(), &self.state) {
+        if !self.undelivered.is_empty()
+            || !crate::state::is_saved(self.connection(), self.user_id, &self.state)
+        {
             self.save()?;
         }
         if !self.connection().is_autocommit() {
@@ -6880,7 +6905,7 @@ impl Agent {
         self.peers.reload(self.identity.store().connection());
         self.undelivered.clear();
         self.deferred_commit = None;
-        match crate::state::read(self.connection(), &self.me) {
+        match crate::state::read(self.connection(), self.user_id, &self.me) {
             Ok(state) => self.state = state,
             Err(why) => tracing::error!(
                 name: "agent_state_not_reread",
@@ -6963,8 +6988,17 @@ impl Agent {
         let wire = encode(request)?;
         self.remember_request(request);
         self.state.sent = self.provider.sent_digests();
-        let id = outbox::insert(self.connection(), room, kind, &wire, None, &[], finish)
-            .map_err(|e| self.dir.database_error("writing the outbox", e))?;
+        let id = outbox::insert(
+            self.connection(),
+            self.user_id,
+            room,
+            kind,
+            &wire,
+            None,
+            &[],
+            finish,
+        )
+        .map_err(|e| self.dir.database_error("writing the outbox", e))?;
         Ok(outbox::Pending {
             id,
             room: room.to_owned(),
@@ -7029,6 +7063,7 @@ impl Agent {
             agent.state.sent = agent.provider.sent_digests();
             let id = outbox::insert(
                 agent.connection(),
+                agent.user_id,
                 room,
                 outbox::Kind::Commit,
                 &wire,
@@ -7169,7 +7204,7 @@ impl Agent {
     /// [`AgentError::Database`], and the agent's own errors in ending an
     /// entry.
     async fn finish_outbox(&mut self) -> Result<BTreeSet<String>, AgentError> {
-        let pending = outbox::all(self.connection())
+        let pending = outbox::all(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?;
         let mut held = BTreeSet::new();
         // A not-before that has passed, or whose room has no entry left,
@@ -7215,7 +7250,7 @@ impl Agent {
                         })?;
                         continue;
                     };
-                    let silent = outbox::is_silent(self.connection(), id)
+                    let silent = outbox::is_silent(self.connection(), self.user_id, id)
                         .map_err(|e| self.dir.database_error("reading the outbox", e))?;
                     let timed = crate::latency::ROUND_TRIP_SUBMIT.start();
                     let sent = self.provider.send(&entry.room, &message, silent).await;
@@ -7331,7 +7366,7 @@ impl Agent {
     ///
     /// [`AgentError::Database`] if the outbox cannot be read.
     pub fn backlog(&self) -> Result<crate::backlog::Backlog, AgentError> {
-        let entries = outbox::summary(self.connection())
+        let entries = outbox::summary(self.connection(), self.user_id)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?;
         Ok(crate::backlog::build(
             &entries,
@@ -7349,6 +7384,7 @@ impl Agent {
         crate::backlog::BacklogReader {
             path: self.dir.path().to_path_buf(),
             user: self.me.clone(),
+            user_id: self.user_id,
             published: Arc::clone(&self.published),
         }
     }
@@ -7387,7 +7423,7 @@ impl Agent {
         again: bool,
         accepted_at: u64,
     ) -> Result<(), AgentError> {
-        let pending = outbox::get(self.connection(), entry)
+        let pending = outbox::get(self.connection(), self.user_id, entry)
             .map_err(|e| self.dir.database_error("reading the outbox", e))?
             .ok_or_else(|| AgentError::Invalid(format!("outbox entry {entry} is gone")))?;
         let room = pending.room.as_str();
@@ -7685,7 +7721,7 @@ impl Agent {
 
     /// Removes outbox entry `entry`.
     fn drop_outbox(&mut self, entry: i64) -> Result<(), AgentError> {
-        outbox::remove(self.connection(), entry)
+        outbox::remove(self.connection(), self.user_id, entry)
             .map_err(|e| self.dir.database_error("writing the outbox", e))
     }
 
@@ -8425,7 +8461,7 @@ impl Agent {
             return None;
         }
         let rank = commit_rank(member)?;
-        let queued = outbox::all(self.connection())
+        let queued = outbox::all(self.connection(), self.user_id)
             .map(|entries| entries.iter().any(|entry| entry.room == room))
             .unwrap_or(true);
         (!queued).then_some(rank)

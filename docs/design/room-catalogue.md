@@ -426,7 +426,9 @@ Bidi and zero-width characters stay; rendering them safely is the front
 end's (AGENTS.md: "Rendering safety ... is the JMAP client's job").
 
 **As built** (plan step 3, bead mimid-7n7n.41.3): the three tables at
-schema version 15 (`MIGRATE_FROM_14` only adds them, empty), with
+schema version 15 (`MIGRATE_FROM_14` only added them, empty; removed
+with every conversion at version 16, where the tables are keyed by
+user, docs/design/multi-user-agent.md §2.2), with
 `NOT NULL` on every column but `by`, `message` and `name`; the records
 `CatalogueRoom`, `Sighting` (`SightingKind`), `CatalogueDetails`
 (`DetailsSource`, and a `record` that is either a `LookupRefusal` or

@@ -1947,7 +1947,11 @@ Added on 2026-11-20:
     Whether the records can share `mls.sqlite` and one transaction with
     the MLS state was bead mimid-1vul.10. §3 step 9 puts them, the MLS
     state, the agent's state and the journal in one file,
-    `mimid.sqlite`, which replaces `chat.sqlite`.
+    `mimid.sqlite`, which replaces `chat.sqlite`. Versions 13 to 15 were
+    converted from the one before, adding empty tables; the multi-user
+    schema (version 16, bead mimid-vc8m.3; docs/design/multi-user-agent.md
+    §2.2) removed those conversions, and every older database is
+    refused again.
 
 11. **JMAP built from the store (Mark, 2026-11-20).** When the JMAP front
     end starts over a store, a record without `ext["jmap"]` (made while
@@ -2955,7 +2959,8 @@ Added on 2026-11-20:
     - **Keys and subscriptions** live in the agent's database, in tables
       of their own (`push_subscriptions`, `push_keys`) with their own
       `schema_version` row, `push` version 1 (mimid-agent-store
-      `push`), as the credential table does; the store's records and
+      `push`; version 2 keys both by user, bead mimid-vc8m.3), as the
+      credential table does; the store's records and
       schema version do not change. The VAPID key is a P-256 key made
       once. A subscription keeps the client's keys and whether its
       connection had message-tags and server-time, since a push "follows

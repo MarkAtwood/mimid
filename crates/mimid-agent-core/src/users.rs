@@ -1,0 +1,468 @@
+//! The users of the agent's database (docs/design/multi-user-agent.md
+//! §2.2; bead mimid-vc8m.3). INVENTED, NOT FROM SPEC as a whole: MIMI says
+//! nothing about how many users one client process serves.
+//!
+//! The database is laid out for many users of one provider: a `users`
+//! table, one row per user ([`SCHEMA`]), and a `user_id` column first in
+//! the key of every table whose rows belong to a user, mimid-agent-store's
+//! as well as this crate's. OpenMLS's tables carry the user as their
+//! `owner` instead ([`UserId::mls_owner`]; note §2.1). What is shared by
+//! every user (`schema_version`, `users` itself, the operator's `edits`)
+//! has no `user_id`; mimid-agent-store's schema test lists those.
+//!
+//! The daemon still runs one user ([`single_user`]): it makes that user's
+//! row on a fresh database and refuses a database of any other user, or of
+//! more than one (bead mimid-vc8m.6 runs N).
+//!
+//! The multi-user schema is a fresh one: a database of the single-user
+//! layout is refused with [`OldSchema`] and left as it is, not converted
+//! (Mark, 2026-12-10, on epic mimid-vc8m).
+//!
+//! # Limitations
+//!
+//! - `user_id` is declared `REFERENCES users(id)` with no `ON DELETE`
+//!   action, and the SQLite rusqlite bundles enforces foreign keys by
+//!   default: a per-user row needs its user's row first, and a user's row
+//!   cannot be deleted while any row of theirs is left (bead mimid-vc8m.7
+//!   deletes those first).
+//! - Until bead mimid-vc8m.4's `Tenant`, a [`UserId`] is a plain number
+//!   anyone can make: nothing yet proves that a caller may act for it.
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::uri::{normalized_uri, user_uri_domain};
+
+/// The `users` table (note §2.2). Made only if missing, by whichever part
+/// of the database is made first, so that every `user_id` column refers to
+/// a table that exists.
+pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    user_uri TEXT NOT NULL UNIQUE,
+    live_token TEXT NOT NULL,
+    scram_salt BLOB NOT NULL,
+    created_ms INTEGER NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0
+);
+";
+
+/// The octets of a user's `scram_salt` (note §2.2, §4). INVENTED VALUE,
+/// NOT FROM SPEC.
+pub const SCRAM_SALT_LEN: usize = 16;
+
+/// The `id` of a row of `users`: whose a per-user row is.
+///
+/// Until bead mimid-vc8m.4 a plain number; that bead's `Tenant`, which only
+/// a credential check or the daemon makes, is what will carry one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UserId(i64);
+
+impl UserId {
+    /// The user whose `users.id` is `id`.
+    #[must_use]
+    pub const fn new(id: i64) -> Self {
+        Self(id)
+    }
+
+    /// The `users.id`.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+
+    /// The owner under which the user's OpenMLS state is kept
+    /// (`mimi_mls::Store::from_connection_for`): the id as 8 octets, big
+    /// endian. INVENTED, NOT FROM SPEC (docs/design/multi-user-agent.md
+    /// §2.1): any encoding that differs per id would do, and this one is
+    /// fixed-length, so no owner is a prefix of another.
+    #[must_use]
+    pub fn mls_owner(self) -> Vec<u8> {
+        self.0.to_be_bytes().to_vec()
+    }
+}
+
+impl std::fmt::Display for UserId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl rusqlite::ToSql for UserId {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        self.0.to_sql()
+    }
+}
+
+/// A database part of a schema older than the multi-user one: the
+/// single-user layout, which this agent does not read or convert
+/// (Mark, 2026-12-10). The database is left as it was.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the database's {part} schema is version {found}; this agent reads version {required}, \
+     the multi-user schema, which needs a fresh database: nothing is converted, so move the \
+     old database away and start again (its identity and rooms are not carried over)"
+)]
+pub struct OldSchema {
+    /// The row of `schema_version`.
+    pub part: String,
+    /// Its version in the database.
+    pub found: i64,
+    /// The version this agent reads.
+    pub required: i64,
+}
+
+/// The `<name>` of a user URI `mimi://<provider>/u/<name>`, or `None` for
+/// anything else.
+#[must_use]
+pub fn name_of(user_uri: &str) -> Option<&str> {
+    user_uri_domain(user_uri)?;
+    user_uri.rsplit_once("/u/").map(|(_, name)| name)
+}
+
+/// Why [`single_user`] refused.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SingleUserError {
+    /// The database is another user's, or holds more than one.
+    #[error("{0}")]
+    Refused(String),
+    /// SQLite failed.
+    #[error("the users table")]
+    Database(#[from] rusqlite::Error),
+    /// The OS gave no random octets for the salt.
+    #[error("no random octets for the user's SCRAM salt")]
+    Random,
+}
+
+/// The user of a database that serves one (bead mimid-vc8m.3, plan step 8:
+/// the daemon is N = 1 until bead mimid-vc8m.6): on a database with no
+/// user, the row of `user_uri` is made, its `name` the URI's `/u/<name>`,
+/// its `live_token` `live_token` and a new random salt; on one whose only
+/// user is `user_uri`, that user, its `live_token` set to `live_token`
+/// (the configuration's is the one the stream uses). Run in the caller's
+/// transaction.
+///
+/// # Errors
+///
+/// [`SingleUserError::Refused`] if `user_uri` is not a user URI, the
+/// database's user is another, or it holds more than one;
+/// [`SingleUserError::Database`] and [`SingleUserError::Random`].
+pub fn single_user(
+    connection: &Connection,
+    user_uri: &str,
+    live_token: &str,
+) -> Result<UserId, SingleUserError> {
+    if name_of(user_uri).is_none() {
+        return Err(SingleUserError::Refused(format!(
+            "{user_uri} is not a mimi://<domain>/u/<name> user URI"
+        )));
+    }
+    let mut select = connection.prepare("SELECT id, user_uri FROM users ORDER BY id LIMIT 2")?;
+    let rows: Vec<(i64, String)> = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(select);
+    match rows.as_slice() {
+        [] => add(connection, user_uri, live_token),
+        [(id, uri)] if normalized_uri(uri) == normalized_uri(user_uri) => {
+            connection.execute(
+                "UPDATE users SET live_token = ?1 WHERE id = ?2 AND live_token IS NOT ?1",
+                params![live_token, id],
+            )?;
+            Ok(UserId(*id))
+        }
+        [(_, uri)] => Err(SingleUserError::Refused(format!(
+            "is for {uri}, not {user_uri}"
+        ))),
+        _ => Err(SingleUserError::Refused(
+            "holds more than one user; this agent runs one (bead mimid-vc8m.6 runs several)"
+                .to_owned(),
+        )),
+    }
+}
+
+/// [`single_user`] in the database at `path`, for a tool that opens the
+/// database while the daemon may hold it (the `app-password` CLI): the
+/// file and its directory are made private (0600 in 0700) if missing, a
+/// database of the single-user layout is refused before anything is
+/// written, and the row is made or read in a transaction of its own.
+///
+/// # Errors
+///
+/// [`crate::AgentError::OldSchema`] for a database of the single-user
+/// layout, left as it was; [`crate::AgentError::State`] if the file cannot
+/// be made or [`single_user`] refuses; [`crate::AgentError::Database`].
+pub fn single_user_at(
+    path: &std::path::Path,
+    user_uri: &str,
+    live_token: &str,
+) -> Result<UserId, crate::AgentError> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let state = |detail: String, source: Option<std::io::Error>| crate::AgentError::State {
+        path: path.to_owned(),
+        detail,
+        source,
+    };
+    let database = |what: &str, source: rusqlite::Error| crate::AgentError::Database {
+        path: path.to_owned(),
+        what: what.to_owned(),
+        source: source.into(),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| state("cannot create its directory".to_owned(), Some(e)))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| state("cannot create".to_owned(), Some(e)))?;
+    let connection = Connection::open(path).map_err(|e| database("opening", e))?;
+    connection
+        .busy_timeout(crate::state::BUSY_TIMEOUT)
+        .map_err(|e| database("configuring", e))?;
+    if let Some(found) = schema_version(&connection, crate::state::SCHEMA_PART)
+        .map_err(|e| database("reading the schema version", e))?
+        .filter(|found| *found < crate::SCHEMA_VERSION)
+    {
+        return Err(crate::AgentError::OldSchema {
+            path: path.to_owned(),
+            old: OldSchema {
+                part: crate::state::SCHEMA_PART.to_owned(),
+                found,
+                required: crate::SCHEMA_VERSION,
+            },
+        });
+    }
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| database("starting a transaction", e))?;
+    let user = connection
+        .execute_batch(SCHEMA)
+        .map_err(SingleUserError::from)
+        .and_then(|()| single_user(&connection, user_uri, live_token));
+    match user {
+        Ok(user) => {
+            connection
+                .execute_batch("COMMIT")
+                .map_err(|e| database("committing the user", e))?;
+            Ok(user)
+        }
+        Err(error) => {
+            let _ = connection.execute_batch("ROLLBACK");
+            Err(match error {
+                SingleUserError::Database(e) => database("reading the users table", e),
+                other => state(other.to_string(), None),
+            })
+        }
+    }
+}
+
+/// Adds the row of `user_uri`, its `name` the URI's `/u/<name>`, its
+/// `live_token` `live_token` and a new random salt, making the table if
+/// the database has none. Run in the caller's transaction.
+///
+/// # Errors
+///
+/// [`SingleUserError::Refused`] if `user_uri` is not a user URI;
+/// [`SingleUserError::Database`] for a name or URI already there, and
+/// SQLite's other failures; [`SingleUserError::Random`].
+pub fn add(
+    connection: &Connection,
+    user_uri: &str,
+    live_token: &str,
+) -> Result<UserId, SingleUserError> {
+    let name = name_of(user_uri).ok_or_else(|| {
+        SingleUserError::Refused(format!(
+            "{user_uri} is not a mimi://<domain>/u/<name> user URI"
+        ))
+    })?;
+    let mut salt = [0u8; SCRAM_SALT_LEN];
+    getrandom::fill(&mut salt).map_err(|_| SingleUserError::Random)?;
+    connection.execute_batch(SCHEMA)?;
+    connection.execute(
+        "INSERT INTO users (name, user_uri, live_token, scram_salt, created_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![name, user_uri, live_token, &salt[..], now_ms()],
+    )?;
+    Ok(UserId(connection.last_insert_rowid()))
+}
+
+/// The user of the row whose `user_uri` is `user_uri` ([`find`]), or a
+/// new row for it ([`add`]) if there is none. Run in the caller's
+/// transaction.
+///
+/// # Errors
+///
+/// Those of [`find`] and [`add`].
+pub fn ensure(
+    connection: &Connection,
+    user_uri: &str,
+    live_token: &str,
+) -> Result<UserId, SingleUserError> {
+    connection.execute_batch(SCHEMA)?;
+    match find(connection, user_uri)? {
+        Some(user) => Ok(user),
+        None => add(connection, user_uri, live_token),
+    }
+}
+
+/// The user of the row whose `user_uri` is `user_uri`, compared
+/// normalized, if there is one. Reads only.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn find(connection: &Connection, user_uri: &str) -> rusqlite::Result<Option<UserId>> {
+    let wanted = normalized_uri(user_uri).into_owned();
+    let mut select = connection.prepare("SELECT id, user_uri FROM users ORDER BY id")?;
+    let rows = select.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (id, uri) = row?;
+        if normalized_uri(&uri) == wanted {
+            return Ok(Some(UserId(id)));
+        }
+    }
+    Ok(None)
+}
+
+/// The one user of a database that serves one, with its user URI, for the
+/// operator's tools that read a database without a configuration
+/// (`dump`, `danger`): `None` with no user.
+///
+/// # Errors
+///
+/// [`SingleUserError::Refused`] if it holds more than one, and
+/// [`SingleUserError::Database`].
+pub fn only_user(connection: &Connection) -> Result<Option<(UserId, String)>, SingleUserError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    let mut select = connection.prepare("SELECT id, user_uri FROM users ORDER BY id LIMIT 2")?;
+    let rows: Vec<(i64, String)> = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [(id, uri)] => Ok(Some((UserId(*id), uri.clone()))),
+        _ => Err(SingleUserError::Refused(
+            "holds more than one user; name the user (bead mimid-vc8m.7)".to_owned(),
+        )),
+    }
+}
+
+/// The version `part` has in the database's `schema_version`, if the
+/// table and the row are there. Reads only.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn schema_version(connection: &Connection, part: &str) -> rusqlite::Result<Option<i64>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    connection
+        .query_row(
+            "SELECT version FROM schema_version WHERE part = ?1",
+            [part],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+/// Milliseconds since the UNIX epoch; 0 before it.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(SCHEMA).unwrap();
+        connection
+    }
+
+    /// The owner is the id's 8 octets, big endian.
+    #[test]
+    fn the_mls_owner_is_the_id_big_endian() {
+        assert_eq!(UserId::new(1).mls_owner(), [0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            UserId::new(0x0102_0304_0506_0708).mls_owner(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn the_name_is_the_uris_last_segment() {
+        assert_eq!(name_of("mimi://a.example/u/alice"), Some("alice"));
+        assert_eq!(name_of("mimi://a.example/r/alice"), None);
+        assert_eq!(name_of("mimi://a.example/u/a/b"), None);
+    }
+
+    /// A fresh database gets the user's row; the same user again is the
+    /// same row with the configuration's token; another user, or a second
+    /// row, is refused.
+    #[test]
+    fn one_user_is_made_kept_and_no_other_is_taken() {
+        let connection = database();
+        let alice = single_user(&connection, "mimi://a.example/u/alice", "t1").unwrap();
+        let (name, token, salt): (String, String, Vec<u8>) = connection
+            .query_row(
+                "SELECT name, live_token, scram_salt FROM users WHERE id = ?1",
+                [alice],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((name.as_str(), token.as_str()), ("alice", "t1"));
+        assert_eq!(salt.len(), SCRAM_SALT_LEN);
+        assert_eq!(
+            single_user(&connection, "mimi://A.EXAMPLE/u/alice", "t2").unwrap(),
+            alice
+        );
+        let token: String = connection
+            .query_row("SELECT live_token FROM users", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(token, "t2");
+        assert!(matches!(
+            single_user(&connection, "mimi://a.example/u/bob", "t"),
+            Err(SingleUserError::Refused(_))
+        ));
+        add(&connection, "mimi://a.example/u/bob", "t").unwrap();
+        assert!(
+            add(&connection, "mimi://b.example/u/bob", "t").is_err(),
+            "a name is one user's"
+        );
+        assert!(matches!(
+            single_user(&connection, "mimi://a.example/u/alice", "t"),
+            Err(SingleUserError::Refused(_))
+        ));
+        assert!(matches!(
+            only_user(&connection),
+            Err(SingleUserError::Refused(_))
+        ));
+    }
+}

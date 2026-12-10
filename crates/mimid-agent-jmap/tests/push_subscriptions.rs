@@ -118,7 +118,11 @@ impl Client {
         // The same database and the same store type the IRC front end
         // uses, so the front_end column is what separates them.
         let subscriptions = Arc::new(
-            PushSubscriptions::open(&state_dir.join(mimid_agent_core::DATABASE_FILE)).unwrap(),
+            PushSubscriptions::open(
+                &state_dir.join(mimid_agent_core::DATABASE_FILE),
+                agent.user_id(),
+            )
+            .unwrap(),
         );
         let chat = Arc::new(
             AgentChat::new(agent, Id::from("a0"), Options::default())

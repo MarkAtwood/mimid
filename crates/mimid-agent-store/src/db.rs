@@ -5,9 +5,16 @@
 //! reaches it through a connection of its own, so its saves do not wait for
 //! the agent's lock; SQLite keeps writers one at a time.
 //!
-//! One table per record type, each row a record by its key: the record as
-//! JSON (the serde form of [`crate::record`]) in `record`, and beside it
-//! the columns that name its room or user. The store holds every record in
+//! The database serves many users (docs/design/multi-user-agent.md §2.2;
+//! bead mimid-vc8m.3): every table here has `user_id`, the user's row in
+//! mimid-agent-core's `users`, first in its primary key, and a
+//! [`Database`] reads and writes one user's rows only. So the `meta`
+//! rows, the next sequence number of the user's messages among them, are
+//! each user's own.
+//!
+//! One table per record type, each row a record by its user and key: the
+//! record as JSON (the serde form of [`crate::record`]) in `record`, and
+//! beside it the columns that name its room or user. The store holds every record in
 //! memory ([`State`], with its own lookup indexes), so the database is read
 //! whole once at start and otherwise only written by key: it has no index
 //! beyond the primary keys. The schema version is the `store` row of the
@@ -22,19 +29,25 @@
 //! delivered (`Agent::acknowledge_in`), so the records of a delivery and
 //! its acknowledgement commit together. A store starts from an empty
 //! database; there is no conversion from the `chat.json` mimid-agent-jmap
-//! kept before the store (Mark, §7.10) or from the `chat.sqlite` of schema
-//! version 2. A database of the version before this one is brought up to
-//! date when only tables were added ([`SCHEMA_VERSION`]); one of any other
-//! version is refused, not converted.
+//! kept before the store (Mark, §7.10), from the `chat.sqlite` of schema
+//! version 2, or from the single-user database of the versions before
+//! [`SCHEMA_VERSION`], which is refused with [`FileError::OldSchema`] and
+//! left as it was (Mark, 2026-12-10). One of a later version is refused
+//! too.
+//!
+//! The blobs a user's records and front ends name are that user's rows of
+//! `blob_refs`, by the blob's SHA-256 in hex ([`Database::save_with`]):
+//! the blob files are shared by every user, and one is deleted only when
+//! no user names it (note §2.3; [`Database::blobs_of_others`]).
 //!
 //! The self-state registers ([`crate::self_state::merge`]) are kept apart
 //! from the records, because a [`State`] does not hold them: the
-//! `self_state` table has one row per register, by its op kind and key
+//! `self_state` table has one row per register of a user's, by its op kind and key
 //! (the normalized user or room URI, or an unknown op's bytes), with its
 //! version in `accepted_at` and `message_id` and the entry itself in
 //! `entry`, encoded as a one-entry self-state Snapshot (§6.2) so that
 //! loading decodes it as strictly as a received one. `self_state_watermark`
-//! holds the eviction watermark in its one row, or no row (decision
+//! holds the eviction watermark in the user's one row, or no row (decision
 //! mimid-1wgh.239). [`write_self_state`] writes the registers that changed
 //! in the caller's transaction. Times and kinds are `u64` and SQLite
 //! integers are `i64`: the columns hold the same 64 bits, so one past
@@ -42,8 +55,10 @@
 //!
 //! The room catalogue ([`crate::catalogue`]; docs/design/room-catalogue.md
 //! §4.1) has three tables of its own, with a column per field rather than
-//! a record as JSON: `catalogue_rooms` by room URI, `catalogue_sightings`
-//! by row id, and `catalogue_details` by room URI and epoch. A save
+//! a record as JSON: `catalogue_rooms` by user and room URI,
+//! `catalogue_sightings` by user and sighting id (each user's catalogue
+//! numbers its own), and `catalogue_details` by user, room URI and epoch.
+//! A save
 //! compares the catalogue with the one last read or written, room by room,
 //! and writes only the rooms that differ; a sighting row is inserted or
 //! deleted, never rewritten. Loading checks the rows against the
@@ -67,7 +82,7 @@
 //!   waits for the other's transaction up to [`BUSY_TIMEOUT`], then the
 //!   save fails and the next one writes what it would have.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use std::time::Duration;
@@ -75,6 +90,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use mimid_agent_core::UserId;
 
 use crate::catalogue::Catalogue;
 use crate::record::{
@@ -120,80 +137,37 @@ pub enum FileError {
     /// written, and the agent delivers it again.
     #[error("acknowledging what the agent delivered")]
     Acknowledge(#[source] mimid_agent_core::AgentError),
+    /// The database is of the single-user layout, which this version does
+    /// not read or convert (bead mimid-vc8m.3). Nothing in it was changed.
+    #[error("the plaintext store database {path}")]
+    OldSchema {
+        /// The database file.
+        path: PathBuf,
+        /// The store's version in it, and the one read.
+        #[source]
+        old: mimid_agent_core::OldSchema,
+    },
 }
 
-/// The schema this version reads and writes. A database of version 14
-/// is brought to it by adding the empty catalogue tables, one of version
-/// 13 by adding those and the empty self-state tables, one of version 12
-/// by adding those and the empty `clients` table; one of any other
-/// version is refused (§7.10: no conversions). Version 15 adds the
-/// `catalogue_rooms`, `catalogue_sightings` and `catalogue_details`
-/// tables of [`crate::catalogue`] (bead mimid-7n7n.41.3). Version 14 adds the
-/// `self_state` and `self_state_watermark` tables of
-/// [`crate::self_state::merge`] (bead mimid-7n7n.23.4). Version 13 adds the `clients` table
-/// of [`crate::record::Client`] records, and the
-/// [`crate::record::NoticeKind::NewDevice`] notice (bead
-/// mimid-7n7n.10.5). Version 12 adds the
-/// `hiddenRoom` tombstone of a one-to-one room hidden without leaving
-/// (bead mimid-2vcw). Version 11 sets each
-/// room's `direct` from its room-policy-04 §5 `fixed_membership` policy
-/// instead of its name and count (bead mimid-qrbe). Version 10 keeps each
-/// later version's whole MIMI message ID in a message's `aliases`, and
-/// the version a reaction names in its `inReplyTo` (bead mimid-y5or).
-/// Version 9 adds each
-/// room's `direct` (epic mimid-qqtk). Version 8 adds each
-/// message's `extensions` (epic mimid-qqtk). Version 7 adds each
-/// message's `reactions` (epic mimid-qqtk). Version 6 adds each
-/// message's `inReplyToId`, its `inReplyTo` exactly (epic mimid-qqtk).
-/// Version 5 adds each
-/// message's `expiry` and `readAt`, and each room's
-/// `messageExpirySeconds` (§7.20 to §7.23). Version 4 adds each
-/// message's `receivedAt`, its arrival here (§7.18). Version 3 (bead
-/// mimid-1vul.10) keeps the tables in the agent's database, with the
-/// version in its `schema_version` table; version 2 (bead mimid-1vul.11),
-/// in `chat.sqlite` under `user_version`, names every participant, sender,
-/// banned user and banner by URI; version 1 also allowed an unknown one.
-pub const SCHEMA_VERSION: i64 = 15;
-
-/// What brings a database of version 12 to version 13: the `clients`
-/// table, empty. Every record of version 12 reads as it is in version 13,
-/// which only adds a record type and a notice kind, so nothing is
-/// rewritten; the first sync then records every device it finds as first
-/// seen, with no new-device notice (docs/design/identity-trust.md §5.4).
-/// [`MIGRATE_FROM_13`] then takes it on.
-const MIGRATE_FROM_12: &str = "
-CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
-UPDATE schema_version SET version = 13 WHERE part = 'store';
-";
-
-/// What brings a database of version 13 to version 14: the self-state
-/// tables, empty. Nothing else changed, so nothing is rewritten.
-/// [`MIGRATE_FROM_14`] then takes it on.
-const MIGRATE_FROM_13: &str = "
-CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
-                         accepted_at INTEGER NOT NULL, message_id BLOB NOT NULL,
-                         entry BLOB NOT NULL, PRIMARY KEY (kind, key));
-CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0),
-                                   accepted_at INTEGER NOT NULL,
-                                   message_id BLOB NOT NULL);
-UPDATE schema_version SET version = 14 WHERE part = 'store';
-";
-
-/// What brings a database of version 14 to [`SCHEMA_VERSION`]: the
-/// catalogue tables, empty (docs/design/room-catalogue.md §4.1). Nothing
-/// else changed, so nothing is rewritten, and the catalogue starts empty:
-/// nothing received before is scanned again.
-const MIGRATE_FROM_14: &str = "
-CREATE TABLE catalogue_rooms (uri TEXT PRIMARY KEY NOT NULL, first_met INTEGER NOT NULL,
-                              last_met INTEGER NOT NULL, ext TEXT NOT NULL);
-CREATE TABLE catalogue_sightings (id INTEGER PRIMARY KEY NOT NULL, uri TEXT NOT NULL,
-                                  kind INTEGER NOT NULL, at INTEGER NOT NULL,
-                                  by TEXT, message TEXT, name TEXT);
-CREATE TABLE catalogue_details (uri TEXT NOT NULL, epoch INTEGER NOT NULL,
-                                fetched_at INTEGER NOT NULL, source INTEGER NOT NULL,
-                                record TEXT NOT NULL, PRIMARY KEY (uri, epoch));
-UPDATE schema_version SET version = 15 WHERE part = 'store';
-";
+/// The schema this version reads and writes. Version 16 is the
+/// multi-user schema (bead mimid-vc8m.3): `user_id` first in every
+/// table's key, and the `blob_refs` table. It is a fresh schema: a
+/// database of an earlier version is refused ([`FileError::OldSchema`]),
+/// not converted (Mark, 2026-12-10). Of the single-user versions, 15 added
+/// the catalogue tables of [`crate::catalogue`] (bead mimid-7n7n.41.3), 14
+/// the `self_state` and `self_state_watermark` tables of
+/// [`crate::self_state::merge`] (bead mimid-7n7n.23.4), 13 the `clients`
+/// table of [`crate::record::Client`] records and the
+/// [`crate::record::NoticeKind::NewDevice`] notice (bead mimid-7n7n.10.5),
+/// 12 the `hiddenRoom` tombstone (bead mimid-2vcw), 11 each room's
+/// `direct` from its room-policy-04 §5 `fixed_membership` policy (bead
+/// mimid-qrbe), 10 each later version's whole MIMI message ID in a
+/// message's `aliases` (bead mimid-y5or), 9 to 6 each room's `direct` and
+/// each message's `extensions`, `reactions` and `inReplyToId` (epic
+/// mimid-qqtk), 5 expiry (§7.20 to §7.23), 4 `receivedAt` (§7.18), and 3
+/// (bead mimid-1vul.10) moved the tables into the agent's database; 2
+/// (bead mimid-1vul.11) and 1 were `chat.sqlite`.
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// The store's row in `schema_version`.
 const SCHEMA_PART: &str = "store";
@@ -208,33 +182,52 @@ CREATE TABLE IF NOT EXISTS schema_version (part TEXT PRIMARY KEY NOT NULL,
                                            version INTEGER NOT NULL);
 ";
 
-/// The schema's tables; only the records' JSON changed from version 1.
+/// The schema's tables, each user's rows by its `user_id` first
+/// (mimid-agent-core's `users`, made first if missing).
 const SCHEMA: &str = "
-CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
-CREATE TABLE rooms (key TEXT PRIMARY KEY NOT NULL, uri TEXT NOT NULL, record TEXT NOT NULL);
-CREATE TABLE people (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
-CREATE TABLE clients (key TEXT PRIMARY KEY NOT NULL, user TEXT NOT NULL, record TEXT NOT NULL);
-CREATE TABLE messages (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
-                       seq INTEGER NOT NULL, record TEXT NOT NULL);
-CREATE TABLE bans (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL, record TEXT NOT NULL);
-CREATE TABLE read_positions (key TEXT PRIMARY KEY NOT NULL, room TEXT NOT NULL,
-                             record TEXT NOT NULL);
-CREATE TABLE pending_attachments (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
-CREATE TABLE tombstones (key TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL);
-CREATE TABLE self_state (kind INTEGER NOT NULL, key BLOB NOT NULL,
+CREATE TABLE meta (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                   record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE rooms (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                    uri TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE people (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                     user TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE clients (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                      user TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE messages (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                       room TEXT NOT NULL, seq INTEGER NOT NULL, record TEXT NOT NULL,
+                       PRIMARY KEY (user_id, key));
+CREATE TABLE bans (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                   room TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE read_positions (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                             room TEXT NOT NULL, record TEXT NOT NULL,
+                             PRIMARY KEY (user_id, key));
+CREATE TABLE pending_attachments (user_id INTEGER NOT NULL REFERENCES users(id),
+                                  key TEXT NOT NULL, record TEXT NOT NULL,
+                                  PRIMARY KEY (user_id, key));
+CREATE TABLE tombstones (user_id INTEGER NOT NULL REFERENCES users(id), key TEXT NOT NULL,
+                         record TEXT NOT NULL, PRIMARY KEY (user_id, key));
+CREATE TABLE self_state (user_id INTEGER NOT NULL REFERENCES users(id),
+                         kind INTEGER NOT NULL, key BLOB NOT NULL,
                          accepted_at INTEGER NOT NULL, message_id BLOB NOT NULL,
-                         entry BLOB NOT NULL, PRIMARY KEY (kind, key));
-CREATE TABLE self_state_watermark (id INTEGER PRIMARY KEY NOT NULL CHECK (id = 0),
+                         entry BLOB NOT NULL, PRIMARY KEY (user_id, kind, key));
+CREATE TABLE self_state_watermark (user_id INTEGER PRIMARY KEY NOT NULL REFERENCES users(id),
                                    accepted_at INTEGER NOT NULL,
                                    message_id BLOB NOT NULL);
-CREATE TABLE catalogue_rooms (uri TEXT PRIMARY KEY NOT NULL, first_met INTEGER NOT NULL,
-                              last_met INTEGER NOT NULL, ext TEXT NOT NULL);
-CREATE TABLE catalogue_sightings (id INTEGER PRIMARY KEY NOT NULL, uri TEXT NOT NULL,
+CREATE TABLE catalogue_rooms (user_id INTEGER NOT NULL REFERENCES users(id),
+                              uri TEXT NOT NULL, first_met INTEGER NOT NULL,
+                              last_met INTEGER NOT NULL, ext TEXT NOT NULL,
+                              PRIMARY KEY (user_id, uri));
+CREATE TABLE catalogue_sightings (user_id INTEGER NOT NULL REFERENCES users(id),
+                                  id INTEGER NOT NULL, uri TEXT NOT NULL,
                                   kind INTEGER NOT NULL, at INTEGER NOT NULL,
-                                  by TEXT, message TEXT, name TEXT);
-CREATE TABLE catalogue_details (uri TEXT NOT NULL, epoch INTEGER NOT NULL,
+                                  by TEXT, message TEXT, name TEXT,
+                                  PRIMARY KEY (user_id, id));
+CREATE TABLE catalogue_details (user_id INTEGER NOT NULL REFERENCES users(id),
+                                uri TEXT NOT NULL, epoch INTEGER NOT NULL,
                                 fetched_at INTEGER NOT NULL, source INTEGER NOT NULL,
-                                record TEXT NOT NULL, PRIMARY KEY (uri, epoch));
+                                record TEXT NOT NULL, PRIMARY KEY (user_id, uri, epoch));
+CREATE TABLE blob_refs (user_id INTEGER NOT NULL REFERENCES users(id), hash TEXT NOT NULL,
+                        PRIMARY KEY (user_id, hash));
 ";
 
 /// The tables, each with the columns beside `key` and `record`.
@@ -452,35 +445,51 @@ fn rows_of(state: &State) -> Result<Rows, FileError> {
     Ok(rows)
 }
 
-/// The store's SQLite database (see the module documentation).
+/// The store's SQLite database, one user's rows of it (see the module
+/// documentation).
 pub struct Database {
     path: PathBuf,
     connection: Connection,
+    /// Whose rows these are: every query names it. The one place a
+    /// database keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it
+    /// here.
+    user: UserId,
     /// The rows as last read or written.
     saved: Rows,
     /// The catalogue as last read or written.
     saved_catalogue: Catalogue,
+    /// The blobs the user names, for the next save to write
+    /// ([`Database::set_blob_refs`]).
+    blob_refs: BTreeSet<String>,
+    /// The user's `blob_refs` rows as last read or written.
+    saved_blob_refs: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Database")
             .field("path", &self.path)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
 
 impl Database {
-    /// Opens the database at `path`, creating it 0600 if it does not exist,
-    /// and the store's tables in it if it has none: the agent's database
-    /// ([`crate::Store::open_database`]), or any file of its own.
+    /// Opens `user`'s rows of the database at `path`, creating the file
+    /// 0600 if it does not exist, and the store's tables in it if it has
+    /// none: the agent's database ([`crate::Store::open_database`]), or any
+    /// file of its own. `user` is a row of mimid-agent-core's `users`
+    /// (`mimid_agent_core::users`), which a save needs and the open does
+    /// not.
     ///
     /// # Errors
     ///
     /// [`FileError::Io`] if the file cannot be created,
-    /// [`FileError::Database`] if SQLite fails, and
-    /// [`FileError::Malformed`] for a schema this version does not know.
-    pub fn open(path: &Path) -> Result<Self, FileError> {
+    /// [`FileError::Database`] if SQLite fails,
+    /// [`FileError::OldSchema`] for a database of the single-user layout,
+    /// which is left as it was, and [`FileError::Malformed`] for a later
+    /// schema.
+    pub fn open(path: &Path, user: UserId) -> Result<Self, FileError> {
         // Created 0600 first, so SQLite never makes it with wider
         // permissions; its `-wal` and `-shm` files take the file's.
         let mut options = std::fs::OpenOptions::new();
@@ -499,13 +508,35 @@ impl Database {
             source,
         };
         let mut connection = Connection::open(path).map_err(database)?;
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
+        // Read before anything is written, so a database refused here is
+        // left as it was (bead mimid-vc8m.3).
+        let version =
+            mimid_agent_core::users::schema_version(&connection, SCHEMA_PART).map_err(database)?;
+        match version {
+            None | Some(SCHEMA_VERSION) => {}
+            Some(found) if found < SCHEMA_VERSION => {
+                return Err(FileError::OldSchema {
+                    path: path.to_owned(),
+                    old: mimid_agent_core::OldSchema {
+                        part: SCHEMA_PART.to_owned(),
+                        found,
+                        required: SCHEMA_VERSION,
+                    },
+                });
+            }
+            Some(other) => {
+                return Err(malformed(format!(
+                    "schema version {other}; this agent reads only version {SCHEMA_VERSION}"
+                )));
+            }
+        }
         // A deleted record's text is overwritten, not left in a free page
         // (a deleted chat, §7.9). With a log the zeroed page reaches
         // `mimid.sqlite` at the next checkpoint, not at the commit.
         connection
             .pragma_update(None, "secure_delete", true)
             .map_err(database)?;
-        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
         // A write-ahead log, so a writer among the four connections this
         // process opens on the file stops excluding every reader and a
         // commit fsyncs once instead of four times (decision
@@ -541,6 +572,8 @@ impl Database {
             .map_err(database)?;
         match version {
             None => {
+                tx.execute_batch(mimid_agent_core::users::SCHEMA)
+                    .map_err(database)?;
                 tx.execute_batch(SCHEMA).map_err(database)?;
                 tx.execute(
                     "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
@@ -550,26 +583,29 @@ impl Database {
                 tx.commit().map_err(database)?;
             }
             Some(SCHEMA_VERSION) => drop(tx),
-            Some(version @ 12..=14) => {
-                let steps = [MIGRATE_FROM_12, MIGRATE_FROM_13, MIGRATE_FROM_14];
-                for step in &steps[usize::try_from(version - 12).unwrap_or_default()..] {
-                    tx.execute_batch(step).map_err(database)?;
-                }
-                tx.commit().map_err(database)?;
-            }
+            // Another connection wrote a version between the read above
+            // and this transaction.
             Some(other) => {
                 return Err(malformed(format!(
-                    "schema version {other}; this agent reads only version \
-                     {SCHEMA_VERSION}, and converts only one of version 12, 13 or 14"
+                    "schema version {other}; this agent reads only version {SCHEMA_VERSION}"
                 )));
             }
         }
         Ok(Self {
             path: path.to_owned(),
             connection,
+            user,
             saved: Rows::new(),
             saved_catalogue: Catalogue::default(),
+            blob_refs: BTreeSet::new(),
+            saved_blob_refs: BTreeSet::new(),
         })
+    }
+
+    /// Whose rows these are.
+    #[must_use]
+    pub fn user(&self) -> UserId {
+        self.user
     }
 
     fn error(&self) -> impl FnOnce(rusqlite::Error) -> FileError + '_ {
@@ -592,9 +628,10 @@ impl Database {
         }
         select.push_str(" FROM ");
         select.push_str(table);
+        select.push_str(" WHERE user_id = ?1");
         let mut statement = self.connection.prepare(&select).map_err(self.error())?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([self.user], |row| {
                 let key: String = row.get(0)?;
                 let record: String = row.get(1)?;
                 let columns = (0..columns.len())
@@ -621,9 +658,11 @@ impl Database {
     pub fn load(&mut self, user: &str) -> Result<Option<State>, FileError> {
         let stored: Option<String> = self
             .connection
-            .query_row("SELECT record FROM meta WHERE key = ?1", [USER], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT record FROM meta WHERE user_id = ?1 AND key = ?2",
+                params![self.user, USER],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(self.error())?;
         let Some(stored) = stored else {
@@ -696,6 +735,8 @@ impl Database {
         // in another form is written again at the next save.
         self.saved = rows;
         self.saved_catalogue = state.catalogue.clone();
+        self.saved_blob_refs = self.read_blob_refs()?;
+        self.blob_refs = self.saved_blob_refs.clone();
         Ok(Some(state))
     }
 
@@ -739,21 +780,25 @@ impl Database {
         for (table, columns) in TABLES {
             let now = rows.get(table).unwrap_or(&empty);
             let before = self.saved.get(table).unwrap_or(&empty);
-            let mut insert = format!("INSERT OR REPLACE INTO {table} (key, record");
+            let mut insert = format!("INSERT OR REPLACE INTO {table} (user_id, key, record");
             for c in columns {
                 insert.push_str(", ");
                 insert.push_str(c);
             }
-            insert.push_str(") VALUES (?1, ?2");
+            insert.push_str(") VALUES (?1, ?2, ?3");
             for i in 0..columns.len() {
-                insert.push_str(&format!(", ?{}", i + 3));
+                insert.push_str(&format!(", ?{}", i + 4));
             }
             insert.push(')');
             for (key, row) in now {
                 if before.get(key) == Some(row) {
                     continue;
                 }
-                let mut values: Vec<rusqlite::types::Value> = vec![text(key), text(&row.record)];
+                let mut values: Vec<rusqlite::types::Value> = vec![
+                    rusqlite::types::Value::Integer(self.user.get()),
+                    text(key),
+                    text(&row.record),
+                ];
                 values.extend(row.columns.iter().cloned());
                 tx.execute(&insert, rusqlite::params_from_iter(values))
                     .map_err(database)?;
@@ -761,18 +806,25 @@ impl Database {
             }
             for key in before.keys() {
                 if !now.contains_key(key) {
-                    tx.execute(&format!("DELETE FROM {table} WHERE key = ?1"), params![key])
-                        .map_err(database)?;
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE user_id = ?1 AND key = ?2"),
+                        params![self.user, key],
+                    )
+                    .map_err(database)?;
                     written += 1;
                 }
             }
         }
-        written += write_catalogue(&tx, &self.saved_catalogue, &state.catalogue)?;
+        written += write_catalogue(&tx, self.user, &self.saved_catalogue, &state.catalogue)?;
+        written += write_blob_refs(&tx, self.user, &self.saved_blob_refs, &self.blob_refs)?;
         also(&tx)?;
         tx.commit().map_err(database)?;
         self.saved = rows;
         if self.saved_catalogue != state.catalogue {
             self.saved_catalogue = state.catalogue.clone();
+        }
+        if self.saved_blob_refs != self.blob_refs {
+            self.saved_blob_refs = self.blob_refs.clone();
         }
         Ok(written)
     }
@@ -784,11 +836,105 @@ impl Database {
     /// [`FileError::Database`] if SQLite fails.
     pub fn holds_store(&self) -> Result<bool, FileError> {
         self.connection
-            .query_row("SELECT 1 FROM meta WHERE key = ?1", [USER], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM meta WHERE user_id = ?1 AND key = ?2",
+                params![self.user, USER],
+                |_| Ok(()),
+            )
             .optional()
             .map(|found| found.is_some())
             .map_err(self.error())
     }
+
+    /// Sets the blobs the user's records and front ends name, which the
+    /// next save writes as the user's `blob_refs` rows (the ids that are
+    /// not blob ids are left out): what another user's store keeps
+    /// ([`Database::blobs_of_others`]; docs/design/multi-user-agent.md
+    /// §2.3).
+    pub fn set_blob_refs(&mut self, blobs: BTreeSet<String>) {
+        self.blob_refs = blobs
+            .into_iter()
+            .filter(|id| blob_hash(id).is_some())
+            .collect();
+    }
+
+    /// Every blob id another user of the database names, as of that
+    /// user's last save: a blob file this user's store finds unreferenced
+    /// is deleted only if no other user names it either (§2.3).
+    ///
+    /// # Errors
+    ///
+    /// [`FileError::Database`] if SQLite fails.
+    pub fn blobs_of_others(&self) -> Result<BTreeSet<String>, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT DISTINCT hash FROM blob_refs WHERE user_id != ?1")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], |row| row.get::<_, String>(0))
+            .map_err(self.error())?;
+        rows.map(|hash| hash.map(|hash| format!("{BLOB_ID_PREFIX}{hash}")))
+            .collect::<Result<_, _>>()
+            .map_err(self.error())
+    }
+
+    /// The user's `blob_refs` rows, as blob ids.
+    fn read_blob_refs(&self) -> Result<BTreeSet<String>, FileError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT hash FROM blob_refs WHERE user_id = ?1")
+            .map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], |row| row.get::<_, String>(0))
+            .map_err(self.error())?;
+        rows.map(|hash| hash.map(|hash| format!("{BLOB_ID_PREFIX}{hash}")))
+            .collect::<Result<_, _>>()
+            .map_err(self.error())
+    }
+}
+
+/// The prefix of a blob id before the hex SHA-256 that `blob_refs` keeps
+/// ([`crate::blobs`]).
+const BLOB_ID_PREFIX: &str = "s";
+
+/// The hex SHA-256 of blob id `id`, or `None` if it is not a blob id.
+fn blob_hash(id: &str) -> Option<&str> {
+    let hash = id.strip_prefix(BLOB_ID_PREFIX)?;
+    (hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(hash)
+}
+
+/// Writes in `tx` `user`'s `blob_refs` rows that differ between `before`
+/// and `now`, and returns how many it wrote or deleted.
+fn write_blob_refs(
+    tx: &Transaction<'_>,
+    user: UserId,
+    before: &BTreeSet<String>,
+    now: &BTreeSet<String>,
+) -> Result<usize, FileError> {
+    let sql = |e: rusqlite::Error| malformed(format!("writing the blob references: {e}"));
+    let mut written = 0;
+    for id in before.difference(now) {
+        if let Some(hash) = blob_hash(id) {
+            written += tx
+                .execute(
+                    "DELETE FROM blob_refs WHERE user_id = ?1 AND hash = ?2",
+                    params![user, hash],
+                )
+                .map_err(sql)?;
+        }
+    }
+    for id in now.difference(before) {
+        if let Some(hash) = blob_hash(id) {
+            written += tx
+                .execute(
+                    "INSERT OR IGNORE INTO blob_refs (user_id, hash) VALUES (?1, ?2)",
+                    params![user, hash],
+                )
+                .map_err(sql)?;
+        }
+    }
+    Ok(written)
 }
 
 impl Database {
@@ -802,10 +948,13 @@ impl Database {
     pub fn load_self_state(&self) -> Result<SelfStateTable, FileError> {
         let mut statement = self
             .connection
-            .prepare("SELECT kind, key, accepted_at, message_id, entry FROM self_state")
+            .prepare(
+                "SELECT kind, key, accepted_at, message_id, entry FROM self_state
+                 WHERE user_id = ?1",
+            )
             .map_err(self.error())?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map([self.user], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Vec<u8>>(1)?,
@@ -833,8 +982,8 @@ impl Database {
         let watermark = self
             .connection
             .query_row(
-                "SELECT accepted_at, message_id FROM self_state_watermark WHERE id = 0",
-                [],
+                "SELECT accepted_at, message_id FROM self_state_watermark WHERE user_id = ?1",
+                [self.user],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )
             .optional()
@@ -868,23 +1017,28 @@ impl Database {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database)?;
-        let written = write_self_state(&tx, table)?;
+        let written = write_self_state(&tx, self.user, table)?;
         tx.commit().map_err(database)?;
         table.written();
         Ok(written)
     }
 }
 
-/// Writes the registers and watermark that changed in `table` in `tx`,
-/// the caller's transaction (a sync's, with [`Database::save_with`]), and
-/// returns how many rows it wrote or deleted. The caller calls
-/// [`SelfStateTable::written`] once `tx` has committed.
+/// Writes the registers and watermark that changed in `user`'s `table` in
+/// `tx`, the caller's transaction (a sync's, with
+/// [`Database::save_with`]), and returns how many rows it wrote or
+/// deleted. The caller calls [`SelfStateTable::written`] once `tx` has
+/// committed.
 ///
 /// # Errors
 ///
 /// [`FileError::Malformed`] if SQLite fails or an entry cannot be
 /// encoded; the transaction should then be dropped.
-pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<usize, FileError> {
+pub fn write_self_state(
+    tx: &Transaction<'_>,
+    user: UserId,
+    table: &SelfStateTable,
+) -> Result<usize, FileError> {
     let sql = |e: rusqlite::Error| malformed(format!("writing self-state: {e}"));
     let (changed, watermark_changed) = table.changes();
     let mut written = 0;
@@ -899,9 +1053,11 @@ pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<
                 .encode()
                 .map_err(|e| malformed(format!("a self-state entry: {e}")))?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO self_state (kind, key, accepted_at, message_id, entry) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT OR REPLACE INTO self_state \
+                     (user_id, kind, key, accepted_at, message_id, entry) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
+                        user,
                         kind,
                         key.as_bytes(),
                         entry.accepted_at.cast_signed(),
@@ -913,8 +1069,8 @@ pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<
             }
             None => {
                 tx.execute(
-                    "DELETE FROM self_state WHERE kind = ?1 AND key = ?2",
-                    params![kind, key.as_bytes()],
+                    "DELETE FROM self_state WHERE user_id = ?1 AND kind = ?2 AND key = ?3",
+                    params![user, kind, key.as_bytes()],
                 )
                 .map_err(sql)?;
             }
@@ -924,11 +1080,14 @@ pub fn write_self_state(tx: &Transaction<'_>, table: &SelfStateTable) -> Result<
     if watermark_changed {
         match table.watermark() {
             Some(w) => tx.execute(
-                "INSERT OR REPLACE INTO self_state_watermark (id, accepted_at, message_id) \
-                 VALUES (0, ?1, ?2)",
-                params![w.accepted_at.cast_signed(), w.message_id.0.as_slice()],
+                "INSERT OR REPLACE INTO self_state_watermark (user_id, accepted_at, message_id) \
+                 VALUES (?1, ?2, ?3)",
+                params![user, w.accepted_at.cast_signed(), w.message_id.0.as_slice()],
             ),
-            None => tx.execute("DELETE FROM self_state_watermark", []),
+            None => tx.execute(
+                "DELETE FROM self_state_watermark WHERE user_id = ?1",
+                [user],
+            ),
         }
         .map_err(sql)?;
         written += 1;
@@ -953,7 +1112,7 @@ impl Database {
     fn read_catalogue(&self) -> Result<Catalogue, FileError> {
         let rooms = self
             .query_rows(
-                "SELECT uri, first_met, last_met, ext FROM catalogue_rooms",
+                "SELECT uri, first_met, last_met, ext FROM catalogue_rooms WHERE user_id = ?1",
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -975,7 +1134,8 @@ impl Database {
             .collect::<Result<Vec<_>, FileError>>()?;
         let sightings = self
             .query_rows(
-                "SELECT id, uri, kind, at, by, message, name FROM catalogue_sightings",
+                "SELECT id, uri, kind, at, by, message, name FROM catalogue_sightings
+                 WHERE user_id = ?1",
                 |row| -> rusqlite::Result<SightingRow> {
                     Ok((
                         row.get(0)?,
@@ -1006,7 +1166,8 @@ impl Database {
             .collect::<Result<Vec<_>, FileError>>()?;
         let details = self
             .query_rows(
-                "SELECT uri, epoch, fetched_at, source, record FROM catalogue_details",
+                "SELECT uri, epoch, fetched_at, source, record FROM catalogue_details
+                 WHERE user_id = ?1",
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -1033,14 +1194,17 @@ impl Database {
         Catalogue::from_rows(rooms, sightings, details).map_err(malformed)
     }
 
-    /// Every row `sql` selects, each as `read` makes it.
+    /// Every row `sql` selects with the user as `?1`, each as `read`
+    /// makes it.
     fn query_rows<T>(
         &self,
         sql: &str,
         read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>, FileError> {
         let mut statement = self.connection.prepare(sql).map_err(self.error())?;
-        let rows = statement.query_map([], read).map_err(self.error())?;
+        let rows = statement
+            .query_map([self.user], read)
+            .map_err(self.error())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(self.error())
     }
 }
@@ -1053,6 +1217,7 @@ impl Database {
 /// details row is replaced. A room gone takes its rows with it.
 fn write_catalogue(
     tx: &Transaction<'_>,
+    user: UserId,
     before: &Catalogue,
     now: &Catalogue,
 ) -> Result<usize, FileError> {
@@ -1066,7 +1231,10 @@ fn write_catalogue(
             "catalogue_details",
         ] {
             written += tx
-                .execute(&format!("DELETE FROM {table} WHERE uri = ?1"), [uri])
+                .execute(
+                    &format!("DELETE FROM {table} WHERE user_id = ?1 AND uri = ?2"),
+                    params![user, uri],
+                )
                 .map_err(sql)?;
         }
     }
@@ -1077,9 +1245,10 @@ fn write_catalogue(
         }
         if old.map(|o| &o.room) != Some(&entry.room) {
             tx.execute(
-                "INSERT OR REPLACE INTO catalogue_rooms (uri, first_met, last_met, ext) \
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT OR REPLACE INTO catalogue_rooms (user_id, uri, first_met, last_met, ext) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
+                    user,
                     uri,
                     entry.room.first_met.cast_signed(),
                     entry.room.last_met.cast_signed(),
@@ -1097,8 +1266,8 @@ fn write_catalogue(
         for id in old_sightings.keys().filter(|id| !new_ids.contains(*id)) {
             written += tx
                 .execute(
-                    "DELETE FROM catalogue_sightings WHERE id = ?1",
-                    [id.cast_signed()],
+                    "DELETE FROM catalogue_sightings WHERE user_id = ?1 AND id = ?2",
+                    params![user, id.cast_signed()],
                 )
                 .map_err(sql)?;
         }
@@ -1108,8 +1277,10 @@ fn write_catalogue(
             }
             tx.execute(
                 "INSERT OR REPLACE INTO catalogue_sightings \
-                 (id, uri, kind, at, by, message, name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (user_id, id, uri, kind, at, by, message, name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
+                    user,
                     s.id.cast_signed(),
                     s.uri,
                     s.kind.number(),
@@ -1124,13 +1295,18 @@ fn write_catalogue(
         }
         if old.and_then(|o| o.details.as_ref()) != entry.details.as_ref() {
             written += tx
-                .execute("DELETE FROM catalogue_details WHERE uri = ?1", [uri])
+                .execute(
+                    "DELETE FROM catalogue_details WHERE user_id = ?1 AND uri = ?2",
+                    params![user, uri],
+                )
                 .map_err(sql)?;
             if let Some(d) = &entry.details {
                 tx.execute(
-                    "INSERT INTO catalogue_details (uri, epoch, fetched_at, source, record) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO catalogue_details \
+                     (user_id, uri, epoch, fetched_at, source, record) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
+                        user,
                         uri,
                         d.epoch.cast_signed(),
                         d.fetched_at.cast_signed(),
@@ -1198,7 +1374,7 @@ mod tests {
     #[test]
     fn the_connection_does_not_flush_on_every_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(&dir.path().join("x.sqlite")).unwrap();
+        let database = Database::open(&dir.path().join("x.sqlite"), UserId::new(1)).unwrap();
         let synchronous: i64 = database
             .connection
             .query_row("PRAGMA synchronous", [], |row| row.get(0))

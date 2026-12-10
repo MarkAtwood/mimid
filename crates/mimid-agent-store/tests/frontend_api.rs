@@ -450,7 +450,7 @@ async fn the_socket_service_makes_an_app_password() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), &[ALICE]).await;
     let store = Arc::new(open(&server, dir.path(), "alice").await);
-    let credentials = Arc::new(Credentials::open(store.database_path()).unwrap());
+    let credentials = Arc::new(Credentials::open(store.database_path(), store.user_id()).unwrap());
     let lines = mimid_agent_store::service::run_for_socket(
         Arc::clone(&store),
         Some(Arc::clone(&credentials)),
@@ -496,7 +496,7 @@ async fn the_traits_answer_as_the_store_and_the_table() {
         Err(mimid_agent_store::api::BlobAccessError::NoBlobStore)
     ));
 
-    let credentials = Arc::new(Credentials::open(store.database_path()).unwrap());
+    let credentials = Arc::new(Credentials::open(store.database_path(), store.user_id()).unwrap());
     credentials.set_agent_token(b"the-agent-token").unwrap();
     let auth: Arc<dyn Authenticator> = credentials.clone();
     let login = auth.check_plain(b"the-agent-token").await.unwrap();

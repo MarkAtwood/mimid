@@ -622,6 +622,8 @@ Everything is under `state_dir`:
 
 The agent also refuses to start when `token_file` holds another user's token: the server's Session names the token's user, and it must be `user_uri`.
 
-A directory that holds files of an older layout (`state.json`, `mls.sqlite`, `chat.sqlite` or `agent.sqlite`) is refused; nothing is converted. A database of another schema version is refused too.
+A directory that holds files of an older layout (`state.json`, `mls.sqlite`, `chat.sqlite` or `agent.sqlite`) is refused; nothing is converted. A database of another schema version is refused too: one of the single-user layout (before the `users` table) is refused with an error naming the version it holds and the one the agent reads, and is left as it was; the agent needs a fresh state directory (docs/design/multi-user-agent.md §2.2).
+
+`mimid.sqlite` has one user, made from `user_uri` and `token_file` at the first start (or by the first `app-password` command). A database made for another `user_uri`, or holding more than one user, is refused.
 
 Keep `token_file` readable only by the user.

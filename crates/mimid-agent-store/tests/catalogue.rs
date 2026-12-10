@@ -3,7 +3,7 @@
 //! its value; eviction never takes a room the user is in; deleting,
 //! expiring or forgetting a message or its room leaves its sightings
 //! (decision mimid-1wgh.312); the same sightings in any order leave the
-//! same rooms; a database of schema version 14 gains the tables.
+//! same rooms.
 //!
 //! Oracles: the note's §4 and §8 "Store" and the decisions it cites.
 //! The tables are the store's own format, with no outside source; what
@@ -19,13 +19,22 @@ use mimid_agent_store::catalogue::{
     MAX_SIGHTINGS_PER_ROOM, NewSighting, Refused,
 };
 use mimid_agent_store::content::BodyType;
-use mimid_agent_store::db::{Database, SCHEMA_VERSION};
+use mimid_agent_store::db::Database;
 use mimid_agent_store::record::{
     CatalogueDetails, DetailsRecord, DetailsSource, LookupRefusal, Message, Octets, Room,
     RoomFacts, RoomStatus, Sender, SightingKind,
 };
 
 const BOB: &str = "mimi://a.example/u/bob";
+
+/// Bob's rows of the database at `path`, his `users` row made first if
+/// missing, as the agent makes it before the store opens.
+fn open(path: &std::path::Path) -> Database {
+    let user =
+        mimid_agent_core::users::ensure(&rusqlite::Connection::open(path).unwrap(), BOB, "token")
+            .unwrap();
+    Database::open(path, user).unwrap()
+}
 const ALICE: &str = "mimi://a.example/u/alice";
 
 fn room_uri(n: usize) -> String {
@@ -214,10 +223,10 @@ fn the_catalogue_reads_back_as_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let state = populated();
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     db.save(&state).unwrap();
     drop(db);
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     let loaded = db.load(BOB).unwrap().unwrap();
     assert_eq!(loaded.catalogue, state.catalogue);
     assert_eq!(shape(&loaded).len(), 2);
@@ -275,7 +284,7 @@ fn a_forgotten_or_evicted_room_leaves_no_row() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mimid.sqlite");
     let mut state = populated();
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     db.save(&state).unwrap();
     assert_eq!(state.catalogue.forget(&room_uri(1)), Some(room_uri(1)));
     assert_eq!(state.catalogue.forget(&room_uri(1)), None);
@@ -295,7 +304,7 @@ fn a_forgotten_or_evicted_room_leaves_no_row() {
             .unwrap();
         assert_eq!(n, 0, "{table}");
     }
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     assert_eq!(db.load(BOB).unwrap().unwrap().catalogue, state.catalogue);
 }
 
@@ -569,7 +578,7 @@ fn deleting_the_message_leaves_its_sightings() {
         state.insert_message(message(&key, "R", &format!("{text}: {linked_room}")));
         add(&mut state, linked(&linked_room, n as u64, &key)).unwrap();
     }
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     db.save(&state).unwrap();
     let before = shape(&state);
 
@@ -580,7 +589,7 @@ fn deleting_the_message_leaves_its_sightings() {
     assert!(state.messages.is_empty());
     assert_eq!(shape(&state), before);
     db.save(&state).unwrap();
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     let loaded = db.load(BOB).unwrap().unwrap();
     assert_eq!(shape(&loaded), before);
     assert_eq!(
@@ -633,50 +642,6 @@ fn any_order_of_the_same_sightings_gives_the_same_catalogue() {
     }
 }
 
-/// A database of schema version 14 gains the three tables, empty, and
-/// keeps every record it held.
-#[test]
-fn a_version_14_database_gains_the_catalogue_tables() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mimid.sqlite");
-    let mut state = State::new(BOB);
-    state.insert_room(room("R", "mimi://a.example/r/here", RoomStatus::Active));
-    {
-        let mut db = Database::open(&path).unwrap();
-        db.save(&state).unwrap();
-    }
-    // Back to version 14: the version row, and no catalogue tables.
-    {
-        let sql = rusqlite::Connection::open(&path).unwrap();
-        sql.execute_batch(
-            "DROP TABLE catalogue_rooms; DROP TABLE catalogue_sightings;
-             DROP TABLE catalogue_details;
-             UPDATE schema_version SET version = 14 WHERE part = 'store';",
-        )
-        .unwrap();
-    }
-    let mut db = Database::open(&path).unwrap();
-    let loaded = db.load(BOB).unwrap().unwrap();
-    assert_eq!(loaded.rooms, state.rooms);
-    assert!(loaded.catalogue.is_empty());
-    let sql = rusqlite::Connection::open(&path).unwrap();
-    let version: i64 = sql
-        .query_row(
-            "SELECT version FROM schema_version WHERE part = 'store'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 15);
-    // And the tables take rows.
-    let mut loaded = loaded;
-    add(&mut loaded, linked(&room_uri(1), 1, "M")).unwrap();
-    db.save(&loaded).unwrap();
-    let mut db = Database::open(&path).unwrap();
-    assert_eq!(db.load(BOB).unwrap().unwrap().catalogue, loaded.catalogue);
-}
-
 /// Rows written by hand that break a rule are refused at load, not
 /// repaired: strict decoding of the store's own file.
 #[test]
@@ -712,12 +677,12 @@ fn rows_that_break_a_rule_are_refused_at_load() {
                 },
             ))
             .unwrap();
-        Database::open(&path).unwrap().save(&state).unwrap();
+        open(&path).save(&state).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(sql_text)
             .unwrap();
-        let mut db = Database::open(&path).unwrap();
+        let mut db = open(&path);
         assert!(db.load(BOB).is_err(), "{what}");
     }
     // Past MAX_SIGHTINGS_PER_ROOM by hand.
@@ -727,19 +692,19 @@ fn rows_that_break_a_rule_are_refused_at_load() {
     for n in 0..MAX_SIGHTINGS_PER_ROOM as u64 {
         add(&mut state, linked(&room_uri(1), n, "M")).unwrap();
     }
-    Database::open(&path).unwrap().save(&state).unwrap();
-    let mut db = Database::open(&path).unwrap();
+    open(&path).save(&state).unwrap();
+    let mut db = open(&path);
     assert!(db.load(BOB).is_ok(), "at the bound");
     drop(db);
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
-            "INSERT INTO catalogue_sightings (id, uri, kind, at, by, message, name)
-             VALUES (999, ?1, 2, 15, NULL, 'X', NULL)",
+            "INSERT INTO catalogue_sightings (user_id, id, uri, kind, at, by, message, name)
+             VALUES (1, 999, ?1, 2, 15, NULL, 'X', NULL)",
             [room_uri(1)],
         )
         .unwrap();
-    let mut db = Database::open(&path).unwrap();
+    let mut db = open(&path);
     assert!(db.load(BOB).is_err(), "past the bound");
 }
 

@@ -24,10 +24,13 @@ const BOB: &str = "mimi://a.example/u/bob";
 /// it with one app password, as an agent's file has them.
 fn agent(dir: &Path) -> PathBuf {
     let path = dir.join("mimid.sqlite");
-    let mut database = Database::open(&path).unwrap();
+    let user =
+        mimid_agent_core::users::ensure(&rusqlite::Connection::open(&path).unwrap(), BOB, "token")
+            .unwrap();
+    let mut database = Database::open(&path, user).unwrap();
     database.save(&State::new(BOB)).unwrap();
     drop(database);
-    let credentials = Credentials::open(&path).unwrap();
+    let credentials = Credentials::open(&path, user).unwrap();
     credentials.add("laptop", "a test").unwrap();
     drop(credentials);
     path

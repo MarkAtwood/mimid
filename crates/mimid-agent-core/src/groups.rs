@@ -26,16 +26,19 @@ use std::path::Path;
 
 use mimi_mls::member::Member;
 use mimi_mls::{Identity, Store};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
 use crate::AgentError;
+use crate::users::UserId;
 
 /// Every group in the database at `path`, as JSON.
 ///
 /// The identity comes from the `agent_state` row, which holds the user
 /// URI, the signature public key as hex and the MLS group ID of each
-/// room. An empty array where that row is not there yet.
+/// room. An empty array where that row is not there yet. The database
+/// must serve one user (bead mimid-vc8m.3; naming one of several is bead
+/// mimid-vc8m.7's).
 ///
 /// # Errors
 ///
@@ -43,7 +46,7 @@ use crate::AgentError;
 /// names cannot be loaded.
 pub fn describe_groups(path: &Path) -> Result<Value, AgentError> {
     let state = read_state(path)?;
-    let Some((user_uri, signature_public_key, group_rooms)) = state else {
+    let Some((user, user_uri, signature_public_key, group_rooms)) = state else {
         return Ok(json!([]));
     };
     let key = decode_hex(&signature_public_key).ok_or_else(|| AgentError::State {
@@ -51,11 +54,17 @@ pub fn describe_groups(path: &Path) -> Result<Value, AgentError> {
         detail: "the agent_state row's signature_public_key is not hex".to_owned(),
         source: None,
     })?;
-    let store = Store::open(path).map_err(|error| AgentError::State {
-        path: path.to_owned(),
-        detail: format!("the MLS store could not be opened: {error}"),
-        source: None,
-    })?;
+    let store = Connection::open(path)
+        .map_err(|error| error.to_string())
+        .and_then(|connection| {
+            Store::from_connection_for(connection, user.mls_owner())
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| AgentError::State {
+            path: path.to_owned(),
+            detail: format!("the MLS store could not be opened: {error}"),
+            source: None,
+        })?;
     let identity =
         Identity::load(user_uri.as_bytes(), &key, store).map_err(|error| AgentError::State {
             path: path.to_owned(),
@@ -97,11 +106,11 @@ pub fn describe_groups(path: &Path) -> Result<Value, AgentError> {
     Ok(Value::Array(groups))
 }
 
-/// The user, the signature public key as hex, and each group's ID with
-/// the room it belongs to.
-type Named = (String, String, Vec<(String, String)>);
+/// The user's row, the user, the signature public key as hex, and each
+/// group's ID with the room it belongs to.
+type Named = (UserId, String, String, Vec<(String, String)>);
 
-/// The user, the signature public key and the group IDs the
+/// The user, the signature public key and the group IDs the one
 /// `agent_state` row holds.
 fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
     let state = |detail: String| AgentError::State {
@@ -120,16 +129,26 @@ fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
     connection
         .pragma_update(None, "query_only", true)
         .map_err(|error| state(format!("query_only could not be set: {error}")))?;
-    let row: Option<String> = connection
-        .query_row("SELECT record FROM agent_state", [], |row| row.get(0))
-        .optional()
+    let rows: Vec<(i64, String)> = connection
+        .prepare("SELECT user_id, record FROM agent_state ORDER BY user_id LIMIT 2")
+        .and_then(|mut select| {
+            select
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
         .map_err(|error| state(format!("the agent_state row could not be read: {error}")))?;
-    let Some(record) = row else {
-        return Ok(None);
+    let (user, record) = match rows.as_slice() {
+        [] => return Ok(None),
+        [(user, record)] => (UserId::new(*user), record),
+        _ => {
+            return Err(state(
+                "the database holds more than one user's agent_state row".to_owned(),
+            ));
+        }
     };
-    let value: Value = serde_json::from_str(&record)
+    let value: Value = serde_json::from_str(record)
         .map_err(|error| state(format!("the agent_state row is not JSON: {error}")))?;
-    let user = value["user_uri"].as_str().unwrap_or_default().to_owned();
+    let user_uri = value["user_uri"].as_str().unwrap_or_default().to_owned();
     let key = value["signature_public_key"]
         .as_str()
         .unwrap_or_default()
@@ -142,7 +161,7 @@ fn read_state(path: &Path) -> Result<Option<Named>, AgentError> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(Some((user, key, groups)))
+    Ok(Some((user, user_uri, key, groups)))
 }
 
 /// `text` as bytes, or `None` if it is not hex.

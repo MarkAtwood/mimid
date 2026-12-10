@@ -15,10 +15,12 @@
 //!   decision A2: no SCRAM-SHA-1, no argon2id), 4,096 iterations, in the
 //!   table `credentials` of the agent's database `mimid.sqlite`, beside
 //!   the store's and the agent's tables, under its own row of
-//!   `schema_version` (`credentials`, [`SCHEMA_VERSION`]). Every verifier
-//!   uses the agent's one SCRAM salt (§3.3: a SCRAM server sends the salt
-//!   before anything picks the credential), so a plain login costs one
-//!   PBKDF2 derivation however many credentials there are.
+//!   `schema_version` (`credentials`, [`SCHEMA_VERSION`]). The rows are
+//!   per user (`user_id` first in their keys; bead mimid-vc8m.3), and a
+//!   [`Credentials`] is one user's. Every verifier of a user's uses that
+//!   user's one SCRAM salt (§3.3: a SCRAM server sends the salt before
+//!   anything picks the credential), so a plain login costs one PBKDF2
+//!   derivation however many credentials there are.
 //! - **Checks**: [`Credentials::check_plain`] for a login that carries the
 //!   secret (SASL PLAIN, PASS); [`Credentials::check_bearer`] for HTTP,
 //!   which keeps SHA-256 of a secret that passed, in memory only, so the
@@ -73,13 +75,19 @@ use tickets::{Ticket, TicketError};
 /// This part's row in `schema_version`.
 const SCHEMA_PART: &str = "credentials";
 
-/// The schema of the credential table. Version 1: SCRAM-SHA-256 only.
-pub const SCHEMA_VERSION: i64 = 1;
+/// The schema of the credential table. Version 2 is the multi-user
+/// schema (bead mimid-vc8m.3): `user_id` first in every key. Version 1,
+/// the single-user one (SCRAM-SHA-256 only, as 2 is), is refused, not
+/// converted ([`CredentialError::OldSchema`]).
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// The tables. `id` is never reused (`AUTOINCREMENT`); a name is unique
-/// among unrevoked rows. `credential_meta` holds the agent's SCRAM salt.
+/// The tables. `id` is numbered across users and never reused
+/// (`AUTOINCREMENT`), and a unique index puts the user before it; a name
+/// is unique among a user's unrevoked rows. `credential_meta` holds each
+/// user's SCRAM salt.
 const SCHEMA: &str = "
 CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                          user_id INTEGER NOT NULL REFERENCES users(id),
                           name TEXT NOT NULL,
                           kind TEXT NOT NULL,
                           salt BLOB NOT NULL,
@@ -91,8 +99,12 @@ CREATE TABLE credentials (id INTEGER PRIMARY KEY AUTOINCREMENT,
                           last_used_at INTEGER,
                           last_used_by TEXT,
                           revoked_at INTEGER);
-CREATE UNIQUE INDEX credentials_active_name ON credentials (name) WHERE revoked_at IS NULL;
-CREATE TABLE credential_meta (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL);
+CREATE UNIQUE INDEX credentials_user_id ON credentials (user_id, id);
+CREATE UNIQUE INDEX credentials_active_name ON credentials (user_id, name)
+    WHERE revoked_at IS NULL;
+CREATE TABLE credential_meta (user_id INTEGER NOT NULL REFERENCES users(id),
+                              key TEXT NOT NULL, value BLOB NOT NULL,
+                              PRIMARY KEY (user_id, key));
 ";
 
 /// The table of schema versions every part of the database shares; made
@@ -373,6 +385,16 @@ pub enum CredentialError {
     /// The table is of another schema version, or a row is malformed.
     #[error("the credential table is malformed: {0}")]
     Malformed(String),
+    /// The database is of the single-user layout, which this version does
+    /// not read or convert (bead mimid-vc8m.3). Nothing in it was changed.
+    #[error("the credential database {}", path.display())]
+    OldSchema {
+        /// The database file.
+        path: PathBuf,
+        /// The credential table's version in it, and the one read.
+        #[source]
+        old: mimid_agent_core::OldSchema,
+    },
     /// The name is not 1 to 32 of `[a-z0-9-]`, or is `agent-token`.
     #[error("{0:?} is not a credential name: use 1 to 32 of a-z, 0-9 and -")]
     Name(String),
@@ -415,10 +437,14 @@ impl Loaded {
     }
 }
 
-/// The credential table of one agent database. See the module
+/// One user's credentials in an agent database. See the module
 /// documentation.
 pub struct Credentials {
     path: PathBuf,
+    /// Whose credentials these are: every query names it. The one place
+    /// this keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it
+    /// here.
+    user: mimid_agent_core::UserId,
     connection: Mutex<Connection>,
     loaded: Mutex<Loaded>,
     /// SHA-256 of a secret that passed a Bearer check, and its credential.
@@ -438,6 +464,7 @@ impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Credentials")
             .field("path", &self.path)
+            .field("user", &self.user)
             .finish_non_exhaustive()
     }
 }
@@ -455,17 +482,21 @@ fn to_i64(value: u64) -> i64 {
 }
 
 impl Credentials {
-    /// Opens the credential table in the database at `path` (the agent's
+    /// Opens `user`'s credentials in the database at `path` (the agent's
     /// `mimid.sqlite`), making the file (mode 0600, its directory 0700 if
-    /// missing), the table and the SCRAM salt if they do not exist, and
-    /// deletes rows revoked more than [`REVOKED_KEPT_MS`] ago.
+    /// missing), the table and the user's SCRAM salt if they do not
+    /// exist, and deletes the user's rows revoked more than
+    /// [`REVOKED_KEPT_MS`] ago. `user` must have its row in the database's
+    /// `users` (`mimid_agent_core::users`).
     ///
     /// # Errors
     ///
-    /// [`CredentialError::Io`], [`CredentialError::Database`],
-    /// [`CredentialError::Malformed`] for another schema version or a bad
+    /// [`CredentialError::Io`], [`CredentialError::Database`] (for a user
+    /// with no row among them), [`CredentialError::OldSchema`] for a
+    /// database of the single-user layout, which is left as it was,
+    /// [`CredentialError::Malformed`] for a later schema version or a bad
     /// row, and [`CredentialError::Random`].
-    pub fn open(path: &Path) -> Result<Self, CredentialError> {
+    pub fn open(path: &Path, user: mimid_agent_core::UserId) -> Result<Self, CredentialError> {
         let io = |source| CredentialError::Io {
             path: path.to_owned(),
             source,
@@ -492,10 +523,25 @@ impl Credentials {
             source,
         };
         let mut connection = Connection::open(path).map_err(database)?;
+        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
+        // Read before anything is written, so a database refused here is
+        // left as it was (bead mimid-vc8m.3).
+        if let Some(found) = mimid_agent_core::users::schema_version(&connection, SCHEMA_PART)
+            .map_err(database)?
+            .filter(|found| *found < SCHEMA_VERSION)
+        {
+            return Err(CredentialError::OldSchema {
+                path: path.to_owned(),
+                old: mimid_agent_core::OldSchema {
+                    part: SCHEMA_PART.to_owned(),
+                    found,
+                    required: SCHEMA_VERSION,
+                },
+            });
+        }
         connection
             .pragma_update(None, "secure_delete", true)
             .map_err(database)?;
-        connection.busy_timeout(BUSY_TIMEOUT).map_err(database)?;
         // A write-ahead log, as the other connections on this file set it
         // (decision mimid-1wgh.134); [`crate::db::Database::open`] says
         // why each of them sets a mode that belongs to the database.
@@ -526,14 +572,9 @@ impl Credentials {
             .map_err(database)?;
         match version {
             None => {
-                let mut salt = [0u8; SALT_LEN];
-                getrandom::fill(&mut salt).map_err(|_| CredentialError::Random)?;
+                tx.execute_batch(mimid_agent_core::users::SCHEMA)
+                    .map_err(database)?;
                 tx.execute_batch(SCHEMA).map_err(database)?;
-                tx.execute(
-                    "INSERT INTO credential_meta (key, value) VALUES (?1, ?2)",
-                    params![SALT_KEY, &salt[..]],
-                )
-                .map_err(database)?;
                 tx.execute(
                     "INSERT INTO schema_version (part, version) VALUES (?1, ?2)",
                     params![SCHEMA_PART, SCHEMA_VERSION],
@@ -547,15 +588,33 @@ impl Credentials {
                 )));
             }
         }
+        let has_salt: bool = tx
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM credential_meta WHERE user_id = ?1 AND key = ?2)",
+                params![user, SALT_KEY],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        if !has_salt {
+            let mut salt = [0u8; SALT_LEN];
+            getrandom::fill(&mut salt).map_err(|_| CredentialError::Random)?;
+            tx.execute(
+                "INSERT INTO credential_meta (user_id, key, value) VALUES (?1, ?2, ?3)",
+                params![user, SALT_KEY, &salt[..]],
+            )
+            .map_err(database)?;
+        }
         let cutoff = now_ms().saturating_sub(REVOKED_KEPT_MS);
         tx.execute(
-            "DELETE FROM credentials WHERE revoked_at IS NOT NULL AND revoked_at < ?1",
-            [to_i64(cutoff)],
+            "DELETE FROM credentials
+             WHERE user_id = ?1 AND revoked_at IS NOT NULL AND revoked_at < ?2",
+            params![user, to_i64(cutoff)],
         )
         .map_err(database)?;
         tx.commit().map_err(database)?;
         let credentials = Self {
             path: path.to_owned(),
+            user,
             connection: Mutex::new(connection),
             loaded: Mutex::new(Loaded::default()),
             cache: Mutex::new(HashMap::new()),
@@ -585,8 +644,8 @@ impl Credentials {
             .map_err(self.database_error())?;
         let salt: Vec<u8> = connection
             .query_row(
-                "SELECT value FROM credential_meta WHERE key = ?1",
-                [SALT_KEY],
+                "SELECT value FROM credential_meta WHERE user_id = ?1 AND key = ?2",
+                params![self.user, SALT_KEY],
                 |row| row.get(0),
             )
             .map_err(self.database_error())?;
@@ -594,7 +653,7 @@ impl Credentials {
             .prepare(
                 "SELECT id, name, kind, salt, iterations, stored_key, server_key, created_at,
                         created_by, last_used_at, last_used_by, revoked_at
-                 FROM credentials ORDER BY id",
+                 FROM credentials WHERE user_id = ?1 ORDER BY id",
             )
             .map_err(self.database_error())?;
         type Raw = (
@@ -612,7 +671,7 @@ impl Credentials {
             Option<i64>,
         );
         let raws: Vec<Raw> = statement
-            .query_map([], |row| {
+            .query_map([self.user], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -803,10 +862,11 @@ impl Credentials {
     ) -> Result<CredentialId, CredentialError> {
         let connection = lock(&self.connection);
         let result = connection.execute(
-            "INSERT INTO credentials (name, kind, salt, iterations, stored_key, server_key,
-                                      created_at, created_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO credentials (user_id, name, kind, salt, iterations, stored_key,
+                                      server_key, created_at, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
+                self.user,
                 name,
                 kind.as_str(),
                 verifier.salt(),
@@ -848,8 +908,9 @@ impl Credentials {
         }
         lock(&self.connection)
             .execute(
-                "UPDATE credentials SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
-                params![to_i64(now_ms()), row.id.0],
+                "UPDATE credentials SET revoked_at = ?1
+                 WHERE user_id = ?2 AND id = ?3 AND revoked_at IS NULL",
+                params![to_i64(now_ms()), self.user, row.id.0],
             )
             .map_err(self.database_error())?;
         self.reload()?;
@@ -897,15 +958,17 @@ impl Credentials {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(self.database_error())?;
             tx.execute(
-                "UPDATE credentials SET revoked_at = ?1 WHERE kind = ?2 AND revoked_at IS NULL",
-                params![to_i64(now_ms()), Kind::AgentToken.as_str()],
+                "UPDATE credentials SET revoked_at = ?1
+                 WHERE user_id = ?2 AND kind = ?3 AND revoked_at IS NULL",
+                params![to_i64(now_ms()), self.user, Kind::AgentToken.as_str()],
             )
             .map_err(self.database_error())?;
             tx.execute(
-                "INSERT INTO credentials (name, kind, salt, iterations, stored_key, server_key,
-                                          created_at, created_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'start')",
+                "INSERT INTO credentials (user_id, name, kind, salt, iterations, stored_key,
+                                          server_key, created_at, created_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'start')",
                 params![
+                    self.user,
                     AGENT_TOKEN_NAME,
                     Kind::AgentToken.as_str(),
                     verifier.salt(),
@@ -1087,8 +1150,9 @@ impl Credentials {
             written.insert(id, now);
         }
         let result = lock(&self.connection).execute(
-            "UPDATE credentials SET last_used_at = ?1, last_used_by = ?2 WHERE id = ?3",
-            params![to_i64(now), by, id.0],
+            "UPDATE credentials SET last_used_at = ?1, last_used_by = ?2
+             WHERE user_id = ?3 AND id = ?4",
+            params![to_i64(now), by, self.user, id.0],
         );
         match result {
             Ok(_) => {
@@ -1124,7 +1188,7 @@ mod tests {
     #[test]
     fn the_connection_does_not_flush_on_every_commit() {
         let dir = tempfile::tempdir().unwrap();
-        let opened = Credentials::open(&dir.path().join("x.sqlite")).unwrap();
+        let opened = open_at(&dir.path().join("x.sqlite"));
         let synchronous: i64 = opened
             .connection
             .lock()
@@ -1136,9 +1200,22 @@ mod tests {
 
     use super::*;
 
+    /// The user of the database at `path`, made with its row if missing,
+    /// as the daemon's agent makes it before the credentials are opened.
+    fn user_at(path: &Path) -> mimid_agent_core::UserId {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(path).unwrap();
+        mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "t").unwrap()
+    }
+
+    /// The credentials of the database at `path`'s user ([`user_at`]).
+    fn open_at(path: &Path) -> Credentials {
+        Credentials::open(path, user_at(path)).unwrap()
+    }
+
     fn open() -> (tempfile::TempDir, Credentials) {
         let dir = tempfile::tempdir().unwrap();
-        let credentials = Credentials::open(&dir.path().join("state/mimid.sqlite")).unwrap();
+        let credentials = open_at(&dir.path().join("state/mimid.sqlite"));
         (dir, credentials)
     }
 
@@ -1153,7 +1230,7 @@ mod tests {
         credentials
             .set_agent_token(b"agent-token-0123456789")
             .unwrap();
-        let cli = Credentials::open(&dir.path().join("state/mimid.sqlite")).unwrap();
+        let cli = open_at(&dir.path().join("state/mimid.sqlite"));
         let (_, password) = cli.add("phone", "cli").unwrap();
         let phone = credentials
             .check_bearer(password.shown().as_bytes())
@@ -1366,7 +1443,7 @@ mod tests {
     #[test]
     fn another_connection_s_writes_are_noticed() {
         let (dir, daemon) = open();
-        let cli = Credentials::open(&dir.path().join("state/mimid.sqlite")).unwrap();
+        let cli = open_at(&dir.path().join("state/mimid.sqlite"));
         let (info, password) = cli.add("tablet", "cli").unwrap();
         let mut changes = daemon.changes();
         changes.borrow_and_update();
@@ -1457,9 +1534,14 @@ mod tests {
     #[test]
     fn the_file_is_private_and_another_schema_is_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let (dir, credentials) = open();
+        let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state/mimid.sqlite");
-        drop(credentials);
+        // The file and its directory are made private before anything
+        // else, even when the user has no row and the open is refused.
+        assert!(matches!(
+            Credentials::open(&path, mimid_agent_core::UserId::new(7)),
+            Err(CredentialError::Database { .. })
+        ));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let dir_mode = std::fs::metadata(path.parent().unwrap())
@@ -1468,17 +1550,31 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(dir_mode, 0o700);
-        Connection::open(&path)
-            .unwrap()
+        let user = user_at(&path);
+        drop(Credentials::open(&path, user).unwrap());
+        let connection = Connection::open(&path).unwrap();
+        connection
             .execute(
-                "UPDATE schema_version SET version = 2 WHERE part = 'credentials'",
+                "UPDATE schema_version SET version = 3 WHERE part = 'credentials'",
                 [],
             )
             .unwrap();
         assert!(matches!(
-            Credentials::open(&path),
+            Credentials::open(&path, user),
             Err(CredentialError::Malformed(_))
         ));
+        connection
+            .execute(
+                "UPDATE schema_version SET version = 1 WHERE part = 'credentials'",
+                [],
+            )
+            .unwrap();
+        match Credentials::open(&path, user) {
+            Err(CredentialError::OldSchema { old, .. }) => {
+                assert_eq!((old.found, old.required), (1, SCHEMA_VERSION));
+            }
+            other => panic!("not refused as old: {other:?}"),
+        }
     }
 
     #[test]
@@ -1492,6 +1588,6 @@ mod tests {
             .unwrap()
             .execute("UPDATE credentials SET revoked_at = 1", [])
             .unwrap();
-        assert!(Credentials::open(&path).unwrap().list().is_empty());
+        assert!(open_at(&path).list().is_empty());
     }
 }

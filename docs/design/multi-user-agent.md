@@ -62,7 +62,8 @@ OpenMLS and pass through its codec, so a prefix would touch every
 method anyway, and a column can be queried and deleted by owner.
 
 `mimi-mls::Store` passes the owner through; the agent's owner is the
-user's `user_id`. The change is written to be offered to OpenMLS as
+user's `user_id` as 8 octets, big-endian (`UserId::mls_owner`; INVENTED,
+NOT FROM SPEC; bead mimid-vc8m.3). The change is written to be offered to OpenMLS as
 "several clients in one database"; the offer is drafted in a bead and
 not sent (§8).
 
@@ -74,7 +75,30 @@ clients, edits, tombstones, read positions, push subscriptions and
 keys, catalogue tables, self state, bans, pending attachments,
 credentials and their meta) has `user_id INTEGER NOT NULL` referencing
 `users(id)`, first in its primary key or unique indexes.
-`schema_version` and `meta` stay global.
+`schema_version` stays global.
+
+As built (bead mimid-vc8m.3), three differ from that list. `meta` is
+per user, keyed `(user_id, key)`: its rows are one user's (the user
+URI, `nextSeq`, `ext`), and `nextSeq` is the per-user feed sequence
+below. `edits` stays global: it records the operator's `danger` edits
+to the whole file, not a user's action. The push tables declare no
+foreign key, because an out-of-process front end keeps the same tables
+in its own file, which has no `users` table (§5), under the user `0`
+(`push::FRONT_END_FILE_USER`). A table whose AUTOINCREMENT id stays
+unique across users (`journal`, `outbox`, `credentials`) has the
+unique index `(user_id, id)`. The test
+`mimid-agent-store/tests/schema.rs` lists every table's keys from
+SQLite's catalogue and fails one without `user_id` (`owner` in
+OpenMLS's) first, unless its list of global tables says why.
+
+The schema starts fresh: each part's version moved on (agent 5, store
+16, peers, credentials and push 2), and a database of an older version
+is refused with an error that names both versions and says a fresh
+database is needed, before anything is written to it. Nothing is
+converted. Until the users table and its rows can be managed (bead
+mimid-vc8m.6) the daemon has one user, made from its configuration at
+the first start; a database with another user or with more than one is
+refused.
 
 The change feed's sequence is per user: a front end follows one user's
 feed, and one user's activity must not show in another's sequence
@@ -105,7 +129,10 @@ test.
 
 Blob files are content-addressed already, so they stay one shared
 directory. Which user holds which blob is a table (`user_id`, `hash`);
-a blob file is deleted when no user references it. An attachment sent
+a blob file is deleted when no user references it. As built,
+`blob_refs(user_id, hash)` holds the hex SHA-256 without the blob id's
+`s` prefix, written with each save of the user's records; a store that
+cannot read the other users' rows deletes nothing. An attachment sent
 to five local users is stored once.
 
 ## 3. Keeping users apart
