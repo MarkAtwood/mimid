@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.372",
+  "title": "Decision: fanout: paused probe backoff capped at 30 s, directory GET reachability check every 10 s brings the probe forward",
+  "description": "Bead mimid-mv92 (interop 2026-12-09 test 5: Haven's hub was down 18:10:53-18:12:53Z; our 7th probe missed its return by under a second and the 8th, 47 s later, delivered). Mark 2026-12-09: do both of the options the bead weighed. draft-ietf-mimi-protocol-07 §5.5 says only that a hub not given 201 SHOULD retry, respecting Retry-After; how often a paused peer is probed is mimid's (decision mimid-1wgh.366, whose breaker this amends).\n\nCHOSEN, in crates/mimid-server/src/hub/fanout.rs (module section Recovery), all INVENTED, NOT FROM SPEC:\n\n1. PAUSED_PROBE_MAX_BACKOFF_MS = 30 s. A failure that opens a destination's breaker (the breaker_failures-th in a row, past the budget, or the probe's own) draws its delay, both the breaker's and the failed row's own next attempt, from the backoff with its ceiling capped at 30 s instead of MAX_BACKOFF_MS (5 min). A peer's Retry-After is still honoured when longer (§5.5 SHOULD), up to MAX_RETRY_AFTER_MS. A failure that does not open the breaker keeps the 5 min cap: a row failing alone at a peer that is otherwise up is not paced faster. Cost: a peer down for hours is sent one probe every 15-30 s rather than every 2.5-5 min, one request each.\n\n2. Reachability check, REACHABILITY_CHECK_INTERVAL_MS = 10 s, timeout peer::REACHABILITY_TIMEOUT = 5 s. While a destination's breaker is open (not while closed or probing), its worker GETs the peer's directory (\u003cbase\u003e/.well-known/mimi-protocol-directory, PeerClient::reachable) every 10 s: the same client, TLS roots and client certificate as its other requests, bypassing the directory cache, nothing signed, body not read; a 200 in time is reachable. Readings: (a) TCP+TLS connect to the base URL's host and port: new code (a tokio-rustls connector with the peer client's roots and identity), and it proves only that something accepts connections, which a reverse proxy in front of a dead hub does; (b) directory GET (chosen): reuses PeerClient's client and headers, proves the peer's HTTP service answers, authenticates nothing. The check runs inline in the destination's worker, so at most one is in flight per destination (also guarded by a flag), and it holds up nothing else: a paused destination sends nothing anyway.\n   A check that succeeds makes the probe due at once (breaker to probing; the earliest-due head's next attempt set to now, its attempt count unchanged) only if a check since the breaker opened found the peer unreachable. Readings: (a) every success advances the probe: a peer whose server answers but whose /notify fails (503 on one room's head, say) would be probed every 10 s for as long as it fails, defeating the backoff; (b) advance only on a transition from unreachable to reachable (chosen): one early probe per observed recovery. Cost of (b): a peer that comes back within one interval of its breaker opening, before any check saw it down, waits for its probe's capped backoff, at most 30 s.\n   Logged: DEBUG fanout_reachability_checked per check (domain, reachable, error); INFO fanout_destination_reachable once when a check finds the peer back and the probe is brought forward.\n\nCost of the whole: a down peer gets one directory GET every 10 s and one probe every 15-30 s while it is down. Kept in memory with the breaker: a restart starts closed.\n",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T23:48:04.090373432Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T23:48:04.090373432Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.372",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-09T23:48:04.59295367Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}

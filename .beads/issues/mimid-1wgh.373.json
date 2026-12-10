@@ -1,0 +1,22 @@
+{
+  "id": "mimid-1wgh.373",
+  "title": "a follower asks its own provider's hub for catch-up in process",
+  "description": "INVENTED, NOT FROM SPEC (docs/design/mimi-catchup.md §5, §10; bead mimid-2gln).\n\n## The question\n\nA follower takes a room's hub from the room URI's authority (decision mimid-1wgh.7.5). For a room this provider's own hub hosts, that authority is this provider's own domain, which is never a configured peer. Its catch-up fills and probes asked the peer client, which has no entry for its own domain and failed every one at once: on dokr, a WARN catch_up_probe_failed per own-hub room every 15 minutes, and a fanout the hub's outbox shed for this provider's own follower (decision mimid-1wgh.360) could never be recovered.\n\n## The readings\n\n1. Ask this provider's own hub in process, through the follower's relay, with this provider's domain as the requester: the hub's §8 bound applies, since its own domain is a fanout destination of its rooms (decision mimid-1wgh.6.17). Chosen.\n2. Skip own-hub rooms in the probe and the fill, on the ground that in-process delivery cannot be lost.\n3. Add this provider's own domain to the peer client and ask over HTTP.\n\n## Why 1\n\nReading 2 is false: the local delivery path goes through the same outbox, and the outbox cap sheds its rows like any peer's, as a crash between the hub's write and the delivery can lose one. Reading 3 makes a provider authenticate to itself over the network for a request whose answer is in its own process. Reading 1 is how every other request for an own room already goes (follower/relay.rs Route::Own), and the hub's answer is the same bytes a peer would get.\n\nWith no relay set (a follower built without a hub), an own-hub room has no route, and the fill and probe ask nothing and recover nothing, as a follower with no peers does for a remote room.\n",
+  "status": "open",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-09T23:51:44.827681564Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-09T23:51:44.827681564Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.373",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-09T23:51:44.910042268Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
