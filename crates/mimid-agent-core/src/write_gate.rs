@@ -140,7 +140,8 @@ struct Queue {
     holder: Option<(ThreadId, usize)>,
     /// Write transactions committed under a turn on a watched connection.
     commits: u64,
-    /// Write transactions refused for committing outside a turn.
+    /// Write transactions caught committing outside a turn (rolled back
+    /// only with debug assertions; [`WriteGate::watch`]).
     refused: u64,
 }
 
@@ -252,9 +253,14 @@ impl WriteGate {
         })
     }
 
-    /// Makes `connection` refuse, and roll back, a write transaction that
-    /// commits without this thread holding the turn; one that commits
-    /// under a turn is counted ([`WriteGate::commits`]). Its busy
+    /// Makes `connection` catch a write transaction that commits without
+    /// this thread holding the turn: logged at ERROR and counted
+    /// ([`WriteGate::refused`]) always, and rolled back in a build with
+    /// debug assertions (every test and CI run), so a write path that
+    /// skips the gate fails there. A release build lets it commit (Mark,
+    /// 2026-12-10): the gate keeps writers fair, it guards nothing, and
+    /// a path no test reached should cost fairness, not the user's write.
+    /// One that commits under a turn is counted ([`WriteGate::commits`]). Its busy
     /// timeout becomes [`BUSY_TIMEOUT`], counted ([`busy_waits`]). For
     /// every connection the agent's process keeps on the file.
     ///
@@ -272,13 +278,14 @@ impl WriteGate {
             } else {
                 queue.refused += 1;
                 drop(queue);
+                let roll_back = cfg!(debug_assertions);
                 tracing::error!(
                     name: "agent_write_outside_gate",
                     path = %gate.path.display(),
-                    "a write to the agent's database without the write gate's turn was \
-                     rolled back"
+                    rolled_back = roll_back,
+                    "a write to the agent's database without the write gate's turn"
                 );
-                true
+                roll_back
             }
         }));
         Ok(())
@@ -317,8 +324,9 @@ impl WriteGate {
         self.lock().commits
     }
 
-    /// Write transactions the watched connections refused for committing
-    /// without a turn since the gate was made.
+    /// Write transactions the watched connections caught committing
+    /// without a turn since the gate was made, rolled back or not
+    /// ([`WriteGate::watch`]).
     #[must_use]
     pub fn refused(&self) -> u64 {
         self.lock().refused

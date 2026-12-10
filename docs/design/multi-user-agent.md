@@ -389,10 +389,13 @@ it go.
 - **Why it cannot be skipped.** Every connection the daemon keeps on
   the file (each user's agent connection, store `Database`, `Logins`,
   `PushSubscriptions`) is watched (`WriteGate::watch`): SQLite's commit
-  hook rolls back any write transaction that commits on it while the
-  thread does not hold the turn, and logs `agent_write_outside_gate`.
-  A write path that forgets the gate fails, in its tests first, rather
-  than racing. A turn is reentrant on its thread. Lock order: a
+  hook catches any write transaction that commits on it while the
+  thread does not hold the turn, logs `agent_write_outside_gate` at
+  ERROR and counts it; with debug assertions (every test and CI run)
+  it rolls the write back, so a write path that forgets the gate fails
+  its tests rather than racing. A release build lets the write commit
+  (Mark, 2026-12-10): the gate is for fairness, and a path no test
+  reached should cost fairness, not the user's write. A turn is reentrant on its thread. Lock order: a
   connection's own mutex first, the turn last; nothing taken under a
   turn waits for anything a waiter at the gate holds.
 - **No await but the database's under a turn.** `Turn` is neither
