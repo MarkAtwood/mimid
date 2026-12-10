@@ -206,9 +206,43 @@ agent, the Rust client and the C client: bead mimid-g7qi.
 
 Also `users list` (with each user's message count, blob bytes and room
 count, §7), `users disable <name>` (stops its loops, refuses its
-logins, keeps its rows), `users remove <name>` (deletes its rows,
-revokes its hub token through the same API, drops its blob
-references), and `users password <name>` (a new app password).
+logins, keeps its rows), `users remove <name>` (§6.1), and
+`users password <name>` (a new app password).
+
+### 6.1 Removing a user
+
+A user's rows cannot simply be deleted: their leaves would stay in every
+group they were in, a member that never updates its keys, to which the
+others keep encrypting, and which weakens forward secrecy for everyone
+left. So `users remove <name>` takes the user out of each room first
+(Mark, 2026-12-09):
+
+1. **Disable** the user: logins refused, loops stopped except the ones
+   doing the leaving.
+2. For each room the user is in:
+   - **with other members**: leave (`Agent::leave`: Remove proposals for
+     the user's own leaves, which another member commits);
+   - **fixed-membership** (room-policy-04 §5: a participant cannot
+     leave, but "a user can remove all its clients from the associated
+     MLS group"): remove the user's own clients, the user staying on the
+     participant list;
+   - **the user is the last member**: leave, which leaves a self-Remove
+     no member can commit, then close the room through the hub's
+     loopback admin API (`POST /local/v1/rooms/{room}/close`, the check
+     of `mimid admin close-room`; bead mimid-2pwx), so no abandoned room
+     is left on the hub.
+   Each step waits until the hub has accepted it.
+3. If a step cannot finish (the hub is down, a policy refuses), stop
+   and say which room and why. The user stays disabled with every row
+   kept; running `users remove` again resumes where it stopped.
+4. Only after every room: revoke the user's hub tokens and delete the
+   hub account through the admin API, then delete the user's rows and
+   blob references.
+
+`users remove --abandon` skips step 2 and deletes outright, for when
+the hub is gone or the state is past leaving. It prints what it left
+behind: rooms with a member that will never update, and rooms the hub
+still holds.
 
 ## 7. Limits
 
@@ -236,11 +270,11 @@ Settled with Mark, 2026-12-09:
 - Limits: none enforced at first, usage shown, a blob quota next (§7).
 - Out-of-process front ends: single-user at first; bead mimid-g7qi.
 
+- Removing a user: leave every room properly, remove own clients from
+  fixed-membership rooms, close rooms the user is last in, resumable;
+  `--abandon` as the forced path (§6.1).
+
 Open:
 
-- How `users remove` treats rooms the user is the last member of: they
-  are left abandoned on the hub, where `mimid admin close-room` closes
-  them (bead mimid-2pwx), or the agent leaves them first. To settle in
-  the plan.
 - Whether OpenMLS would take the owner change upstream, and in this
   shape.
