@@ -57,15 +57,16 @@
 //!    header, not cookies.
 //! 3. **The credential**: every other request, on every path but an
 //!    attachment link's, must carry `Authorization: Bearer <secret>` or
-//!    `Authorization: Basic <base64(any-username:secret)>`, where the
-//!    secret is any unrevoked credential: the agent token or an app
-//!    password (`mimid_agent_store::credentials`,
-//!    `Credentials::check_bearer`, docs/design/frontend-auth.md §4.2), or
-//!    it is `401` with an RFC 7807 body. Basic is there for the
-//!    "username and password" clients (Pidgin-shaped, purple-mimi) that
-//!    cannot send a bearer header; the username is ignored, since the
-//!    agent serves one user and the secret alone picks the credential
-//!    (§3.5). The `401` carries `WWW-Authenticate: Bearer`, and
+//!    `Authorization: Basic <base64(username:secret)>`, where the
+//!    secret is an active credential: an app password `<name>.<secret>`,
+//!    or the agent token while the agent has one user
+//!    (`mimid_agent_store::credentials`, `Logins::check_bearer`,
+//!    docs/design/frontend-auth.md §4.2, docs/design/multi-user-agent.md
+//!    §4), of this endpoint's user, or it is `401` with an RFC 7807 body.
+//!    Basic is there for the "username and password" clients
+//!    (Pidgin-shaped, purple-mimi) that cannot send a bearer header; its
+//!    username, unless empty, must be the credential's user's name. The
+//!    `401` carries `WWW-Authenticate: Bearer`, and
 //!    `Basic realm="mimid"` as well only when the request used Basic, so
 //!    a browser that did not is not given its own login box. An
 //!    attachment link (`GET /attachment/...`) is authorized by its own
@@ -860,11 +861,14 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
         }
         return response;
     }
+    // The checks are across users (docs/design/multi-user-agent.md §4).
     let login = presented.as_ref().and_then(|presented| match presented {
         Presented::Ticket(ticket) => endpoint.credentials.redeem_ticket(ticket),
-        Presented::Bearer(secret) | Presented::Basic(secret) => {
-            endpoint.credentials.check_bearer(secret)
-        }
+        Presented::Bearer(secret) => endpoint.credentials.logins().check_bearer(secret, None),
+        Presented::Basic { username, secret } => endpoint.credentials.logins().check_bearer(
+            secret,
+            (!username.is_empty()).then_some(username.as_slice()),
+        ),
     });
     // docs/design/multi-user-agent.md §3: a login is bound to the user
     // whose credential matched. This endpoint serves one store, so a login
@@ -893,7 +897,7 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
         // §4.2: `Basic` is offered back only to a request that used it.
         // Sending it to a browser that did not makes the browser pop up
         // its own login box over the client's.
-        if matches!(presented, Some(Presented::Basic(_))) {
+        if matches!(presented, Some(Presented::Basic { .. })) {
             headers.append(
                 header::WWW_AUTHENTICATE,
                 HeaderValue::from_static(BASIC_CHALLENGE),
@@ -1016,11 +1020,17 @@ const BASIC_CHALLENGE: &str = r#"Basic realm="mimid", charset="UTF-8""#;
 enum Presented {
     /// `Bearer <secret>`, the agent's own form and every JMAP client's.
     Bearer(Vec<u8>),
-    /// `Basic <base64(any-username:secret)>`, which Pidgin-shaped
+    /// `Basic <base64(username:secret)>`, which Pidgin-shaped
     /// "username and password" clients and purple-mimi want. The
-    /// username is ignored (§3.5): the agent serves one user, so the
-    /// secret alone picks the credential.
-    Basic(Vec<u8>),
+    /// username, unless empty, must be the name of the credential's user
+    /// (docs/design/multi-user-agent.md §4).
+    Basic {
+        /// The user-id, never logged: people paste passwords into
+        /// username fields (§3.5, §7.2).
+        username: Vec<u8>,
+        /// The password.
+        secret: Vec<u8>,
+    },
     /// `?ticket=<ticket>` on the WebSocket upgrade, for a browser
     /// (decision mimid-1wgh.195). Not a credential: what a credential
     /// check minted (`mimid_agent_store::credentials::tickets`).
@@ -1032,7 +1042,22 @@ impl Presented {
     #[cfg(test)]
     fn secret(&self) -> &[u8] {
         match self {
-            Self::Bearer(secret) | Self::Basic(secret) | Self::Ticket(secret) => secret,
+            Self::Bearer(secret) | Self::Basic { secret, .. } | Self::Ticket(secret) => secret,
+        }
+    }
+
+    /// The user the login named, for the limiter's count per name: the
+    /// `<name>` of an app password, else a `Basic` username. Never logged.
+    fn login_name(&self) -> Option<&str> {
+        match self {
+            Self::Bearer(secret) => mimid_agent_store::credentials::login_name(secret),
+            Self::Basic { username, secret } => mimid_agent_store::credentials::login_name(secret)
+                .or_else(|| {
+                    std::str::from_utf8(username)
+                        .ok()
+                        .filter(|name| !name.is_empty())
+                }),
+            Self::Ticket(_) => None,
         }
     }
 
@@ -1040,7 +1065,7 @@ impl Presented {
     fn mechanism(&self) -> &'static str {
         match self {
             Self::Bearer(_) => "bearer",
-            Self::Basic(_) => "basic",
+            Self::Basic { .. } => "basic",
             Self::Ticket(_) => "ticket",
         }
     }
@@ -1081,7 +1106,7 @@ fn credential(headers: &HeaderMap) -> Option<Presented> {
         return (!rest.is_empty()).then(|| Presented::Bearer(rest.to_vec()));
     }
     if scheme.eq_ignore_ascii_case(b"Basic") {
-        return basic_secret(rest).map(Presented::Basic);
+        return basic_secret(rest).map(|(username, secret)| Presented::Basic { username, secret });
     }
     None
 }
@@ -1098,11 +1123,11 @@ fn authorization(headers: &HeaderMap) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..space], &bytes[space + 1..]))
 }
 
-/// The password of a `Basic` credential (RFC 7617 §2): base64 of
-/// `user-id ":" password`, of which everything after the first colon is
-/// the secret. The user-id is not looked at and is never logged, because
-/// people paste passwords into username fields (§3.5, §7.2).
-fn basic_secret(encoded: &[u8]) -> Option<Vec<u8>> {
+/// The user-id and password of a `Basic` credential (RFC 7617 §2): base64
+/// of `user-id ":" password`, of which everything after the first colon
+/// is the secret. The user-id is never logged, because people paste
+/// passwords into username fields (§3.5, §7.2).
+fn basic_secret(encoded: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     use base64::Engine;
     // A credential is at most 64 octets as typed (`credentials::normalize`),
     // so anything far past that is not one: decode nothing.
@@ -1114,7 +1139,7 @@ fn basic_secret(encoded: &[u8]) -> Option<Vec<u8>> {
         .ok()?;
     let colon = decoded.iter().position(|b| *b == b':')?;
     let secret = decoded[colon + 1..].to_vec();
-    (!secret.is_empty()).then_some(secret)
+    (!secret.is_empty()).then(|| (decoded[..colon].to_vec(), secret))
 }
 
 /// The most base64 octets a `Basic` header may carry before it is refused
@@ -1178,7 +1203,10 @@ async fn login_failed(
         tracing::debug!(mechanism, reason, "JMAP login failed");
         return;
     };
-    let failure = endpoint.credentials.limiter().failed(peer.ip());
+    let failure = endpoint
+        .credentials
+        .limiter()
+        .failed(peer.ip(), presented.and_then(Presented::login_name));
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
@@ -2080,10 +2108,12 @@ mod tests {
         assert_eq!(with(&["Digest abc"]), None);
     }
 
-    /// docs/design/frontend-auth.md §4.2: Basic carries any username and
-    /// the credential as the password, and the username is ignored (§3.5).
+    /// docs/design/frontend-auth.md §4.2: Basic carries a username and the
+    /// credential as the password; both are read, the username for the
+    /// check to compare with the credential's user
+    /// (docs/design/multi-user-agent.md §4).
     #[test]
-    fn basic_credentials_take_the_password_and_ignore_the_username() {
+    fn basic_credentials_take_the_username_and_the_password() {
         use base64::Engine;
         let encode = |text: &str| {
             format!(
@@ -2091,20 +2121,38 @@ mod tests {
                 base64::engine::general_purpose::STANDARD.encode(text)
             )
         };
-        for (header, secret) in [
-            (encode("alice:kqzv-trwm-hpaf-dnye"), "kqzv-trwm-hpaf-dnye"),
-            // Any username, including none and one that is itself a
-            // password someone pasted into the wrong field.
-            (encode(":kqzv-trwm-hpaf-dnye"), "kqzv-trwm-hpaf-dnye"),
-            (encode("kqzv-trwm-hpaf-dnye:secret"), "secret"),
+        for (header, username, secret) in [
+            (
+                encode("alice:alice.kqzv-trwm-hpaf-dnye"),
+                "alice",
+                "alice.kqzv-trwm-hpaf-dnye",
+            ),
+            // None, and one that is itself a password someone pasted
+            // into the wrong field.
+            (
+                encode(":alice.kqzv-trwm-hpaf-dnye"),
+                "",
+                "alice.kqzv-trwm-hpaf-dnye",
+            ),
+            (
+                encode("kqzv-trwm-hpaf-dnye:secret"),
+                "kqzv-trwm-hpaf-dnye",
+                "secret",
+            ),
             // RFC 7617: the password may hold colons.
-            (encode("alice:a:b"), "a:b"),
+            (encode("alice:a:b"), "alice", "a:b"),
         ] {
             assert_eq!(
                 presented(&[&header]),
                 Some(("basic", secret.as_bytes().to_vec())),
                 "{header}"
             );
+            let mut headers = HeaderMap::new();
+            headers.append(header::AUTHORIZATION, header.parse().unwrap());
+            assert!(matches!(
+                credential(&headers),
+                Some(Presented::Basic { username: read, .. }) if read == username.as_bytes()
+            ));
         }
         assert_eq!(presented(&[&encode("alice:")]), None, "empty password");
         assert_eq!(presented(&[&encode("no-colon")]), None, "no colon");

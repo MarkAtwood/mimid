@@ -73,8 +73,15 @@ async fn app_passwords_and_the_agent_token_log_in_everywhere() {
 
     assert!(pass_works(irc, &token).await);
     assert!(pass_works(irc, &shown).await);
-    assert!(pass_works(irc, &shown.to_ascii_uppercase().replace('-', " ")).await);
-    assert!(!pass_works(irc, "aaaa-aaaa-aaaa-aaaa").await);
+    let secret = shown.strip_prefix("alice.").expect("names its user");
+    assert!(
+        pass_works(
+            irc,
+            &format!("alice.{}", secret.to_ascii_uppercase().replace('-', " "))
+        )
+        .await
+    );
+    assert!(!pass_works(irc, "alice.aaaa-aaaa-aaaa-aaaa").await);
 
     // Revoked by another connection, as the CLI does: a login reads the
     // table again, which also empties the bearer cache of it.
@@ -82,6 +89,163 @@ async fn app_passwords_and_the_agent_token_log_in_everywhere() {
     assert!(!pass_works(irc, &shown).await);
     assert_eq!(session_status(&alice, &shown).await, 401);
     assert!(pass_works(irc, &token).await);
+    alice.stop().await;
+}
+
+/// Status of `GET /.well-known/jmap` with HTTP Basic `username:secret`.
+async fn basic_status(daemon: &Running, username: &str, secret: &str) -> u16 {
+    reqwest::Client::new()
+        .get(format!("{}/.well-known/jmap", daemon.base()))
+        .basic_auth(username, Some(secret))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Whether registering with `pass` as PASS and `nick` gets the burst.
+async fn pass_as_works(addr: std::net::SocketAddr, pass: &str, nick: &str) -> bool {
+    let mut irc = Irc::connect(addr).await;
+    irc.send(&format!("PASS :{pass}")).await;
+    irc.send(&format!("NICK {nick}")).await;
+    irc.send("USER x 0 * :x").await;
+    let first = irc.line().await;
+    match first.command.as_str() {
+        "001" => true,
+        "464" => false,
+        other => panic!("unexpected {other}: {}", first.raw),
+    }
+}
+
+/// The numeric SASL PLAIN with `authcid` and `password` ends in.
+async fn plain_numeric(addr: std::net::SocketAddr, authcid: &str, password: &str) -> String {
+    let mut irc = Irc::connect(addr).await;
+    irc.send("AUTHENTICATE PLAIN").await;
+    irc.until_command("AUTHENTICATE").await;
+    irc.send(&format!(
+        "AUTHENTICATE {}",
+        b64(format!("\0{authcid}\0{password}").as_bytes())
+    ))
+    .await;
+    loop {
+        let line = irc.line().await;
+        if line.command == "903" || line.command == "904" {
+            return line.command;
+        }
+    }
+}
+
+/// The server-first message and the final numeric of a SCRAM-SHA-256
+/// exchange as `username` with `password`.
+async fn scram_as(addr: std::net::SocketAddr, username: &str, password: &str) -> (String, String) {
+    use base64::Engine;
+    let mut irc = Irc::connect(addr).await;
+    irc.send("AUTHENTICATE SCRAM-SHA-256").await;
+    irc.until_command("AUTHENTICATE").await;
+    let bare = format!("n={username},r=rOprNGfwEbeRWgbNEkqO");
+    irc.send(&format!(
+        "AUTHENTICATE {}",
+        b64(format!("n,,{bare}").as_bytes())
+    ))
+    .await;
+    let server_first = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(irc.until_command("AUTHENTICATE").await.text())
+            .unwrap(),
+    )
+    .unwrap();
+    let nonce = server_first.split(',').next().unwrap();
+    let without_proof = format!("c=biws,{nonce}");
+    let (proof, _) = scram_client(password, &bare, &server_first, &without_proof);
+    irc.send(&format!(
+        "AUTHENTICATE {}",
+        b64(format!("{without_proof},p={proof}").as_bytes())
+    ))
+    .await;
+    let end = loop {
+        let line = irc.line().await;
+        if line.command == "904" || line.command == "AUTHENTICATE" {
+            break if line.command == "904" {
+                format!("904 {}", line.params.join(" "))
+            } else {
+                "proof accepted".to_owned()
+            };
+        }
+    };
+    (server_first, end)
+}
+
+/// The salt of a SCRAM server-first message.
+fn salt_of(server_first: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(
+            server_first
+                .split(',')
+                .find_map(|f| f.strip_prefix("s="))
+                .unwrap(),
+        )
+        .unwrap()
+}
+
+/// Bead mimid-vc8m.5 (docs/design/multi-user-agent.md §4): on every
+/// surface of a running daemon, a token logs in only under its user's
+/// name; a name no user has is refused as a wrong password is, with a
+/// fake salt of 16 octets that is the same on every attempt; the bare
+/// secret, the form before, is refused; and the agent token, with the
+/// one user, still logs in as that user, under any username.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_logs_in_only_under_its_users_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let alice = Running::start(&with_irc(dir.path(), &server)).await;
+    let irc = alice.irc.unwrap();
+    let token = alice.token();
+    let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
+    let shown = password.shown().to_owned();
+    let secret = shown.strip_prefix("alice.").unwrap().to_owned();
+
+    // JMAP Basic: the username must be the user's, or empty.
+    assert_eq!(basic_status(&alice, "alice", &shown).await, 200);
+    assert_eq!(basic_status(&alice, "", &shown).await, 200);
+    assert_eq!(basic_status(&alice, "bob", &shown).await, 401);
+    // The agent token names no user: any username, as before.
+    assert_eq!(basic_status(&alice, "alice", &token).await, 200);
+    assert_eq!(basic_status(&alice, "anyone", &token).await, 200);
+    // IRC PASS: the nick is the username, under the casemapping.
+    assert!(pass_as_works(irc, &shown, "alice").await);
+    assert!(pass_as_works(irc, &shown, "Alice").await);
+    assert!(!pass_as_works(irc, &shown, "bob").await);
+    assert!(pass_as_works(irc, &token, "alice").await);
+    assert!(pass_as_works(irc, &token, "someone").await);
+    // SASL PLAIN: the authcid, unless empty.
+    assert_eq!(plain_numeric(irc, "alice", &shown).await, "903");
+    assert_eq!(plain_numeric(irc, "", &shown).await, "903");
+    assert_eq!(plain_numeric(irc, "bob", &shown).await, "904");
+    // A valid secret under another name, and under a name no user has.
+    for presented in [format!("bob.{secret}"), format!("carol.{secret}")] {
+        assert_eq!(session_status(&alice, &presented).await, 401);
+        assert!(!pass_as_works(irc, &presented, "carol").await);
+        assert_eq!(plain_numeric(irc, "", &presented).await, "904");
+    }
+    // Regression: the bare secret, the form before bead mimid-vc8m.5.
+    assert_eq!(session_status(&alice, &secret).await, 401);
+    assert!(!pass_works(irc, &secret).await);
+    // SCRAM: an unknown name's salt is 16 octets, the same each time, and
+    // the exchange ends as a wrong password for a known user does.
+    let (first, unknown) = scram_as(irc, "carol", &format!("carol.{secret}")).await;
+    let (again, _) = scram_as(irc, "carol", "carol.aaaa-aaaa-aaaa-aaaa").await;
+    assert_eq!(salt_of(&first).len(), 16);
+    assert_eq!(salt_of(&first), salt_of(&again));
+    let (alices, wrong) = scram_as(irc, "alice", "alice.aaaa-aaaa-aaaa-aaaa").await;
+    assert_ne!(salt_of(&alices), salt_of(&first));
+    assert_eq!(unknown, wrong);
+    assert!(unknown.starts_with("904"), "{unknown}");
+    let (_, right) = scram_as(irc, "alice", &shown).await;
+    assert_eq!(right, "proof accepted");
+    let (_, other) = scram_as(irc, "bob", &shown).await;
+    assert_eq!(other, wrong, "alice's password under bob's name");
     alice.stop().await;
 }
 
@@ -112,12 +276,15 @@ async fn revoking_with_the_cli_closes_live_sessions() {
     let password = added
         .lines()
         .map(str::trim)
-        .find(|l| l.len() == 19 && l.matches('-').count() == 3)
+        .find(|l| l.starts_with("alice.") && l.matches('-').count() == 3)
         .unwrap()
         .to_owned();
     let listed = cli(&config, &["list"]).unwrap();
     assert!(listed.contains("phone  app-password"), "{listed}");
-    assert!(listed.contains("agent-token  agent-token"), "{listed}");
+    assert!(
+        !listed.contains("agent-token"),
+        "the operator's token is not listed: {listed}"
+    );
     assert!(!listed.contains(&password), "{listed}");
     assert!(matches!(
         cli(&config, &["add", "phone"]),
@@ -730,10 +897,10 @@ async fn app_passwords_from_irc() {
                 && l.contains("by irc (agent-token)")),
         "{listed:?}"
     );
+    // The agent token is the operator's, not one of the user's
+    // credentials (bead mimid-vc8m.5): it is not listed.
     assert!(
-        listed
-            .iter()
-            .any(|l| l.starts_with("agent-token  agent-token")),
+        !listed.iter().any(|l| l.starts_with("agent-token")),
         "{listed:?}"
     );
     assert!(!listed.iter().any(|l| l.contains(&shown)), "{listed:?}");
@@ -760,7 +927,7 @@ async fn app_passwords_from_irc() {
         service_lines(&mut irc)
             .await
             .iter()
-            .any(|l| l.contains("cannot be revoked"))
+            .any(|l| l.contains("no credential is named \"agent-token\""))
     );
     irc.send("PRIVMSG *mimid :password add Bad Name").await;
     assert!(

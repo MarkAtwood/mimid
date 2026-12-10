@@ -305,12 +305,27 @@ impl Shared {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The credential `presented` is, if any: `None` also outside the
+    /// The credential `presented` is, if any, refused if `username` (SASL
+    /// PLAIN's authcid) is not its user's name: `None` also outside the
     /// agent's process while the agent cannot be asked, which
     /// [`Session::login_failed`] then says.
-    pub(crate) async fn check_password(&self, presented: &[u8]) -> Option<Login> {
-        let login = self.credentials.check_plain(presented).await?;
+    pub(crate) async fn check_password(
+        &self,
+        presented: &[u8],
+        username: Option<&[u8]>,
+    ) -> Option<Login> {
+        let login = self.credentials.check_plain(presented, username).await?;
         self.bound(login)
+    }
+
+    /// Whether `nick`, sent with `PASS`, may log in: it must be the name
+    /// of the user the store is (docs/design/multi-user-agent.md §4: the
+    /// IRC nick with `PASS` is the username, and a login is bound to the
+    /// store's user, [`Shared::bound`]), under the casemapping, as a nick
+    /// is compared anywhere.
+    pub(crate) fn nick_is_user(&self, nick: &str) -> bool {
+        mimid_agent_core::users::name_of(self.store.user())
+            .is_some_and(|name| crate::names::fold(nick) == crate::names::fold(name))
     }
 
     /// `login`, if it may use this front end's store: in the agent's
@@ -446,6 +461,10 @@ pub(crate) struct Session {
     pub(crate) sasl_login: Option<Login>,
     /// Whether a SASL exchange failed: then PASS is not looked at.
     pub(crate) sasl_failures: bool,
+    /// The user the last login attempt named (the `<name>` of its app
+    /// password, PLAIN's authcid, SCRAM's username), for the limiter's
+    /// count per name (docs/design/multi-user-agent.md §4). Never logged.
+    pub(crate) login_name: Option<String>,
     /// The connection's place under the caps on connections not logged
     /// in; dropped at login.
     pub(crate) unauthenticated: Option<mimid_agent_store::credentials::limits::Unauthenticated>,
@@ -546,6 +565,7 @@ impl Session {
             sasl: crate::sasl::Sasl::Idle,
             sasl_login: None,
             sasl_failures: false,
+            login_name: None,
             unauthenticated: None,
             client_nick: None,
             got_user: false,

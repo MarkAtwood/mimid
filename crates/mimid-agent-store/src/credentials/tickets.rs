@@ -9,8 +9,8 @@
 //! base64url ([`TICKET_LEN`] characters, none of which a URL query has to
 //! escape). It is minted only from a [`Login`], which only a credential
 //! check makes, so a ticket is that check's result carried one request
-//! further and not a second credential: [`Credentials::mint_ticket`] and
-//! [`Credentials::redeem_ticket`] are the whole of it. Each ticket
+//! further and not a second credential: [`Logins::mint_ticket`] and
+//! [`Logins::redeem_ticket`] are the whole of it. Each ticket
 //!
 //! - lives [`TICKET_LIFETIME`] from minting;
 //! - is good once: redeeming removes it under the lock that finds it, so
@@ -25,8 +25,8 @@
 //! ones first and is then refused ([`TicketError::TooMany`]) rather than
 //! dropping one a client is about to use.
 //!
-//! [`Credentials::mint_ticket`]: super::Credentials::mint_ticket
-//! [`Credentials::redeem_ticket`]: super::Credentials::redeem_ticket
+//! [`Logins::mint_ticket`]: super::Logins::mint_ticket
+//! [`Logins::redeem_ticket`]: super::Logins::redeem_ticket
 //!
 //! # Limitations
 //!
@@ -219,7 +219,7 @@ mod tests {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         let tenant =
             mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "t").unwrap();
-        Login::checked(CredentialId(id), format!("c{id}"), tenant)
+        Login::checked(CredentialId(id), format!("c{id}"), Some(tenant))
     }
 
     /// Tickets on a clock the test moves, in seconds after now.

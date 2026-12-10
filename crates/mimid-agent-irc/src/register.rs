@@ -180,7 +180,11 @@ impl Session {
             "AUTHENTICATE" => self.authenticate(line.param(0)).await,
             "PASS" => match line.param(0) {
                 Some(pass) => {
-                    let login = self.shared.check_password(pass.as_bytes()).await;
+                    self.login_name = mimid_agent_store::credentials::login_name(pass.as_bytes())
+                        .map(str::to_owned);
+                    // The nick is the username, checked when registration
+                    // ends (`try_register`), since it may come after.
+                    let login = self.shared.check_password(pass.as_bytes(), None).await;
                     self.pass = Some(login);
                 }
                 None => self.numeric("461", &["PASS", "Not enough parameters"]),
@@ -230,7 +234,11 @@ impl Session {
     /// Counts a failed login and waits the limiter's delay before the
     /// answer (§7.1); logs it (§7.2).
     pub(crate) async fn login_failed(&mut self, mechanism: &str, reason: &str) {
-        let failure = self.shared.credentials.limiter().failed(self.peer.ip());
+        let failure = self
+            .shared
+            .credentials
+            .limiter()
+            .failed(self.peer.ip(), self.login_name.as_deref());
         if failure.slowing_starts {
             tracing::warn!(
                 name: "agent_login_slowed",
@@ -488,7 +496,16 @@ impl Session {
             self.pass.clone(),
         ) {
             (Some(login), _, _) => Some(login),
-            (None, false, Some(Some(login))) => {
+            // docs/design/multi-user-agent.md §4: the nick that comes
+            // with PASS is a username, and with an app password must be
+            // its user's name. The agent token names no user.
+            (None, false, Some(Some(login)))
+                if login.is_operator()
+                    || self
+                        .client_nick
+                        .as_deref()
+                        .is_some_and(|nick| self.shared.nick_is_user(nick)) =>
+            {
                 self.shared.credentials.limiter().succeeded(self.peer.ip());
                 self.log_login(&login, "PASS");
                 Some(login)

@@ -290,7 +290,11 @@ impl IrcFrontEnd {
             store: Arc::clone(&store),
             credentials: Arc::clone(&credentials),
         };
-        let shared = Arc::new(Shared::new(store, names, options, credentials, agent));
+        // The checks are the database's, across users
+        // (docs/design/multi-user-agent.md §4); `Shared::bound` keeps a
+        // login to this store's user.
+        let logins = Arc::clone(credentials.logins());
+        let shared = Arc::new(Shared::new(store, names, options, logins, agent));
         Ok(Self {
             listener,
             local_addr,

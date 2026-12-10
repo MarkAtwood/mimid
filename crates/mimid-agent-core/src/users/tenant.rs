@@ -11,7 +11,11 @@
 //! - [`crate::users::add`] and [`crate::users::ensure`], enrolment, which
 //!   makes the row;
 //! - [`crate::users::only_user`], the operator's tools that read a
-//!   database file without a configuration (`dump`, `danger`).
+//!   database file without a configuration (`dump`, `danger`);
+//! - [`crate::users::accounts`], every user's row for mimid-agent-store's
+//!   credential checks, which hand on one user's `Tenant` only when a
+//!   credential of that user's matched (docs/design/multi-user-agent.md
+//!   §4; bead mimid-vc8m.5).
 //!
 //! Everything else gets one from something that was built for it: an
 //! [`crate::Agent`] keeps the `Tenant` it was opened for

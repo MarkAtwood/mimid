@@ -7,10 +7,14 @@
 //!   field "Password" rather than "Password (optional)".
 //! - AUTHENTICATE is read before registration, also before the client's
 //!   `CAP REQ sasl` is answered, as Goguma pipelines it.
-//! - PLAIN: authzid empty or equal to authcid; authcid anything (Goguma
-//!   sends the nick); the password any credential in any spelling.
-//! - SCRAM-SHA-256: the agent's one salt; the proof is checked against
-//!   every unrevoked credential.
+//! - PLAIN: authzid empty or equal to authcid; authcid, if not empty, the
+//!   name of the credential's user (docs/design/multi-user-agent.md §4;
+//!   Goguma sends the nick, which is the name); the password an app
+//!   password `<name>.<secret>` in any spelling of the secret, or the
+//!   agent token while the agent has one user.
+//! - SCRAM-SHA-256: the username picks the user and so the salt (a fake
+//!   one for a name no user has); the proof is checked against that
+//!   user's active credentials.
 //! - 900 and 903 on success; 904 on failure, after the limiter's delay
 //!   (mimid_agent_store::credentials::limits); 905 for a payload past
 //!   [`MAX_PAYLOAD`]; 906 on `AUTHENTICATE *`; 907 once logged in; 908 and
@@ -116,14 +120,13 @@ impl Session {
         match std::mem::take(&mut self.sasl) {
             Sasl::Idle => {}
             Sasl::Plain(_) => self.plain(&payload).await,
-            Sasl::ScramFirst(_) => match self.shared.credentials.scram_start(&payload).await {
-                Ok(exchange) => {
-                    let message = exchange.message().as_bytes().to_vec();
-                    self.sasl = Sasl::ScramFinal(Box::new(exchange), String::new());
-                    self.send_payload(&message);
-                }
-                Err(_) => self.sasl_failed("malformed").await,
-            },
+            Sasl::ScramFirst(_) => {
+                self.login_name =
+                    mimid_agent_store::credentials::scram::ClientFirst::parse(&payload)
+                        .ok()
+                        .map(|first| first.username().to_owned());
+                self.scram_first(&payload).await;
+            }
             Sasl::ScramFinal(exchange, _) => {
                 match self
                     .shared
@@ -151,6 +154,18 @@ impl Session {
         }
     }
 
+    /// The SCRAM client-first message: the server-first, or 904.
+    async fn scram_first(&mut self, payload: &[u8]) {
+        match self.shared.credentials.scram_start(payload).await {
+            Ok(exchange) => {
+                let message = exchange.message().as_bytes().to_vec();
+                self.sasl = Sasl::ScramFinal(Box::new(exchange), String::new());
+                self.send_payload(&message);
+            }
+            Err(_) => self.sasl_failed("malformed").await,
+        }
+    }
+
     /// The PLAIN payload: `authzid NUL authcid NUL password` (RFC 4616).
     async fn plain(&mut self, payload: &[u8]) {
         let mut parts = payload.split(|b| *b == 0);
@@ -160,11 +175,15 @@ impl Session {
             self.sasl_failed("malformed").await;
             return;
         };
+        self.login_name = mimid_agent_store::credentials::login_name(password)
+            .or_else(|| std::str::from_utf8(authcid).ok())
+            .map(str::to_owned);
         if !authzid.is_empty() && authzid != authcid {
             self.sasl_failed("authzid").await;
             return;
         }
-        match self.shared.check_password(password).await {
+        let username = (!authcid.is_empty()).then_some(authcid);
+        match self.shared.check_password(password, username).await {
             Some(login) => self.sasl_succeeded(login, "PLAIN"),
             // docs/design/frontend-auth.md §4.6: from a matched tailnet
             // node, "any PASS or SASL PLAIN succeeds". The client is told

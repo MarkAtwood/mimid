@@ -56,6 +56,104 @@ CREATE TABLE IF NOT EXISTS users (
 /// NOT FROM SPEC.
 pub const SCRAM_SALT_LEN: usize = 16;
 
+/// The longest `name` a user may have, in octets (docs/design/
+/// multi-user-agent.md §4: the name is the `<name>` of an app password
+/// `<name>.<secret>`, so a login names its user; bead mimid-vc8m.5).
+/// INVENTED VALUE, NOT FROM SPEC. [`add`] refuses a longer name, and a
+/// credential check reads no further than this.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// Whether `name` can be a user's `name`: 1 to [`MAX_NAME_LEN`] octets
+/// with no control character (`NUL` included). INVENTED, NOT FROM SPEC
+/// (bead mimid-vc8m.5): what [`add`] takes, and so the only names a
+/// credential check need look up.
+#[must_use]
+pub fn is_user_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_NAME_LEN && !name.chars().any(char::is_control)
+}
+
+/// One row of `users` as the credential checks read it (docs/design/
+/// multi-user-agent.md §4; bead mimid-vc8m.5): whose it is, the name a
+/// login names, the user's one SCRAM salt, and whether the user is
+/// disabled. Its `Debug` output shows no salt.
+#[derive(Clone)]
+pub struct Account {
+    tenant: Tenant,
+    name: String,
+    scram_salt: Vec<u8>,
+    disabled: bool,
+}
+
+impl Account {
+    /// The user, as a [`Tenant`]: for the credential check that matched a
+    /// credential of this user's, and for nothing else.
+    #[must_use]
+    pub fn tenant(&self) -> &Tenant {
+        &self.tenant
+    }
+
+    /// `users.name`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `users.scram_salt`: every SCRAM verifier of the user's is made
+    /// with it (note §4).
+    #[must_use]
+    pub fn scram_salt(&self) -> &[u8] {
+        &self.scram_salt
+    }
+
+    /// `users.disabled`: a disabled user logs in with nothing.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("tenant", &self.tenant)
+            .field("name", &self.name)
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every row of `users`, by id, for mimid-agent-store's credential checks
+/// (`credentials::Logins`; docs/design/multi-user-agent.md §4): a login
+/// names its user, so the check reads every user's name and salt, and
+/// hands on the [`Tenant`] of one only when a credential of that user's
+/// matched. Empty if the table does not exist yet. Reads only.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn accounts(connection: &Connection) -> rusqlite::Result<Vec<Account>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut select =
+        connection.prepare("SELECT id, name, scram_salt, disabled FROM users ORDER BY id")?;
+    select
+        .query_map([], |row| {
+            Ok(Account {
+                tenant: Tenant::of_row(UserId(row.get(0)?)),
+                name: row.get(1)?,
+                scram_salt: row.get(2)?,
+                disabled: row.get::<_, i64>(3)? != 0,
+            })
+        })?
+        .collect()
+}
+
 /// The `id` of a row of `users`: whose a per-user row is.
 ///
 /// A value, not a permission: nothing outside this crate makes one, and
@@ -281,7 +379,8 @@ pub fn single_user_at(
 ///
 /// # Errors
 ///
-/// [`SingleUserError::Refused`] if `user_uri` is not a user URI;
+/// [`SingleUserError::Refused`] if `user_uri` is not a user URI, or its
+/// name is not one [`is_user_name`] takes;
 /// [`SingleUserError::Database`] for a name or URI already there, and
 /// SQLite's other failures; [`SingleUserError::Random`].
 pub fn add(
@@ -294,6 +393,11 @@ pub fn add(
             "{user_uri} is not a mimi://<domain>/u/<name> user URI"
         ))
     })?;
+    if !is_user_name(name) {
+        return Err(SingleUserError::Refused(format!(
+            "the name of {user_uri} is not 1 to {MAX_NAME_LEN} octets without control characters"
+        )));
+    }
     let mut salt = [0u8; SCRAM_SALT_LEN];
     getrandom::fill(&mut salt).map_err(|_| SingleUserError::Random)?;
     connection.execute_batch(SCHEMA)?;

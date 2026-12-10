@@ -375,9 +375,9 @@ pub(crate) async fn admit(
 /// Counts a failed hello credential against `peer`'s source and waits
 /// its delay (docs/design/frontend-auth.md §7.1; decisions
 /// mimid-1wgh.274, mimid-1wgh.334 item 3).
-async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str) {
+async fn hello_failed(shared: &Shared, peer: Peer, reason: &'static str, name: Option<&str>) {
     let source = peer.source();
-    let failure = shared.credentials.limiter().failed(source);
+    let failure = shared.credentials.limiter().failed(source, name);
     if failure.slowing_starts {
         tracing::warn!(
             name: "agent_login_slowed",
@@ -471,7 +471,7 @@ async fn hello(
             return None;
         }
         Err(e) if is_credential_error(&e.error) => {
-            hello_failed(shared, peer, "no-credential").await;
+            hello_failed(shared, peer, "no-credential", None).await;
             send(tx, error(None, ErrorCode::Unauthorized, "no credential")).await;
             return None;
         }
@@ -483,15 +483,21 @@ async fn hello(
     };
     // The one credential check of this boundary (AGENTS.md security
     // table): the table every other listener checks, on the blocking
-    // pool since a miss derives a key.
-    let credentials = Arc::clone(&shared.credentials);
+    // pool since a miss derives a key. The agent token admits the front
+    // end as the operator's, no user's; an app password as its user's,
+    // who must be this socket's store's until front-end sessions serve
+    // several (docs/design/multi-user-agent.md §4, §5; bead mimid-g7qi).
+    let logins = Arc::clone(shared.credentials.logins());
     let presented = hello.credential.clone();
-    let login = tokio::task::spawn_blocking(move || credentials.check_bearer(presented.expose()))
+    let tenant = shared.store.tenant().clone();
+    let login = tokio::task::spawn_blocking(move || logins.check_hello(presented.expose()))
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .filter(|login| login.is_operator() || login.tenant() == Some(&tenant));
     let Some(login) = login else {
-        hello_failed(shared, peer, "no-such-credential").await;
+        let name = mimid_agent_store::credentials::login_name(hello.credential.expose());
+        hello_failed(shared, peer, "no-such-credential", name).await;
         send(
             tx,
             error(None, ErrorCode::Unauthorized, "no such credential"),

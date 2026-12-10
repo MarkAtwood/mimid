@@ -70,7 +70,7 @@ use jmap_server::{
     CallContext, Dispatcher, HandlerFuture, HandlerOutput, Id, JmapError, JmapHandler,
 };
 use mimid_agent_store::convert::utc_date;
-use mimid_agent_store::credentials::{CredentialError, CredentialInfo, Credentials, Kind};
+use mimid_agent_store::credentials::{CredentialError, CredentialInfo, Credentials};
 use serde_json::{Map, Value, json};
 
 /// The agent's own capability for these methods (docs/design/
@@ -374,19 +374,9 @@ fn revoke(credentials: &Credentials, before: &[CredentialInfo], id: &str) -> Res
     if info.revoked_at.is_some() {
         return Err(set_error("notFound", "that credential is revoked already"));
     }
-    if info.kind == Kind::AgentToken {
-        return Err(set_error(
-            "forbidden",
-            "the agent token cannot be revoked; replace it with \
-             `mimid-agent <config> app-password rotate-token`",
-        ));
-    }
     match credentials.revoke(&info.name, CREATED_BY) {
         Ok(_) => Ok(()),
         Err(error @ CredentialError::NoSuch(_)) => Err(set_error("notFound", error.to_string())),
-        Err(error @ CredentialError::NotRevocable) => {
-            Err(set_error("forbidden", error.to_string()))
-        }
         Err(error) => {
             tracing::error!(
                 name: "agent_credential_revoke_failed",

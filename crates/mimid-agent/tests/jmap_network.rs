@@ -146,9 +146,16 @@ async fn basic_credentials_log_in_and_only_basic_is_challenged_back() {
             .unwrap()
     };
 
-    // Any username, including the one the agent would suggest, one it
-    // would not, and none at all (§3.5).
-    for user in ["alice", "whoever", "", "alice/mimid@phone"] {
+    // The user's own name or none at all; since bead mimid-vc8m.5 any
+    // other username is refused (§3.5).
+    for user in ["whoever", "alice/mimid@phone", "Alice", "bob"] {
+        assert_eq!(
+            get(basic(user, &shown)).await.status(),
+            401,
+            "user {user:?}"
+        );
+    }
+    for user in ["alice", ""] {
         assert_eq!(
             get(basic(user, &shown)).await.status(),
             200,
@@ -220,15 +227,14 @@ async fn app_passwords_are_listed_added_and_revoked_over_jmap() {
     let client = alice.client().await;
     let capability = "tag:reviewcommit.com,2026:mimid:app-passwords";
 
-    // Only the agent token is there at first, and it is listed.
+    // Nothing is there at first: the agent token is the operator's, not
+    // one of the user's credentials (bead mimid-vc8m.5), so it is not
+    // listed.
     let listed = client
         .call_using(&[capability], "AppPassword/get", json!({}))
         .await;
     let list = listed["list"].as_array().unwrap();
-    assert_eq!(list.len(), 1, "{listed}");
-    assert_eq!(list[0]["name"], "agent-token");
-    assert_eq!(list[0]["kind"], "agent-token");
-    assert!(list[0]["secret"].is_null(), "a listing never has a secret");
+    assert!(list.is_empty(), "{listed}");
     let state = listed["state"].as_str().unwrap().to_owned();
 
     // Added: the secret comes back once, and it works.
@@ -242,7 +248,13 @@ async fn app_passwords_are_listed_added_and_revoked_over_jmap() {
     assert_eq!(created["notCreated"], json!({}), "{created}");
     let made = &created["created"]["new"];
     let secret = made["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("alice."), "the secret names its user");
     let id = made["id"].as_str().unwrap().to_owned();
+    let fetched = client
+        .call_using(&[capability], "AppPassword/get", json!({}))
+        .await;
+    let row = &fetched["list"][0];
+    assert!(row["secret"].is_null(), "a listing never has a secret");
     assert_eq!(made["name"], "phone");
     assert_eq!(made["kind"], "app-password");
     assert_eq!(made["createdBy"], "jmap");
@@ -275,7 +287,8 @@ async fn app_passwords_are_listed_added_and_revoked_over_jmap() {
     assert_eq!(fetched["list"].as_array().unwrap().len(), 1, "{fetched}");
     assert_eq!(fetched["notFound"], json!(["c99999"]));
 
-    // No property is writable, and the agent token cannot be destroyed.
+    // No property is writable, and an id that is not one of the user's
+    // cannot be destroyed.
     let refused = client
         .call_using(
             &[capability],
@@ -284,16 +297,15 @@ async fn app_passwords_are_listed_added_and_revoked_over_jmap() {
         )
         .await;
     assert_eq!(refused["notUpdated"][&id]["type"], "forbidden", "{refused}");
-    let token_id = list[0]["id"].as_str().unwrap().to_owned();
     let refused = client
         .call_using(
             &[capability],
             "AppPassword/set",
-            json!({"destroy": [&token_id]}),
+            json!({"destroy": ["c99999"]}),
         )
         .await;
     assert_eq!(
-        refused["notDestroyed"][&token_id]["type"], "forbidden",
+        refused["notDestroyed"]["c99999"]["type"], "notFound",
         "{refused}"
     );
     // A name that is not a name, and one already taken.

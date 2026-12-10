@@ -156,7 +156,9 @@ async fn irc_replays_the_system_chats_notices_and_serves_their_history() {
 
     // Another login (an app password): every notice the Chat holds.
     let (_, password) = alice.store_credentials().add("phone", "cli").unwrap();
-    let (mut phone, _) = Irc::register(addr, password.shown(), "phone", &CAPS).await;
+    // With an app password the nick is the username, so it is the user's
+    // name (bead mimid-vc8m.5).
+    let (mut phone, _) = Irc::register(addr, password.shown(), "alice", &CAPS).await;
     phone
         .until("the first notice", |m| service_notice(m, unreachable))
         .await;

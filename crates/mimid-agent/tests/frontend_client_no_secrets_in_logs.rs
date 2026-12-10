@@ -94,8 +94,13 @@ async fn no_secret_of_the_frontend_client_reaches_the_log() {
     .await
     .unwrap();
 
-    assert!(client.check_plain(password.as_bytes()).await.is_some());
-    assert!(client.check_plain(wrong.as_bytes()).await.is_none());
+    assert!(
+        client
+            .check_plain(password.as_bytes(), None)
+            .await
+            .is_some()
+    );
+    assert!(client.check_plain(wrong.as_bytes(), None).await.is_none());
 
     let mut scram_parts = Vec::new();
     for (secret, ok) in [(&password, true), (&wrong, false)] {

@@ -10,8 +10,8 @@
 //! | `AttachmentLink` | [`Store::attachment_link`] |
 //! | `BlobPut`, `BlobGet`, `BlobInfo` | `StoreApi::blob_put`, `blob_get`, `blob_info` |
 //! | `Service` | `service::run_for_socket`, then [`Store::save`] |
-//! | `Login` | [`Credentials::check_plain`], the limiter per `source` |
-//! | `ScramStart`, `ScramFinish` | [`Credentials::scram_start`], [`Credentials::scram_finish`] |
+//! | `Login` | [`Logins::check_plain`](mimid_agent_store::credentials::Logins::check_plain), the limiter per `source` and name |
+//! | `ScramStart`, `ScramFinish` | [`Logins::scram_start`](mimid_agent_store::credentials::Logins::scram_start), [`Logins::scram_finish`](mimid_agent_store::credentials::Logins::scram_finish) |
 //! | `PeerIdentify` | the daemon's [`crate::tailnet::Tailnet::identify`] |
 //! | `Ping` | the agent's lock taken and let go (decision mimid-1wgh.132) |
 //! | `RecordCounts` | [`Store::record_counts`] |
@@ -295,6 +295,13 @@ impl Ctx {
         !revoked.contains(&self.login.id)
     }
 
+    /// Whether `login` may be used through this socket: a login of the
+    /// store's user (docs/design/multi-user-agent.md §3), as the agent's
+    /// own front ends hold theirs.
+    fn bound(&self, login: &Login) -> bool {
+        login.tenant() == Some(self.shared.store.tenant())
+    }
+
     fn note_login(&self, login: &Login, source: IpAddr) {
         lock(&self.seen).insert(login.id);
         self.shared.credentials.limiter().succeeded(source);
@@ -312,8 +319,8 @@ impl Ctx {
 
     /// Counts a failed login of a front end's user from `source` and
     /// waits the source's delay (docs/design/frontend-auth.md §7.1).
-    async fn login_failed(&self, source: IpAddr, mechanism: &'static str) {
-        let failure = self.shared.credentials.limiter().failed(source);
+    async fn login_failed(&self, source: IpAddr, mechanism: &'static str, name: Option<&str>) {
+        let failure = self.shared.credentials.limiter().failed(source, name);
         if failure.slowing_starts {
             tracing::warn!(
                 name: "agent_login_slowed",
@@ -1087,12 +1094,19 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
         }
         Op::Login { secret, source } => {
             let source = source_of(ctx.source, source.as_deref())?;
-            let credentials = Arc::clone(&ctx.shared.credentials);
+            // Across users (docs/design/multi-user-agent.md §4); a login of
+            // a user other than this socket's store's is none here, as in
+            // the agent's own front ends (§3), until front-end sessions
+            // serve several (bead mimid-g7qi).
+            let logins = Arc::clone(ctx.shared.credentials.logins());
+            let name =
+                mimid_agent_store::credentials::login_name(secret.expose()).map(str::to_owned);
             let login =
-                tokio::task::spawn_blocking(move || credentials.check_plain(secret.expose()))
+                tokio::task::spawn_blocking(move || logins.check_plain(secret.expose(), None))
                     .await
                     .ok()
-                    .flatten();
+                    .flatten()
+                    .filter(|login| ctx.bound(login));
             match login {
                 Some(login) => {
                     ctx.note_login(&login, source);
@@ -1106,7 +1120,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     ))
                 }
                 None => {
-                    ctx.login_failed(source, "plain").await;
+                    ctx.login_failed(source, "plain", name.as_deref()).await;
                     Err(refused(ErrorCode::Unauthorized, "no such credential"))
                 }
             }
@@ -1130,6 +1144,7 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                 let first = ctx
                     .shared
                     .credentials
+                    .logins()
                     .scram_start(&client_first)
                     .map_err(|e| refused(ErrorCode::InvalidArguments, e.to_string()))?;
                 scram.next += 1;
@@ -1166,8 +1181,15 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
             match ctx
                 .shared
                 .credentials
+                .logins()
                 .scram_finish(&open.first, client_final.expose())
-            {
+                .and_then(|(login, last)| {
+                    if ctx.bound(&login) {
+                        Ok((login, last))
+                    } else {
+                        Err(ScramError::Proof)
+                    }
+                }) {
                 Ok((login, server_final)) => {
                     ctx.note_login(&login, open.source);
                     Ok(Some(
@@ -1184,7 +1206,8 @@ async fn answer(ctx: &Ctx, op: Op) -> Reply {
                     ))
                 }
                 Err(error @ (ScramError::Proof | ScramError::Nonce)) => {
-                    ctx.login_failed(open.source, "scram-sha-256").await;
+                    ctx.login_failed(open.source, "scram-sha-256", Some(open.first.username()))
+                        .await;
                     Err(refused(ErrorCode::Unauthorized, error.to_string()))
                 }
                 Err(error) => Err(refused(ErrorCode::InvalidArguments, error.to_string())),

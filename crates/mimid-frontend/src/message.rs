@@ -324,7 +324,7 @@ pub enum Op {
         text: String,
     },
     /// `Login`: check a front-end user's presented secret against the
-    /// credential table (`Credentials::check_plain`).
+    /// credential table (`Logins::check_plain`).
     Login {
         /// The secret.
         secret: Secret,
@@ -333,14 +333,14 @@ pub enum Op {
         source: Option<String>,
     },
     /// `ScramStart`: the client-first message of a SCRAM-SHA-256 exchange
-    /// (`Credentials::scram_start`).
+    /// (`Logins::scram_start`).
     ScramStart {
         /// The client-first message.
         client_first: Vec<u8>,
         /// As in `Login`.
         source: Option<String>,
     },
-    /// `ScramFinish`: the client-final message (`Credentials::scram_finish`).
+    /// `ScramFinish`: the client-final message (`Logins::scram_finish`).
     ScramFinish {
         /// The exchange, from the answer to `ScramStart`.
         session: u64,
