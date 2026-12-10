@@ -1,0 +1,22 @@
+{
+  "id": "mimid-g7qi",
+  "title": "Front-end protocol sessions: out-of-process front ends serve the multi-user agent's N users",
+  "description": "From the multi-user agent design (docs/design/multi-user-agent.md; Mark 2026-12-09: first version is multi-user in-process only, bead the rest). An out-of-process front end keeps one operator-authenticated front-end connection; a successful Login or ScramStart/ScramFinish returns a session id naming that user, and every later request on the connection carries it, so the agent scopes each request to that user's Tenant. Works for every login method (a connection per user cannot, since SCRAM never shows the front end the password). Touches all three implementations: the agent's frontend_socket admit and request handling, mimid-frontend (messages, codec, limits: max sessions per connection), mimid-frontend-client (Rust), clients/c (libmimidfe) and mimid-frontend-ctest; then mimid-irc serves N users, with irc.sqlite keyed by user. Needs a decision bead for the session id's form and lifetime. Depends on the multi-user agent landing.",
+  "status": "open",
+  "priority": 3,
+  "issue_type": "feature",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T00:57:53.940049616Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T00:57:53.940049616Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-g7qi",
+      "depends_on_id": "mimid-vc8m",
+      "type": "blocks",
+      "created_at": "2026-12-10T00:59:10.392660211Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
