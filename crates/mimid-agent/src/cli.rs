@@ -40,6 +40,17 @@ pub enum CliError {
         "usage: mimid-agent <config.toml> app-password list | add <name> | revoke <name> | rotate-token"
     )]
     Usage,
+    /// A command that acts on the configured user, with no user in the
+    /// configuration: the agent runs every user of its table
+    /// (docs/design/multi-user-agent.md §5), and each user's app
+    /// passwords are managed through that user's logins (the system Chat,
+    /// `*mimid`) or the enrolment commands of bead mimid-vc8m.7.
+    #[error(
+        "this configuration names no user_uri: the agent runs every user of its users \
+         table, so app passwords are each user's, managed by the user (the JMAP system \
+         Chat or IRC's *mimid) rather than here"
+    )]
+    NoConfiguredUser,
     /// The arguments are not a `setup` command.
     #[error(
         "usage: mimid-agent <config.toml> setup tls | setup ca | setup <goguma|weechat|irssi|hexchat|halloy|thelounge|generic> <device name>"
@@ -74,6 +85,9 @@ pub enum CliError {
 /// user's database, an old one, an unreadable `token_file`), and
 /// [`CliError::Credentials`].
 pub fn open_credentials(config: &Config) -> Result<Credentials, CliError> {
+    if config.serves_table() {
+        return Err(CliError::NoConfiguredUser);
+    }
     let path = config.state_dir.join(mimid_agent_core::DATABASE_FILE);
     let live_token = crate::daemon::read_server_token(&config.token_file)
         .map_err(|e| CliError::Agent(mimid_agent_core::AgentError::Invalid(e.to_string())))?;
@@ -125,9 +139,17 @@ pub fn app_password(config: &Config, args: &[String], out: &mut dyn Write) -> Re
             )?;
         }
         ["rotate-token"] => {
-            let credentials = open_credentials(config)?;
+            // The operator's token, no user's: the checks of the whole
+            // database, whatever its users.
+            let logins = if config.serves_table() {
+                std::sync::Arc::new(mimid_agent_store::credentials::Logins::open(
+                    &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
+                )?)
+            } else {
+                std::sync::Arc::clone(open_credentials(config)?.logins())
+            };
             let token = LocalToken::replace(&config.state_dir)?;
-            credentials.logins().set_operator_token(token.as_bytes())?;
+            logins.set_operator_token(token.as_bytes())?;
             writeln!(
                 out,
                 "Wrote a new {}; a running agent closes the old token's sessions within a few seconds.",

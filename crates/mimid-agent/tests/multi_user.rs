@@ -1,0 +1,491 @@
+//! One daemon, several users (docs/design/multi-user-agent.md §5; bead
+//! mimid-vc8m.6): a configuration with no `user_uri` runs every enabled
+//! user of the database's `users` table, and a login binds each
+//! connection to its own user's one store.
+//!
+//! What is driven, all through a real daemon over its sockets:
+//!
+//! - over HTTP, a credential of alice's gets alice's Session only, and a
+//!   request naming bob's account is refused as an unknown account; the
+//!   operator token, which is no user's with two users, gets nothing;
+//! - over IRC, alice's credential under bob's nick is refused, as is the
+//!   operator token;
+//! - two connections of alice's (IRC and IRC, IRC and JMAP) are served by
+//!   alice's one store: a message sent on one is seen on the other, and
+//!   bob's connection, open all the while, sees none of it;
+//! - alice and bob send at once, with both users' sync loops running, and
+//!   no write fails for a busy database;
+//! - the front-end socket, which serves an agent of one user, refuses
+//!   its hello with two;
+//! - a disabled user is not run, and a database with no enabled user is
+//!   refused at start.
+//!
+//! Oracles: the users' rows are made by `mimid_agent_core::users`, as
+//! enrolment will (bead mimid-vc8m.7), and their app passwords by the
+//! credential table; what each connection is shown is compared with
+//! marker strings only one user's data holds.
+
+#![forbid(unsafe_code)]
+
+mod common;
+#[path = "common/multi.rs"]
+mod multi;
+
+use std::sync::Arc;
+
+use common::irc::Irc;
+use common::{ALICE, BOB, Client, server};
+use mimid_agent::{Config, Daemon, StartError};
+use mimid_agent_core::Tenant;
+use multi::{Enrolled, Multi, database, enrol, irc_answer, session_status, table_config};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+/// The id of the Chat named `name` in `client`'s account, once its JMAP
+/// view has it: the store's records come first, and the Chat follows on
+/// its feed, so each miss waits for the next Chat state change.
+async fn chat_named(client: &Client, name: &str) -> String {
+    let mut events = client.events().await;
+    loop {
+        if let Some(chat) = client
+            .get("Chat", None)
+            .await
+            .into_iter()
+            .find(|chat| chat["name"] == name)
+        {
+            return chat["id"].as_str().unwrap().to_owned();
+        }
+        events.until_changed("Chat").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_reaches_its_own_users_data_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        "[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.test\"\n",
+    );
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 2);
+    assert_eq!(daemon.alice.tenant(), &alice.tenant);
+    assert_eq!(daemon.bob().tenant(), &bob.tenant);
+    daemon
+        .alice
+        .create_room(daemon.alice.new_key(), "alice-room-marker", &[])
+        .await
+        .unwrap();
+    daemon
+        .bob()
+        .create_room(daemon.bob().new_key(), "bob-room-marker", &[])
+        .await
+        .unwrap();
+
+    // HTTP: each credential's Session is its own user's, with one account.
+    let as_alice = Client::connect(&daemon.base(), &alice.password).await;
+    let as_bob = Client::connect(&daemon.base(), &bob.password).await;
+    assert_ne!(as_alice.account, as_bob.account);
+    for (client, user, other) in [(&as_alice, ALICE, BOB), (&as_bob, BOB, ALICE)] {
+        let accounts = client.session["accounts"].as_object().unwrap();
+        assert_eq!(accounts.len(), 1, "{}", client.session);
+        assert!(client.session.to_string().contains(user));
+        assert!(
+            !client.session.to_string().contains(other),
+            "{}",
+            client.session
+        );
+    }
+    let chats = as_alice.get("Chat", None).await;
+    let shown = Value::Array(chats).to_string();
+    assert!(shown.contains("alice-room-marker"), "{shown}");
+    assert!(!shown.contains("bob-room-marker"), "{shown}");
+    // alice's credential naming bob's account: an unknown account.
+    let (status, answer) = as_alice
+        .post(&json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:chat"],
+            "methodCalls": [["Chat/get", {"accountId": as_bob.account, "ids": null}, "c0"]],
+        }))
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let response = &answer["methodResponses"][0];
+    assert_eq!(response[0], "error", "{answer}");
+    assert_eq!(response[1]["type"], "accountNotFound", "{answer}");
+    assert!(!answer.to_string().contains("bob-room-marker"), "{answer}");
+    // The operator token is no user's when the daemon runs two, and a
+    // password not in the table is nobody's.
+    assert_eq!(session_status(&daemon.base(), &daemon.token()).await, 401);
+    assert_eq!(
+        session_status(&daemon.base(), "alice.not-the-secret").await,
+        401
+    );
+
+    // IRC: the nick with PASS is the user's name; the credential must be
+    // that user's.
+    let irc = daemon.irc.unwrap();
+    assert_eq!(irc_answer(irc, &alice.password, "alice").await, "001");
+    assert_eq!(irc_answer(irc, &alice.password, "bob").await, "464");
+    assert_eq!(irc_answer(irc, &bob.password, "alice").await, "464");
+    assert_eq!(irc_answer(irc, &daemon.token(), "alice").await, "464");
+    let (mut client, burst) = Irc::register(irc, &bob.password, "bob", &[]).await;
+    let mut lines: Vec<String> = burst.into_iter().map(|m| m.raw).collect();
+    client.send("LIST").await;
+    lines.extend(client.sync().await.into_iter().map(|m| m.raw));
+    let lines = lines.join("\n");
+    assert!(lines.contains("#bob-room-marker"), "{lines}");
+    assert!(!lines.contains("alice-room-marker"), "{lines}");
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_of_one_user_share_its_store_and_no_other_user_sees_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let config = table_config(
+        &server,
+        dir.path(),
+        "[irc]\nlisten = \"127.0.0.1:0\"\nserver_name = \"irc.test\"\n",
+    );
+    let daemon = Multi::start(&config).await;
+    let irc = daemon.irc.unwrap();
+    let caps = ["batch", "message-tags", "server-time", "echo-message"];
+    // bob's connection is open before alice's room exists, and stays.
+    let (mut bobs, _) = Irc::register(irc, &bob.password, "bob", &caps).await;
+    let (mut first, _) = Irc::register(irc, &alice.password, "alice", &caps).await;
+    let (mut second, _) = Irc::register(irc, &alice.password, "alice", &caps).await;
+    daemon
+        .alice
+        .create_room(daemon.alice.new_key(), "shared", &[])
+        .await
+        .unwrap();
+    for connection in [&mut first, &mut second] {
+        connection
+            .until("alice's room", |m| {
+                m.command == "JOIN" && m.params[0] == "#shared"
+            })
+            .await;
+    }
+
+    // IRC and IRC: what alice says on one connection, the other shows.
+    first.send("PRIVMSG #shared :said-on-the-first").await;
+    second
+        .until("the first connection's line", |m| {
+            m.command == "PRIVMSG" && m.text() == "said-on-the-first"
+        })
+        .await;
+
+    // IRC and JMAP: the same message under the one store, and a message
+    // from JMAP on both IRC connections.
+    let jmap = Client::connect(&format!("http://{}", daemon.addr), &alice.password).await;
+    let chat = chat_named(&jmap, "shared").await;
+    let bodies: Vec<String> = jmap
+        .messages(&chat)
+        .await
+        .iter()
+        .map(|m| m["body"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b == "said-on-the-first"),
+        "{bodies:?}"
+    );
+    jmap.create(
+        "Message",
+        json!({"chatId": chat, "body": "said-over-jmap", "sentAt": "2026-12-10T12:00:00Z"}),
+    )
+    .await;
+    for connection in [&mut first, &mut second] {
+        connection
+            .until("the JMAP line", |m| {
+                m.command == "PRIVMSG" && m.text() == "said-over-jmap"
+            })
+            .await;
+    }
+
+    // bob's connection, open throughout, was shown none of it. A room of
+    // his own made now is the event that says his feed has run past
+    // alice's changes.
+    daemon
+        .bob()
+        .create_room(daemon.bob().new_key(), "bobs", &[])
+        .await
+        .unwrap();
+    bobs.until("bob's room", |m| {
+        m.command == "JOIN" && m.params[0] == "#bobs"
+    })
+    .await;
+    bobs.send("LIST").await;
+    bobs.sync().await;
+    let seen: Vec<&str> = bobs.seen.iter().map(|m| m.raw.as_str()).collect();
+    let seen = seen.join("\n");
+    for marker in ["#shared", "said-on-the-first", "said-over-jmap"] {
+        assert!(!seen.contains(marker), "bob was shown {marker}: {seen}");
+    }
+    drop((first, second, bobs));
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_users_writing_at_once_do_not_fail_for_a_busy_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let config = table_config(&server, dir.path(), "");
+    let daemon = Multi::start(&config).await;
+    let base = daemon.base();
+    let mut sides = Vec::new();
+    for (store, password) in [
+        (Arc::clone(&daemon.alice), alice.password),
+        (Arc::clone(daemon.bob()), bob.password),
+    ] {
+        store
+            .create_room(store.new_key(), "busy", &[])
+            .await
+            .unwrap();
+        let client = Client::connect(&base, &password).await;
+        let chat = chat_named(&client, "busy").await;
+        sides.push((client, chat));
+    }
+    // Each user's messages are sent one after another, the two users at
+    // once: every send writes the outbox and the records, and each
+    // user's sync loop writes the journal beside them.
+    const EACH: usize = 12;
+    let sends = sides.into_iter().map(|(client, chat)| {
+        tokio::spawn(async move {
+            for n in 0..EACH {
+                let answer = client
+                    .call(
+                        "Message/set",
+                        json!({"create": {"k": {
+                            "chatId": chat,
+                            "body": format!("busy {n}"),
+                            "sentAt": "2026-12-10T12:00:00Z",
+                        }}}),
+                    )
+                    .await;
+                assert!(
+                    answer["created"]["k"]["id"].is_string(),
+                    "send {n} failed: {answer}"
+                );
+            }
+        })
+    });
+    for send in sends.collect::<Vec<_>>() {
+        send.await.unwrap();
+    }
+    for store in [&daemon.alice, daemon.bob()] {
+        let sent = store
+            .state()
+            .messages
+            .values()
+            .filter(|m| m.body.starts_with("busy "))
+            .count();
+        assert_eq!(sent, EACH);
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_front_end_socket_refuses_its_hello_with_several_users() {
+    use mimid_frontend::{AgentMessage, ErrorCode, FrontEndHello, FrontEndMessage, Secret};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, _bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let config = table_config(&server, dir.path(), "[frontend]\nenabled = true\n");
+    let daemon = Multi::start(&config).await;
+    let path = config.state_dir.join(mimid_frontend::flow::SOCKET_NAME);
+    // Neither the operator's token nor a user's credential is let in.
+    for credential in [daemon.token(), alice.password.clone()] {
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let hello = FrontEndMessage::Hello(FrontEndHello {
+            v: mimid_frontend::VERSION,
+            front_end: "test".to_owned(),
+            instance: "one".to_owned(),
+            credential: Secret::new(credential.into_bytes()),
+            extra: Vec::new(),
+        });
+        stream
+            .write_all(&mimid_frontend::frame::encode(&hello.encode()).unwrap())
+            .await
+            .unwrap();
+        let mut reader = mimid_frontend::frame::Reader::new();
+        let answer = loop {
+            if let Some(body) = reader.next_frame().unwrap() {
+                break AgentMessage::decode(&body).unwrap();
+            }
+            let mut buffer = vec![0; 4096];
+            let n = stream.read(&mut buffer).await.unwrap();
+            assert_ne!(n, 0, "the agent closed without an answer");
+            reader.push(&buffer[..n]);
+        };
+        let AgentMessage::Error(error) = answer else {
+            panic!("the hello was let in: {answer:?}");
+        };
+        assert_eq!(error.code, ErrorCode::Refused);
+        let text = error.text.unwrap_or_default();
+        assert!(text.contains("2 users"), "{text}");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disabled_user_is_not_run_and_no_enabled_user_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let path = database(dir.path());
+    let disable = |tenant: &Tenant| {
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE users SET disabled = 1 WHERE id = ?1",
+                [tenant.user_id().get()],
+            )
+            .unwrap();
+    };
+    disable(&bob.tenant);
+    let config = table_config(&server, dir.path(), "");
+    let daemon = Multi::start(&config).await;
+    assert_eq!(daemon.users, 1);
+    assert!(daemon.bob.is_none());
+    assert_eq!(session_status(&daemon.base(), &bob.password).await, 401);
+    assert_eq!(session_status(&daemon.base(), &alice.password).await, 200);
+    daemon.stop().await;
+
+    disable(&alice.tenant);
+    match Daemon::start(&config).await {
+        Err(StartError::NoUsers { path: refused }) => assert_eq!(refused, path),
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("a daemon of no user started"),
+    }
+}
+
+#[test]
+fn user_uri_and_token_file_come_together_or_not_at_all() {
+    let one = |line: &str| {
+        Config::parse(&format!(
+            "server_url = \"http://127.0.0.1:1\"\nstate_dir = \"/tmp/x\"\nlisten = \"127.0.0.1:0\"\n{line}\n"
+        ))
+    };
+    for half in [
+        "user_uri = \"mimi://a.example/u/alice\"",
+        "token_file = \"/tmp/token\"",
+    ] {
+        let error = one(half).unwrap_err().to_string();
+        assert!(error.contains("go together"), "{error}");
+    }
+    assert!(one("").unwrap().serves_table());
+    let both = one("user_uri = \"mimi://a.example/u/alice\"\ntoken_file = \"/tmp/token\"").unwrap();
+    assert!(!both.serves_table());
+}
+
+/// `dump <words>` for `config`: each line as JSON, or the error's text.
+async fn dumped(config: &Config, words: &[&str]) -> Result<Vec<Value>, String> {
+    let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    let mut out = Vec::new();
+    mimid_agent::dump::dump(config, &words, &mut out)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dump_and_danger_name_their_user_with_several() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), &[ALICE, BOB]).await;
+    let [alice, bob] = <[Enrolled; 2]>::try_from(enrol(&server, dir.path(), &[ALICE, BOB]))
+        .ok()
+        .unwrap();
+    let config = table_config(&server, dir.path(), "[self_room]\nenabled = false\n");
+    // The daemon writes both users' agent_state rows.
+    let daemon = Multi::start(&config).await;
+    daemon
+        .alice
+        .create_room(daemon.alice.new_key(), "alices", &[])
+        .await
+        .unwrap();
+    daemon
+        .bob()
+        .create_room(daemon.bob().new_key(), "bobs", &[])
+        .await
+        .unwrap();
+    daemon.stop().await;
+
+    // One user's view needs its user named.
+    let error = dumped(&config, &["state"]).await.unwrap_err();
+    assert!(error.contains("--user"), "{error}");
+    let state = dumped(&config, &["state", "--user", "bob"]).await.unwrap();
+    assert_eq!(state[0]["user"], BOB, "{:#?}", state[0]);
+    let error = dumped(&config, &["state", "--user", "carol"])
+        .await
+        .unwrap_err();
+    assert!(error.contains("carol"), "{error}");
+    // A table keyed by user, with --user, is that user's rows only.
+    let rooms = dumped(&config, &["rooms", "--user", "alice"])
+        .await
+        .unwrap();
+    assert!(!rooms.is_empty());
+    for row in &rooms {
+        assert_eq!(row["user_id"], alice.tenant.user_id().get(), "{row}");
+    }
+    // The users table is written without its secrets, to a terminal too.
+    let users = dumped(&config, &["users"]).await.unwrap();
+    assert_eq!(users.len(), 2);
+    let text = Value::Array(users.clone()).to_string();
+    for row in &users {
+        assert!(row.get("live_token").is_none(), "{row}");
+        assert!(row.get("scram_salt").is_none(), "{row}");
+        assert!(row.get("name").is_some(), "{row}");
+    }
+    for token in server.tokens.values() {
+        assert!(!text.contains(token.as_str()), "a live token in {text}");
+    }
+
+    // danger out-of-sync is one user's too.
+    let words = |extra: &[&str]| -> Vec<String> {
+        [
+            "out-of-sync",
+            "mimi://a.example/r/stuck",
+            "7",
+            "a",
+            "reason",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|w| (*w).to_owned())
+        .collect()
+    };
+    let mut out = Vec::new();
+    let error = mimid_agent::danger::danger(&config, &words(&[]), &mut out).unwrap_err();
+    assert!(error.to_string().contains("--user"), "{error}");
+    mimid_agent::danger::danger(&config, &words(&["--user", "bob"]), &mut out).unwrap();
+    let marked = |state: &[Value]| state[0]["agent"]["out_of_sync"].clone();
+    let bobs = dumped(&config, &["state", "--user", "bob"]).await.unwrap();
+    assert_eq!(marked(&bobs), json!(["mimi://a.example/r/stuck"]));
+    let alices = dumped(&config, &["state", "--user", "alice"])
+        .await
+        .unwrap();
+    assert_eq!(marked(&alices), json!([]));
+    let _ = bob;
+}

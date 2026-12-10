@@ -1276,7 +1276,7 @@ impl Agent {
     /// reached and there is no saved hello to open from (a first start)
     /// or it does not fit, and the other errors of the hello.
     pub async fn open(config: AgentConfig) -> Result<Self, AgentError> {
-        Self::open_as(config, None).await
+        Self::open_as(config, None, None).await
     }
 
     /// [`Agent::open`] for `tenant`, a user of the database whose row a
@@ -1292,12 +1292,31 @@ impl Agent {
     /// Those of [`Agent::open`], and [`AgentError::State`] if the database
     /// has no row of `tenant`'s or it is another user URI's.
     pub async fn open_for(config: AgentConfig, tenant: &crate::Tenant) -> Result<Self, AgentError> {
-        Self::open_as(config, Some(tenant)).await
+        Self::open_as(config, Some(tenant), None).await
+    }
+
+    /// [`Agent::open_for`] under `lock`, the state directory's lock the
+    /// caller already holds ([`crate::StateLock::take_dir`]), rather than
+    /// taking it: how one process opens several users' agents in one
+    /// state directory, which has one lock (docs/design/multi-user-agent.md
+    /// §5; bead mimid-vc8m.6). Each agent keeps a clone of `lock`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Agent::open_for`], and [`AgentError::State`] if `lock`
+    /// is not `config.state_dir`'s.
+    pub async fn open_for_held(
+        config: AgentConfig,
+        tenant: &crate::Tenant,
+        lock: Arc<crate::StateLock>,
+    ) -> Result<Self, AgentError> {
+        Self::open_as(config, Some(tenant), Some(lock)).await
     }
 
     async fn open_as(
         config: AgentConfig,
         tenant: Option<&crate::Tenant>,
+        lock: Option<Arc<crate::StateLock>>,
     ) -> Result<Self, AgentError> {
         if user_uri_domain(&config.user_uri).is_none() {
             return Err(AgentError::Invalid(format!(
@@ -1306,7 +1325,10 @@ impl Agent {
             )));
         }
         let tls = crate::ServerTls::new(&config.server_roots)?;
-        let dir = StateDir::open_with_access(&config.state_dir, config.world_access)?;
+        let dir = match lock {
+            Some(lock) => StateDir::open_held(&config.state_dir, config.world_access, lock)?,
+            None => StateDir::open_with_access(&config.state_dir, config.world_access)?,
+        };
         let provider = match Provider::open(&config.server_url, &config.token, &tls).await {
             Ok(provider) => provider,
             // Bead mimid-7n7n.18 (Mark, 2026-12-02; decision

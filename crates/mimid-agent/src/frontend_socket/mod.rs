@@ -70,14 +70,19 @@
 //! 3. the first frame must be `FrontEndHello` and arrive within
 //!    [`flow::HELLO_TIMEOUT`]; a later version is answered
 //!    `unsupportedVersion`;
-//! 4. the hello's `credential`, the agent token or an app password, is
+//! 4. an agent that runs more than one user answers every hello
+//!    `refused`, saying so, before any credential is looked at: the
+//!    protocol carries no user, and serves an agent of one user until it
+//!    has sessions (docs/design/multi-user-agent.md §5; bead
+//!    mimid-g7qi);
+//! 5. the hello's `credential`, the agent token or an app password, is
 //!    checked by the credential table ([`Logins::check_hello`](mimid_agent_store::credentials::Logins::check_hello)),
 //!    the one check every other listener of the agent makes. A missing,
 //!    empty or wrong one is answered `unauthorized` after the delay the
 //!    per-source limiter gives: the Unix socket counts as one loopback
 //!    source ([`SOCKET_SOURCE`]; decision mimid-1wgh.274), any other
 //!    transport as its peer's address (decision mimid-1wgh.334 item 3);
-//! 5. an `instance` with a connection open already, over any transport,
+//! 6. an `instance` with a connection open already, over any transport,
 //!    is answered `busy` (decision mimid-1wgh.266).
 //!
 //! The Unix socket's mode and its directory's are not the whole of the
@@ -278,7 +283,13 @@ pub enum SocketError {
 
 /// What every connection, over every transport, shares.
 pub struct Shared {
+    /// The user's store: the agent's only one, unless
+    /// [`Shared::several_users`].
     pub(crate) store: Arc<Store>,
+    /// How many users the agent runs, when more than one: every hello is
+    /// then refused (docs/design/multi-user-agent.md §5; bead
+    /// mimid-g7qi).
+    pub(crate) several_users: Option<usize>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) tailnet: Option<Arc<Tailnet>>,
     /// The `instance` of every connection past its hello (decision
@@ -298,15 +309,19 @@ impl std::fmt::Debug for Shared {
 impl Shared {
     /// What the transports share, serving `store` with `credentials`
     /// checking every credential presented and `tailnet` answering
-    /// `PeerIdentify`.
+    /// `PeerIdentify`. `users` is how many users the agent runs; with
+    /// more than one, `store` is the first's and every hello is refused
+    /// (docs/design/multi-user-agent.md §5).
     #[must_use]
     pub fn new(
         store: Arc<Store>,
         credentials: Arc<Credentials>,
         tailnet: Option<Arc<Tailnet>>,
+        users: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
+            several_users: (users > 1).then_some(users),
             credentials,
             tailnet,
             instances: std::sync::Mutex::default(),

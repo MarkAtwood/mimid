@@ -51,7 +51,7 @@ fn stored_group(agent: Agent, room: &str) -> (Identity, Member) {
 }
 
 fn group_id(path: &Path, room: &str) -> Vec<u8> {
-    let groups = mimid_agent_core::groups::describe_groups(path).unwrap();
+    let groups = mimid_agent_core::groups::describe_groups(path, None).unwrap();
     let id = groups
         .as_array()
         .unwrap()

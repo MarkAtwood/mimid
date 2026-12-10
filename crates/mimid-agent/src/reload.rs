@@ -35,7 +35,8 @@ pub(crate) struct Reloader {
     path: PathBuf,
     /// The settings in use, which only an applied setting changes.
     running: tokio::sync::Mutex<Config>,
-    store: Arc<Store>,
+    /// Every user's store the daemon runs.
+    stores: Vec<Arc<Store>>,
     /// The TLS certificate source, with `[tls]`: a reload reads the
     /// certificate again where the source stays on this machine (bead
     /// mimid-1wgh.140.9).
@@ -55,17 +56,17 @@ impl std::fmt::Debug for Reloader {
 
 impl Reloader {
     /// Reading `path` again, with `config` as the settings in use and
-    /// `store` as the store they are applied to.
+    /// `stores`, every user's, as the stores they are applied to.
     pub(crate) fn new(
         path: PathBuf,
         config: &Config,
-        store: Arc<Store>,
+        stores: Vec<Arc<Store>>,
         tls: Option<Arc<crate::tls::Tls>>,
     ) -> Self {
         Self {
             path,
             running: tokio::sync::Mutex::new(config.clone()),
-            store,
+            stores,
             tls,
         }
     }
@@ -140,7 +141,9 @@ impl Reload for Reloader {
             // reloadable at all. A sync pass already under way keeps the
             // policy it read when it began.
             if new.invites != running.invites {
-                self.store.set_invite_policy(new.invites.into());
+                for store in &self.stores {
+                    store.set_invite_policy(new.invites.into());
+                }
                 running.invites = new.invites;
             }
             if !changes.applied.is_empty() {

@@ -508,6 +508,9 @@ pub enum IrcError {
         #[source]
         source: std::io::Error,
     },
+    /// [`IrcFrontEnd::bind_users`] was given no user.
+    #[error("the IRC front end has no user to serve")]
+    NoUsers,
     /// Outside the agent's process: the first connection to the agent's
     /// front-end socket failed ([`IrcFrontEnd::connect`]).
     #[error("connecting to the agent")]

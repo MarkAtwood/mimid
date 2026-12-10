@@ -184,7 +184,11 @@ impl Session {
                         .map(str::to_owned);
                     // The nick is the username, checked when registration
                     // ends (`try_register`), since it may come after.
-                    let login = self.shared.check_password(pass.as_bytes(), None).await;
+                    let login = self
+                        .shared
+                        .check_password(pass.as_bytes(), None)
+                        .await
+                        .filter(|login| self.routes.route(login).is_some());
                     self.pass = Some(login);
                 }
                 None => self.numeric("461", &["PASS", "Not enough parameters"]),
@@ -500,11 +504,13 @@ impl Session {
             // with PASS is a username, and with an app password must be
             // its user's name. The agent token names no user.
             (None, false, Some(Some(login)))
-                if login.is_operator()
-                    || self
-                        .client_nick
-                        .as_deref()
-                        .is_some_and(|nick| self.shared.nick_is_user(nick)) =>
+                if self.routes.route(&login).is_some_and(|user| {
+                    login.is_operator()
+                        || self
+                            .client_nick
+                            .as_deref()
+                            .is_some_and(|nick| user.nick_is_user(nick))
+                }) =>
             {
                 self.shared.credentials.limiter().succeeded(self.peer.ip());
                 self.log_login(&login, "PASS");
@@ -519,7 +525,11 @@ impl Session {
             // password in the client). The node, not a credential, is
             // what authorized it, so the connection closes when the node
             // stops matching rather than when a credential is revoked.
-            if let Some(matched) = self.tailnet.clone() {
+            // It names no user, so it is taken only while this front
+            // end serves one (docs/design/multi-user-agent.md §5).
+            if let Some(matched) = self.tailnet.clone()
+                && self.attach_only()
+            {
                 self.shared.credentials.limiter().succeeded(self.peer.ip());
                 tracing::info!(
                     name: "agent_login",
@@ -549,9 +559,43 @@ impl Session {
             self.close("Bad password");
             return;
         };
+        if !self.attach(&login) {
+            // Checked when the login was taken; a user no longer served
+            // since is refused as a wrong password is.
+            self.numeric("464", &["Password incorrect"]);
+            self.close("Bad password");
+            return;
+        }
         self.login = Some(login);
         self.unauthenticated = None;
         self.burst();
+    }
+
+    /// Binds the connection to `login`'s user for its life: from now on
+    /// it is served by that user's store ([`crate::conn::Routes::route`];
+    /// docs/design/multi-user-agent.md §5). False if this front end does
+    /// not serve that user.
+    pub(crate) fn attach(&mut self, login: &Login) -> bool {
+        match self.routes.route(login) {
+            Some(user) => {
+                self.shared = user;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Binds the connection to the one user this front end serves, for a
+    /// login that names none (a matched tailnet node); false when it
+    /// serves several.
+    pub(crate) fn attach_only(&mut self) -> bool {
+        match self.routes.only() {
+            Some(user) => {
+                self.shared = user;
+                true
+            }
+            None => false,
+        }
     }
 
     /// 001 to 005, 900, 422, then the rooms and the invites, then the

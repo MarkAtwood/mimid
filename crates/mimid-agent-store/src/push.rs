@@ -27,10 +27,13 @@
 //!
 //! - At most [`MAX_SUBSCRIPTIONS`] subscriptions per front end of a
 //!   user's; a registration past it is refused, not one dropped for it.
-//! - A front end's key is per user too, as docs/design/multi-user-agent.md
-//!   §2.2 lists it; the IRC front end's VAPID key is one it advertises
-//!   before a login picks the user, so serving several users may want it
-//!   shared (bead mimid-vc8m.6).
+//! - A front end's key ([`PushSubscriptions::key`]) is per user, as
+//!   docs/design/multi-user-agent.md §2.2 lists it. A key that identifies
+//!   the server rather than a user is in the global table
+//!   `push_server_keys` instead ([`PushSubscriptions::server_key`]): the
+//!   IRC front end's VAPID key, which it advertises before a login picks
+//!   the user (bead mimid-vc8m.6; decision recorded in
+//!   docs/design/multi-user-agent.md §5, for Mark to confirm).
 //! - A subscription is kept until its client unregisters it or its push
 //!   service says it is gone; one whose device is lost stays until then.
 //! - Every call reads or writes the database at once, under one lock;
@@ -84,6 +87,18 @@ CREATE TABLE push_subscriptions (user_id INTEGER NOT NULL,
 CREATE TABLE push_keys (user_id INTEGER NOT NULL,
                         name TEXT NOT NULL, value BLOB NOT NULL,
                         PRIMARY KEY (user_id, name));
+";
+
+/// The table of keys that are the agent's and no user's
+/// ([`PushSubscriptions::server_key`]). Global: a Web Push
+/// application-server key (RFC 8292) identifies the server to the push
+/// service, not a user, and the IRC front end advertises its VAPID key in
+/// `CAP LS` and ISUPPORT before any login has picked the user (bead
+/// mimid-vc8m.6). Made if missing at every open, so a database of this
+/// schema version made before it gains it.
+const SERVER_KEYS: &str = "
+CREATE TABLE IF NOT EXISTS push_server_keys (name TEXT PRIMARY KEY NOT NULL,
+                                             value BLOB NOT NULL);
 ";
 
 /// Why the subscriptions could not be read or written.
@@ -319,6 +334,7 @@ impl PushSubscriptions {
                 )));
             }
         }
+        tx.execute_batch(SERVER_KEYS).map_err(database)?;
         tx.commit().map_err(database)?;
         Ok(Self {
             path: path.to_owned(),
@@ -326,6 +342,12 @@ impl PushSubscriptions {
             connection: Mutex::new(connection),
             changed: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Whose rows these are.
+    #[must_use]
+    pub fn user(&self) -> mimid_agent_core::UserId {
+        self.user
     }
 
     fn database(&self, source: rusqlite::Error) -> PushError {
@@ -373,6 +395,49 @@ impl PushSubscriptions {
             )
             .map_err(|e| self.database(e))?;
         Ok(made)
+    }
+
+    /// [`PushSubscriptions::key`] for a key that is the agent's and no
+    /// user's, the same for every user's handle on the file: in the
+    /// global table `push_server_keys` (the IRC front end's VAPID key;
+    /// docs/design/multi-user-agent.md §5).
+    ///
+    /// # Errors
+    ///
+    /// As [`PushSubscriptions::key`].
+    pub fn server_key(
+        &self,
+        name: &str,
+        make: impl FnOnce() -> Result<Vec<u8>, String>,
+    ) -> Result<Vec<u8>, PushError> {
+        let connection = self.connection();
+        let kept: Option<Vec<u8>> = connection
+            .query_row(
+                "SELECT value FROM push_server_keys WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| self.database(e))?;
+        if let Some(kept) = kept {
+            return Ok(kept);
+        }
+        let made = make().map_err(PushError::Malformed)?;
+        // Another user's handle may have made it meanwhile: the first
+        // kept is the key.
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO push_server_keys (name, value) VALUES (?1, ?2)",
+                params![name, &made],
+            )
+            .map_err(|e| self.database(e))?;
+        connection
+            .query_row(
+                "SELECT value FROM push_server_keys WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(|e| self.database(e))
     }
 
     /// Keeps `subscription`, replacing any with the same endpoint (the

@@ -553,6 +553,36 @@ impl StateDir {
         })
     }
 
+    /// [`StateDir::open_with_access`] under `lock`, a lock of `dir` the
+    /// caller already holds, rather than a new one: for a process that
+    /// opens several users' agents in one state directory, which has one
+    /// lock (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6).
+    ///
+    /// # Errors
+    ///
+    /// [`AgentError::State`] if the directory cannot be used, or `lock`
+    /// is not `dir`'s or is no longer intact.
+    pub fn open_held(
+        dir: &Path,
+        world_access: WorldAccess,
+        lock: std::sync::Arc<crate::StateLock>,
+    ) -> Result<Self, AgentError> {
+        private_dir(dir, world_access)?;
+        if lock.path() != dir.join(crate::LOCK_FILE) || !lock.intact() {
+            return Err(AgentError::State {
+                path: dir.to_path_buf(),
+                detail: "the state lock held is not this directory's".to_owned(),
+                source: None,
+            });
+        }
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            path: dir.join(DATABASE_FILE),
+            world_access,
+            lock,
+        })
+    }
+
     /// The held lock.
     pub fn lock(&self) -> &std::sync::Arc<crate::StateLock> {
         &self.lock
@@ -1040,6 +1070,11 @@ fn state_io(path: &Path, what: &str, source: std::io::Error) -> AgentError {
 
 /// Creates `dir` (and missing parents) with mode 0700, and holds an
 /// existing one to [`crate::file_mode::check`].
+/// [`private_dir`], for [`crate::StateLock::take_dir`].
+pub(crate) fn make_private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
+    private_dir(dir, world_access)
+}
+
 fn private_dir(dir: &Path, world_access: WorldAccess) -> Result<(), AgentError> {
     DirBuilder::new()
         .recursive(true)

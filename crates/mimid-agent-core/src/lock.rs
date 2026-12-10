@@ -87,6 +87,21 @@ impl StateLock {
         Self::acquire_with_access(dir, WorldAccess::Refuse)
     }
 
+    /// Makes state directory `dir` (mode 0700) if missing and takes its
+    /// lock, for a caller that opens several agents in it, each with
+    /// [`crate::Agent::open_for_held`] (docs/design/multi-user-agent.md
+    /// §5; bead mimid-vc8m.6): one lock for the process, whatever the
+    /// number of users.
+    ///
+    /// # Errors
+    ///
+    /// As [`StateLock::acquire_with_access`], and [`AgentError::State`]
+    /// if the directory cannot be made or is reachable by others.
+    pub fn take_dir(dir: &Path, world_access: WorldAccess) -> Result<Self, AgentError> {
+        crate::state::make_private_dir(dir, world_access)?;
+        Self::acquire_with_access(dir, world_access)
+    }
+
     /// Takes the lock of state directory `dir`, which exists. The lock
     /// file's mode is held to [`crate::file_mode::check`] under
     /// `world_access`: a group that can reach it is a warning.

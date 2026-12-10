@@ -10,9 +10,11 @@
 //! every user (`schema_version`, `users` itself, the operator's `edits`)
 //! has no `user_id`; mimid-agent-store's schema test lists those.
 //!
-//! The daemon still runs one user ([`single_user`]): it makes that user's
-//! row on a fresh database and refuses a database of any other user, or of
-//! more than one (bead mimid-vc8m.6 runs N).
+//! The daemon runs either the one user its configuration names
+//! ([`single_user`]: it makes that user's row on a fresh database and
+//! refuses a database of any other user, or of more than one), or, with
+//! no user in its configuration, every enabled user of the table
+//! ([`enabled_at`]; bead mimid-vc8m.6, docs/design/multi-user-agent.md §5).
 //!
 //! The multi-user schema is a fresh one: a database of the single-user
 //! layout is refused with [`OldSchema`] and left as it is, not converted
@@ -230,6 +232,153 @@ pub fn name_of(user_uri: &str) -> Option<&str> {
     user_uri.rsplit_once("/u/").map(|(_, name)| name)
 }
 
+/// An enabled user of the database, as the daemon runs it
+/// ([`enabled_users`]; docs/design/multi-user-agent.md §5): whose it is,
+/// the name a login names, the user URI and the live-stream token the
+/// daemon opens the user's agent with. Its `Debug` output shows no token.
+#[derive(Clone)]
+pub struct LiveUser {
+    tenant: Tenant,
+    name: String,
+    user_uri: String,
+    live_token: String,
+}
+
+impl LiveUser {
+    /// The user, as a [`Tenant`]: for the daemon that starts this user's
+    /// own loops, and for nothing else.
+    #[must_use]
+    pub fn tenant(&self) -> &Tenant {
+        &self.tenant
+    }
+
+    /// `users.name`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// `users.user_uri`.
+    #[must_use]
+    pub fn user_uri(&self) -> &str {
+        &self.user_uri
+    }
+
+    /// `users.live_token`: the bearer token of the user's live stream.
+    /// A secret; never log it.
+    #[must_use]
+    pub fn live_token(&self) -> &str {
+        &self.live_token
+    }
+}
+
+impl std::fmt::Debug for LiveUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveUser")
+            .field("tenant", &self.tenant)
+            .field("name", &self.name)
+            .field("user_uri", &self.user_uri)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Every enabled user of the database, by id: the users a daemon with no
+/// user in its configuration runs (docs/design/multi-user-agent.md §5;
+/// bead mimid-vc8m.6). Empty if the table does not exist yet. Reads only.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn enabled_users(connection: &Connection) -> rusqlite::Result<Vec<LiveUser>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut select = connection.prepare(
+        "SELECT id, name, user_uri, live_token FROM users WHERE disabled = 0 ORDER BY id",
+    )?;
+    select
+        .query_map([], |row| {
+            Ok(LiveUser {
+                tenant: Tenant::of_row(UserId(row.get(0)?)),
+                name: row.get(1)?,
+                user_uri: row.get(2)?,
+                live_token: row.get(3)?,
+            })
+        })?
+        .collect()
+}
+
+/// [`enabled_users`] of the database at `path`, for the daemon before it
+/// opens any agent: no file is no user. A database of the single-user
+/// layout is refused, and nothing is written.
+///
+/// # Errors
+///
+/// [`crate::AgentError::OldSchema`] for a database of the single-user
+/// layout; [`crate::AgentError::Database`].
+pub fn enabled_at(path: &std::path::Path) -> Result<Vec<LiveUser>, crate::AgentError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let database = |what: &str, source: rusqlite::Error| crate::AgentError::Database {
+        path: path.to_owned(),
+        what: what.to_owned(),
+        source: source.into(),
+    };
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| database("opening", e))?;
+    connection
+        .busy_timeout(crate::state::BUSY_TIMEOUT)
+        .map_err(|e| database("configuring", e))?;
+    if let Some(found) = schema_version(&connection, crate::state::SCHEMA_PART)
+        .map_err(|e| database("reading the schema version", e))?
+        .filter(|found| *found < crate::SCHEMA_VERSION)
+    {
+        return Err(crate::AgentError::OldSchema {
+            path: path.to_owned(),
+            old: OldSchema {
+                part: crate::state::SCHEMA_PART.to_owned(),
+                found,
+                required: crate::SCHEMA_VERSION,
+            },
+        });
+    }
+    enabled_users(&connection).map_err(|e| database("reading the users table", e))
+}
+
+/// The user named `name`, with its user URI, for the operator's tools
+/// that read a database of several users (`dump --user`, `danger
+/// --user`); `None` if there is none.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn named(connection: &Connection, name: &str) -> rusqlite::Result<Option<(Tenant, String)>> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'users')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    connection
+        .query_row(
+            "SELECT id, user_uri FROM users WHERE name = ?1",
+            [name],
+            |row| Ok((Tenant::of_row(UserId(row.get(0)?)), row.get(1)?)),
+        )
+        .optional()
+}
+
 /// Why [`single_user`] refused.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -286,7 +435,8 @@ pub fn single_user(
             "is for {uri}, not {user_uri}"
         ))),
         _ => Err(SingleUserError::Refused(
-            "holds more than one user; this agent runs one (bead mimid-vc8m.6 runs several)"
+            "holds more than one user; a configuration that names its user runs that one \
+             user only: leave user_uri and token_file out to run every user of the table"
                 .to_owned(),
         )),
     }
@@ -476,7 +626,7 @@ pub fn only_user(connection: &Connection) -> Result<Option<(Tenant, String)>, Si
         [] => Ok(None),
         [(id, uri)] => Ok(Some((Tenant::of_row(UserId(*id)), uri.clone()))),
         _ => Err(SingleUserError::Refused(
-            "holds more than one user; name the user (bead mimid-vc8m.7)".to_owned(),
+            "holds more than one user; name the user with --user <name>".to_owned(),
         )),
     }
 }

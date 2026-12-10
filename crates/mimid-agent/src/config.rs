@@ -140,6 +140,14 @@
 //! `token_file` holds the user's bearer token at `server_url`, as issued by
 //! the server (`mimid admin ... token`); surrounding whitespace is ignored.
 //!
+//! `user_uri` and `token_file` name the agent's one user. Left out, both
+//! of them, the agent runs every enabled user of its database's `users`
+//! table instead, each with the live-stream token in its row
+//! (docs/design/multi-user-agent.md §5; [`Config::serves_table`]); the
+//! users are enrolled into the table, not configured. Such an agent
+//! refuses to start with no enabled user, and `[did_webvh] log_file`,
+//! being one user's, needs `user_uri`.
+//!
 //! `[server_tls] roots` lists PEM files of CA certificates trusted for the
 //! certificate of an `https` `server_url`, in addition to the Web PKI
 //! roots the agent trusts without it: for a server whose certificate a
@@ -338,9 +346,14 @@ pub struct Config {
     /// The base URL of the user's mimid server; its live stream is at
     /// `<server_url>/mimid/live`.
     pub server_url: String,
-    /// The user's URI, `mimi://<domain>/u/<id>`.
+    /// The user's URI, `mimi://<domain>/u/<id>`; empty (left out of the
+    /// file, with `token_file`) for an agent that runs every enabled user
+    /// of its `users` table ([`Config::serves_table`]).
+    #[serde(default)]
     pub user_uri: String,
-    /// The file holding the user's bearer token at `server_url`.
+    /// The file holding the user's bearer token at `server_url`; empty
+    /// when `user_uri` is.
+    #[serde(default)]
     pub token_file: PathBuf,
     /// How the server's TLS certificate is checked; the Web PKI roots
     /// alone by default.
@@ -1040,9 +1053,34 @@ impl Config {
         changes
     }
 
+    /// Whether this agent runs every enabled user of its database's
+    /// `users` table, the users and their live-stream tokens being rows
+    /// there, rather than the one user `user_uri` names
+    /// (docs/design/multi-user-agent.md §5; bead mimid-vc8m.6): the file
+    /// leaves out both `user_uri` and `token_file`.
+    #[must_use]
+    pub fn serves_table(&self) -> bool {
+        self.user_uri.is_empty() && self.token_file.as_os_str().is_empty()
+    }
+
     /// Checks what serde cannot. [`crate::Daemon::start`] checks again, for
     /// a configuration built or changed in code.
     pub(crate) fn check(&self) -> Result<(), ConfigError> {
+        // Both or neither (docs/design/multi-user-agent.md §5).
+        if self.user_uri.is_empty() != self.token_file.as_os_str().is_empty() {
+            return Err(ConfigError::Users(
+                "user_uri and token_file go together: set both for the one user they name, \
+                 or leave both out to run every enabled user of the users table",
+            ));
+        }
+        // The did:webvh log files are one user's.
+        if self.serves_table()
+            && (self.did_webvh.log_file.is_some() || self.did_webvh.witness_file.is_some())
+        {
+            return Err(ConfigError::Users(
+                "[did_webvh] log_file and witness_file are one user's: they need user_uri",
+            ));
+        }
         match self.listen {
             Some(listen) if !listen.ip().is_loopback() => {
                 return Err(ConfigError::NotLoopback(listen));
@@ -1313,6 +1351,10 @@ pub enum ConfigError {
     /// `[frontend]` is wrong otherwise.
     #[error("{0}")]
     Frontend(&'static str),
+    /// `user_uri` and `token_file` do not go together, or a setting that
+    /// is one user's is set for an agent of several.
+    #[error("{0}")]
+    Users(&'static str),
 }
 
 /// `[franking]` (docs/design/peer-posture.md §7; decision

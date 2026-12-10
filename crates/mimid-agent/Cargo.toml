@@ -17,6 +17,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 # "ws": the JMAP WebSocket of RFC 8887 (src/http.rs get_websocket).
 axum = { workspace = true, features = ["ws"] }
+tower = { version = "=0.5.2", features = ["util"] }
 # The local bearer token, unpadded base64url; the version mimid uses.
 base64 = "=0.22.1"
 # 32 octets of the OS RNG for the local bearer token; already in the

@@ -134,13 +134,15 @@ impl Session {
                     .scram_finish(&exchange, &payload)
                     .await
                 {
-                    Ok((login, last)) => match self.shared.bound(login) {
-                        Some(login) => {
-                            self.sasl = Sasl::ScramDone(login, String::new());
-                            self.send_payload(last.as_bytes());
+                    Ok((login, last)) => {
+                        match Some(login).filter(|login| self.routes.route(login).is_some()) {
+                            Some(login) => {
+                                self.sasl = Sasl::ScramDone(login, String::new());
+                                self.send_payload(last.as_bytes());
+                            }
+                            None => self.sasl_failed("bad-proof").await,
                         }
-                        None => self.sasl_failed("bad-proof").await,
-                    },
+                    }
                     Err(_) => self.sasl_failed("bad-proof").await,
                 }
             }
@@ -183,7 +185,12 @@ impl Session {
             return;
         }
         let username = (!authcid.is_empty()).then_some(authcid);
-        match self.shared.check_password(password, username).await {
+        let login = self
+            .shared
+            .check_password(password, username)
+            .await
+            .filter(|login| self.routes.route(login).is_some());
+        match login {
             Some(login) => self.sasl_succeeded(login, "PLAIN"),
             // docs/design/frontend-auth.md §4.6: from a matched tailnet
             // node, "any PASS or SASL PLAIN succeeds". The client is told
@@ -191,7 +198,9 @@ impl Session {
             // it put in the field, right or wrong, decides nothing, and
             // the node is what authorized the connection
             // (`Session::by_tailnet`, set when registration ends).
-            None if self.tailnet.is_some() => self.tailnet_succeeded("PLAIN"),
+            None if self.tailnet.is_some() && self.routes.only().is_some() => {
+                self.tailnet_succeeded("PLAIN");
+            }
             None => self.sasl_failed("no-such-credential").await,
         }
     }
@@ -205,6 +214,9 @@ impl Session {
         let Some(matched) = self.tailnet.clone() else {
             return;
         };
+        if !self.attach_only() {
+            return;
+        }
         self.shared.credentials.limiter().succeeded(self.peer.ip());
         tracing::debug!(
             peer = %self.peer,
@@ -243,6 +255,9 @@ impl Session {
     }
 
     fn sasl_succeeded(&mut self, login: Login, mechanism: &str) {
+        // The user is the login's from here on, so the 900 below names
+        // them (docs/design/multi-user-agent.md §5).
+        let _ = self.attach(&login);
         self.shared.credentials.limiter().succeeded(self.peer.ip());
         self.log_login(&login, mechanism);
         let me = self.shared.names().own().clone();
