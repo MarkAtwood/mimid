@@ -1,0 +1,24 @@
+{
+  "id": "mimid-1wgh.374",
+  "title": "close-room: an operator marks an abandoned room closed; rows kept, answered as no such room",
+  "description": "INVENTED, NOT FROM SPEC. protocol-07 has no room deletion or closure: a room whose last member proposed their own removal (abandoned; Observer::pending_removes_every_member) can never be committed again, and the hub would keep it forever (bead mimid-2pwx). Mark, 2026-12-09: `mimid admin close-room \u003croomId\u003e` (POST /local/v1/rooms/{roomId}/close) marks such a room closed.\n\nReadings weighed: (a) delete the room's rows; (b) mark it closed and keep them; (c) let any operator close any room. Chosen: (b), refused unless the room is abandoned (409 room-not-abandoned), so it never takes a room from a member who could still commit; an unhosted or malformed room ID is 404 no-such-room, an already closed one 409 room-closed.\n\nWhat closed means:\n- room.closed_at (migration 0032) is set; no row of the room, its log, its pending proposals or its fanout is deleted, for inspection (views room, dump).\n- The room leaves the hub's registry and is not rebuilt at start or after danger sql, so every protocol request for it (update, submitMessage, groupInfo, keyMaterial naming it, reportAbuse, catchUp, semiprivate reads) gets exactly the answer an unknown room gets today (HubError::NoSuchRoom; catchUp's noSuchRoom code). No new wire code.\n- Nothing new is enqueued for it, since every enqueue happens under a hosted room. Rows already in the fanout outbox are LEFT TO DRAIN: they carry events the hub accepted before closing, which each destination is entitled to and which catchUp can no longer supply once the room is closed; dropping them would leave followers with a gap nothing fills.\n- Its room ID cannot be created again (RoomExists): its log and fanout sequences are kept under that ID.\n- `mimid admin rooms` and `room \u003croomId\u003e` list it with closedAt, its state rebuilt from the stored snapshot.\n",
+  "status": "closed",
+  "priority": 2,
+  "issue_type": "decision",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T00:16:51.246930252Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T00:53:51.557929492Z",
+  "closed_at": "2026-12-10T00:53:51.557929492Z",
+  "close_reason": "Implemented in 869ccfd9: close-room marks an abandoned room closed (migration 0032), rows kept, answered as no such room, queued fanout drains.",
+  "dependencies": [
+    {
+      "issue_id": "mimid-1wgh.374",
+      "depends_on_id": "mimid-1wgh",
+      "type": "parent-child",
+      "created_at": "2026-12-10T00:16:51.303344404Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
