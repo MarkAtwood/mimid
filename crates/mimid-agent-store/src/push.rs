@@ -46,7 +46,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use mimid_agent_core::write_gate::WriteGate;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::BUSY_TIMEOUT;
 
@@ -203,6 +204,10 @@ pub struct PushSubscriptions {
     /// [`FRONT_END_FILE_USER`].
     user: mimid_agent_core::UserId,
     connection: Mutex<Connection>,
+    /// The file's write gate (`mimid_agent_core::write_gate`; bead
+    /// mimid-vc8m.9): `connection` is watched, and every write takes a
+    /// turn, after the connection's lock.
+    gate: Arc<WriteGate>,
     /// Notified after each row added or dropped, for a front end that
     /// follows its subscriptions rather than asking for them.
     changed: Arc<tokio::sync::Notify>,
@@ -306,9 +311,11 @@ impl PushSubscriptions {
         connection
             .pragma_update(None, "synchronous", "NORMAL")
             .map_err(database)?;
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(database)?;
+        // Watched after the pragmas: putting the file in WAL is a write
+        // of its own, made before any turn.
+        let gate = WriteGate::of(path);
+        gate.watch(&connection).map_err(database)?;
+        let tx = gate.begin(&mut connection).map_err(database)?;
         tx.execute_batch(SCHEMA_VERSIONS).map_err(database)?;
         let version: Option<i64> = tx
             .query_row(
@@ -340,6 +347,7 @@ impl PushSubscriptions {
             path: path.to_owned(),
             user,
             connection: Mutex::new(connection),
+            gate,
             changed: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -388,6 +396,7 @@ impl PushSubscriptions {
             return Ok(kept);
         }
         let made = make().map_err(PushError::Malformed)?;
+        let _turn = self.gate.enter();
         connection
             .execute(
                 "INSERT INTO push_keys (user_id, name, value) VALUES (?1, ?2, ?3)",
@@ -425,12 +434,14 @@ impl PushSubscriptions {
         let made = make().map_err(PushError::Malformed)?;
         // Another user's handle may have made it meanwhile: the first
         // kept is the key.
+        let turn = self.gate.enter();
         connection
             .execute(
                 "INSERT OR IGNORE INTO push_server_keys (name, value) VALUES (?1, ?2)",
                 params![name, &made],
             )
             .map_err(|e| self.database(e))?;
+        drop(turn);
         connection
             .query_row(
                 "SELECT value FROM push_server_keys WHERE name = ?1",
@@ -454,8 +465,9 @@ impl PushSubscriptions {
         let record =
             serde_json::to_string(subscription).map_err(|e| PushError::Malformed(e.to_string()))?;
         let mut connection = self.connection();
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = self
+            .gate
+            .begin(&mut connection)
             .map_err(|e| self.database(e))?;
         let others: i64 = tx
             .query_row(
@@ -491,8 +503,9 @@ impl PushSubscriptions {
     ///
     /// [`PushError::Database`].
     pub fn unregister(&self, front_end: &str, endpoint: &str) -> Result<bool, PushError> {
-        let removed = self
-            .connection()
+        let connection = self.connection();
+        let _turn = self.gate.enter();
+        let removed = connection
             .execute(
                 "DELETE FROM push_subscriptions
                  WHERE user_id = ?1 AND front_end = ?2 AND endpoint = ?3",
