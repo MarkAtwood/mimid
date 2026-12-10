@@ -1,0 +1,26 @@
+{
+  "id": "mimid-vc8m.12",
+  "title": "Write gate: wait for a turn asynchronously instead of blocking a runtime thread",
+  "description": "From MU6b (mimid-vc8m.9); Mark 2026-12-10: do it now, not after the load test. A writer waits for its turn by blocking its thread (crates/mimid-agent-core/src/write_gate.rs Limitations); if every tokio worker waits behind one large write, IRC keepalives and other tasks stall for its length. Fix: await the turn (async FIFO acquire), then run the synchronous transaction on that thread with no await while holding it (Turn stays !Send). The load test (mimid-q13m) measures it.",
+  "status": "in_progress",
+  "priority": 2,
+  "issue_type": "task",
+  "assignee": "Mark Atwood",
+  "owner": "mark@reviewcommit.com",
+  "created_at": "2026-12-10T20:59:37.154587987Z",
+  "created_by": "Mark Atwood",
+  "updated_at": "2026-12-10T21:09:58.642339612Z",
+  "started_at": "2026-12-10T21:09:58.642339612Z",
+  "lease_expires_at": "2026-12-10T21:14:58.642339612Z",
+  "heartbeat_at": "2026-12-10T21:09:58.642339612Z",
+  "dependencies": [
+    {
+      "issue_id": "mimid-vc8m.12",
+      "depends_on_id": "mimid-vc8m",
+      "type": "parent-child",
+      "created_at": "2026-12-10T20:59:38.333400901Z",
+      "created_by": "Mark Atwood",
+      "metadata": "{}"
+    }
+  ]
+}
