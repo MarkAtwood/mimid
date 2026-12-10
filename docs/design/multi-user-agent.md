@@ -1,0 +1,246 @@
+# One agent for many users
+
+Design note, 2026-12-09. Mark asked for an agent that serves N people
+instead of one, holding their MLS keys, with each user a row in a table
+rather than a directory. His choices, the same day: users of this
+provider only, enrolled by the operator, tens of users, IRC and JMAP
+both, a mode of `mimid-agent` rather than a new binary, the OpenMLS
+storage made multi-tenant by a patch to the openmls fork, and the
+answers to the questions in §8. There are no existing accounts to
+carry over. Nothing is built yet; the plan is in bead mimid-vc8m.
+Values marked INVENTED are open to change.
+
+## 1. What changes and what does not
+
+Today `mimid-agent` is one user per process: one state directory, one
+database (`mimid.sqlite`: OpenMLS's tables, the journal, the outbox,
+the agent's state and the front ends' records), one live-stream
+connection, one credential table. dokr runs eleven of them as
+`mimid-agent-person@<name>` units.
+
+The new mode runs one process for N users of this provider:
+
+- **One database, one row per user.** A `users` table, and a `user_id`
+  column in the key of every table whose rows belong to a user.
+- **Per user, as today:** the live-stream connection with that user's
+  bearer token, the sync, expiry and KeyPackage loops
+  (`mimid-agent-store` `runner`), the MLS identity and groups. Two local
+  users in one room are two leaves, exactly as two processes are now.
+- **Shared once:** the IRC and JMAP listeners, TLS, tailnet identity,
+  telemetry, configuration, and the blob files.
+- **A login picks the user** (§4). A connection is bound to that user
+  for its life.
+
+A single-user configuration is the case N = 1. There is nothing to
+migrate: the schema starts with `user_id` everywhere, and today's
+single-user databases are not carried over (Mark: no existing accounts
+to save). dokr's person agents are enrolled again.
+
+There is no reason in the drafts against this: an agent is a client,
+and MIMI says nothing about how many users one client process serves.
+Everything here is mimid's own (INVENTED, NOT FROM SPEC as a whole).
+
+## 2. The database
+
+### 2.1 OpenMLS's tables
+
+They are not mimid's. `openmls_sqlite_storage` (from the openmls fork)
+creates them and holds every query, and keys group state by
+`(group_id, data_type)`. Two local users in one room have the same
+group id and different state, so in one table they overwrite each
+other.
+
+The fix is in the fork (Mark, 2026-12-09; his approval covers this
+change): `SqliteStorageProvider::with_owner(connection, owner)` builds
+a provider for one **owner**, an opaque byte string, and every table
+gains `owner BLOB NOT NULL DEFAULT x''`, first in its primary key,
+written by every insert and in the `WHERE` of every read and delete.
+`SqliteStorageProvider::new` is the empty owner, so code that does not
+care is unchanged and an existing database keeps working as the empty
+owner's. A column rather than a prefix on each key: the keys come from
+OpenMLS and pass through its codec, so a prefix would touch every
+method anyway, and a column can be queried and deleted by owner.
+
+`mimi-mls::Store` passes the owner through; the agent's owner is the
+user's `user_id`. The change is written to be offered to OpenMLS as
+"several clients in one database"; the offer is drafted in a bead and
+not sent (§8).
+
+### 2.2 mimid's tables
+
+Every table of mimid-agent-core (`agent_state`, `journal`, `outbox`,
+`peer_observation`) and mimid-agent-store (rooms, messages, people,
+clients, edits, tombstones, read positions, push subscriptions and
+keys, catalogue tables, self state, bans, pending attachments,
+credentials and their meta) has `user_id INTEGER NOT NULL` referencing
+`users(id)`, first in its primary key or unique indexes.
+`schema_version` and `meta` stay global.
+
+The change feed's sequence is per user: a front end follows one user's
+feed, and one user's activity must not show in another's sequence
+numbers.
+
+```
+users(
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,        -- the <name> of mimi://<provider>/u/<name>
+  user_uri TEXT NOT NULL UNIQUE,
+  live_token TEXT NOT NULL,         -- the live-stream bearer token
+  scram_salt BLOB NOT NULL,         -- 16 random octets, this user's (§4)
+  created_ms INTEGER NOT NULL,
+  disabled INTEGER NOT NULL DEFAULT 0)
+```
+
+**The live-stream token is plaintext in the row** (Mark, 2026-12-09).
+The same database holds every user's MLS private keys in plaintext
+(OpenMLS's storage keeps signature keys, HPKE keys and epoch secrets
+unencrypted), so encrypting one column would protect little: the
+database file is the secret, mode 0600 in a 0700 directory of the
+agent's user. Protecting it at rest is whole-file encryption, which
+would cover the MLS keys too. The token still never reaches a log: it
+is a secret-bearing type with a redacting `Debug`, under the canary
+test.
+
+### 2.3 Blobs
+
+Blob files are content-addressed already, so they stay one shared
+directory. Which user holds which blob is a table (`user_id`, `hash`);
+a blob file is deleted when no user references it. An attachment sent
+to five local users is stored once.
+
+## 3. Keeping users apart
+
+A query that forgets its `user_id` leaks one user's messages to another.
+That is closed by construction, not by care:
+
+- **`Tenant`**, a handle carrying a `user_id`, lives in a submodule with
+  a private field (AGENTS.md: a type only a checked constructor may
+  build). It is made only by a successful credential check for that
+  user, or by the daemon when it starts that user's own loops.
+- Every `Store` method that touches per-user rows takes a `&Tenant`, and
+  the connection is reachable only through methods that do. There is no
+  path that gives a caller the bare connection with no user.
+- `Agent` (mimid-agent-core) is built for one `Tenant` and keeps it; its
+  `mimi_mls::Store` is opened with that user's owner.
+- **The canary test**: two users, each with rooms, messages, attachments,
+  credentials, push subscriptions and peer observations; every read path
+  of every front end, logged in as one, returns nothing of the other's,
+  and every delete of one leaves the other's rows.
+- **The schema test**: it lists every table and its key, and fails for
+  a table without `user_id` that is not on the short list of global
+  ones.
+
+## 4. Logging in
+
+Decisions of Mark's, 2026-12-09 (INVENTED, NOT FROM SPEC):
+
+- **One SCRAM salt per user**, in the user's row. This replaces the one
+  salt for every credential of docs/design/frontend-auth.md §3.3, which
+  is edited to say so when this is built.
+- **A token names its user**: an app password is `<name>.<secret>`, where
+  `<secret>` is today's 16 random lowercase letters (about 2^75.2) and
+  `<name>` the user's name. It is split at the **last** dot, so a name
+  with dots parses; not `:`, which HTTP `Basic` uses between username
+  and password. The name picks the user; the secret is checked against
+  that user's verifiers only, one PBKDF2 derivation with that user's
+  salt.
+- **A username that arrives with a token must equal its name**: the SASL
+  PLAIN authcid, the SCRAM username, the IRC nick with `PASS`, the HTTP
+  `Basic` username. Otherwise the login is refused, so a valid password
+  cannot be presented as another account.
+- **An unknown name gets a fake salt**: SCRAM sends the salt before the
+  client proves anything, so a user that does not exist gets
+  HMAC-SHA-256(server secret, name) truncated to 16 octets, the same on
+  every attempt, and the exchange fails at the proof as a wrong password
+  would. The reply does not say whether the user exists. The server
+  secret is 32 random octets in the `meta` table.
+
+Per surface: IRC takes SASL PLAIN, SASL SCRAM-SHA-256, or `PASS`; JMAP
+takes `Bearer <name>.<secret>` or HTTP `Basic`. The in-memory Bearer
+cache of frontend-auth.md §3.3 keys on the SHA-256 of the whole token
+and maps to the credential and its user. Failures stay slowed per
+source (`credentials::limits`), and also per name, so one user's
+password cannot be guessed faster by spreading the source.
+
+The operator's agent token, used by the front-end socket, is no user's:
+it stays as today and means the operator.
+
+## 5. Running N users
+
+The daemon reads `users` at start and runs, per enabled user: the
+live-stream connection to this provider, the sync loop, expiry and
+KeyPackage top-up, each a task holding that user's `Tenant`. Tens of
+users is tens of task sets; nothing is put to sleep (Mark: tens, not
+thousands).
+
+One SQLite file has one writer. With WAL, tens of users' syncs, sends
+and top-ups queue on it without a visible cost; it is the first thing
+to measure if N grows.
+
+The IRC front end gives each connection the `Store` view of its user;
+its nicks and channel names (in `ext["irc"]`) are per user with the
+records that hold them. The JMAP front end's session lists the one
+account of the logged-in user (`account_id` is already derived from the
+user URI). The `mimid` service nick and JMAP's system Chat speak for
+the logged-in user only.
+
+Out-of-process front ends (`mimid-irc` over the front-end protocol) stay
+single-user in the first version, configured against one user. Serving
+N users through them needs sessions in the front-end protocol, in the
+agent, the Rust client and the C client: bead mimid-g7qi.
+
+## 6. Enrolment
+
+`mimid-agent <config> users add <name>`:
+
+1. Creates the account on this provider's hub through the hub's
+   loopback admin API (`POST /local/v1/users`, then
+   `POST /local/v1/users/{user}/tokens`), configured as
+   `[provider] admin = "127.0.0.1:<port>"`. The agent and hub share a
+   host in this mode.
+2. Writes the user's row with the live-stream token and a new salt.
+3. Generates the user's MLS identity and first KeyPackages under its
+   new `Tenant`.
+4. Prints an app password `<name>.<secret>` for the user's IRC and JMAP
+   logins, once.
+
+Also `users list` (with each user's message count, blob bytes and room
+count, §7), `users disable <name>` (stops its loops, refuses its
+logins, keeps its rows), `users remove <name>` (deletes its rows,
+revokes its hub token through the same API, drops its blob
+references), and `users password <name>` (a new app password).
+
+## 7. Limits
+
+None enforced per user in the first version (Mark, 2026-12-09): the
+users are tens, enrolled by the operator. What is shared is made
+visible instead: `users list` reports each user's usage, and the
+existing retention settings apply to every user. Sends, room creation
+and key fetches already go through the hub, which limits them per
+account (`[admission]`).
+
+The planned next step, if one user crowds the others: a per-user blob
+quota, refusing new attachments past a byte count. Blobs are the only
+thing with no bound by design, and the check has one place, the blob
+store.
+
+## 8. Settled and open
+
+Settled with Mark, 2026-12-09:
+
+- The live-stream token: plaintext in the user's row (§2.2).
+- App passwords and salts: one salt per user, `<name>.<secret>` tokens,
+  a username must match, a fake salt for an unknown name (§4).
+- OpenMLS: `with_owner` and a defaulted `owner` column in the fork
+  (§2.1); the upstream offer is drafted in a bead, not sent.
+- Limits: none enforced at first, usage shown, a blob quota next (§7).
+- Out-of-process front ends: single-user at first; bead mimid-g7qi.
+
+Open:
+
+- How `users remove` treats rooms the user is the last member of: they
+  are left abandoned on the hub, where `mimid admin close-room` closes
+  them (bead mimid-2pwx), or the agent leaves them first. To settle in
+  the plan.
+- Whether OpenMLS would take the owner change upstream, and in this
+  shape.
