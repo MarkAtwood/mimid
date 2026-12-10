@@ -63,6 +63,12 @@ Only `invites` can change under a running agent. Everything else in the file was
 
 `RESTART` is refused with `481`. Restarting the agent is the job of whatever starts it.
 
+## Driving it from the command line
+
+`mimid-agent <config.toml> do <command>` asks the running daemon to act as its user, and prints its answer as one line of JSON; with no command it prints the list. A command the daemon refuses prints its status and its reason, for example `answered 422 Unprocessable Entity: mimi://a.example/u/bob is already a participant`.
+
+Two commands take people out of a room. `do kick <room> <user...>` removes their devices and leaves them participants (protocol-07 §7.5), so they can come back by themselves and `do invite` refuses them. `do remove <room> <user...>` takes them off the participant list as well (room-policy-04 §8.1.2 `canRemoveParticipant`), so `do invite` can add them again, each as a Commit of its own.
+
 ## The token for local clients
 
 On first start the agent writes a token of its own to `<state_dir>/agent-token` (32 random octets as unpadded base64url, mode 0600), and reads it on later starts. This is not the server token:

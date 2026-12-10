@@ -63,6 +63,61 @@ async fn refused(config: &Config, at: std::net::SocketAddr, words: &[&str]) -> S
     }
 }
 
+/// `do kick` leaves the user a participant, so `do invite` refuses them;
+/// `do remove` takes them off the participant list, and `do invite` then
+/// brings them back (bead mimid-8ln4: erin's stale leaf at the interop
+/// table).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_user_can_be_invited_again_and_a_kicked_one_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let server = server(dir, &[ALICE, BOB]).await;
+    let alice_config = config(&server, ALICE, dir, "alice", "");
+    let bob_config = config(&server, BOB, dir, "bob", "invites = \"any\"\n");
+    let alice = Running::start(&alice_config).await;
+    let bob = Running::start(&bob_config).await;
+    let a = alice.addr;
+    let active = |store: &mimid_agent_store::Store| {
+        store
+            .state()
+            .rooms
+            .values()
+            .any(|room| room.status == mimid_agent_store::record::RoomStatus::Active)
+    };
+    let members = |rooms: &Value| -> Vec<String> {
+        rooms[0]["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    did(&alice_config, a, &["create", "table", BOB]).await;
+    common::until_store("bob to be in the room", &bob.store, active).await;
+
+    // Kicked: his devices are out, and he is still a participant.
+    did(&alice_config, a, &["kick", "table", BOB]).await;
+    common::until_store("bob to be out", &bob.store, |store| !active(store)).await;
+    let rooms = did(&alice_config, a, &["rooms"]).await;
+    assert!(members(&rooms).iter().any(|m| m == BOB), "{rooms:#?}");
+    let said = refused(&alice_config, a, &["invite", "table", BOB]).await;
+    assert!(said.contains("already a participant"), "{said}");
+
+    // Removed: off the list, and invited again.
+    let removed = did(&alice_config, a, &["remove", "table", BOB]).await;
+    assert_eq!(removed["removed"], true, "{removed:#?}");
+    let rooms = did(&alice_config, a, &["rooms"]).await;
+    assert!(!members(&rooms).iter().any(|m| m == BOB), "{rooms:#?}");
+    did(&alice_config, a, &["invite", "table", BOB]).await;
+    common::until_store("bob to be back in the room", &bob.store, active).await;
+    let rooms = did(&alice_config, a, &["rooms"]).await;
+    assert!(members(&rooms).iter().any(|m| m == BOB), "{rooms:#?}");
+
+    bob.stop().await;
+    alice.stop().await;
+}
+
 /// A refused command shows the daemon's reason and not only its status
 /// (bead mimid-8ln4: the CLI printed "422 Unprocessable Entity" and
 /// nothing else).

@@ -30,7 +30,8 @@ pub enum DumpError {
     #[error(
         "usage: mimid-agent <config.toml> do rooms | messages <room> [n] | \
          create <name> [user...] | dm <user> [text...] | send <room> <text...> | \
-         invite <room> <user...> | kick <room> <user...> | ban <room> <user> | \
+         invite <room> <user...> | kick <room> <user...> | \
+         remove <room> <user...> | ban <room> <user> | \
          leave <room> | invites | accept <n> | decline <n> | \
          attach <room> <file> [text...] | fetch <room> <seq> <to> | \
          subject <room> <text...> | edit <room> <seq> <text...> | \

@@ -9,7 +9,8 @@
 //! | `do dm <user>` | the one-to-one room with that user, making it if needed |
 //! | `do send <room> <text...>` | talks |
 //! | `do invite <room> <user...>` | invites |
-//! | `do kick <room> <user...>` | removes |
+//! | `do kick <room> <user...>` | removes their clients; they stay participants (protocol-07 §7.5), so cannot be invited again |
+//! | `do remove <room> <user...>` | removes them from the participant list and their clients (room-policy-04 §8.1.2 `canRemoveParticipant`), so they can be invited again |
 //! | `do ban <room> <user>` | bans |
 //! | `do leave <room>` | leaves |
 //! | `do invites` | the invites waiting for this person |
@@ -107,8 +108,15 @@ pub(crate) enum Command {
         /// The users.
         users: Vec<String>,
     },
-    /// Removes users from a room.
+    /// Removes users' clients from a room; they stay participants.
     Kick {
+        /// The room.
+        room: String,
+        /// The users.
+        users: Vec<String>,
+    },
+    /// Removes users from a room's participant list, and their clients.
+    Remove {
         /// The room.
         room: String,
         /// The users.
@@ -372,6 +380,16 @@ async fn run(endpoint: &Endpoint, command: Command) -> Result<Value, String> {
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(json!({"kicked": true}))
+        }
+        Command::Remove { room, users } => {
+            let key = find_room(endpoint, &room)?;
+            let mut changes = MemberChanges::new();
+            changes.remove = users;
+            store
+                .change_members(&key, &changes)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"removed": true}))
         }
         Command::Ban { room, user } => {
             let key = find_room(endpoint, &room)?;
@@ -737,6 +755,9 @@ pub fn body(words: &[String]) -> Option<Value> {
         ["kick", room, users @ ..] if !users.is_empty() => {
             json!({"do": "kick", "room": room, "users": users})
         }
+        ["remove", room, users @ ..] if !users.is_empty() => {
+            json!({"do": "remove", "room": room, "users": users})
+        }
         ["ban", room, user] => json!({"do": "ban", "room": room, "user": user}),
         ["leave", room] => json!({"do": "leave", "room": room}),
         ["invites"] => json!({"do": "invites"}),
@@ -852,6 +873,26 @@ mod tests {
             other => panic!("{other:?}"),
         }
         for line in ["peers forget", "peers b.example", "peers forget a b c"] {
+            assert_eq!(body(&words(line)), None, "{line:?}");
+        }
+    }
+
+    /// `do remove <room> <user...>` and not `do kick` (bead mimid-8ln4);
+    /// a user is needed.
+    #[test]
+    fn remove_reaches_its_command() {
+        match command("remove table mimi://a.example/u/x mimi://a.example/u/y") {
+            Command::Remove { room, users } => {
+                assert_eq!(room, "table");
+                assert_eq!(users, ["mimi://a.example/u/x", "mimi://a.example/u/y"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            command("kick table mimi://a.example/u/x"),
+            Command::Kick { .. }
+        ));
+        for line in ["remove", "remove table"] {
             assert_eq!(body(&words(line)), None, "{line:?}");
         }
     }
