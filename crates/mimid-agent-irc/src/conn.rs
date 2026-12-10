@@ -309,7 +309,23 @@ impl Shared {
     /// agent's process while the agent cannot be asked, which
     /// [`Session::login_failed`] then says.
     pub(crate) async fn check_password(&self, presented: &[u8]) -> Option<Login> {
-        self.credentials.check_plain(presented).await
+        let login = self.credentials.check_plain(presented).await?;
+        self.bound(login)
+    }
+
+    /// `login`, if it may use this front end's store: in the agent's
+    /// process, a login is bound to the user whose credential matched
+    /// (docs/design/multi-user-agent.md §3), and this front end serves one
+    /// store, so another user's login is none here (bead mimid-vc8m.6
+    /// picks the store by it instead). Outside the process the agent
+    /// checked it and no `Tenant` crosses the socket.
+    pub(crate) fn bound(&self, login: Login) -> Option<Login> {
+        match &self.agent {
+            Agent::InProcess { store, .. } => {
+                (login.tenant() == Some(store.tenant())).then_some(login)
+            }
+            Agent::Remote(_) => Some(login),
+        }
     }
 }
 

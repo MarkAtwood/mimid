@@ -15,7 +15,9 @@
 //! serves one user and has no `users` table
 //! (docs/design/multi-user-agent.md §5). So `user_id` here declares no
 //! foreign key, unlike the agent's other per-user tables, and such a
-//! file keeps its rows under [`FRONT_END_FILE_USER`].
+//! file keeps its rows under [`FRONT_END_FILE_USER`]
+//! ([`PushSubscriptions::open_front_end_file`]); the agent's own are
+//! opened for a [`mimid_agent_core::Tenant`] ([`PushSubscriptions::open`]).
 //!
 //! What a subscription holds is secret enough to send to the client's
 //! device through its push service: [`Subscription`]'s `Debug` leaves the
@@ -57,7 +59,8 @@ const SCHEMA_PART: &str = "push";
 /// the file serves one user, and has no `users` table to name it by. No
 /// row of the agent's `users` has it, since SQLite numbers those from 1.
 /// INVENTED, NOT FROM SPEC (bead mimid-vc8m.3).
-pub const FRONT_END_FILE_USER: mimid_agent_core::UserId = mimid_agent_core::UserId::new(0);
+pub const FRONT_END_FILE_USER: mimid_agent_core::UserId =
+    mimid_agent_core::users::FRONT_END_FILE_USER;
 
 /// The most subscriptions one front end keeps. INVENTED, NOT FROM SPEC.
 pub const MAX_SUBSCRIPTIONS: usize = 64;
@@ -180,8 +183,9 @@ impl std::fmt::Debug for Subscription {
 /// One user's push subscriptions and keys in the agent's database.
 pub struct PushSubscriptions {
     path: PathBuf,
-    /// Whose rows these are: every query names it. The one place this
-    /// keeps it, so that bead mimid-vc8m.4's `Tenant` replaces it here.
+    /// Whose rows these are: every query names it. The
+    /// [`mimid_agent_core::Tenant`]'s it was opened for, or
+    /// [`FRONT_END_FILE_USER`].
     user: mimid_agent_core::UserId,
     connection: Mutex<Connection>,
     /// Notified after each row added or dropped, for a front end that
@@ -199,12 +203,9 @@ impl std::fmt::Debug for PushSubscriptions {
 }
 
 impl PushSubscriptions {
-    /// Opens `user`'s rows of the push tables in the database at `path`
+    /// Opens `tenant`'s rows of the push tables in the database at `path`
     /// (the agent's `mimid.sqlite`), making the file (mode 0600, its
     /// directory 0700 if missing) and the tables if they do not exist.
-    /// `user` is a row of the agent database's `users`
-    /// (`mimid_agent_core::users`), or [`FRONT_END_FILE_USER`] in a front
-    /// end's own file.
     ///
     /// # Errors
     ///
@@ -212,7 +213,23 @@ impl PushSubscriptions {
     /// [`PushError::OldSchema`] for a database of the single-user layout,
     /// which is left as it was, and [`PushError::Malformed`] for a later
     /// schema version.
-    pub fn open(path: &Path, user: mimid_agent_core::UserId) -> Result<Self, PushError> {
+    pub fn open(path: &Path, tenant: &mimid_agent_core::Tenant) -> Result<Self, PushError> {
+        Self::open_as(path, tenant.user_id())
+    }
+
+    /// [`PushSubscriptions::open`] for an out-of-process front end's own
+    /// file (the IRC process's `irc.sqlite`), which serves one user and
+    /// has no `users` table: its rows are [`FRONT_END_FILE_USER`]'s. In the
+    /// agent's database that user has no rows of anyone's.
+    ///
+    /// # Errors
+    ///
+    /// As [`PushSubscriptions::open`].
+    pub fn open_front_end_file(path: &Path) -> Result<Self, PushError> {
+        Self::open_as(path, FRONT_END_FILE_USER)
+    }
+
+    fn open_as(path: &Path, user: mimid_agent_core::UserId) -> Result<Self, PushError> {
         let io = |source| PushError::Io {
             path: path.to_owned(),
             source,
@@ -495,7 +512,7 @@ mod tests {
 
     /// The push rows of the file at `path`, a front end's own.
     fn open_at(path: &Path) -> PushSubscriptions {
-        PushSubscriptions::open(path, FRONT_END_FILE_USER).unwrap()
+        PushSubscriptions::open_front_end_file(path).unwrap()
     }
 
     fn subscription(endpoint: &str) -> Subscription {
@@ -592,9 +609,8 @@ mod tests {
                 [],
             )
             .unwrap();
-        let user = mimid_agent_core::UserId::new(1);
         assert!(matches!(
-            PushSubscriptions::open(&path, user),
+            PushSubscriptions::open_front_end_file(&path),
             Err(PushError::Malformed(_))
         ));
         connection
@@ -604,7 +620,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            PushSubscriptions::open(&path, user),
+            PushSubscriptions::open_front_end_file(&path),
             Err(PushError::OldSchema { .. })
         ));
     }

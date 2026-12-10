@@ -191,7 +191,8 @@ impl Peers {
 impl Peers {
     /// Makes the table when the database has none, and reads `user`'s
     /// pins. A table of another schema version is refused.
-    pub(crate) fn open(connection: &Connection, user: UserId) -> Result<Self, String> {
+    pub(crate) fn open(db: crate::users::tenant::Db<'_>) -> Result<Self, String> {
+        let (connection, user) = (db.connection(), db.user());
         let version: Option<i64> = connection
             .query_row(
                 "SELECT version FROM schema_version WHERE part = ?1",
@@ -583,6 +584,16 @@ mod tests {
 
     const USER: UserId = UserId::new(1);
 
+    /// `user`'s rows of `connection`, its `Tenant` had from its row as the
+    /// daemon has it ([`database`] makes users 1 to 3).
+    fn db(connection: &Connection, user: UserId) -> crate::users::tenant::Db<'_> {
+        let name = ["one", "two", "three"][usize::try_from(user.get() - 1).unwrap()];
+        crate::users::find(connection, &format!("mimi://a.example/u/{name}"))
+            .unwrap()
+            .unwrap()
+            .on(connection)
+    }
+
     fn database() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -608,7 +619,7 @@ mod tests {
     #[test]
     fn the_modes_follow_the_table() {
         let connection = database();
-        let mut peers = Peers::open(&connection, USER).unwrap();
+        let mut peers = Peers::open(db(&connection, USER)).unwrap();
         peers.set_settings(settings(
             FrankingMode::Learn,
             &[
@@ -634,10 +645,10 @@ mod tests {
     #[test]
     fn a_pin_survives_a_reopen_and_forget_clears_it() {
         let connection = database();
-        Peers::open(&connection, USER)
+        Peers::open(db(&connection, USER))
             .unwrap()
             .pin(&connection, "b.example");
-        let mut peers = Peers::open(&connection, USER).unwrap();
+        let mut peers = Peers::open(db(&connection, USER)).unwrap();
         assert!(peers.is_pinned("b.example"));
         assert_eq!(
             peers
@@ -647,7 +658,7 @@ mod tests {
         );
         assert!(!peers.is_pinned("b.example"));
         assert!(
-            !Peers::open(&connection, USER)
+            !Peers::open(db(&connection, USER))
                 .unwrap()
                 .is_pinned("b.example")
         );
@@ -657,14 +668,14 @@ mod tests {
     #[test]
     fn another_schema_version_is_refused() {
         let connection = database();
-        Peers::open(&connection, USER).unwrap();
+        Peers::open(db(&connection, USER)).unwrap();
         connection
             .execute(
                 "UPDATE schema_version SET version = 3 WHERE part = 'peers'",
                 [],
             )
             .unwrap();
-        assert!(Peers::open(&connection, USER).is_err());
+        assert!(Peers::open(db(&connection, USER)).is_err());
     }
 
     /// Two users' rows of one domain are apart: a pin of one is not the
@@ -673,23 +684,23 @@ mod tests {
     fn two_users_rows_are_apart() {
         let connection = database();
         let other = UserId::new(2);
-        let mut mine = Peers::open(&connection, USER).unwrap();
-        let mut theirs = Peers::open(&connection, other).unwrap();
+        let mut mine = Peers::open(db(&connection, USER)).unwrap();
+        let mut theirs = Peers::open(db(&connection, other)).unwrap();
         mine.pin(&connection, "b.example");
         theirs.pin(&connection, "b.example");
         assert!(
-            !Peers::open(&connection, UserId::new(3))
+            !Peers::open(db(&connection, UserId::new(3)))
                 .unwrap()
                 .is_pinned("b.example")
         );
         mine.forget(&connection, "b.example", None).unwrap();
         assert!(
-            !Peers::open(&connection, USER)
+            !Peers::open(db(&connection, USER))
                 .unwrap()
                 .is_pinned("b.example")
         );
         assert!(
-            Peers::open(&connection, other)
+            Peers::open(db(&connection, other))
                 .unwrap()
                 .is_pinned("b.example")
         );
@@ -702,7 +713,7 @@ mod tests {
     #[test]
     fn the_bound_evicts_the_least_recently_seen_and_never_a_pin() {
         let connection = database();
-        Peers::open(&connection, USER).unwrap();
+        Peers::open(db(&connection, USER)).unwrap();
         record(
             &connection,
             USER,
@@ -785,7 +796,7 @@ mod tests {
     #[test]
     fn ten_thousand_are_one_row_and_a_downgrade_is_logged_at_once() {
         let connection = database();
-        let mut peers = Peers::open(&connection, USER).unwrap();
+        let mut peers = Peers::open(db(&connection, USER)).unwrap();
         let captured = mimid_telemetry::logging::testing::lines(|| {
             for _ in 0..10_000 {
                 peers.observe(

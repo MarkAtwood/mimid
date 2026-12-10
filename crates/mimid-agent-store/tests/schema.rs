@@ -225,7 +225,7 @@ async fn every_table_is_keyed_by_its_user_or_said_to_be_global() {
     let store = Store::new(agent, InvitePolicy::Any);
     store.open_database().unwrap();
     let path = store.database_path().to_owned();
-    let user = store.user_id();
+    let user = store.tenant();
     drop(Credentials::open(&path, user).unwrap());
     drop(PushSubscriptions::open(&path, user).unwrap());
 
@@ -297,7 +297,7 @@ async fn every_table_is_keyed_by_its_user_or_said_to_be_global() {
 fn open_for(path: &Path, user_uri: &str) -> (Database, UserId) {
     let user = mimid_agent_core::users::ensure(&Connection::open(path).unwrap(), user_uri, "token")
         .unwrap();
-    (Database::open(path, user).unwrap(), user)
+    (Database::open(path, &user).unwrap(), user.user_id())
 }
 
 /// `user_uri`'s records with room `R1` at `uri`, `next_seq` set to

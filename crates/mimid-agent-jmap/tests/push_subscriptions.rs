@@ -120,7 +120,7 @@ impl Client {
         let subscriptions = Arc::new(
             PushSubscriptions::open(
                 &state_dir.join(mimid_agent_core::DATABASE_FILE),
-                agent.user_id(),
+                agent.tenant(),
             )
             .unwrap(),
         );

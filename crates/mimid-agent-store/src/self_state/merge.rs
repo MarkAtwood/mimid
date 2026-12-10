@@ -55,7 +55,7 @@
 //! is first cut to its last op per key.
 //!
 //! The table remembers which keys changed since [`SelfStateTable::written`]
-//! was last called, so that [`crate::db::write_self_state`] writes only
+//! was last called, so that `crate::db::write_self_state` writes only
 //! those, in the caller's transaction.
 //!
 //! # Limitations
@@ -528,7 +528,7 @@ impl SelfStateTable {
     }
 
     /// Forgets the changes, once the transaction that wrote them
-    /// ([`crate::db::write_self_state`]) has committed.
+    /// (`crate::db::write_self_state`) has committed.
     pub fn written(&mut self) {
         self.changed.clear();
         self.watermark_changed = false;

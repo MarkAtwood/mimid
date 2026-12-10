@@ -157,6 +157,36 @@ That is closed by construction, not by care:
   a table without `user_id` that is not on the short list of global
   ones.
 
+As built (bead mimid-vc8m.4):
+
+- `Tenant` is `mimid_agent_core::users::tenant::Tenant`, in the lower of
+  the two crates so both use it. Its constructor is private to
+  `mimid_agent_core::users`, whose functions make one from the row they
+  read or write: `single_user` and `single_user_at` (the daemon's one
+  user, the CLI's), `add` and `ensure` (enrolment), `only_user` (the
+  operator's tools). A credential check hands on the `Tenant` its table
+  was opened for. A `UserId` has no public constructor and opens
+  nothing.
+- Each `Store` is one user's, so rather than a `&Tenant` on every
+  method, the per-user handles are built for one: `Agent::open_for(config,
+  &tenant)` (or `Agent::open`, the database's one user) keeps it,
+  `Store::new` takes it from the agent, and `Database::open`,
+  `Credentials::open` and `PushSubscriptions::open` take a `&Tenant`. No
+  public method hands out a connection: `Database::save_with`, whose
+  closure is given the transaction, and `write_self_state` are
+  crate-private. Inside mimid-agent-core every per-user query takes a
+  `Db`, a connection scoped by `Tenant::on`, in place of a connection and
+  a user. The operator's tools that open the file by path (`dump`,
+  `danger`, `describe_groups`) still read it with SQL of their own.
+- A login carries the `Tenant` of the user whose credential matched
+  (`Login::tenant`); one from the agent's answer over the front-end
+  socket has none. The in-process JMAP and IRC front ends refuse a login
+  of a user other than their store's.
+- The canary is `crates/mimid-agent/tests/tenant_canary.rs`. Until bead
+  mimid-vc8m.6 the two users' agents open in turn in one state
+  directory, and the front ends are driven over the store in the test
+  rather than through the daemon, which still runs one user.
+
 ## 4. Logging in
 
 Decisions of Mark's, 2026-12-09 (INVENTED, NOT FROM SPEC):

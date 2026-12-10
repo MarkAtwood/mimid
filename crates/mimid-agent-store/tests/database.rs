@@ -261,7 +261,7 @@ fn database(dir: &tempfile::TempDir) -> Database {
 
 /// Bob's row of the `users` table of the database at `path`, made if
 /// missing, as the agent makes it before the store opens.
-fn bob_at(path: &std::path::Path) -> mimid_agent_core::UserId {
+fn bob_at(path: &std::path::Path) -> mimid_agent_core::Tenant {
     use std::os::unix::fs::OpenOptionsExt;
     // Private, as the agent makes the file.
     std::fs::OpenOptions::new()
@@ -575,7 +575,7 @@ fn another_users_store_and_another_schema_are_refused() {
         let connection = rusqlite::Connection::open(&path).unwrap();
         mimid_agent_core::users::ensure(&connection, CAROL, "token").unwrap()
     };
-    let mut theirs = Database::open(&path, carol).unwrap();
+    let mut theirs = Database::open(&path, &carol).unwrap();
     assert!(!theirs.holds_store().unwrap());
     assert_eq!(theirs.load(CAROL).unwrap(), None);
 
@@ -601,7 +601,7 @@ fn another_users_store_and_another_schema_are_refused() {
             )
             .unwrap();
         drop(connection);
-        match Database::open(&path, bob) {
+        match Database::open(&path, &bob) {
             Err(FileError::OldSchema { old, .. }) if other < SCHEMA_VERSION => {
                 assert_eq!((old.found, old.required), (other, SCHEMA_VERSION));
             }
@@ -647,7 +647,10 @@ fn a_single_user_store_is_refused_and_left_untouched() {
     drop(connection);
     let before = std::fs::read(&path).unwrap();
 
-    let err = Database::open(&path, mimid_agent_core::UserId::new(1)).unwrap_err();
+    // A user of another database: this one has no users table to make
+    // one in without writing to it.
+    let elsewhere = dir.path().join("elsewhere.sqlite");
+    let err = Database::open(&path, &bob_at(&elsewhere)).unwrap_err();
     match &err {
         FileError::OldSchema { old, .. } => {
             assert_eq!((old.found, old.required), (15, SCHEMA_VERSION));
@@ -665,7 +668,7 @@ fn a_single_user_store_is_refused_and_left_untouched() {
 }
 
 fn database_at(path: &std::path::Path) -> Database {
-    Database::open(path, bob_at(path)).unwrap()
+    Database::open(path, &bob_at(path)).unwrap()
 }
 
 #[test]

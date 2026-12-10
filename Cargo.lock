@@ -2686,6 +2686,7 @@ dependencies = [
  "qrcode",
  "rcgen",
  "reqwest 0.13.5",
+ "rusqlite",
  "rustix",
  "rustls",
  "rustls-webpki",

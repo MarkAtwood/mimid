@@ -58,10 +58,10 @@
 //!   new connection and reads again what followed, skipping what it
 //!   handled already.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::users::UserId;
+use crate::users::tenant::Db;
 
 /// What an outbox entry sends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,13 +177,10 @@ CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT,
 CREATE UNIQUE INDEX outbox_user_id ON outbox (user_id, id);
 ";
 
-/// Adds an entry inside the caller's transaction; returns its number.
-// One argument per column; `user` until bead mimid-vc8m.4's Tenant
-// carries it.
-#[allow(clippy::too_many_arguments)]
+/// Adds an entry of `db`'s user inside the caller's transaction; returns
+/// its number.
 pub(crate) fn insert(
-    connection: &Connection,
-    user: UserId,
+    db: Db<'_>,
     room: &str,
     kind: Kind,
     wire: &[u8],
@@ -191,6 +188,7 @@ pub(crate) fn insert(
     removed: &[String],
     finish: Option<&Finish>,
 ) -> rusqlite::Result<i64> {
+    let (connection, user) = (db.connection(), db.user());
     let removed = to_text(&removed)?;
     let finish = finish.map(to_text).transpose()?;
     connection.execute(
@@ -207,7 +205,8 @@ fn to_text<T: Serialize + ?Sized>(value: &T) -> rusqlite::Result<String> {
 
 /// Marks message entry `id` to be sent with Room/send `silent`, inside
 /// the caller's transaction, so a send again after a crash is silent too.
-pub(crate) fn mark_silent(connection: &Connection, user: UserId, id: i64) -> rusqlite::Result<()> {
+pub(crate) fn mark_silent(db: Db<'_>, id: i64) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
     connection.execute(
         "UPDATE outbox SET silent = 1 WHERE user_id = ?1 AND id = ?2",
         params![user, id],
@@ -217,7 +216,8 @@ pub(crate) fn mark_silent(connection: &Connection, user: UserId, id: i64) -> rus
 
 /// Whether entry `id` is sent `silent` ([`mark_silent`]); `false` for one
 /// that is gone.
-pub(crate) fn is_silent(connection: &Connection, user: UserId, id: i64) -> rusqlite::Result<bool> {
+pub(crate) fn is_silent(db: Db<'_>, id: i64) -> rusqlite::Result<bool> {
+    let (connection, user) = (db.connection(), db.user());
     Ok(connection
         .query_row(
             "SELECT silent FROM outbox WHERE user_id = ?1 AND id = ?2",
@@ -229,7 +229,8 @@ pub(crate) fn is_silent(connection: &Connection, user: UserId, id: i64) -> rusql
 }
 
 /// Removes entry `id`, inside the caller's transaction.
-pub(crate) fn remove(connection: &Connection, user: UserId, id: i64) -> rusqlite::Result<()> {
+pub(crate) fn remove(db: Db<'_>, id: i64) -> rusqlite::Result<()> {
+    let (connection, user) = (db.connection(), db.user());
     connection.execute(
         "DELETE FROM outbox WHERE user_id = ?1 AND id = ?2",
         params![user, id],
@@ -238,11 +239,8 @@ pub(crate) fn remove(connection: &Connection, user: UserId, id: i64) -> rusqlite
 }
 
 /// Entry `id`, if it is still there.
-pub(crate) fn get(
-    connection: &Connection,
-    user: UserId,
-    id: i64,
-) -> rusqlite::Result<Option<Pending>> {
+pub(crate) fn get(db: Db<'_>, id: i64) -> rusqlite::Result<Option<Pending>> {
+    let (connection, user) = (db.connection(), db.user());
     connection
         .query_row(
             "SELECT id, room, kind, wire, content, removed, finish FROM outbox
@@ -255,7 +253,8 @@ pub(crate) fn get(
 }
 
 /// Every entry, oldest first.
-pub(crate) fn all(connection: &Connection, user: UserId) -> rusqlite::Result<Vec<Pending>> {
+pub(crate) fn all(db: Db<'_>) -> rusqlite::Result<Vec<Pending>> {
+    let (connection, user) = (db.connection(), db.user());
     let mut select = connection.prepare(
         "SELECT id, room, kind, wire, content, removed, finish FROM outbox
          WHERE user_id = ?1 ORDER BY id",
@@ -266,10 +265,8 @@ pub(crate) fn all(connection: &Connection, user: UserId) -> rusqlite::Result<Vec
 
 /// Every entry's number, room and kind, oldest first, without its bytes
 /// ([`crate::backlog`]).
-pub(crate) fn summary(
-    connection: &Connection,
-    user: UserId,
-) -> rusqlite::Result<Vec<(i64, String, Kind)>> {
+pub(crate) fn summary(db: Db<'_>) -> rusqlite::Result<Vec<(i64, String, Kind)>> {
+    let (connection, user) = (db.connection(), db.user());
     let mut select =
         connection.prepare("SELECT id, room, kind FROM outbox WHERE user_id = ?1 ORDER BY id")?;
     let rows = select.query_map([user], |row| {
@@ -354,14 +351,13 @@ mod tests {
 
     #[test]
     fn entries_come_back_in_order_until_removed() {
-        let connection = Connection::open_in_memory().unwrap();
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute_batch(SCHEMA).unwrap();
         let user = crate::users::add(&connection, "mimi://a.example/u/one", "t").unwrap();
         let other = crate::users::add(&connection, "mimi://a.example/u/two", "t").unwrap();
         // Another user's entry, which none of the calls below sees.
         insert(
-            &connection,
-            other,
+            other.on(&connection),
             "mimi://a.example/r/one",
             Kind::Message,
             b"other",
@@ -371,8 +367,7 @@ mod tests {
         )
         .unwrap();
         let first = insert(
-            &connection,
-            user,
+            user.on(&connection),
             "mimi://a.example/r/one",
             Kind::Message,
             b"wire-1",
@@ -382,8 +377,7 @@ mod tests {
         )
         .unwrap();
         let second = insert(
-            &connection,
-            user,
+            user.on(&connection),
             "mimi://a.example/r/two",
             Kind::Commit,
             b"wire-2",
@@ -394,8 +388,7 @@ mod tests {
         .unwrap();
         let leave = Finish::Leave { alone: true };
         let third = insert(
-            &connection,
-            user,
+            user.on(&connection),
             "mimi://a.example/r/one",
             Kind::Proposals,
             b"wire-3",
@@ -409,8 +402,7 @@ mod tests {
             requested: false,
         };
         let fourth = insert(
-            &connection,
-            user,
+            user.on(&connection),
             "mimi://a.example/r/three",
             Kind::ExternalCommit,
             b"wire-4",
@@ -419,7 +411,7 @@ mod tests {
             Some(&join),
         )
         .unwrap();
-        let entries = all(&connection, user).unwrap();
+        let entries = all(user.on(&connection)).unwrap();
         assert_eq!(
             entries,
             [
@@ -462,12 +454,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            get(&connection, user, second).unwrap(),
+            get(user.on(&connection), second).unwrap(),
             Some(entries[1].clone())
         );
-        remove(&connection, user, first).unwrap();
-        assert_eq!(all(&connection, user).unwrap(), entries[1..]);
-        assert_eq!(get(&connection, user, first).unwrap(), None);
+        remove(user.on(&connection), first).unwrap();
+        assert_eq!(all(user.on(&connection)).unwrap(), entries[1..]);
+        assert_eq!(get(user.on(&connection), first).unwrap(), None);
     }
 
     /// The stored form of a removal of this user's clients, which a

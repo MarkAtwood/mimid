@@ -866,6 +866,11 @@ async fn guard(State(endpoint): State<Arc<Endpoint>>, request: Request, next: Ne
             endpoint.credentials.check_bearer(secret)
         }
     });
+    // docs/design/multi-user-agent.md §3: a login is bound to the user
+    // whose credential matched. This endpoint serves one store, so a login
+    // of any other user's is no login here (bead mimid-vc8m.6 picks the
+    // store by it instead).
+    let login = login.filter(|login| login.tenant() == Some(endpoint.store.tenant()));
     if let Some(login) = &login {
         login_succeeded(&endpoint, login, presented.as_ref(), peer);
     }

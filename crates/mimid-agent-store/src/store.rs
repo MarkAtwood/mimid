@@ -90,11 +90,11 @@ pub struct Store {
     pub(crate) sync_lock: AsyncMutex<()>,
     pub(crate) agent: Arc<AsyncMutex<Agent>>,
     pub(crate) user: String,
-    /// The user's row in the database's `users` table (the agent's,
-    /// `Agent::user_id`), which every per-user row of the store's is kept
-    /// under (bead mimid-vc8m.3). The one place the store keeps it, so
-    /// that bead mimid-vc8m.4's `Tenant` replaces it here.
-    user_id: mimid_agent_core::UserId,
+    /// The user the agent was opened for (`Agent::tenant`), whose rows
+    /// of the database every query of the store's names
+    /// (docs/design/multi-user-agent.md §3). A store is had only from an
+    /// agent, so only for a [`mimid_agent_core::Tenant`].
+    tenant: mimid_agent_core::Tenant,
     /// Which pending invites a sync joins: the `invites` setting, which
     /// the daemon's configuration reload may change while it runs
     /// (docs/design/agent-frontends.md §7.38).
@@ -219,7 +219,7 @@ impl Store {
     #[must_use]
     pub fn new(agent: Agent, invites: InvitePolicy) -> Self {
         let user = agent.user().to_owned();
-        let user_id = agent.user_id();
+        let tenant = agent.tenant().clone();
         let database = agent.database_path().to_owned();
         let state_lock = agent.state_lock();
         let stream_wake = agent.stream_wake();
@@ -259,7 +259,7 @@ impl Store {
             state: Mutex::new(State::new(user.clone())),
             self_state: Mutex::new(crate::self_state::merge::SelfStateTable::new()),
             user,
-            user_id,
+            tenant,
             invites: Mutex::new(invites),
             blobs: OnceLock::new(),
             did_epochs: Mutex::new(BTreeMap::new()),
@@ -330,7 +330,7 @@ impl Store {
     /// The [`FileError`] of [`Database::open`] and [`Database::load`]. The
     /// database is then not used, and nothing is written.
     pub fn open_database(&self) -> Result<(), FileError> {
-        let mut database = Database::open(&self.database, self.user_id)?;
+        let mut database = Database::open(&self.database, &self.tenant)?;
         if let Some(state) = database.load(&self.user)? {
             self.restore(state);
         }
@@ -346,12 +346,17 @@ impl Store {
         &self.database
     }
 
-    /// The user's row in the database's `users` table, which the store's
-    /// rows, and those of the credentials and push tables beside them,
-    /// are kept under (`Agent::user_id`).
+    /// The user the store is for (`Agent::tenant`): what the credentials
+    /// and push tables beside its rows are opened with.
+    #[must_use]
+    pub fn tenant(&self) -> &mimid_agent_core::Tenant {
+        &self.tenant
+    }
+
+    /// The user's row in the database's `users` table ([`Store::tenant`]'s).
     #[must_use]
     pub fn user_id(&self) -> mimid_agent_core::UserId {
-        self.user_id
+        self.tenant.user_id()
     }
 
     /// Whether the records are kept in a database.
@@ -430,7 +435,7 @@ impl Store {
             if let (Some(file), Some(own_blobs)) = (file.as_mut(), own_blobs) {
                 file.set_blob_refs(own_blobs);
             }
-            let user = self.user_id;
+            let user = self.tenant.user_id();
             // The self-state registers a delivery changed commit with its
             // records and its acknowledgement, or none of them do and the
             // delivery comes again, to merge again (self_state::receive).

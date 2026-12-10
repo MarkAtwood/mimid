@@ -24,7 +24,7 @@ use mimid_agent_store::push::PushSubscriptions;
 
 /// The row of a user in the `users` table of the database at `path`,
 /// written by a connection that sets no journal mode.
-fn user_at(path: &Path) -> mimid_agent_core::UserId {
+fn user_at(path: &Path) -> mimid_agent_core::Tenant {
     let connection = rusqlite::Connection::open(path).unwrap();
     mimid_agent_core::users::ensure(&connection, "mimi://a.example/u/bob", "token").unwrap()
 }
@@ -42,17 +42,17 @@ fn the_stores_connections_put_the_file_in_wal() {
     let dir = tempfile::tempdir().unwrap();
 
     let records = dir.path().join("records.sqlite");
-    let database = Database::open(&records, user_at(&records)).unwrap();
+    let database = Database::open(&records, &user_at(&records)).unwrap();
     assert_eq!(journal_mode(&records), "wal", "{}", records.display());
     drop(database);
 
     let logins = dir.path().join("logins.sqlite");
-    let credentials = Credentials::open(&logins, user_at(&logins)).unwrap();
+    let credentials = Credentials::open(&logins, &user_at(&logins)).unwrap();
     assert_eq!(journal_mode(&logins), "wal", "{}", logins.display());
     drop(credentials);
 
     let pushes = dir.path().join("pushes.sqlite");
-    let subscriptions = PushSubscriptions::open(&pushes, user_at(&pushes)).unwrap();
+    let subscriptions = PushSubscriptions::open(&pushes, &user_at(&pushes)).unwrap();
     assert_eq!(journal_mode(&pushes), "wal", "{}", pushes.display());
     drop(subscriptions);
 }

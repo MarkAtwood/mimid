@@ -862,7 +862,7 @@ impl Running {
     pub fn store_credentials(&self) -> mimid_agent_store::credentials::Credentials {
         mimid_agent_store::credentials::Credentials::open(
             &self.state_dir.join(mimid_agent::DATABASE_FILE),
-            self.store.user_id(),
+            self.store.tenant(),
         )
         .unwrap()
     }

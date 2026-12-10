@@ -132,6 +132,9 @@ mimid-irc = { path = "../mimid-irc" }
 # (`ProviderHandle::requests` takes the live stream's `OpKind`).
 mimid-live = { path = "../mimid-live" }
 mimid-server = { path = "../mimid-server", features = ["test-no-fsync"] }
+# The two-user canary reads every user's rows to compare them
+# (tests/tenant_canary.rs; bead mimid-vc8m.4).
+rusqlite = "=0.37.0"
 tempfile = "=3.23.0"
 # A JMAP WebSocket client for the call-negotiation test (bead
 # mimid-1wgh.114.10): the agent's `/jmap/ws` is the only way an ephemeral

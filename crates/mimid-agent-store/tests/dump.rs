@@ -27,10 +27,10 @@ fn agent(dir: &Path) -> PathBuf {
     let user =
         mimid_agent_core::users::ensure(&rusqlite::Connection::open(&path).unwrap(), BOB, "token")
             .unwrap();
-    let mut database = Database::open(&path, user).unwrap();
+    let mut database = Database::open(&path, &user).unwrap();
     database.save(&State::new(BOB)).unwrap();
     drop(database);
-    let credentials = Credentials::open(&path, user).unwrap();
+    let credentials = Credentials::open(&path, &user).unwrap();
     credentials.add("laptop", "a test").unwrap();
     drop(credentials);
     path

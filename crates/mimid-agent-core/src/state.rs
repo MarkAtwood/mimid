@@ -51,7 +51,9 @@ use crate::AgentError;
 use crate::file_mode::WorldAccess;
 use crate::journal::Journaled;
 use crate::provider::MAX_SENT;
-use crate::users::UserId;
+use crate::uri::normalized_uri;
+use crate::users::Tenant;
+use crate::users::tenant::Db;
 
 /// The database in the state directory.
 /// It was `agent.sqlite` until Mark's decision of 2026-11-21
@@ -501,6 +503,21 @@ impl State {
     }
 }
 
+/// Whose state [`StateDir::load_or_create`] opens.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Whose<'a> {
+    /// The database's one user ([`crate::users::single_user`]): the user
+    /// URI's row is made on a fresh database with `live_token`, and a
+    /// database of another user, or of several, is refused.
+    Single {
+        /// The live-stream token the row is given.
+        live_token: &'a str,
+    },
+    /// The user of a row the caller has already had made or read, whose
+    /// `user_uri` must be the one opened (bead mimid-vc8m.4).
+    Tenant(&'a Tenant),
+}
+
 /// An open state directory, its lock held ([`crate::StateLock`]).
 pub(crate) struct StateDir {
     dir: PathBuf,
@@ -547,21 +564,19 @@ impl StateDir {
     }
 
     /// Reloads the identity and state for `user_uri`, or makes the
-    /// database and mints a new identity if the directory holds none.
-    /// The database serves one user ([`crate::users::single_user`]):
-    /// `user_uri`'s row is made on a fresh database with `live_token`, and
-    /// a database of another user, or of several, is refused. With
-    /// `did_webvh.support`, a BasicCredential identity supports
-    /// `did_webvh` (decision mimid-1wgh.4.81.23); a stored `did_webvh`
-    /// credential is reloaded under `did_webvh.code_points`.
-    pub fn load_or_create(
+    /// database and mints a new identity if the directory holds none,
+    /// for the user `whose` names ([`Whose`]). With `did_webvh.support`, a
+    /// BasicCredential identity supports `did_webvh` (decision
+    /// mimid-1wgh.4.81.23); a stored `did_webvh` credential is reloaded
+    /// under `did_webvh.code_points`.
+    pub(crate) fn load_or_create(
         &self,
         user_uri: &str,
-        live_token: &str,
+        whose: Whose<'_>,
         did_webvh: &crate::DidWebvhConfig,
-    ) -> Result<(Identity, State, UserId), AgentError> {
+    ) -> Result<(Identity, State, Tenant), AgentError> {
         let (mut identity, state, user) =
-            self.load_or_create_identity(user_uri, live_token, did_webvh)?;
+            self.load_or_create_identity(user_uri, whose, did_webvh)?;
         if did_webvh.support {
             identity.support_did_webvh(did_webvh.code_points);
         }
@@ -571,9 +586,9 @@ impl StateDir {
     fn load_or_create_identity(
         &self,
         user_uri: &str,
-        live_token: &str,
+        whose: Whose<'_>,
         did_webvh: &crate::DidWebvhConfig,
-    ) -> Result<(Identity, State, UserId), AgentError> {
+    ) -> Result<(Identity, State, Tenant), AgentError> {
         let connection = self.connection()?;
         // Read before anything is written, so a database refused here is
         // left as it was (bead mimid-vc8m.3).
@@ -605,34 +620,34 @@ impl StateDir {
         // configured not to use, with the directory flushed for making it
         // (bead mimid-y2rs).
         configure(&connection).map_err(|e| self.database_error("configuring", e))?;
-        let user = self.tables_and_user(&connection, version.is_none(), user_uri, live_token)?;
-        let store = mimi_mls::Store::from_connection_for(connection, user.mls_owner())
+        let user = self.tables_and_user(&connection, version.is_none(), user_uri, whose)?;
+        let store = mimi_mls::Store::from_connection_for(connection, user.user_id().mls_owner())
             .map_err(|e| AgentError::mls(format!("opening {DATABASE_FILE}"), e))?;
         let held: bool = store
             .connection()
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM agent_state WHERE user_id = ?1)",
-                [user],
+                [user.user_id()],
                 |row| row.get(0),
             )
             .map_err(|e| self.database_error("reading the state", e))?;
         let (identity, state) = if held {
-            self.load(user_uri, user, did_webvh, store)?
+            self.load(user_uri, &user, did_webvh, store)?
         } else {
-            self.create(user_uri, user, store)?
+            self.create(user_uri, &user, store)?
         };
         Ok((identity, state, user))
     }
 
-    /// Makes this crate's tables if `fresh`, and the database's one user
-    /// ([`crate::users::single_user`]), in one transaction.
+    /// Makes this crate's tables if `fresh`, and has the user `whose`
+    /// names, in one transaction.
     fn tables_and_user(
         &self,
         connection: &Connection,
         fresh: bool,
         user_uri: &str,
-        live_token: &str,
-    ) -> Result<UserId, AgentError> {
+        whose: Whose<'_>,
+    ) -> Result<Tenant, AgentError> {
         let schema = |e| self.database_error("creating the tables", e);
         connection
             .execute_batch("BEGIN IMMEDIATE")
@@ -653,13 +668,39 @@ impl StateDir {
                     )
                     .map_err(schema)?;
             }
-            crate::users::single_user(connection, user_uri, live_token).map_err(|e| match e {
-                crate::users::SingleUserError::Refused(why) => self.refused(why),
-                crate::users::SingleUserError::Database(e) => {
-                    self.database_error("reading the users table", e)
+            match whose {
+                Whose::Single { live_token } => {
+                    crate::users::single_user(connection, user_uri, live_token).map_err(|e| match e
+                    {
+                        crate::users::SingleUserError::Refused(why) => self.refused(why),
+                        crate::users::SingleUserError::Database(e) => {
+                            self.database_error("reading the users table", e)
+                        }
+                        other => self.refused(other.to_string()),
+                    })
                 }
-                other => self.refused(other.to_string()),
-            })
+                Whose::Tenant(tenant) => {
+                    let row: Option<String> = connection
+                        .query_row(
+                            "SELECT user_uri FROM users WHERE id = ?1",
+                            [tenant.user_id()],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| self.database_error("reading the users table", e))?;
+                    match row {
+                        Some(uri) if normalized_uri(&uri) == normalized_uri(user_uri) => {
+                            Ok(tenant.clone())
+                        }
+                        Some(uri) => Err(self.refused(format!(
+                            "user {} is {uri}, not {user_uri}",
+                            tenant.user_id()
+                        ))),
+                        None => Err(self
+                            .refused(format!("has no user {} (for {user_uri})", tenant.user_id()))),
+                    }
+                }
+            }
         })();
         match made {
             Ok(user) => {
@@ -680,11 +721,11 @@ impl StateDir {
     fn load(
         &self,
         user_uri: &str,
-        user: UserId,
+        user: &Tenant,
         did_webvh: &crate::DidWebvhConfig,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
-        let state = read(store.connection(), user, user_uri).map_err(|e| self.refused(e))?;
+        let state = read(user.on(store.connection()), user_uri).map_err(|e| self.refused(e))?;
         let public_key = hex::decode(&state.signature_public_key)
             .map_err(|_| self.refused("signature_public_key is not hex"))?;
         let identity = match &state.did_webvh_credential {
@@ -712,7 +753,7 @@ impl StateDir {
     fn create(
         &self,
         user_uri: &str,
-        user: UserId,
+        user: &Tenant,
         store: mimi_mls::Store,
     ) -> Result<(Identity, State), AgentError> {
         store
@@ -759,7 +800,7 @@ impl StateDir {
         connection
             .execute(
                 "INSERT INTO agent_state (user_id, record) VALUES (?1, ?2)",
-                params![user, record],
+                params![user.user_id(), record],
             )
             .map_err(|e| self.database_error("writing the new state", e))?;
         connection
@@ -779,7 +820,10 @@ impl StateDir {
     /// [`AgentError::State`] if the file or its state is refused, as
     /// [`StateDir::load_or_create`] refuses it, and
     /// [`AgentError::Database`] if it cannot be read.
-    pub fn saved_hello(&self, user_uri: &str) -> Result<Option<serde_json::Value>, AgentError> {
+    pub(crate) fn saved_hello(
+        &self,
+        user_uri: &str,
+    ) -> Result<Option<serde_json::Value>, AgentError> {
         if !self.path.exists() {
             return Ok(None);
         }
@@ -802,7 +846,7 @@ impl StateDir {
         else {
             return Ok(None);
         };
-        let state = read(&connection, user, user_uri).map_err(|e| self.refused(e))?;
+        let state = read(user.on(&connection), user_uri).map_err(|e| self.refused(e))?;
         Ok(state.provider_hello)
     }
 
@@ -912,7 +956,8 @@ fn record_of(state: &State) -> Result<String, String> {
 
 /// `user`'s state, read from the database, which must be `user_uri`'s;
 /// why not, as text.
-pub(crate) fn read(connection: &Connection, user: UserId, user_uri: &str) -> Result<State, String> {
+pub(crate) fn read(db: Db<'_>, user_uri: &str) -> Result<State, String> {
+    let (connection, user) = (db.connection(), db.user());
     let record: Option<String> = connection
         .query_row(
             "SELECT record FROM agent_state WHERE user_id = ?1",
@@ -940,7 +985,8 @@ pub(crate) fn read(connection: &Connection, user: UserId, user_uri: &str) -> Res
 /// row holds, so a difference is a difference of state and never of
 /// formatting. A row that cannot be read, or is not there, answers
 /// `false` and the caller writes.
-pub(crate) fn is_saved(connection: &Connection, user: UserId, state: &State) -> bool {
+pub(crate) fn is_saved(db: Db<'_>, state: &State) -> bool {
+    let (connection, user) = (db.connection(), db.user());
     let Ok(record) = record_of(state) else {
         return false;
     };
@@ -958,18 +1004,14 @@ pub(crate) fn is_saved(connection: &Connection, user: UserId, state: &State) -> 
 /// Writes `user`'s `state` and appends `undelivered` to its journal, both
 /// or neither: inside a transaction the caller has open, or in one of its
 /// own.
-pub(crate) fn save(
-    connection: &Connection,
-    user: UserId,
-    state: &State,
-    undelivered: &[Journaled],
-) -> rusqlite::Result<()> {
+pub(crate) fn save(db: Db<'_>, state: &State, undelivered: &[Journaled]) -> rusqlite::Result<()> {
+    let connection = db.connection();
     let record = record_of(state).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
     connection.execute_batch("SAVEPOINT agent_save")?;
     let written = connection
         .execute(
             "UPDATE agent_state SET record = ?1 WHERE user_id = ?2",
-            params![record, user],
+            params![record, db.user()],
         )
         .and_then(|rows| {
             if rows == 1 {
@@ -978,7 +1020,7 @@ pub(crate) fn save(
                 Err(rusqlite::Error::QueryReturnedNoRows)
             }
         })
-        .and_then(|()| crate::journal::append(connection, user, undelivered));
+        .and_then(|()| crate::journal::append(db, undelivered));
     match written {
         Ok(()) => connection.execute_batch("RELEASE agent_save"),
         Err(error) => {
@@ -1164,7 +1206,9 @@ mod tests {
         let err = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap_err();
@@ -1182,7 +1226,9 @@ mod tests {
         let (_, mut s, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1204,7 +1250,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1295,33 +1343,37 @@ mod tests {
         let (identity, mut state, user) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
         let connection = identity.store().connection();
         assert!(
-            is_saved(connection, user, &state),
+            is_saved(user.on(connection), &state),
             "as written at first use"
         );
 
         state
             .pinned_scids
             .insert("mimi://a.example/u/alice".to_owned(), "scid".to_owned());
-        assert!(!is_saved(connection, user, &state), "one field changed");
-        save(connection, user, &state, &[]).unwrap();
-        assert!(is_saved(connection, user, &state), "saved again");
+        assert!(!is_saved(user.on(connection), &state), "one field changed");
+        save(user.on(connection), &state, &[]).unwrap();
+        assert!(is_saved(user.on(connection), &state), "saved again");
 
         // Another state's row is not this one's.
         let other = StateDir::open(&dir.path().join("o")).unwrap();
         let (_, mine, _) = other
             .load_or_create(
                 "mimi://a.example/u/carol",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
-        assert!(!is_saved(connection, user, &mine));
+        assert!(!is_saved(user.on(connection), &mine));
     }
 
     /// [`State::presented_scids`] keeps one SCID per contact, the
@@ -1334,7 +1386,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1365,7 +1419,9 @@ mod tests {
             .unwrap()
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1375,7 +1431,9 @@ mod tests {
             .unwrap()
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1384,7 +1442,9 @@ mod tests {
         assert!(matches!(
             StateDir::open(&path).unwrap().load_or_create(
                 "mimi://a.example/u/eve",
-                "token",
+                Whose::Single {
+                    live_token: "token"
+                },
                 &crate::DidWebvhConfig::default()
             ),
             Err(AgentError::State { .. })
@@ -1428,7 +1488,9 @@ mod tests {
                 .unwrap()
                 .load_or_create(
                     "mimi://a.example/u/bob",
-                    "token",
+                    Whose::Single {
+                        live_token: "token",
+                    },
                     &crate::DidWebvhConfig::default(),
                 )
                 .unwrap(),
@@ -1453,7 +1515,13 @@ mod tests {
         let live = dir.path().join("live");
         let state_dir = StateDir::open(&live).unwrap();
         let (identity, _, _) = state_dir
-            .load_or_create("mimi://a.example/u/bob", "token", &config)
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                Whose::Single {
+                    live_token: "token",
+                },
+                &config,
+            )
             .unwrap();
         let public = identity.signature_public_key().to_vec();
 
@@ -1475,7 +1543,13 @@ mod tests {
 
         let (again, _, _) = StateDir::open(&killed)
             .unwrap()
-            .load_or_create("mimi://a.example/u/bob", "token", &config)
+            .load_or_create(
+                "mimi://a.example/u/bob",
+                Whose::Single {
+                    live_token: "token",
+                },
+                &config,
+            )
             .unwrap();
         assert_eq!(again.signature_public_key(), public);
         drop(again);
@@ -1499,7 +1573,13 @@ mod tests {
         drop(
             StateDir::open(&path)
                 .unwrap()
-                .load_or_create("mimi://a.example/u/bob", "token", &config)
+                .load_or_create(
+                    "mimi://a.example/u/bob",
+                    Whose::Single {
+                        live_token: "token",
+                    },
+                    &config,
+                )
                 .unwrap(),
         );
         let file = path.join(DATABASE_FILE);
@@ -1524,7 +1604,9 @@ mod tests {
                 .unwrap();
             match StateDir::open(&path).unwrap().load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &config,
             ) {
                 Err(AgentError::OldSchema { old, .. }) if other < SCHEMA_VERSION => {
@@ -1582,7 +1664,9 @@ mod tests {
             .unwrap()
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .map(|_| ())
@@ -1628,7 +1712,9 @@ mod tests {
             std::fs::write(path.join(old), b"{}").unwrap();
             match state_dir.load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             ) {
                 Err(AgentError::State {
@@ -1661,7 +1747,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1681,7 +1769,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1711,7 +1801,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1733,7 +1825,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1754,7 +1848,9 @@ mod tests {
         let (_, mut state, _) = state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1802,7 +1898,9 @@ mod tests {
             state_dir
                 .load_or_create(
                     "mimi://a.example/u/bob",
-                    "token",
+                    Whose::Single {
+                        live_token: "token",
+                    },
                     &crate::DidWebvhConfig::default(),
                 )
                 .unwrap();
@@ -1815,7 +1913,9 @@ mod tests {
             state_dir
                 .load_or_create(
                     "mimi://a.example/u/bob",
-                    "token",
+                    Whose::Single {
+                        live_token: "token",
+                    },
                     &crate::DidWebvhConfig::default(),
                 )
                 .unwrap();
@@ -1851,7 +1951,9 @@ mod tests {
             state_dir
                 .load_or_create(
                     "mimi://a.example/u/bob",
-                    "token",
+                    Whose::Single {
+                        live_token: "token",
+                    },
                     &crate::DidWebvhConfig::default(),
                 )
                 .unwrap();
@@ -1863,7 +1965,9 @@ mod tests {
         state_dir
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .unwrap();
@@ -1874,7 +1978,9 @@ mod tests {
             .unwrap()
             .load_or_create(
                 "mimi://a.example/u/bob",
-                "token",
+                Whose::Single {
+                    live_token: "token",
+                },
                 &crate::DidWebvhConfig::default(),
             )
             .err()

@@ -244,11 +244,11 @@ impl Daemon {
         // docs/design/frontend-auth.md §3: the one credential check of
         // every front end; the agent token is one credential (§3.4).
         // The agent's one user (bead mimid-vc8m.3: N = 1 until bead
-        // mimid-vc8m.6), whose rows every table below is keyed by.
-        let user_id = agent.user_id();
+        // mimid-vc8m.6), whose rows every table below is opened for.
+        let tenant = agent.tenant().clone();
         let credentials = Arc::new(Credentials::open(
             &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
-            user_id,
+            &tenant,
         )?);
         credentials.set_agent_token(token.as_bytes())?;
         // docs/design/frontend-auth.md §5; decision A6 is checked here
@@ -302,7 +302,7 @@ impl Daemon {
         let pushes = if config.jmap.webpush || config.irc.as_ref().is_some_and(|irc| irc.webpush) {
             Some(Arc::new(PushSubscriptions::open(
                 &config.state_dir.join(mimid_agent_core::DATABASE_FILE),
-                user_id,
+                &tenant,
             )?))
         } else {
             None
